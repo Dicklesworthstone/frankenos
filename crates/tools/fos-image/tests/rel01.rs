@@ -15,13 +15,15 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+use fos_boot::cold::CommittedSelection;
 use fos_boot::kernel::{Architecture, KernelImage};
 use fos_frame_sync::AllocBudget;
 use fos_image::bootfs::{BootfsEntry, BootfsError, decode_bootfs, encode_bootfs};
 use fos_image::candidate::{
     Arch, DEFAULT_PAYLOAD_OFFSET, DEFAULT_SIDECAR_OFFSET, ENVELOPE_BODY_BYTES,
-    ENVELOPE_TOTAL_BYTES, ImageBuildSpec, VerifiedCandidate, VerifyError, build_guest_image,
-    build_minimal_elf64, validate_elf64_for_arch, verify_candidate_image, verify_candidate_slot,
+    ENVELOPE_TOTAL_BYTES, ImageBuildSpec, Installation, VerifiedCandidate, VerifyError,
+    build_guest_image, build_minimal_elf64, build_update, validate_elf64_for_arch,
+    verify_candidate_image, verify_candidate_slot,
 };
 use fos_image::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use fos_image::gpt::{
@@ -29,8 +31,9 @@ use fos_image::gpt::{
 };
 use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, JournalState, SlotId};
 use fos_image::update::{
-    BootResult, FormatTable, HealthCreditOutcome, HealthCut, SignedChannelIndex,
-    SignedSlotManifest, UpdateEngine, UpdateError, WarmHealthDeclaration,
+    BootResult, ExecutionPhase, FallbackPolicy, FloorTransitionAuth, FormatTable,
+    HealthCreditOutcome, HealthCut, RecoveryReader, SignedChannelIndex, SignedSlotManifest,
+    UpdateEngine, UpdateError, WarmHealthDeclaration,
 };
 use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::sha256;
@@ -758,6 +761,218 @@ fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
     ));
 }
 
+fn check_installed_recovery(arch: Arch) {
+    let mut spec = sample_spec(arch, 0x42);
+    spec.format_table_sha256 = sha256(&FormatTable::v1().encode());
+    let (initial, manifest, payload) = build_update(&spec, FormatTable::v1()).unwrap();
+    let mut disk = initial.image_bytes;
+    let mut owner = UpdateEngine::bootstrap(
+        "lab",
+        initial.public_key,
+        public_key_from_seed(&[6; 32]),
+        TEST_JOURNAL_KEY,
+        [8; 32],
+        manifest,
+        payload,
+    )
+    .unwrap();
+    let mut installed = Installation::from_fresh(
+        &disk,
+        arch,
+        initial.layout_identity,
+        initial.envelope_sha256,
+        &owner,
+    )
+    .unwrap();
+    let gpt = validate_gpt_image(&disk).unwrap();
+    let range = |name| {
+        let p = gpt.partition(name).unwrap();
+        p.byte_offset()..p.byte_offset() + p.byte_len()
+    };
+    let slots = [range("SLOT-A"), range("SLOT-B")];
+    let cold = range("COLD-JOURNAL");
+    let witness = range("WITNESS");
+    let genesis = disk[witness.clone()].to_vec();
+    let selection = |owner: &UpdateEngine, envelope_digest| CommittedSelection {
+        generation: owner.cold_selector().0,
+        sector_digest: owner.cold_selector().1,
+        min_floor: owner.nv_floor.read(),
+        floor_pending: owner.floor_pending().is_some(),
+        arch: match arch {
+            Arch::X86_64 => Architecture::X86_64,
+            Arch::Aarch64 => Architecture::Aarch64,
+        },
+        layout: initial.layout_identity,
+        envelope_digest,
+        release_key: initial.public_key,
+    };
+    for (counter, target) in [(3, SlotId::SlotB), (4, SlotId::SlotA)] {
+        let formats = FormatTable::dual_reader_v1_v2(if counter == 3 { 1 } else { 2 });
+        spec.version = format!("release-{counter}");
+        spec.build_id = format!("build-{counter}");
+        spec.rollback_counter = counter;
+        spec.slot_generation = 40 + counter;
+        spec.constellation_lock_sha256 = sha256(&counter.to_le_bytes());
+        spec.format_table_sha256 = sha256(&formats.encode());
+        let (mut next, manifest, payload) = build_update(&spec, formats).unwrap();
+        let index = SignedChannelIndex::create_signed("stable", &manifest, 10, 20, &TEST_SEED);
+        assert_eq!(
+            owner.stage_inactive_slot(&index, manifest.clone(), &payload, 12, 3, None),
+            Ok(target)
+        );
+        let before = disk.clone();
+        let dest = slots[target as usize - 1].clone();
+        let source = slots[0].clone();
+        let pin = next.envelope_sha256;
+        assert_eq!(
+            installed.write_staged_slot(&mut disk, &owner, &next.image_bytes, [0; 32]),
+            Err(VerifyError::InstalledSelectionMismatch)
+        );
+        assert_eq!(disk, before);
+        next.image_bytes[source.end - 1] = 0x77;
+        assert_eq!(
+            installed.write_staged_slot(&mut disk, &owner, &next.image_bytes, pin),
+            Ok(target)
+        );
+        assert_eq!(disk[dest.end - 1], 0);
+        assert_eq!(disk[..dest.start], before[..dest.start]);
+        assert_eq!(disk[dest.end..], before[dest.end..]);
+        assert_eq!(
+            installed.verify_committed(&disk, &owner).unwrap().0,
+            target.other()
+        );
+        owner
+            .arm_trial(counter, 1, Default::default(), None, 12)
+            .unwrap();
+        let BootResult::LaunchedTrial { boot_id, slot, .. } =
+            owner.loader_select_and_boot(100, false).unwrap()
+        else {
+            panic!("expected trial debit");
+        };
+        assert_eq!(slot, target);
+        disk[cold.clone()].copy_from_slice(&owner.cold_partition);
+        let read = |bytes: &[u8], selected: CommittedSelection| {
+            selected
+                .verify(
+                    &bytes[cold.clone()],
+                    &TEST_JOURNAL_KEY,
+                    [&bytes[slots[0].clone()], &bytes[slots[1].clone()]],
+                )
+                .map(|s| {
+                    (
+                        s.slot,
+                        sha256(s.kernel),
+                        sha256(s.bootfs),
+                        sha256(s.sidecar),
+                    )
+                })
+        };
+        assert_eq!(
+            installed.verify_committed(&disk, &owner),
+            Err(VerifyError::NonIdleJournal)
+        );
+        assert_eq!(read(&disk, selection(&owner, pin)), Err("journal_not_idle"));
+        let health = WarmHealthDeclaration::create(
+            &owner.warm_key,
+            counter,
+            boot_id,
+            target,
+            next.payload_sha256,
+            50,
+        );
+        owner.submit_health_declaration(health, None).unwrap();
+        let selected = selection(&owner, pin);
+        assert!(matches!(
+            installed.verify_committed(&disk, &owner),
+            Err(VerifyError::InstalledJournal(_))
+        ));
+        assert!(read(&disk, selected).is_err());
+        disk[cold.clone()].copy_from_slice(&owner.cold_partition);
+        let (slot, verified) = installed.verify_committed(&disk, &owner).unwrap();
+        assert_eq!(slot, target);
+        assert_eq!(verified.payload_sha256, next.payload_sha256);
+        assert_eq!(disk[witness.clone()], genesis);
+        assert_eq!(
+            read(&disk, selected),
+            Ok((
+                target as u8,
+                verified.sidecar.kernel_sha256,
+                verified.sidecar.bootfs_sha256,
+                next.sidecar_sha256,
+            ))
+        );
+        // The standalone verifier must still bind a distribution's own genesis.
+        assert!(matches!(
+            verify_candidate_slot(&disk, target, arch, None, &[initial.public_key], 1),
+            Err(VerifyError::WitnessGenesisInvalid(_))
+        ));
+        let mut changed = disk.clone();
+        changed[witness.start + 16] ^= 1;
+        assert!(matches!(
+            installed.verify_committed(&changed, &owner),
+            Err(VerifyError::WitnessGenesisInvalid(_))
+        ));
+        // A different signed envelope can have the same kernel and bootfs.
+        spec.slot_generation += 1;
+        let substitute = build_guest_image(&spec).unwrap();
+        assert_eq!(substitute.payload_sha256, next.payload_sha256);
+        let mut changed = disk.clone();
+        changed[dest.clone()].copy_from_slice(&substitute.image_bytes[source]);
+        assert_eq!(
+            installed.verify_committed(&changed, &owner),
+            Err(VerifyError::InstalledSelectionMismatch)
+        );
+        assert_eq!(read(&changed, selected), Err("slot_selection"));
+        for (offset, reason) in [
+            (304, "slot_signature"),
+            (DEFAULT_PAYLOAD_OFFSET as usize, "slot_digest"),
+            (DEFAULT_SIDECAR_OFFSET as usize, "slot_digest"),
+        ] {
+            let mut damaged = disk.clone();
+            damaged[dest.start + offset] ^= 1;
+            assert!(installed.verify_committed(&damaged, &owner).is_err());
+            assert_eq!(read(&damaged, selected), Err(reason));
+        }
+        if counter == 3 {
+            let auth = FloorTransitionAuth::create_signed(
+                47,
+                "lab",
+                2,
+                3,
+                &manifest,
+                None,
+                FallbackPolicy::AllowLoss,
+                20,
+                &[6; 32],
+            );
+            owner.initiate_floor_raise(auth, 15).unwrap();
+            assert_eq!(
+                installed.verify_committed(&disk, &owner),
+                Err(VerifyError::InstalledUpdate(
+                    UpdateError::FloorPendingBlocksOperation
+                ))
+            );
+            assert_eq!(read(&disk, selection(&owner, pin)), Err("floor_pending"));
+            assert_eq!(
+                owner.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
+                Ok(true)
+            );
+            disk[cold.clone()].copy_from_slice(&owner.cold_partition);
+            owner
+                .register_recovery_reader(RecoveryReader {
+                    reader_id: "rescue".into(),
+                    formats: FormatTable::dual_reader_v1_v2(2),
+                    pinned_on_recovery_medium: true,
+                })
+                .unwrap();
+            let intent = owner.prepare_irreversible_migration(2).unwrap();
+            assert_eq!(owner.publish_irreversible_migration(intent), Ok(2));
+            assert_eq!(installed.verify_committed(&disk, &owner).unwrap().0, target);
+            assert_eq!(read(&disk, selection(&owner, pin)).unwrap().0, 2);
+        }
+    }
+}
+
 fn check_initial_journal(arch: Arch) {
     let mut spec = sample_spec(arch, 0x11);
     // A rebuilt slot can start a fresh journal at generation one.
@@ -986,6 +1201,9 @@ fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
 
 #[test]
 fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        check_installed_recovery(arch);
+    }
     check_trial_history();
     check_debit_recovery();
     check_recovered_health();
@@ -1451,7 +1669,9 @@ fn check_recovered_health() {
     );
     let selected = engine.cold_selector();
     let mut conflict = engine.clone();
-    conflict.append_witness_record(1, "StateChange.TrialCommit", 43, second, sha256(b"B"));
+    conflict
+        .append_witness_record(1, 1, "StateChange.TrialCommit", 43, second, sha256(b"B"))
+        .unwrap();
     assert_eq!(
         conflict.loader_select_and_boot(300, false),
         Err(UpdateError::CommitWitnessMismatch)
@@ -1459,7 +1679,9 @@ fn check_recovered_health() {
     assert_eq!(conflict.cold_selector(), selected);
     assert_eq!(conflict.next_boot_id, engine.next_boot_id);
     // Lost append acknowledgement. Finding the same record is sufficient.
-    engine.append_witness_record(1, "StateChange.TrialCommit", 42, second, sha256(b"B"));
+    engine
+        .append_witness_record(1, 1, "StateChange.TrialCommit", 42, second, sha256(b"B"))
+        .unwrap();
     let count = engine.witness_records.len();
     let mut damaged = engine.clone();
     damaged.witness_records.last_mut().unwrap().record_hash[0] ^= 1;

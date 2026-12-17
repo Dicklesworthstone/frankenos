@@ -465,7 +465,7 @@ pub struct SlotRecord {
 }
 
 impl SlotRecord {
-    fn verify(&self, root: &[u8; 32]) -> Result<(), UpdateError> {
+    pub(crate) fn verify(&self, root: &[u8; 32]) -> Result<(), UpdateError> {
         if !self.manifest.verify_signature(root) {
             return Err(UpdateError::InvalidManifestSignature);
         }
@@ -486,11 +486,53 @@ pub struct RecoveryReader {
     pub pinned_on_recovery_medium: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigrationIntent {
+    pub floor_auth_id: u64,
+    pub target_format_ver: u16,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MigrationFence {
-    pub write_generation: u64,
-    pub active_write_format_ver: u16,
-    pub recovery_readers: BTreeMap<String, RecoveryReader>,
+struct MigrationFence {
+    write_generation: u64,
+    oldest: FormatTable,
+    active: FormatTable,
+    recovery_readers: BTreeMap<String, RecoveryReader>,
+    finalized_floor: Option<FloorTransitionAuth>,
+    pending: Option<MigrationIntent>,
+    published: Option<MigrationIntent>,
+}
+
+impl MigrationFence {
+    // Read ranges are contiguous and both writer versions only increase.
+    // Checking both endpoints covers intermediate versions still in the log.
+    fn readable_by(&self, formats: &FormatTable) -> bool {
+        formats.can_read_written_by(&self.oldest) && formats.can_read_written_by(&self.active)
+    }
+
+    fn check_reader(
+        &self,
+        target: &FormatTable,
+        excluding: Option<&str>,
+        replacement: Option<&RecoveryReader>,
+    ) -> Result<(), UpdateError> {
+        let mut readers = self
+            .recovery_readers
+            .values()
+            .filter(|r| Some(r.reader_id.as_str()) != excluding)
+            .chain(replacement);
+        if !readers.any(|r| {
+            r.pinned_on_recovery_medium
+                && self.readable_by(&r.formats)
+                && r.formats.can_read_written_by(target)
+        }) {
+            return Err(UpdateError::MissingCompatibleRecoveryReader {
+                required_old_ver: self.oldest.witness_write_ver,
+                target_new_ver: target.witness_write_ver,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -572,6 +614,10 @@ pub enum UpdateError {
     HealthDeadlineMissed { declared_at: u64, deadline: u64 },
     GrantAlreadySpent(String),
     MigrationForbiddenDuringTrial,
+    MigrationRequiresFinalizedFloor,
+    MigrationPending,
+    MigrationIntentMismatch,
+    WriterGenerationExhausted,
     MissingCompatibleRecoveryReader { required_old_ver: u16, target_new_ver: u16 },
     StaleWriterGenerationFenced { writer_gen: u64, active_gen: u64 },
     TrialLogUndecodableByCommitted { seq: u64, format_ver: u16 },
@@ -626,7 +672,7 @@ pub struct UpdateEngine {
     // The sector records the last rollback only. The simulated owner keeps
     // earlier failures so reconstruction cannot silently re-admit them.
     failed_trials: BTreeMap<[u8; 32], u64>,
-    pub migration_fence: MigrationFence,
+    migration_fence: MigrationFence,
     pub pending_security_floor_auth: Option<FloorTransitionAuth>,
 }
 
@@ -680,7 +726,10 @@ impl UpdateEngine {
             },
         );
 
-        let write_ver = initial_manifest.formats.witness_write_ver;
+        let active = initial_manifest.formats.clone();
+        if !active.can_read_written_by(&active) {
+            return Err(UpdateError::IncompatibleFormatTable);
+        }
         Ok(Self {
             host_id: host_id.to_string(),
             root_pubkey,
@@ -721,8 +770,12 @@ impl UpdateEngine {
             failed_trials: BTreeMap::new(),
             migration_fence: MigrationFence {
                 write_generation: 1,
-                active_write_format_ver: write_ver,
+                oldest: active.clone(),
+                active,
                 recovery_readers: readers,
+                finalized_floor: None,
+                pending: None,
+                published: None,
             },
             pending_security_floor_auth: None,
         })
@@ -763,6 +816,7 @@ impl UpdateEngine {
             || alt.status != expected
             || !ct_eq(&alt.admitted_manifest_digest, &manifest_digest)
             || alt.manifest.rollback_counter < auth.target_floor
+            || !self.migration_fence.readable_by(&alt.manifest.formats)
             || !alt
                 .manifest
                 .formats
@@ -888,17 +942,29 @@ impl UpdateEngine {
         (sha256(&self.esp_a), sha256(&self.esp_b))
     }
 
+    pub fn writer_generation(&self) -> u64 {
+        self.migration_fence.write_generation
+    }
+
     pub fn append_witness_record(
         &mut self,
+        writer_gen: u64,
         format_version: u16,
         kind: &str,
         trial_id: u64,
         boot_id: u64,
         payload_digest: [u8; 32],
-    ) -> WarmWitnessRecord {
+    ) -> Result<WarmWitnessRecord, UpdateError> {
+        if self.floor_pending.is_some() {
+            return Err(UpdateError::FloorPendingBlocksOperation);
+        }
+        self.check_writer_generation(writer_gen)?;
+        if format_version != self.migration_fence.active.witness_write_ver {
+            return Err(UpdateError::IncompatibleFormatTable);
+        }
         let rec = self.next_witness_record(format_version, kind, trial_id, boot_id, payload_digest);
         self.witness_records.push(rec.clone());
-        rec
+        Ok(rec)
     }
 
     fn next_witness_record(
@@ -950,6 +1016,9 @@ impl UpdateEngine {
         if self.floor_pending.is_some() {
             return Err(UpdateError::FloorPendingBlocksOperation);
         }
+        if self.migration_fence.pending.is_some() {
+            return Err(UpdateError::MigrationPending);
+        }
         channel_index.verify(&self.root_pubkey, now_secs)?;
         if channel_index.latest_manifest_digest != manifest.manifest_digest() {
             return Err(UpdateError::ChannelManifestDigestMismatch);
@@ -972,7 +1041,12 @@ impl UpdateEngine {
             });
         }
         let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
-        if !manifest.formats.can_read_written_by(&committed.manifest.formats) {
+        if !self.migration_fence.readable_by(&manifest.formats)
+            || !manifest.formats.can_read_written_by(&manifest.formats)
+            || !manifest
+                .formats
+                .can_read_written_by(&committed.manifest.formats)
+        {
             return Err(UpdateError::IncompatibleFormatTable);
         }
         let total_chunks = chunk_count.clamp(1, payload.len());
@@ -1036,6 +1110,9 @@ impl UpdateEngine {
         if self.floor_pending.is_some() {
             return Err(UpdateError::FloorPendingBlocksOperation);
         }
+        if self.migration_fence.pending.is_some() {
+            return Err(UpdateError::MigrationPending);
+        }
         let mut cold = self.recover_cold()?;
         let target_slot = cold.committed_slot.other();
         let staged = self.slot(target_slot).ok_or(UpdateError::NotStaged)?;
@@ -1051,10 +1128,11 @@ impl UpdateEngine {
             return Err(UpdateError::TrialMatchesCommittedPayload);
         }
         // During trial, writes must remain readable by the prior committed image.
-        if !committed
-            .manifest
-            .formats
-            .can_read_written_by(&staged.manifest.formats)
+        if !self.migration_fence.readable_by(&staged.manifest.formats)
+            || !committed
+                .manifest
+                .formats
+                .can_read_written_by(&staged.manifest.formats)
         {
             return Err(UpdateError::IncompatibleFormatTable);
         }
@@ -1181,12 +1259,13 @@ impl UpdateEngine {
                 }
                 self.pending_security_floor_auth = None;
                 self.append_witness_record(
-                    self.migration_fence.active_write_format_ver,
+                    self.writer_generation(),
+                    self.migration_fence.active.witness_write_ver,
                     "StateChange.TrialRollback",
                     excluded_trial_id,
                     boot_id,
                     cold.committed_digest,
-                );
+                )?;
                 BootResult::RolledBackToCommitted {
                     slot,
                     excluded_trial_id,
@@ -1211,7 +1290,7 @@ impl UpdateEngine {
         Ok(result)
     }
 
-    fn verify_slot_bootable(
+    pub(crate) fn verify_slot_bootable(
         &self,
         slot: SlotId,
         cold: &ColdUpdateJournal,
@@ -1234,6 +1313,9 @@ impl UpdateEngine {
         };
         if rec.slot != slot || !selected {
             return Err(UpdateError::SlotSelectionMismatch);
+        }
+        if !self.migration_fence.readable_by(&rec.manifest.formats) {
+            return Err(UpdateError::IncompatibleFormatTable);
         }
         let effective_floor = cold.anti_rollback_floor.max(self.nv_floor.read());
         if rec.manifest.rollback_counter < effective_floor {
@@ -1267,6 +1349,8 @@ impl UpdateEngine {
             });
         }
         let candidate = self.verify_slot_bootable(cold.candidate_slot, cold)?;
+        let committed = self.verify_slot_bootable(cold.committed_slot, cold)?;
+        self.check_witness_formats(&committed.manifest.formats)?;
         self.check_trial_decision(
             candidate,
             cold.trial_id,
@@ -1285,10 +1369,11 @@ impl UpdateEngine {
             cold.next_generation()?;
         }
         self.publish_cold(cold)?;
+        self.migration_fence.finalized_floor = None;
         self.pending_warm_health = None;
         self.credited_boots.insert(decl.boot_id, decl.mac);
         let record = self.next_witness_record(
-            self.migration_fence.active_write_format_ver,
+            self.migration_fence.active.witness_write_ver,
             "StateChange.TrialCommit",
             decl.trial_id,
             decl.boot_id,
@@ -1430,6 +1515,9 @@ impl UpdateEngine {
         if self.floor_pending.is_some() {
             return Err(UpdateError::FloorPendingBlocksOperation);
         }
+        if self.migration_fence.pending.is_some() {
+            return Err(UpdateError::MigrationPending);
+        }
         let cold = self.recover_cold()?;
         if cold.state != JournalState::Idle {
             return Err(UpdateError::Journal(JournalError::TrialAlreadyActive(
@@ -1529,12 +1617,14 @@ impl UpdateEngine {
             }
             self.floor_pending = None;
             self.append_witness_record(
-                self.migration_fence.active_write_format_ver,
+                self.writer_generation(),
+                self.migration_fence.active.witness_write_ver,
                 "StateChange.FloorAdvanced",
                 auth.auth_id,
                 self.active_boot_id.unwrap_or(0),
                 auth.release_digest,
-            );
+            )?;
+            self.migration_fence.finalized_floor = Some(fence.authorization);
             return Ok(true);
         }
         // observed < target_floor: increment once; if reply is dropped, caller
@@ -1559,26 +1649,33 @@ impl UpdateEngine {
     }
 
     /// §21.3 / `fos-sulbf`: Register or withdraw a pinned recovery reader.
-    pub fn register_recovery_reader(&mut self, reader: RecoveryReader) {
+    pub fn register_recovery_reader(&mut self, reader: RecoveryReader) -> Result<(), UpdateError> {
+        let fence = &self.migration_fence;
+        if fence.published.is_some() {
+            fence.check_reader(&fence.active, Some(&reader.reader_id), Some(&reader))?;
+        }
         self.migration_fence
             .recovery_readers
             .insert(reader.reader_id.clone(), reader);
+        Ok(())
     }
 
-    pub fn withdraw_recovery_reader(&mut self, reader_id: &str) -> bool {
-        self.migration_fence
+    pub fn withdraw_recovery_reader(&mut self, reader_id: &str) -> Result<bool, UpdateError> {
+        let fence = &self.migration_fence;
+        if fence.published.is_some() {
+            fence.check_reader(&fence.active, Some(reader_id), None)?;
+        }
+        Ok(self
+            .migration_fence
             .recovery_readers
             .remove(reader_id)
-            .is_some()
+            .is_some())
     }
 
-    /// §21.3 / `fos-sulbf`: Fence an irreversible post-commit format migration
-    /// behind Idle (post-commit) state and at least one pinned recovery reader
-    /// capable of reading BOTH old and new formats. Advances `write_generation`.
-    pub fn publish_irreversible_migration(
-        &mut self,
+    fn check_migration(
+        &self,
         target_format_ver: u16,
-    ) -> Result<u64, UpdateError> {
+    ) -> Result<(MigrationIntent, FormatTable, u64), UpdateError> {
         if self.floor_pending.is_some() {
             return Err(UpdateError::FloorPendingBlocksOperation);
         }
@@ -1586,25 +1683,98 @@ impl UpdateEngine {
         if cold.state != JournalState::Idle {
             return Err(UpdateError::MigrationForbiddenDuringTrial);
         }
-        let old_ver = self.migration_fence.active_write_format_ver;
-        let has_dual_reader = self.migration_fence.recovery_readers.values().any(|r| {
-            r.pinned_on_recovery_medium
-                && r.formats.witness_read_min <= old_ver
-                && r.formats.witness_read_max >= target_format_ver
-                && r.formats.fs_read_min <= old_ver
-                && r.formats.fs_read_max >= target_format_ver
-        });
-        if !has_dual_reader {
-            return Err(UpdateError::MissingCompatibleRecoveryReader {
-                required_old_ver: old_ver,
-                target_new_ver: target_format_ver,
-            });
+        let fence = &self.migration_fence;
+        let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
+        let target = FormatTable {
+            witness_write_ver: target_format_ver,
+            fs_write_ver: target_format_ver,
+            ..fence.active.clone()
+        };
+        if target_format_ver <= fence.active.witness_write_ver
+            || target_format_ver <= fence.active.fs_write_ver
+            || !committed.manifest.formats.can_read_written_by(&target)
+        {
+            return Err(UpdateError::IncompatibleFormatTable);
         }
-        self.reconcile_commit_witness(&cold)?;
-        self.migration_fence.write_generation =
-            self.migration_fence.write_generation.saturating_add(1);
-        self.migration_fence.active_write_format_ver = target_format_ver;
-        Ok(self.migration_fence.write_generation)
+        self.check_witness_formats(&committed.manifest.formats)?;
+        fence.check_reader(&target, None, None)?;
+        let other = cold.committed_slot.other();
+        if let Some(alt) = self.slot(other)
+            && alt.status == SlotStatus::Fallback
+            && (alt.slot != other
+                || alt.verify(&self.root_pubkey).is_err()
+                || !fence.readable_by(&alt.manifest.formats)
+                || !alt.manifest.formats.can_read_written_by(&target))
+        {
+            return Err(UpdateError::FallbackUnavailable);
+        }
+        let receipt = fence
+            .finalized_floor
+            .as_ref()
+            .filter(|auth| {
+                auth.matches_release(&committed.manifest)
+                    && auth.target_floor == cold.anti_rollback_floor
+                    && auth.target_floor == self.nv_floor.read()
+                    && self.consumed_floor_auths.contains(&auth.auth_id)
+            })
+            .ok_or(UpdateError::MigrationRequiresFinalizedFloor)?;
+        // Staging can replace the alternate after the floor is finalized.
+        // A decision to preserve it never authorizes losing it this way.
+        self.check_fallback(receipt, committed)?;
+        let next = fence
+            .write_generation
+            .checked_add(1)
+            .ok_or(UpdateError::WriterGenerationExhausted)?;
+        let intent = MigrationIntent {
+            floor_auth_id: receipt.auth_id,
+            target_format_ver,
+        };
+        Ok((intent, target, next))
+    }
+
+    /// Retain the exact decision across a simulated reset. The old writer
+    /// remains authoritative until publication rechecks all readers.
+    pub fn prepare_irreversible_migration(
+        &mut self,
+        target_format_ver: u16,
+    ) -> Result<MigrationIntent, UpdateError> {
+        if let Some(intent) = self.pending_migration() {
+            return if intent.target_format_ver == target_format_ver {
+                Ok(intent)
+            } else {
+                Err(UpdateError::MigrationPending)
+            };
+        }
+        let (intent, _, _) = self.check_migration(target_format_ver)?;
+        self.migration_fence.pending = Some(intent);
+        Ok(intent)
+    }
+
+    pub fn pending_migration(&self) -> Option<MigrationIntent> {
+        self.migration_fence.pending
+    }
+
+    pub fn publish_irreversible_migration(
+        &mut self,
+        intent: MigrationIntent,
+    ) -> Result<u64, UpdateError> {
+        if self.migration_fence.published == Some(intent) {
+            return Ok(self.writer_generation());
+        }
+        if self.pending_migration() != Some(intent) {
+            return Err(UpdateError::MigrationIntentMismatch);
+        }
+        let (verified, target, next) = self.check_migration(intent.target_format_ver)?;
+        if verified != intent {
+            return Err(UpdateError::MigrationIntentMismatch);
+        }
+        let fence = &mut self.migration_fence;
+        fence.active = target;
+        fence.write_generation = next;
+        fence.finalized_floor = None;
+        fence.pending = None;
+        fence.published = Some(intent);
+        Ok(next)
     }
 
     /// §21.3 / `fos-sulbf`: Any writer carrying a stale write generation is
@@ -1623,10 +1793,11 @@ impl UpdateEngine {
     /// the prior committed slot's decoders.
     pub fn verify_trial_log_decodable_by_committed(&self) -> Result<usize, UpdateError> {
         let cold = self.recover_cold()?;
-        let committed = self
-            .slot(cold.committed_slot)
-            .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
-        let f = &committed.manifest.formats;
+        let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
+        self.check_witness_formats(&committed.manifest.formats)
+    }
+
+    fn check_witness_formats(&self, f: &FormatTable) -> Result<usize, UpdateError> {
         for rec in &self.witness_records {
             if rec.format_version < f.witness_read_min || rec.format_version > f.witness_read_max {
                 return Err(UpdateError::TrialLogUndecodableByCommitted {
@@ -1680,7 +1851,9 @@ impl UpdateEngine {
             if rec.verify(&self.root_pubkey).is_err() {
                 continue;
             }
-            if rec.manifest.rollback_counter < required_floor {
+            if rec.manifest.rollback_counter < required_floor
+                || !self.migration_fence.readable_by(&rec.manifest.formats)
+            {
                 continue;
             }
             if self.retired_digests.contains(&rec.manifest.payload_digest)
@@ -2010,7 +2183,15 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             // §21.3 endurance: 10,000 Witness segment seals produce ZERO cold writes!
             let pubs_pre_witness = eng.cold_publications;
             for i in 0..10_000u64 {
-                eng.append_witness_record(1, "Witness.Seal", 10, new_boot_id, sha256(&i.to_le_bytes()));
+                eng.append_witness_record(
+                    1,
+                    1,
+                    "Witness.Seal",
+                    10,
+                    new_boot_id,
+                    sha256(&i.to_le_bytes()),
+                )
+                .map_err(|e| e.to_string())?;
             }
             if eng.cold_publications != pubs_pre_witness {
                 return Err("Witness segment seals triggered cold writes".into());
@@ -2514,14 +2695,15 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 return Err("expected trial launch".into());
             };
             // Trial writes v1 record readable by committed Slot A decoder!
-            eng.append_witness_record(1, "Trial.Check", 401, boot_id, man.payload_digest);
+            eng.append_witness_record(1, 1, "Trial.Check", 401, boot_id, man.payload_digest)
+                .map_err(|e| e.to_string())?;
             let decoded_count = eng
                 .verify_trial_log_decodable_by_committed()
                 .map_err(|e| e.to_string())?;
 
             // Cannot publish irreversible migration while still in Trial!
             if !matches!(
-                eng.publish_irreversible_migration(2),
+                eng.prepare_irreversible_migration(2),
                 Err(UpdateError::MigrationForbiddenDuringTrial)
             ) {
                 return Err("migration allowed during Trial".into());
@@ -2532,15 +2714,36 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             eng.submit_health_declaration(decl, None)
                 .map_err(|e| e.to_string())?;
 
-            // Register dual-generation reader, then WITHDRAW it -> migration MUST block!
-            eng.register_recovery_reader(RecoveryReader {
+            let reader = RecoveryReader {
                 reader_id: "dual-v1-v2".to_string(),
                 formats: FormatTable::dual_reader_v1_v2(2),
                 pinned_on_recovery_medium: true,
-            });
-            eng.withdraw_recovery_reader("dual-v1-v2");
+            };
+            eng.register_recovery_reader(reader.clone())
+                .map_err(|e| e.to_string())?;
+            if eng.prepare_irreversible_migration(2) != Err(UpdateError::FallbackUnavailable) {
+                return Err("migration would strand the v1 fallback".into());
+            }
+            let auth = FloorTransitionAuth::create_signed(
+                402,
+                "host-alpha",
+                1,
+                2,
+                &man,
+                None,
+                FallbackPolicy::AllowLoss,
+                2500,
+                &ADMIN_SEED,
+            );
+            eng.initiate_floor_raise(auth, 1500)
+                .map_err(|e| e.to_string())?;
+            if eng.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false) != Ok(true) {
+                return Err("could not retire the v1 fallback".into());
+            }
+            eng.withdraw_recovery_reader(&reader.reader_id)
+                .map_err(|e| e.to_string())?;
             if !matches!(
-                eng.publish_irreversible_migration(2),
+                eng.prepare_irreversible_migration(2),
                 Err(UpdateError::MissingCompatibleRecoveryReader {
                     required_old_ver: 1,
                     target_new_ver: 2
@@ -2549,30 +2752,74 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 return Err("migration allowed after withdrawing last compatible recovery reader".into());
             }
 
-            // Re-pin dual-generation reader -> migration publishes generation 2; stale gen-1 writer MUST be fenced!
-            eng.register_recovery_reader(RecoveryReader {
-                reader_id: "dual-v1-v2".to_string(),
-                formats: FormatTable::dual_reader_v1_v2(2),
-                pinned_on_recovery_medium: true,
-            });
-            let old_writer_gen = eng.migration_fence.write_generation;
-            let new_gen = eng
-                .publish_irreversible_migration(2)
+            eng.register_recovery_reader(reader.clone())
                 .map_err(|e| e.to_string())?;
-            if new_gen != 2
-                || !matches!(
-                    eng.check_writer_generation(old_writer_gen),
-                    Err(UpdateError::StaleWriterGenerationFenced {
-                        writer_gen: 1,
-                        active_gen: 2
-                    })
-                )
+            let old_writer_gen = eng.writer_generation();
+            let mut exhausted = eng.clone();
+            exhausted.migration_fence.write_generation = u64::MAX;
+            if exhausted.prepare_irreversible_migration(2)
+                != Err(UpdateError::WriterGenerationExhausted)
+                || exhausted.pending_migration().is_some()
+            {
+                return Err("writer generation saturated instead of refusing migration".into());
+            }
+            let intent = eng
+                .prepare_irreversible_migration(2)
+                .map_err(|e| e.to_string())?;
+            // Lose the reader between intent and publication. Recovery must
+            // still use the old generation and the original decision ID.
+            eng.withdraw_recovery_reader(&reader.reader_id)
+                .map_err(|e| e.to_string())?;
+            if !matches!(
+                eng.publish_irreversible_migration(intent),
+                Err(UpdateError::MissingCompatibleRecoveryReader { .. })
+            ) || eng.writer_generation() != old_writer_gen
+                || eng.pending_migration() != Some(intent)
+            {
+                return Err("reader disappeared across migration intent".into());
+            }
+            eng.register_recovery_reader(reader.clone())
+                .map_err(|e| e.to_string())?;
+            let new_gen = eng
+                .publish_irreversible_migration(intent)
+                .map_err(|e| e.to_string())?;
+            if new_gen != 2 || eng.publish_irreversible_migration(intent) != Ok(new_gen) {
+                return Err("lost migration reply advanced the generation twice".into());
+            }
+            if !matches!(
+                eng.withdraw_recovery_reader(&reader.reader_id),
+                Err(UpdateError::MissingCompatibleRecoveryReader { .. })
+            ) {
+                return Err("withdrew the last published recovery reader".into());
+            }
+            let count = eng.witness_records.len();
+            let stale = eng.append_witness_record(
+                old_writer_gen,
+                2,
+                "Stale",
+                401,
+                boot_id,
+                man.payload_digest,
+            );
+            if !matches!(
+                stale,
+                Err(UpdateError::StaleWriterGenerationFenced {
+                    writer_gen: 1,
+                    active_gen: 2
+                })
+            ) || eng.witness_records.len() != count
             {
                 return Err("stale writer crossed generation fence".into());
             }
 
-            // Spend a grant, stage a newer failed trial in Slot A, corrupt BOTH cold-journal segments,
-            // and verify authenticated recovery restores Slot B ONLY while keeping spent grant!
+            // An otherwise valid higher-counter v1 image cannot read live data.
+            let (old_idx, old_man, old_pay) = make_candidate_v2(5, false, FormatTable::v1(), "old");
+            if eng.stage_inactive_slot(&old_idx, old_man, &old_pay, 1500, 2, None)
+                != Err(UpdateError::IncompatibleFormatTable)
+            {
+                return Err("staged a release unable to read the migrated format".into());
+            }
+            // Keep a newer staged image in Slot A during authenticated recovery.
             eng.spend_single_use_grant("post-commit-grant-7")
                 .map_err(|e| e.to_string())?;
             let (idx_bad, man_bad, pay_bad) =
@@ -2594,6 +2841,12 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             if recovered != SlotId::SlotB {
                 return Err(format!("dual-corrupt recovery chose wrong slot {recovered:?}"));
             }
+            let resumed = eng
+                .append_witness_record(new_gen, 2, "Recovered", 401, boot_id, man.payload_digest)
+                .map_err(|e| e.to_string())?;
+            let decoded = eng
+                .verify_trial_log_decodable_by_committed()
+                .map_err(|e| e.to_string())?;
             if !matches!(
                 eng.spend_single_use_grant("post-commit-grant-7"),
                 Err(UpdateError::GrantAlreadySpent(_))
@@ -2602,7 +2855,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             }
 
             Ok(format!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-sulbf\",\"trial_records_decoded_by_committed\":{decoded_count},\"missing_reader_blocked\":true,\"stale_writer_fenced\":true,\"active_write_generation\":{new_gen},\"dual_corrupt_recovered_slot\":\"{}\",\"spent_grant_preserved\":true}}",
+                "{{\"status\":\"passed\",\"unit\":\"fos-sulbf\",\"trial_records_decoded_by_committed\":{decoded_count},\"missing_reader_blocked\":true,\"stale_writer_fenced\":true,\"active_write_generation\":{new_gen},\"floor_decision_id\":{},\"incompatible_fallback_refused\":true,\"reader_loss_at_publish_refused\":true,\"last_reader_pinned\":true,\"old_image_refused\":true,\"recovered_write_format\":{},\"decoded_after_recovery\":{decoded},\"dual_corrupt_recovered_slot\":\"{}\",\"spent_grant_preserved\":true}}",
+                intent.floor_auth_id,
+                resumed.format_version,
                 recovered.partition_name()
             ))
         }

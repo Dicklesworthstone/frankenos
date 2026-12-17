@@ -17,12 +17,16 @@ use std::process::ExitCode;
 
 use fos_image::bootfs::{MAX_INIT_BYTES, hex_encode};
 use fos_image::candidate::{
-    Arch, ImageBuildSpec, VerifyError, build_guest_image, verify_candidate_image,
+    Arch, ImageBuildSpec, Installation, VerifyError, build_guest_image, build_update,
+    verify_candidate_image,
 };
 use fos_image::ed25519_sign::public_key_from_seed;
 use fos_image::gpt::{LayoutError, default_partition_specs, validate_gpt_image, write_gpt_tables};
 use fos_image::installer::validate_disposable_target;
 use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, SlotId};
+use fos_image::update::{
+    BootResult, FormatTable, SignedChannelIndex, UpdateEngine, WarmHealthDeclaration,
+};
 use fos_kernel_crypto::sha256::sha256;
 
 const DEFAULT_CHANNEL_SEED: [u8; 32] = [
@@ -252,6 +256,102 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn check_installed_switch(arch: Arch, lock: [u8; 32]) -> Result<u64, String> {
+    let mut spec = default_spec(arch, lock, 0x10);
+    spec.format_table_sha256 = sha256(&FormatTable::v1().encode());
+    let (initial, manifest, payload) =
+        build_update(&spec, FormatTable::v1()).map_err(|e| e.to_string())?;
+    let mut owner = UpdateEngine::bootstrap(
+        "disposable",
+        initial.public_key,
+        public_key_from_seed(&[0x32; 32]),
+        spec.journal_key,
+        [0x33; 32],
+        manifest,
+        payload,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut disk = initial.image_bytes;
+    let mut installed = Installation::from_fresh(
+        &disk,
+        arch,
+        initial.layout_identity,
+        initial.envelope_sha256,
+        &owner,
+    )
+    .map_err(|e| e.to_string())?;
+    spec.version = "0.2.0".into();
+    spec.slot_generation = 17;
+    spec.rollback_counter = 2;
+    spec.constellation_lock_sha256 = sha256(b"updated-lock");
+    let (next, manifest, payload) =
+        build_update(&spec, FormatTable::v1()).map_err(|e| e.to_string())?;
+    let index = SignedChannelIndex::create_signed("stable", &manifest, 10, 20, &spec.signing_seed);
+    owner
+        .stage_inactive_slot(&index, manifest, &payload, 15, 3, None)
+        .map_err(|e| e.to_string())?;
+    let original = disk.clone();
+    let gpt = validate_gpt_image(&disk).map_err(|e| e.to_string())?;
+    let target = gpt.partition("SLOT-B").ok_or("missing slot B")?;
+    let end = target.byte_offset() + target.byte_len();
+    let staged = installed
+        .write_staged_slot(&mut disk, &owner, &next.image_bytes, next.envelope_sha256)
+        .map_err(|e| e.to_string())?;
+    if staged != SlotId::SlotB
+        || initial.payload_sha256 == next.payload_sha256
+        || original[..target.byte_offset()] != disk[..target.byte_offset()]
+        || original[end..] != disk[end..]
+    {
+        return Err("expected a distinct release written solely to slot B".into());
+    }
+    let cold = gpt
+        .partition("COLD-JOURNAL")
+        .ok_or("missing cold journal")?;
+    let range = cold.byte_offset()..cold.byte_offset() + cold.byte_len();
+    owner
+        .arm_trial(90, 1, Default::default(), None, 15)
+        .map_err(|e| e.to_string())?;
+    let BootResult::LaunchedTrial { boot_id, .. } = owner
+        .loader_select_and_boot(100, false)
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("missing trial launch".into());
+    };
+    // Snapshot the simulated journal in the disk at each recovery point.
+    disk[range.clone()].copy_from_slice(&owner.cold_partition);
+    if installed.verify_committed(&disk, &owner) != Err(VerifyError::NonIdleJournal) {
+        return Err("trial treated as committed".into());
+    }
+    let health = WarmHealthDeclaration::create(
+        &owner.warm_key,
+        90,
+        boot_id,
+        SlotId::SlotB,
+        next.payload_sha256,
+        50,
+    );
+    owner
+        .submit_health_declaration(health, None)
+        .map_err(|e| e.to_string())?;
+    if !matches!(
+        installed.verify_committed(&disk, &owner),
+        Err(VerifyError::InstalledJournal(_))
+    ) {
+        return Err("accepted stale on-disk journal after commit".into());
+    }
+    disk[range].copy_from_slice(&owner.cold_partition);
+    let (slot, active) = installed
+        .verify_committed(&disk, &owner)
+        .map_err(|e| e.to_string())?;
+    if slot != SlotId::SlotB
+        || active.slot_generation != 17
+        || active.payload_sha256 != next.payload_sha256
+    {
+        return Err("wrong committed release after recovery".into());
+    }
+    Ok(owner.cold_selector().0)
+}
+
 fn cmd_rel01(case_id: &str) -> Result<(), String> {
     let lock_sha = sha256(b"constellation.lock:rel01-fixture-v1");
     let pk = public_key_from_seed(&DEFAULT_CHANNEL_SEED);
@@ -452,8 +552,10 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
                 return Err("dual-segment journal loss did not refuse operational entry".into());
             }
 
+            let x86 = check_installed_switch(Arch::X86_64, lock_sha)?;
+            let arm = check_installed_switch(Arch::Aarch64, lock_sha)?;
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-m521\",\"case\":\"{case_id}\",\"layout_mismatch_refused\":true,\"invalid_k_refused\":true,\"single_segment_preserved_debit\":true,\"selected_debit_loss_refused\":true,\"dual_segment_loss_refused\":true,\"expected_layout\":\"{}\",\"candidate_layout\":\"{}\"}}",
+                "{{\"status\":\"passed\",\"unit\":\"fos-m521\",\"case\":\"{case_id}\",\"layout_mismatch_refused\":true,\"invalid_k_refused\":true,\"single_segment_preserved_debit\":true,\"selected_debit_loss_refused\":true,\"dual_segment_loss_refused\":true,\"installed_b_generations\":{{\"x86_64\":{x86},\"aarch64\":{arm}}},\"expected_layout\":\"{}\",\"candidate_layout\":\"{}\"}}",
                 hex_encode(&img_b.layout_identity),
                 hex_encode(&img_a.layout_identity),
             );

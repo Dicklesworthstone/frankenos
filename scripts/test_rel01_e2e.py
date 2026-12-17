@@ -311,8 +311,15 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
         if not (p.get("deterministic_rebuild") and p.get("offset_tamper_refused")):
             return f"missing fos-01nn invariants: {p}"
     elif unit == "fos-m521":
-        if not (p.get("layout_mismatch_refused") and p.get("invalid_k_refused") and p.get("single_segment_preserved_debit") and p.get("dual_segment_loss_refused")):
+        controls = ("layout_mismatch_refused", "invalid_k_refused", "single_segment_preserved_debit",
+                    "selected_debit_loss_refused", "dual_segment_loss_refused")
+        if any(p.get(field) is not True for field in controls):
             return f"missing fos-m521 invariants: {p}"
+        # Initial generation 1, arm 2, first debit 3, healthy commit 4.
+        generations = p.get("installed_b_generations")
+        if (generations != {"x86_64": 4, "aarch64": 4}
+                or any(type(v) is not int for v in generations.values())):
+            return "expected selected generation 4 after both installed slot B commits"
     elif unit == "fos-y6wn":
         if not (p.get("swapped_rejected") and p.get("image_bytes") == 524288
                 and p.get("journal_refusals") == 6 and p.get("init_refusals") == 6):

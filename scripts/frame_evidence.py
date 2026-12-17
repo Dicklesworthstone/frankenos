@@ -149,10 +149,10 @@ def observation(row, manifest, arch, step):
         raise ValueError("terminal stage")
 
 
-# fos-tk1b9: the aarch64 loader runs on EDK2's 128 KiB DXE stack, with a guard page below it. An
-# overrun hangs the guest before its loader line, so FRM.03 bounds the loader's own static worst
-# case below the PE entry point. The remaining 32 KiB is for the firmware services it calls and
-# the indirect calls (BLR) this bound does not follow.
+# fos-tk1b9, fos-i12zh: each loader runs on EDK2's 128 KiB DXE stack, with a guard page below it.
+# An overrun hangs the guest before its loader line, so FRM.02 and FRM.03 bound the loader's own
+# static worst case below the PE entry point. The remaining 32 KiB is for the firmware services
+# it calls and the indirect calls (BLR, CALL through a register) this bound does not follow.
 STACK_BUDGET = 96 * 1024
 
 
@@ -265,6 +265,356 @@ def stack_depth(efi):
     import sys
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(max(limit, 10 * len(ordered) + 1000))
+    try:
+        total = visit(entry, set())
+    finally:
+        sys.setrecursionlimit(limit)
+    chain, f = [], entry
+    while f is not None:
+        chain.append((f, frames[f]))
+        f = via[f]
+    return total, chain
+
+
+# One-byte opcodes, 64-bit mode.
+_X86_MODRM = frozenset(
+    [r + c for r in range(0, 0x40, 8) for c in range(4)]
+    + [0x63, 0x69, 0x6B, 0x80, 0x81, 0x83, *range(0x84, 0x90), 0xC0, 0xC1, 0xC6, 0xC7]
+    + [*range(0xD0, 0xD4), *range(0xD8, 0xE0), 0xF6, 0xF7, 0xFE, 0xFF]
+)
+_X86_IMM8 = frozenset(
+    [r + 4 for r in range(0, 0x40, 8)]
+    + [0x6A, 0x6B, *range(0x70, 0x80), 0x80, 0x83, 0xA8, *range(0xB0, 0xB8), 0xC0, 0xC1, 0xC6]
+    + [0xCD, *range(0xE0, 0xE8), 0xEB]
+)
+_X86_IMMZ = frozenset([r + 5 for r in range(0, 0x40, 8)] + [0x68, 0x69, 0x81, 0xA9, 0xC7])
+_X86_INVALID = frozenset(
+    [0x06, 0x07, 0x0E, 0x16, 0x17, 0x1E, 0x1F, 0x27, 0x2F, 0x37, 0x3F, 0x60, 0x61, 0x62, 0x82]
+    + [0x9A, 0xC4, 0xC5, 0xCE, 0xD4, 0xD5, 0xD6, 0xEA]
+)
+# Two-byte (0F xx) opcodes.
+_X86_0F_PLAIN = frozenset(
+    [0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0E, *range(0x30, 0x36), 0x37, 0x77]
+    + [0xA0, 0xA1, 0xA2, 0xA8, 0xA9, 0xAA, *range(0xC8, 0xD0)]
+)
+_X86_0F_IMM8 = frozenset([0x0F, *range(0x70, 0x74), 0xA4, 0xAC, 0xBA, 0xC2, 0xC4, 0xC5, 0xC6])
+_X86_0F_INVALID = frozenset([0x04, 0x0A, 0x0C, *range(0x24, 0x28), 0x36, 0x39, *range(0x3B, 0x40), 0xA6, 0xA7])
+_X86_PREFIXES = frozenset([0xF0, 0xF2, 0xF3, 0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65, 0x66, 0x67])
+
+
+class _X86Insn:
+    """One decoded instruction: its length, opcode (0x0Fxx for the two-byte map, 0x0F38xx and
+    0x0F3Axx for the three-byte maps), REX bits, ModRM fields, immediate and branch target."""
+
+    __slots__ = ("length", "op", "rex", "osize", "mod", "reg", "rm", "base", "disp", "imm", "target")
+
+
+def _x86_decode(code, at):
+    """Decode the x86_64 instruction at `at` in `code`. Raises ValueError for an encoding this
+    does not know (VEX, EVEX, an opcode invalid in 64-bit mode) or one cut short."""
+    i, osize, asize, rex = at, False, False, 0
+
+    def byte(k):
+        if k >= len(code):
+            raise ValueError(f"instruction at {at:#x} cut short")
+        return code[k]
+
+    while byte(i) in _X86_PREFIXES:
+        osize |= code[i] == 0x66
+        asize |= code[i] == 0x67
+        i += 1
+    if byte(i) & 0xF0 == 0x40:
+        rex = code[i]
+        i += 1
+    op = byte(i)
+    i += 1
+    modrm, imm = False, 0
+    if op == 0x0F:
+        op2 = byte(i)
+        i += 1
+        if op2 in (0x38, 0x3A):
+            op = (0x0F00 | op2) << 8 | byte(i)
+            i += 1
+            modrm, imm = True, 1 if op2 == 0x3A else 0
+        elif op2 in _X86_0F_INVALID:
+            raise ValueError(f"unknown opcode 0f {op2:02x} at {at:#x}")
+        else:
+            op = 0x0F00 | op2
+            if 0x80 <= op2 <= 0x8F:
+                imm = 4
+            elif op2 not in _X86_0F_PLAIN:
+                modrm, imm = True, 1 if op2 in _X86_0F_IMM8 else 0
+    elif op in _X86_INVALID:
+        raise ValueError(f"unknown opcode {op:02x} at {at:#x}")
+    else:
+        modrm = op in _X86_MODRM
+        if op in _X86_IMM8:
+            imm = 1
+        elif op in _X86_IMMZ:
+            imm = 2 if osize and not rex & 8 else 4
+        elif op in (0xE8, 0xE9):
+            if osize:
+                raise ValueError(f"16-bit branch at {at:#x}")
+            imm = 4
+        elif 0xB8 <= op <= 0xBF:
+            imm = 8 if rex & 8 else 2 if osize else 4
+        elif op in (0xC2, 0xCA):
+            imm = 2
+        elif op == 0xC8:
+            imm = 3
+        elif 0xA0 <= op <= 0xA3:
+            imm = 4 if asize else 8
+    insn = _X86Insn()
+    insn.mod = insn.reg = insn.rm = insn.base = None
+    insn.disp = 0
+    if modrm:
+        m = byte(i)
+        i += 1
+        insn.mod, insn.reg, insn.rm = m >> 6, (m >> 3) & 7, m & 7
+        if insn.mod != 3:
+            base, width = insn.rm | (rex & 1) << 3, 1 if insn.mod == 1 else 4 if insn.mod == 2 else 0
+            if insn.rm == 4:
+                sib = byte(i)
+                i += 1
+                base = sib & 7 | (rex & 1) << 3 if (sib >> 3) & 7 | (rex & 2) << 2 == 4 else None
+                if insn.mod == 0 and sib & 7 == 5:
+                    base, width = None, 4
+            elif insn.mod == 0 and insn.rm == 5:
+                base, width = None, 4  # RIP-relative
+            raw = bytes(byte(k) for k in range(i, i + width))
+            insn.base, insn.disp = base, int.from_bytes(raw, "little", signed=True)
+            i += width
+        if op in (0xF6, 0xF7) and insn.reg in (0, 1):
+            imm = 1 if op == 0xF6 else 2 if osize and not rex & 8 else 4
+    raw = bytes(byte(k) for k in range(i, i + imm))
+    i += imm
+    if i - at > 15:
+        raise ValueError(f"instruction at {at:#x} longer than 15 bytes")
+    insn.length, insn.op, insn.rex, insn.osize = i - at, op, rex, osize
+    insn.imm = int.from_bytes(raw, "little", signed=True) if imm in (1, 2, 4, 8) else 0
+    rel = op in (0xE8, 0xE9, 0xEB) or 0x70 <= op <= 0x7F or 0xE0 <= op <= 0xE3 or 0x0F80 <= op <= 0x0F8F
+    insn.target = i + insn.imm if rel else None
+    return insn
+
+
+def _x86_is_jmp(n):
+    return n.op in (0xE9, 0xEB) or (n.op == 0xFF and n.reg in (4, 5))
+
+
+def _x86_ends_block(n):
+    """RET, IRET, JMP or UD2: the next instruction is reached only by a branch."""
+    return n.op in (0xC2, 0xC3, 0xCA, 0xCB, 0xCF, 0x0F0B) or _x86_is_jmp(n)
+
+
+_X86_SP, _X86_BP = 4, 5
+_X86_ALU_NO_WRITE = frozenset([0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D])
+
+
+def _x86_writes(n):
+    """The general-purpose registers (0-15) an instruction writes, apart from RSP by a push, pop,
+    call or return."""
+    b, r = (n.rex & 1) << 3, (n.rex & 4) << 1
+    rm = n.rm | b if n.mod == 3 else None
+    reg = n.reg | r if n.reg is not None else None
+    op = n.op
+    if op < 0x40 and op not in _X86_ALU_NO_WRITE:
+        out = {rm} if op & 7 in (0, 1) else {reg} if op & 7 in (2, 3) else {0}
+    elif op in (0x88, 0x89, 0x8F, 0xC0, 0xC1, *range(0xD0, 0xD4)) or (op in (0xC6, 0xC7) and n.reg == 0):
+        out = {rm}
+    elif op in (0x8A, 0x8B, 0x8D, 0x63, 0x69, 0x6B):
+        out = {reg}
+    elif op in (0x86, 0x87, 0x0FC0, 0x0FC1):
+        out = {rm, reg}
+    elif op in (0x80, 0x81, 0x83):
+        out = set() if n.reg == 7 else {rm}
+    elif op in (0xF6, 0xF7):
+        out = {rm} if n.reg in (2, 3) else {0, 2} if n.reg >= 4 else set()
+    elif op in (0xFE, 0xFF):
+        out = {rm} if n.reg in (0, 1) else set()
+    elif 0x58 <= op <= 0x5F:
+        out = {op - 0x58 | b}
+    elif 0x91 <= op <= 0x97:
+        out = {0, op - 0x90 | b}
+    elif 0xB0 <= op <= 0xBF:
+        out = {op & 7 | b}
+    elif op in (0x98, 0x99, 0x0F31, 0x0F32):
+        out = {0, 2}
+    elif op in (0x9F, 0xA0, 0xA1, 0xAC, 0xAD, 0xD7, 0xE4, 0xE5, 0xEC, 0xED):
+        out = {0}
+    elif op in (*range(0xA4, 0xA8), *range(0xAA, 0xB0), *range(0x6C, 0x70)):
+        out = {1, 6, 7}  # string instructions: RSI, RDI and, repeated, RCX
+    elif op == 0xC8 or op == 0xC9:
+        out = {_X86_SP, _X86_BP}  # ENTER, LEAVE
+    elif op == 0x0FA2:
+        out = {0, 1, 2, 3}
+    elif op == 0x0F05:
+        out = {1, 11}
+    elif 0x0F40 <= op <= 0x0F4F or op in (0x0FAF, 0x0FB6, 0x0FB7, 0x0FBE, 0x0FBF, 0x0FBC, 0x0FBD, 0x0FB8, 0x0F02, 0x0F03):
+        out = {reg}
+    elif 0x0F90 <= op <= 0x0F9F or op in (0x0FA4, 0x0FA5, 0x0FAC, 0x0FAD, 0x0FAB, 0x0FB3, 0x0FBB, 0x0F20, 0x0F21):
+        out = {rm}
+    elif op == 0x0FBA:
+        out = {rm} if n.reg >= 5 else set()
+    elif op in (0x0FB0, 0x0FB1):
+        out = {rm, 0}
+    elif op == 0x0FC7:
+        out = {rm} if n.reg in (6, 7) else {0, 2}
+    elif 0x0FC8 <= op <= 0x0FCF:
+        out = {op & 7 | b}
+    else:
+        out = set()
+    out.discard(None)
+    return out
+
+
+def _x86_frame(insns):
+    """The most a function's own code moves RSP below its entry value, return address included,
+    and the first write to RSP this cannot bound (or None). `insns` is its (pc, Insn) list in
+    address order. Blocks are followed in that order; the block after a RET, JMP or UD2 starts
+    from the deepest point so far, since only a branch from the body reaches it."""
+    cur = peak = 8
+    bp = body_bp = None  # how far below the entry RSP RBP points, while known
+    for k, (pc, n) in enumerate(insns):
+        nxt = insns[k + 1][1] if k + 1 < len(insns) else None
+        prev = insns[k - 1][1] if k > 0 else None
+        wide = n.rex & 8 and not n.rex & 1
+        sp_rm = n.mod == 3 and n.rm == _X86_SP and wide
+        writes = _x86_writes(n)
+        if 0x50 <= n.op <= 0x57 or n.op in (0x68, 0x6A, 0x9C, 0x0FA0, 0x0FA8) or (n.op == 0xFF and n.reg == 6):
+            cur += 8
+        elif (0x58 <= n.op <= 0x5F and n.op - 0x58 | (n.rex & 1) << 3 != _X86_SP) or n.op in (0x9D, 0x0FA1, 0x0FA9) or (n.op == 0x8F and n.reg == 0):
+            cur -= 8
+            if _X86_BP in writes:
+                bp = None
+        elif n.op in (0x81, 0x83) and sp_rm and n.reg == 5:
+            cur += n.imm  # SUB RSP, imm
+        elif n.op in (0x81, 0x83) and sp_rm and n.reg == 0:
+            cur -= n.imm  # ADD RSP, imm
+        elif n.op in (0x81, 0x83) and sp_rm and n.reg == 4 and n.imm < 0 and -n.imm & (-n.imm - 1) == 0:
+            cur += -n.imm - 8  # AND RSP, -align: at most align - 8 lower
+        elif n.mod == 3 and wide and n.rex & 4 == 0 and ((n.op == 0x29 and n.reg == 0 and n.rm == _X86_SP) or (n.op == 0x2B and n.reg == _X86_SP and n.rm == 0)) and (
+            prev is not None and prev.op == 0xE8 and k >= 2 and insns[k - 2][1].op == 0xB8 and not insns[k - 2][1].rex & 9
+        ):
+            cur += insns[k - 2][1].imm & 0xFFFFFFFF  # MOV EAX, n; CALL __chkstk; SUB RSP, RAX
+        elif n.op == 0x8D and n.reg == _X86_SP and n.rex & 0xC == 8 and n.base == _X86_SP:
+            cur -= n.disp  # LEA RSP, [RSP + d]
+        elif n.op == 0x8D and n.reg == _X86_SP and n.rex & 0xC == 8 and n.base == _X86_BP and bp is not None:
+            cur = bp - n.disp  # LEA RSP, [RBP + d]
+        elif n.mod == 3 and wide and n.rex & 4 == 0 and ((n.op == 0x89 and n.reg == _X86_BP and n.rm == _X86_SP) or (n.op == 0x8B and n.reg == _X86_SP and n.rm == _X86_BP)) and bp is not None:
+            cur = bp  # MOV RSP, RBP
+        elif n.op == 0xC9 and bp is not None:
+            cur, bp = bp - 8, None  # LEAVE
+        elif _X86_SP in writes or n.op in (0xC8, 0xC9):
+            return peak, pc
+        elif n.op == 0x8D and n.reg == _X86_BP and n.rex & 0xC == 8 and n.base == _X86_SP:
+            bp = body_bp = cur - n.disp  # LEA RBP, [RSP + d]
+        elif n.mod == 3 and wide and n.rex & 4 == 0 and ((n.op == 0x89 and n.reg == _X86_SP and n.rm == _X86_BP) or (n.op == 0x8B and n.reg == _X86_BP and n.rm == _X86_SP)):
+            bp = body_bp = cur  # MOV RBP, RSP
+        elif _X86_BP in writes:
+            bp = None
+        peak = max(peak, cur)
+        if _x86_ends_block(n):
+            cur, bp = peak, body_bp
+    return peak, None
+
+
+def stack_depth_x86(efi):
+    """The worst-case static stack depth in bytes below an x86_64 PE32+ image's entry point, and
+    the chain of (function RVA, frame bytes) that reaches it.
+
+    Functions are the entry and, from there, every direct CALL target and every JMP or Jcc target
+    outside the branching function (a tail call, counted as a call). A function runs from its
+    first byte to the next function or the first INT3 between instructions, which the linker puts
+    between functions; code that runs on into the next function calls it. A frame is the most its
+    own code moves RSP (see `_x86_frame`). Raises ValueError for anything this cannot bound: another
+    image, an encoding it does not know in reachable code, recursion, or a write to RSP that is
+    not a push, a pop, an immediate adjustment, the __chkstk sequence or a frame-pointer restore."""
+    def get(at, fmt):
+        try:
+            return struct.unpack_from("<" + fmt, efi, at)[0]
+        except struct.error:
+            raise ValueError("truncated PE image") from None
+
+    pe = get(0x3C, "I")
+    if efi[pe:pe + 4] != b"PE\0\0" or get(pe + 4, "H") != 0x8664 or get(pe + 24, "H") != 0x20B:
+        raise ValueError("not an x86_64 PE32+ image")
+    opt, entry, sections = pe + 24, get(pe + 40, "I"), []
+    for i in range(get(pe + 6, "H")):
+        sh = opt + get(pe + 20, "H") + 40 * i
+        if get(sh + 36, "I") & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+            rva, raw, size = get(sh + 12, "I"), get(sh + 20, "I"), min(get(sh + 8, "I"), get(sh + 16, "I"))
+            if raw + size > len(efi):
+                raise ValueError("truncated PE image")
+            sections.append((rva, efi[raw:raw + size]))
+
+    def section(rva):
+        for base, code in sections:
+            if base <= rva < base + len(code):
+                return base, code
+        raise ValueError(f"code at {rva:#x} outside the image's code")
+
+    section(entry)
+    cache = {}
+
+    def scan(start, end):
+        """Decode one function: its frame, the first unbounded RSP write, its direct calls and
+        branches out, and whether it runs on into `end`."""
+        if (start, end) not in cache:
+            base, code = section(start)
+            end = min(end, base + len(code))
+            pc, insns, out = start, [], set()
+            while pc < end and code[pc - base] != 0xCC:
+                n = _x86_decode(code, pc - base)
+                if pc + n.length > end:
+                    raise ValueError(f"instruction at {pc:#x} runs into the function at {end:#x}")
+                insns.append((pc, n))
+                target = n.target + base if n.target is not None else None
+                probe = n.op == 0xE8 and pc + n.length < end and code[pc + n.length - base:pc + n.length - base + 3] in (b"\x48\x29\xc4", b"\x48\x2b\xe0")
+                if target is not None and (not probe if n.op == 0xE8 else not start <= target < end):
+                    out.add(target)
+                pc += n.length
+            through = pc >= end and bool(insns) and not _x86_ends_block(insns[-1][1])
+            cache[start, end] = (*_x86_frame(insns), out, through)
+        return cache[start, end]
+
+    def bounds(starts):
+        ordered = sorted(starts)
+        for k, f in enumerate(ordered):
+            yield f, ordered[k + 1] if k + 1 < len(ordered) else 1 << 64
+
+    starts = {entry}
+    while True:
+        found = set()
+        for f, end in bounds(starts):
+            _, _, out, through = scan(f, end)
+            found |= out | ({end} if through else set())
+        if found <= starts:
+            break
+        starts |= found
+    frames, edges, odds = {}, {}, {}
+    for f, end in bounds(starts):
+        frames[f], odd, out, through = scan(f, end)
+        edges[f] = out | ({end} if through else set())
+        if odd is not None:
+            odds[f] = odd
+    depth, via = {}, {}
+
+    def visit(f, active):
+        if f in active:
+            raise ValueError(f"recursion through {f:#x}")
+        if f in depth:
+            return depth[f]
+        if f in odds:
+            raise ValueError(f"unbounded stack adjustment at {odds[f]:#x}")
+        active.add(f)
+        best = max(((visit(t, active), t) for t in sorted(edges[f])), default=(0, None))
+        active.discard(f)
+        depth[f], via[f] = frames[f] + best[0], best[1]
+        return depth[f]
+
+    import sys
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(limit, 10 * len(starts) + 1000))
     try:
         total = visit(entry, set())
     finally:

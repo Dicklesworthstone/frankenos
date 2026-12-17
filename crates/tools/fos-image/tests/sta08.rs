@@ -7,8 +7,9 @@ use fos_image::installer::validate_disposable_target;
 use fos_image::journal::{JournalError, SlotId};
 use fos_image::update::{
     BootResult, ExecutionPhase, FallbackPolicy, FloorTransitionAuth, FormatTable,
-    HealthCreditOutcome, HealthCut, SignedChannelIndex, SignedSlotManifest, SlotStatus,
-    UpdateEngine, UpdateError, WarmHealthDeclaration, run_sta08_case,
+    HealthCreditOutcome, HealthCut, MigrationIntent, RecoveryReader, SignedChannelIndex,
+    SignedSlotManifest, SlotStatus, UpdateEngine, UpdateError, WarmHealthDeclaration,
+    run_sta08_case,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -364,7 +365,11 @@ fn check_ordinary_floor(mut eng: UpdateEngine, root_seed: &[u8; 32], admin_seed:
             &bytes,
             counter,
             false,
-            FormatTable::v1(),
+            if slot == SlotId::SlotA {
+                FormatTable::dual_reader_v1_v2(1)
+            } else {
+                FormatTable::v1()
+            },
             root_seed,
         );
         let index = SignedChannelIndex::create_signed("stable", &manifest, 1000, 2000, root_seed);
@@ -460,6 +465,28 @@ fn check_ordinary_floor(mut eng: UpdateEngine, root_seed: &[u8; 32], admin_seed:
         eng.initiate_floor_raise(auth, 1500),
         Err(UpdateError::FloorAuthAlreadyConsumed(906))
     );
+    let reader = RecoveryReader {
+        reader_id: "dual".into(),
+        formats: FormatTable::dual_reader_v1_v2(2),
+        pinned_on_recovery_medium: true,
+    };
+    retire.register_recovery_reader(reader.clone()).unwrap();
+    assert!(retire.prepare_irreversible_migration(2).is_ok());
+    eng.register_recovery_reader(reader).unwrap();
+    // B is exactly at the floor. It cannot read v2, and even restaging
+    // identical bytes cannot turn the signed Preserve decision into AllowLoss.
+    assert_eq!(
+        eng.prepare_irreversible_migration(2),
+        Err(UpdateError::FallbackUnavailable)
+    );
+    let prior = eng.slot(SlotId::SlotB).unwrap().manifest.clone();
+    eng.stage_inactive_slot(&index, prior, &bytes, 1500, 1, None)
+        .unwrap();
+    assert_eq!(
+        eng.prepare_irreversible_migration(2),
+        Err(UpdateError::FallbackUnavailable)
+    );
+    assert_eq!(eng.pending_migration(), None);
 }
 
 #[test]
@@ -497,6 +524,7 @@ fn fos_0c1ty_fos_sulbf_spent_grant_migration_fence_and_dual_journal_recovery() {
         pay_a,
     )
     .unwrap();
+    check_migration_cuts(eng.clone(), &root_seed, &admin_seed);
     // The same bytes can carry a different version and rollback counter.
     // A trial failure must never disqualify the only committed fallback.
     let mut mirror = eng.clone();
@@ -634,6 +662,180 @@ fn fos_0c1ty_fos_sulbf_spent_grant_migration_fence_and_dual_journal_recovery() {
             ..
         })
     ));
+}
+
+fn check_migration_cuts(mut eng: UpdateEngine, root: &[u8; 32], admin: &[u8; 32]) {
+    let stage = |engine: &mut UpdateEngine, payload: &[u8], formats: FormatTable| {
+        let man = SignedSlotManifest::create_signed("2", "b", payload, 3, false, formats, root);
+        let index = SignedChannelIndex::create_signed("stable", &man, 1000, 2000, root);
+        engine.stage_inactive_slot(&index, man, payload, 1500, 2, None)
+    };
+    let reader = RecoveryReader {
+        reader_id: "rescue".into(),
+        formats: FormatTable::dual_reader_v1_v2(2),
+        pinned_on_recovery_medium: true,
+    };
+    eng.register_recovery_reader(reader.clone()).unwrap();
+    // A rescue reader is insufficient if the operational slot cannot read v2.
+    assert_eq!(
+        eng.prepare_irreversible_migration(2),
+        Err(UpdateError::IncompatibleFormatTable)
+    );
+    stage(&mut eng, b"dual", FormatTable::dual_reader_v1_v2(1)).unwrap();
+    eng.arm_trial(17, 1, BTreeMap::new(), None, 1500).unwrap();
+    let BootResult::LaunchedTrial { boot_id, .. } = eng.loader_select_and_boot(200, false).unwrap()
+    else {
+        panic!("expected trial boot");
+    };
+    let man = eng.slot_b.as_ref().unwrap().manifest.clone();
+    let health = WarmHealthDeclaration::create(
+        &eng.warm_key,
+        17,
+        boot_id,
+        SlotId::SlotB,
+        man.payload_digest,
+        100,
+    );
+    eng.append_witness_record(1, 1, "Trial", 17, boot_id, man.payload_digest)
+        .unwrap();
+    let mut faulty = eng.clone();
+    faulty.witness_records[0].format_version = 2;
+    assert_eq!(
+        faulty.submit_health_declaration(health.clone(), None),
+        Err(UpdateError::TrialLogUndecodableByCommitted {
+            seq: 1,
+            format_ver: 2
+        })
+    );
+    assert_eq!(faulty.cold_selector(), eng.cold_selector());
+    assert!(faulty.pending_warm_health.is_none());
+    eng.submit_health_declaration(health, None).unwrap();
+    // Stage v1 while it is still legal. Its bytes survive the floor raise.
+    stage(&mut eng, b"old", FormatTable::v1()).unwrap();
+    assert_eq!(
+        eng.prepare_irreversible_migration(2),
+        Err(UpdateError::MigrationRequiresFinalizedFloor)
+    );
+    let auth = FloorTransitionAuth::create_signed(
+        88,
+        "host-mf",
+        1,
+        2,
+        &man,
+        None,
+        FallbackPolicy::AllowLoss,
+        2000,
+        admin,
+    );
+    eng.initiate_floor_raise(auth, 1500).unwrap();
+    assert_eq!(
+        eng.prepare_irreversible_migration(2),
+        Err(UpdateError::FloorPendingBlocksOperation)
+    );
+    assert_eq!(
+        eng.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
+        Ok(true)
+    );
+    for target in [0, 1, 3] {
+        assert_eq!(
+            eng.prepare_irreversible_migration(target),
+            Err(UpdateError::IncompatibleFormatTable)
+        );
+        assert_eq!(eng.pending_migration(), None);
+    }
+    eng.spend_single_use_grant("once").unwrap();
+    let intent = MigrationIntent {
+        floor_auth_id: 88,
+        target_format_ver: 2,
+    };
+    assert_eq!(eng.prepare_irreversible_migration(2), Ok(intent));
+    assert_eq!(
+        stage(&mut eng, b"other", FormatTable::v1()),
+        Err(UpdateError::MigrationPending)
+    );
+    assert_eq!(
+        eng.arm_trial(18, 1, BTreeMap::new(), None, 1500),
+        Err(UpdateError::MigrationPending)
+    );
+    assert_eq!(
+        eng.publish_irreversible_migration(MigrationIntent {
+            floor_auth_id: 89,
+            ..intent
+        }),
+        Err(UpdateError::MigrationIntentMismatch)
+    );
+    let mut damaged = eng.clone();
+    damaged.slot_b.as_mut().unwrap().payload[0] ^= 1;
+    assert_eq!(
+        damaged.publish_irreversible_migration(intent),
+        Err(UpdateError::PayloadDigestMismatch)
+    );
+    assert_eq!(damaged.writer_generation(), 1);
+    // Rebuild the journal on either side of publication. The retained
+    // intent or receipt must lead to the same generation and grant state.
+    for published in [false, true] {
+        let mut cut = eng.clone();
+        if published {
+            assert_eq!(cut.publish_irreversible_migration(intent), Ok(2));
+        }
+        cut.cold_partition.fill(0x55);
+        assert_eq!(
+            cut.authenticated_recover_dual_corrupt_journal(),
+            Ok(SlotId::SlotB)
+        );
+        assert_eq!(cut.pending_migration(), (!published).then_some(intent));
+        assert_eq!(cut.writer_generation(), if published { 2 } else { 1 });
+        assert_eq!(
+            cut.spend_single_use_grant("once"),
+            Err(UpdateError::GrantAlreadySpent("once".into()))
+        );
+        assert_eq!(cut.publish_irreversible_migration(intent), Ok(2));
+        assert_eq!(cut.pending_migration(), None);
+        assert_eq!(cut.nv_floor.read(), 2);
+        assert_eq!(
+            cut.arm_trial(18, 1, BTreeMap::new(), None, 1500),
+            Err(UpdateError::IncompatibleFormatTable)
+        );
+        let records = cut.witness_records.clone();
+        assert_eq!(
+            cut.append_witness_record(2, 1, "Old", 17, boot_id, man.payload_digest),
+            Err(UpdateError::IncompatibleFormatTable)
+        );
+        assert_eq!(
+            cut.append_witness_record(1, 2, "Stale", 17, boot_id, man.payload_digest),
+            Err(UpdateError::StaleWriterGenerationFenced {
+                writer_gen: 1,
+                active_gen: 2
+            })
+        );
+        assert_eq!(cut.witness_records, records);
+        let mut replacement = reader.clone();
+        replacement.formats.fs_read_max = 1;
+        assert!(matches!(
+            cut.register_recovery_reader(replacement),
+            Err(UpdateError::MissingCompatibleRecoveryReader { .. })
+        ));
+        // A reader handoff is legal once a second pinned reader is available.
+        let mut backup = reader.clone();
+        backup.reader_id = "backup".into();
+        cut.register_recovery_reader(backup).unwrap();
+        assert_eq!(cut.withdraw_recovery_reader("rescue"), Ok(true));
+        assert!(matches!(
+            cut.loader_select_and_boot(300, false),
+            Ok(BootResult::LaunchedCommitted {
+                slot: SlotId::SlotB,
+                ..
+            })
+        ));
+        let fresh = cut
+            .append_witness_record(2, 2, "New", 17, boot_id, man.payload_digest)
+            .unwrap();
+        assert_eq!(fresh.prev_hash, records.last().unwrap().record_hash);
+        assert_eq!(
+            cut.verify_trial_log_decodable_by_committed(),
+            Ok(records.len() + 1)
+        );
+    }
 }
 
 #[test]

@@ -65,6 +65,16 @@ def check_result(case: str, result: dict[str, Any], singles: list[dict[str, Any]
             "esp_a_sha256": hashlib.sha256(b"FOS-ESP-A-STAGE0-FROZEN-V1").hexdigest(),
             "esp_b_sha256": hashlib.sha256(b"FOS-ESP-B-STAGE0-FROZEN-V1").hexdigest(),
         }
+    elif case == "fos-g6uik":
+        expected_fields = {
+            "old_boot_id": 1,
+            "new_boot_id": 2,
+            "stale_warm_rejected": True,
+            "cross_domain_mac_rejected": True,
+            "selector_unchanged": True,
+            "witness_seals": 10_000,
+            "cold_writes_during_seals": 0,
+        }
     elif case == "fos-hgl71":
         # Two initial cuts (k=1,2), a cut after a folded credit and one
         # after the final warm write and one before the Witness append.
@@ -89,8 +99,30 @@ def check_result(case: str, result: dict[str, Any], singles: list[dict[str, Any]
             "floor_decrease_forbidden": True,
             "below_floor_image_rejected": True,
         }
+    elif case == "fos-0c1ty":
+        expected_fields = {
+            "rolled_back_to": "SLOT-A",
+            "spent_grant_refused_after_rollback": True,
+        }
+    elif case == "fos-sulbf":
+        expected_fields = {
+            "trial_records_decoded_by_committed": 1,
+            "missing_reader_blocked": True,
+            "stale_writer_fenced": True,
+            "active_write_generation": 2,
+            "floor_decision_id": 402,
+            "incompatible_fallback_refused": True,
+            "reader_loss_at_publish_refused": True,
+            "last_reader_pinned": True,
+            "old_image_refused": True,
+            "recovered_write_format": 2,
+            # Trial check, commit, floor receipt and the first recovered write.
+            "decoded_after_recovery": 4,
+            "dual_corrupt_recovered_slot": "SLOT-B",
+            "spent_grant_preserved": True,
+        }
     else:
-        return None
+        return f"no independent expectations for {case}"
     for name, value in expected_fields.items():
         if type(result.get(name)) is not type(value) or result[name] != value:
             return f"{case} missing or incorrect {name}"

@@ -79,6 +79,29 @@ selection. After installation use the [published selector](boot.md#cold-selector
 for recovery. An intact older sector cannot replace a lost selected debit.
 An unpublished newer spare does not supersede the selected record.
 
+### Installed A/B images in the simulator
+
+Keep the original verified Witness genesis across updates. At installation
+verify the complete fresh image against the expected layout, ISA, key and
+initial selector. Retain its genesis inputs outside the disk. For a later
+release, verify the source slot and its own genesis, then match the exact
+envelope digest and every signed update-manifest field against the admitted
+release. In this path the format digest is SHA-256 of the 14 little-endian
+bytes of `FormatTable::encode`. Only copy to the inactive raw partition.
+Verify the copied bytes before retaining the new envelope digest. Staging
+does not publish a selector or replace the installation's Witness history.
+
+Read the selected sector from the installed disk using the update owner's
+separate selector and floor. Require Idle and no pending floor transition.
+Recheck the original genesis and the committed slot's own signatures,
+envelope, manifest, payload, sidecar, kernel and bootfs. The allocation-free
+loader checks the selected raw slot against an independently admitted
+envelope and the selected sector, including the packed kernel and bootfs
+extents. The host checks GPT, genesis, update policy and sidecar contents.
+Neither verification authorizes execution. The model retains owner state
+across cuts and copies bytes in disposable images. It makes no firmware,
+physical flush, TPM or native trial-boot claim.
+
 Validate the selected record's trial history in both readers. A trial has
 a nonzero ID and its fallback slot and digest equal the committed pair.
 Each credit and the outstanding boot consume distinct attempts. Neither

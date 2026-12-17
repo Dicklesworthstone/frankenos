@@ -14,7 +14,10 @@ use crate::gpt::{
     DEFAULT_IMAGE_SECTORS, LayoutError, SECTOR_SIZE, ValidatedGpt, default_partition_specs,
     format_minimal_esp, validate_gpt_image, write_gpt_tables,
 };
-use crate::journal::{ColdUpdateJournal, JOURNAL_SEGMENT_BYTES, JournalError, SlotId};
+use crate::journal::{
+    ColdUpdateJournal, JOURNAL_SEGMENT_BYTES, JournalError, JournalState, SlotId,
+};
+use crate::update::{FormatTable, SignedSlotManifest, SlotStatus, UpdateEngine, UpdateError};
 
 pub const ENVELOPE_MAGIC: [u8; 16] = *b"FOS-SLOT-ENV-V1\0";
 pub const ENVELOPE_BODY_BYTES: usize = 304;
@@ -175,6 +178,10 @@ pub enum VerifyError {
     SidecarFieldMismatch(&'static str),
     WitnessGenesisInvalid(&'static str),
     InitialJournal(JournalError),
+    InstalledJournal(JournalError),
+    InstalledUpdate(UpdateError),
+    InstalledSelectionMismatch,
+    NonIdleJournal,
     BuildError(String),
 }
 
@@ -239,6 +246,10 @@ impl std::fmt::Display for VerifyError {
                 write!(f, "Witness partition genesis check failed: {reason}")
             }
             Self::InitialJournal(error) => write!(f, "initial cold journal check failed: {error}"),
+            Self::InstalledJournal(error) => write!(f, "installed journal check failed: {error}"),
+            Self::InstalledUpdate(error) => write!(f, "installed update refused: {error}"),
+            Self::InstalledSelectionMismatch => write!(f, "slot differs from admitted release"),
+            Self::NonIdleJournal => write!(f, "committed verification requires an idle journal"),
             Self::BuildError(msg) => write!(f, "image build error: {msg}"),
         }
     }
@@ -648,6 +659,10 @@ fn verify_witness_genesis(
 
 /// Assemble a complete, deterministic disposable guest disk image (`REL.01 G1+G2`).
 pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyError> {
+    assemble_guest_image(spec).map(|(built, _)| built)
+}
+
+fn assemble_guest_image(spec: &ImageBuildSpec) -> Result<(BuiltImage, Vec<u8>), VerifyError> {
     if spec.version.len() > u16::MAX as usize || spec.build_id.len() > u16::MAX as usize {
         return Err(VerifyError::BuildError(
             "sidecar string exceeds u16 length".into(),
@@ -805,7 +820,7 @@ pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyErro
     image[w_off..w_off + WITNESS_GENESIS_BYTES].copy_from_slice(&genesis);
 
     let image_sha256 = sha256(&image);
-    Ok(BuiltImage {
+    let built = BuiltImage {
         arch: spec.arch,
         image_bytes: image,
         bootfs_root_blake3,
@@ -815,7 +830,8 @@ pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyErro
         envelope_sha256,
         image_sha256,
         public_key: pub_key,
-    })
+    };
+    Ok((built, payload))
 }
 
 /// Check a freshly built REL.01 image, including the initial cold selector.
@@ -896,6 +912,28 @@ pub fn verify_candidate_slot(
 }
 
 fn verify_slot_in_gpt(
+    image: &[u8],
+    gpt: &ValidatedGpt,
+    slot_id: SlotId,
+    expected_arch: Arch,
+    expected_layout_identity: Option<[u8; 32]>,
+    trusted_pubkeys: &[[u8; 32]],
+    min_floor: u64,
+) -> Result<VerifiedCandidate, VerifyError> {
+    let candidate = verify_signed_slot(
+        image,
+        gpt,
+        slot_id,
+        expected_arch,
+        expected_layout_identity,
+        trusted_pubkeys,
+        min_floor,
+    )?;
+    check_genesis(image, gpt, &candidate)?;
+    Ok(candidate)
+}
+
+fn verify_signed_slot(
     image: &[u8],
     gpt: &ValidatedGpt,
     slot_id: SlotId,
@@ -1001,7 +1039,7 @@ fn verify_slot_in_gpt(
         });
     }
 
-    // 8. Verify bounded, non-overlapping payload & sidecar regions inside SLOT-A (`fos-01nn`).
+    // 8. Verify bounded, non-overlapping payload and sidecar regions in this slot.
     let p_start = usize::try_from(payload_offset)
         .map_err(|_| VerifyError::InvalidSlotBounds("payload_offset overflow"))?;
     let p_len = usize::try_from(payload_len)
@@ -1132,20 +1170,6 @@ fn verify_slot_in_gpt(
     }
     let init = verify_init(&bootfs_entries, expected_arch)?;
 
-    // 12. Verify Witness genesis record binds exact payload, lock, trust root & layout.
-    let witness_part = gpt
-        .partition("WITNESS")
-        .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition("WITNESS")))?;
-    let w_off = witness_part.byte_offset();
-    let w_len = witness_part.byte_len();
-    verify_witness_genesis(
-        &image[w_off..w_off + w_len],
-        &payload_sha256,
-        &constellation_lock_sha256,
-        &pub_key,
-        &gpt.layout_identity,
-    )?;
-
     Ok(VerifiedCandidate {
         arch: env_arch,
         layout_identity: gpt.layout_identity,
@@ -1165,4 +1189,217 @@ fn verify_slot_in_gpt(
         init,
         sidecar,
     })
+}
+
+fn partition_range(
+    gpt: &ValidatedGpt,
+    name: &'static str,
+) -> Result<core::ops::Range<usize>, VerifyError> {
+    let part =
+        gpt.partition(name)
+            .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition(
+                name,
+            )))?;
+    Ok(part.byte_offset()..part.byte_offset() + part.byte_len())
+}
+
+fn check_genesis(
+    image: &[u8],
+    gpt: &ValidatedGpt,
+    original: &VerifiedCandidate,
+) -> Result<(), VerifyError> {
+    verify_witness_genesis(
+        &image[partition_range(gpt, "WITNESS")?],
+        &original.payload_sha256,
+        &original.constellation_lock_sha256,
+        &original.signer_public_key,
+        &original.layout_identity,
+    )
+}
+
+fn check_release(
+    candidate: &VerifiedCandidate,
+    manifest: &SignedSlotManifest,
+    expected_envelope: [u8; 32],
+) -> Result<(), VerifyError> {
+    if candidate.envelope_sha256 != expected_envelope
+        || candidate.payload_sha256 != manifest.payload_digest
+        || candidate.payload_len != manifest.payload_len
+        || candidate.rollback_counter != manifest.rollback_counter
+        || candidate.security_release != manifest.security_release
+        || candidate.sidecar.version != manifest.version
+        || candidate.sidecar.build_id != manifest.build_id
+        || candidate.sidecar.format_table_sha256 != sha256(&manifest.formats.encode())
+    {
+        return Err(VerifyError::InstalledSelectionMismatch);
+    }
+    Ok(())
+}
+
+/// Build the distribution and the updater's signed manifest over the same
+/// packed kernel and bootfs. The build input pins the actual format table.
+pub fn build_update(
+    spec: &ImageBuildSpec,
+    formats: FormatTable,
+) -> Result<(BuiltImage, SignedSlotManifest, Vec<u8>), VerifyError> {
+    if sha256(&formats.encode()) != spec.format_table_sha256 {
+        return Err(VerifyError::InstalledSelectionMismatch);
+    }
+    let (built, payload) = assemble_guest_image(spec)?;
+    let manifest = SignedSlotManifest::create_signed(
+        &spec.version,
+        &spec.build_id,
+        &payload,
+        spec.rollback_counter,
+        spec.security_release,
+        formats,
+        &spec.signing_seed,
+    );
+    Ok((built, manifest, payload))
+}
+
+/// State retained by the simulated owner outside the mutable disk. Genesis
+/// always names the installation, even after both slots have been replaced.
+#[derive(Clone, Debug)]
+pub struct Installation {
+    original: VerifiedCandidate,
+    envelopes: [Option<[u8; 32]>; 2],
+}
+
+impl Installation {
+    pub fn from_fresh(
+        image: &[u8],
+        arch: Arch,
+        layout: [u8; 32],
+        envelope: [u8; 32],
+        owner: &UpdateEngine,
+    ) -> Result<Self, VerifyError> {
+        let original = verify_candidate_image(
+            image,
+            arch,
+            Some(layout),
+            &[owner.root_pubkey],
+            owner.nv_floor.read(),
+            &owner.cold_key,
+        )?;
+        let installed = Self {
+            original,
+            envelopes: [Some(envelope), None],
+        };
+        installed.verify_committed(image, owner)?;
+        Ok(installed)
+    }
+
+    /// Validate the actual on-disk publication. The retained generation
+    /// and digest are inputs, never reconstructed from either disk sector.
+    pub fn verify_committed(
+        &self,
+        image: &[u8],
+        owner: &UpdateEngine,
+    ) -> Result<(SlotId, VerifiedCandidate), VerifyError> {
+        if owner.floor_pending().is_some() {
+            return Err(VerifyError::InstalledUpdate(
+                UpdateError::FloorPendingBlocksOperation,
+            ));
+        }
+        let gpt = validate_gpt_image(image).map_err(VerifyError::Layout)?;
+        let (generation, digest) = owner.cold_selector();
+        let journal = ColdUpdateJournal::recover_selected_from_partition(
+            &image[partition_range(&gpt, "COLD-JOURNAL")?],
+            &owner.cold_key,
+            generation,
+            digest,
+            owner.nv_floor.read().max(self.original.rollback_counter),
+        )
+        .map_err(VerifyError::InstalledJournal)?
+        .journal;
+        if journal.state != JournalState::Idle {
+            return Err(VerifyError::NonIdleJournal);
+        }
+        let slot = journal.committed_slot;
+        let admitted = owner
+            .verify_slot_bootable(slot, &journal)
+            .map_err(VerifyError::InstalledUpdate)?;
+        let envelope =
+            self.envelopes[slot as usize - 1].ok_or(VerifyError::InstalledSelectionMismatch)?;
+        let candidate = verify_signed_slot(
+            image,
+            &gpt,
+            slot,
+            self.original.arch,
+            Some(self.original.layout_identity),
+            &[owner.root_pubkey],
+            journal.anti_rollback_floor,
+        )?;
+        check_release(&candidate, &admitted.manifest, envelope)?;
+        check_genesis(image, &gpt, &self.original)?;
+        Ok((slot, candidate))
+    }
+
+    /// Copy only a release already admitted through the signed channel.
+    /// Verify both the source distribution and the destination readback.
+    pub fn write_staged_slot(
+        &mut self,
+        image: &mut [u8],
+        owner: &UpdateEngine,
+        distribution: &[u8],
+        expected_envelope: [u8; 32],
+    ) -> Result<SlotId, VerifyError> {
+        if owner.pending_migration().is_some() {
+            return Err(VerifyError::InstalledUpdate(UpdateError::MigrationPending));
+        }
+        let (committed, _) = self.verify_committed(image, owner)?;
+        let target = committed.other();
+        let staged = owner
+            .slot(target)
+            .filter(|r| r.slot == target && r.status == SlotStatus::Staged)
+            .ok_or(VerifyError::InstalledUpdate(UpdateError::NotStaged))?;
+        staged
+            .verify(&owner.root_pubkey)
+            .map_err(VerifyError::InstalledUpdate)?;
+        let source = validate_gpt_image(distribution).map_err(VerifyError::Layout)?;
+        let candidate = verify_slot_in_gpt(
+            distribution,
+            &source,
+            SlotId::SlotA,
+            self.original.arch,
+            Some(self.original.layout_identity),
+            &[owner.root_pubkey],
+            owner.nv_floor.read(),
+        )?;
+        check_release(&candidate, &staged.manifest, expected_envelope)?;
+        let gpt = validate_gpt_image(image).map_err(VerifyError::Layout)?;
+        let from = partition_range(&source, "SLOT-A")?;
+        let to = partition_range(&gpt, target.partition_name())?;
+        if from.len() != to.len() {
+            return Err(VerifyError::InvalidSlotBounds("slot capacities differ"));
+        }
+        // Never transport unsigned padding or residue from a previous slot.
+        // The signed-slot check bounded all three ranges within this capacity.
+        let dst = &mut image[to];
+        let src = &distribution[from];
+        dst.fill(0);
+        for (offset, len) in [
+            (0, ENVELOPE_TOTAL_BYTES as u64),
+            (candidate.payload_offset, candidate.payload_len),
+            (candidate.sidecar_offset, candidate.sidecar_len),
+        ] {
+            let range = offset as usize..(offset + len) as usize;
+            dst[range.clone()].copy_from_slice(&src[range]);
+        }
+        let copied = verify_signed_slot(
+            image,
+            &gpt,
+            target,
+            self.original.arch,
+            Some(self.original.layout_identity),
+            &[owner.root_pubkey],
+            owner.nv_floor.read(),
+        )?;
+        if copied != candidate {
+            return Err(VerifyError::InstalledSelectionMismatch);
+        }
+        self.envelopes[target as usize - 1] = Some(expected_envelope);
+        Ok(target)
+    }
 }
