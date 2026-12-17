@@ -18,10 +18,10 @@ use hosted_plane::migration::run_hst04_integrated;
 use hosted_plane::secrets::run_sec05_integrated;
 use hosted_plane::witness::ProfileJail;
 use hosted_plane::workflow::{
-    WorkflowError, workspace_atlas_query, workspace_budget_carve, workspace_compare,
-    workspace_discard, workspace_edit, workspace_fork, workspace_fork_edit, workspace_init,
-    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_promote,
-    workspace_situation, workspace_swarm_run, workspace_undo,
+    WorkflowError, WorkspaceProfile, workspace_atlas_query, workspace_budget_carve, workspace_compare,
+    workspace_discard, workspace_edit, workspace_edit_status, workspace_fork, workspace_fork_edit,
+    workspace_init, workspace_lease_acquire, workspace_lease_list, workspace_lease_release,
+    workspace_promote, workspace_situation, workspace_swarm_run, workspace_undo,
 };
 use hosted_plane::{run_hst02_integrated, run_hst02_negative_control};
 use std::env;
@@ -38,7 +38,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve> --profile <dir> ..."
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-edit-status|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve> --profile <dir> ..."
         );
         return ExitCode::from(2);
     };
@@ -342,7 +342,8 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "workspace-edit" => {
+        "workspace-edit" | "workspace-edit-status" => {
+            let status_only = cmd == "workspace-edit-status";
             let mut profile: Option<PathBuf> = None;
             let mut workspace: Option<PathBuf> = None;
             let mut agent: Option<String> = None;
@@ -351,8 +352,18 @@ fn main() -> ExitCode {
             let mut content_file: Option<PathBuf> = None;
             let mut cost: u64 = 1;
             let mut idempotency_key: Option<String> = None;
+            let mut seen = std::collections::BTreeSet::new();
             let mut i = 0;
             while i < rest.len() {
+                let flag = rest[i].as_str();
+                if !seen.insert(flag) || rest.get(i + 1).is_none() {
+                    eprintln!("expected each edit option exactly once with a value");
+                    return ExitCode::from(2);
+                }
+                if status_only && !matches!(flag, "--profile" | "--workspace" | "--agent" | "--idempotency-key") {
+                    eprintln!("workspace-edit-status accepts no mutation arguments");
+                    return ExitCode::from(2);
+                }
                 match rest[i].as_str() {
                     "--profile" => {
                         i += 1;
@@ -399,6 +410,13 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            if status_only {
+                let (Some(p), Some(w), Some(a), Some(key)) = (profile, workspace, agent, idempotency_key) else {
+                    eprintln!("usage: hosted-plane workspace-edit-status --profile <dir> --workspace <dir> --agent <name> --idempotency-key <key>");
+                    return ExitCode::from(2);
+                };
+                return emit_workflow_result(workspace_edit_status(&p, &w, &a, &key));
+            }
             let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path) else {
                 eprintln!(
                     "usage: hosted-plane workspace-edit --profile <dir> --workspace <dir> --agent <name> --path <rel> (--content <str> | --content-file <file>) [--cost <n>] [--idempotency-key <k>]"
@@ -420,7 +438,7 @@ fn main() -> ExitCode {
                 }
             };
             emit_workflow_result(workspace_edit(
-                &p,
+                WorkspaceProfile::offline(&p),
                 &w,
                 &a,
                 &rel,
@@ -737,7 +755,9 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            emit_workflow_result(workspace_fork_edit(&p, &w, &b, &a, &rel, &bytes, cost))
+            emit_workflow_result(workspace_fork_edit(
+                WorkspaceProfile::offline(&p), &w, &b, &a, &rel, &bytes, cost,
+            ))
         }
         "workspace-compare" => {
             let mut profile: Option<PathBuf> = None;
@@ -824,7 +844,9 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_promote(&p, &w, &b, &actor, force))
+            emit_workflow_result(workspace_promote(
+                WorkspaceProfile::offline(&p), &w, &b, &actor, force,
+            ))
         }
         "workspace-discard" => {
             let mut profile: Option<PathBuf> = None;
@@ -1144,7 +1166,11 @@ fn emit_workflow_result(res: Result<hosted_plane::json::JsonValue, WorkflowError
         }
         Err(err) => {
             println!("{}", err.to_envelope().to_canonical_string());
-            ExitCode::from(1)
+            ExitCode::from(match err.code {
+                "IDEMPOTENCY_CONFLICT" => 4,
+                "OUTCOME_UNKNOWN" => 11,
+                _ => 1,
+            })
         }
     }
 }

@@ -128,6 +128,15 @@ pub struct ProfileJail {
 
 impl ProfileJail {
     pub fn open(root: &Path) -> Result<Self, PlaneError> {
+        Self::open_profile(root, true)
+    }
+
+    /// Status queries must not create a profile or change its permissions.
+    pub(crate) fn open_existing(root: &Path) -> Result<Self, PlaneError> {
+        Self::open_profile(root, false)
+    }
+
+    fn open_profile(root: &Path, initialize: bool) -> Result<Self, PlaneError> {
         if root.as_os_str().is_empty() || root.to_string_lossy().contains('\0') {
             return Err(PlaneError::LivePathForbidden("empty or nul profile root".into()));
         }
@@ -152,9 +161,18 @@ impl ProfileJail {
                 pre_resolved.display()
             )));
         }
-        fs::create_dir_all(root).map_err(|e| PlaneError::Io(e.to_string()))?;
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700))
-            .map_err(|e| PlaneError::Io(e.to_string()))?;
+        if initialize {
+            fs::create_dir_all(root).map_err(|e| PlaneError::Io(e.to_string()))?;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700))
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+        } else {
+            let meta = fs::metadata(root).map_err(|e| PlaneError::Io(e.to_string()))?;
+            if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+                return Err(PlaneError::LivePathForbidden(
+                    "expected a private profile directory".into(),
+                ));
+            }
+        }
         let canonical = fs::canonicalize(root).map_err(|e| PlaneError::Io(e.to_string()))?;
         if is_forbidden_live_path(&canonical) {
             return Err(PlaneError::LivePathForbidden(format!(

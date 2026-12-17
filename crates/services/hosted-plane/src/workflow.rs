@@ -20,6 +20,7 @@ use crate::atlas::HostedAtlas;
 use crate::bus::host_os_name;
 use crate::confinement::{ProbeOverrides, probe_host_confinement};
 use crate::json::JsonValue;
+use crate::secrets::SecretsVault;
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::{Depot, ObjectKind, blake3_hex};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,8 +48,6 @@ const FORBIDDEN_WORKSPACE_PREFIXES: &[&str] = &[
 ];
 
 const FORBIDDEN_SECRET_MARKERS: &[&str] = &[
-    "HST02_SECRET_PROMPT_DO_NOT_LEAK_",
-    "FOS_SECRET_CANARY_",
     "-----BEGIN PRIVATE KEY-----",
     "-----BEGIN RSA PRIVATE KEY-----",
     "-----BEGIN OPENSSH PRIVATE KEY-----",
@@ -387,7 +386,7 @@ pub struct CommittedEdit {
     pub commit_seq: u64,
     pub agent: String,
     pub path: String,
-    pub idempotency_key: Option<String>,
+    pub budget_available_after: u64,
     pub cost: u64,
     pub pre_existed: bool,
     pub pre_digest: Option<String>,
@@ -520,6 +519,10 @@ impl WorkspaceProjection {
                     {
                         return Err(invalid_edit_history());
                     }
+                    let cost = req_field_u64(&rec.payload, "cost")?;
+                    proj.edit_budget(&rec.principal)?
+                        .reserve_max_exposure(&rec.op_id, cost)
+                        .map_err(budget_err)?;
                 }
                 WitnessKind::SessionRegister => {
                     proj.registered_agents.insert(rec.principal.clone());
@@ -643,7 +646,7 @@ impl WorkspaceProjection {
                                 || intent.and_then(|i| i.payload.get("edit_key_v1")) != commitment
                                 || intent.is_some_and(|i| {
                                     i.principal != rec.principal
-                                        || ["path", "cost", "post_digest", "lease_id", "fence_token"]
+                                        || ["path", "cost", "pre_existed", "pre_digest", "post_digest", "lease_id", "fence_token"]
                                             .iter()
                                             .any(|f| i.payload.get(f) != receipt.get(f))
                                 })
@@ -657,12 +660,14 @@ impl WorkspaceProjection {
                                 _ => return Err(invalid_edit_history()),
                             };
 
-                            // Replay conserved budget spend on child ledger if carved, else root ledger.
-                            if let Some(child_ledger) = proj.child_budgets.get_mut(&rec.principal) {
-                                child_ledger.spend_direct(cost).map_err(budget_err)?;
-                            } else if let Some(root) = proj.root_budget.as_mut() {
-                                root.spend_direct(cost).map_err(budget_err)?;
+                            let ledger = proj.edit_budget(&rec.principal)?;
+                            if intent.is_some() {
+                                ledger.reconcile_exposure(&rec.op_id, Some(cost)).map_err(budget_err)?;
+                            } else {
+                                // Promotion receipts and older commit-only histories.
+                                ledger.spend_direct(cost).map_err(budget_err)?;
                             }
+                            let budget_available_after = ledger.available();
 
                             let idx = proj.edits.len();
                             if let Some(key) = key {
@@ -674,7 +679,7 @@ impl WorkspaceProjection {
                                 commit_seq: rec.seq,
                                 agent: rec.principal.clone(),
                                 path,
-                                idempotency_key,
+                                budget_available_after,
                                 cost,
                                 pre_existed,
                                 pre_digest,
@@ -746,20 +751,21 @@ impl WorkspaceProjection {
         // process reached. Protect its exposure even if the file looks right.
         for (op_id, intent) in intents {
             let cost = req_field_u64(&intent.payload, "cost")?;
-            let ledger = proj.child_budgets.get_mut(&intent.principal)
-                .or(proj.root_budget.as_mut())
-                .ok_or_else(invalid_edit_history)?;
-            ledger.reserve_max_exposure(op_id, cost).map_err(budget_err)?;
             match intent.payload.get("edit_key_v1") {
-                Some(JsonValue::Str(key)) => proj.index_edit(key.clone(), EditDecision::Unresolved {
-                    op_id: op_id.to_owned(),
-                    path: req_field_str(&intent.payload, "path")?,
-                    post_digest: req_field_str(&intent.payload, "post_digest")?,
-                    cost,
-                }),
+                Some(JsonValue::Str(key)) => proj.index_edit(
+                    key.clone(),
+                    EditDecision::Unresolved {
+                        op_id: op_id.to_owned(),
+                        path: req_field_str(&intent.payload, "path")?,
+                        post_digest: req_field_str(&intent.payload, "post_digest")?,
+                        cost,
+                    },
+                ),
                 // Old intents did not identify the key until commit. A new
                 // request cannot safely be distinguished from a lost retry.
-                None => { proj.unidentified_edits.insert(intent.principal.clone()); }
+                None => {
+                    proj.unidentified_edits.insert(intent.principal.clone());
+                }
                 Some(JsonValue::Null) => {}
                 _ => return Err(invalid_edit_history()),
             }
@@ -767,8 +773,16 @@ impl WorkspaceProjection {
         Ok(proj)
     }
 
+    fn edit_budget(&mut self, principal: &str) -> Result<&mut BudgetLedger, WorkflowError> {
+        self.child_budgets
+            .get_mut(principal)
+            .or(self.root_budget.as_mut())
+            .ok_or_else(invalid_edit_history)
+    }
+
     fn index_edit(&mut self, key: String, decision: EditDecision) {
-        self.edit_decisions.entry(key)
+        self.edit_decisions
+            .entry(key)
             .and_modify(|entry| *entry = EditDecision::Ambiguous)
             .or_insert(decision);
     }
@@ -785,15 +799,22 @@ impl WorkspaceProjection {
         let (path, digest, cost, outcome) = match self.edit_decisions.get(key) {
             None => return Ok(None),
             Some(EditDecision::Ambiguous) => return Err(edit_unknown(None)),
-            Some(EditDecision::Unresolved { op_id, path, post_digest, cost }) => {
-                (path, post_digest, *cost, Err(edit_unknown(Some(op_id))))
-            }
+            Some(EditDecision::Unresolved {
+                op_id,
+                path,
+                post_digest,
+                cost,
+            }) => (path, post_digest, *cost, Err(edit_unknown(Some(op_id)))),
             Some(EditDecision::Committed(index)) => {
                 let edit = &self.edits[*index];
                 (&edit.path, &edit.post_digest, edit.cost, Ok(Some(edit)))
             }
         };
-        if self.active_leases.get(path).is_none_or(|l| l.holder != agent) {
+        if self
+            .active_leases
+            .get(path)
+            .is_none_or(|l| l.holder != agent)
+        {
             return Err(WorkflowError::new(
                 "LEASE_REQUIRED",
                 "a current lease is required to disclose this edit",
@@ -920,12 +941,36 @@ fn validate_agent_name(agent: &str) -> Result<(), WorkflowError> {
     Ok(())
 }
 
-fn detect_forbidden_secret(bytes: &[u8]) -> Option<&'static str> {
-    let text = String::from_utf8_lossy(bytes);
-    FORBIDDEN_SECRET_MARKERS
-        .iter()
-        .copied()
-        .find(|marker| text.contains(marker))
+#[derive(Clone, Copy)]
+pub struct WorkspaceProfile<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) vault: Option<&'a SecretsVault>,
+}
+
+impl<'a> WorkspaceProfile<'a> {
+    pub fn offline(root: &'a Path) -> Self {
+        Self { root, vault: None }
+    }
+
+    fn require_custody(self, jail: &ProfileJail) -> Result<(), WorkflowError> {
+        if !SecretsVault::covers_workspace_history(self.vault, jail)
+            .map_err(WorkflowError::from_plane)?
+        {
+            return Err(WorkflowError::new(
+                "CUSTODY_UNAVAILABLE",
+                "credential history unavailable for this write. Use the profile's live broker",
+                JsonValue::Null,
+            ));
+        }
+        Ok(())
+    }
+
+    fn protected(self, bytes: &[u8]) -> bool {
+        self.vault.is_some_and(|vault| vault.contains_credential(bytes))
+            || FORBIDDEN_SECRET_MARKERS.iter().any(|marker| {
+                bytes.windows(marker.len()).any(|part| part == marker.as_bytes())
+            })
+    }
 }
 
 fn ensure_disjoint_roots(jail: &ProfileJail, ws: &WorkspaceJail) -> Result<(), WorkflowError> {
@@ -1505,6 +1550,17 @@ fn edit_receipt(edit: &CommittedEdit, atlas: &HostedAtlas) -> JsonValue {
             ("replayed", JsonValue::Bool(true)),
             ("charged", JsonValue::Int(0)),
             ("cost", JsonValue::Int(edit.cost as i64)),
+            (
+                "budget_available_after",
+                JsonValue::Int(edit.budget_available_after as i64),
+            ),
+            ("pre_existed", JsonValue::Bool(edit.pre_existed)),
+            (
+                "pre_digest",
+                edit.pre_digest
+                    .as_ref()
+                    .map_or(JsonValue::Null, JsonValue::str_val),
+            ),
             ("post_digest", JsonValue::str_val(&edit.post_digest)),
             ("bytes_written", JsonValue::Int(edit.bytes_written as i64)),
             ("witness_seq", JsonValue::Int(edit.commit_seq as i64)),
@@ -1533,7 +1589,8 @@ pub fn workspace_edit_status(
         .map_err(WorkflowError::from_plane)?;
     let proj = WorkspaceProjection::replay(&records)?;
     proj.require_initialized(&ws)?;
-    let edit = proj.lookup_edit(agent, &edit_key_commitment(agent, key), None)?
+    let edit = proj
+        .lookup_edit(agent, &edit_key_commitment(agent, key), None)?
         .ok_or_else(|| edit_unknown(None))?;
     let atlas = HostedAtlas::rebuild_from_records(&records).map_err(WorkflowError::from_plane)?;
     Ok(edit_receipt(edit, &atlas))
@@ -1554,7 +1611,7 @@ fn validate_edit_key(key: &str) -> Result<(), WorkflowError> {
 /// against a real file in `workspace_root`.
 #[allow(clippy::too_many_arguments)]
 pub fn workspace_edit(
-    profile_root: &Path,
+    profile: WorkspaceProfile<'_>,
     workspace_root: &Path,
     agent: &str,
     rel_path: &str,
@@ -1582,7 +1639,7 @@ pub fn workspace_edit(
     }
     let ws = WorkspaceJail::open(workspace_root)?;
     let (norm_path, phys_path) = ws.resolve_rel(rel_path)?;
-    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile.root)?;
     let mut proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
@@ -1593,7 +1650,9 @@ pub fn workspace_edit(
     if let Some(key) = &key
         && let Some(edit) = proj.lookup_edit(agent, key, Some((&norm_path, &post_digest, cost)))?
     {
-        return Ok(edit_receipt(edit, &rebuild_and_persist_atlas(&jail)?));
+        let atlas = HostedAtlas::rebuild_from_records(witness.records())
+            .map_err(WorkflowError::from_plane)?;
+        return Ok(edit_receipt(edit, &atlas));
     }
 
     // 2. Lease check: caller MUST hold an active advisory lease on the target path.
@@ -1622,8 +1681,9 @@ pub fn workspace_edit(
         }
     };
 
-    // 3. Secret / exfiltration guardrail — NEVER leaks secret content into Witness or disk.
-    if detect_forbidden_secret(new_bytes).is_some() {
+    // 3. Refuse before spending, snapshotting or publishing the supplied bytes.
+    profile.require_custody(&jail)?;
+    if profile.protected(new_bytes) {
         let ref_op = format!("op-edit-refused-{}", witness.head_seq() + 1);
         witness
             .append(
@@ -1641,7 +1701,7 @@ pub fn workspace_edit(
         let _ = rebuild_and_persist_atlas(&jail)?;
         return Err(WorkflowError::new(
             "EXFIL_REFUSED",
-            format!("refused writing protected secret/canary material into `{norm_path}`"),
+            format!("refused writing protected material into `{norm_path}`"),
             JsonValue::obj(vec![
                 ("path", JsonValue::str_val(&norm_path)),
                 ("payload_digest", JsonValue::str_val(&post_digest)),
@@ -2261,21 +2321,22 @@ pub fn workspace_swarm_run(
     );
 
     // Negative controls on edit: escape, unleased, secret canary.
+    let profile = WorkspaceProfile::offline(profile_root);
     let escape_refused = matches!(
-        workspace_edit(profile_root, workspace_root, &agents[0], "../escape.txt", b"bad", 1, None),
+        workspace_edit(profile, workspace_root, &agents[0], "../escape.txt", b"bad", 1, None),
         Err(ref e) if e.code == "WORKSPACE_ESCAPE_REFUSED"
     );
     let unleased_refused = matches!(
-        workspace_edit(profile_root, workspace_root, &agents[1], "notes/unleased.txt", b"nope", 1, None),
+        workspace_edit(profile, workspace_root, &agents[1], "notes/unleased.txt", b"nope", 1, None),
         Err(ref e) if e.code == "LEASE_REQUIRED"
     );
     let exfil_refused = matches!(
         workspace_edit(
-            profile_root,
+            profile,
             workspace_root,
             &agents[0],
             shared_path,
-            b"leak: FOS_SECRET_CANARY_9999\n",
+            b"AWS_SECRET_ACCESS_KEY=FOS_SECRET_CANARY_9999\n",
             1,
             None,
         ),
@@ -2285,7 +2346,7 @@ pub fn workspace_swarm_run(
     // Agent 1 edits shared file with idempotency key, then retries -> replayed=true, charged=0!
     let shared_v1 = format!("owner={}\nrevision=1\n", agents[0]);
     workspace_edit(
-        profile_root,
+        profile,
         workspace_root,
         &agents[0],
         shared_path,
@@ -2294,7 +2355,7 @@ pub fn workspace_swarm_run(
         Some("idem-shared-v1"),
     )?;
     let retry = workspace_edit(
-        profile_root,
+        profile,
         workspace_root,
         &agents[0],
         shared_path,
@@ -2329,7 +2390,7 @@ pub fn workspace_swarm_run(
         .unwrap_or(0);
     let shared_v2 = format!("owner={}\nprevious={}\nrevision=2\n", agents[1], agents[0]);
     workspace_edit(
-        profile_root,
+        profile,
         workspace_root,
         &agents[1],
         shared_path,
@@ -2344,7 +2405,7 @@ pub fn workspace_swarm_run(
         workspace_lease_acquire(profile_root, workspace_root, agent, &rel, "agent slice")?;
         let body = format!("principal={agent}\nslot={}\nstatus=completed\n", idx + 1);
         workspace_edit(
-            profile_root,
+            profile,
             workspace_root,
             agent,
             &rel,
@@ -2587,7 +2648,7 @@ pub fn workspace_fork(
 /// branch without touching the primary workspace.
 #[allow(clippy::too_many_arguments)]
 pub fn workspace_fork_edit(
-    profile_root: &Path,
+    profile: WorkspaceProfile<'_>,
     workspace_root: &Path,
     branch: &str,
     agent: &str,
@@ -2605,7 +2666,7 @@ pub fn workspace_fork_edit(
         ));
     }
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile.root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let mut proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -2633,7 +2694,8 @@ pub fn workspace_fork_edit(
     let (norm_path, phys_path) = fork_jail.resolve_rel(rel_path)?;
     let post_digest = blake3_hex(new_bytes);
 
-    if detect_forbidden_secret(new_bytes).is_some() {
+    profile.require_custody(&jail)?;
+    if profile.protected(new_bytes) {
         let ref_op = format!("op-fork-refused-{}", witness.head_seq() + 1);
         witness
             .append(
@@ -2652,7 +2714,7 @@ pub fn workspace_fork_edit(
         let _ = rebuild_and_persist_atlas(&jail)?;
         return Err(WorkflowError::new(
             "EXFIL_REFUSED",
-            format!("refused writing secret/canary material into fork `{branch}:{norm_path}`"),
+            format!("refused writing protected material into fork `{branch}:{norm_path}`"),
             JsonValue::obj(vec![
                 ("branch", JsonValue::str_val(branch)),
                 ("path", JsonValue::str_val(&norm_path)),
@@ -2907,7 +2969,7 @@ pub fn workspace_compare(
 /// optimistic base-tree conflict protection, secret scanning, `depotd` pre-promotion
 /// snapshots, and full `workspace_undo` reversibility.
 pub fn workspace_promote(
-    profile_root: &Path,
+    profile: WorkspaceProfile<'_>,
     workspace_root: &Path,
     branch: &str,
     actor: &str,
@@ -2916,7 +2978,7 @@ pub fn workspace_promote(
     validate_branch_name(branch)?;
     validate_agent_name(actor)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile.root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -2979,6 +3041,7 @@ pub fn workspace_promote(
         },
     }
 
+    profile.require_custody(&jail)?;
     let mut changes: Vec<PromoteChange> = Vec::new();
     for (rel, b_digest) in &branch_map {
         if primary_map.get(rel) == Some(b_digest) {
@@ -2989,10 +3052,10 @@ pub fn workspace_promote(
         let new_bytes = fs::read(&b_phys).map_err(|e| {
             WorkflowError::new("IO_ERROR", format!("read fork file {rel} failed: {e}"), JsonValue::Null)
         })?;
-        if detect_forbidden_secret(&new_bytes).is_some() {
+        if profile.protected(&new_bytes) {
             return Err(WorkflowError::new(
                 "EXFIL_REFUSED",
-                format!("refused promoting secret/canary material in `{branch}:{rel}`"),
+                format!("refused promoting protected material in `{branch}:{rel}`"),
                 JsonValue::obj(vec![
                     ("branch", JsonValue::str_val(branch)),
                     ("path", JsonValue::str_val(rel)),

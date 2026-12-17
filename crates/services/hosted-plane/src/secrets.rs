@@ -647,6 +647,56 @@ impl SecretsVault {
         })
     }
 
+    /// A reopened audit journal does not restore credential custody. A writer
+    /// must see the same history as the broker, including all earlier versions.
+    pub(crate) fn covers_workspace_history(
+        live: Option<&Self>,
+        jail: &ProfileJail,
+    ) -> Result<bool, PlaneError> {
+        let audit = HostedWitness::open(jail, "secrets-witness.log")?;
+        let versions = audit
+            .records()
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.payload.get("method").and_then(JsonValue::as_str),
+                    Some("secret.add" | "secret.rotate")
+                )
+            })
+            .count();
+        let Some(vault) = live else {
+            return Ok(versions == 0);
+        };
+        Ok(vault.witness.log_path() == audit.log_path()
+            && vault.witness.head_hash() == audit.head_hash()
+            && vault
+                .secrets
+                .values()
+                .map(|entry| entry.all_historical_materials.len())
+                .sum::<usize>()
+                == versions)
+    }
+
+    /// Only a decision leaves custody. Check arbitrary bytes, including binary
+    /// fork contents, without exporting or logging the matched credential.
+    pub(crate) fn contains_credential(&self, bytes: &[u8]) -> bool {
+        self.secrets.values().any(|entry| {
+            entry.all_historical_materials.iter().any(|material| {
+                let raw = material.as_slice();
+                if raw.is_empty() || raw.len() > bytes.len() {
+                    return false;
+                }
+                if bytes.windows(raw.len()).any(|window| window == raw) {
+                    return true;
+                }
+                let hex = hex_bytes(raw);
+                bytes
+                    .windows(hex.len())
+                    .any(|window| window.eq_ignore_ascii_case(hex.as_bytes()))
+            })
+        })
+    }
+
     /// Scrub every raw and hex-encoded secret material from any diagnostic or
     /// crash buffer (`fos-p148`, `FOS-INV-23`). Applies needles longest-first so
     /// a shorter prefix/substring secret can never leave a longer secret's suffix

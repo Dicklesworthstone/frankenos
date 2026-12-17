@@ -23,7 +23,9 @@ Strict Doctrine C5 three-state exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import secrets
 import shutil
 import socket
@@ -31,6 +33,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -401,6 +404,12 @@ def main() -> int:
     scratch = safe_scratch_base() / f"nic-live-{arch}-{secrets.token_hex(4)}"
     scratch.mkdir(parents=True, exist_ok=False)
 
+    # The landing gate binds the closing row to its run (frame_evidence.nic_observation).
+    # The attempts stay short: with tcp= and http= the guest's ready line is 370 of the
+    # 384 bytes its marker buffer holds, and an overflow reports ready as failed. The
+    # per-run nonce in the served body already makes each guest answer fresh.
+    landing = os.environ.get("FOS_FRAME_RUN")
+    run = "nic-" + (uuid.UUID(landing).hex if landing else secrets.token_hex(4))
     nonce = secrets.token_hex(8)
     http_body = (
         f'NAME="FrankenOS"\n'
@@ -518,6 +527,22 @@ def main() -> int:
         **stack_info,
     }
     print(json.dumps(report, indent=2, sort_keys=True))
+    # The only line the landing gate keeps: public fields, no host paths or guest bytes.
+    row = {
+        "arch": arch,
+        "run": run,
+        "tree": report["tree"],
+        "embedding": "Native",
+        "efi_sha256": hashlib.sha256(efi_bytes).hexdigest(),
+        "status": report["status"],
+        "tcp": rf.get("tcp"),
+        "http": rf.get("http"),
+        "expected_http": want_http,
+        "host_echo_hits": len(echo_srv.received),
+        "host_http_hits": len(http_srv.requests),
+        "rst_tcp": rrf.get("tcp"),
+    }
+    print("row=nic " + json.dumps(row, sort_keys=True))
     return 0 if not errors else 1
 
 

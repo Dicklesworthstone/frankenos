@@ -152,6 +152,43 @@ def observation(row, manifest, arch, step):
         raise ValueError("terminal stage")
 
 
+# fos-5cdmi, fos-hkqeg: the guest's in-kernel TCP/IP stack against live host servers over SLIRP,
+# booted from the same verified EFI as FRM.02/FRM.03.
+NIC_SCRIPT = "scripts/test_guest_nic_tcp_http.py"
+NIC_LANES = {"NET.01 QEMU TCP/HTTP x86_64": "x86_64", "NET.01 QEMU TCP/HTTP aarch64": "aarch64"}
+# The served /os-release body is fixed text, the ISA name and a 16-hex per-run nonce.
+NIC_BODY_BYTES = {"x86_64": 109, "aarch64": 110}
+NIC_ECHO_BYTES = len(b"frankenos-nic-echo-v1")
+
+
+def nic_observation(row, manifest, arch):
+    """One closing row for this run: the echo and the GET of a fresh body answered, the closed port refused."""
+    if not isinstance(row, dict):
+        raise ValueError("unexpected row")
+    expected = dict(arch=arch, run="nic-" + uuid.UUID(manifest["run"]).hex, tree=manifest["tree"],
+                    embedding="Native", status="passed", rst_tcp="err:net_tcp")
+    measured = {"efi_sha256", "tcp", "http", "expected_http", "host_echo_hits", "host_http_hits"}
+    if set(row) != expected.keys() | measured:
+        raise ValueError("row schema")
+    for key, value in expected.items():
+        if type(row[key]) is not str or row[key] != value:
+            raise ValueError(key)
+    digest = row["efi_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
+        raise ValueError("efi_sha256")
+    tcp = row["tcp"]
+    frames = re.fullmatch(rf"ok:{NIC_ECHO_BYTES}:(\d{{1,4}})/(\d{{1,4}})", tcp) if isinstance(tcp, str) else None
+    if not frames or int(frames[1]) < 3 or int(frames[2]) < 2:
+        raise ValueError("tcp")
+    http = row["expected_http"]
+    if (not isinstance(http, str) or row["http"] != http
+            or not re.fullmatch(rf"ok:200:{NIC_BODY_BYTES[arch]}:[0-9a-f]{{16}}", http)):
+        raise ValueError("http")
+    for key in ("host_echo_hits", "host_http_hits"):
+        if type(row[key]) is not int or row[key] < 1:
+            raise ValueError(key)
+
+
 # fos-tk1b9, fos-i12zh: each loader runs on EDK2's 128 KiB DXE stack, with a guard page below it.
 # An overrun hangs the guest before its loader line, so FRM.02 and FRM.03 bound the loader's own
 # static worst case below the PE entry point. The remaining 32 KiB is for the firmware services

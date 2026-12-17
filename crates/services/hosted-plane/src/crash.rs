@@ -8,7 +8,9 @@ use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::process::ExitStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ClearanceLevel {
@@ -38,6 +40,24 @@ impl BootSlot {
         match self {
             Self::SlotA => "slot-a",
             Self::SlotB => "slot-b",
+        }
+    }
+}
+
+/// Hosted processes have a wait status, never a guest boot slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashOrigin {
+    Boot(BootSlot),
+    Worker(ExitStatus),
+}
+
+impl CrashOrigin {
+    fn binding(self, kind: CrashKind) -> String {
+        match self {
+            // Preserve the original core-fault envelope.
+            Self::Boot(slot) if kind == CrashKind::CoreFault => slot.as_str().to_owned(),
+            Self::Boot(slot) => format!("{}:{}", slot.as_str(), kind.as_str()),
+            Self::Worker(status) => format!("worker-v1:{}:{}", kind.as_str(), status.into_raw()),
         }
     }
 }
@@ -100,7 +120,7 @@ pub struct CrashRecord {
     pub crash_id: String,
     pub kind: CrashKind,
     pub component: String,
-    pub boot_slot: BootSlot,
+    pub origin: CrashOrigin,
     pub trap_or_signal: String,
     pub nested_fault_metadata_only: bool,
     // Operator-tier diagnostic fields
@@ -117,7 +137,7 @@ pub struct CrashView {
     pub crash_id: String,
     pub kind: CrashKind,
     pub component: String,
-    pub boot_slot: BootSlot,
+    pub origin: CrashOrigin,
     pub trap_or_signal: String,
     pub nested_fault_metadata_only: bool,
     pub record_digest: String,
@@ -129,12 +149,35 @@ pub struct CrashView {
 }
 
 impl CrashRecord {
+    pub(crate) fn worker(
+        crash_id: &str,
+        kind: CrashKind,
+        component: &str,
+        status: ExitStatus,
+        region_id: u64,
+        witness_seq: u64,
+        diagnostic: &str,
+    ) -> Self {
+        Self::capture(
+            crash_id,
+            kind,
+            component,
+            CrashOrigin::Worker(status),
+            &status.to_string(),
+            region_id,
+            Vec::new(),
+            witness_seq,
+            diagnostic,
+            false,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn capture(
         crash_id: &str,
         kind: CrashKind,
         component: &str,
-        boot_slot: BootSlot,
+        origin: CrashOrigin,
         trap_or_signal: &str,
         region_id: u64,
         symbolized_frames: Vec<String>,
@@ -155,7 +198,7 @@ impl CrashRecord {
         let canonical = format!(
             "{crash_id}|{}|{component}|{}|{trap_or_signal}|{region_id}|{witness_seq}|{}|{nested_fault_metadata_only}",
             kind.as_str(),
-            boot_slot.as_str(),
+            origin.binding(kind),
             frames.join(",")
         );
         let record_digest = blake3_hex(canonical.as_bytes());
@@ -163,7 +206,7 @@ impl CrashRecord {
             crash_id: crash_id.to_string(),
             kind,
             component: component.to_string(),
-            boot_slot,
+            origin,
             trap_or_signal: trap_or_signal.to_string(),
             nested_fault_metadata_only,
             region_id,
@@ -181,7 +224,7 @@ impl CrashRecord {
                 crash_id: self.crash_id.clone(),
                 kind: self.kind,
                 component: self.component.clone(),
-                boot_slot: self.boot_slot,
+                origin: self.origin,
                 trap_or_signal: self.trap_or_signal.clone(),
                 nested_fault_metadata_only: self.nested_fault_metadata_only,
                 record_digest: self.record_digest.clone(),
@@ -195,13 +238,14 @@ impl CrashRecord {
                 crash_id: self.crash_id.clone(),
                 kind: self.kind,
                 component: self.component.clone(),
-                boot_slot: self.boot_slot,
+                origin: self.origin,
                 trap_or_signal: self.trap_or_signal.clone(),
                 nested_fault_metadata_only: self.nested_fault_metadata_only,
                 record_digest: self.record_digest.clone(),
                 viewer_clearance: clearance,
                 region_id: Some(self.region_id),
-                symbolized_frames: Some(self.symbolized_frames.clone()),
+                symbolized_frames: matches!(self.origin, CrashOrigin::Boot(_))
+                    .then(|| self.symbolized_frames.clone()),
                 witness_seq: Some(self.witness_seq),
                 private_payload: None,
             },
@@ -209,13 +253,14 @@ impl CrashRecord {
                 crash_id: self.crash_id.clone(),
                 kind: self.kind,
                 component: self.component.clone(),
-                boot_slot: self.boot_slot,
+                origin: self.origin,
                 trap_or_signal: self.trap_or_signal.clone(),
                 nested_fault_metadata_only: self.nested_fault_metadata_only,
                 record_digest: self.record_digest.clone(),
                 viewer_clearance: clearance,
                 region_id: Some(self.region_id),
-                symbolized_frames: Some(self.symbolized_frames.clone()),
+                symbolized_frames: matches!(self.origin, CrashOrigin::Boot(_))
+                    .then(|| self.symbolized_frames.clone()),
                 witness_seq: Some(self.witness_seq),
                 private_payload: Some(self.private_payload.clone()),
             },
@@ -227,7 +272,6 @@ impl CrashRecord {
             ("crash_id", JsonValue::str_val(&view.crash_id)),
             ("kind", JsonValue::str_val(view.kind.as_str())),
             ("component", JsonValue::str_val(&view.component)),
-            ("boot_slot", JsonValue::str_val(view.boot_slot.as_str())),
             ("trap_or_signal", JsonValue::str_val(&view.trap_or_signal)),
             (
                 "nested_fault_metadata_only",
@@ -239,6 +283,19 @@ impl CrashRecord {
                 JsonValue::str_val(view.viewer_clearance.as_str()),
             ),
         ];
+        match view.origin {
+            CrashOrigin::Boot(slot) => {
+                fields.push(("boot_slot", JsonValue::str_val(slot.as_str())))
+            }
+            CrashOrigin::Worker(status) => {
+                fields.push(("backtrace_state", JsonValue::str_val("unavailable")));
+                if let Some(code) = status.code() {
+                    fields.push(("exit_code", JsonValue::Int(i64::from(code))));
+                } else if let Some(signal) = status.signal() {
+                    fields.push(("signal", JsonValue::Int(i64::from(signal))));
+                }
+            }
+        }
         if let Some(rid) = view.region_id {
             fields.push(("region_id", JsonValue::Int(rid as i64)));
         }
@@ -264,7 +321,8 @@ impl CrashRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedCrashBlob {
     pub crash_id: String,
-    pub crash_slot: BootSlot,
+    pub origin: CrashOrigin,
+    pub kind: CrashKind,
     pub cpu_id: u32,
     pub nested_fault_metadata_only: bool,
     pub nonce_hex: String,
@@ -348,14 +406,15 @@ impl SealedCrashBlob {
             format!(
                 "fos-crash-mac:{vault_key}:{}:{}:{cpu_id}:{}:{nonce_hex}:{ciphertext_hex}",
                 record.crash_id,
-                record.boot_slot.as_str(),
+                record.origin.binding(record.kind),
                 record.nested_fault_metadata_only,
             )
             .as_bytes(),
         );
         Self {
             crash_id: record.crash_id.clone(),
-            crash_slot: record.boot_slot,
+            origin: record.origin,
+            kind: record.kind,
             cpu_id,
             nested_fault_metadata_only: record.nested_fault_metadata_only,
             nonce_hex,
@@ -369,7 +428,7 @@ impl SealedCrashBlob {
             format!(
                 "fos-crash-mac:{vault_key}:{}:{}:{}:{}:{}:{}",
                 self.crash_id,
-                self.crash_slot.as_str(),
+                self.origin.binding(self.kind),
                 self.cpu_id,
                 self.nested_fault_metadata_only,
                 self.nonce_hex,
@@ -400,9 +459,9 @@ impl SealedCrashBlob {
         };
         Ok(CrashRecord {
             crash_id: parts[0].to_string(),
-            kind: CrashKind::CoreFault,
+            kind: self.kind,
             component: parts[1].to_string(),
-            boot_slot: self.crash_slot,
+            origin: self.origin,
             trap_or_signal: parts[2].to_string(),
             nested_fault_metadata_only: self.nested_fault_metadata_only,
             region_id,
@@ -453,7 +512,7 @@ impl PerCpuCrashContext {
             crash_id,
             CrashKind::CoreFault,
             component,
-            boot_slot,
+            CrashOrigin::Boot(boot_slot),
             trap,
             region_id,
             frames,
@@ -504,6 +563,10 @@ impl LocalCrashStore {
     /// Write a sealed core-fault blob into the crash partition (e.g., from Slot B before reboot).
     pub fn write_partition_blob(&mut self, blob: SealedCrashBlob) {
         self.pending_partition = Some(blob);
+    }
+
+    pub(crate) fn partition_pending(&self) -> bool {
+        self.pending_partition.is_some()
     }
 
     /// Harvest the sealed partition blob after rebooting into an eligible fallback slot
@@ -617,7 +680,7 @@ pub fn run_rel06_integrated(
         "crash-svc-001",
         CrashKind::ComponentFault,
         "ffsd.ext4_worker",
-        BootSlot::SlotA,
+        CrashOrigin::Boot(BootSlot::SlotA),
         "SIGSEGV_CONFINED",
         77,
         vec!["ffsd::journal::commit".into(), "ffsd::worker::step".into()],
@@ -693,9 +756,25 @@ pub fn run_rel06_integrated(
     let nested_rec = nested_blob
         .open(vault_key)
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
+    let mut nested_store = LocalCrashStore::new();
+    nested_store.write_partition_blob(nested_blob);
+    let nested_id = nested_store
+        .harvest_on_fallback_boot(BootSlot::SlotA)
+        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
+    nested_store.unlock_vault(vault_key);
+    let nested_view = nested_store
+        .read_harvested_core_fault(&nested_id, ClearanceLevel::PrivateSecret, Some(vault_key))
+        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
     let nested_ok = nested_rec.nested_fault_metadata_only
         && nested_rec.symbolized_frames.is_empty()
-        && nested_rec.private_payload.is_empty();
+        && nested_rec.private_payload.is_empty()
+        && nested_view.nested_fault_metadata_only
+        && nested_view
+            .symbolized_frames
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+        && nested_view.private_payload.as_deref() == Some("")
+        && nested_store.external_egress_bytes == 0;
 
     store.write_partition_blob(blob.clone());
     // Harvest on fallback Slot A BEFORE vault unlock
@@ -726,12 +805,19 @@ pub fn run_rel06_integrated(
     let op_core = store
         .read_harvested_core_fault(&harvested_id, ClearanceLevel::Operator, Some(vault_key))
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
-    let op_core_ok = op_core.boot_slot == BootSlot::SlotB
+    let op_core_ok = op_core.origin == CrashOrigin::Boot(BootSlot::SlotB)
         && op_core.private_payload.is_none()
         && op_core
             .symbolized_frames
             .as_ref()
             .is_some_and(|f| f.len() == 1);
+    let private_core = store
+        .read_harvested_core_fault(
+            &harvested_id,
+            ClearanceLevel::PrivateSecret,
+            Some(vault_key),
+        )
+        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
     // Tampered sealed blob fails MAC check!
     let mut tampered = blob;
     tampered.ciphertext_hex.replace_range(0..2, "ff");
@@ -746,6 +832,10 @@ pub fn run_rel06_integrated(
         && unauth_refused
         && wrong_key_refused
         && op_core_ok
+        && private_core
+            .private_payload
+            .as_ref()
+            .is_some_and(|p| p.contains(&canary))
         && tamper_caught
         && store.external_egress_bytes == 0;
 
@@ -756,6 +846,7 @@ pub fn run_rel06_integrated(
         ("embedding", JsonValue::str_val("Hosted")),
         ("fos_644h7", JsonValue::Bool(fos_644h7)),
         ("fos_qzqix", JsonValue::Bool(fos_qzqix)),
+        ("nested_harvest", CrashRecord::view_to_json(&nested_view)),
         (
             "egress_bytes",
             JsonValue::Int(store.external_egress_bytes as i64),

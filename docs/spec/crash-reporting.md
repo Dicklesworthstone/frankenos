@@ -12,6 +12,15 @@ core-fault recording, and once-only fallback-boot harvesting (`crates/services/h
 
 ## Objects and transitions
 
+- Hosted worker reports (`fos-jm7ea`) come from the supervisor's terminal wait status.
+  Publish exactly one of `exit_code` and `signal`. Keep the process identity and generation
+  in the restricted diagnostic. Omit the boot slot and frames and report
+  `backtrace_state=unavailable`. A wait error cannot establish an exit or authorize
+  a replacement. An explicit service fault must record the outcome of the wait too.
+- `fos crash seal-core <crash_id> <vault_key>` selects a local observation. Reject unknown
+  records and caller-supplied fault fields before touching the partition. Preserve the
+  observed kind and status through harvest, and refuse to replace an unharvested record.
+  The separate `rel06` exercise models slot fallback and nested core faults.
 - `CrashRecord` / `CrashView`: separates public fault metadata (`crash_id`, `component`,
   `boot_slot`, `trap_or_signal`, `record_digest`), operator diagnostic fields (`region_id`,
   `symbolized_frames`, `witness_seq`), and private secret payload (`private_payload`).

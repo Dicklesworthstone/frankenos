@@ -25,7 +25,7 @@ fn fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest() {
         "crash-ks-1",
         hosted_plane::crash::CrashKind::CoreFault,
         "test-comp",
-        hosted_plane::crash::BootSlot::SlotA,
+        hosted_plane::crash::CrashOrigin::Boot(hosted_plane::crash::BootSlot::SlotA),
         "TRAP",
         1,
         vec![],
@@ -39,6 +39,12 @@ fn fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest() {
         &b1.ciphertext_hex[..6],
         &b2.ciphertext_hex[..6],
         "first 3 ciphertext bytes must depend on vault key, not fixed blake3: prefix"
+    );
+    let mut meta_tampered = b1.clone();
+    meta_tampered.kind = hosted_plane::crash::CrashKind::ServiceCrash;
+    assert_eq!(
+        meta_tampered.open("key-alpha"),
+        Err(hosted_plane::crash::CrashError::TamperedRecord)
     );
     let mut meta_tampered = b1.clone();
     meta_tampered.nested_fault_metadata_only = true;

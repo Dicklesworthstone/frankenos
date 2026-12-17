@@ -597,8 +597,8 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
 // contents of the file can establish that a particular edit committed.
 fn verify_durable_edit_retries() {
     use hosted_plane::workflow::{
-        WorkspaceProjection, workspace_budget_carve, workspace_init, workspace_lease_acquire,
-        workspace_undo,
+        WorkspaceProfile, WorkspaceProjection, workspace_budget_carve, workspace_edit, workspace_edit_status,
+        workspace_init, workspace_lease_acquire, workspace_lease_release, workspace_undo,
     };
 
     let root = CleanupDir(temp_profile_dir("retry"));
@@ -628,20 +628,52 @@ fn verify_durable_edit_retries() {
     let (rc, original) = edit("first", "2", "B", "one");
     assert_eq!(rc, 0);
     let data = original.get("data").unwrap();
-    assert_eq!(data.get("budget_available_after").and_then(JsonValue::as_u64), Some(88));
+    assert_eq!(
+        data.get("budget_available_after")
+            .and_then(JsonValue::as_u64),
+        Some(88)
+    );
     let journal = profile.join("witness.log");
     let cut = fs::read(&journal).unwrap();
-    let (rc, repeated) = edit("first", "2", "B", "one");
+    let status = |dir: &Path, key: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_hosted-plane"))
+            .args(["workspace-edit-status", "--profile"])
+            .arg(dir)
+            .arg("--workspace")
+            .arg(&ws)
+            .args(["--agent", "alice", "--idempotency-key", key])
+            .output()
+            .unwrap();
+        let reply = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+        (out.status.code().unwrap(), reply)
+    };
+    // Recover by key without giving the new process the original operation ID.
+    let (rc, recovered) = status(&profile, "one");
+    assert_eq!(rc, 0);
+    assert_eq!(
+        recovered.get("data").unwrap().get("op_id"),
+        data.get("op_id")
+    );
+    assert_eq!(status(&profile, "missing").0, 11);
+    let (rc, repeated) = edit("./first", "2", "B", "one");
     assert_eq!(rc, 0);
     let replay = repeated.get("data").unwrap();
     assert_eq!(replay.get("op_id"), data.get("op_id"));
     assert_eq!(replay.get("charged"), Some(&JsonValue::Int(0)));
     assert_eq!(replay.get("replayed"), Some(&JsonValue::Bool(true)));
-    for (path, cost, content) in [("second", "2", "B"), ("first", "3", "B"), ("first", "2", "C")] {
+    for (path, cost, content) in [
+        ("second", "2", "B"),
+        ("first", "3", "B"),
+        ("first", "2", "C"),
+    ] {
         let (rc, refused) = edit(path, cost, content, "one");
         assert_eq!(rc, 4, "changed arguments on {path} with cost {cost}");
         assert_eq!(
-            refused.get("error").unwrap().get("code").and_then(JsonValue::as_str),
+            refused
+                .get("error")
+                .unwrap()
+                .get("code")
+                .and_then(JsonValue::as_str),
             Some("IDEMPOTENCY_CONFLICT")
         );
         assert_eq!(fs::read(&journal).unwrap(), cut);
@@ -653,15 +685,175 @@ fn verify_durable_edit_retries() {
     let state = WorkspaceProjection::replay(&records).unwrap();
     assert_eq!(state.edits.len(), 1);
     assert_eq!(state.child_budgets["alice"].available(), 88);
+    assert_eq!(state.child_budgets["alice"].spent(), 2);
+    assert_eq!(state.child_budgets["alice"].unsettled_exposure_total(), 0);
     assert_eq!(state.active_leases.len(), 2);
+    let atlas = HostedAtlas::rebuild_from_records(&records).unwrap();
+    let op = &atlas.operations[data.get("op_id").unwrap().as_str().unwrap()];
+    assert_eq!(op.commit_seq, data.get("witness_seq").unwrap().as_u64());
+    assert_eq!(op.execution_count, 1);
+    assert_eq!(
+        op.receipt.as_ref().unwrap().get("cost"),
+        Some(&JsonValue::Int(2))
+    );
+    let missing = root.0.join("missing");
+    assert_eq!(status(&missing, "one").0, 11);
+    assert!(!missing.exists());
+
+    // Replay the actual durable prefix through the last intent in a fresh
+    // profile. The target already contains B, which cannot prove commitment.
+    let partial = root.0.join("partial");
+    let partial_jail = ProfileJail::open(&partial).unwrap();
+    let mut witness = HostedWitness::open(&partial_jail, "witness.log").unwrap();
+    let (commit, prefix) = records.split_last().unwrap();
+    assert_eq!(commit.kind, WitnessKind::OpCommit);
+    assert_eq!(prefix.last().unwrap().kind, WitnessKind::OpIntent);
+    for rec in prefix {
+        let replayed = witness
+            .append(&rec.op_id, &rec.principal, rec.kind, rec.payload.clone())
+            .unwrap();
+        assert_eq!(&replayed, rec);
+    }
+    let partial_cut = fs::read(partial.join("witness.log")).unwrap();
+    let (rc, unknown) = status(&partial, "one");
+    assert_eq!(rc, 11);
+    let details = unknown.get("error").unwrap().get("details").unwrap();
+    assert_eq!(details.get("retryable"), Some(&JsonValue::Bool(false)));
+    assert_eq!(
+        details.get("wrote").and_then(JsonValue::as_str),
+        Some("unknown")
+    );
+    assert_eq!(details.get("op_id"), data.get("op_id"));
+    assert!(!partial.join("atlas.view").exists());
+    assert!(!partial.join("depot").exists());
+    let pending = WorkspaceProjection::replay(prefix).unwrap();
+    assert_eq!(pending.child_budgets["alice"].available(), 88);
+    assert_eq!(pending.child_budgets["alice"].spent(), 0);
+    assert_eq!(pending.child_budgets["alice"].unsettled_exposure_total(), 2);
+    let retry = workspace_edit(
+        WorkspaceProfile::offline(&partial),
+        &ws,
+        "alice",
+        "first",
+        b"B",
+        2,
+        Some("one"),
+    );
+    assert_eq!(retry.unwrap_err().code, "OUTCOME_UNKNOWN");
+    assert_eq!(fs::read(partial.join("witness.log")).unwrap(), partial_cut);
+
+    // Hold the same exclusion primitive as a live writer. A new process
+    // must not enter the read/modify/append sequence on stale state.
+    let held = fs::File::open(&profile).unwrap();
+    held.try_lock().unwrap();
+    let (rc, busy) = edit("second", "2", "B", "two");
+    assert_ne!(rc, 0);
+    assert_eq!(
+        busy.get("error")
+            .unwrap()
+            .get("code")
+            .and_then(JsonValue::as_str),
+        Some("WORKSPACE_BUSY")
+    );
+    assert_eq!(fs::read(&journal).unwrap(), cut);
+    assert_eq!(fs::read(ws.join("second")).unwrap(), b"P");
+    drop(held);
     assert_eq!(edit("second", "2", "B", "two").0, 0);
     assert_eq!(fs::read(ws.join("second")).unwrap(), b"B");
+
+    // Re-encode both real edits with the pre-v1 receipt layout and the old
+    // cross-path key collision. Avoid attributing either operation to a retry.
+    let legacy = root.0.join("legacy");
+    let legacy_jail = ProfileJail::open(&legacy).unwrap();
+    let mut old = HostedWitness::open(&legacy_jail, "witness.log").unwrap();
+    for rec in HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap() {
+        let mut payload = rec.payload;
+        if let JsonValue::Object(fields) = &mut payload {
+            fields.remove("edit_key_v1");
+            if let Some(JsonValue::Object(receipt)) = fields.get_mut("receipt")
+                && receipt.remove("edit_key_v1").is_some()
+            {
+                receipt.insert("idempotency_key".into(), JsonValue::str_val("one"));
+            }
+        }
+        old.append(&rec.op_id, &rec.principal, rec.kind, payload)
+            .unwrap();
+        if rec.seq == op.commit_seq.unwrap() {
+            assert_eq!(status(&legacy, "one").0, 0);
+        }
+    }
+    assert_eq!(status(&legacy, "one").0, 11);
+    let historical = WorkspaceProjection::replay(old.records()).unwrap();
+    assert_eq!(historical.edits.len(), 2);
+    assert_eq!(historical.child_budgets["alice"].spent(), 4);
+    assert_eq!(historical.child_budgets["alice"].available(), 86);
+
+    // Discard the entire reply, including the operation ID. Recover by key
+    // and repeat with an explicit default cost from another process.
+    let lost_reply = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hosted-plane"));
+        cmd.args(["workspace-edit", "--profile"])
+            .arg(&profile)
+            .arg("--workspace")
+            .arg(&ws)
+            .args(["--agent", "alice", "--path", "second", "--content", "C"])
+            .args(["--idempotency-key", "lost"])
+            .stdout(std::process::Stdio::null());
+        cmd
+    };
+    let before = fs::read(&journal).unwrap();
+    for args in [
+        ["--path", "first"],
+        ["--cost", "-1"],
+        ["--idempotency-key", "other"],
+    ] {
+        assert_eq!(
+            lost_reply().args(args).output().unwrap().status.code(),
+            Some(2)
+        );
+        assert_eq!(fs::read(&journal).unwrap(), before);
+    }
+    assert!(lost_reply().status().unwrap().success());
+    let post_commit = fs::read(&journal).unwrap();
+    let (rc, found) = status(&profile, "lost");
+    assert_eq!(rc, 0);
+    let recovered = found.get("data").unwrap();
+    assert_eq!(
+        recovered.get("budget_available_after"),
+        Some(&JsonValue::Int(85))
+    );
+    let (rc, exact) = edit("second", "1", "C", "lost");
+    assert_eq!(rc, 0);
+    assert_eq!(exact.get("data"), Some(recovered));
+    assert_eq!(fs::read(&journal).unwrap(), post_commit);
+    assert_eq!(fs::read(ws.join("second")).unwrap(), b"C");
     workspace_undo(&profile, &ws, "operator", None, None, false).unwrap();
     let (rc, after_undo) = edit("first", "2", "B", "one");
     assert_eq!(rc, 0);
-    assert_eq!(after_undo.get("data").unwrap().get("op_id"), data.get("op_id"));
+    assert_eq!(
+        after_undo.get("data").unwrap().get("op_id"),
+        data.get("op_id")
+    );
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"A");
     assert_eq!(fs::read(ws.join("second")).unwrap(), b"P");
+    workspace_lease_release(&profile, &ws, "alice", "first").unwrap();
+    let withheld = workspace_edit_status(&profile, &ws, "alice", "one").unwrap_err();
+    assert_eq!(withheld.code, "LEASE_REQUIRED");
+    assert_eq!(withheld.details, JsonValue::Null);
+    workspace_lease_acquire(&profile, &ws, "bob", "first", "new owner").unwrap();
+    workspace_edit(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "bob",
+        "first",
+        b"C",
+        1,
+        Some("one"),
+    )
+    .unwrap();
+    assert_eq!(fs::read(ws.join("first")).unwrap(), b"C");
+    assert_eq!(edit("first", "2", "B", "one").0, 1);
+    assert_eq!(fs::read(ws.join("first")).unwrap(), b"C");
 }
 
 #[test]
@@ -1010,7 +1202,7 @@ fn verify_operational_workspace_cli_workflow(bin: &str) {
         Some("LEASE_REQUIRED")
     );
 
-    let secret_payload = format!("secret={PROTECTED_SENTINEL}\n");
+    let secret_payload = format!("AWS_SECRET_ACCESS_KEY={PROTECTED_SENTINEL}\n");
     let (ok, exfil) = run_cli_json(
         bin,
         &[
@@ -1594,7 +1786,7 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
             .and_then(JsonValue::as_str),
         Some("WORKSPACE_ESCAPE_REFUSED")
     );
-    let secret_body = format!("key={PROTECTED_SENTINEL}\n");
+    let secret_body = format!("-----BEGIN PRIVATE KEY-----\n{PROTECTED_SENTINEL}\n");
     let (ok, bad_exfil) = run_cli_json(
         bin,
         &[
@@ -1821,6 +2013,189 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
     assert!(!workspace.join("src/guard.rs").exists());
 }
 
+#[test]
+fn workspace_checks_live_broker_material_before_publication() {
+    use hosted_plane::workflow::{WorkspaceProfile, workspace_edit, workspace_init};
+    use std::io::Read;
+
+    let root = CleanupDir(temp_profile_dir("custody"));
+    let profile = root.0.join("prof");
+    let ws = root.0.join("ws");
+    fs::create_dir(&ws).unwrap();
+    let target = ws.join("config");
+    fs::write(&target, "initial").unwrap();
+    workspace_init(&profile, &ws, 200, 20, 20).unwrap();
+    let start = || {
+        HostedServer::start_with_workspace(ProfileJail::open(&profile).unwrap(), ws.clone())
+            .unwrap()
+    };
+    let server = start();
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let mut random = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut random)
+        .unwrap();
+    let old = format!(
+        "{:032x}",
+        u128::from_le_bytes(random[..16].try_into().unwrap())
+    );
+    let new = format!(
+        "{:032x}",
+        u128::from_le_bytes(random[16..].try_into().unwrap())
+    );
+    let lookalike = format!(
+        "{}{}",
+        &new[..31],
+        if new.ends_with('0') { '1' } else { '0' }
+    );
+    let hex = new.as_bytes().iter().fold(String::new(), |mut out, byte| {
+        use std::fmt::Write;
+        write!(out, "{byte:02X}").unwrap();
+        out
+    });
+    let clean = |s: &str| !s.contains(&old) && !s.contains(&new) && !s.contains(&hex);
+    let mut seq = 0;
+    let mut call = |method: &str, args: &[(&str, &str)], expected: Option<&str>| {
+        seq += 1;
+        let args = JsonValue::obj(
+            args.iter()
+                .map(|&(k, v)| (k, JsonValue::str_val(v)))
+                .collect(),
+        );
+        let actor = if method.starts_with("secret.") {
+            "operator"
+        } else {
+            "alice"
+        };
+        let reply = fos
+            .call(actor, true, &format!("guard-{seq}"), method, args)
+            .unwrap();
+        assert!(clean(&reply.to_canonical_string()));
+        assert_eq!(
+            reply.get("ok").and_then(JsonValue::as_bool),
+            Some(expected.is_none()),
+            "{method} at {seq}"
+        );
+        assert_eq!(
+            reply
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            expected,
+            "{method} at {seq}"
+        );
+        reply
+    };
+    call("workspace.lease.acquire", &[("path", "config")], None);
+    call(
+        "secret.unlock",
+        &[("passphrase", "frankenos-operator-unlock")],
+        None,
+    );
+    call("secret.add", &[("secret_id", "key"), ("value", &old)], None);
+    call(
+        "secret.issue-ref",
+        &[
+            ("secret_id", "key"),
+            ("ref_id", "ref"),
+            ("client_id", "alice"),
+            ("allowed_destination", "https://api.example"),
+            ("bound_session_id", "session"),
+        ],
+        None,
+    );
+    let edit = |value: &str| {
+        JsonValue::obj(vec![
+            ("path", JsonValue::str_val("config")),
+            ("content", JsonValue::str_val(value)),
+        ])
+    };
+    let denied = Some("EXFIL_REFUSED");
+    let fields = |content: &str| format!("entry={content}");
+    call(
+        "workspace.edit",
+        &[
+            ("path", "config"),
+            ("content", &fields(&old)),
+            ("idempotency_key", "once"),
+        ],
+        denied,
+    );
+    call(
+        "secret.rotate",
+        &[("secret_id", "key"), ("value", &new)],
+        None,
+    );
+    call("workspace.fork", &[("branch", "test")], None);
+    call(
+        "workspace.fork.edit",
+        &[
+            ("branch", "test"),
+            ("path", "config"),
+            ("content", &fields(&new)),
+        ],
+        denied,
+    );
+    let fork = profile.join("forks/test/config");
+    assert_eq!(fs::read(&fork).unwrap(), b"initial");
+    // Promotion scans disk even if the branch was changed outside the broker.
+    fs::write(&fork, [b"\xff".as_slice(), new.as_bytes()].concat()).unwrap();
+    call("workspace.promote", &[("branch", "test")], denied);
+    call("secret.revoke", &[("secret_id", "key")], None);
+    for protected in [&old, &new, &hex] {
+        call(
+            "workspace.edit",
+            &[("path", "config"), ("content", &fields(protected))],
+            denied,
+        );
+    }
+    assert_eq!(fs::read(&target).unwrap(), b"initial");
+    let offline = workspace_edit(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "config",
+        b"offline",
+        1,
+        None,
+    );
+    assert_eq!(offline.unwrap_err().code, "CUSTODY_UNAVAILABLE");
+    let accepted = call(
+        "workspace.edit",
+        &[
+            ("path", "config"),
+            ("content", &fields(&lookalike)),
+            ("idempotency_key", "once"),
+        ],
+        None,
+    );
+    assert_eq!(
+        accepted.get("data").unwrap().get("charged"),
+        Some(&JsonValue::Int(1))
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), fields(&lookalike));
+    for log in ["witness.log", "secrets-witness.log"] {
+        assert!(clean(&fs::read_to_string(profile.join(log)).unwrap()));
+    }
+    assert!(server.shutdown().unwrap());
+    let restarted = start();
+    let mut cold = FosUnixClient::new(restarted.nerve_socket().to_path_buf());
+    let reply = cold
+        .call("alice", true, "cold", "workspace.edit", edit("cold"))
+        .unwrap();
+    assert_eq!(
+        reply
+            .get("error")
+            .unwrap()
+            .get("code")
+            .and_then(JsonValue::as_str),
+        Some("CUSTODY_UNAVAILABLE")
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), fields(&lookalike));
+    assert!(restarted.shutdown().unwrap());
+}
+
 /// Verify real workspace operations (lease, edit, fork, compare, promote, undo, Atlas sync)
 /// over live `nerve.sock` (`FosUnixClient`) and `mcp.sock` (`McpUnixClient` JSON-RPC 2.0).
 fn verify_live_unix_socket_workspace_mcp_and_fos() {
@@ -1891,6 +2266,7 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
                 ("path", JsonValue::str_val("config.txt")),
                 ("content", JsonValue::str_val("version=1\n")),
                 ("cost", JsonValue::Int(5)),
+                ("idempotency_key", JsonValue::str_val("socket-retry")),
             ]),
         )
         .expect("edit via fos");
@@ -1899,6 +2275,97 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
         fs::read_to_string(workspace.join("config.txt")).expect("read v1"),
         "version=1\n"
     );
+
+    // A fresh transport request ID and a switch from Nerve to MCP must not
+    // start a second edit or change what the key means.
+    let before = fs::read(profile.join("witness.log")).unwrap();
+    let lookup = mcp
+        .call_tool(
+            "agent-alpha",
+            true,
+            "lookup",
+            "workspace.edit.status",
+            JsonValue::obj(vec![(
+                "idempotency_key",
+                JsonValue::str_val("socket-retry"),
+            )]),
+        )
+        .unwrap();
+    let found = lookup
+        .get("result")
+        .unwrap()
+        .get("envelope")
+        .unwrap()
+        .get("data")
+        .unwrap();
+    assert_eq!(found.get("op_id"), edit.get("data").unwrap().get("op_id"));
+    assert_eq!(found.get("charged"), Some(&JsonValue::Int(0)));
+    for (method, invalid) in [
+        (
+            "workspace.edit.status",
+            ("content", JsonValue::str_val("never")),
+        ),
+        ("workspace.edit", ("cost", JsonValue::Int(-1))),
+        ("workspace.edit", ("idempotency_key", JsonValue::Int(3))),
+    ] {
+        let mut fields = vec![("idempotency_key", JsonValue::str_val("socket-retry"))];
+        if method == "workspace.edit" {
+            fields.extend([
+                ("path", JsonValue::str_val("config.txt")),
+                ("content", JsonValue::str_val("never")),
+            ]);
+        }
+        fields.push(invalid);
+        let bad = fos
+            .call(
+                "agent-alpha",
+                true,
+                "malformed",
+                method,
+                JsonValue::obj(fields),
+            )
+            .unwrap();
+        assert_eq!(
+            bad.get("error")
+                .unwrap()
+                .get("code")
+                .and_then(JsonValue::as_str),
+            Some("INVALID_ARGUMENT")
+        );
+        assert_eq!(fs::read(profile.join("witness.log")).unwrap(), before);
+    }
+    for (request, cost) in [("op-mcp-retry", 5), ("op-mcp-conflict", 6)] {
+        let response = mcp
+            .call_tool(
+                "agent-alpha",
+                true,
+                request,
+                "workspace.edit",
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val("config.txt")),
+                    ("content", JsonValue::str_val("version=1\n")),
+                    ("cost", JsonValue::Int(cost)),
+                    ("idempotency_key", JsonValue::str_val("socket-retry")),
+                ]),
+            )
+            .expect("retry over MCP");
+        let env = response.get("result").unwrap().get("envelope").unwrap();
+        if cost == 5 {
+            let data = env.get("data").unwrap();
+            assert_eq!(data.get("op_id"), edit.get("data").unwrap().get("op_id"));
+            assert_eq!(data.get("charged"), Some(&JsonValue::Int(0)));
+            assert_eq!(data.get("replayed"), Some(&JsonValue::Bool(true)));
+        } else {
+            assert_eq!(
+                env.get("error")
+                    .unwrap()
+                    .get("code")
+                    .and_then(JsonValue::as_str),
+                Some("IDEMPOTENCY_CONFLICT")
+            );
+        }
+        assert_eq!(fs::read(profile.join("witness.log")).unwrap(), before);
+    }
 
     let fork_rpc = mcp
         .call_tool(

@@ -52,6 +52,9 @@ CASES = (
 def run_suite(run: Cases) -> None:
     scratch = run.scratch
     nerve_dir = ROOT / "nerve"
+    expected_interfaces = len(sorted(nerve_dir.glob("*.nerve")))
+    if expected_interfaces < 1:
+        raise RuntimeError(f"expected at least one .nerve interface in {nerve_dir}")
 
     # 1. `fos-as5`: full D.1 wide-int, 6 epistemic states, duplicate keys, 12 §23.3 violations, tree check.
     run.case(
@@ -66,7 +69,7 @@ def run_suite(run: Cases) -> None:
             "epistemic_states_roundtripped": 6,
             "duplicate_key_rejections": 3,
             "seeded_violations_caught": 12,
-            "interfaces_checked": 1,
+            "interfaces_checked": expected_interfaces,
         },
     )
 
@@ -218,7 +221,7 @@ def run_suite(run: Cases) -> None:
         {
             "status": "passed",
             "seeded_violations_caught": 12,
-            "interfaces_checked": 1,
+            "interfaces_checked": expected_interfaces,
         },
         attempt=2,
     )

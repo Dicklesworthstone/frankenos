@@ -39,12 +39,14 @@ import io
 import json
 import os
 import platform
+import select
 import socket
 import struct
 import subprocess
 import tarfile
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,6 +71,201 @@ def run_fos(fos_bin: Path, nerve_sock: Path | None, script: str, *, env_extra: d
     if env_extra:
         env.update(env_extra)
     return subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env)
+
+
+def check_worker_crash(fos: Path, server: Path, profile: Path, worker: dict) -> dict:
+    """Track the faulted, restarted worker from OS observation through harvest."""
+    def call(command: str) -> dict:
+        reply = run_fos(fos, server, f"fos crash {command} --json")
+        if reply.returncode != 0 or "CANARY_E2E_CORE" in reply.stdout + reply.stderr:
+            raise ValueError(f"crash {command.split()[0]} failed or disclosed client data")
+        return json.loads(reply.stdout)["data"]
+
+    summary = call("list")
+    crashes = summary["crashes"]
+    if summary["count"] != len(crashes) or len(crashes) != 2 or summary["external_egress_bytes"] != 0:
+        raise ValueError("expected exactly the two service faults and no egress")
+    record = crashes[0]
+    crash_id = record["crash_id"]
+    original = call(f"show {crash_id} --clearance operator")
+    if original["region_id"] != worker["new_region"] or original["record_digest"] != record["record_digest"]:
+        raise ValueError("wrong worker incarnation")
+    for view in (record, original):
+        if (view["kind"] != "component_fault" or view["component"] != "service.example"
+                or view["signal"] != 9 or view["backtrace_state"] != "unavailable"
+                or {"boot_slot", "symbolized_frames", "exit_code", "private_payload"} & view.keys()):
+            raise ValueError("worker status or clearance mismatch")
+
+    # Bypass CLI parsing to prove the plane itself rejects supplied evidence.
+    partition = profile / "crash_partition.sealed"
+    for field in ("component", "trap", "frames", "boot_slot", "region_id", "private_payload", "nested_fault"):
+        request = {
+            "surface": "fos", "principal": "operator", "tool_participating": True,
+            "request_id": f"invalid-{field}", "op_id": f"op-{field}", "method": "crash.seal-core",
+            "args": {"crash_id": crash_id, "vault_key": "k1", field: "CANARY_E2E_CORE"},
+        }
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5)
+            conn.connect(str(server))
+            conn.sendall((json.dumps(request) + "\n").encode())
+            with conn.makefile("rb") as stream:
+                raw = stream.readline(1048577)
+        refused = json.loads(raw)
+        if (refused["ok"] or refused["error"]["code"] != "INVALID_ARGUMENT"
+                or refused["meta"]["request_id"] != request["request_id"]
+                or b"CANARY_E2E_CORE" in raw or partition.exists()):
+            raise ValueError(f"client field {field} reached crash capture")
+    missing = run_fos(fos, server, "fos crash seal-core absent k1")
+    if missing.returncode != 1 or "CRASH_NOT_FOUND" not in missing.stderr or partition.exists():
+        raise ValueError("unknown crash accepted")
+    sealed = call(f"seal-core {crash_id} k1")
+    opaque = partition.read_bytes()
+    if (not opaque or b"worker_pid=" in opaque or b"CANARY_E2E_CORE" in opaque
+            or sealed["record_digest"] != record["record_digest"] or "boot_slot" in sealed):
+        raise ValueError("sealed evidence mismatch")
+    second = run_fos(fos, server, f"fos crash seal-core {crashes[1]['crash_id']} k1")
+    if second.returncode != 1 or "CRASH_CONFLICT" not in second.stderr or partition.read_bytes() != opaque:
+        raise ValueError("unharvested evidence overwritten")
+    if call("harvest --slot slot-a")["crash_id"] != crash_id:
+        raise ValueError("harvested a different record")
+    call("unlock-vault k1")
+    if call(f"open-harvest {crash_id} --clearance operator --key k1") != original:
+        raise ValueError("worker observation changed during harvest")
+    private = call(f"open-harvest {crash_id} --clearance private_secret --key k1")
+    if private["private_payload"] != f"worker_pid={worker['new_pid']} generation={worker['generation']}":
+        raise ValueError("wrong process in private diagnostic")
+    return {"count": len(crashes), "signal": original["signal"], "rejected_fields": 7}
+
+
+def check_edit_retry(fos: Path, plane: Path, server: Path, profile: Path, workspace: Path) -> dict[str, object]:
+    """Forward one real request and discard the acknowledged reply before the shell sees it."""
+    journal = profile / "witness.log"
+    other = "src/peer.rs"
+    key = os.urandom(16).hex()
+    edit = "fos edit alice src/app.rs 'pub fn answer() -> u32 { 1 }'"
+    opts = f" --cost 2 --idem {key}"
+    proxy = profile.parent / "drop.sock"
+    observed = []
+
+    def require(ok: bool, step: str) -> None:
+        if not ok:
+            raise ValueError(f"workspace edit recovery diverged at {step}")
+
+    require(run_fos(fos, server, f"fos lease acquire alice {other}").returncode == 0, "second lease")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.settimeout(5)
+        listener.bind(str(proxy))
+        listener.listen(1)
+
+        def relay() -> None:
+            try:
+                client, _ = listener.accept()
+                with client, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
+                    client.settimeout(5)
+                    upstream.settimeout(5)
+                    upstream.connect(str(server))
+                    with client.makefile("rb") as request, upstream.makefile("rb") as response:
+                        upstream.sendall(request.readline(65537))
+                        observed.append(json.loads(response.readline(1048577)))
+            except (OSError, ValueError):
+                return  # No complete receipt. The caller requires one below.
+
+        worker = threading.Thread(target=relay)
+        worker.start()
+        try:
+            lost = run_fos(fos, proxy, edit + opts + " --json")
+        finally:
+            worker.join(timeout=12)
+    require(not worker.is_alive() and len(observed) == 1 and observed[0].get("ok"), "real dispatch")
+    original = observed[0]["data"]
+    require(original["charged"] == 2 and original["replayed"] is False, "first charge")
+    require(lost.returncode == 11 and key not in lost.stdout + lost.stderr, "lost reply")
+    error = json.loads(lost.stdout)["error"]
+    require(error["code"] == "OUTCOME_UNKNOWN" and error["details"]["wrote"] == "unknown"
+            and error["details"]["retryable"] is False, "unknown disposition")
+    cut = journal.read_bytes()
+    require(key.encode() not in cut, "key disclosure")
+    status = run_fos(fos, server, f"fos edit-status alice --idem {key} --json")
+    require(status.returncode == 0, "status by key")
+    saved = json.loads(status.stdout)["data"]
+    require(saved["op_id"] == original["op_id"] and saved["witness_seq"] == original["witness_seq"]
+            and saved["replayed"] is True and saved["charged"] == 0, "receipt identity")
+
+    # Start a separate server with only the verified journal. No in-memory
+    # state, Atlas file or Depot objects can supply the original receipt.
+    recovered = profile.parent / "cold"
+    recovered.mkdir(mode=0o700)
+    with (recovered / "witness.log").open("xb") as log:
+        log.write(cut)
+    cold = subprocess.Popen(
+        [str(plane), "workspace-serve", "--profile", str(recovered), "--workspace", str(workspace),
+         "--max-requests", "1", "--timeout-secs", "10"],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        if cold.stdout is None or not select.select([cold.stdout], [], [], 8)[0]:
+            raise ValueError("workspace edit recovery diverged at cold startup")
+        ready = json.loads(cold.stdout.readline())
+        require(ready.get("event") == "workspace.serve.ready", "cold startup")
+        lookup = run_fos(fos, Path(ready["nerve_sock"]), f"fos edit-status alice --idem {key} --json")
+        require(lookup.returncode == 0 and json.loads(lookup.stdout)["data"] == saved, "cold receipt")
+        require(cold.wait(timeout=12) == 0, "cold exit")
+        done = json.loads(cold.stdout.readline())
+        require(done.get("clean_teardown") and done["handled_requests"] == 1
+                and (recovered / "witness.log").read_bytes() == cut, "cold read-only teardown")
+    finally:
+        if cold.poll() is None:
+            cold.kill()
+            cold.wait(timeout=5)
+        if cold.stdout is not None:
+            cold.stdout.close()
+    exact = run_fos(fos, server, edit + opts)
+    require(exact.returncode == 0 and "edit replayed " in exact.stdout and "charged=0 " in exact.stdout
+            and f'op_id={saved["op_id"]} ' in exact.stdout, "human replay")
+    for step, command in (
+        ("target", edit.replace("src/app.rs", other) + opts),
+        ("cost", edit + f" --cost 3 --idem {key}"),
+        ("content", "fos edit alice src/app.rs changed" + opts),
+    ):
+        refusal = run_fos(fos, server, command + " --json")
+        require(refusal.returncode == 4 and json.loads(refusal.stdout)["error"]["code"] == "IDEMPOTENCY_CONFLICT", step)
+        require(journal.read_bytes() == cut and (workspace / other).read_bytes() == b"P"
+                and (workspace / "src/app.rs").read_bytes() == b"pub fn answer() -> u32 { 1 }", step + " effect")
+    rows = [json.loads(line) for line in cut.splitlines()]
+    commits = [r for r in rows if r["kind"] == "OpCommit" and r["payload"].get("method") == "workspace.edit"]
+    require(len(commits) == 1 and commits[0]["op_id"] == saved["op_id"]
+            and commits[0]["seq"] == saved["witness_seq"] and commits[0]["payload"]["receipt"]["cost"] == 2, "Witness")
+    situation = run_fos(fos, server, "fos situation --json")
+    require(situation.returncode == 0, "situation")
+    view = json.loads(situation.stdout)["data"]
+    budget = [r["budget"] for r in view["child_budgets"] if r["agent"] == "alice"]
+    require(len(budget) == 1 and budget[0]["spent"] == 2 and budget[0]["available"] == 88
+            and view["committed_edits_total"] == 1 and view["atlas_applied_seq"] == len(rows)
+            and sorted((r["path"], r["holder"]) for r in view["active_leases"])
+            == [("src/app.rs", "alice"), (other, "alice")], "balance and leases")
+    fresh = f"fos edit alice {other} next --cost 2 --idem {os.urandom(16).hex()}"
+    start = threading.Barrier(2, timeout=5)
+
+    def submit() -> subprocess.CompletedProcess[str]:
+        start.wait()
+        return run_fos(fos, server, fresh)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        clients = [pool.submit(submit) for _ in range(2)]
+        replies = [client.result(timeout=26) for client in clients]
+    require(all(r.returncode == 0 for r in replies)
+            and sum("edit committed " in r.stdout and "charged=2 " in r.stdout for r in replies) == 1
+            and sum("edit replayed " in r.stdout and "charged=0 " in r.stdout for r in replies) == 1
+            and (workspace / other).read_bytes() == b"next", "two clients sharing a fresh key")
+    tail = journal.read_bytes()
+    require(tail.startswith(cut), "prefix preservation")
+    new_commits = [r for r in map(json.loads, tail[len(cut):].splitlines()) if r["kind"] == "OpCommit"]
+    require(len(new_commits) == 1 and new_commits[0]["payload"]["receipt"]["cost"] == 2
+            and all(f'op_id={new_commits[0]["op_id"]} ' in r.stdout for r in replies), "single fresh charge")
+    require(run_fos(fos, server, f"fos lease release alice {other}").returncode == 0, "release")
+    return {"witness_seq": saved["witness_seq"], "charges": len(commits), "available": budget[0]["available"],
+            "cold_status_reads": done["handled_requests"], "concurrent_commits": len(new_commits),
+            "witness_sha256": hashlib.sha256(cut).hexdigest(), "conflicts": ["target", "cost", "content"]}
 
 
 def _build_ustar_layer(items: list[tuple[str, str, int, bytes]]) -> bytes:
@@ -211,7 +408,8 @@ def main() -> int:
         if chk.returncode != 0:
             errors.append(f"nervec parse nerve/workspace.nerve failed: {chk.stdout} {chk.stderr}")
 
-    with tempfile.TemporaryDirectory(prefix="fos-plane-e2e-") as tmp:
+    # Worker TMPDIR can exceed the AF_UNIX path limit before the socket name.
+    with tempfile.TemporaryDirectory(prefix="fos-plane-e2e-", dir="/tmp") as tmp:
         tmp_path = Path(tmp)
         profile = tmp_path / "profile"
         workspace = tmp_path / "workspace"
@@ -219,6 +417,7 @@ def main() -> int:
         workspace.mkdir()
         (workspace / "src").mkdir()
         (workspace / "src/app.rs").write_text("pub fn answer() -> u32 { 0 }\n", encoding="utf-8")
+        (workspace / "src/peer.rs").write_bytes(b"P")
 
         # 1. Initialize hosted profile + conserved budget (room for alice, bob, and 12-agent swarm).
         init = subprocess.run(
@@ -268,7 +467,7 @@ def main() -> int:
                 errors.append(f"fos situation --json failed: {r_sit_j.stdout!r}")
 
             # 4. Budget carve + Lease acquire + Lease list + Conflict negative control
-            r_ca = run_fos(fos_bin, nerve_sock, "fos budget carve alice 60")
+            r_ca = run_fos(fos_bin, nerve_sock, "fos budget carve alice 100 --cleanup 5 --final 5")
             r_cb = run_fos(fos_bin, nerve_sock, "fos budget carve bob 40")
             r_la = run_fos(fos_bin, nerve_sock, "fos lease acquire alice src/app.rs --reason live-e2e")
             r_ll = run_fos(fos_bin, nerve_sock, "fos lease list")
@@ -281,6 +480,12 @@ def main() -> int:
                 errors.append(f"expected LEASE_CONFLICT for bob, got rc={r_conflict.returncode} err={r_conflict.stderr!r}")
 
             # 5. Live guarded edit + disk verification
+            try:
+                results["edit_retry"] = check_edit_retry(fos_bin, plane_bin, nerve_sock, profile, workspace)
+            except (OSError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired, threading.BrokenBarrierError) as exc:
+                errors.append(f"edit retry incomplete ({type(exc).__name__})")
+            except ValueError as exc:
+                errors.append(str(exc) if str(exc).startswith("workspace edit recovery") else "invalid edit reply")
             r_ed = run_fos(fos_bin, nerve_sock, "fos edit alice src/app.rs 'pub fn answer() -> u32 { 1 }'")
             disk_v1 = (workspace / "src/app.rs").read_text(encoding="utf-8")
             if r_ed.returncode != 0 or disk_v1 != "pub fn answer() -> u32 { 1 }":
@@ -337,7 +542,8 @@ def main() -> int:
             r_un = run_fos(fos_bin, nerve_sock, "fos undo --agent alice --force")
             disk_after_undo = (workspace / "src/app.rs").read_text(encoding="utf-8")
             results["disk_after_undo"] = disk_after_undo
-            if r_un.returncode != 0 or disk_after_undo != "pub fn answer() -> u32 { 0 }\n":
+            if (r_un.returncode != 0 or disk_after_undo != "pub fn answer() -> u32 { 0 }\n"
+                    or (workspace / "src/peer.rs").read_bytes() != b"P"):
                 errors.append(f"fos undo failed: rc={r_un.returncode} out={r_un.stdout!r} err={r_un.stderr!r} disk={disk_after_undo!r}")
 
             # 10. Negative control: unconnected shell fails closed!
@@ -410,6 +616,7 @@ def main() -> int:
                 results["oci_elf_executed"] = False
 
             # 17-20. Live supervised OS child service processes (start -> ping -> restart -> fault)!
+            s2 = {}
             r_svc1 = run_fos(fos_bin, nerve_sock, "fos service start example --json")
             if r_svc1.returncode != 0:
                 errors.append(f"service start failed: rc={r_svc1.returncode} err={r_svc1.stderr!r}")
@@ -513,12 +720,124 @@ def main() -> int:
                 if doc_d.get("overall_status") != "passed" or doc_d.get("observed_writes") != 0 or not doc_d.get("tree_unchanged"):
                     errors.append(f"fos doctor invariants failed: {doc_d!r}")
 
+            # 29-36. Live STA.07 transactional config + zone view projection + HST.03 confinement + RUN.02 coreutils
+            r_c0 = run_fos(fos_bin, nerve_sock, "fos config get --json")
+            if r_c0.returncode != 0:
+                errors.append(f"fos config get failed: {r_c0.stderr!r}")
+            else:
+                head0 = json.loads(r_c0.stdout).get("data", {}).get("authority_head", "")
+                r_own = run_fos(fos_bin, nerve_sock, f"fos config set net.dns.nameserver 1.1.1.1 --expected-head {head0} --actor alice")
+                if r_own.returncode != 1 or "OWNER_PERMISSION_DENIED" not in r_own.stderr:
+                    errors.append(f"config wrong-owner negative failed: {r_own.stderr!r}")
+                r_c1 = run_fos(fos_bin, nerve_sock, f"fos config set net.dns.nameserver=1.1.1.1 zone.hostname=franken-dev --expected-head {head0} --actor admin:net --json")
+                if r_c1.returncode != 0:
+                    errors.append(f"config commit 1 failed: {r_c1.stderr!r}")
+                else:
+                    head1 = json.loads(r_c1.stdout).get("data", {}).get("new_head", "")
+                    r_cas = run_fos(fos_bin, nerve_sock, f"fos config set net.dns.nameserver 8.8.8.8 --expected-head {head0} --actor admin:net")
+                    if r_cas.returncode != 1 or "AUTHORITY_HEAD_MISMATCH" not in r_cas.stderr:
+                        errors.append(f"config stale CAS negative failed: {r_cas.stderr!r}")
+                    r_zcfg = run_fos(fos_bin, nerve_sock, "fos zone create cfgzone --image debian:stable && fos config views --zone cfgzone && fos zone exec cfgzone -- cat /etc/resolv.conf")
+                    if r_zcfg.returncode != 0 or "nameserver 1.1.1.1" not in r_zcfg.stdout:
+                        errors.append(f"config zone view sync failed: {r_zcfg.stdout!r} {r_zcfg.stderr!r}")
+                    r_rev_imp = run_fos(fos_bin, nerve_sock, "fos config import-view resolv.conf 'nameserver 8.8.8.8'")
+                    if r_rev_imp.returncode != 1 or "GENERATED_VIEW_READ_ONLY" not in r_rev_imp.stderr:
+                        errors.append(f"config reverse import negative failed: {r_rev_imp.stderr!r}")
+                    r_tr = run_fos(fos_bin, nerve_sock, f"fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {head1} --deadline 100 --actor admin:net && fos config trial-eval 101 --withhold --actor admin:net")
+                    if r_tr.returncode != 0 or "outcome=reverted revision=3" not in r_tr.stdout:
+                        errors.append(f"config trial revert failed: {r_tr.stdout!r} {r_tr.stderr!r}")
+                    r_rb = run_fos(fos_bin, nerve_sock, "fos config rollback 0 --actor admin:sys")
+                    if r_rb.returncode != 0 or "revision=4 restored_from=0" not in r_rb.stdout:
+                        errors.append(f"config rollback 0 failed: {r_rb.stdout!r} {r_rb.stderr!r}")
+
+            r_cf = run_fos(fos_bin, nerve_sock, "fos confinement --json")
+            if r_cf.returncode != 0:
+                errors.append(f"fos confinement failed: {r_cf.stderr!r}")
+            else:
+                cf_d = json.loads(r_cf.stdout).get("data", {})
+                results["confinement"] = cf_d.get("achieved_level")
+                if cf_d.get("kernel_fencing") is not False or cf_d.get("achieved_level") == "KERNEL_ENFORCED":
+                    errors.append(f"fos confinement untruthful: {cf_d!r}")
+
+            # 36-44. Live SEC.11 Audit certs, REL.06 Crash store + sealed harvest, STA.09 SystemGraph non-interference
+            r_au = run_fos(
+                fos_bin,
+                nerve_sock,
+                "fos audit record a1 read_subtree h1 /ws && fos audit record a1 send_network h2 /ws --sink https://ok.test && fos audit use-cert a1 --allow-sink https://ok.test --json",
+            )
+            if r_au.returncode != 0 or '"verdict":"Verified"' not in r_au.stdout:
+                errors.append(f"audit use-cert failed: {r_au.stdout!r} {r_au.stderr!r}")
+            r_nu = run_fos(fos_bin, nerve_sock, "fos audit non-use-cert a1 /vault/secrets --json")
+            if r_nu.returncode != 0 or '"verdict":"Verified"' not in r_nu.stdout:
+                errors.append(f"audit non-use-cert failed: {r_nu.stdout!r} {r_nu.stderr!r}")
+
+            try:
+                worker_crash = check_worker_crash(fos_bin, nerve_sock, profile, s2)
+                results["crashes_captured"] = worker_crash["count"]
+                results["worker_crash"] = worker_crash
+            except (KeyError, ValueError, OSError) as exc:
+                errors.append(f"worker crash recovery failed: {exc}")
+
+            r_g1 = run_fos(fos_bin, nerve_sock, "fos graph query init.supervisor --scope public --json")
+            if r_g1.returncode != 0:
+                errors.append(f"graph query 1 failed: {r_g1.stderr!r}")
+            else:
+                g1_d = json.loads(r_g1.stdout).get("data", {})
+                run_fos(
+                    fos_bin,
+                    nerve_sock,
+                    "fos graph add-node sec-mid secret-e2e broker && fos graph add-edge init.supervisor sec-mid delegates secret-e2e",
+                )
+                r_g2 = run_fos(fos_bin, nerve_sock, "fos graph query init.supervisor --scope public --json")
+                if r_g2.returncode != 0:
+                    errors.append(f"graph query 2 failed: {r_g2.stderr!r}")
+                else:
+                    g2_d = json.loads(r_g2.stdout).get("data", {})
+                    results["graph_non_interference"] = (
+                        g1_d.get("digest") == g2_d.get("digest")
+                        and g1_d.get("fuel_units") == g2_d.get("fuel_units")
+                        and g2_d.get("reference_equivalent") is True
+                    )
+                    if not results["graph_non_interference"]:
+                        errors.append(f"graph non-interference failed: g1={g1_d!r} g2={g2_d!r}")
+
+            # 44-52. Live SEC.08 IdentityAuthority, STA.10/11 Anchors/Export+Restore, AGT.08/09 Exposure & Situation Capsules
+            r_id = run_fos(
+                fos_bin,
+                nerve_sock,
+                "fos identity enroll e1 kl:f1 ka:f2 kr:f3 && fos identity delegate kl kag1 agent/c1 f4 && fos identity bind-agent kag1 m1 claude-opus-4-6 --json",
+            )
+            if r_id.returncode != 0 or '"epistemic_tag":"declared"' not in r_id.stdout or '"verified_fact":false' not in r_id.stdout:
+                errors.append(f"identity enroll/delegate/bind failed: {r_id.stdout!r} {r_id.stderr!r}")
+            r_pw = run_fos(fos_bin, nerve_sock, "fos identity password-login admin")
+            if r_pw.returncode != 1 or "REMOTE_PASSWORD_AUTH_FORBIDDEN" not in r_pw.stderr:
+                errors.append(f"remote password refusal failed: {r_pw.stderr!r}")
+
+            r_an = run_fos(fos_bin, nerve_sock, "fos anchor capture a1 1 && fos anchor verify a1 --json && fos anchor export-verify --json")
+            if r_an.returncode != 0 or '"verified":true' not in r_an.stdout or '"fresh_restore_matches":true' not in r_an.stdout:
+                errors.append(f"anchor verify / export-restore failed: {r_an.stdout!r} {r_an.stderr!r}")
+
+            r_ex = run_fos(
+                fos_bin,
+                nerve_sock,
+                "fos exposure reserve r1 200 && fos exposure cancel r1 && fos exposure reconcile r1 --json && fos capsule --clearance public --json",
+            )
+            if (
+                r_ex.returncode != 0
+                or '"actual_spent":200' not in r_ex.stdout
+                or '"epistemic":"Withheld"' not in r_ex.stdout
+                or "CAPSULE_SECRET_CANARY_777" in r_ex.stdout
+            ):
+                errors.append(f"exposure/capsule check failed: {r_ex.stdout!r} {r_ex.stderr!r}")
+            results["hosted_plane_100pct_wired"] = len(errors) == 0
+
         finally:
             srv_proc.terminate()
             try:
                 srv_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 srv_proc.kill()
+                srv_proc.wait(timeout=5)
 
     report = {
         "evidence_class": "Hosted",
