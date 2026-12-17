@@ -436,6 +436,83 @@ def main() -> int:
                 if r_flt.returncode != 0 or "reaped=true" not in r_flt.stdout:
                     errors.append(f"service fault failed: rc={r_flt.returncode} out={r_flt.stdout!r} err={r_flt.stderr!r}")
 
+            # 21-23. Live Warden R2/R3 approval gate on service fault (SEC.06 / fos-w7zqs)
+            r_svc4 = run_fos(fos_bin, nerve_sock, "fos service start example --json")
+            r_unapp = run_fos(fos_bin, nerve_sock, "fos service fault example --require-approval op-e2e-1")
+            if r_svc4.returncode != 0 or r_unapp.returncode != 1 or "APPROVAL_REQUIRED" not in r_unapp.stderr:
+                errors.append(f"unapproved service fault gate failed: start={r_svc4.stderr!r} unapp={r_unapp.stderr!r}")
+            r_ch = run_fos(
+                fos_bin,
+                nerve_sock,
+                "fos approval challenge op-e2e-1 eff-fault svc:example rollback-restart nonce-e2e-1 --actor alice --json",
+            )
+            if r_ch.returncode != 0:
+                errors.append(f"approval challenge failed: {r_ch.stderr!r}")
+            else:
+                dig = json.loads(r_ch.stdout).get("data", {}).get("canonical_digest", "")
+                r_self = run_fos(
+                    fos_bin,
+                    nerve_sock,
+                    f"fos approval vote op-e2e-1 {dig} rollback-restart nonce-e2e-1 --reviewer alice",
+                )
+                r_okv = run_fos(
+                    fos_bin,
+                    nerve_sock,
+                    f"fos approval vote op-e2e-1 {dig} rollback-restart nonce-e2e-1 --reviewer op-bob --spawner init.supervisor",
+                )
+                r_app = run_fos(fos_bin, nerve_sock, "fos service fault example --require-approval op-e2e-1")
+                if r_self.returncode != 1 or "DEPENDENT_REVIEWER_REFUSED" not in r_self.stderr:
+                    errors.append(f"self-approval negative failed: {r_self.stderr!r}")
+                if r_okv.returncode != 0 or "admitted=1 ready=true" not in r_okv.stdout:
+                    errors.append(f"independent approval failed: {r_okv.stdout!r} {r_okv.stderr!r}")
+                if r_app.returncode != 0 or "reaped=true" not in r_app.stdout:
+                    errors.append(f"approved gated fault failed: {r_app.stdout!r} {r_app.stderr!r}")
+
+            # 24-27. Live SecretsVault custody broker + zero canary leakage (SEC.05 / fos-phl4l)
+            canary1 = "CANARY_E2E_V1_DO_NOT_LEAK"
+            canary2 = "CANARY_E2E_V2_ROTATED"
+            r_ul = run_fos(fos_bin, nerve_sock, "fos secret unlock frankenos-operator-unlock")
+            r_sa = run_fos(fos_bin, nerve_sock, f"fos secret add api-key {canary1}")
+            r_raw = run_fos(fos_bin, nerve_sock, "fos secret export-raw api-key")
+            r_ir = run_fos(fos_bin, nerve_sock, "fos secret issue-ref ref-1 agent-a api-key https://api.example sess-1 --uses 5")
+            r_s1 = run_fos(fos_bin, nerve_sock, "fos secret sign ref-1 agent-a https://api.example sess-1 dig1 --json")
+            r_rot = run_fos(fos_bin, nerve_sock, f"fos secret rotate api-key {canary2}")
+            r_s2 = run_fos(fos_bin, nerve_sock, "fos secret sign ref-1 agent-a https://api.example sess-1 dig1 --json")
+            r_rev = run_fos(fos_bin, nerve_sock, "fos secret revoke api-key")
+            r_s3 = run_fos(fos_bin, nerve_sock, "fos secret sign ref-1 agent-a https://api.example sess-1 dig1")
+            if r_ul.returncode != 0 or r_sa.returncode != 0 or r_ir.returncode != 0 or r_rot.returncode != 0 or r_rev.returncode != 0:
+                errors.append(f"secret lifecycle failed: ul={r_ul.stderr!r} sa={r_sa.stderr!r} ir={r_ir.stderr!r} rot={r_rot.stderr!r} rev={r_rev.stderr!r}")
+            if r_raw.returncode != 1 or "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY" not in r_raw.stderr:
+                errors.append(f"secret raw export refusal failed: {r_raw.stderr!r}")
+            if r_s1.returncode == 0 and r_s2.returncode == 0:
+                sig1 = json.loads(r_s1.stdout).get("data", {}).get("signature_hex", "")
+                sig2 = json.loads(r_s2.stdout).get("data", {}).get("signature_hex", "")
+                if not sig1 or not sig2 or sig1 == sig2:
+                    errors.append("secret rotation did not change broker signature")
+            else:
+                errors.append(f"secret sign failed: s1={r_s1.stderr!r} s2={r_s2.stderr!r}")
+            if r_s3.returncode != 1 or "SECRET_REVOKED" not in r_s3.stderr:
+                errors.append(f"revoked secret refusal failed: {r_s3.stderr!r}")
+            wlog = (profile / "witness.log").read_text(encoding="utf-8", errors="replace")
+            slog = (profile / "secrets-witness.log").read_text(encoding="utf-8", errors="replace") if (profile / "secrets-witness.log").exists() else ""
+            if canary1 in wlog or canary1 in slog or canary2 in wlog or canary2 in slog:
+                errors.append("FOS-INV-13 canary leaked into Witness logs")
+
+            # 28. Demonstrably read-only `fos doctor` on active profile (REL.05 / fos-v8ia7)
+            r_doc = run_fos(fos_bin, nerve_sock, "fos doctor --json")
+            if r_doc.returncode != 0:
+                errors.append(f"fos doctor failed: {r_doc.stderr!r}")
+            else:
+                doc_d = json.loads(r_doc.stdout).get("data", {})
+                results["doctor"] = {
+                    "overall_status": doc_d.get("overall_status"),
+                    "observed_reads": doc_d.get("observed_reads"),
+                    "observed_writes": doc_d.get("observed_writes"),
+                    "tree_unchanged": doc_d.get("tree_unchanged"),
+                }
+                if doc_d.get("overall_status") != "passed" or doc_d.get("observed_writes") != 0 or not doc_d.get("tree_unchanged"):
+                    errors.append(f"fos doctor invariants failed: {doc_d!r}")
+
         finally:
             srv_proc.terminate()
             try:

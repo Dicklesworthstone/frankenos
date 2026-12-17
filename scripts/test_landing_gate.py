@@ -1940,7 +1940,7 @@ class Landing(unittest.TestCase):
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
         self.assertEqual({k for k in lanes if lanes[k]["checker"] is None}, set())
-        for name, count in (("FRM.02 QEMU x86_64", 34), ("FRM.03 QEMU aarch64", 38)):
+        for name, count in (("FRM.02 QEMU x86_64", 35), ("FRM.03 QEMU aarch64", 39)):
             self.assertEqual(lanes[name]["checker"], "frame")
             self.assertEqual(lanes[name]["embedding"], "Native")
             self.assertEqual(len(set(lanes[name]["cases"])), count)

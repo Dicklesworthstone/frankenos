@@ -256,7 +256,11 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         .duration_since(UNIX_EPOCH)
         .map_err(|e| format!("clock: {e}"))?
         .as_nanos();
-    let root = env::temp_dir().join(format!("fos-plane-selftest-{}-{nanos}", std::process::id()));
+    let root = env::temp_dir().join(format!(
+        "fp-{}-{:08x}",
+        std::process::id(),
+        (nanos & 0xffff_ffff) as u32
+    ));
     let profile = root.join("profile");
     let workspace = root.join("workspace");
     let app_file = workspace.join("src").join("app.rs");
@@ -865,8 +869,384 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
 
+        // T21: Live Warden R2/R3 approval gate (`SEC.06` / `fos-w7zqs`) blocks unapproved
+        // `fos service fault example --require-approval op-gate-1` while keeping process alive!
+        let (code, out, err) = eval_cmd(&mut sh, "fos service start example --json")?;
+        let st4 = parse_json(&out).map_err(|e| format!("T21 parse start: {e}"))?;
+        let pid_4 = st4
+            .get("data")
+            .and_then(|d| d.get("pid"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if code != 0 || pid_4 <= 0 {
+            return Err(format!(
+                "T21 start example failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos service fault example --require-approval op-gate-1",
+        )?;
+        if code != 1 || !err.contains("APPROVAL_REQUIRED") {
+            return Err(format!(
+                "T21 unapproved gated fault must fail with APPROVAL_REQUIRED: code={code} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos service ping example")?;
+        if code != 0 || !out.contains(&format!("pong=example pid={pid_4}")) {
+            return Err(format!(
+                "T21 service must remain alive after unapproved refusal: code={code} out={out} err={err}"
+            ));
+        }
+
+        // T22: Canonical approval challenge + negative controls (self-vote, proposer-controlled
+        // reviewer, mutated compensation summary, presence replay) + independent approval!
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos approval challenge op-gate-1 eff-fault-example svc:example rollback-via-restart nonce-gate-1 --actor alice --json",
+        )?;
+        let ch1 = parse_json(&out).map_err(|e| format!("T22 parse challenge: {e}"))?;
+        let dig_1 = ch1
+            .get("data")
+            .and_then(|d| d.get("canonical_digest"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        if code != 0 || !dig_1.starts_with("blake3:") || dig_1.len() != 71 {
+            return Err(format!(
+                "T22 approval challenge failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer alice"
+            ),
+        )?;
+        if code != 1 || !err.contains("DEPENDENT_REVIEWER_REFUSED") {
+            return Err(format!(
+                "T22 self-vote must fail with DEPENDENT_REVIEWER_REFUSED: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer helper --controller alice"
+            ),
+        )?;
+        if code != 1 || !err.contains("DEPENDENT_REVIEWER_REFUSED") {
+            return Err(format!(
+                "T22 proposer-controlled reviewer must fail: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos approval vote op-gate-1 {dig_1} no-rollback-mutated nonce-gate-1 --reviewer op-bob"
+            ),
+        )?;
+        if code != 1 || !err.contains("CHALLENGE_SUMMARY_MISMATCH") {
+            return Err(format!(
+                "T22 mutated compensation summary must fail: code={code} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer op-bob --spawner init.supervisor"
+            ),
+        )?;
+        if code != 0 || !out.contains("admitted=1 ready=true") {
+            return Err(format!(
+                "T22 independent reviewer vote failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer op-carol --spawner init.supervisor"
+            ),
+        )?;
+        if code != 1 || !err.contains("STALE_PRESENCE_REPLAY") {
+            return Err(format!(
+                "T22 replayed presence nonce must fail: code={code} err={err}"
+            ));
+        }
+
+        // T23: Approved fault succeeds and consumes `op-gate-1`; re-use on restarted service fails!
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos service fault example --require-approval op-gate-1",
+        )?;
+        if code != 0 || !out.contains("reaped=true") {
+            return Err(format!(
+                "T23 approved gated fault failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos approval status op-gate-1")?;
+        if code != 0 || !out.contains("consumed=true ready=false") {
+            return Err(format!(
+                "T23 approval must be marked consumed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos service start example --json")?;
+        let st5 = parse_json(&out).map_err(|e| format!("T23 parse start5: {e}"))?;
+        let pid_5 = st5
+            .get("data")
+            .and_then(|d| d.get("pid"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if code != 0 || pid_5 <= 0 || pid_5 == pid_4 {
+            return Err(format!(
+                "T23 restart example failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos service fault example --require-approval op-gate-1",
+        )?;
+        if code != 1 || !err.contains("APPROVAL_ALREADY_CONSUMED") {
+            return Err(format!(
+                "T23 consumed approval replay must fail: code={code} err={err}"
+            ));
+        }
+
+        // T24: Secrets custody broker (`SEC.05` / `fos-phl4l`): locked refusal, role separation,
+        // wrong passphrase refusal, operator unlock, secret add, write-only list, raw export denial!
+        const CANARY_V1: &str = "CANARY_SEC05_LIVE_DO_NOT_LEAK";
+        const CANARY_V2: &str = "CANARY_SEC05_ROTATED_V2";
+        let (code, _out, err) = eval_cmd(&mut sh, &format!("fos secret add api-key {CANARY_V1}"))?;
+        if code != 1 || !err.contains("VAULT_LOCKED") {
+            return Err(format!(
+                "T24 locked vault must refuse add: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(&mut sh, "fos secret unlock wrong-passphrase")?;
+        if code != 1 || !err.contains("INVALID_OPERATOR_PASSPHRASE") {
+            return Err(format!(
+                "T24 wrong passphrase must fail: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos secret unlock frankenos-operator-unlock --role broker",
+        )?;
+        if code != 1 || !err.contains("OPERATOR_ROLE_REQUIRED") {
+            return Err(format!(
+                "T24 broker role unlock must fail: code={code} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos secret unlock frankenos-operator-unlock")?;
+        if code != 0 || !out.contains("vault unlocked") {
+            return Err(format!(
+                "T24 operator unlock failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, &format!("fos secret add api-key {CANARY_V1}"))?;
+        if code != 0
+            || !out.contains("secret stored id=api-key version=1")
+            || out.contains(CANARY_V1)
+        {
+            return Err(format!(
+                "T24 secret add failed or leaked: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos secret list")?;
+        if code != 0
+            || !out.contains("id=api-key version=1 revoked=false")
+            || out.contains(CANARY_V1)
+        {
+            return Err(format!(
+                "T24 secret list failed or leaked canary: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(&mut sh, "fos secret export-raw api-key")?;
+        if code != 1 || !err.contains("RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY") {
+            return Err(format!(
+                "T24 raw secret export must fail closed: code={code} err={err}"
+            ));
+        }
+
+        // T25: Operation- and session-bound broker signing + wrong destination/session refusal!
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos secret issue-ref ref-1 agent-a api-key https://api.example sess-1 --uses 5",
+        )?;
+        if code != 0 || !out.contains("credential-ref issued ref=ref-1") {
+            return Err(format!(
+                "T25 issue-ref failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos secret sign ref-1 agent-a https://evil.example sess-1 digest-abc",
+        )?;
+        if code != 1 || !err.contains("DESTINATION_NOT_AUTHORIZED") {
+            return Err(format!(
+                "T25 wrong destination must fail: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos secret sign ref-1 agent-a https://api.example sess-wrong digest-abc",
+        )?;
+        if code != 1 || !err.contains("SESSION_BINDING_MISMATCH") {
+            return Err(format!(
+                "T25 wrong session must fail: code={code} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos secret sign ref-1 agent-a https://api.example sess-1 digest-abc --json",
+        )?;
+        let sgn1 = parse_json(&out).map_err(|e| format!("T25 parse sign1: {e}"))?;
+        let sig_v1 = sgn1
+            .get("data")
+            .and_then(|d| d.get("signature_hex"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        let ver_1 = sgn1
+            .get("data")
+            .and_then(|d| d.get("secret_version"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if code != 0 || ver_1 != 1 || !sig_v1.starts_with("blake3:") || sig_v1.len() != 71 {
+            return Err(format!(
+                "T25 broker sign v1 failed: code={code} out={out} err={err}"
+            ));
+        }
+
+        // T26: Live secret rotation WITHOUT restarting service `example` + live revocation!
+        let (code, out, err) =
+            eval_cmd(&mut sh, &format!("fos secret rotate api-key {CANARY_V2}"))?;
+        if code != 0
+            || !out.contains("secret rotated id=api-key version=2")
+            || out.contains(CANARY_V2)
+        {
+            return Err(format!(
+                "T26 secret rotate failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos service ping example")?;
+        if code != 0 || !out.contains(&format!("pong=example pid={pid_5}")) {
+            return Err(format!(
+                "T26 rotation must not restart live service pid_5: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos secret sign ref-1 agent-a https://api.example sess-1 digest-abc --json",
+        )?;
+        let sgn2 = parse_json(&out).map_err(|e| format!("T26 parse sign2: {e}"))?;
+        let sig_v2 = sgn2
+            .get("data")
+            .and_then(|d| d.get("signature_hex"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        let ver_2 = sgn2
+            .get("data")
+            .and_then(|d| d.get("secret_version"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if code != 0
+            || ver_2 != 2
+            || !sig_v2.starts_with("blake3:")
+            || sig_v2.len() != 71
+            || sig_v2 == sig_v1
+        {
+            return Err(format!(
+                "T26 rotated signature must differ at v2: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos secret revoke api-key")?;
+        if code != 0 || !out.contains("secret revoked id=api-key") {
+            return Err(format!(
+                "T26 secret revoke failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos secret sign ref-1 agent-a https://api.example sess-1 digest-abc",
+        )?;
+        if code != 1 || !err.contains("SECRET_REVOKED") {
+            return Err(format!(
+                "T26 revoked secret must refuse sign: code={code} err={err}"
+            ));
+        }
+
+        // T27: `FOS-INV-13` zero canary leakage audit across Atlas + raw Witness logs on disk!
+        let (code, atlas_raw, err) = eval_cmd(&mut sh, "fos atlas query --json")?;
+        if code != 0 {
+            return Err(format!("T27 atlas query failed: code={code} err={err}"));
+        }
+        let main_wlog = fs::read_to_string(profile.join("witness.log")).unwrap_or_default();
+        let sec_wlog = fs::read_to_string(profile.join("secrets-witness.log")).unwrap_or_default();
+        for needle in [CANARY_V1, CANARY_V2, "frankenos-operator-unlock"] {
+            if atlas_raw.contains(needle) || main_wlog.contains(needle) || sec_wlog.contains(needle)
+            {
+                return Err(format!(
+                    "T27 FOS-INV-13 canary leaked into Atlas/Witness logs: `{needle}`"
+                ));
+            }
+        }
+
+        // T28: Demonstrably read-only `fos doctor` (`REL.05` / `fos-v8ia7`) on live active profile!
+        let (code, doc_human, err) = eval_cmd(&mut sh, "fos doctor")?;
+        if code != 0
+            || !doc_human.contains("doctor status=passed")
+            || !doc_human.contains("writes=0 tree_unchanged=true")
+        {
+            return Err(format!(
+                "T28 fos doctor human check failed: code={code} out={doc_human} err={err}"
+            ));
+        }
+        let (code, doc_json_raw, err) = eval_cmd(&mut sh, "fos doctor --json")?;
+        let doc_j = parse_json(&doc_json_raw).map_err(|e| format!("T28 parse doctor: {e}"))?;
+        let doc_data = doc_j.get("data").unwrap_or(&JsonVal::Null);
+        let doc_status = doc_data
+            .get("overall_status")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
+        let doc_reads = doc_data
+            .get("observed_reads")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        let doc_writes = doc_data
+            .get("observed_writes")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(-1);
+        let doc_unchanged = doc_data
+            .get("tree_unchanged")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        let doc_depot_ok = doc_data
+            .get("findings")
+            .and_then(JsonVal::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|f| {
+                    f.get("check_id").and_then(JsonVal::as_str) == Some("depot_object_integrity")
+                        && f.get("status").and_then(JsonVal::as_str) == Some("passed")
+                        && f.get("detail")
+                            .and_then(JsonVal::as_str)
+                            .is_some_and(|d| !d.contains("verified 0 depot objects"))
+                })
+            });
+        if code != 0
+            || doc_status != "passed"
+            || doc_reads == 0
+            || doc_writes != 0
+            || !doc_unchanged
+            || !doc_depot_ok
+        {
+            return Err(format!(
+                "T28 fos doctor invariants failed: code={code} out={doc_json_raw} err={err}"
+            ));
+        }
+
         Ok(format!(
-            "{{\"all_passed\":true,\"embedding\":\"Hosted\",\"cases\":20,\"swarm_agents\":12,\"fence_1\":{f1},\"fence_2\":{f2},\"atlas_matches\":{matches},\"undo_restored_exact\":true,\"oci_whiteout_verified\":true,\"oci_elf_executed\":{elf_executed},\"service_pids\":[{pid_1},{pid_2},{pid_3}]}}"
+            "{{\"all_passed\":true,\"embedding\":\"Hosted\",\"cases\":28,\"swarm_agents\":12,\"fence_1\":{f1},\"fence_2\":{f2},\"atlas_matches\":{matches},\"undo_restored_exact\":true,\"oci_whiteout_verified\":true,\"oci_elf_executed\":{elf_executed},\"service_pids\":[{pid_1},{pid_2},{pid_3},{pid_4},{pid_5}],\"approval_gated\":true,\"secrets_rotated_and_revoked\":true,\"canary_leaks\":0,\"doctor_reads\":{doc_reads},\"doctor_writes\":{doc_writes}}}"
         ))
     })();
 

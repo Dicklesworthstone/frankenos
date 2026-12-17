@@ -8,7 +8,9 @@
 
 use crate::atlas::HostedAtlas;
 use crate::json::{JsonValue, parse_json};
-use crate::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
+use crate::witness::{
+    GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
+};
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
 use std::fs;
@@ -455,8 +457,9 @@ pub fn diagnose_profile_readonly(
                 }
                 let bytes = obs.read_bytes(&format!("{fan_dir}/{fname}"))?;
                 let actual = blake3_hex(&bytes);
+                let actual_hex = actual.strip_prefix("blake3:").unwrap_or(&actual);
                 verified_obj_count += 1;
-                if actual != fname {
+                if actual_hex != fname {
                     corrupt_objects.push(format!("{domain}/{fname}"));
                 }
             }
@@ -567,8 +570,11 @@ fn seed_healthy_profile(dir: &Path) -> Result<(String, String), PlaneError> {
         ("applied_seq", JsonValue::Int(atlas.applied_seq as i64)),
         ("cut_digest", JsonValue::str_val(&atlas.cut_digest)),
     ]);
-    fs::write(atlas_dir.join("projection.json"), proj.to_canonical_string())
-        .map_err(|e| PlaneError::Io(e.to_string()))?;
+    fs::write(
+        atlas_dir.join("projection.json"),
+        proj.to_canonical_string(),
+    )
+    .map_err(|e| PlaneError::Io(e.to_string()))?;
 
     let obj_bytes = b"FRANKENOS-DEPOT-OBJECT-PAYLOAD-V1";
     let obj_digest = blake3_hex(obj_bytes);
@@ -653,7 +659,10 @@ pub fn run_rel05_integrated(
     let rep_missing = diagnose_profile_readonly(&profile_root.join("does-not-exist"), false)?;
     let missing_did_not_run = rep_missing.overall_status == CheckStatus::DidNotRun;
 
-    let fos_3yqs_ok = healthy_ok && write_trap_caught && rep_damaged.observed_writes == 0 && rep_damaged.tree_unchanged;
+    let fos_3yqs_ok = healthy_ok
+        && write_trap_caught
+        && rep_damaged.observed_writes == 0
+        && rep_damaged.tree_unchanged;
     let all_passed = fos_3yqs_ok && fos_bmkt_ok && missing_did_not_run;
 
     Ok(JsonValue::obj(vec![
@@ -664,11 +673,26 @@ pub fn run_rel05_integrated(
         ("qualifies_g3_fix", JsonValue::Bool(false)),
         ("fos_3yqs", JsonValue::Bool(fos_3yqs_ok)),
         ("fos_bmkt", JsonValue::Bool(fos_bmkt_ok)),
-        ("missing_profile_did_not_run", JsonValue::Bool(missing_did_not_run)),
-        ("healthy_reads", JsonValue::Int(rep_healthy.observed_reads as i64)),
-        ("healthy_writes", JsonValue::Int(rep_healthy.observed_writes as i64)),
-        ("damaged_writes", JsonValue::Int(rep_damaged.observed_writes as i64)),
-        ("damaged_tree_digest", JsonValue::str_val(&rep_damaged.post_tree_digest)),
+        (
+            "missing_profile_did_not_run",
+            JsonValue::Bool(missing_did_not_run),
+        ),
+        (
+            "healthy_reads",
+            JsonValue::Int(rep_healthy.observed_reads as i64),
+        ),
+        (
+            "healthy_writes",
+            JsonValue::Int(rep_healthy.observed_writes as i64),
+        ),
+        (
+            "damaged_writes",
+            JsonValue::Int(rep_damaged.observed_writes as i64),
+        ),
+        (
+            "damaged_tree_digest",
+            JsonValue::str_val(&rep_damaged.post_tree_digest),
+        ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
 }
