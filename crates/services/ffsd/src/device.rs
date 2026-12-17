@@ -64,7 +64,12 @@ pub trait ByteDevice {
     fn device_id(&self) -> &str;
     fn block_count(&self) -> u64;
     fn read_block(&self, lba: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), FfsdError>;
-    fn write_block(&mut self, lba: u64, region: BlockRegion, data: &[u8; BLOCK_SIZE]) -> Result<(), FfsdError>;
+    fn write_block(
+        &mut self,
+        lba: u64,
+        region: BlockRegion,
+        data: &[u8; BLOCK_SIZE],
+    ) -> Result<(), FfsdError>;
     fn sync(&mut self) -> Result<(), FfsdError>;
     fn snapshot_durable_bytes(&self) -> Result<Vec<u8>, FfsdError>;
 }
@@ -97,9 +102,14 @@ impl SimByteDevice {
         }
     }
 
-    pub fn from_durable_image(device_id: impl Into<String>, image: &[u8]) -> Result<Self, FfsdError> {
+    pub fn from_durable_image(
+        device_id: impl Into<String>,
+        image: &[u8],
+    ) -> Result<Self, FfsdError> {
         if image.len() != TOTAL_BLOCKS * BLOCK_SIZE {
-            return Err(FfsdError::CorruptSuperblock("invalid image byte length".into()));
+            return Err(FfsdError::CorruptSuperblock(
+                "invalid image byte length".into(),
+            ));
         }
         let mut dev = Self::new(device_id);
         for blk in 0..TOTAL_BLOCKS {
@@ -146,10 +156,7 @@ impl SimByteDevice {
         for (idx_op, op) in history.iter().take(cut_seq).enumerate() {
             match op {
                 RecordedOp::WriteBlock {
-                    lba,
-                    region,
-                    data,
-                    ..
+                    lba, region, data, ..
                 } => {
                     let idx = *lba as usize;
                     if idx >= TOTAL_BLOCKS {

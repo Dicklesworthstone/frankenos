@@ -18,7 +18,7 @@ pub struct WorkloadSpec {
     pub expected_final_digest: String,
     pub allowed_prefixes: Vec<BTreeMap<String, Vec<u8>>>,
     pub synced_milestones: Vec<(usize, String, Vec<u8>)>, // (after_op_index, name, bytes)
-    pub rename_pairs: Vec<(String, String)>,             // (old_name, new_name) for clause (d)
+    pub rename_pairs: Vec<(String, String)>,              // (old_name, new_name) for clause (d)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +32,11 @@ impl FrozenCorpus {
     /// Freeze the canonical G1 root corpus (`fos-zhab`, 5 bounded workloads covering
     /// create/write/fsync, atomic rename over existing, unlink+recreate, truncate, multi-file).
     pub fn canonical_g1() -> Self {
-        type RawWorkloadDef = (&'static str, Vec<(&'static str, JournalOp, bool)>, Vec<(&'static str, &'static str)>);
+        type RawWorkloadDef = (
+            &'static str,
+            Vec<(&'static str, JournalOp, bool)>,
+            Vec<(&'static str, &'static str)>,
+        );
         let raw_defs: Vec<RawWorkloadDef> = vec![
             (
                 "create_write_fsync",
@@ -102,7 +106,13 @@ impl FrozenCorpus {
                         },
                         true,
                     ),
-                    ("w3-op2", JournalOp::Unlink { name: "tmp/a".into() }, true),
+                    (
+                        "w3-op2",
+                        JournalOp::Unlink {
+                            name: "tmp/a".into(),
+                        },
+                        true,
+                    ),
                     (
                         "w3-op3",
                         JournalOp::CreateWrite {
@@ -182,11 +192,12 @@ impl FrozenCorpus {
             for (idx, (oid, op, sync_now)) in ops_raw.into_iter().enumerate() {
                 RecoveredState::apply_op(&mut state, &op);
                 prefixes.push(state.clone());
-                if sync_now && let JournalOp::CreateWrite {
-                    name: ref fname,
-                    ref content,
-                    synced: true,
-                } = op
+                if sync_now
+                    && let JournalOp::CreateWrite {
+                        name: ref fname,
+                        ref content,
+                        synced: true,
+                    } = op
                 {
                     synced_milestones.push((idx + 1, fname.clone(), content.clone()));
                 }
@@ -226,7 +237,12 @@ impl FrozenCorpus {
                 self.workloads.len()
             )));
         }
-        for (idx, (cand, exp)) in self.workloads.iter().zip(reference.workloads.iter()).enumerate() {
+        for (idx, (cand, exp)) in self
+            .workloads
+            .iter()
+            .zip(reference.workloads.iter())
+            .enumerate()
+        {
             if cand.name != exp.name
                 || cand.expected_final_digest != exp.expected_final_digest
                 || cand.ops != exp.ops
@@ -267,7 +283,9 @@ pub fn verify_crash_contract(
 ) -> Result<(), FfsdError> {
     // (a) Structural ext4 consistency.
     if !recovered.superblock_magic_valid {
-        return Err(FfsdError::OracleViolation("clause(a): invalid ext4 superblock".into()));
+        return Err(FfsdError::OracleViolation(
+            "clause(a): invalid ext4 superblock".into(),
+        ));
     }
     // (b) Every durably synced write/barrier before the cut MUST survive recovery!
     if recovered.watermark_lsn < min_flushed_lsn {
@@ -414,7 +432,8 @@ pub fn run_exhaustive_crash_campaign(
                     tear,
                 )?;
                 let rec = recover_ext4_image(&cut_img)?;
-                if let Err(e) = verify_crash_contract(workload, &rec, min_flushed_lsn, &known_bytes) {
+                if let Err(e) = verify_crash_contract(workload, &rec, min_flushed_lsn, &known_bytes)
+                {
                     oracle_failures.push(format!("{}@cut{cut_rel}: {e}", workload.name));
                 }
                 digest_acc.push_str(&rec.namespace_digest[7..15]);
@@ -426,8 +445,9 @@ pub fn run_exhaustive_crash_campaign(
     if !omitted_cuts.is_empty() {
         return Err(FfsdError::OmittedCutPoint(omitted_cuts[0]));
     }
-    let campaign_credit_granted =
-        oracle_failures.is_empty() && total_cuts_executed == total_cuts_expected && total_cuts_expected > 0;
+    let campaign_credit_granted = oracle_failures.is_empty()
+        && total_cuts_executed == total_cuts_expected
+        && total_cuts_expected > 0;
     Ok(CampaignReport {
         workloads_run: corpus.workloads.len(),
         total_cuts_expected,
@@ -490,6 +510,9 @@ pub fn run_dishonest_flush_replica_check() -> Result<(bool, bool, u64), FfsdErro
         && rec_r.files.get("critical.db").map(Vec::as_slice) == Some(b"committed-payload");
 
     // Verify zero image size drift.
-    debug_assert_eq!(srv_r.device().snapshot_durable_bytes()?.len(), TOTAL_BLOCKS * BLOCK_SIZE);
+    debug_assert_eq!(
+        srv_r.device().snapshot_durable_bytes()?.len(),
+        TOTAL_BLOCKS * BLOCK_SIZE
+    );
     Ok((same_rejected, replica_recovered, rec_r.watermark_lsn))
 }

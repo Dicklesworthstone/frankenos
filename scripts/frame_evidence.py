@@ -1,5 +1,6 @@
 """Offline GOV.05 expectations for the native Frame guests, independent of their runners."""
 import bisect
+from pathlib import Path
 import re
 import struct
 import uuid
@@ -202,23 +203,53 @@ REL_CASES = (
     ("clean-1", None), ("clean-2", None), ("journal-mac", ("loader", "reason=journal_mac")),
     ("raw-missing", ("ready", "reason=raw_missing")), ("raw-selector", ("ready", "reason=raw_selector")),
     ("raw-journal", ("ready", "reason=raw_mac")), ("raw-payload", ("ready", "reason=raw_digest")),
+    # fos-n2tl3: a certificate from the public fixture key or any other non-root is refused before
+    # firmware exit. A clean disk seals /sbin/init and, under the fixtures, runs none of it.
+    ("fixture-root", ("loader", "reason=raw_authority")), ("impostor-root", ("loader", "reason=raw_authority")),
 )
-REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", "firmware_sha256")
+# Planned only while the loader embeds the owner's dev root: its certificate grants execution, the
+# sealed init runs and exits 0, and a sealed init with its first data byte inverted exits 6.
+REL_DEV_CASES = (("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")))
+REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", "firmware_sha256", "init_sha256")
+REL_PROC = {"clean-1": "pages=5 yields=2 status=0 ok", "clean-2": "pages=5 yields=2 status=0 ok",
+            "dev-root": "pages=5 yields=2 status=0 ok", "dev-root-init": "pages=5 yields=0 status=6 ok"}
+DEV_ROOT_SOURCE = "crates/frame/fos-boot/src/cold.rs"
 
 
-def rel_observation(row, manifest, arch, step):
+def dev_root(source):
+    """The owner's dev root that the loader in `source` embeds (fos-boot's QEMU_DEV_ROOT), as 32
+    bytes, or None. Any other spelling of the constant is refused rather than guessed."""
+    text = (Path(source) / DEV_ROOT_SOURCE).read_text(encoding="utf-8")
+    found = re.findall(r"^pub const QEMU_DEV_ROOT: Option<\[u8; 32\]> = (None|Some\(\[([^\]]*)\]\));$",
+                       text, re.M)
+    if len(found) != 1:
+        raise ValueError("QEMU_DEV_ROOT is not one recognizable constant")
+    if found[0][0] == "None":
+        return None
+    words = [w.strip() for w in found[0][1].replace("\n", " ").split(",") if w.strip()]
+    if len(words) != 32 or not all(re.fullmatch("0x[0-9a-f]{2}", w) for w in words):
+        raise ValueError("QEMU_DEV_ROOT is not 32 bytes")
+    return bytes(int(w, 16) for w in words)
+
+
+def rel_cases(source):
+    """The REL.01 disks due for the loader in `source`."""
+    return REL_CASES + (REL_DEV_CASES if dev_root(source) is not None else ())
+
+
+def rel_observation(row, manifest, arch, step, cases=REL_CASES):
     """One planned disk of this run: its ESP loader is the EFI byte for byte and within the stack
     budget, it boots under the named firmware, and it reaches ready or its own refusal."""
-    if not isinstance(row, dict) or not 1 <= step <= len(REL_CASES):
+    if not isinstance(row, dict) or not 1 <= step <= len(cases):
         raise ValueError("unexpected row")
-    case, refusal = REL_CASES[step - 1]
+    case, refusal = cases[step - 1]
     machine, cpu = REL_PROFILE[arch]
     run = "rel01-" + uuid.UUID(manifest["run"]).hex
     attempt = f"{run}-{arch}-{case}"
     expected = dict(run=run, tree=manifest["tree"], arch=arch, case=case, step=step, attempt=attempt,
                     embedding="Native", status="passed", machine=machine, cpu=cpu,
                     first_stage="loader", stop="exit", returncode=0)
-    measured = {*REL_DIGESTS, "vars_template_sha256", "stack_depth", "marker_lines", "slot_lines"}
+    measured = {*REL_DIGESTS, "vars_template_sha256", "stack_depth", "marker_lines", "slot_lines", "proc_lines"}
     if set(row) != expected.keys() | measured:
         raise ValueError("row schema")
     for key, value in expected.items():
@@ -238,9 +269,14 @@ def rel_observation(row, manifest, arch, step):
     if type(depth) is not int or not 0 < depth <= STACK_BUDGET:
         raise ValueError("stack_depth")
     marker_stream(row["marker_lines"], arch, machine, cpu, attempt, refusal, 128)
-    slot = [] if refusal else [f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 ok"]
-    if row["slot_lines"] != slot:
+    # The slot line names what the selection granted; only a verified slot reports it.
+    grant = "authority=execute init=sealed" if case.startswith("dev-") else "authority=validate init=withheld"
+    slot = [f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 {grant} ok"]
+    if row["slot_lines"] != (slot if case in REL_PROC else []):
         raise ValueError("slot_lines")
+    proc = [f"FOS_PROC:exit arch={arch} attempt={attempt} {REL_PROC[case]}"] if case in REL_PROC else []
+    if row["proc_lines"] != proc:
+        raise ValueError("proc_lines")
 
 
 # fos-tk1b9, fos-i12zh: each loader runs on EDK2's 128 KiB DXE stack, with a guard page below it.

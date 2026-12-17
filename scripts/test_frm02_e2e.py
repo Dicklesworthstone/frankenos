@@ -9,7 +9,8 @@ captured COM1 `FOS_BOOT:` marker stream using `LAB.06` (`scripts/check_lab06.py`
 Strict Doctrine C5 three-state verdict contract:
   0 = passed (every frozen live QEMU + negative control case passed)
   1 = failed (at least one case failed or guest hung)
-  2 = did-not-run (missing QEMU, missing EDK2 firmware, or missing compiled `fos-boot.efi`)
+  2 = did-not-run (missing QEMU, missing EDK2 firmware, or missing compiled `fos-boot.efi`;
+      or, with no case failed, a case whose deadline passed before the firmware handed over)
 """
 
 from __future__ import annotations
@@ -468,6 +469,18 @@ def argv_mac(argv: list[str]) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
+# EDK2's boot manager prints this on both ISAs when it hands a boot option control.
+FIRMWARE_HANDOFF = "BdsDxe: loading Boot"
+
+
+def unreached(timed_out: bool, serial: str, console: bytes | None) -> bool:
+    """fos-zzfwd: the case's deadline passed before the firmware handed any boot option control,
+    and nothing of ours printed, so no guest of ours ran. As LAB.06 has it, a deadline is a guest
+    failure only after observing the requested target; such a case did not run."""
+    return (timed_out and FIRMWARE_HANDOFF not in serial and "FOS_" not in serial
+            and b"FOS_" not in (console or b""))
+
+
 def run_qemu_case(
     arch: str,
     machine: str,
@@ -529,9 +542,11 @@ def run_qemu_case(
                       if ln.lstrip(" \t").startswith("FOS_TOPO:")]
     proc_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                   if ln.lstrip(" \t").startswith("FOS_PROC:")]
+    printed = console.read_bytes() if console.is_file() else None
     return {
         "argv": argv,
         "timed_out": rc is None,
+        "unreached": unreached(rc is None, clean_out, printed),
         "returncode": rc,
         "elapsed_ms": elapsed_ms,
         "marker_lines": marker_lines,
@@ -542,7 +557,7 @@ def run_qemu_case(
         "topology_lines": topology_lines,
         "proc_lines": proc_lines,
         "smp": smp_observations(raw_out),
-        "console": console.read_bytes() if console.is_file() else None,
+        "console": printed,
         "judged": judged,
     }
 
@@ -687,7 +702,10 @@ def written_image(before: bytes) -> bytes:
 
 def image_divergence(before: bytes, after: bytes, mode: str) -> str | None:
     """After poweroff, from the image file itself: a passing guest wrote exactly its record and
-    nothing else, and a refused boot wrote nothing."""
+    nothing else, and a refused boot wrote nothing. Nor did a case stopped before the firmware
+    handed over (fos-zzfwd), whatever it was meant to show."""
+    if mode == "unreached":
+        return None if after == before else "disk changed before the firmware handed over"
     if mode in ("pass", "restart", "loaded"):
         return None if after == written_image(before) else "disk image after the guest differs from its write"
     return None if after == before else "refused boot changed its disk"
@@ -1173,12 +1191,15 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
     if tree == "unbound":
         errors.append("runner source tree is unbound")
     passed = 0
+    unreached = []
     for step, ev in enumerate(events, 1):
         cid = ev["case"]
         if (type(ev.get("step")) is not int or (ev["run"], ev["tree"], ev["step"]) != (run, tree, step)
                 or counts[cid] != 1 or step > len(expected) or cid != expected[step - 1]
                 or not ev["attempt"].endswith("-" + run)):
             errors.append(f"unexpected event {step} for {cid}")
+        elif ev.get("unreached") is True and ev["first_divergence"] is None:
+            unreached.append(cid)  # fos-zzfwd: stopped before the firmware handed over; did not run
         elif ev["first_divergence"] is not None:
             errors.append(f"{cid}: {ev['first_divergence']}")
         elif ev["judged_verdict"] != ("passed" if ev.get("mode") in ("pass", "restart") else "failed"):
@@ -1187,8 +1208,16 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
             errors.append(f"wrong negative control for {cid}")
         else:
             passed += 1
-    return dict(cases_total=len(expected), cases_passed=passed, cases_failed=len(expected) - passed - len(missing),
-                cases_unrun=len(missing), missing=missing, failures=errors)
+    unrun = len(missing) + len(unreached)
+    return dict(cases_total=len(expected), cases_passed=passed, cases_failed=len(expected) - passed - unrun,
+                cases_unrun=unrun, missing=missing, unreached=unreached, failures=errors)
+
+
+def suite_status(counts: dict) -> tuple[str, int]:
+    """Any failure fails the suite. Otherwise a case that did not run leaves it unrun (exit 2)."""
+    if counts["failures"]:
+        return "failed", 1
+    return ("did-not-run", 2) if counts["cases_unrun"] else ("passed", 0)
 
 
 def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run: str, tree: str,
@@ -1196,6 +1225,8 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
     """Mutate only the accepted capture. Keep replay controls distinct from guest boots."""
     for event in events:
         event["embedding"] = "Native"
+    # fos-zzfwd: replaying a capture that was never taken does not run either.
+    uncaptured = any(ev.get("unreached") is True and ev["attempt"] == clean_id for ev in events)
     controls = (
         (clean_id, [line for line in markers if not line.startswith(f"FOS_BOOT:{omitted} ")], "StageOutOfOrder"),
         ("foreign-" + run, markers, "ForeignAttemptMarker"),
@@ -1207,10 +1238,11 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
         result = lab06.parse_and_judge_markers(stream, arch, attempt, frame_profile=True)
         elapsed = (time.monotonic_ns() - start) / 1_000_000
         matched = result["verdict"] == "failed" and result["error_code"] == error
+        unrun = uncaptured and error != "MissingMandatoryStages" and not markers
         if error != "MissingMandatoryStages" and not markers:
-            matched = False
+            matched = unrun
         events.append(dict(run=run, tree=tree, step=len(events) + 1, case=cid, arch=arch,
-                           attempt=attempt, embedding="Simulated", expected=error,
+                           attempt=attempt, embedding="Simulated", expected=error, unreached=unrun,
                            marker_lines=lines, fixture_sha256=hashlib.sha256(stream.encode()).hexdigest(),
                            judged_verdict=result["verdict"], error_code=result["error_code"],
                            first_bad_line=result["first_bad_line"], elapsed_ms=elapsed,
@@ -1414,9 +1446,10 @@ def main() -> int:
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
         inventory = case_inventory(Q35_INVENTORY, extra_args) if mode in ("pass", "restart") else None
-        div = (case_divergence(res, "x86_64", attempt, mode, req_tokens, inventory, disk_facts(img))
+        div = (image_divergence(before, img.read_bytes(), "unreached") if res["unreached"] else
+               case_divergence(res, "x86_64", attempt, mode, req_tokens, inventory, disk_facts(img))
                or image_divergence(before, img.read_bytes(), mode))
-        if cid == "fos-64e-721-clean-boot-rdrand" and div is None:
+        if cid == "fos-64e-721-clean-boot-rdrand" and div is None and not res["unreached"]:
             clean_markers_for_corrupt_check = list(markers)
         events.append(
             {
@@ -1444,14 +1477,14 @@ def main() -> int:
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
+                "unreached": res["unreached"],
                 "first_divergence": div,
             }
         )
 
     counts = finish_suite(events_path, events, EXPECTED, run_id, tree, "x86_64",
                           "frm02-clean-1-" + run_id, clean_markers_for_corrupt_check, "trap")
-    failures = counts["failures"]
-    status = "passed" if not failures else "failed"
+    status, code = suite_status(counts)
     summary = {
         "run": run_id,
         "tree": tree,
@@ -1461,13 +1494,13 @@ def main() -> int:
         "firmware_path": firmware_path,
         "qemu_bin": qemu_bin,
         "status": status,
-        "qualifies_frm02_qemu_x86_64": not failures,
+        "qualifies_frm02_qemu_x86_64": code == 0,
         **counts,
         **stack,
         "events_path": str(events_path),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if not failures else 1
+    return code
 
 
 if __name__ == "__main__":

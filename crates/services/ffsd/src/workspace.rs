@@ -42,7 +42,10 @@ impl CheckManifest {
     }
 
     fn recompute_digest(&mut self) {
-        let mut buf = format!("FOS-CHECKS-V1\0{}\0{}\0", self.manifest_gen, self.owner_principal);
+        let mut buf = format!(
+            "FOS-CHECKS-V1\0{}\0{}\0",
+            self.manifest_gen, self.owner_principal
+        );
         for c in &self.required_checks {
             buf.push_str(c);
             buf.push('\n');
@@ -460,7 +463,11 @@ impl WorkspaceRegistry {
             .collect();
 
         let mut all_paths: BTreeSet<String> = BTreeSet::new();
-        for p in base_files.keys().chain(ours_files.keys()).chain(theirs_files.keys()) {
+        for p in base_files
+            .keys()
+            .chain(ours_files.keys())
+            .chain(theirs_files.keys())
+        {
             all_paths.insert(p.clone());
         }
 
@@ -741,7 +748,9 @@ pub fn run_agt07_integrated() -> Result<String, crate::device::FfsdError> {
     let _ = reg
         .propose_merge("prop-empty", "ws-b")
         .map_err(|e| crate::device::FfsdError::OracleViolation(e.to_string()))?;
-    let zero_cp_unchanged = reg.workspace("ws-b").is_some_and(|w| w.checkpoints.is_empty());
+    let zero_cp_unchanged = reg
+        .workspace("ws-b")
+        .is_some_and(|w| w.checkpoints.is_empty());
 
     reg.workspace_mut("ws-a")
         .map_err(|e| crate::device::FfsdError::OracleViolation(e.to_string()))?
@@ -756,7 +765,11 @@ pub fn run_agt07_integrated() -> Result<String, crate::device::FfsdError> {
         .map_err(|e| crate::device::FfsdError::OracleViolation(e.to_string()))?;
     let nyqv_ok = zero_cp_unchanged
         && sib_idx == b"IDX-BASE-V1"
-        && reg.target_files().get(".git/index").map(|(_, d)| d.as_slice()) == Some(b"IDX-BASE-V1");
+        && reg
+            .target_files()
+            .get(".git/index")
+            .map(|(_, d)| d.as_slice())
+            == Some(b"IDX-BASE-V1");
 
     // 2. `fos-pth3`: acquire shared-target lease, take auto-checkpoint on propose, revoke lease
     //    before promotion -> stale writer CANNOT alter target OR discard undo checkpoint!
@@ -825,11 +838,23 @@ pub fn run_agt07_integrated() -> Result<String, crate::device::FfsdError> {
         .map_err(|e| crate::device::FfsdError::OracleViolation(e.to_string()))?;
     let head_before = reg.target_head_digest().to_string();
     let pre_cut = reg
-        .promote_proposal("prop-b2", lease_b.token, 20, 202, Some(SwitchPowerCut::BeforeRootSwitch))
+        .promote_proposal(
+            "prop-b2",
+            lease_b.token,
+            20,
+            202,
+            Some(SwitchPowerCut::BeforeRootSwitch),
+        )
         .map_err(|e| crate::device::FfsdError::OracleViolation(e.to_string()))?;
     let pre_cut_safe = pre_cut.rolled_back_before_switch && reg.target_head_digest() == head_before;
     let post_cut = reg
-        .promote_proposal("prop-b2", lease_b.token, 20, 202, Some(SwitchPowerCut::AfterRootSwitch))
+        .promote_proposal(
+            "prop-b2",
+            lease_b.token,
+            20,
+            202,
+            Some(SwitchPowerCut::AfterRootSwitch),
+        )
         .map_err(|e| crate::device::FfsdError::OracleViolation(e.to_string()))?;
     let dup_refused = matches!(
         reg.promote_proposal("prop-b2", lease_b.token, 20, 202, None),

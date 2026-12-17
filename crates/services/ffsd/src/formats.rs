@@ -54,12 +54,22 @@ pub struct AuthorityTraceEntry {
 pub enum FormatError {
     UnauthorizedFatWriter(String),
     ActiveEspWriteForbidden(EspSlot),
-    EspWriteInterrupted { written_chunks: usize, total_chunks: usize },
+    EspWriteInterrupted {
+        written_chunks: usize,
+        total_chunks: usize,
+    },
     InvalidFatVolume(String),
     SecondaryWriteModeForbidden(SecondaryFormat),
-    MalformedVolume { format: SecondaryFormat, reason: String },
+    MalformedVolume {
+        format: SecondaryFormat,
+        reason: String,
+    },
     ReadOnlyMountWriteForbidden(SecondaryFormat),
-    OutOfBoundsRead { offset: usize, len: usize, total: usize },
+    OutOfBoundsRead {
+        offset: usize,
+        len: usize,
+        total: usize,
+    },
 }
 
 impl fmt::Display for FormatError {
@@ -93,15 +103,21 @@ pub fn validate_fat32_esp(img: &[u8]) -> Result<(), FormatError> {
         return Err(FormatError::InvalidFatVolume("truncated ESP".into()));
     }
     if img[510] != 0x55 || img[511] != 0xAA {
-        return Err(FormatError::InvalidFatVolume("missing 0x55AA boot signature".into()));
+        return Err(FormatError::InvalidFatVolume(
+            "missing 0x55AA boot signature".into(),
+        ));
     }
     let bps = u16::from_le_bytes([img[11], img[12]]);
     let spc = img[13];
     if bps != 512 || spc == 0 || !spc.is_power_of_two() {
-        return Err(FormatError::InvalidFatVolume("invalid FAT BPB geometry".into()));
+        return Err(FormatError::InvalidFatVolume(
+            "invalid FAT BPB geometry".into(),
+        ));
     }
     if &img[82..90] != b"FAT32   " {
-        return Err(FormatError::InvalidFatVolume("missing FAT32 filesystem tag".into()));
+        return Err(FormatError::InvalidFatVolume(
+            "missing FAT32 filesystem tag".into(),
+        ));
     }
     Ok(())
 }
@@ -407,9 +423,13 @@ pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Resul
                     reason: "missing btrfs magic _BHRfS_M".into(),
                 });
             }
-            let sectorsize = u32::from_le_bytes([bytes[0x90], bytes[0x91], bytes[0x92], bytes[0x93]]);
+            let sectorsize =
+                u32::from_le_bytes([bytes[0x90], bytes[0x91], bytes[0x92], bytes[0x93]]);
             let nodesize = u32::from_le_bytes([bytes[0x94], bytes[0x95], bytes[0x96], bytes[0x97]]);
-            if !matches!(sectorsize, 4096 | 16384) || !nodesize.is_power_of_two() || nodesize < sectorsize {
+            if !matches!(sectorsize, 4096 | 16384)
+                || !nodesize.is_power_of_two()
+                || nodesize < sectorsize
+            {
                 return Err(FormatError::MalformedVolume {
                     format,
                     reason: "invalid btrfs sector/node size".into(),
@@ -428,10 +448,12 @@ pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Resul
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             ]);
             let version = u64::from_le_bytes([
-                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
             ]);
             let txg = u64::from_le_bytes([
-                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
             ]);
             if magic != 0x00ba_b10c || version == 0 || txg == 0 {
                 return Err(FormatError::MalformedVolume {

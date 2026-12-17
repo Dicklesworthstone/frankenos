@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -1998,11 +1999,76 @@ class Landing(unittest.TestCase):
         # The harness's plan and the judge's are separate copies; they must name the same disks.
         cases = (("clean-1", None), ("clean-2", None), ("journal-mac", ("loader", "reason=journal_mac")),
                  ("raw-missing", ("ready", "reason=raw_missing")), ("raw-selector", ("ready", "reason=raw_selector")),
-                 ("raw-journal", ("ready", "reason=raw_mac")), ("raw-payload", ("ready", "reason=raw_digest")))
+                 ("raw-journal", ("ready", "reason=raw_mac")), ("raw-payload", ("ready", "reason=raw_digest")),
+                 ("fixture-root", ("loader", "reason=raw_authority")),
+                 ("impostor-root", ("loader", "reason=raw_authority")))
         self.assertEqual(gate.frame.REL_CASES, cases)
         self.assertEqual(test_rel01_e2e.GUEST_CASES, tuple(case for case, _ in cases))
         self.assertEqual({case: "reason=" + reason for case, reason in test_rel01_e2e.RAW_REFUSALS.items()},
                          {case: end[1] for case, end in cases if end and end[0] == "ready"})
+        self.assertEqual({case: ("loader", "reason=" + reason)
+                          for case, reason in test_rel01_e2e.AUTHORITY_REFUSALS.items()},
+                         {case: end for case, end in cases if case.endswith("-root")})
+        # fos-n2tl3: the dev root signs exactly the domain, the ISA and the release key, through
+        # openssl alone. A scratch key stands in here; its signature checks against its own key.
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            pem, seed, public = test_rel01_e2e.scratch_key(scratch, "root")
+            again = test_rel01_e2e.scratch_key(scratch, "copy", seed)
+            self.assertEqual(again[1:], (seed, public))
+            release = bytes(range(32))
+            message = test_rel01_e2e.dev_certificate_message("aarch64", release)
+            self.assertEqual(message, b"FOS-QEMU-DEV-RELEASE-V1\0\x02\x00" + release)
+            fixed = b"FOSRAW01" + bytes(128)
+            wire = test_rel01_e2e.granted_selector(fixed, "aarch64", release, pem, scratch)
+            self.assertEqual((len(wire), wire[:8], wire[8:136], wire[136:168]),
+                             (232, b"FOSRAW02", bytes(128), release))
+            (scratch / "pub.der").write_bytes(bytes.fromhex("302a300506032b6570032100") + public)
+            (scratch / "sig").write_bytes(wire[168:])
+            (scratch / "msg").write_bytes(message)
+            for statement, verdict in ((message, 0), (message[:-1] + b"\1", 1)):
+                (scratch / "msg").write_bytes(statement)
+                check = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-rawin",
+                                        "-inkey", str(scratch / "pub.der"), "-in", str(scratch / "msg"),
+                                        "-sigfile", str(scratch / "sig")], capture_output=True, timeout=60)
+                self.assertEqual(int(check.returncode != 0), verdict)
+            with self.assertRaises(ValueError):
+                test_rel01_e2e.granted_selector(fixed[:-1], "aarch64", release, pem, scratch)
+            # fixture-root is certified by the loader's own pinned fixture key; impostor-root by a key
+            # made for that disk alone; the dev cases by the owner's key, which nothing here reads.
+            cold = (gate.ROOT / gate.frame.DEV_ROOT_SOURCE).read_text(encoding="utf-8")
+            pinned = cold[cold.index("const QEMU_RELEASE: [u8; 32] = ["):]
+            pinned = bytes(int(w, 16) for w in re.findall(r"0x([0-9a-fA-F]{2})", pinned[:pinned.index("];")]))
+            self.assertEqual(len(pinned), 32)
+            for name in "fab":
+                (scratch / name).mkdir()
+            fixture = test_rel01_e2e.authority_signer("fixture-root", scratch / "f")
+            impostors = [test_rel01_e2e.authority_signer("impostor-root", scratch / name) for name in "ab"]
+            self.assertEqual(fixture[1], pinned)
+            self.assertEqual(len({pinned, *(public for _, public in impostors)}), 3)
+            for case in test_rel01_e2e.DEV_ROOT_CASES:
+                self.assertEqual(test_rel01_e2e.authority_signer(case, scratch),
+                                 (test_rel01_e2e.DEV_ROOT_KEY, None))
+            for case in ("clean-1", "journal-mac", "raw-selector"):
+                with self.assertRaises(ValueError):
+                    test_rel01_e2e.authority_signer(case, scratch)
+        # dev-root-init seals Nucleus's Status defect: the first byte of the first writable PT_LOAD
+        # that has file bytes, inverted, and nothing else.
+        def elf(*loads):
+            image = bytearray(0x400)
+            image[:4] = b"\x7fELF"
+            struct.pack_into("<Q", image, 32, 64)
+            struct.pack_into("<HH", image, 54, 56, len(loads))
+            for index, (kind, flags, offset, size) in enumerate(loads):
+                struct.pack_into("<IIQQQQ", image, 64 + 56 * index, kind, flags, offset, 0x1000 * index, 0, size)
+                image[offset:offset + size] = bytes(range(1, size + 1))
+            return bytes(image)
+        program = elf((1, 5, 0x100, 16), (1, 6, 0x200, 0), (4, 6, 0x280, 8), (1, 6, 0x300, 8))
+        defect = test_rel01_e2e.status_defect(program)
+        self.assertEqual([i for i in range(len(program)) if program[i] != defect[i]], [0x300])
+        self.assertEqual(defect[0x300], program[0x300] ^ 0xFF)
+        with self.assertRaises(ValueError):
+            test_rel01_e2e.status_defect(elf((1, 5, 0x100, 16), (1, 6, 0x200, 0)))
         self.assertEqual(set(gate.frame.REL_LANES.values()), {"x86_64", "aarch64"})
 
         # The loader is read back from the generated disk's FAT16 ESP, not taken from the input.
@@ -2052,10 +2118,16 @@ class Landing(unittest.TestCase):
                 "timer source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1", ready]),
         }
 
-        def rows_for(arch):
+        # The tree's own loader decides whether the dev-root disks are due (checked below). Judge the
+        # nine disks every tree needs as a tree without a root would.
+        base_plan = mock.patch.object(gate.frame, "dev_root", return_value=None)
+        base_plan.start()
+        self.addCleanup(mock.patch.stopall)
+
+        def rows_for(arch, plan=cases):
             machine, cpu, lines = stages[arch]
             rows = []
-            for step, (case, end) in enumerate(cases, 1):
+            for step, (case, end) in enumerate(plan, 1):
                 attempt = f"{run}-{arch}-{case}"
                 markers = []
                 for line in lines:
@@ -2065,13 +2137,17 @@ class Landing(unittest.TestCase):
                         markers.append(prefix + end[1] + " fail")
                         break
                     markers.append(prefix + fields + " ok")
-                slot = [] if end else [f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 "
-                                       "bootfs=1 file=1 ok"]
+                grant = "execute init=sealed" if case.startswith("dev-") else "validate init=withheld"
+                slot = [f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
+                        f"authority={grant} ok"] if case in gate.frame.REL_PROC else []
+                exits = {"dev-root-init": "pages=5 yields=0 status=6 ok"}.get(case, "pages=5 yields=2 status=0 ok")
+                proc = [f"FOS_PROC:exit arch={arch} attempt={attempt} {exits}"] if case in gate.frame.REL_PROC else []
                 rows.append(dict(
                     run=run, tree="a", arch=arch, case=case, step=step, attempt=attempt, embedding="Native",
                     status="passed", machine=machine, cpu=cpu, first_stage="loader", stop="exit", returncode=0,
                     efi_sha256=efi_sha, loader_sha256=efi_sha, image_sha256="b" * 64, builder_sha256=builder,
-                    firmware_sha256="f" * 64, stack_depth=91232, marker_lines=markers, slot_lines=slot,
+                    firmware_sha256="f" * 64, init_sha256="9" * 64, stack_depth=91232, marker_lines=markers,
+                    slot_lines=slot, proc_lines=proc,
                     vars_template_sha256=None if (arch, case) == ("aarch64", "raw-missing") else "d" * 64))
             return rows
 
@@ -2120,6 +2196,14 @@ class Landing(unittest.TestCase):
                 (1, clean | dict(marker_lines=truncated), arch, manifest),
                 (1, clean | dict(marker_lines=refused), arch, manifest),
                 (1, clean | dict(slot_lines=[]), arch, manifest),
+                (1, clean | dict(init_sha256=None), arch, manifest),
+                (1, clean | dict(slot_lines=[clean["slot_lines"][0].replace("validate init=withheld",
+                                                                            "execute init=sealed")]), arch, manifest),
+                (8, rows[7] | dict(marker_lines=rows[2]["marker_lines"]), arch, manifest),
+                (1, clean | dict(proc_lines=[]), arch, manifest),
+                (1, clean | dict(proc_lines=clean["proc_lines"] * 2), arch, manifest),
+                (1, clean | dict(proc_lines=[clean["proc_lines"][0].replace("status=0", "status=6")]), arch, manifest),
+                (3, mac | dict(proc_lines=clean["proc_lines"]), arch, manifest),
                 (3, mac | dict(slot_lines=clean["slot_lines"]), arch, manifest),
                 (3, mac | dict(marker_lines=[]), arch, manifest),
                 (4, missing | dict(marker_lines=missing["marker_lines"][:-1]), arch, manifest),
@@ -2147,6 +2231,57 @@ class Landing(unittest.TestCase):
             noted = gate.record(manifest, name, 1, log_of([hostile]))["log"]
             self.assertNotIn("secret", noted)
             self.assertTrue(noted.startswith("row=invalid-rel01 step=1 mismatch=status"))
+
+        # fos-n2tl3: the root reader takes exactly one recognizable constant. While the loader embeds
+        # no root the dev cases are not due; once it does, both are, and every lane needs them.
+        base_plan.stop()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / gate.frame.DEV_ROOT_SOURCE
+            source.parent.mkdir(parents=True)
+            const = "pub const QEMU_DEV_ROOT: Option<[u8; 32]> = "
+            key = bytes(range(1, 33))
+            some = const + "Some([\n    " + ", ".join(f"0x{b:02x}" for b in key) + ",\n]);\n"
+            for text, root in ((const + "None;\n", None), (some, key)):
+                source.write_text("// cold.rs\n" + text)
+                self.assertEqual(gate.frame.dev_root(tmp), root)
+                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 11)
+                self.assertEqual(test_rel01_e2e.planned_cases(Path(tmp)),
+                                 tuple(case for case, _ in gate.frame.rel_cases(tmp)))
+            for text in (const + "None;\n" + const + "None;\n", some.replace("0x01", "0x1"),
+                         some.replace("0x20,", ""), const + "Some(KEY);\n", ""):
+                source.write_text(text)
+                with self.assertRaises(ValueError):
+                    gate.frame.dev_root(tmp)
+        # This loader embeds the owner's dev root (2026-12-17): a real key, never the fixture.
+        embedded = gate.frame.dev_root(gate.ROOT)
+        self.assertTrue(embedded is None or (len(embedded) == 32 and embedded not in (pinned, bytes(32))))
+        self.assertEqual(test_rel01_e2e.planned_cases(),
+                         tuple(case for case, _ in gate.frame.rel_cases(gate.ROOT)))
+        base_plan.start()
+        dev_plan = (*cases, ("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")))
+        self.assertEqual(gate.frame.REL_CASES + gate.frame.REL_DEV_CASES, dev_plan)
+        self.assertEqual(test_rel01_e2e.DEV_ROOT_CASES, ("dev-root", "dev-root-init"))
+        with mock.patch.object(gate.frame, "dev_root", return_value=bytes(range(32))):
+            for name, arch in gate.frame.REL_LANES.items():
+                rows = rows_for(arch, dev_plan)
+                self.assertEqual(gate.rel_verdict(log_of(rows), 0, manifest, arch, efi_sha, builder, gate.PASS),
+                                 gate.PASS)
+                # Without the dev cases, or with either one validated instead of executed, it fails.
+                self.assertEqual(gate.rel_verdict(log_of(rows[:9]), 0, manifest, arch, efi_sha, builder,
+                                                  gate.PASS), gate.FAIL)
+                for step, damaged in (
+                    (10, rows[9] | dict(slot_lines=rows[0]["slot_lines"])),
+                    (10, rows[9] | dict(proc_lines=rows[10]["proc_lines"])),
+                    (11, rows[10] | dict(proc_lines=rows[9]["proc_lines"])),
+                    (11, rows[10] | dict(proc_lines=[])),
+                    (11, rows[10] | dict(slot_lines=[])),
+                    (11, rows[10] | dict(marker_lines=rows[9]["marker_lines"])),
+                ):
+                    bad = list(rows)
+                    bad[step - 1] = damaged
+                    self.assertEqual(gate.rel_verdict(log_of(bad), 0, manifest, arch, efi_sha, builder, gate.PASS),
+                                     gate.FAIL)
+                    self.assertIn(f"row=invalid-rel01 step={step} ", gate.record(manifest, name, 0, log_of(bad))["log"])
 
         # Judged with its builds: the lane needs this run's EFI and fos-image, and the FRM suite on it.
         name, arch = next(iter(gate.frame.REL_LANES.items()))

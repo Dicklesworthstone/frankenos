@@ -349,14 +349,22 @@ impl PathLeaseFencer {
         self.fenced_token_advances
     }
 
-    pub fn add_bind_alias(&mut self, alias_prefix: &str, canonical_prefix: &str) -> Result<(), LeaseError> {
+    pub fn add_bind_alias(
+        &mut self,
+        alias_prefix: &str,
+        canonical_prefix: &str,
+    ) -> Result<(), LeaseError> {
         let a = normalize_rel_path(alias_prefix)?;
         let c = normalize_rel_path(canonical_prefix)?;
         self.bind_aliases.insert(a, c);
         Ok(())
     }
 
-    pub fn register_inode_path(&mut self, raw_path: &str, inode_id: u64) -> Result<String, LeaseError> {
+    pub fn register_inode_path(
+        &mut self,
+        raw_path: &str,
+        inode_id: u64,
+    ) -> Result<String, LeaseError> {
         let c = self.canonicalize(raw_path)?;
         self.path_inodes.insert(c.clone(), inode_id);
         Ok(c)
@@ -415,7 +423,10 @@ impl PathLeaseFencer {
 
     /// Acquire the internal VFS/branch-layer base-tree lease (`§18.10`, `§19.2`).
     /// Has no expiry and cannot be acquired or released by external callers.
-    pub fn acquire_internal_base_lease(&mut self, raw_prefix: &str) -> Result<LeaseToken, LeaseError> {
+    pub fn acquire_internal_base_lease(
+        &mut self,
+        raw_prefix: &str,
+    ) -> Result<LeaseToken, LeaseError> {
         let base = self.canonicalize(raw_prefix)?;
         let glob = format!("{base}/**");
         for lease in self.leases.values() {
@@ -490,8 +501,8 @@ impl PathLeaseFencer {
         {
             let lease_opt = self.leases.get(&prev.token);
             let raw_state = lease_opt.map_or(LeaseState::Expired, |l| l.state);
-            let not_expired = lease_opt
-                .is_some_and(|l| l.expiry_tick.is_none_or(|exp| self.now_tick < exp));
+            let not_expired =
+                lease_opt.is_some_and(|l| l.expiry_tick.is_none_or(|exp| self.now_tick < exp));
             let cur_state = if raw_state == LeaseState::Active && !not_expired {
                 LeaseState::Expired
             } else {
@@ -517,7 +528,9 @@ impl PathLeaseFencer {
             ));
         }
         if self.closed_regions.contains(&holder_region_id) {
-            return Err(LeaseError::UnfenceablePath("holder region already closed".into()));
+            return Err(LeaseError::UnfenceablePath(
+                "holder region already closed".into(),
+            ));
         }
 
         let canonical_glob = self.canonicalize(raw_glob)?;
@@ -601,14 +614,11 @@ impl PathLeaseFencer {
                 current_mount_gen: self.mount_gen,
             });
         }
-        let lease = self
-            .leases
-            .get(&token)
-            .ok_or(LeaseError::StaleLeaseFence {
-                presented: token,
-                current_boot_epoch: self.boot_epoch,
-                current_mount_gen: self.mount_gen,
-            })?;
+        let lease = self.leases.get(&token).ok_or(LeaseError::StaleLeaseFence {
+            presented: token,
+            current_boot_epoch: self.boot_epoch,
+            current_mount_gen: self.mount_gen,
+        })?;
         if lease.internal_base_lock {
             return Err(LeaseError::InternalBaseLeaseProtected);
         }
@@ -654,8 +664,12 @@ impl PathLeaseFencer {
         // covers the target path (or one of its hard-link aliases) so an unrelated lease
         // cannot satisfy a fenced write or workspace promotion check!
         if let Some(tok) = presented_token {
-            let lease = self.validate_holder_token(tok, caller_region_id, caller_thread_id, &canonical)?;
-            if !equivs.iter().any(|p| glob_matches_path(&lease.canonical_glob, p)) {
+            let lease =
+                self.validate_holder_token(tok, caller_region_id, caller_thread_id, &canonical)?;
+            if !equivs
+                .iter()
+                .any(|p| glob_matches_path(&lease.canonical_glob, p))
+            {
                 return Err(LeaseError::NonHolderWriteRefused {
                     canonical_path: canonical,
                     fence_token: tok,
@@ -668,7 +682,10 @@ impl PathLeaseFencer {
             if lease.state != LeaseState::Active && lease.state != LeaseState::Draining {
                 continue;
             }
-            if !equivs.iter().any(|p| glob_matches_path(&lease.canonical_glob, p)) {
+            if !equivs
+                .iter()
+                .any(|p| glob_matches_path(&lease.canonical_glob, p))
+            {
                 continue;
             }
             if lease.internal_base_lock {
@@ -685,7 +702,12 @@ impl PathLeaseFencer {
             }
             match presented_token {
                 Some(tok) if tok == lease.token => {
-                    self.validate_holder_token(tok, caller_region_id, caller_thread_id, &canonical)?;
+                    self.validate_holder_token(
+                        tok,
+                        caller_region_id,
+                        caller_thread_id,
+                        &canonical,
+                    )?;
                 }
                 _ => {
                     return Err(LeaseError::NonHolderWriteRefused {
@@ -709,12 +731,8 @@ impl PathLeaseFencer {
         raw_path: &str,
         bytes: &[u8],
     ) -> Result<u64, LeaseError> {
-        let canonical = self.check_write_authorized(
-            Some(token),
-            caller_region_id,
-            caller_thread_id,
-            raw_path,
-        )?;
+        let canonical =
+            self.check_write_authorized(Some(token), caller_region_id, caller_thread_id, raw_path)?;
         let lease = self
             .leases
             .get(&token)
@@ -878,7 +896,11 @@ impl PathLeaseFencer {
         Ok((c_src, c_dst))
     }
 
-    fn transition_out(&mut self, token: LeaseToken, terminal: LeaseState) -> Result<LeaseState, LeaseError> {
+    fn transition_out(
+        &mut self,
+        token: LeaseToken,
+        terminal: LeaseState,
+    ) -> Result<LeaseState, LeaseError> {
         let pending = self.unsynced_count(token);
         let lease = self
             .leases
@@ -1022,7 +1044,8 @@ impl PathLeaseFencer {
         }
         self.pending_writes.retain(|w| w.synced);
         let synced_ids: BTreeSet<u64> = self.pending_writes.iter().map(|w| w.write_id).collect();
-        self.published_write_ids.retain(|id| synced_ids.contains(id));
+        self.published_write_ids
+            .retain(|id| synced_ids.contains(id));
     }
 
     /// `fos lease why` diagnostic for a path or bind alias (redacted; never exposes foreign holder identity).

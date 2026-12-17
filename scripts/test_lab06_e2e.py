@@ -592,6 +592,76 @@ class Lab06UnitTests(unittest.TestCase):
         ):
             self.assertEqual(frame._x86_decode(code, 0).length, length, code.hex())
 
+    def test_frame_case_stopped_before_the_firmware_handoff_did_not_run(self) -> None:
+        """fos-zzfwd: a deadline in firmware leaves the case unrun; any trace of the guest keeps it a failure."""
+        from unittest import mock
+
+        import test_frm02_e2e as x86
+
+        chatter = "Tpm2SubmitCommand - Tcg2 - Not Found\r\n"
+        handoff = 'BdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x4,0x0)\r\n'
+        self.assertTrue(x86.unreached(True, "", None))
+        self.assertTrue(x86.unreached(True, chatter, b"firmware\r\n"))
+        for timed_out, serial, console in ((True, chatter + handoff, None), (True, "FOS_BOOT:loader x\r\n", None),
+                                           (True, chatter, b"FOS_CONSOLE:x\n"), (False, chatter, None)):
+            self.assertFalse(x86.unreached(timed_out, serial, console))
+        with tempfile.TemporaryDirectory() as scratch:
+            # Through the harness: a QEMU that stalls in firmware, then one that stalls after the handoff.
+            # The deadline leaves a loaded host ample time to start the fake and print.
+            for name, printed, pause, stalled in (("firmware", chatter, 30, True), ("handed", chatter + handoff, 30, False),
+                                                  ("exited", chatter, 0, False)):
+                fake = Path(scratch) / f"qemu-{name}"
+                fake.write_text("#!/usr/bin/env python3\nimport sys, time\n"
+                                f"sys.stdout.write({printed!r}); sys.stdout.flush(); time.sleep({pause})\n")
+                fake.chmod(0o755)
+                res = x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / f"{name}.img",
+                                        "max", [], "one", timeout_s=5.0)
+                self.assertEqual(res["timed_out"], pause > 0)
+                self.assertIs(res["unreached"], stalled)
+                if pause:
+                    self.assertEqual(x86.case_divergence(res, "aarch64", "one", "pass", ()),
+                                     "guest shutdown timed out")
+
+        # A case that never reached its guest must leave its disk exactly as built, whatever its mode.
+        image = bytes(range(256)) * 64
+        self.assertIsNone(x86.image_divergence(image, image, "unreached"))
+        self.assertEqual(x86.image_divergence(image, image[:-1] + b"\0", "unreached"),
+                         "disk changed before the firmware handed over")
+
+        inventory = x86.EXPECTED
+        clean = inventory.index("fos-64e-721-clean-boot-rdrand")
+        events = [dict(case=cid, step=i, run="current", tree="t", mode="pass", judged_verdict="passed",
+                       attempt="frm02-clean-1-current" if i == clean + 1 else f"{i}-current", first_divergence=None)
+                  for i, cid in enumerate(inventory, 1)]
+        self.assertEqual(x86.suite_status(x86.reconcile(inventory, events, "current", "t")), ("passed", 0))
+        stalled = dict(events[0], unreached=True, judged_verdict="failed")
+        counts = x86.reconcile(inventory, [stalled, *events[1:]], "current", "t")
+        self.assertEqual((counts["failures"], counts["cases_unrun"], counts["cases_failed"], counts["unreached"]),
+                         ([], 1, 0, [inventory[0]]))
+        self.assertEqual(x86.suite_status(counts), ("did-not-run", 2))
+        for damaged in (
+            [dict(stalled, first_divergence="disk changed"), *events[1:]],  # its disk changed: a failure
+            [stalled, dict(events[1], judged_verdict="failed"), *events[2:]],  # another case failed
+            [dict(stalled, unreached=1), *events[1:]],  # only a True flag counts
+            [dict(stalled, step=2), *events[1:]],  # an unrun case is still bound to its place
+        ):
+            self.assertEqual(x86.suite_status(x86.reconcile(inventory, damaged, "current", "t"))[1], 1)
+
+        # The replay controls reuse the clean case's capture. If that case stalled in firmware, they did not run.
+        native = len(inventory) - 3
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.object(x86, "current_git_tree", return_value="t"), \
+                mock.patch.dict(os.environ, {"FOS_FRAME_RUN": ""}):
+            # Another case's stall leaves the replays failing for want of the clean capture.
+            for stalled_at, expect, unrun in ((clean, ("did-not-run", 2), 3), (None, ("failed", 1), 0),
+                                              (clean + 1, ("failed", 1), 1)):
+                rows = [dict(ev) for ev in events[:native]]
+                if stalled_at is not None:
+                    rows[stalled_at]["unreached"] = True
+                counts = x86.finish_suite(Path(scratch) / f"events-{stalled_at}.jsonl", rows, inventory, "current",
+                                          "t", "x86_64", "frm02-clean-1-current", [], "trap")
+                self.assertEqual(x86.suite_status(counts), expect)
+                self.assertEqual(counts["cases_unrun"], unrun)
+
     def test_frame_suites_require_unique_current_results_and_precise_refusal(self) -> None:
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm

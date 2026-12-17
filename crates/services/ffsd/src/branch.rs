@@ -9,13 +9,23 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum BranchError {
     NotFound(String),
     AlreadyExists(String),
-    QuotaExceeded { required: u64, available: u64 },
+    QuotaExceeded {
+        required: u64,
+        available: u64,
+    },
     BranchFrozen(String),
     HandleNotFound(u64),
     SealNotFound(String),
-    InsufficientSealBudget { required: u64, funded: u64 },
+    InsufficientSealBudget {
+        required: u64,
+        funded: u64,
+    },
     InvalidPath(String),
-    DigestMismatch { snapshot_id: String, expected: String, observed: String },
+    DigestMismatch {
+        snapshot_id: String,
+        expected: String,
+        observed: String,
+    },
 }
 
 impl std::fmt::Display for BranchError {
@@ -57,9 +67,15 @@ impl BaseLayer {
         self.links.insert(path.to_string(), lower_ino);
     }
 
-    pub fn add_hard_link(&mut self, new_path: &str, existing_lower_ino: u64) -> Result<(), BranchError> {
+    pub fn add_hard_link(
+        &mut self,
+        new_path: &str,
+        existing_lower_ino: u64,
+    ) -> Result<(), BranchError> {
         if !self.inodes.contains_key(&existing_lower_ino) {
-            return Err(BranchError::NotFound(format!("lower_ino:{existing_lower_ino}")));
+            return Err(BranchError::NotFound(format!(
+                "lower_ino:{existing_lower_ino}"
+            )));
         }
         self.links.insert(new_path.to_string(), existing_lower_ino);
         Ok(())
@@ -326,7 +342,9 @@ impl BranchStack {
 
     fn require_writable(&self) -> Result<(), BranchError> {
         if self.frozen || self.writer_region_closed {
-            return Err(BranchError::BranchFrozen("branch is frozen or writer region closed".into()));
+            return Err(BranchError::BranchFrozen(
+                "branch is frozen or writer region closed".into(),
+            ));
         }
         Ok(())
     }
@@ -490,7 +508,12 @@ impl BranchStack {
 
     /// Write `bytes` at `offset` into an existing file (performing preallocated quota-checked
     /// copy-up with atomic mapping invalidation for lower files — `fos-l0zx`).
-    pub fn write_at(&mut self, path: &str, offset: usize, bytes: &[u8]) -> Result<u64, BranchError> {
+    pub fn write_at(
+        &mut self,
+        path: &str,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<u64, BranchError> {
         self.require_writable()?;
         let v_ino = self
             .resolve_path_v_ino(path)
@@ -564,7 +587,8 @@ impl BranchStack {
             }
         }
         self.mapped_generations.insert(v_ino, new_gen);
-        self.used_upper_bytes = self.used_upper_bytes.saturating_sub(existing_upper_bytes) + (new_len as u64);
+        self.used_upper_bytes =
+            self.used_upper_bytes.saturating_sub(existing_upper_bytes) + (new_len as u64);
         Ok(new_gen)
     }
 
@@ -761,7 +785,9 @@ impl BranchStack {
 
         if matches!(
             crash,
-            Some(RenameCrashStage::BeforeJournalCommit | RenameCrashStage::AfterUpperBeforeWhiteout)
+            Some(
+                RenameCrashStage::BeforeJournalCommit | RenameCrashStage::AfterUpperBeforeWhiteout
+            )
         ) {
             // Journal did NOT commit -> crash recovery rolls back staged upper writes cleanly!
             self.upper_nodes = pre_nodes;
@@ -931,7 +957,10 @@ impl BranchStack {
     /// `next_v_ino`, hard-linked virtual inodes, and every retained snapshot (`fos-o63d`, `fos-ispp`).
     /// If `interrupt_before_witness_commit` is true, discards prepared compaction layers
     /// and recovers the Witness-selected stack intact!
-    pub fn compact(&mut self, interrupt_before_witness_commit: bool) -> Result<PersistedBranchImage, BranchError> {
+    pub fn compact(
+        &mut self,
+        interrupt_before_witness_commit: bool,
+    ) -> Result<PersistedBranchImage, BranchError> {
         // Prepare compacted base + empty upper layer privately.
         let mut new_base = BaseLayer::new();
         let mut new_origin = BTreeMap::new();

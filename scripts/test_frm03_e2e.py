@@ -11,7 +11,8 @@ refusal, and disabled-entropy refusal — judged by `LAB.06` (`scripts/check_lab
 Strict Doctrine C5 three-state verdict contract:
   0 = passed (every frozen live QEMU + negative control case passed)
   1 = failed (at least one case failed or guest hung)
-  2 = did-not-run (missing QEMU, missing EDK2 firmware, or missing compiled `fos-boot.efi`)
+  2 = did-not-run (missing QEMU, missing EDK2 firmware, or missing compiled `fos-boot.efi`;
+      or, with no case failed, a case whose deadline passed before the firmware handed over)
 """
 
 from __future__ import annotations
@@ -32,8 +33,8 @@ import check_lab06 as lab06  # noqa: E402
 import frame_evidence  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
     LOADED, build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite, image_divergence,
-    run_qemu_case, safe_scratch_base, suite_run, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET, VIRTIO_RNG,
-    case_inventory, VIRT_NUMA_ARGS, VIRT_SMP_ARGS,
+    run_qemu_case, safe_scratch_base, suite_run, suite_status, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET,
+    VIRTIO_RNG, case_inventory, VIRT_NUMA_ARGS, VIRT_SMP_ARGS,
 )
 
 DEFAULT_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
@@ -300,9 +301,10 @@ def main() -> int:
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
         inventory = case_inventory(VIRT_INVENTORY, extra_args) if mode in ("pass", "restart") else None
-        div = (case_divergence(res, "aarch64", attempt, mode, req_tokens, inventory, disk_facts(img))
+        div = (image_divergence(before, img.read_bytes(), "unreached") if res["unreached"] else
+               case_divergence(res, "aarch64", attempt, mode, req_tokens, inventory, disk_facts(img))
                or image_divergence(before, img.read_bytes(), mode))
-        if cid == "fos-typ-hoi-acpi-gicv3-max" and div is None:
+        if cid == "fos-typ-hoi-acpi-gicv3-max" and div is None and not res["unreached"]:
             acpi_markers = list(markers)
         events.append(
             {
@@ -327,14 +329,14 @@ def main() -> int:
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
+                "unreached": res["unreached"],
                 "first_divergence": div,
             }
         )
 
     counts = finish_suite(events_path, events, EXPECTED, run_id, tree, "aarch64",
                           "frm03-acpi-max-" + run_id, acpi_markers, "timer")
-    failures = counts["failures"]
-    status = "passed" if not failures else "failed"
+    status, code = suite_status(counts)
     summary = {
         "run": run_id,
         "tree": tree,
@@ -344,14 +346,14 @@ def main() -> int:
         "firmware_path": firmware_path,
         "qemu_bin": qemu_bin,
         "status": status,
-        "qualifies_frm03_qemu_aarch64": not failures,
+        "qualifies_frm03_qemu_aarch64": code == 0,
         "qualifies_apple_virtualization_framework": False,
         **stack,
         **counts,
         "events_path": str(events_path),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if not failures else 1
+    return code
 
 
 if __name__ == "__main__":

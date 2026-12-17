@@ -374,7 +374,7 @@ def build_rel_log(manifest, arch, efi_digest, builder):
     run_id = "rel01-" + uuid.UUID(manifest["run"]).hex
     machine, cpu = gate.frame.REL_PROFILE[arch]
     lines = []
-    for step, (case, refusal) in enumerate(gate.frame.REL_CASES, 1):
+    for step, (case, refusal) in enumerate(gate.frame.rel_cases(gate.ROOT), 1):
         attempt = f"{run_id}-{arch}-{case}"
         markers = []
         for stage, fields in gate.frame.stages(arch, machine, cpu):
@@ -388,8 +388,10 @@ def build_rel_log(manifest, arch, efi_digest, builder):
                 .replace(r"frames=([1-9][0-9]{0,5}) restored=\1", "frames=7153 restored=7153")
             )
             markers.append(prefix + concrete + " ok")
-        slot = [] if refusal else [
-            f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 ok"]
+        grant = "execute init=sealed" if case.startswith("dev-") else "validate init=withheld"
+        slot = [
+            f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
+            f"authority={grant} ok"] if case in gate.frame.REL_PROC else []
         store = None if arch == "aarch64" and case == "raw-missing" else "6" * 64
         row = dict(
             run=run_id, tree=manifest["tree"], arch=arch, case=case, step=step, attempt=attempt,
@@ -397,7 +399,9 @@ def build_rel_log(manifest, arch, efi_digest, builder):
             stop="exit", returncode=0, efi_sha256=efi_digest, loader_sha256=efi_digest,
             image_sha256=hashlib.sha256(f"rel01:{arch}:{case}".encode()).hexdigest(),
             builder_sha256=builder, firmware_sha256="5" * 64, vars_template_sha256=store,
-            stack_depth=91232, marker_lines=markers, slot_lines=slot,
+            init_sha256="7" * 64, stack_depth=91232, marker_lines=markers, slot_lines=slot,
+            proc_lines=[f"FOS_PROC:exit arch={arch} attempt={attempt} {gate.frame.REL_PROC[case]}"]
+            if case in gate.frame.REL_PROC else [],
         )
         lines.append("row=rel01 " + json.dumps(row, sort_keys=True))
     return "\n".join(lines)

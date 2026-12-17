@@ -20,12 +20,28 @@ pub struct FileEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
-    Created { path: String },
-    Modified { path: String, content_digest: String },
-    AttrChanged { path: String, mode: u32 },
-    Removed { path: String },
-    Renamed { old_path: String, new_path: String },
-    ServerChanged { path: String, reason: String },
+    Created {
+        path: String,
+    },
+    Modified {
+        path: String,
+        content_digest: String,
+    },
+    AttrChanged {
+        path: String,
+        mode: u32,
+    },
+    Removed {
+        path: String,
+    },
+    Renamed {
+        old_path: String,
+        new_path: String,
+    },
+    ServerChanged {
+        path: String,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,76 +231,76 @@ impl NamespaceChangeHub {
     /// Publish a prepared mutation atomically, emitting its change event at the
     /// exact namespace publication point (`fos-926s`).
     pub fn commit(&mut self, pending: PendingMutation) -> Result<ChangeEvent, FfsdError> {
-        let (inode, kind) = match pending.op {
-            PendingOp::Create { path, mode, data } => {
-                if self.entries.contains_key(&path) {
-                    return Err(FfsdError::OracleViolation(format!("already exists: {path}")));
+        let (inode, kind) =
+            match pending.op {
+                PendingOp::Create { path, mode, data } => {
+                    if self.entries.contains_key(&path) {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "already exists: {path}"
+                        )));
+                    }
+                    let inode = self.next_inode;
+                    self.next_inode = self.next_inode.saturating_add(1);
+                    let digest = blake3_hex(&data);
+                    self.entries.insert(
+                        path.clone(),
+                        FileEntry {
+                            inode,
+                            mode,
+                            content_digest: digest,
+                            size: data.len(),
+                        },
+                    );
+                    (inode, ChangeKind::Created { path })
                 }
-                let inode = self.next_inode;
-                self.next_inode = self.next_inode.saturating_add(1);
-                let digest = blake3_hex(&data);
-                self.entries.insert(
-                    path.clone(),
-                    FileEntry {
-                        inode,
-                        mode,
-                        content_digest: digest,
-                        size: data.len(),
-                    },
-                );
-                (inode, ChangeKind::Created { path })
-            }
-            PendingOp::Write { path, data } => {
-                let entry = self
-                    .entries
-                    .get_mut(&path)
-                    .ok_or_else(|| FfsdError::OracleViolation(format!("missing path: {path}")))?;
-                let digest = blake3_hex(&data);
-                entry.content_digest = digest.clone();
-                entry.size = data.len();
-                (
-                    entry.inode,
-                    ChangeKind::Modified {
-                        path,
-                        content_digest: digest,
-                    },
-                )
-            }
-            PendingOp::AttrChange { path, mode } => {
-                let entry = self
-                    .entries
-                    .get_mut(&path)
-                    .ok_or_else(|| FfsdError::OracleViolation(format!("missing path: {path}")))?;
-                entry.mode = mode;
-                (entry.inode, ChangeKind::AttrChanged { path, mode })
-            }
-            PendingOp::Unlink { path } => {
-                let removed = self
-                    .entries
-                    .remove(&path)
-                    .ok_or_else(|| FfsdError::OracleViolation(format!("missing path: {path}")))?;
-                (removed.inode, ChangeKind::Removed { path })
-            }
-            PendingOp::Rename { old_path, new_path } => {
-                let entry = self
-                    .entries
-                    .remove(&old_path)
-                    .ok_or_else(|| FfsdError::OracleViolation(format!("missing src: {old_path}")))?;
-                let inode = entry.inode;
-                self.entries.insert(new_path.clone(), entry);
-                (inode, ChangeKind::Renamed { old_path, new_path })
-            }
-        };
+                PendingOp::Write { path, data } => {
+                    let entry = self.entries.get_mut(&path).ok_or_else(|| {
+                        FfsdError::OracleViolation(format!("missing path: {path}"))
+                    })?;
+                    let digest = blake3_hex(&data);
+                    entry.content_digest = digest.clone();
+                    entry.size = data.len();
+                    (
+                        entry.inode,
+                        ChangeKind::Modified {
+                            path,
+                            content_digest: digest,
+                        },
+                    )
+                }
+                PendingOp::AttrChange { path, mode } => {
+                    let entry = self.entries.get_mut(&path).ok_or_else(|| {
+                        FfsdError::OracleViolation(format!("missing path: {path}"))
+                    })?;
+                    entry.mode = mode;
+                    (entry.inode, ChangeKind::AttrChanged { path, mode })
+                }
+                PendingOp::Unlink { path } => {
+                    let removed = self.entries.remove(&path).ok_or_else(|| {
+                        FfsdError::OracleViolation(format!("missing path: {path}"))
+                    })?;
+                    (removed.inode, ChangeKind::Removed { path })
+                }
+                PendingOp::Rename { old_path, new_path } => {
+                    let entry = self.entries.remove(&old_path).ok_or_else(|| {
+                        FfsdError::OracleViolation(format!("missing src: {old_path}"))
+                    })?;
+                    let inode = entry.inode;
+                    self.entries.insert(new_path.clone(), entry);
+                    (inode, ChangeKind::Renamed { old_path, new_path })
+                }
+            };
         Ok(self.publish_event(inode, kind))
     }
 
     /// Server-originated change (repair, background relocation) enters the exact
     /// same sequenced publication pipeline (`§18.9`).
-    pub fn emit_server_changed(&mut self, path: &str, reason: &str) -> Result<ChangeEvent, FfsdError> {
-        let inode = self
-            .entries
-            .get(path)
-            .map_or(0, |e| e.inode);
+    pub fn emit_server_changed(
+        &mut self,
+        path: &str,
+        reason: &str,
+    ) -> Result<ChangeEvent, FfsdError> {
+        let inode = self.entries.get(path).map_or(0, |e| e.inode);
         Ok(self.publish_event(
             inode,
             ChangeKind::ServerChanged {
@@ -454,9 +470,13 @@ pub fn run_sto07_integrated() -> Result<String, FfsdError> {
                     ChangeKind::Renamed { old_path, new_path }
                     if old_path == "/src/alpha.rs" && new_path == "/dst/alpha_moved.rs"
                 )
-                && hub.authoritative_entries().contains_key("/dst/alpha_moved.rs")
+                && hub
+                    .authoritative_entries()
+                    .contains_key("/dst/alpha_moved.rs")
                 && hub.authoritative_entries().contains_key("/src/beta.rs")
-                && !hub.authoritative_entries().contains_key("/dst/beta_aborted.rs")
+                && !hub
+                    .authoritative_entries()
+                    .contains_key("/dst/beta_aborted.rs")
         }
         _ => false,
     };
@@ -492,8 +512,8 @@ pub fn run_sto07_integrated() -> Result<String, FfsdError> {
         DeliveryResult::RescanRequired { dropped_count, .. } if dropped_count >= 1
     );
     let rebuilt = hub_ovf.rebuild_watch_from_cut(w_small)?;
-    let cut_matches_auth =
-        rebuilt.entries == *hub_ovf.authoritative_entries() && rebuilt.cut_seq == hub_ovf.head_seq();
+    let cut_matches_auth = rebuilt.entries == *hub_ovf.authoritative_entries()
+        && rebuilt.cut_seq == hub_ovf.head_seq();
 
     // After rebuild, subsequent rename delivers cleanly without rescan!
     let tx_post = hub_ovf.prepare(PendingOp::Rename {

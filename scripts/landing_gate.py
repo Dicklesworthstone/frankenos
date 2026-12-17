@@ -2595,7 +2595,7 @@ def rel_row(line, manifest, arch, step):
         row = decode(line.removeprefix("row=rel01 "))
     except (ValueError, RecursionError):
         raise ValueError("row encoding") from None
-    frame.rel_observation(row, manifest, arch, step)
+    frame.rel_observation(row, manifest, arch, step, frame.rel_cases(ROOT))
     return row
 
 
@@ -2636,7 +2636,7 @@ def rel_verdict(log, rc, manifest, arch, efi, builder, frame_result):
             return FAIL
     if not efi or not builder:
         return MISSING
-    if len(rows) != len(frame.REL_CASES) or any(
+    if len(rows) != len(frame.rel_cases(ROOT)) or any(
             row["efi_sha256"] != efi or row["builder_sha256"] != builder for row in rows):
         return FAIL
     return frame_result if frame_result in (PASS, FAIL) else MISSING

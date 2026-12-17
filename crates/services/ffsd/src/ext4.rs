@@ -271,7 +271,8 @@ fn decode_journal_block(blk: &[u8; BLOCK_SIZE]) -> Option<(u64, String, JournalO
     let op = JournalOp::decode(op_enc).ok()?;
     let expected_commit = blake3_hex(format!("COMMIT\t{lsn}\t{body_hash}").as_bytes());
     let tlen = expected_commit.len();
-    let trailer = std::str::from_utf8(&blk[COMMIT_TRAILER_OFFSET..COMMIT_TRAILER_OFFSET + tlen]).ok()?;
+    let trailer =
+        std::str::from_utf8(&blk[COMMIT_TRAILER_OFFSET..COMMIT_TRAILER_OFFSET + tlen]).ok()?;
     let committed = trailer == expected_commit;
     Some((lsn, op_id.to_string(), op, committed))
 }
@@ -284,7 +285,9 @@ pub fn recover_ext4_image(image_bytes: &[u8]) -> Result<RecoveredState, FfsdErro
     }
     let sb = &image_bytes[0..BLOCK_SIZE];
     if &sb[0..8] != b"FRNKEXT4" {
-        return Err(FfsdError::CorruptSuperblock("missing FRNKEXT4 header".into()));
+        return Err(FfsdError::CorruptSuperblock(
+            "missing FRNKEXT4 header".into(),
+        ));
     }
     let magic = u16::from_le_bytes([sb[EXT4_MAGIC_OFFSET], sb[EXT4_MAGIC_OFFSET + 1]]);
     if magic != EXT4_SUPER_MAGIC {
@@ -296,7 +299,9 @@ pub fn recover_ext4_image(image_bytes: &[u8]) -> Result<RecoveredState, FfsdErro
     let stored_mac = std::str::from_utf8(&sb[2048..2048 + expected_mac.len()])
         .map_err(|_| FfsdError::CorruptSuperblock("corrupt superblock mac".into()))?;
     if stored_mac != expected_mac {
-        return Err(FfsdError::CorruptSuperblock("superblock MAC mismatch".into()));
+        return Err(FfsdError::CorruptSuperblock(
+            "superblock MAC mismatch".into(),
+        ));
     }
     let mount_gen = u64::from_le_bytes(
         sb[8..16]
@@ -315,7 +320,9 @@ pub fn recover_ext4_image(image_bytes: &[u8]) -> Result<RecoveredState, FfsdErro
             && committed
         {
             if lsn == 0 {
-                return Err(FfsdError::CorruptJournal("zero LSN in committed journal slot".into()));
+                return Err(FfsdError::CorruptJournal(
+                    "zero LSN in committed journal slot".into(),
+                ));
             }
             if let Some(prev) = by_lsn.insert(lsn, (op_id.clone(), op.clone()))
                 && prev != (op_id, op)
@@ -416,7 +423,11 @@ pub struct FfsdServer<D: ByteDevice> {
 }
 
 impl<D: ByteDevice> FfsdServer<D> {
-    pub fn format_and_mount(mut dev: D, mount_gen: u64, drain_slots: usize) -> Result<Self, FfsdError> {
+    pub fn format_and_mount(
+        mut dev: D,
+        mount_gen: u64,
+        drain_slots: usize,
+    ) -> Result<Self, FfsdError> {
         format_ext4_root(&mut dev, mount_gen)?;
         Ok(Self {
             dev,
@@ -566,7 +577,11 @@ impl<D: ByteDevice> FfsdServer<D> {
 
     /// Publish a prepared `UCR-37` transaction into the full-data ext4 journal and home sector!
     /// Rejects stale mount generations, cancelled activations, or aborted slots (`FOS-INV-50`).
-    pub fn publish_private(&mut self, op_id: &str, sync_immediately: bool) -> Result<u64, FfsdError> {
+    pub fn publish_private(
+        &mut self,
+        op_id: &str,
+        sync_immediately: bool,
+    ) -> Result<u64, FfsdError> {
         let tx = self
             .staged
             .get(op_id)
@@ -629,7 +644,8 @@ impl<D: ByteDevice> FfsdServer<D> {
         let mut home_blk = [0u8; BLOCK_SIZE];
         let home_wire = format!("HOME\t{lsn}\t{ns_digest}\n");
         let hbytes = home_wire.as_bytes();
-        home_blk[..hbytes.len().min(BLOCK_SIZE)].copy_from_slice(&hbytes[..hbytes.len().min(BLOCK_SIZE)]);
+        home_blk[..hbytes.len().min(BLOCK_SIZE)]
+            .copy_from_slice(&hbytes[..hbytes.len().min(BLOCK_SIZE)]);
         self.dev
             .write_block(HOME_NS_LBA, BlockRegion::HomeSector, &home_blk)?;
         if sync_immediately {
@@ -643,7 +659,9 @@ impl<D: ByteDevice> FfsdServer<D> {
         let key = (file_name.to_string(), page_idx);
         let entry = self.pages.entry(key).or_insert_with(|| {
             let lba = self.next_data_lba;
-            let data_slots = (TOTAL_BLOCKS as u64).saturating_sub(HOME_DATA_START_LBA).max(1);
+            let data_slots = (TOTAL_BLOCKS as u64)
+                .saturating_sub(HOME_DATA_START_LBA)
+                .max(1);
             let offset = self.next_data_lba.saturating_sub(HOME_DATA_START_LBA);
             self.next_data_lba = HOME_DATA_START_LBA + ((offset + 1) % data_slots);
             DirtyPage {
@@ -664,7 +682,11 @@ impl<D: ByteDevice> FfsdServer<D> {
     }
 
     /// Start writeback for a dirty page and issue a version-bound `WritebackTicket` (`fos-cn1w`).
-    pub fn submit_page_writeback(&mut self, file_name: &str, page_idx: u64) -> Result<WritebackTicket, FfsdError> {
+    pub fn submit_page_writeback(
+        &mut self,
+        file_name: &str,
+        page_idx: u64,
+    ) -> Result<WritebackTicket, FfsdError> {
         let key = (file_name.to_string(), page_idx);
         let page = self
             .pages
@@ -799,8 +821,12 @@ impl<D: ByteDevice> FfsdServer<D> {
 }
 
 /// Convenience helper for `SimByteDevice` journal crash cut (`fos-ea7s`).
-pub fn cut_and_recover_sim(dev: &SimByteDevice, cut_seq: usize) -> Result<RecoveredState, FfsdError> {
+pub fn cut_and_recover_sim(
+    dev: &SimByteDevice,
+    cut_seq: usize,
+) -> Result<RecoveredState, FfsdError> {
     let empty = vec![0u8; crate::device::TOTAL_BLOCKS * BLOCK_SIZE];
-    let img = SimByteDevice::materialize_cut(&empty, dev.history(), cut_seq, true, true, true, false)?;
+    let img =
+        SimByteDevice::materialize_cut(&empty, dev.history(), cut_seq, true, true, true, false)?;
     recover_ext4_image(&img)
 }

@@ -420,7 +420,8 @@ impl Ext4Volume {
 
         // 3. Superblock at block 0, byte offset 1024.
         let mut uuid = [0u8; 16];
-        let hash_hex = blake3_hex(format!("frankenos-ext4:{volume_name}:{}", self.block_count).as_bytes());
+        let hash_hex =
+            blake3_hex(format!("frankenos-ext4:{volume_name}:{}", self.block_count).as_bytes());
         for (i, dst) in uuid.iter_mut().enumerate() {
             let pair = &hash_hex[i * 2..i * 2 + 2];
             *dst = u8::from_str_radix(pair, 16).unwrap_or(0xA5);
@@ -771,7 +772,9 @@ impl Ext4Volume {
                         ));
                     }
                     let name = std::str::from_utf8(&blk[off + 8..off + 8 + name_len])
-                        .map_err(|_| FfsdError::CorruptSuperblock("non-utf8 dir entry name".into()))?
+                        .map_err(|_| {
+                            FfsdError::CorruptSuperblock("non-utf8 dir entry name".into())
+                        })?
                         .to_string();
                     let kind = match file_type {
                         EXT4_FT_DIR => EntryKind::Directory,
@@ -865,7 +868,9 @@ impl Ext4Volume {
         } else {
             if dir_inode.extents.len() >= EXT4_MAX_INLINE_EXTENTS {
                 self.free_extents(&new_extents);
-                return Err(FfsdError::Io("directory exceeded inline extent capacity".into()));
+                return Err(FfsdError::Io(
+                    "directory exceeded inline extent capacity".into(),
+                ));
             }
             dir_inode.extents.push(Extent {
                 logical_block: next_logical,
@@ -1499,10 +1504,7 @@ impl Ext4Volume {
             )));
         }
 
-        let name_end = sb[0x78..0x88]
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(16);
+        let name_end = sb[0x78..0x88].iter().position(|&b| b == 0).unwrap_or(16);
         let volume_name = String::from_utf8_lossy(&sb[0x78..0x78 + name_end]).to_string();
 
         Ok(Ext4FsckReport {
