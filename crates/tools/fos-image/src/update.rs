@@ -19,7 +19,7 @@ use crate::journal::{ColdUpdateJournal, DebitOutcome, JournalError, JournalState
 pub const CHANNEL_INDEX_DOMAIN: &[u8] = b"FOS-CHANNEL-INDEX-V1\0";
 pub const SLOT_MANIFEST_DOMAIN: &[u8] = b"FOS-SLOT-MANIFEST-V1\0";
 pub const WARM_HEALTH_DOMAIN: &[u8] = b"FOS-WARM-UPDATE-V1\0";
-pub const FLOOR_AUTH_DOMAIN: &[u8] = b"FOS-FLOOR-AUTH-V1\0";
+pub const FLOOR_AUTH_DOMAIN: &[u8] = b"FOS-FLOOR-AUTH-V2\0";
 pub const MAX_ORDINARY_COLD_PUBLICATIONS: u64 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,6 +289,12 @@ pub struct WarmWitnessRecord {
     pub record_hash: [u8; 32],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackPolicy {
+    Preserve { manifest_digest: [u8; 32] },
+    AllowLoss,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FloorTransitionAuth {
     pub auth_id: u64,
@@ -296,14 +302,21 @@ pub struct FloorTransitionAuth {
     pub old_floor: u64,
     pub target_floor: u64,
     pub release_digest: [u8; 32],
-    pub allow_fallback_loss: bool,
+    pub manifest_digest: [u8; 32],
+    pub trial_id: Option<u64>,
+    pub fallback: FallbackPolicy,
     pub expires_at_secs: u64,
     pub signature: [u8; 64],
 }
 
 impl FloorTransitionAuth {
+    fn matches_release(&self, release: &SignedSlotManifest) -> bool {
+        ct_eq(&self.release_digest, &release.payload_digest)
+            && ct_eq(&self.manifest_digest, &release.manifest_digest())
+    }
+
     pub fn signing_message(&self) -> Vec<u8> {
-        let mut msg = Vec::with_capacity(112);
+        let mut msg = Vec::with_capacity(176);
         msg.extend_from_slice(FLOOR_AUTH_DOMAIN);
         msg.extend_from_slice(&self.auth_id.to_le_bytes());
         msg.extend_from_slice(&(self.host_id.len() as u32).to_le_bytes());
@@ -311,7 +324,18 @@ impl FloorTransitionAuth {
         msg.extend_from_slice(&self.old_floor.to_le_bytes());
         msg.extend_from_slice(&self.target_floor.to_le_bytes());
         msg.extend_from_slice(&self.release_digest);
-        msg.push(u8::from(self.allow_fallback_loss));
+        msg.extend_from_slice(&self.manifest_digest);
+        msg.push(u8::from(self.trial_id.is_some()));
+        if let Some(id) = self.trial_id {
+            msg.extend_from_slice(&id.to_le_bytes());
+        }
+        match self.fallback {
+            FallbackPolicy::Preserve { manifest_digest } => {
+                msg.push(0);
+                msg.extend_from_slice(&manifest_digest);
+            }
+            FallbackPolicy::AllowLoss => msg.push(1),
+        }
         msg.extend_from_slice(&self.expires_at_secs.to_le_bytes());
         msg
     }
@@ -322,8 +346,9 @@ impl FloorTransitionAuth {
         host_id: &str,
         old_floor: u64,
         target_floor: u64,
-        release_digest: [u8; 32],
-        allow_fallback_loss: bool,
+        release: &SignedSlotManifest,
+        trial_id: Option<u64>,
+        fallback: FallbackPolicy,
         expires_at_secs: u64,
         admin_seed: &[u8; 32],
     ) -> Self {
@@ -332,8 +357,10 @@ impl FloorTransitionAuth {
             host_id: host_id.to_string(),
             old_floor,
             target_floor,
-            release_digest,
-            allow_fallback_loss,
+            release_digest: release.payload_digest,
+            manifest_digest: release.manifest_digest(),
+            trial_id,
+            fallback,
             expires_at_secs,
             signature: [0u8; 64],
         };
@@ -347,7 +374,11 @@ impl FloorTransitionAuth {
         if verify_ed25519(admin_pubkey, &msg, &self.signature).is_err() {
             return Err(UpdateError::InvalidFloorAuthorization);
         }
-        if self.host_id != host_id {
+        if self.host_id != host_id
+            || self.auth_id == 0
+            || self.trial_id == Some(0)
+            || self.old_floor == self.target_floor
+        {
             return Err(UpdateError::InvalidFloorAuthorization);
         }
         if now_secs > self.expires_at_secs {
@@ -371,11 +402,8 @@ pub enum ExecutionPhase {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FloorPendingFence {
-    pub auth_id: u64,
-    pub old_floor: u64,
-    pub target_floor: u64,
+    pub authorization: FloorTransitionAuth,
     pub committed_slot: SlotId,
-    pub committed_digest: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,6 +444,7 @@ impl MonotonicNvCounter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotStatus {
     Committed,
+    Fallback,
     Staged,
     Trial,
     Retired,
@@ -426,10 +455,28 @@ pub enum SlotStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotRecord {
     pub slot: SlotId,
+    // Freeze the entire verified release, including its format and
+    // security policy, independently of the mutable simulated slot.
+    admitted_manifest_digest: [u8; 32],
     pub manifest: SignedSlotManifest,
     pub payload: Vec<u8>,
     pub status: SlotStatus,
     pub trial_settings: BTreeMap<String, String>,
+}
+
+impl SlotRecord {
+    fn verify(&self, root: &[u8; 32]) -> Result<(), UpdateError> {
+        if !self.manifest.verify_signature(root) {
+            return Err(UpdateError::InvalidManifestSignature);
+        }
+        if !ct_eq(
+            &self.manifest.manifest_digest(),
+            &self.admitted_manifest_digest,
+        ) {
+            return Err(UpdateError::SlotSelectionMismatch);
+        }
+        self.manifest.verify_payload(&self.payload)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -500,6 +547,7 @@ pub enum UpdateError {
     EmptySlotPayload,
     PayloadDigestMismatch,
     SlotSelectionMismatch,
+    TrialMatchesCommittedPayload,
     RollbackBelowFloor { candidate: u64, floor: u64 },
     IncompatibleFormatTable,
     StagingInterrupted { written_chunks: usize, total_chunks: usize },
@@ -511,6 +559,7 @@ pub enum UpdateError {
     FloorPendingBlocksOperation,
     SecurityReleaseRequiresFloorAuth,
     InvalidFloorAuthorization,
+    FallbackUnavailable,
     FloorAuthorizationExpired,
     FloorDecreaseForbidden { current: u64, requested: u64 },
     FloorAuthAlreadyConsumed(u64),
@@ -558,7 +607,8 @@ pub struct UpdateEngine {
     pub cold_selector_digest: [u8; 32],
     pub cold_publications: u64,
     pub nv_floor: MonotonicNvCounter,
-    pub floor_pending: Option<FloorPendingFence>,
+    floor_pending: Option<FloorPendingFence>,
+    authorization_time_secs: u64,
     pub consumed_floor_auths: BTreeSet<u64>,
     pub next_boot_id: u64,
     pub active_boot_id: Option<u64>,
@@ -642,6 +692,7 @@ impl UpdateEngine {
             esp_writes: 0,
             slot_a: Some(SlotRecord {
                 slot: SlotId::SlotA,
+                admitted_manifest_digest: initial_manifest.manifest_digest(),
                 manifest: initial_manifest,
                 payload: initial_payload,
                 status: SlotStatus::Committed,
@@ -654,6 +705,7 @@ impl UpdateEngine {
             cold_publications: 0,
             nv_floor: MonotonicNvCounter::new(initial_floor),
             floor_pending: None,
+            authorization_time_secs: 0,
             consumed_floor_auths: BTreeSet::new(),
             next_boot_id: 1,
             active_boot_id: None,
@@ -678,6 +730,100 @@ impl UpdateEngine {
 
     pub fn cold_selector(&self) -> (u64, [u8; 32]) {
         (self.cold_selector_generation, self.cold_selector_digest)
+    }
+
+    pub fn floor_pending(&self) -> Option<&FloorPendingFence> {
+        self.floor_pending.as_ref()
+    }
+
+    /// The lab advances policy time explicitly, independently of the
+    /// per-boot ticks used to judge the health deadline.
+    pub fn advance_authorization_time(&mut self, now_secs: u64) {
+        self.authorization_time_secs = self.authorization_time_secs.max(now_secs);
+    }
+
+    fn check_fallback(
+        &self,
+        auth: &FloorTransitionAuth,
+        selected: &SlotRecord,
+    ) -> Result<(), UpdateError> {
+        let FallbackPolicy::Preserve { manifest_digest } = auth.fallback else {
+            return Ok(());
+        };
+        let other = selected.slot.other();
+        let alt = self.slot(other).ok_or(UpdateError::FallbackUnavailable)?;
+        // Before a security commit the alternate is still the committed
+        // image. Afterwards only a former committed image is eligible.
+        let expected = match selected.status {
+            SlotStatus::Committed => SlotStatus::Fallback,
+            SlotStatus::Staged | SlotStatus::Trial => SlotStatus::Committed,
+            _ => return Err(UpdateError::SlotSelectionMismatch),
+        };
+        if alt.slot != other
+            || alt.status != expected
+            || !ct_eq(&alt.admitted_manifest_digest, &manifest_digest)
+            || alt.manifest.rollback_counter < auth.target_floor
+            || !alt
+                .manifest
+                .formats
+                .can_read_written_by(&selected.manifest.formats)
+            || alt.verify(&self.root_pubkey).is_err()
+            || self.retired_digests.contains(&alt.manifest.payload_digest)
+            || self
+                .failed_trials
+                .contains_key(&alt.manifest.payload_digest)
+        {
+            return Err(UpdateError::FallbackUnavailable);
+        }
+        Ok(())
+    }
+
+    fn check_floor_decision(
+        &self,
+        auth: &FloorTransitionAuth,
+        selected: &SlotRecord,
+        trial_id: Option<u64>,
+        now_secs: u64,
+    ) -> Result<(), UpdateError> {
+        auth.verify(
+            &self.admin_pubkey,
+            &self.host_id,
+            self.authorization_time_secs.max(now_secs),
+        )?;
+        if self.consumed_floor_auths.contains(&auth.auth_id) {
+            return Err(UpdateError::FloorAuthAlreadyConsumed(auth.auth_id));
+        }
+        if auth.trial_id != trial_id
+            || auth.old_floor != self.nv_floor.read()
+            || !auth.matches_release(&selected.manifest)
+            || (trial_id.is_some() && auth.target_floor != selected.manifest.rollback_counter)
+        {
+            return Err(UpdateError::InvalidFloorAuthorization);
+        }
+        if selected.manifest.rollback_counter < auth.target_floor {
+            return Err(UpdateError::RollbackBelowFloor {
+                candidate: selected.manifest.rollback_counter,
+                floor: auth.target_floor,
+            });
+        }
+        self.check_fallback(auth, selected)
+    }
+
+    fn check_trial_decision(
+        &self,
+        candidate: &SlotRecord,
+        trial_id: u64,
+        auth: Option<&FloorTransitionAuth>,
+        now_secs: u64,
+    ) -> Result<(), UpdateError> {
+        match (candidate.manifest.security_release, auth) {
+            (true, Some(auth)) => {
+                self.check_floor_decision(auth, candidate, Some(trial_id), now_secs)
+            }
+            (true, None) => Err(UpdateError::SecurityReleaseRequiresFloorAuth),
+            (false, Some(_)) => Err(UpdateError::InvalidFloorAuthorization),
+            (false, None) => Ok(()),
+        }
     }
 
     pub fn recover_cold(&self) -> Result<ColdUpdateJournal, UpdateError> {
@@ -847,8 +993,10 @@ impl UpdateEngine {
         }
 
         let target_slot = cold.committed_slot.other();
+        let root = self.root_pubkey;
         let staged = self.slot_mut(target_slot).insert(SlotRecord {
             slot: target_slot,
+            admitted_manifest_digest: manifest.manifest_digest(),
             manifest,
             payload: Vec::with_capacity(payload.len()),
             status: SlotStatus::Unverified,
@@ -868,7 +1016,7 @@ impl UpdateEngine {
             }
         }
 
-        staged.manifest.verify_payload(&staged.payload)?;
+        staged.verify(&root)?;
         staged.status = SlotStatus::Staged;
         Ok(target_slot)
     }
@@ -894,11 +1042,14 @@ impl UpdateEngine {
         if staged.slot != target_slot || staged.status != SlotStatus::Staged {
             return Err(UpdateError::NotStaged);
         }
-        if !staged.manifest.verify_signature(&self.root_pubkey) {
-            return Err(UpdateError::InvalidManifestSignature);
-        }
-        staged.manifest.verify_payload(&staged.payload)?;
+        staged.verify(&self.root_pubkey)?;
         let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
+        // Recovery excludes failed and retired images by payload digest.
+        // Sharing that digest across a trial and its fallback would make
+        // rollback (or floor advancement) disqualify the surviving slot.
+        if staged.manifest.payload_digest == cold.committed_digest {
+            return Err(UpdateError::TrialMatchesCommittedPayload);
+        }
         // During trial, writes must remain readable by the prior committed image.
         if !committed
             .manifest
@@ -907,24 +1058,7 @@ impl UpdateEngine {
         {
             return Err(UpdateError::IncompatibleFormatTable);
         }
-        if staged.manifest.security_release {
-            let auth = security_floor_auth
-                .as_ref()
-                .ok_or(UpdateError::SecurityReleaseRequiresFloorAuth)?;
-            auth.verify(&self.admin_pubkey, &self.host_id, now_secs)?;
-            let current_floor = self.nv_floor.read();
-            if auth.old_floor != current_floor
-                || auth.release_digest != staged.manifest.payload_digest
-                || auth.target_floor != staged.manifest.rollback_counter
-            {
-                return Err(UpdateError::InvalidFloorAuthorization);
-            }
-            if self.consumed_floor_auths.contains(&auth.auth_id) {
-                return Err(UpdateError::FloorAuthAlreadyConsumed(auth.auth_id));
-            }
-        } else if security_floor_auth.is_some() {
-            return Err(UpdateError::InvalidFloorAuthorization);
-        }
+        self.check_trial_decision(staged, trial_id, security_floor_auth.as_ref(), now_secs)?;
 
         let cand_digest = staged.manifest.payload_digest;
         let cand_rollback = staged.manifest.rollback_counter;
@@ -954,6 +1088,7 @@ impl UpdateEngine {
             slot_rec.trial_settings = trial_settings;
         }
         self.pending_security_floor_auth = security_floor_auth;
+        self.advance_authorization_time(now_secs);
         Ok(target_slot)
     }
 
@@ -1084,10 +1219,7 @@ impl UpdateEngine {
         let rec = self
             .slot(slot)
             .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
-        if !rec.manifest.verify_signature(&self.root_pubkey) {
-            return Err(UpdateError::InvalidManifestSignature);
-        }
-        rec.manifest.verify_payload(&rec.payload)?;
+        rec.verify(&self.root_pubkey)?;
         // A signed payload can still belong to a different publication.
         // Match the selected record before consuming an attempt or credit.
         let selected = if slot == cold.committed_slot {
@@ -1134,8 +1266,13 @@ impl UpdateEngine {
                 deadline: self.active_boot_deadline,
             });
         }
-        self.verify_slot_bootable(cold.candidate_slot, cold)?;
-        Ok(())
+        let candidate = self.verify_slot_bootable(cold.candidate_slot, cold)?;
+        self.check_trial_decision(
+            candidate,
+            cold.trial_id,
+            self.pending_security_floor_auth.as_ref(),
+            self.authorization_time_secs,
+        )
     }
 
     fn publish_trial_commit(
@@ -1169,17 +1306,14 @@ impl UpdateEngine {
             self.committed_early_config = trial_cfg;
         }
         if let Some(old_rec) = self.slot_mut(old_slot).as_mut() {
-            old_rec.status = SlotStatus::Retired;
+            old_rec.status = SlotStatus::Fallback;
         }
         let mut floor_pending = false;
         if let Some(auth) = self.pending_security_floor_auth.take() {
             self.consumed_floor_auths.insert(auth.auth_id);
             self.floor_pending = Some(FloorPendingFence {
-                auth_id: auth.auth_id,
-                old_floor: auth.old_floor,
-                target_floor: auth.target_floor,
+                authorization: auth,
                 committed_slot: new_slot,
-                committed_digest: cold.committed_digest,
             });
             floor_pending = true;
         }
@@ -1296,42 +1430,21 @@ impl UpdateEngine {
         if self.floor_pending.is_some() {
             return Err(UpdateError::FloorPendingBlocksOperation);
         }
-        auth.verify(&self.admin_pubkey, &self.host_id, now_secs)?;
-        if self.consumed_floor_auths.contains(&auth.auth_id) {
-            return Err(UpdateError::FloorAuthAlreadyConsumed(auth.auth_id));
-        }
         let cold = self.recover_cold()?;
         if cold.state != JournalState::Idle {
             return Err(UpdateError::Journal(JournalError::TrialAlreadyActive(
                 cold.trial_id,
             )));
         }
-        let actual = self.nv_floor.read();
-        if auth.target_floor < actual {
-            return Err(UpdateError::FloorDecreaseForbidden {
-                current: actual,
-                requested: auth.target_floor,
-            });
-        }
-        if auth.old_floor != actual || auth.release_digest != cold.committed_digest {
-            return Err(UpdateError::InvalidFloorAuthorization);
-        }
         let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
-        if committed.manifest.rollback_counter < auth.target_floor {
-            return Err(UpdateError::RollbackBelowFloor {
-                candidate: committed.manifest.rollback_counter,
-                floor: auth.target_floor,
-            });
-        }
+        self.check_floor_decision(&auth, committed, None, now_secs)?;
         cold.next_generation()?;
         self.reconcile_commit_witness(&cold)?;
+        self.advance_authorization_time(now_secs);
         self.consumed_floor_auths.insert(auth.auth_id);
         self.floor_pending = Some(FloorPendingFence {
-            auth_id: auth.auth_id,
-            old_floor: auth.old_floor,
-            target_floor: auth.target_floor,
+            authorization: auth,
             committed_slot: cold.committed_slot,
-            committed_digest: cold.committed_digest,
         });
         Ok(())
     }
@@ -1352,12 +1465,19 @@ impl UpdateEngine {
             .floor_pending
             .clone()
             .ok_or(UpdateError::NoFloorPending)?;
+        // Publication consumed the decision. Finish that exact transition
+        // even if the original admission window has since closed.
+        let auth = &fence.authorization;
+        let (old, target) = (auth.old_floor, auth.target_floor);
+        if !self.consumed_floor_auths.contains(&auth.auth_id) {
+            return Err(UpdateError::InvalidFloorAuthorization);
+        }
         let observed = self.nv_floor.read();
-        if observed < fence.old_floor || observed > fence.target_floor {
+        if !(old..=target).contains(&observed) {
             return Err(UpdateError::FloorOutOfRange {
                 observed,
-                old: fence.old_floor,
-                target: fence.target_floor,
+                old,
+                target,
             });
         }
         // Check the selected bytes before every irreversible increment, even
@@ -1367,34 +1487,39 @@ impl UpdateEngine {
             &self.cold_key,
             self.cold_selector_generation,
             self.cold_selector_digest,
-            fence.old_floor,
+            old,
         )?
         .journal;
         if cold.state != JournalState::Idle
             || cold.committed_slot != fence.committed_slot
-            || cold.committed_digest != fence.committed_digest
-            || cold.anti_rollback_floor != fence.old_floor
+            || !ct_eq(&cold.committed_digest, &auth.release_digest)
+            || cold.anti_rollback_floor != old
         {
             return Err(UpdateError::SlotSelectionMismatch);
         }
         let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
-        if committed.manifest.rollback_counter < fence.target_floor {
+        if !auth.matches_release(&committed.manifest) {
+            return Err(UpdateError::SlotSelectionMismatch);
+        }
+        self.check_fallback(auth, committed)?;
+        if committed.manifest.rollback_counter < target {
             return Err(UpdateError::RollbackBelowFloor {
                 candidate: committed.manifest.rollback_counter,
-                floor: fence.target_floor,
+                floor: target,
             });
         }
         let next = cold.next_generation()?;
         self.reconcile_commit_witness(&cold)?;
-        if observed == fence.target_floor {
-            cold.anti_rollback_floor = fence.target_floor;
+        if observed == target {
+            cold.anti_rollback_floor = target;
             cold.generation = next;
             self.publish_cold(&cold)?;
             // Retire any alternate slot below the new floor.
             let alt = fence.committed_slot.other();
             let mut retired_digest: Option<[u8; 32]> = None;
             if let Some(rec) = self.slot_mut(alt).as_mut()
-                && rec.manifest.rollback_counter < fence.target_floor
+                && rec.manifest.rollback_counter < target
+                && !ct_eq(&rec.manifest.payload_digest, &auth.release_digest)
             {
                 retired_digest = Some(rec.manifest.payload_digest);
                 rec.status = SlotStatus::Retired;
@@ -1406,16 +1531,16 @@ impl UpdateEngine {
             self.append_witness_record(
                 self.migration_fence.active_write_format_ver,
                 "StateChange.FloorAdvanced",
-                fence.auth_id,
+                auth.auth_id,
                 self.active_boot_id.unwrap_or(0),
-                fence.committed_digest,
+                auth.release_digest,
             );
             return Ok(true);
         }
         // observed < target_floor: increment once; if reply is dropped, caller
         // restarts and rereads `observed` without double-incrementing!
         let _new_val = self.nv_floor.increment_once(drop_counter_reply)?;
-        if self.nv_floor.read() == fence.target_floor {
+        if self.nv_floor.read() == target {
             return self.step_floor_pending(phase, false);
         }
         Ok(false)
@@ -1524,7 +1649,7 @@ impl UpdateEngine {
         let check_floor = self
             .floor_pending
             .as_ref()
-            .map_or(min_floor, |f| f.old_floor.min(min_floor));
+            .map_or(min_floor, |f| f.authorization.old_floor.min(min_floor));
         if let Ok(rec) = ColdUpdateJournal::recover_selected_from_partition(
             &self.cold_partition,
             &self.cold_key,
@@ -1539,7 +1664,7 @@ impl UpdateEngine {
         let required_floor = self
             .floor_pending
             .as_ref()
-            .map_or(min_floor, |f| min_floor.max(f.target_floor));
+            .map_or(min_floor, |f| min_floor.max(f.authorization.target_floor));
         let mut eligible: Vec<(SlotId, [u8; 32], u64)> = Vec::new();
         for id in [SlotId::SlotA, SlotId::SlotB] {
             let Some(rec) = self.slot(id) else { continue };
@@ -1548,14 +1673,11 @@ impl UpdateEngine {
             }
             if let Some(ref fence) = self.floor_pending
                 && (rec.slot != fence.committed_slot
-                    || rec.manifest.payload_digest != fence.committed_digest)
+                    || !fence.authorization.matches_release(&rec.manifest))
             {
                 continue;
             }
-            if !rec.manifest.verify_signature(&self.root_pubkey) {
-                continue;
-            }
-            if rec.manifest.verify_payload(&rec.payload).is_err() {
+            if rec.verify(&self.root_pubkey).is_err() {
                 continue;
             }
             if rec.manifest.rollback_counter < required_floor {
@@ -1583,12 +1705,16 @@ impl UpdateEngine {
         let rebuilt_floor = self
             .floor_pending
             .as_ref()
-            .map_or(min_floor, |f| f.old_floor.min(min_floor));
+            .map_or(min_floor, |f| f.authorization.old_floor.min(min_floor));
         let mut rebuilt = ColdUpdateJournal::new_idle(chosen_slot, chosen_digest, rebuilt_floor);
         rebuilt.generation = self
             .cold_selector_generation
             .checked_add(1)
             .ok_or(JournalError::GenerationExhausted)?;
+        if self.floor_pending.is_some() {
+            // Leave room to publish the reconciled floor.
+            rebuilt.next_generation()?;
+        }
         self.publish_cold(&rebuilt)?;
         // Only discard the trial configuration after successful publication.
         self.trial_early_config = None;
@@ -2174,7 +2300,7 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
         }
 
         "fos-sj7rg" => {
-            let (mut eng, _, _) = make_engine_v1()?;
+            let (mut eng, prior, _) = make_engine_v1()?;
             // Commit a security release raising rollback floor from 1 -> 3!
             let (idx, man, pay) = make_candidate_v2(3, true, FormatTable::v1(), "sec-rb3");
             eng.stage_inactive_slot(&idx, man.clone(), &pay, 1500, 2, None)
@@ -2188,13 +2314,36 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 return Err("security release armed without floor auth".into());
             }
 
+            let preserve = FloorTransitionAuth::create_signed(
+                500,
+                "host-alpha",
+                1,
+                3,
+                &man,
+                Some(200),
+                FallbackPolicy::Preserve {
+                    manifest_digest: prior.manifest_digest(),
+                },
+                2500,
+                &ADMIN_SEED,
+            );
+            let before = eng.cold_selector();
+            if eng.arm_trial(200, 1, BTreeMap::new(), Some(preserve), 1500)
+                != Err(UpdateError::FallbackUnavailable)
+                || eng.cold_selector() != before
+                || !eng.consumed_floor_auths.is_empty()
+                || eng.floor_pending.is_some()
+            {
+                return Err("trial would retire the required fallback".into());
+            }
             let auth = FloorTransitionAuth::create_signed(
                 501,
                 "host-alpha",
                 1,
                 3,
-                man.payload_digest,
-                true,
+                &man,
+                Some(200),
+                FallbackPolicy::AllowLoss,
                 2500,
                 &ADMIN_SEED,
             );
@@ -2243,6 +2392,31 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 return Err("partial floor step state corrupt".into());
             }
 
+            // At equality a reboot only finalizes. Reconstruct the journal
+            // while the same transition is still pending and already spent.
+            let mut at_target = eng.clone();
+            at_target.advance_authorization_time(2501);
+            if at_target.step_floor_pending(ExecutionPhase::PreSeparatorLoader, true)
+                != Err(UpdateError::LostCounterReply)
+                || at_target.nv_floor.read() != 3
+                || at_target.floor_pending != eng.floor_pending
+                || at_target.cold_selector() != eng.cold_selector()
+            {
+                return Err("lost final reply changed the pending decision".into());
+            }
+            at_target.cold_partition.fill(0x55);
+            if at_target.authenticated_recover_dual_corrupt_journal() != Ok(SlotId::SlotB)
+                || at_target.loader_select_and_boot(200, false)
+                    != Err(UpdateError::FloorPendingBlocksOperation)
+                || at_target.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false)
+                    != Ok(true)
+                || at_target.floor_pending.is_some()
+                || at_target.nv_floor.physical_writes() != 2
+                || at_target.recover_cold().map(|c| c.anti_rollback_floor) != Ok(3)
+            {
+                return Err("lost final reply failed exact floor reconciliation".into());
+            }
+
             // Restart loader: rereads actual=2 (< target=3), advances strictly once (2 -> 3) and finalizes fence!
             let done = eng
                 .step_floor_pending(ExecutionPhase::PreSeparatorLoader, false)
@@ -2261,8 +2435,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 "host-alpha",
                 3,
                 2,
-                man.payload_digest,
-                true,
+                &man,
+                None,
+                FallbackPolicy::AllowLoss,
                 2500,
                 &ADMIN_SEED,
             );
@@ -2283,9 +2458,10 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             }
 
             Ok(format!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-sj7rg\",\"final_floor\":{},\"physical_nv_writes\":{},\"post_separator_denied\":true,\"lost_reply_reconciled_without_double_advance\":true,\"floor_decrease_forbidden\":true,\"below_floor_image_rejected\":true}}",
+                "{{\"status\":\"passed\",\"unit\":\"fos-sj7rg\",\"final_floor\":{},\"physical_nv_writes\":{},\"required_fallback_loss_refused\":true,\"final_reply_recovery_writes\":{},\"post_separator_denied\":true,\"lost_reply_reconciled_without_double_advance\":true,\"floor_decrease_forbidden\":true,\"below_floor_image_rejected\":true}}",
                 eng.nv_floor.read(),
                 eng.nv_floor.physical_writes(),
+                at_target.nv_floor.physical_writes(),
             ))
         }
 

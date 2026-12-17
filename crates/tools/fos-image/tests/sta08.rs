@@ -6,9 +6,9 @@ use fos_image::ed25519_sign::public_key_from_seed;
 use fos_image::installer::validate_disposable_target;
 use fos_image::journal::{JournalError, SlotId};
 use fos_image::update::{
-    BootResult, ExecutionPhase, FloorTransitionAuth, FormatTable, HealthCreditOutcome, HealthCut,
-    SignedChannelIndex, SignedSlotManifest, SlotStatus, UpdateEngine, UpdateError,
-    WarmHealthDeclaration, run_sta08_case,
+    BootResult, ExecutionPhase, FallbackPolicy, FloorTransitionAuth, FormatTable,
+    HealthCreditOutcome, HealthCut, SignedChannelIndex, SignedSlotManifest, SlotStatus,
+    UpdateEngine, UpdateError, WarmHealthDeclaration, run_sta08_case,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -60,14 +60,16 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         payload_a,
     )
     .unwrap();
+    check_ordinary_floor(eng.clone(), &root_seed, &admin_seed);
     // Raising floor above committed SlotA rollback_counter=2 MUST be refused (would brick host!).
     let brick_idle = FloorTransitionAuth::create_signed(
         901,
         "host-floor-check",
         2,
         5,
-        man_a.payload_digest,
-        true,
+        &man_a,
+        None,
+        FallbackPolicy::AllowLoss,
         2500,
         &admin_seed,
     );
@@ -97,8 +99,9 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         "host-floor-check",
         1,
         3,
-        man_b.payload_digest,
-        true,
+        &man_b,
+        Some(90),
+        FallbackPolicy::AllowLoss,
         2500,
         &admin_seed,
     );
@@ -111,8 +114,9 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         "host-floor-check",
         2,
         4,
-        man_b.payload_digest,
-        true,
+        &man_b,
+        Some(90),
+        FallbackPolicy::AllowLoss,
         2500,
         &admin_seed,
     );
@@ -149,11 +153,41 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         "host-floor-check",
         2,
         3,
-        man_b.payload_digest,
-        true,
+        &man_b,
+        Some(91),
+        FallbackPolicy::AllowLoss,
         2500,
         &admin_seed,
     );
+    let denied = FloorTransitionAuth::create_signed(
+        905,
+        "host-floor-check",
+        2,
+        3,
+        &man_b,
+        Some(91),
+        FallbackPolicy::Preserve {
+            manifest_digest: man_a.manifest_digest(),
+        },
+        2500,
+        &admin_seed,
+    );
+    let mut no_loss = eng.clone();
+    let loss = no_loss.arm_trial(91, 1, BTreeMap::new(), Some(denied), 1500);
+    assert_eq!(loss, Err(UpdateError::FallbackUnavailable));
+    assert_eq!(no_loss.cold_selector(), eng.cold_selector());
+    assert_eq!(no_loss.slot_b, eng.slot_b);
+    assert_eq!(
+        no_loss.arm_trial(92, 1, BTreeMap::new(), Some(ok_auth.clone()), 1500),
+        Err(UpdateError::InvalidFloorAuthorization)
+    );
+    let mut modified = ok_auth.clone();
+    modified.trial_id = Some(92);
+    assert_eq!(
+        no_loss.arm_trial(92, 1, BTreeMap::new(), Some(modified), 1500),
+        Err(UpdateError::InvalidFloorAuthorization)
+    );
+    assert!(no_loss.consumed_floor_auths.is_empty());
     eng.arm_trial(91, 1, BTreeMap::new(), Some(ok_auth.clone()), 1500)
         .unwrap();
     let payload_c = b"STA08-OVERWRITE-TRIAL".to_vec();
@@ -188,12 +222,23 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         man_b.payload_digest,
         50,
     );
+    let mut missing = eng.clone();
+    missing.slot_b.as_mut().unwrap().payload[0] = saved_byte;
+    missing.pending_security_floor_auth = None;
+    let missing_result = missing.submit_health_declaration(decl.clone(), None);
+    assert_eq!(
+        missing_result,
+        Err(UpdateError::SecurityReleaseRequiresFloorAuth)
+    );
+    assert_eq!(missing.cold_selector(), eng.cold_selector());
+    assert!(missing.pending_warm_health.is_none());
+    assert!(missing.credited_boots.is_empty());
     assert_eq!(
         eng.submit_health_declaration(decl.clone(), None),
         Err(UpdateError::PayloadDigestMismatch)
     );
     assert!(!eng.credited_boots.contains_key(&boot_id));
-    assert!(eng.floor_pending.is_none());
+    assert!(eng.floor_pending().is_none());
     assert_eq!(eng.slot_a.as_ref().unwrap().status, SlotStatus::Committed);
     assert_eq!(eng.slot_b.as_ref().unwrap().status, SlotStatus::Trial);
     // Restoring the corrupted byte allows the exact same health declaration to commit cleanly.
@@ -206,7 +251,20 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         Ok(HealthCreditOutcome::InterruptedAfterWarmWrite { boot_id })
     );
     assert_eq!(recovered.cold_selector(), eng.cold_selector());
-    assert!(recovered.floor_pending.is_none());
+    assert!(recovered.floor_pending().is_none());
+    let mut expired = recovered.clone();
+    expired.advance_authorization_time(2501);
+    expired.advance_authorization_time(2000);
+    assert_eq!(
+        expired.loader_select_and_boot(200, false),
+        Err(UpdateError::FloorAuthorizationExpired)
+    );
+    assert_eq!(expired.pending_warm_health, recovered.pending_warm_health);
+    assert_eq!(expired.cold_selector(), recovered.cold_selector());
+    assert_eq!(expired.slot_a, recovered.slot_a);
+    assert!(expired.consumed_floor_auths.is_empty());
+    assert!(expired.floor_pending().is_none());
+    recovered.advance_authorization_time(2500);
     let next = recovered.next_boot_id;
     assert_eq!(
         recovered.loader_select_and_boot(200, false),
@@ -229,8 +287,8 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         Err(UpdateError::FloorPendingBlocksOperation)
     );
     assert!(eng.submit_health_declaration(decl, None).is_ok());
-    assert!(eng.floor_pending.is_some());
-    assert_eq!(recovered.floor_pending, eng.floor_pending);
+    assert_eq!(&eng.floor_pending().unwrap().authorization, &ok_auth);
+    assert_eq!(recovered.floor_pending(), eng.floor_pending());
     assert_eq!(recovered.cold_selector(), eng.cold_selector());
     assert_eq!(recovered.witness_records, eng.witness_records);
     assert_eq!(
@@ -257,7 +315,26 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
     );
     assert_eq!(replaced.cold_selector(), eng.cold_selector());
     assert_eq!(replaced.cold_partition, eng.cold_partition);
-    assert_eq!(replaced.floor_pending, eng.floor_pending);
+    assert_eq!(replaced.floor_pending(), eng.floor_pending());
+    let mut renamed = eng.clone();
+    renamed.slot_b.as_mut().unwrap().manifest = SignedSlotManifest::create_signed(
+        "1.1.1",
+        "different-build",
+        &payload_b,
+        3,
+        true,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    assert_eq!(
+        renamed.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
+        Err(UpdateError::SlotSelectionMismatch)
+    );
+    assert_eq!(renamed.nv_floor, eng.nv_floor);
+    assert_eq!(renamed.floor_pending(), eng.floor_pending());
+    assert_eq!(renamed.cold_selector(), eng.cold_selector());
+    // After publication the operator decision is already spent.
+    eng.advance_authorization_time(2501);
     assert_eq!(
         eng.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
         Ok(true)
@@ -274,6 +351,115 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
     assert_eq!(eng.cold_selector(), before);
     assert!(eng.pending_security_floor_auth.is_none());
     eng.arm_trial(92, 1, BTreeMap::new(), None, 1500).unwrap();
+}
+
+fn check_ordinary_floor(mut eng: UpdateEngine, root_seed: &[u8; 32], admin_seed: &[u8; 32]) {
+    // With floor 2, first commit B at 4, then A at 5. B can still
+    // serve as a healthy fallback for a raise to 4, but not to 5.
+    for (counter, slot) in [(4u64, SlotId::SlotB), (5, SlotId::SlotA)] {
+        let bytes = counter.to_le_bytes();
+        let manifest = SignedSlotManifest::create_signed(
+            "ordinary",
+            "floor",
+            &bytes,
+            counter,
+            false,
+            FormatTable::v1(),
+            root_seed,
+        );
+        let index = SignedChannelIndex::create_signed("stable", &manifest, 1000, 2000, root_seed);
+        let digest = manifest.payload_digest;
+        eng.stage_inactive_slot(&index, manifest, &bytes, 1500, 2, None)
+            .unwrap();
+        eng.arm_trial(counter, 1, BTreeMap::new(), None, 1500)
+            .unwrap();
+        let BootResult::LaunchedTrial { boot_id, .. } =
+            eng.loader_select_and_boot(100, false).unwrap()
+        else {
+            panic!("expected trial");
+        };
+        let health =
+            WarmHealthDeclaration::create(&eng.warm_key, counter, boot_id, slot, digest, 50);
+        assert_eq!(
+            eng.submit_health_declaration(health, None),
+            Ok(HealthCreditOutcome::Committed {
+                slot,
+                floor_pending: false
+            })
+        );
+    }
+    let selected = eng.slot(SlotId::SlotA).unwrap().manifest.clone();
+    let alternate = eng.slot(SlotId::SlotB).unwrap().manifest.clone();
+    let keep = FallbackPolicy::Preserve {
+        manifest_digest: alternate.manifest_digest(),
+    };
+    let decision = |target, policy| {
+        FloorTransitionAuth::create_signed(
+            906,
+            "host-floor-check",
+            2,
+            target,
+            &selected,
+            None,
+            policy,
+            2500,
+            admin_seed,
+        )
+    };
+    assert_eq!(
+        eng.initiate_floor_raise(decision(5, keep), 1500),
+        Err(UpdateError::FallbackUnavailable)
+    );
+    assert!(eng.floor_pending().is_none());
+    assert!(eng.consumed_floor_auths.is_empty());
+    let mut retire = eng.clone();
+    retire
+        .initiate_floor_raise(decision(5, FallbackPolicy::AllowLoss), 1500)
+        .unwrap();
+    let phase = ExecutionPhase::PreSeparatorLoader;
+    for done in [false, false, true] {
+        assert_eq!(retire.step_floor_pending(phase, false), Ok(done));
+    }
+    assert_eq!(retire.nv_floor.read(), 5);
+    assert_eq!(
+        retire.slot(SlotId::SlotB).unwrap().status,
+        SlotStatus::Retired
+    );
+    let mut staged = eng.clone();
+    let index = SignedChannelIndex::create_signed("stable", &alternate, 1000, 2000, root_seed);
+    let bytes = staged.slot(SlotId::SlotB).unwrap().payload.clone();
+    staged
+        .stage_inactive_slot(&index, alternate, &bytes, 1500, 1, None)
+        .unwrap();
+    assert_eq!(
+        staged.initiate_floor_raise(decision(4, keep), 1500),
+        Err(UpdateError::FallbackUnavailable)
+    );
+    let auth = decision(4, keep);
+    eng.initiate_floor_raise(auth.clone(), 1500).unwrap();
+    assert_eq!(
+        eng.step_floor_pending(phase, true),
+        Err(UpdateError::LostCounterReply)
+    );
+    let mut damaged = eng.clone();
+    damaged.slot_b.as_mut().unwrap().payload[0] ^= 1;
+    assert_eq!(
+        damaged.step_floor_pending(phase, false),
+        Err(UpdateError::FallbackUnavailable)
+    );
+    assert_eq!(damaged.nv_floor, eng.nv_floor);
+    assert_eq!(damaged.floor_pending(), eng.floor_pending());
+    assert_eq!(eng.step_floor_pending(phase, false), Ok(true));
+    assert_eq!(eng.nv_floor.read(), 4);
+    assert_eq!(eng.nv_floor.physical_writes(), 2);
+    assert_eq!(
+        eng.slot(SlotId::SlotB).unwrap().status,
+        SlotStatus::Fallback
+    );
+    assert_eq!(
+        eng.initiate_floor_raise(auth, 1500),
+        Err(UpdateError::FloorAuthAlreadyConsumed(906))
+    );
 }
 
 #[test]
@@ -311,6 +497,44 @@ fn fos_0c1ty_fos_sulbf_spent_grant_migration_fence_and_dual_journal_recovery() {
         pay_a,
     )
     .unwrap();
+    // The same bytes can carry a different version and rollback counter.
+    // A trial failure must never disqualify the only committed fallback.
+    let mut mirror = eng.clone();
+    let bytes = b"MULTI-FAIL-A";
+    let copy = SignedSlotManifest::create_signed(
+        "1.0.1",
+        "mf-copy",
+        bytes,
+        2,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let index = SignedChannelIndex::create_signed("stable", &copy, 1000, 2000, &root_seed);
+    mirror
+        .stage_inactive_slot(&index, copy, bytes, 1500, 2, None)
+        .unwrap();
+    assert_eq!(
+        mirror.arm_trial(10, 1, BTreeMap::new(), None, 1500),
+        Err(UpdateError::TrialMatchesCommittedPayload)
+    );
+    assert_eq!(mirror.cold_selector(), eng.cold_selector());
+    assert_eq!(mirror.cold_partition, eng.cold_partition);
+    assert_eq!(mirror.slot_a, eng.slot_a);
+    assert_eq!(mirror.slot_b.as_ref().unwrap().status, SlotStatus::Staged);
+    mirror.cold_partition.fill(0x55);
+    assert_eq!(
+        mirror.authenticated_recover_dual_corrupt_journal(),
+        Ok(SlotId::SlotA)
+    );
+    assert!(matches!(
+        mirror.loader_select_and_boot(100, false).unwrap(),
+        BootResult::LaunchedCommitted {
+            slot: SlotId::SlotA,
+            ..
+        }
+    ));
+
     let pay_f1 = b"MULTI-FAIL-CAND-1".to_vec();
     let man_f1 = SignedSlotManifest::create_signed(
         "1.1.0",

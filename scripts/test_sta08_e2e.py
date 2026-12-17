@@ -78,6 +78,17 @@ def check_result(case: str, result: dict[str, Any], singles: list[dict[str, Any]
             "watchdog_rollback_verified": True,
             "max_cold_publications": 5,
         }
+    elif case == "fos-sj7rg":
+        expected_fields = {
+            "final_floor": 3,
+            "physical_nv_writes": 2,
+            "required_fallback_loss_refused": True,
+            "final_reply_recovery_writes": 2,
+            "post_separator_denied": True,
+            "lost_reply_reconciled_without_double_advance": True,
+            "floor_decrease_forbidden": True,
+            "below_floor_image_rejected": True,
+        }
     else:
         return None
     for name, value in expected_fields.items():
