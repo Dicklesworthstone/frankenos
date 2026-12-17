@@ -43,7 +43,10 @@ EXPECTED = (
     "fos-64e-no-entropy-refused", "fos-64e-efi-virtio-rng-without-rdrand",
     "fos-how-clean-repeat-fresh-attempt", "fos-m65l-q35-two-sockets-numa", "fos-64e-truncated-boot-info",
     "fos-n2tl3-usable-overlaps-kernel",
-    "fos-n2tl3-x86_64-granule", "fos-n2tl3-x86_64-kernel", "fos-n2tl3-x86_64-bootfs",
+    "fos-n2tl3-x86_64-granule",
+    "fos-bx7y4-x86_64-loaded-wx", "fos-bx7y4-x86_64-loaded-entry", "fos-bx7y4-x86_64-loaded-trap",
+    "fos-bx7y4-x86_64-loaded-status",
+    "fos-n2tl3-x86_64-kernel", "fos-n2tl3-x86_64-bootfs",
     "fos-n2tl3-x86_64-manifest", "fos-n2tl3-x86_64-signature", "fos-n2tl3-x86_64-handoff",
     "fos-n2tl3-x86_64-unsigned",
     "fos-n2tl3-x86_64-certificate", "fos-n2tl3-x86_64-release", "fos-n2tl3-x86_64-other-slot",
@@ -90,7 +93,7 @@ def current_git_tree() -> str:
         return "unbound"
     tree = proc.stdout.strip()
     paths = ["crates/frame", "scripts/check_lab06.py", "scripts/check_frm01.py",
-             "scripts/test_frm02_e2e.py", "scripts/test_frm03_e2e.py"]
+             "scripts/test_frm02_e2e.py", "scripts/test_frm03_e2e.py", "scripts/frame_evidence.py"]
     matches = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", tree, "--", *paths],
                              capture_output=True, timeout=15)
     return tree if matches.returncode == 0 else "unbound"
@@ -662,7 +665,7 @@ def written_image(before: bytes) -> bytes:
 def image_divergence(before: bytes, after: bytes, mode: str) -> str | None:
     """After poweroff, from the image file itself: a passing guest wrote exactly its record and
     nothing else, and a refused boot wrote nothing."""
-    if mode == "pass":
+    if mode in ("pass", "loaded"):
         return None if after == written_image(before) else "disk image after the guest differs from its write"
     return None if after == before else "refused boot changed its disk"
 
@@ -934,6 +937,15 @@ def virt_processors(argv: list[str]) -> int | None:
 # fos-jotdz: the static program linked into the loader, staged by Nucleus's ELF path in its own window:
 # four image pages and a stack, two yields that must preserve every register, then a zero exit.
 LOADED_FACTS = "pages=5 yields=2 status=0 ok"
+# fos-bx7y4: each BOOT.CFG `probe_loaded` control runs a defective copy of the loaded program. The
+# boot reaches ready and fails there with the defect's own reason. Only a program that exits gets
+# its FOS_PROC line: the inverted data byte fails check 6 before either yield.
+LOADED = {
+    "wx": ("loaded_elf", None),
+    "entry": ("loaded_elf", None),
+    "trap": ("loaded_refused", None),
+    "status": ("loaded_status", "pages=5 yields=0 status=6 ok"),
+}
 
 
 def loaded_divergence(lines: list[str], arch: str, attempt: str) -> str | None:
@@ -1084,6 +1096,19 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
             if problem:
                 return problem
         return smp_divergence(res.get("smp", []), arch, attempt, argv)
+    if mode == "loaded":
+        if len(required) != 2:
+            return "invalid expectation"
+        reason, facts = required
+        previous = list(lab06.REQUIRED_STAGES[:-1])
+        expected = f"FOS_BOOT:ready arch={arch} attempt={attempt} {reason} fail"
+        if (judged["error_code"] != "BootStageFailed" or judged["stages_passed"] != previous
+                or len(lines) != len(previous) + 1 or lines[-1] != expected):
+            return f"expected {previous} followed by {expected}, got {judged['error_code']}"
+        proc = [] if facts is None else [f"FOS_PROC:exit arch={arch} attempt={attempt} {facts}"]
+        if res.get("proc_lines") != proc:
+            return "loaded program line missing, repeated or different"
+        return None
     if mode != "refuse" or len(required) != 3:
         return "invalid expectation"
     if res.get("smp"):
@@ -1301,6 +1326,9 @@ def main() -> int:
          "attempt=frm02-bad-page\ngranule=16384\n", "refuse",
          ("FOS_BOOT:loader", "reason=unsupported_granule", "fail")),
     ]
+    for key, (reason, facts) in LOADED.items():
+        cases.append((f"fos-bx7y4-x86_64-loaded-{key}", f"frm02-loaded-{key}", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
+                      f"attempt=frm02-loaded-{key}\nprobe_loaded={key}\n", "loaded", (f"reason={reason}", facts)))
     for name, reason in REFUSALS.items():
         cases.append((f"fos-n2tl3-x86_64-{name}", f"frm02-{name}", "qemu64,+smep,+smap,+x2apic,+rdrand",
                       [], f"attempt=frm02-{name}\n", "refuse", ("FOS_BOOT:loader", f"reason={reason}", "fail")))

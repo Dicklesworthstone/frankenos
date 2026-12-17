@@ -835,15 +835,25 @@ fn acpi_places(
 /// `Ok(None)` without an SRAT. A refused SRAT or SLIT leaves NUMA unknown.
 #[inline(never)]
 fn acpi_numa(res: &PlatformResources, tables: &AcpiTables<'_>) -> Result<Option<Numa>, NumaError> {
-    let srat = match tables.srat {
+    // Parsed in place: a table returned by value would stack a copy in the
+    // parser's frame too (`fos-i12zh`).
+    let mut srat = acpi::Srat::EMPTY;
+    match tables.srat {
         None => return Ok(None),
-        Some(t) => t.and_then(acpi::parse_srat).map_err(NumaError::Srat)?,
-    };
+        Some(t) => t
+            .and_then(|t| acpi::parse_srat_into(t, &mut srat))
+            .map_err(NumaError::Srat)?,
+    }
+    let mut slit = acpi::Slit::EMPTY;
     let slit = match tables.slit {
         None => None,
-        Some(t) => Some(t.and_then(acpi::parse_slit).map_err(NumaError::Slit)?),
+        Some(t) => {
+            t.and_then(|t| acpi::parse_slit_into(t, &mut slit))
+                .map_err(NumaError::Slit)?;
+            Some(&slit)
+        }
     };
-    Numa::from_srat(&srat, slit.as_ref(), &res.cpus, &res.cpu_names).map(Some)
+    Numa::from_srat(&srat, slit, &res.cpus, &res.cpu_names).map(Some)
 }
 
 /// Both `FOS_TOPO:` lines from the device tree, each parsed in a frame of

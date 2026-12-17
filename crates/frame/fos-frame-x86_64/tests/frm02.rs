@@ -3625,6 +3625,15 @@ fn fos_op9q_x86_acpi_topology_refuses_a_damaged_srat_or_slit() {
     let got = acpi::discover_topology(ACPI_RSDP_AT, |at, len| mem.read(at, len)).unwrap();
     assert_eq!(got.srat, Some(Err(Repeated)));
     assert!(got.slit.unwrap().is_ok());
+
+    // In place, a parse keeps nothing of what its slot held (`fos-i12zh`).
+    let mut slot = acpi::parse_srat(&srat_table(3, &cpus[..512])).unwrap();
+    assert_eq!(acpi::parse_srat_into(&srat, &mut slot), Ok(()));
+    assert_eq!(slot, acpi::parse_srat(&srat).unwrap());
+    let two = slit_table(2, &[10, 21, 21, 10]);
+    let mut slit = acpi::parse_slit(&slit_table(3, &[10, 30, 30, 30, 10, 30, 30, 30, 10])).unwrap();
+    assert_eq!(acpi::parse_slit_into(&two, &mut slit), Ok(()));
+    assert_eq!(slit, acpi::parse_slit(&two).unwrap());
 }
 
 /// SplitMix64: a fixed seed gives the same inputs on every run.

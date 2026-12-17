@@ -110,6 +110,25 @@ pub struct Srat {
 }
 
 impl Srat {
+    /// No processor and no memory range: what [`parse_srat_into`] starts from.
+    pub const EMPTY: Self = Self {
+        cpus: [CpuAffinity {
+            apic_id: 0,
+            domain: 0,
+        }; SRAT_CPUS],
+        cpu_count: 0,
+        giccs: [GiccAffinity { uid: 0, domain: 0 }; SRAT_CPUS],
+        gicc_count: 0,
+        memory: [MemoryAffinity {
+            base: 0,
+            length: 0,
+            domain: 0,
+            hot_pluggable: false,
+            non_volatile: false,
+        }; MAX_MEMORY_RANGES],
+        memory_count: 0,
+    };
+
     /// Enabled local APIC and x2APIC processors in table order; disabled
     /// entries are left out.
     pub fn cpus(&self) -> &[CpuAffinity] {
@@ -146,6 +165,12 @@ pub struct Slit {
 }
 
 impl Slit {
+    /// No locality: what [`parse_slit_into`] starts from.
+    pub const EMPTY: Self = Self {
+        localities: 0,
+        distances: [0; MAX_DOMAINS * MAX_DOMAINS],
+    };
+
     pub const fn localities(&self) -> usize {
         self.localities
     }
@@ -161,28 +186,20 @@ impl Slit {
 /// Frame does not use (ITS, generic initiators and ports) are skipped once
 /// their length is checked; disabled entries are skipped whatever they say.
 pub fn parse_srat(t: &[u8]) -> Result<Srat, TableError> {
+    let mut srat = Srat::EMPTY;
+    parse_srat_into(t, &mut srat).map(|()| srat)
+}
+
+/// [`parse_srat`] into `srat`, which it first empties, so a caller on the
+/// firmware's stack keeps the one copy it holds (`fos-i12zh`). After an error
+/// `srat` holds part of the table: discard it.
+pub fn parse_srat_into(t: &[u8], srat: &mut Srat) -> Result<(), TableError> {
+    *srat = Srat::EMPTY;
     if t.len() < SRAT_ENTRIES || t.get(..4) != Some(b"SRAT".as_slice()) {
         return Err(TableError::Length);
     }
     // Before revision 2 (ACPI 3.0) a processor's domain is its low byte only.
     let wide = t[8] >= 2;
-    let mut srat = Srat {
-        cpus: [CpuAffinity {
-            apic_id: 0,
-            domain: 0,
-        }; SRAT_CPUS],
-        cpu_count: 0,
-        giccs: [GiccAffinity { uid: 0, domain: 0 }; SRAT_CPUS],
-        gicc_count: 0,
-        memory: [MemoryAffinity {
-            base: 0,
-            length: 0,
-            domain: 0,
-            hot_pluggable: false,
-            non_volatile: false,
-        }; MAX_MEMORY_RANGES],
-        memory_count: 0,
-    };
     let mut off = SRAT_ENTRIES;
     while off < t.len() {
         let (Some(&kind), Some(&len)) = (t.get(off), t.get(off + 1)) else {
@@ -292,12 +309,20 @@ pub fn parse_srat(t: &[u8]) -> Result<Srat, TableError> {
         }
         off += len;
     }
-    Ok(srat)
+    Ok(())
 }
 
 /// Parse a checksummed SLIT: a square matrix of one byte per pair, 10 on
 /// the diagonal, no reserved value (0 to 9) anywhere.
 pub fn parse_slit(t: &[u8]) -> Result<Slit, TableError> {
+    let mut slit = Slit::EMPTY;
+    parse_slit_into(t, &mut slit).map(|()| slit)
+}
+
+/// [`parse_slit`] into `slit`, which it first empties (`fos-i12zh`). After an
+/// error `slit` holds part of the matrix: discard it.
+pub fn parse_slit_into(t: &[u8], slit: &mut Slit) -> Result<(), TableError> {
+    *slit = Slit::EMPTY;
     if t.len() < SLIT_ENTRIES || t.get(..4) != Some(b"SLIT".as_slice()) {
         return Err(TableError::Length);
     }
@@ -312,10 +337,7 @@ pub fn parse_slit(t: &[u8]) -> Result<Slit, TableError> {
     if t.len() != SLIT_ENTRIES + n * n {
         return Err(TableError::Length);
     }
-    let mut slit = Slit {
-        localities: n,
-        distances: [0; MAX_DOMAINS * MAX_DOMAINS],
-    };
+    slit.localities = n;
     for (i, &d) in t[SLIT_ENTRIES..].iter().enumerate() {
         let diagonal = i / n == i % n;
         if d < 10 || (diagonal && d != 10) {
@@ -323,7 +345,7 @@ pub fn parse_slit(t: &[u8]) -> Result<Slit, TableError> {
         }
         slit.distances[i] = d;
     }
-    Ok(slit)
+    Ok(())
 }
 
 /// Nodes the boot log's NUMA line lists by domain at most.

@@ -29,8 +29,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
+import frame_evidence  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
-    build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite, image_divergence,
+    LOADED, build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite, image_divergence,
     run_qemu_case, safe_scratch_base, suite_run, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET, VIRTIO_RNG,
     case_inventory, VIRT_NUMA_ARGS, VIRT_SMP_ARGS,
 )
@@ -49,6 +50,8 @@ EXPECTED = (
     "fos-w4qs-aarch64-smp-acpi", "fos-w4qs-aarch64-smp-dtb",
     "fos-m65l-aarch64-numa-acpi", "fos-m65l-aarch64-numa-dtb",
     "fos-n2tl3-dumpable-transfer", "fos-n2tl3-foreign-isa",
+    "fos-bx7y4-aarch64-loaded-wx", "fos-bx7y4-aarch64-loaded-entry", "fos-bx7y4-aarch64-loaded-trap",
+    "fos-bx7y4-aarch64-loaded-status",
     "fos-n2tl3-aarch64-kernel", "fos-n2tl3-aarch64-bootfs", "fos-n2tl3-aarch64-manifest",
     "fos-n2tl3-aarch64-signature", "fos-n2tl3-aarch64-handoff", "fos-n2tl3-aarch64-unsigned",
     "fos-n2tl3-aarch64-certificate", "fos-n2tl3-aarch64-release", "fos-n2tl3-aarch64-other-slot",
@@ -103,6 +106,23 @@ def main() -> int:
 
     efi_bytes = args.efi.read_bytes()
     efi_sha = hashlib.sha256(efi_bytes).hexdigest()
+    # fos-tk1b9: an image that may overrun EDK2's 128 KiB DXE stack fails before any boot, since
+    # the overrun would hang the guest with no marker.
+    budget = frame_evidence.STACK_BUDGET
+    try:
+        depth, chain = frame_evidence.stack_depth(efi_bytes)
+        stack_problem = None if depth <= budget else f"static stack depth {depth} exceeds {budget}"
+    except ValueError as err:
+        depth, chain, stack_problem = None, [], f"static stack depth not bounded: {err}"
+    stack = {"stack_depth": depth, "stack_budget": budget,
+             "stack_chain": [f"{rva:#x}:{size}" for rva, size in chain]}
+    if stack_problem:
+        print(json.dumps({"run": run_id, "tree": tree, "arch": "aarch64", "evidence_class": "Native",
+                          "efi_sha256": efi_sha, "status": "failed", "qualifies_frm03_qemu_aarch64": False,
+                          "qualifies_apple_virtualization_framework": False, **stack,
+                          "cases_total": len(EXPECTED), "cases_passed": 0, "cases_failed": 0,
+                          "cases_unrun": len(EXPECTED), "failures": [stack_problem]}, indent=2, sort_keys=True))
+        return 1
     scratch = safe_scratch_base() / f"frm03-e2e-{uuid.uuid4().hex[:10]}"
     scratch.mkdir(parents=True, exist_ok=True)
     events_path = scratch / "events.jsonl"
@@ -240,6 +260,9 @@ def main() -> int:
             [], "attempt=frm03-foreign-isa\n", "refuse", ("FOS_BOOT:loader", "reason=boot_info_isa", "fail"),
         ),
     ]
+    for key, (reason, facts) in LOADED.items():
+        cases.append((f"fos-bx7y4-aarch64-loaded-{key}", f"frm03-loaded-{key}", "virt,gic-version=3", "max", [],
+                      f"attempt=frm03-loaded-{key}\nprobe_loaded={key}\n", "loaded", (f"reason={reason}", facts)))
 
     for name, reason in REFUSALS.items():
         cases.append((f"fos-n2tl3-aarch64-{name}", f"frm03-{name}", "virt,gic-version=3", "max",
@@ -321,6 +344,7 @@ def main() -> int:
         "status": status,
         "qualifies_frm03_qemu_aarch64": not failures,
         "qualifies_apple_virtualization_framework": False,
+        **stack,
         **counts,
         "events_path": str(events_path),
     }
