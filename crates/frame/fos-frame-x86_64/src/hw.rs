@@ -12,7 +12,7 @@ use crate::HandoffConfig;
 use crate::cpuid::{RawCpuid, X86Features};
 use crate::entropy::condition_boot_entropy;
 use crate::idt::{Idt, VECTOR_BP, VECTOR_MSIX, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TIMER};
-use crate::markers::{MarkerBuf, format_marker};
+use crate::markers::{MarkerBuf, marker_line};
 use crate::paging::{ADDR_MASK_4K, EarlyPageTables, PagingError, USER_DATA_PAGES};
 use crate::smp;
 use crate::user::{self, Tss, UserImage, UserStep, UserTrap};
@@ -1037,7 +1037,7 @@ pub fn com1_write_str(s: &str) {
 }
 
 fn emit_marker(stage: &str, attempt: &str, details: &str, ok: bool) {
-    if let Ok(line) = format_marker(stage, attempt, details, ok) {
+    if let Ok(line) = marker_line(stage, attempt, details, ok) {
         com1_write_str(line.as_str());
     }
 }
@@ -2024,7 +2024,16 @@ fn run_workers(
     if let Ok(line) = crate::ecam::printed_line(cfg.attempt, printed) {
         com1_write_str(line.as_str());
     }
-    // `fos-jotdz`: what Frame saw of the loaded program, once it is complete.
+    // `fos-jotdz`: what Frame saw of the loaded program, once it is complete,
+    // after the run its supervisor killed, if any (`fos-lbmwn`).
+    let mut line = MarkerBuf::new();
+    if loaded
+        .record
+        .write_kill_line(&mut line, "x86_64", cfg.attempt)
+        .is_ok()
+    {
+        com1_write_str(line.as_str());
+    }
     let mut line = MarkerBuf::new();
     if loaded
         .record
@@ -2182,7 +2191,7 @@ impl LoadedRun {
         let stop = match step {
             LoadedStep::Start(image, bytes) => self.start(image, bytes)?,
             LoadedStep::AfterYield => self.resume()?,
-            LoadedStep::Retire => self.retire()?,
+            LoadedStep::Retire | LoadedStep::Kill => self.retire()?,
         };
         self.record.apply(step, stop)?;
         Ok(stop)
@@ -2190,7 +2199,7 @@ impl LoadedRun {
 
     /// Copy the composed pages into the zeroed window, map them and enter.
     fn start(&mut self, image: LoadedImage, bytes: &[u8]) -> Result<LoadedStop, &'static str> {
-        if self.image.is_some() || self.record != LoadedRecord::default() {
+        if self.image.is_some() || !self.record.startable() {
             return Err(Self::ORDER);
         }
         loaded_window()

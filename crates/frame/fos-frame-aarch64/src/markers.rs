@@ -63,3 +63,15 @@ pub fn format_marker(
     }
     Ok(out)
 }
+
+/// [`format_marker`], or the same stage's short `reason=marker_overflow` failure when the line does
+/// not fit, so a record is never silently lost.
+pub fn marker_line(
+    stage: &str,
+    attempt: &str,
+    details: &str,
+    ok: bool,
+) -> Result<MarkerBuf, fmt::Error> {
+    format_marker(stage, attempt, details, ok)
+        .or_else(|_| format_marker(stage, attempt, "reason=marker_overflow", false))
+}

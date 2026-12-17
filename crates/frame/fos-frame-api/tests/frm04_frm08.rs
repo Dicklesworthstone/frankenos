@@ -1643,9 +1643,120 @@ fn fos_jotdz_loaded_record_order_and_line() {
         status: Some(0),
         refused: true,
         retired: true,
+        killed: None,
     };
     assert!(!record.complete());
     assert_eq!(line(&record), Err("reason=loaded_incomplete"));
+
+    // fos-lbmwn: the supervisor kills a live program at a yield, once; the
+    // record clears for a fresh start and keeps what the killed run did.
+    let kill_line = |record: &LoadedRecord| {
+        let mut out = String::new();
+        record
+            .write_kill_line(&mut out, "x86_64", "a-1")
+            .map(|()| out)
+    };
+    let mut record = LoadedRecord::default();
+    assert_eq!(kill_line(&record), Err("reason=loaded_unkilled"));
+    assert_eq!(
+        record.apply(LoadedStep::Kill, LoadedStop::Retired),
+        Err("reason=loaded_order")
+    );
+    record
+        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0))
+        .unwrap();
+    assert!(!record.startable());
+    record.apply(LoadedStep::Kill, LoadedStop::Retired).unwrap();
+    assert_eq!(
+        record,
+        LoadedRecord {
+            killed: Some((4, 1)),
+            ..LoadedRecord::default()
+        }
+    );
+    assert!(record.startable() && !record.complete());
+    assert_eq!(line(&record), Err("reason=loaded_incomplete"));
+    assert_eq!(
+        kill_line(&record).unwrap(),
+        "FOS_PROC:kill arch=x86_64 attempt=a-1 pages=4 yields=1 ok\n"
+    );
+    // Nothing runs to kill, resume or retire until the restart.
+    for (step, stop) in [
+        (LoadedStep::Kill, LoadedStop::Retired),
+        (LoadedStep::AfterYield, call(THREAD_YIELD_ID, 0)),
+        (LoadedStep::Retire, LoadedStop::Retired),
+    ] {
+        assert_eq!(
+            record.apply(step, stop),
+            Err("reason=loaded_order"),
+            "{step:?}"
+        );
+    }
+    record
+        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0))
+        .unwrap();
+    // A second kill is refused: the restarted program must finish.
+    assert_eq!(
+        record.apply(LoadedStep::Kill, LoadedStop::Retired),
+        Err("reason=loaded_order")
+    );
+    record
+        .apply(LoadedStep::AfterYield, call(THREAD_EXIT_ID, 0))
+        .unwrap();
+    record
+        .apply(LoadedStep::Retire, LoadedStop::Retired)
+        .unwrap();
+    assert!(record.complete());
+    assert_eq!(
+        line(&record).unwrap(),
+        "FOS_PROC:exit arch=x86_64 attempt=a-1 pages=4 yields=1 status=0 ok\n"
+    );
+    assert_eq!(
+        kill_line(&record).unwrap(),
+        "FOS_PROC:kill arch=x86_64 attempt=a-1 pages=4 yields=1 ok\n"
+    );
+    // Only a live program that has yielded can be killed: not one that
+    // exited, was refused, never yielded, or was already retired.
+    for script in [
+        &[(LoadedStep::Start(image, &[]), call(THREAD_EXIT_ID, 0))][..],
+        &[(LoadedStep::Start(image, &[]), refused)][..],
+        &[(LoadedStep::Start(image, &[]), call(1, 0))][..],
+        &[
+            (LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
+            (LoadedStep::AfterYield, call(THREAD_EXIT_ID, 0)),
+        ][..],
+        &[
+            (LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
+            (LoadedStep::Retire, LoadedStop::Retired),
+        ][..],
+    ] {
+        let mut record = LoadedRecord::default();
+        for &(step, stop) in script {
+            record.apply(step, stop).unwrap();
+        }
+        assert_eq!(
+            record.apply(LoadedStep::Kill, LoadedStop::Retired),
+            Err("reason=loaded_order"),
+            "{script:?}"
+        );
+    }
+    let mut never_yielded = LoadedRecord {
+        pages: 4,
+        ..LoadedRecord::default()
+    };
+    assert_eq!(
+        never_yielded.apply(LoadedStep::Kill, LoadedStop::Retired),
+        Err("reason=loaded_order")
+    );
+    // A kill reports Retired, never a call.
+    let mut record = LoadedRecord::default();
+    record
+        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0))
+        .unwrap();
+    assert_eq!(
+        record.apply(LoadedStep::Kill, call(THREAD_YIELD_ID, 0)),
+        Err("reason=loaded_order")
+    );
 }
 
 /// `fos-jotdz`: Frame copies composed pages into its window only for an

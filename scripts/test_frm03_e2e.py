@@ -51,7 +51,7 @@ EXPECTED = (
     "fos-m65l-aarch64-numa-acpi", "fos-m65l-aarch64-numa-dtb",
     "fos-n2tl3-dumpable-transfer", "fos-n2tl3-foreign-isa",
     "fos-bx7y4-aarch64-loaded-wx", "fos-bx7y4-aarch64-loaded-entry", "fos-bx7y4-aarch64-loaded-trap",
-    "fos-bx7y4-aarch64-loaded-status",
+    "fos-bx7y4-aarch64-loaded-status", "fos-lbmwn-aarch64-kill-restart",
     "fos-n2tl3-aarch64-kernel", "fos-n2tl3-aarch64-bootfs", "fos-n2tl3-aarch64-manifest",
     "fos-n2tl3-aarch64-signature", "fos-n2tl3-aarch64-handoff", "fos-n2tl3-aarch64-unsigned",
     "fos-n2tl3-aarch64-certificate", "fos-n2tl3-aarch64-release", "fos-n2tl3-aarch64-other-slot",
@@ -263,6 +263,8 @@ def main() -> int:
     for key, (reason, facts) in LOADED.items():
         cases.append((f"fos-bx7y4-aarch64-loaded-{key}", f"frm03-loaded-{key}", "virt,gic-version=3", "max", [],
                       f"attempt=frm03-loaded-{key}\nprobe_loaded={key}\n", "loaded", (f"reason={reason}", facts)))
+    cases.append(("fos-lbmwn-aarch64-kill-restart", "frm03-restart", "virt,gic-version=3", "max", [],
+                  "attempt=frm03-restart\nsupervise=restart\n", "restart", ("desc=acpi",)))
 
     for name, reason in REFUSALS.items():
         cases.append((f"fos-n2tl3-aarch64-{name}", f"frm03-{name}", "virt,gic-version=3", "max",
@@ -297,7 +299,7 @@ def main() -> int:
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
-        inventory = case_inventory(VIRT_INVENTORY, extra_args) if mode == "pass" else None
+        inventory = case_inventory(VIRT_INVENTORY, extra_args) if mode in ("pass", "restart") else None
         div = (case_divergence(res, "aarch64", attempt, mode, req_tokens, inventory, disk_facts(img))
                or image_divergence(before, img.read_bytes(), mode))
         if cid == "fos-typ-hoi-acpi-gicv3-max" and div is None:

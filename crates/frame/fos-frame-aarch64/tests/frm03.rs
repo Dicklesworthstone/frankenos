@@ -10,7 +10,7 @@ use fos_frame_aarch64::entropy::{EntropyError, condition_boot_entropy};
 use fos_frame_aarch64::features::{
     ArmFeatures, GRANULE_4K, GRANULE_16K, MissingArmFeature, RawArmIds,
 };
-use fos_frame_aarch64::markers::format_marker;
+use fos_frame_aarch64::markers::{format_marker, marker_line};
 use fos_frame_aarch64::mmu::{
     DESC_AF, DESC_AP_RO_EL1, DESC_AP_RW_EL1, DESC_AP_USER, DESC_ATTR_NORMAL, DESC_PXN,
     DESC_TABLE_OR_PAGE, DESC_UXN, DESC_VALID, EarlyArmTables, MAIR_VALUE, MmuError, PAGE_SIZE_1G,
@@ -1109,6 +1109,17 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
             .unwrap()
             .as_str(),
         format!("FOS_BOOT:ready arch=aarch64 attempt={attempt} {ready} ok\n")
+    );
+    // fos-lbmwn: a line that cannot fit still prints, as the stage's short failure.
+    assert_eq!(
+        marker_line("mmu", &attempt, mmu, true).unwrap().as_str(),
+        line.as_str()
+    );
+    assert_eq!(
+        marker_line("mmu", &attempt, &mmu.repeat(2), true)
+            .unwrap()
+            .as_str(),
+        format!("FOS_BOOT:mmu arch=aarch64 attempt={attempt} reason=marker_overflow fail\n")
     );
 }
 

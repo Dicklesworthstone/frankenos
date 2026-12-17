@@ -543,6 +543,10 @@ pub enum LoadedStep<'a> {
     /// Unmap every loaded page and scrub the window, after `thread_exit` or
     /// a refused stop.
     Retire,
+    /// Unmap and scrub as [`Self::Retire`] does, for a live program its
+    /// supervisor terminates at a yield (`fos-lbmwn`). Once per boot; a
+    /// fresh start may follow.
+    Kill,
 }
 
 /// How a loaded program stopped.
@@ -557,8 +561,8 @@ pub enum LoadedStop {
     },
     /// Anything else: a fault, an off-gateway trap or a refused call.
     Refused { pc: u64, syndrome: u64 },
-    /// After [`LoadedStep::Retire`]: every loaded page is unmapped and the
-    /// window is zero.
+    /// After [`LoadedStep::Retire`] or [`LoadedStep::Kill`]: every loaded
+    /// page is unmapped and the window is zero.
     Retired,
 }
 
@@ -574,17 +578,27 @@ pub struct LoadedRecord {
     /// A refused stop: nothing but a retire may follow.
     pub refused: bool,
     pub retired: bool,
+    /// The pages and yields of a run the supervisor killed before this one.
+    pub killed: Option<(usize, u64)>,
 }
 
 impl LoadedRecord {
-    /// Apply one completed step and its stop. A start, a resume or a retire
-    /// out of order, or anything after a refused stop, poisons the record.
+    /// Whether a program may start: nothing has run, or the run before was
+    /// killed.
+    pub fn startable(&self) -> bool {
+        self.pages == 0 && !self.retired
+    }
+
+    /// Apply one completed step and its stop. A start, a resume, a retire or
+    /// a kill out of order, or anything after a refused stop, poisons the
+    /// record. A kill needs a live program that has yielded, and only one
+    /// kill is recorded: it clears the run for a fresh start.
     pub fn apply(&mut self, step: LoadedStep<'_>, stop: LoadedStop) -> Result<(), &'static str> {
         const ORDER: &str = "reason=loaded_order";
         let open = self.pages != 0 && !self.refused && self.status.is_none() && !self.retired;
         match (step, stop) {
             (LoadedStep::Start(image, _), LoadedStop::Call { .. } | LoadedStop::Refused { .. })
-                if self.pages == 0 && !self.retired =>
+                if self.startable() =>
             {
                 self.pages = image.image_pages().count() + 1;
             }
@@ -592,6 +606,15 @@ impl LoadedRecord {
                 if open => {}
             (LoadedStep::Retire, LoadedStop::Retired) if self.pages != 0 && !self.retired => {
                 self.retired = true;
+                return Ok(());
+            }
+            (LoadedStep::Kill, LoadedStop::Retired)
+                if open && self.yields != 0 && self.killed.is_none() =>
+            {
+                *self = Self {
+                    killed: Some((self.pages, self.yields)),
+                    ..Self::default()
+                };
                 return Ok(());
             }
             _ => return Err(ORDER),
@@ -625,6 +648,22 @@ impl LoadedRecord {
             out,
             "FOS_PROC:exit arch={arch} attempt={attempt} pages={} yields={} status={status} ok",
             self.pages, self.yields
+        )
+        .map_err(|_| "reason=loaded_line")
+    }
+
+    /// `FOS_PROC:kill arch=<isa> attempt=<id> pages=<n> yields=<n> ok`, for
+    /// the run the supervisor killed before this one.
+    pub fn write_kill_line(
+        &self,
+        out: &mut dyn core::fmt::Write,
+        arch: &str,
+        attempt: &str,
+    ) -> Result<(), &'static str> {
+        let (pages, yields) = self.killed.ok_or("reason=loaded_unkilled")?;
+        writeln!(
+            out,
+            "FOS_PROC:kill arch={arch} attempt={attempt} pages={pages} yields={yields} ok"
         )
         .map_err(|_| "reason=loaded_line")
     }

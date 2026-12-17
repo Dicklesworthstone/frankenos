@@ -46,7 +46,7 @@ EXPECTED = (
     "fos-n2tl3-usable-overlaps-kernel",
     "fos-n2tl3-x86_64-granule",
     "fos-bx7y4-x86_64-loaded-wx", "fos-bx7y4-x86_64-loaded-entry", "fos-bx7y4-x86_64-loaded-trap",
-    "fos-bx7y4-x86_64-loaded-status",
+    "fos-bx7y4-x86_64-loaded-status", "fos-lbmwn-x86_64-kill-restart",
     "fos-n2tl3-x86_64-kernel", "fos-n2tl3-x86_64-bootfs",
     "fos-n2tl3-x86_64-manifest", "fos-n2tl3-x86_64-signature", "fos-n2tl3-x86_64-handoff",
     "fos-n2tl3-x86_64-unsigned",
@@ -666,7 +666,7 @@ def written_image(before: bytes) -> bytes:
 def image_divergence(before: bytes, after: bytes, mode: str) -> str | None:
     """After poweroff, from the image file itself: a passing guest wrote exactly its record and
     nothing else, and a refused boot wrote nothing."""
-    if mode in ("pass", "loaded"):
+    if mode in ("pass", "restart", "loaded"):
         return None if after == written_image(before) else "disk image after the guest differs from its write"
     return None if after == before else "refused boot changed its disk"
 
@@ -949,9 +949,17 @@ LOADED = {
 }
 
 
-def loaded_divergence(lines: list[str], arch: str, attempt: str) -> str | None:
-    """Every passing boot runs the loaded program once to a zero exit, and Frame reports it once."""
-    if lines != [f"FOS_PROC:exit arch={arch} attempt={attempt} {LOADED_FACTS}"]:
+# fos-lbmwn: a `restart` case sets `supervise=restart`. Nucleus kills the loaded program at its
+# first yield, refuses ready unless the killed program's handle died with its region, and runs a
+# fresh load to the usual exit. Frame reports the killed run first.
+KILLED_FACTS = "pages=5 yields=1 ok"
+
+
+def loaded_divergence(lines: list[str], arch: str, attempt: str, killed: bool = False) -> str | None:
+    """Every passing boot runs the loaded program once to a zero exit, and Frame reports it once;
+    a supervised boot first reports the run it killed at its first yield."""
+    kill = [f"FOS_PROC:kill arch={arch} attempt={attempt} {KILLED_FACTS}"] if killed else []
+    if lines != [*kill, f"FOS_PROC:exit arch={arch} attempt={attempt} {LOADED_FACTS}"]:
         return "loaded program line missing, repeated or different"
     return None
 
@@ -1073,7 +1081,9 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         return "loader did not validate the signed BootInfo fixture"
     if "mmu" in judged["stages_passed"] and "bootinfo_bytes=296" not in lines[2].split(" "):
         return "expected all 296 BootInfo fixture bytes preserved at mmu"
-    if mode == "pass":
+    if mode in ("pass", "restart"):
+        if mode == "restart" and inventory is None:
+            return "invalid expectation"
         if judged["verdict"] != "passed":
             return f"{judged['error_code']} at line {judged['first_bad_line']}"
         for token in required:
@@ -1093,7 +1103,7 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
                                             argv_mac(argv), res.get("console"), argv_vectors(argv))
                        or acpi_divergence(res.get("acpi_lines", []), arch, attempt, argv)
                        or topology_divergence(res.get("topology_lines", []), arch, attempt, argv)
-                       or loaded_divergence(res.get("proc_lines", []), arch, attempt))
+                       or loaded_divergence(res.get("proc_lines", []), arch, attempt, mode == "restart"))
             if problem:
                 return problem
         return smp_divergence(res.get("smp", []), arch, attempt, argv)
@@ -1149,7 +1159,7 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
             errors.append(f"unexpected event {step} for {cid}")
         elif ev["first_divergence"] is not None:
             errors.append(f"{cid}: {ev['first_divergence']}")
-        elif ev["judged_verdict"] != ("passed" if ev.get("mode") == "pass" else "failed"):
+        elif ev["judged_verdict"] != ("passed" if ev.get("mode") in ("pass", "restart") else "failed"):
             errors.append(f"unexpected terminal verdict for {cid}")
         elif "mode" not in ev and ev["error_code"] != ev["expected"]:
             errors.append(f"wrong negative control for {cid}")
@@ -1346,6 +1356,8 @@ def main() -> int:
     for key, (reason, facts) in LOADED.items():
         cases.append((f"fos-bx7y4-x86_64-loaded-{key}", f"frm02-loaded-{key}", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
                       f"attempt=frm02-loaded-{key}\nprobe_loaded={key}\n", "loaded", (f"reason={reason}", facts)))
+    cases.append(("fos-lbmwn-x86_64-kill-restart", "frm02-restart", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
+                  "attempt=frm02-restart\nsupervise=restart\n", "restart", ("bp_count=1",)))
     for name, reason in REFUSALS.items():
         cases.append((f"fos-n2tl3-x86_64-{name}", f"frm02-{name}", "qemu64,+smep,+smap,+x2apic,+rdrand",
                       [], f"attempt=frm02-{name}\n", "refuse", ("FOS_BOOT:loader", f"reason={reason}", "fail")))
@@ -1379,7 +1391,7 @@ def main() -> int:
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
-        inventory = case_inventory(Q35_INVENTORY, extra_args) if mode == "pass" else None
+        inventory = case_inventory(Q35_INVENTORY, extra_args) if mode in ("pass", "restart") else None
         div = (case_divergence(res, "x86_64", attempt, mode, req_tokens, inventory, disk_facts(img))
                or image_divergence(before, img.read_bytes(), mode))
         if cid == "fos-64e-721-clean-boot-rdrand" and div is None:
