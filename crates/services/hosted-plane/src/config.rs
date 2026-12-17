@@ -282,6 +282,14 @@ impl ConfigTransactor {
         self.effective.get(key)
     }
 
+    pub fn effective_all(&self) -> &BTreeMap<String, ConfigValue> {
+        &self.effective
+    }
+
+    pub fn schema(&self) -> &BTreeMap<String, ConfigKeySpec> {
+        &self.schema
+    }
+
     pub fn generated_views(&self) -> &GeneratedZoneViews {
         &self.generated_views
     }
@@ -307,7 +315,9 @@ impl ConfigTransactor {
         units: u64,
     ) -> Result<u64, ConfigError> {
         if units == 0 {
-            return Err(ConfigError::SchemaViolation("spend units must be > 0".into()));
+            return Err(ConfigError::SchemaViolation(
+                "spend units must be > 0".into(),
+            ));
         }
         witness
             .append(
@@ -401,7 +411,10 @@ impl ConfigTransactor {
     ) -> Result<ConfigRevision, ConfigError> {
         let next_rev = self.revision + 1;
         let prev_head = self.authority_head.clone();
-        let mut digest_input = format!("FOS-CFG-V1\0{prev_head}\0{next_rev}\0{principal}\0{}\0", kind.as_str());
+        let mut digest_input = format!(
+            "FOS-CFG-V1\0{prev_head}\0{next_rev}\0{principal}\0{}\0",
+            kind.as_str()
+        );
         for (k, v) in &changes {
             digest_input.push_str(k);
             digest_input.push('=');
@@ -448,7 +461,11 @@ impl ConfigTransactor {
         if expected_head == GENESIS_HASH {
             return self.history.clone();
         }
-        if let Some(pos) = self.history.iter().position(|r| r.new_head == expected_head) {
+        if let Some(pos) = self
+            .history
+            .iter()
+            .position(|r| r.new_head == expected_head)
+        {
             return self.history[pos + 1..].to_vec();
         }
         self.history.clone()
@@ -558,7 +575,13 @@ impl ConfigTransactor {
         let spent_at_start = self.spent_authority_units;
 
         let op_id = format!("trial-start:{trial_id}");
-        let rev = self.apply_validated_batch(witness, &op_id, principal, BatchKind::GuardedTrial, changes)?;
+        let rev = self.apply_validated_batch(
+            witness,
+            &op_id,
+            principal,
+            BatchKind::GuardedTrial,
+            changes,
+        )?;
         let trial = GuardedTrial {
             trial_id: trial_id.to_string(),
             trial_revision: rev.revision,
@@ -638,7 +661,10 @@ impl ConfigTransactor {
     }
 }
 
-fn render_views(authority_head: &str, effective: &BTreeMap<String, ConfigValue>) -> GeneratedZoneViews {
+fn render_views(
+    authority_head: &str,
+    effective: &BTreeMap<String, ConfigValue>,
+) -> GeneratedZoneViews {
     let ns = effective
         .get("net.dns.nameserver")
         .and_then(ConfigValue::as_str)
@@ -652,12 +678,13 @@ fn render_views(authority_head: &str, effective: &BTreeMap<String, ConfigValue>)
         .and_then(ConfigValue::as_str)
         .unwrap_or("agent");
 
-    let resolv_conf = format!("# generated from authority_head={authority_head}\nnameserver {ns}\n");
-    let hosts = format!("# generated from authority_head={authority_head}\n127.0.0.1 localhost {host}\n");
+    let resolv_conf =
+        format!("# generated from authority_head={authority_head}\nnameserver {ns}\n");
+    let hosts =
+        format!("# generated from authority_head={authority_head}\n127.0.0.1 localhost {host}\n");
     let passwd = format!("{user}:x:1000:1000:FrankenOS Zone User:/home/{user}:/bin/sh\n");
-    let views_digest = blake3_hex(
-        format!("FOS-VIEWS-V1\0{resolv_conf}\0{hosts}\0{passwd}").as_bytes(),
-    );
+    let views_digest =
+        blake3_hex(format!("FOS-VIEWS-V1\0{resolv_conf}\0{hosts}\0{passwd}").as_bytes());
     GeneratedZoneViews {
         authority_head: authority_head.to_string(),
         resolv_conf,
@@ -683,9 +710,15 @@ pub fn run_sta07_integrated(
     //    and external generated-file edits never flow back!
     let base_head = tx.authority_head().to_string();
     let mut batch_a = BTreeMap::new();
-    batch_a.insert("net.dns.nameserver".into(), ConfigValue::Text("10.1.0.53".into()));
+    batch_a.insert(
+        "net.dns.nameserver".into(),
+        ConfigValue::Text("10.1.0.53".into()),
+    );
     let mut batch_b = BTreeMap::new();
-    batch_b.insert("net.dns.nameserver".into(), ConfigValue::Text("10.2.0.53".into()));
+    batch_b.insert(
+        "net.dns.nameserver".into(),
+        ConfigValue::Text("10.2.0.53".into()),
+    );
 
     let rev_a = tx
         .commit_batch(&mut witness, "op-cfg-a", "admin:net", &base_head, batch_a)
@@ -698,12 +731,21 @@ pub fn run_sta07_integrated(
             if current == &rev_a.new_head && intervening.len() == 1
     );
     let views_unchanged = tx.generated_views() == &views_after_a
-        && tx.generated_views().resolv_conf.contains("nameserver 10.1.0.53");
+        && tx
+            .generated_views()
+            .resolv_conf
+            .contains("nameserver 10.1.0.53");
 
     let mut bad_owner = BTreeMap::new();
     bad_owner.insert("service.ffsd.max_dirty_mb".into(), ConfigValue::Uint(128));
     let owner_enforced = matches!(
-        tx.commit_batch(&mut witness, "op-bad-owner", "admin:net", &rev_a.new_head, bad_owner),
+        tx.commit_batch(
+            &mut witness,
+            "op-bad-owner",
+            "admin:net",
+            &rev_a.new_head,
+            bad_owner
+        ),
         Err(ConfigError::OwnerPermissionDenied { .. })
     );
     let reverse_blocked = matches!(
@@ -720,7 +762,13 @@ pub fn run_sta07_integrated(
     early_change.insert("boot.early.serial_baud".into(), ConfigValue::Uint(230_400));
     let head_before_freeze = tx.authority_head().to_string();
     let early_frozen = matches!(
-        tx.commit_batch(&mut witness, "op-early", "admin:sys", &head_before_freeze, early_change),
+        tx.commit_batch(
+            &mut witness,
+            "op-early",
+            "admin:sys",
+            &head_before_freeze,
+            early_change
+        ),
         Err(ConfigError::SharedEarlyConfigFrozenDuringImageTrial(_))
     );
     tx.set_image_trial_active(false);
@@ -729,7 +777,10 @@ pub fn run_sta07_integrated(
     tx.spend_authority(&mut witness, "op-auth-1", "admin:net", 3)
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
     let mut trial_changes = BTreeMap::new();
-    trial_changes.insert("net.dns.nameserver".into(), ConfigValue::Text("10.99.0.53".into()));
+    trial_changes.insert(
+        "net.dns.nameserver".into(),
+        ConfigValue::Text("10.99.0.53".into()),
+    );
     let trial1 = tx
         .start_config_trial(
             &mut witness,
@@ -751,12 +802,18 @@ pub fn run_sta07_integrated(
         && tx.revision() == rev_during_trial + 1
         && tx.authority_head() != trial1.lkg_head
         && tx.spent_authority_units() == 5
-        && tx.generated_views().resolv_conf.contains("nameserver 10.1.0.53");
+        && tx
+            .generated_views()
+            .resolv_conf
+            .contains("nameserver 10.1.0.53");
 
     // Second guarded trial WITH health credit before deadline -> commits & stays effective!
     let head_after_revert = tx.authority_head().to_string();
     let mut trial2_changes = BTreeMap::new();
-    trial2_changes.insert("net.dns.nameserver".into(), ConfigValue::Text("10.5.0.53".into()));
+    trial2_changes.insert(
+        "net.dns.nameserver".into(),
+        ConfigValue::Text("10.5.0.53".into()),
+    );
     let _trial2 = tx
         .start_config_trial(
             &mut witness,
@@ -784,9 +841,18 @@ pub fn run_sta07_integrated(
         ("fos_vezt", JsonValue::Bool(vezt_ok)),
         ("fos_ckj7", JsonValue::Bool(ckj7_ok)),
         ("final_revision", JsonValue::Int(tx.revision() as i64)),
-        ("spent_authority_units", JsonValue::Int(tx.spent_authority_units() as i64)),
-        ("final_authority_head", JsonValue::str_val(tx.authority_head())),
-        ("views_digest", JsonValue::str_val(&tx.generated_views().views_digest)),
+        (
+            "spent_authority_units",
+            JsonValue::Int(tx.spent_authority_units() as i64),
+        ),
+        (
+            "final_authority_head",
+            JsonValue::str_val(tx.authority_head()),
+        ),
+        (
+            "views_digest",
+            JsonValue::str_val(&tx.generated_views().views_digest),
+        ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
 }

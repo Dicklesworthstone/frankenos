@@ -2,8 +2,8 @@
 //!
 //! Speaks the exact line-delimited JSON Nerve envelope protocol served by `hosted-plane`
 //! on `nerve.sock`, without linking any service crate (plan §32.1).
-//! Enforces strict `request_id` correlation (`fos-m58s`), 64 KiB frame cap, and fail-closed
-//! error reporting (Doctrine C8, C10).
+//! Enforces strict `request_id` correlation (`fos-m58s`), bounded frame caps (64 KiB request,
+//! 1 MiB reply), and fail-closed error reporting (Doctrine C8, C10).
 #![forbid(unsafe_code)]
 
 use std::fmt;
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const MAX_FRAME_BYTES: usize = 65_536;
+pub const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
 const MAX_JSON_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -440,6 +441,11 @@ impl PlaneClient {
 
         let mut wire = req.to_json_string();
         wire.push('\n');
+        if wire.len() > MAX_FRAME_BYTES {
+            return Err(PlaneError::Transport(
+                "nerve.sock request exceeded MAX_FRAME_BYTES".into(),
+            ));
+        }
         stream
             .write_all(wire.as_bytes())
             .map_err(|e| PlaneError::Transport(format!("write failed: {e}")))?;
@@ -451,7 +457,7 @@ impl PlaneClient {
         let mut line = String::new();
         let n = reader
             .by_ref()
-            .take((MAX_FRAME_BYTES + 1) as u64)
+            .take((MAX_REPLY_FRAME_BYTES + 1) as u64)
             .read_line(&mut line)
             .map_err(|e| PlaneError::Transport(format!("read failed: {e}")))?;
         if n == 0 {
@@ -459,9 +465,9 @@ impl PlaneClient {
                 "peer closed nerve.sock before sending reply".into(),
             ));
         }
-        if n > MAX_FRAME_BYTES {
+        if n > MAX_REPLY_FRAME_BYTES {
             return Err(PlaneError::Transport(
-                "nerve.sock reply exceeded MAX_FRAME_BYTES".into(),
+                "nerve.sock reply exceeded MAX_REPLY_FRAME_BYTES".into(),
             ));
         }
         let trimmed = line.trim().to_string();

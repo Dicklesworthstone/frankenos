@@ -936,7 +936,7 @@ PYTHON_SUITES = {
     # The default GOV.07 command also compiles for two targets. Keep the
     # independent generator controls runnable on a static-only preview.
     "graft-generator": ("scripts/test_gov07_e2e.py", "Gov07UnitControls", 8, "--unit"),
-    "boot-fixtures": ("scripts/test_frm01_e2e.py", "Frm01UnitTests", 7, "--unit"),
+    "boot-fixtures": ("scripts/test_frm01_e2e.py", "Frm01UnitTests", 8, "--unit"),
     "boot-judge": ("scripts/test_lab06_e2e.py", "Lab06UnitTests", 9, "--unit"),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }

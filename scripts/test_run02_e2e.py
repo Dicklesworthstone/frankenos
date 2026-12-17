@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """RUN.02 G3 (fos-81ogv: fos-bzo5, fos-rlps, fos-rviv, fos-3l7v, fos-lhhz) Core Utils E2E harness.
 
-Differentially compares compiled `fos-utils` against live GNU coreutils on Linux (symlink-tree
+Differentially compares compiled `fos-utils` against live GNU coreutils (`gnu_reference`; a host
+without them did not run the suite) (symlink-tree
 copy identity, head/tail/sort/uniq/cut/wc/sha256sum boundaries), verifies Appendix D failure
 envelopes on malformed robot requests for all 21 utilities, and verifies SSH forwarding refusal
 on both `fos-sshd` and `openssh` reference profiles.
@@ -40,6 +41,29 @@ def run_cmd(cmd: list[str], stdin_data: bytes | None = None) -> subprocess.Compl
     return subprocess.run(cmd, input=stdin_data, capture_output=True, check=False, timeout=15)
 
 
+GNU_REFERENCES = ("cp", "head", "tail", "sort", "cut", "wc", "sha256sum")
+
+
+def gnu_reference(name: str) -> tuple[str | None, list[str]]:
+    """The GNU coreutils program for `name`: `g<name>` or `gnu<name>` where coreutils is installed
+    with a prefix, else `<name>` when it is GNU. The host's first `head` is no reference: BSD
+    `head -n 0` exits 1 where GNU exits 0. Also returns what each rejected candidate reported."""
+    seen: list[str] = []
+    for candidate in (f"g{name}", f"gnu{name}", name):
+        path = shutil.which(candidate)
+        if path is None:
+            continue
+        try:
+            version = run_cmd([path, "--version"]).stdout
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            seen.append(f"{path}: {type(exc).__name__}")
+            continue
+        if b"GNU coreutils" in version:
+            return path, seen
+        seen.append(f"{path}: {version.decode('utf-8', 'replace').partition(chr(10))[0][:80]}")
+    return None, seen
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RUN.02 G3 fos-utils differential E2E harness")
     parser.add_argument("--bin", required=True, help="Path to compiled fos-utils binary")
@@ -48,6 +72,12 @@ def main(argv: list[str] | None = None) -> int:
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "code": "MISSING_FOS_UTILS_BIN"}, indent=2))
         return 2
+    found = {name: gnu_reference(name) for name in GNU_REFERENCES}
+    missing = {name: seen for name, (path, seen) in sorted(found.items()) if path is None}
+    if missing:
+        print(json.dumps({"status": "did-not-run", "code": "MISSING_GNU_REFERENCE", "missing": missing}, indent=2))
+        return 2
+    gnu = {name: path for name, (path, _) in found.items()}
 
     run_id = f"run02-{uuid.uuid4().hex[:10]}"
     events: list[dict[str, Any]] = []
@@ -66,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         step += 1
         t0 = time.monotonic()
         p_fos = run_cmd([str(bin_path), "cp", "-RP", str(src), str(dst_fos)])
-        p_gnu = run_cmd(["cp", "-RP", str(src), str(dst_gnu)])
+        p_gnu = run_cmd([gnu["cp"], "-RP", str(src), str(dst_gnu)])
         div = None
         if p_fos.returncode != p_gnu.returncode:
             div = f"cp exit mismatch: fos={p_fos.returncode} gnu={p_gnu.returncode}"
@@ -96,14 +126,13 @@ def main(argv: list[str] | None = None) -> int:
         colon_file.write_text("root:x:0:0\nagent:x:1000:1000\n", encoding="utf-8")
 
         diff_cases: list[tuple[str, list[str], list[str]]] = [
-            ("head-n-0", ["head", "-n", "0", str(sample_file)], ["head", "-n", "0", str(sample_file)]),
-            ("tail-n-plus2", ["tail", "-n", "+2", str(sample_file)], ["tail", "-n", "+2", str(sample_file)]),
-            ("sort-nru", ["sort", "-n", "-r", "-u", str(sample_file)], ["sort", "-n", "-r", "-u", str(sample_file)]),
-            ("cut-d-f", ["cut", "-d:", "-f1,3", str(colon_file)], ["cut", "-d:", "-f1,3", str(colon_file)]),
-            ("wc-l", ["wc", "-l", str(sample_file)], ["wc", "-l", str(sample_file)]),
+            ("head-n-0", ["head", "-n", "0", str(sample_file)], [gnu["head"], "-n", "0", str(sample_file)]),
+            ("tail-n-plus2", ["tail", "-n", "+2", str(sample_file)], [gnu["tail"], "-n", "+2", str(sample_file)]),
+            ("sort-nru", ["sort", "-n", "-r", "-u", str(sample_file)], [gnu["sort"], "-n", "-r", "-u", str(sample_file)]),
+            ("cut-d-f", ["cut", "-d:", "-f1,3", str(colon_file)], [gnu["cut"], "-d:", "-f1,3", str(colon_file)]),
+            ("wc-l", ["wc", "-l", str(sample_file)], [gnu["wc"], "-l", str(sample_file)]),
+            ("sha256sum", ["sha256sum", str(sample_file)], [gnu["sha256sum"], str(sample_file)]),
         ]
-        if shutil.which("sha256sum"):
-            diff_cases.append(("sha256sum", ["sha256sum", str(sample_file)], ["sha256sum", str(sample_file)]))
 
         for cname, fos_args, ref_args in diff_cases:
             step += 1

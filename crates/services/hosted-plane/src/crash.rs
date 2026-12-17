@@ -61,7 +61,10 @@ impl CrashKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrashError {
-    UnauthorizedReader { required: ClearanceLevel, got: ClearanceLevel },
+    UnauthorizedReader {
+        required: ClearanceLevel,
+        got: ClearanceLevel,
+    },
     VaultLocked,
     WrongVaultKey,
     TamperedRecord,
@@ -325,13 +328,9 @@ fn from_hex_nibble(b: u8) -> Option<u8> {
 }
 
 impl SealedCrashBlob {
-    pub fn seal(
-        record: &CrashRecord,
-        cpu_id: u32,
-        vault_key: &str,
-        nonce_seed: &str,
-    ) -> Self {
-        let nonce_hex = blake3_hex(format!("nonce:{nonce_seed}:{cpu_id}:{}", record.crash_id).as_bytes());
+    pub fn seal(record: &CrashRecord, cpu_id: u32, vault_key: &str, nonce_seed: &str) -> Self {
+        let nonce_hex =
+            blake3_hex(format!("nonce:{nonce_seed}:{cpu_id}:{}", record.crash_id).as_bytes());
         let plaintext = format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             record.crash_id,
@@ -388,8 +387,12 @@ impl SealedCrashBlob {
         if parts.len() != 8 {
             return Err(CrashError::TamperedRecord);
         }
-        let region_id = parts[3].parse::<u64>().map_err(|_| CrashError::TamperedRecord)?;
-        let witness_seq = parts[4].parse::<u64>().map_err(|_| CrashError::TamperedRecord)?;
+        let region_id = parts[3]
+            .parse::<u64>()
+            .map_err(|_| CrashError::TamperedRecord)?;
+        let witness_seq = parts[4]
+            .parse::<u64>()
+            .map_err(|_| CrashError::TamperedRecord)?;
         let frames: Vec<String> = if parts[5].is_empty() {
             Vec::new()
         } else {
@@ -505,7 +508,10 @@ impl LocalCrashStore {
 
     /// Harvest the sealed partition blob after rebooting into an eligible fallback slot
     /// BEFORE vault unlock. Consumes the partition slot and rejects duplicate harvest!
-    pub fn harvest_on_fallback_boot(&mut self, active_slot: BootSlot) -> Result<String, CrashError> {
+    pub fn harvest_on_fallback_boot(
+        &mut self,
+        active_slot: BootSlot,
+    ) -> Result<String, CrashError> {
         let Some(blob) = self.pending_partition.take() else {
             return Err(CrashError::NotFound("crash partition empty".into()));
         };
@@ -514,7 +520,8 @@ impl LocalCrashStore {
         }
         let id = blob.crash_id.clone();
         self.harvested_ids.insert(id.clone());
-        self.harvested_sealed.insert(id.clone(), (active_slot, blob));
+        self.harvested_sealed
+            .insert(id.clone(), (active_slot, blob));
         Ok(id)
     }
 
@@ -529,7 +536,8 @@ impl LocalCrashStore {
         }
         let id = blob.crash_id.clone();
         self.harvested_ids.insert(id.clone());
-        self.harvested_sealed.insert(id.clone(), (active_slot, blob));
+        self.harvested_sealed
+            .insert(id.clone(), (active_slot, blob));
         Ok(id)
     }
 
@@ -572,6 +580,22 @@ impl LocalCrashStore {
 
     pub fn harvested_count(&self) -> usize {
         self.harvested_sealed.len()
+    }
+
+    pub fn local_records(&self) -> &BTreeMap<String, CrashRecord> {
+        &self.records
+    }
+
+    pub fn harvested_ids(&self) -> &BTreeSet<String> {
+        &self.harvested_ids
+    }
+
+    pub fn has_pending_partition(&self) -> bool {
+        self.pending_partition.is_some()
+    }
+
+    pub fn vault_is_unlocked(&self) -> bool {
+        self.vault_unlocked_key.is_some()
     }
 }
 
@@ -620,7 +644,10 @@ pub fn run_rel06_integrated(
         && pub_view.private_payload.is_none()
         && !pub_json.contains(&canary)
         && op_view.region_id == Some(77)
-        && op_view.symbolized_frames.as_ref().is_some_and(|f| f.len() == 2)
+        && op_view
+            .symbolized_frames
+            .as_ref()
+            .is_some_and(|f| f.len() == 2)
         && op_view.private_payload.is_none()
         && !op_json.contains(&canary)
         && priv_view
@@ -646,7 +673,8 @@ pub fn run_rel06_integrated(
     // Persist opaque sealed blob to isolated profile jail and confirm canary is NOT in ciphertext!
     let part_path = jail.resolve_rel("crash_partition.sealed")?;
     fs::write(&part_path, &blob.ciphertext_hex).map_err(|e| PlaneError::Io(e.to_string()))?;
-    let sealed_on_disk = fs::read_to_string(&part_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+    let sealed_on_disk =
+        fs::read_to_string(&part_path).map_err(|e| PlaneError::Io(e.to_string()))?;
     let sealed_opaque = !sealed_on_disk.contains(&canary);
 
     // Nested-fault metadata-only control
@@ -700,7 +728,10 @@ pub fn run_rel06_integrated(
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
     let op_core_ok = op_core.boot_slot == BootSlot::SlotB
         && op_core.private_payload.is_none()
-        && op_core.symbolized_frames.as_ref().is_some_and(|f| f.len() == 1);
+        && op_core
+            .symbolized_frames
+            .as_ref()
+            .is_some_and(|f| f.len() == 1);
     // Tampered sealed blob fails MAC check!
     let mut tampered = blob;
     tampered.ciphertext_hex.replace_range(0..2, "ff");
@@ -725,8 +756,14 @@ pub fn run_rel06_integrated(
         ("embedding", JsonValue::str_val("Hosted")),
         ("fos_644h7", JsonValue::Bool(fos_644h7)),
         ("fos_qzqix", JsonValue::Bool(fos_qzqix)),
-        ("egress_bytes", JsonValue::Int(store.external_egress_bytes as i64)),
-        ("harvested_count", JsonValue::Int(store.harvested_count() as i64)),
+        (
+            "egress_bytes",
+            JsonValue::Int(store.external_egress_bytes as i64),
+        ),
+        (
+            "harvested_count",
+            JsonValue::Int(store.harvested_count() as i64),
+        ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
 }

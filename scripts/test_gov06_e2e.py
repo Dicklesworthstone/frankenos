@@ -604,6 +604,12 @@ def copy_base_registries(dst_root: Path, *, include_deps: bool = True) -> Path:
         files.append("deps.toml")
     for name in files:
         shutil.copy2(ROOT / "registries" / name, reg_dir / name)
+    # Every case observes no unsafe sites (an empty sites.tsv), so the fixture's ledger lists none:
+    # registry-check reports each ledger row without an observed site as stale. GOV.02 checks the
+    # real ledger against the real compiled census; these cases check dependency decisions.
+    ledger = reg_dir / "unsafe_ledger.toml"
+    header = ledger.read_text(encoding="utf-8").split("\n[[sites]]")[0]
+    ledger.write_text(header.rstrip("\n") + "\n", encoding="utf-8")
     return reg_dir
 
 
