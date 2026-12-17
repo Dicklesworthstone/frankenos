@@ -22,6 +22,9 @@ pub struct BootCfg {
     pub probe_boot_info: bool,
     /// A defect for the loader's copy of its loaded program (`fos-bx7y4`).
     pub probe_loaded: Option<LoadedDefect>,
+    /// `supervise=restart` (`fos-lbmwn`): kill the loaded program at its
+    /// first yield, check its authority died, then start it again.
+    pub supervise_restart: bool,
     /// Optional TCP echo target port on QEMU SLIRP gateway (`10.0.2.2`, NET.01/DRV.04).
     pub net_tcp_port: Option<u16>,
     /// Optional HTTP/1.0 GET target port on QEMU SLIRP gateway (`10.0.2.2`, NET.01/DRV.04).
@@ -59,6 +62,7 @@ impl BootCfg {
             probe_unmapped_vectors: false,
             probe_boot_info: false,
             probe_loaded: None,
+            supervise_restart: false,
             net_tcp_port: None,
             net_http_port: None,
         }
@@ -154,6 +158,13 @@ impl BootCfg {
                 "net_http_port" => {
                     cfg.net_http_port = Some(parse_port(val)?);
                     1 << 9
+                }
+                "supervise" => {
+                    if val != "restart" {
+                        return Err(BootCfgError::InvalidFlag);
+                    }
+                    cfg.supervise_restart = true;
+                    1 << 10
                 }
                 _ => return Err(BootCfgError::UnknownKey),
             };
@@ -406,6 +417,26 @@ mod tests {
         }
         assert_eq!(
             BootCfg::parse(b"probe_loaded=wx\nprobe_loaded=trap", false),
+            Err(BootCfgError::DuplicateKey)
+        );
+        assert!(!BootCfg::parse(b"", false).unwrap().supervise_restart);
+        for is_aarch64 in [false, true] {
+            let parsed = BootCfg::parse(b"supervise = restart\n", is_aarch64).unwrap();
+            assert!(parsed.supervise_restart);
+        }
+        for input in [
+            "supervise=1",
+            "supervise=",
+            "supervise=RESTART",
+            "supervise=kill",
+        ] {
+            assert_eq!(
+                BootCfg::parse(input.as_bytes(), false),
+                Err(BootCfgError::InvalidFlag)
+            );
+        }
+        assert_eq!(
+            BootCfg::parse(b"supervise=restart\nsupervise=restart", false),
             Err(BootCfgError::DuplicateKey)
         );
         let mut buf = [0u8; MAX_CFG_BYTES + 1];

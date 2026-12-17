@@ -1953,6 +1953,7 @@ fn enter_nucleus(
                 } else {
                     fos_boot::nucleus::TargetIsa::X86_64
                 },
+                restart: cfg.supervise_restart,
             });
             fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded)
         });

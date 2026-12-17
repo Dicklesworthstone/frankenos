@@ -1595,6 +1595,7 @@ const USER_GRANT: Budget = Budget {
 
 /// Kernel-owned binding for the one native process. Only slot and
 /// generation cross the gateway. The caller cannot supply a table ID.
+#[derive(Clone, Copy)]
 struct UserHandles {
     table: TableId,
     child: RegionId,
@@ -1723,6 +1724,9 @@ pub struct LoadedProgram<'a> {
     pub window: LoadedWindow,
     pub elf: &'a [u8],
     pub isa: TargetIsa,
+    /// `supervise=restart` (`fos-lbmwn`): kill the first instance at its
+    /// first yield, prove its authority dead, then start a fresh one.
+    pub restart: bool,
 }
 
 /// A defect the loader puts into its own copy of the loaded program's ELF
@@ -1813,14 +1817,24 @@ pub const LOADED_NAME: &str = "init";
 /// The calls the loaded program is funded for: two yields and its exit.
 pub const LOADED_CALL_COUNT: u64 = 3;
 const LOADED_THREAD: u64 = 4;
+/// The thread of the instance its supervisor kills (`fos-lbmwn`).
+const KILLED_THREAD: u64 = 5;
+/// The handle entries each loaded instance is granted (`fos-lbmwn`).
+const LOADED_ENTRIES: u64 = 1;
 const LOADED_GRANT: Budget = Budget {
-    // One protected unit for teardown.
-    cpu: LOADED_CALL_COUNT + 1,
-    memory_guarantee: 0,
-    memory_limit: 0,
+    // One protected unit for teardown and one per entry.
+    cpu: LOADED_CALL_COUNT + 1 + LOADED_ENTRIES,
+    memory_guarantee: LOADED_ENTRIES,
+    memory_limit: LOADED_ENTRIES,
     priority_ceiling: 4,
     ..Budget::cost(0)
 };
+/// The root's protected units per loaded instance: the object's teardown,
+/// which stays reserved while the root lives, and the root's own entry to
+/// it, which returns once the root releases it.
+const LOADED_ROOT_UNITS: u64 = 2;
+/// The value behind each loaded instance's read-only handle.
+const LOADED_VALUE: u64 = 0x6C6F_6164_6564;
 
 /// Validate `elf` for `isa` and compose the window pages Frame will copy and
 /// map: each segment's file pages, zero past its file bytes, and the System V
@@ -1928,36 +1942,168 @@ pub fn compose_loaded(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LoadedRun {
     calls: u64,
+    /// The calls of the instance the supervisor killed first, if any.
+    killed: Option<u64>,
 }
 
-/// Run the composed program in its own process region, from its entry to
-/// `thread_exit`, then unmap it and close the region. Each call is charged
-/// before it takes effect; any other stop, or a nonzero exit status, retires
-/// the program and fails.
-#[inline(never)]
+/// Run the loaded program to `thread_exit`. Under `restart` (`fos-lbmwn`)
+/// the supervisor first runs an instance it kills at its first yield; the
+/// one that exits is a fresh load into a fresh region with a fresh grant.
 fn run_loaded(
     sched: &mut Scheduler<'_>,
     program: LoadedProgram<'_>,
     budget: &mut AllocBudget,
 ) -> Result<LoadedRun, &'static str> {
-    const REGION: &str = "reason=loaded_region";
-    const SCHED: &str = "reason=loaded_schedule";
     let LoadedProgram {
         enter,
         window,
         elf,
         isa,
+        restart,
     } = program;
-    let (image, bytes) = compose_loaded(elf, isa, window, budget)?;
-    let (child, _) = sched
+    let killed = if restart {
+        let composed = compose_loaded(elf, isa, window, budget)?;
+        Some(run_instance(
+            sched,
+            enter,
+            composed,
+            KILLED_THREAD,
+            None,
+            budget,
+        )?)
+    } else {
+        None
+    };
+    let composed = compose_loaded(elf, isa, window, budget)?;
+    let dead = killed.map(|instance| instance.handles);
+    let calls = run_instance(sched, enter, composed, LOADED_THREAD, dead, budget)?.calls;
+    Ok(LoadedRun {
+        calls,
+        killed: killed.map(|instance| instance.calls),
+    })
+}
+
+/// Carve a funded process region for one loaded instance and move it a
+/// read-only copy of a fresh root handle: the authority that must die with
+/// it. The root keeps the original, so the object outlives the instance.
+fn grant_loaded(
+    sched: &mut Scheduler<'_>,
+    budget: &mut AllocBudget,
+) -> Result<(UserHandles, HandleValue), &'static str> {
+    const REGION: &str = "reason=loaded_region";
+    // Carve first: the guarantee comes from memory the root's own entries
+    // have not taken.
+    let (child, table) = sched
         .process_access()
         .map_err(|_| REGION)?
-        .carve_process(ROOT_REGION, LOADED_GRANT, 1, u64::from(u32::MAX), budget)
+        .carve_process(
+            ROOT_REGION,
+            LOADED_GRANT,
+            LOADED_ENTRIES as usize,
+            u64::from(u32::MAX),
+            budget,
+        )
         .map_err(|_| REGION)?;
+    let RegionReply::Handle(held) = sched
+        .region_step(RegionOp::Create(ROOT_REGION, LOADED_VALUE), budget)
+        .map_err(|_| REGION)?
+    else {
+        return Err(REGION);
+    };
+    let RegionReply::Handle(value) = sched
+        .region_step(
+            RegionOp::Duplicate(held, Rights::READ.union(Rights::TRANSFER)),
+            budget,
+        )
+        .map_err(|_| REGION)?
+    else {
+        return Err(REGION);
+    };
+    let mut access = sched.process_access().map_err(|_| REGION)?;
+    let src_table = access.inspect().table_id;
+    let issued = access
+        .transfer(
+            TransferSpec {
+                src_table,
+                handle: value,
+                dst_table: table,
+                dst_region: child,
+                mask: Some(Rights::READ),
+            },
+            budget,
+        )
+        .map_err(|_| REGION)?;
+    let root = access.inspect();
+    let live = root
+        .objects
+        .authorize(&root.core, table, issued, None, Rights::READ);
+    if !live.is_ok_and(|(entry, object)| {
+        entry.owner == child && entry.rights == Rights::READ && object.home == ROOT_REGION
+    }) || root.objects.read_value(&root.core, table, issued) != Ok(LOADED_VALUE)
+        || root.objects.read_value(&root.core, src_table, value) != Err(ObjectError::StaleHandle)
+        || root.objects.read_value(&root.core, src_table, held) != Ok(LOADED_VALUE)
+        || root.objects.owned_entry_count(child) as u64 != LOADED_ENTRIES
+    {
+        return Err(REGION);
+    }
+    Ok((
+        UserHandles {
+            table,
+            child,
+            issued,
+        },
+        held,
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct Instance {
+    calls: u64,
+    handles: UserHandles,
+}
+
+/// Run one composed instance in its own process region, from its entry to
+/// `thread_exit`, then unmap it and close the region. Each call is charged
+/// before it takes effect; any other stop, or a nonzero exit status, retires
+/// the program and fails. With no `dead` instance before it, this one is
+/// killed at its first yield: it never runs again, and its handle must be
+/// dead once its region closes. A restart first checks that the killed
+/// instance's handle stays dead beside its own live one.
+#[inline(never)]
+fn run_instance(
+    sched: &mut Scheduler<'_>,
+    enter: &mut LoadedEntry<'_>,
+    (image, bytes): (LoadedImage, Vec<u8>),
+    thread: u64,
+    dead: Option<UserHandles>,
+    budget: &mut AllocBudget,
+) -> Result<Instance, &'static str> {
+    const REGION: &str = "reason=loaded_region";
+    const SCHED: &str = "reason=loaded_schedule";
+    const KILL: &str = "reason=loaded_kill";
+    let kill = thread == KILLED_THREAD;
+    let (handles, held) = grant_loaded(sched, budget)?;
+    let child = handles.child;
+    if let Some(old) = dead {
+        let root = sched.regions().map_err(|_| REGION)?;
+        if old.table == handles.table
+            || old.child == child
+            || root
+                .objects
+                .read_value(&root.core, old.table, old.issued)
+                .is_ok()
+            || root
+                .objects
+                .authorize(&root.core, old.table, old.issued, None, Rights::NONE)
+                .is_ok()
+        {
+            return Err(KILL);
+        }
+    }
     sched
         .spawn_thread(
             ThreadSpec {
-                id: LOADED_THREAD,
+                id: thread,
                 home_region: child,
                 group: 1,
                 base_priority: 4,
@@ -1981,11 +2127,11 @@ fn run_loaded(
         matches!(
             action,
             DispatchAction::Switch {
-                to: LOADED_THREAD,
+                to,
                 lane: LaneKind::Ready,
                 ..
-            }
-        ) && sched.thread(LOADED_THREAD).is_ok_and(|t| {
+            } if *to == thread
+        ) && sched.thread(thread).is_ok_and(|t| {
             t.home_region == child && matches!(t.state, ThreadState::Running { cpu: 0, .. })
         })
     };
@@ -1999,6 +2145,7 @@ fn run_loaded(
     drop(bytes);
     let mut bound = None;
     let mut calls = 0;
+    // `Ok(true)`: the supervisor killed it at a yield.
     let outcome = loop {
         let LoadedStop::Call {
             root,
@@ -2020,13 +2167,14 @@ fn run_loaded(
         }
         calls += 1;
         match id {
-            THREAD_YIELD_ID => match sched.yield_current(0, LOADED_THREAD, budget, &NoopYield) {
+            THREAD_YIELD_ID if kill => break Ok(true),
+            THREAD_YIELD_ID => match sched.yield_current(0, thread, budget, &NoopYield) {
                 Ok(next) if running(sched, &next) => {}
                 _ => break Err(SCHED),
             },
             THREAD_EXIT_ID => match sched.exit_current(0, budget, &NoopYield) {
-                Ok(LOADED_THREAD) if argument == 0 => break Ok(()),
-                Ok(LOADED_THREAD) => break Err("reason=loaded_status"),
+                Ok(exited) if exited == thread && argument == 0 => break Ok(false),
+                Ok(exited) if exited == thread => break Err("reason=loaded_status"),
                 _ => break Err(SCHED),
             },
             _ => break Err("reason=loaded_call"),
@@ -2034,11 +2182,25 @@ fn run_loaded(
         stop = enter(LoadedStep::AfterYield)?;
     };
     // Unmap and scrub before anything else, whatever the program did.
-    if enter(LoadedStep::Retire)? != LoadedStop::Retired {
+    let step = if outcome == Ok(true) {
+        LoadedStep::Kill
+    } else {
+        LoadedStep::Retire
+    };
+    if enter(step)? != LoadedStop::Retired {
         return Err("reason=loaded_retire");
     }
-    outcome?;
-    if sched.thread(LOADED_THREAD).map_err(|_| SCHED)?.state != ThreadState::Exited
+    if outcome? {
+        // The kill: cancel its region, then end its thread where it trapped.
+        if sched.region_step(RegionOp::Cancel(child), budget) != Ok(RegionReply::Done)
+            || sched.exit_current(0, budget, &NoopYield) != Ok(thread)
+        {
+            return Err(KILL);
+        }
+    } else if kill {
+        return Err(KILL);
+    }
+    if sched.thread(thread).map_err(|_| SCHED)?.state != ThreadState::Exited
         || !matches!(
             sched.dispatch_cpu(0, budget, &NoopYield),
             Ok(DispatchAction::Idle {
@@ -2049,13 +2211,15 @@ fn run_loaded(
     {
         return Err(SCHED);
     }
-    for op in [
+    let ops = [
         RegionOp::Cancel(child),
         RegionOp::Drain(child),
         RegionOp::Finalize(child),
         RegionOp::Close(child),
-    ] {
-        if sched.region_step(op, budget) != Ok(RegionReply::Done) {
+    ];
+    // A killed instance's region is already cancelled.
+    for op in &ops[usize::from(kill)..] {
+        if sched.region_step(*op, budget) != Ok(RegionReply::Done) {
             return Err(REGION);
         }
     }
@@ -2066,13 +2230,36 @@ fn run_loaded(
         || tombstone.parent != Some(ROOT_REGION)
         || tombstone.outcome != RegionOutcome::Cancelled(CancelKind::User)
         || tombstone.historical_grant != LOADED_GRANT
-        || tombstone.final_cpu_spent != calls + 1
+        // Its calls, then teardown: the region's unit and its entry's, which
+        // the close retired.
+        || tombstone.final_cpu_spent != calls + 1 + LOADED_ENTRIES
         || tombstone.leaked_obligations != 0
         || root.objects.owned_entry_count(child) != 0
     {
         return Err(REGION);
     }
-    Ok(LoadedRun { calls })
+    // Its authority died with its region; the root's own handle to the same
+    // object did not. The root then releases it.
+    let UserHandles { table, issued, .. } = handles;
+    if root.objects.read_value(&root.core, table, issued).is_ok()
+        || root
+            .objects
+            .authorize(&root.core, table, issued, None, Rights::NONE)
+            .is_ok()
+    {
+        return Err(if kill { KILL } else { REGION });
+    }
+    let own = root.table_id;
+    if root.objects.read_value(&root.core, own, held) != Ok(LOADED_VALUE)
+        || sched.region_step(RegionOp::Release(held), budget) != Ok(RegionReply::Done)
+    {
+        return Err(REGION);
+    }
+    let root = sched.regions().map_err(|_| REGION)?;
+    if root.objects.read_value(&root.core, own, held) != Err(ObjectError::StaleHandle) {
+        return Err(REGION);
+    }
+    Ok(Instance { calls, handles })
 }
 
 /// After thread_exit and an idle dispatch, the supervisor closes the scope.
@@ -2184,6 +2371,9 @@ pub fn run_programs(
     }
     let has_user = user.is_some();
     let has_loaded = loaded.is_some();
+    // `fos-lbmwn`: a supervised restart funds a second loaded instance.
+    let loaded_regions =
+        u64::from(has_loaded) + u64::from(loaded.as_ref().is_some_and(|p| p.restart));
     if has_loaded && !has_user {
         return Err("reason=loaded_alone");
     }
@@ -2192,7 +2382,7 @@ pub fn run_programs(
         cpu: CPU
             + 3
             + if has_user { USER_GRANT.cpu } else { 0 }
-            + if has_loaded { LOADED_GRANT.cpu } else { 0 },
+            + loaded_regions * (LOADED_GRANT.cpu + LOADED_ROOT_UNITS),
         memory_guarantee: free_pages as u64,
         memory_limit: free_pages as u64,
         priority_ceiling: 7,
@@ -2381,6 +2571,7 @@ pub fn run_programs(
     }
     let workers = sched.threads_slice().len();
     let mut loaded_calls = None;
+    let mut killed_calls: Option<u64> = None;
     if let Some(UserProgram { enter, .. }) = user {
         let handles = grant_mailbox(
             sched.process_access().map_err(|_| REGION)?,
@@ -2548,7 +2739,9 @@ pub fn run_programs(
             return Err(REGION);
         }
         if let Some(program) = loaded {
-            loaded_calls = Some(run_loaded(&mut sched, program, &mut budget)?.calls);
+            let run = run_loaded(&mut sched, program, &mut budget)?;
+            loaded_calls = Some(run.calls);
+            killed_calls = run.killed;
         }
     } else if sched.region_step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done) {
         return Err(REGION);
@@ -2558,7 +2751,7 @@ pub fn run_programs(
     if root.step(RegionOp::Read(mailbox), &mut budget) != Err(RegionError::Stale)
         || census.live_handles != 0
         || census.live_regions != 1
-        || census.closed_tombstones != usize::from(has_user) + usize::from(has_loaded)
+        || census.closed_tombstones as u64 != u64::from(has_user) + loaded_regions
         || census.active_guests != 0
         || census.reserved_obligations != 0
         || census.leaked_obligations != 0
@@ -2568,17 +2761,21 @@ pub fn run_programs(
     }
     let parent = root.core.account(ROOT_REGION).map_err(|_| ACCOUNT)?;
     let child_spend = if has_user { USER_CALLS + 1 } else { 0 };
-    // The loaded process spends one unit per call and one on teardown; the
-    // calls it did not make return to the root.
-    let (loaded_spend, loaded_refund) = match loaded_calls {
-        Some(calls) => (calls + 1, LOADED_CALL_COUNT - calls),
-        None => (0, 0),
-    };
+    // Each loaded instance spends one unit per call and its teardown units;
+    // the calls it did not make return to the root.
+    let (loaded_spend, loaded_refund) = [loaded_calls, killed_calls]
+        .into_iter()
+        .flatten()
+        .map(|calls| (calls + 1 + LOADED_ENTRIES, LOADED_CALL_COUNT - calls))
+        .fold((0, 0), |(spend, refund), (s, r)| (spend + s, refund + r));
     if parent.phase != RegionPhase::Open
         || loaded_calls.is_some() != has_loaded
+        || u64::from(loaded_calls.is_some()) + u64::from(killed_calls.is_some()) != loaded_regions
         || parent.cpu_spent != CPU + child_spend + loaded_spend
-        || parent.cpu_free != 1 + USER_ENTRIES * u64::from(has_user) + loaded_refund
-        || parent.cpu_protected != Some(2)
+        || parent.cpu_free
+            != 1 + USER_ENTRIES * u64::from(has_user) + loaded_refund + loaded_regions
+        // Each loaded instance's revoked object keeps its teardown unit.
+        || parent.cpu_protected != Some(2 + loaded_regions)
         || parent.memory_unassigned != grant.memory_guarantee
         || root.verify_invariants().is_err()
     {
@@ -2981,19 +3178,28 @@ mod tests {
         Start,
         Yield,
         Retire,
+        Kill,
     }
 
-    /// Run both programs with a Frame stand-in that answers the loaded
-    /// program's steps from `script`, one stop per start or resume.
-    fn boot_loaded(
-        elf: &[u8],
-        script: &[LoadedStop],
-        fail_at: Option<usize>,
-    ) -> (
+    type Booted = (
         Result<(), &'static str>,
         std::vec::Vec<Seen>,
         std::string::String,
-    ) {
+    );
+
+    /// Run both programs with a Frame stand-in that answers the loaded
+    /// program's steps from `script`, one stop per start or resume.
+    fn boot_loaded(elf: &[u8], script: &[LoadedStop], fail_at: Option<usize>) -> Booted {
+        boot_supervised(elf, script, fail_at, false)
+    }
+
+    /// [`boot_loaded`], with `supervise=restart` when `restart` is set.
+    fn boot_supervised(
+        elf: &[u8],
+        script: &[LoadedStop],
+        fail_at: Option<usize>,
+        restart: bool,
+    ) -> Booted {
         let mut seen = std::vec::Vec::new();
         let mut marker = std::string::String::new();
         let mut visits = [0; 2];
@@ -3010,11 +3216,16 @@ mod tests {
                     seen.push(Seen::Retire);
                     return Ok(LoadedStop::Retired);
                 }
+                LoadedStep::Kill => {
+                    seen.push(Seen::Kill);
+                    return Ok(LoadedStop::Retired);
+                }
             });
             next.next().copied().ok_or("reason=script_ended")
         };
+        // The heap's pages, as the loader passes them.
         let result = run_programs(
-            4,
+            HEAP_PAGES,
             &mut |id| {
                 visits[id] += 1;
                 Ok(visits[id])
@@ -3030,6 +3241,7 @@ mod tests {
                 window: WINDOW,
                 elf,
                 isa: TargetIsa::X86_64,
+                restart,
             }),
         );
         drop(loaded);
@@ -3061,6 +3273,94 @@ mod tests {
         let (result, seen, _) = boot_loaded(&elf, &[call(THREAD_EXIT_ID, 0)], None);
         assert_eq!(result, Ok(()));
         assert_eq!(seen, [Seen::Start, Seen::Retire]);
+    }
+
+    #[test]
+    fn supervisor_kills_the_first_instance_at_a_yield_and_restarts_it() {
+        let elf = three_segment_elf(62, 6);
+        let yields = call(THREAD_YIELD_ID, 0);
+        let exit = call(THREAD_EXIT_ID, 0);
+        // The first instance is killed at its first yield and never resumed;
+        // the restart is a fresh start that runs to its exit.
+        let (result, seen, marker) =
+            boot_supervised(&elf, &[yields, yields, yields, exit], None, true);
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            seen,
+            [
+                Seen::Start,
+                Seen::Kill,
+                Seen::Start,
+                Seen::Yield,
+                Seen::Yield,
+                Seen::Retire
+            ]
+        );
+        // Frame reports the kill; the ready record is the usual one.
+        assert!(marker.ends_with(" exited=1 retired=1"), "{marker}");
+        // Without supervision there is no kill.
+        let (result, seen, _) = boot_loaded(&elf, &[yields, yields, exit], None);
+        assert_eq!(result, Ok(()));
+        assert!(!seen.contains(&Seen::Kill));
+        // An instance that exits before the supervisor's kill, one refused
+        // before it, and a restart that fails, each fail the boot, unmapped.
+        let refused = LoadedStop::Refused {
+            pc: WINDOW.base + 0x1010,
+            syndrome: 6 << 32,
+        };
+        for (script, reason, frames) in [
+            (
+                &[exit][..],
+                "reason=loaded_kill",
+                &[Seen::Start, Seen::Retire][..],
+            ),
+            (
+                &[refused][..],
+                "reason=loaded_refused",
+                &[Seen::Start, Seen::Retire][..],
+            ),
+            (
+                &[yields, call(THREAD_EXIT_ID, 5)][..],
+                "reason=loaded_status",
+                &[Seen::Start, Seen::Kill, Seen::Start, Seen::Retire][..],
+            ),
+            (
+                &[yields, yields, refused][..],
+                "reason=loaded_refused",
+                &[
+                    Seen::Start,
+                    Seen::Kill,
+                    Seen::Start,
+                    Seen::Yield,
+                    Seen::Retire,
+                ][..],
+            ),
+        ] {
+            let (result, seen, marker) = boot_supervised(&elf, script, None, true);
+            assert_eq!(result, Err(reason), "{script:?}");
+            assert_eq!(seen, frames, "{script:?}");
+            assert!(marker.is_empty(), "{script:?}");
+        }
+        // No allocation failure reaches ready, every started instance is
+        // unmapped, and some strike after the kill.
+        let script = [yields, yields, yields, exit];
+        let mut after_kill = false;
+        for nth in 1..=1024 {
+            let (result, seen, marker) = boot_supervised(&elf, &script, Some(nth), true);
+            if result.is_ok() {
+                assert!(after_kill, "no allocation after the kill");
+                return;
+            }
+            assert!(marker.is_empty(), "allocation {nth}");
+            let starts = seen.iter().filter(|s| **s == Seen::Start).count();
+            let unmapped = seen
+                .iter()
+                .filter(|s| matches!(s, Seen::Kill | Seen::Retire))
+                .count();
+            assert_eq!(starts, unmapped, "allocation {nth}: {seen:?}");
+            after_kill |= seen.contains(&Seen::Kill);
+        }
+        panic!("never reached a fully funded supervised boot");
     }
 
     #[test]

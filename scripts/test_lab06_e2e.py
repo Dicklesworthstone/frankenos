@@ -596,7 +596,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 37), ("aarch64", arm.EXPECTED, 41)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 38), ("aarch64", arm.EXPECTED, 42)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -609,6 +609,13 @@ class Lab06UnitTests(unittest.TestCase):
                                 [dict(events[0], tree="stale"), *events[1:]],
                                 [dict(events[0], judged_verdict="failed"), *events[1:]]):
                 self.assertTrue(x86.reconcile(inventory, replacement, "current", "t")["failures"])
+            # fos-lbmwn: the supervised restart passes like any passing boot, and fails like one.
+            restart = f"fos-lbmwn-{arch}-kill-restart"
+            supervised = [dict(ev, mode="restart") if ev["case"] == restart else ev for ev in events]
+            self.assertFalse(x86.reconcile(inventory, supervised, "current", "t")["failures"])
+            failed = [dict(ev, judged_verdict="failed") if ev["case"] == restart else ev for ev in supervised]
+            self.assertEqual(x86.reconcile(inventory, failed, "current", "t")["failures"],
+                             [f"unexpected terminal verdict for {restart}"])
 
             required = ("FOS_BOOT:handoff", "reason=no_entropy_source", "fail")
             loader = (f"FOS_BOOT:loader arch={arch} attempt=one slot=0 trial=0 exit_boot_services=1 "
@@ -804,7 +811,7 @@ class Lab06UnitTests(unittest.TestCase):
                   disk: tuple | None = (sector, volume, part), qemu: list[str] | None = None,
                   console: bytes | None = console_file, acpi: list[str] | None = None,
                   topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None,
-                  proc: list[str] | None = None) -> str | None:
+                  proc: list[str] | None = None, mode: str = "pass") -> str | None:
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           acpi_lines=acpi_good if acpi is None else acpi,
                           topology_lines=topo_good if topo is None else topo,
@@ -812,7 +819,7 @@ class Lab06UnitTests(unittest.TestCase):
                           smp=smp_good if smp is None else smp,
                           judged=dict(verdict="passed", stages_passed=[]),
                           argv=argv if qemu is None else qemu, console=console)
-            return x86.case_divergence(result, "x86_64", "one", "pass", (), inventory, disk)
+            return x86.case_divergence(result, "x86_64", "one", mode, (), inventory, disk)
 
         # The image's own sector 0, read the way the guest must.
         with tempfile.TemporaryDirectory() as scratch:
@@ -856,6 +863,9 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(after[: 8192 * 512] + after[8193 * 512 :], data[: 8192 * 512] + data[8193 * 512 :])
             self.assertIsNone(x86.image_divergence(data, after, "pass"))
             self.assertIsNone(x86.image_divergence(data, data, "refuse"))
+            # fos-lbmwn: a supervised restart writes its record like any passing boot.
+            self.assertIsNone(x86.image_divergence(data, after, "restart"))
+            self.assertIsNotNone(x86.image_divergence(data, data, "restart"))
             # A loaded-program control fails only at ready, after the guest wrote its record.
             self.assertIsNone(x86.image_divergence(data, after, "loaded"))
             self.assertIsNotNone(x86.image_divergence(data, data, "loaded"))
@@ -966,6 +976,19 @@ class Lab06UnitTests(unittest.TestCase):
                     [proc_good[0].replace("arch=x86_64", "arch=aarch64")], [proc_good[0].replace(" ok", " fail")],
                     [proc_good[0] + " extra"]):
             self.assertEqual(judge(good, proc=bad), "loaded program line missing, repeated or different")
+        # fos-lbmwn: a supervised boot reports the run it killed at its first yield, then the restart's exit,
+        # in that order; any other boot reports no kill.
+        kill = f"FOS_PROC:kill arch=x86_64 attempt=one {x86.KILLED_FACTS}"
+        self.assertEqual(x86.KILLED_FACTS, "pages=5 yields=1 ok")
+        self.assertIsNone(judge(good, proc=[kill, *proc_good], mode="restart"))
+        for bad in (proc_good, [kill], [*proc_good, kill], [kill, kill, *proc_good],
+                    [kill.replace("yields=1", "yields=2"), *proc_good], [kill.replace("pages=5", "pages=4"), *proc_good],
+                    [kill.replace("attempt=one", "attempt=old"), *proc_good], [kill.replace(" ok", " fail"), *proc_good],
+                    [kill.replace(":kill", ":exit"), *proc_good], [kill + " extra", *proc_good]):
+            self.assertEqual(judge(good, proc=bad, mode="restart"), "loaded program line missing, repeated or different")
+        self.assertEqual(judge(good, proc=[kill, *proc_good]), "loaded program line missing, repeated or different")
+        # Its kill line is judged with the inventory, so a restart case without one is refused.
+        self.assertEqual(judge(good, proc=[kill, *proc_good], mode="restart", inventory=None), "invalid expectation")
         # The q35 expectation holds only for the machine it describes.
         for extra in (["-smp", "2"], ["-numa", "node"]):
             self.assertEqual(x86.topology_divergence(topo_good, "x86_64", "one", [*argv, *extra]),
