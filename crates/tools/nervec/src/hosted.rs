@@ -120,12 +120,27 @@ const DEFAULT_EPOCH: u64 = 1;
 const INTERFACE_MAJOR: &str = "fos.lease@1";
 const DEFAULT_CHALLENGE_TTL_MS: u64 = 60_000;
 
+/// Constant-time byte equality for MACs, approval tokens, and shared secrets.
+/// Checks length first, then accumulates XOR differences across the entire slice
+/// without short-circuiting so response timing does not depend on byte position.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Compute the authenticated session MAC bound to `(principal, session, epoch)`.
 /// Never include `secret` or the returned MAC in diagnostics or envelopes.
 pub fn sign_session_mac(secret: &str, principal: &str, session: &str, epoch: u64) -> String {
     sha256_hex(format!("fos.session.v1\n{secret}\n{principal}\n{session}\n{epoch}").as_bytes())
 }
 
+#[derive(Clone)]
 struct LeaseState {
     embedding: &'static str,
     session: String,
@@ -342,16 +357,57 @@ impl LeaseState {
             std::process::id(),
             *seq
         ));
-        {
+        let write_res = (|| -> Result<(), String> {
             let mut file = fs::File::create_new(&tmp)
                 .map_err(|e| format!("failed to create temp file {}: {e}", tmp.display()))?;
             file.write_all(bytes)
                 .map_err(|e| format!("failed to write temp file {}: {e}", tmp.display()))?;
             file.sync_all()
                 .map_err(|e| format!("failed to sync temp file {}: {e}", tmp.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("failed to atomically replace {}: {e}", path.display()))?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "failed to atomically replace {}: {e}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn rollback_to(&mut self, mut snapshot: Self) {
+        snapshot.next_req = self.next_req;
+        snapshot.total_requests = self.total_requests;
+        snapshot.persist_seq = self.persist_seq;
+        *self = snapshot;
+    }
+
+    fn persist_or_rollback(
+        &mut self,
+        snapshot: Self,
+        surface: &str,
+        method: &str,
+        principal: &str,
+    ) -> Result<(), JsonValue> {
+        if let Err(err) = self.persist_store() {
+            self.rollback_to(snapshot);
+            return Err(self.err_envelope(
+                surface,
+                method,
+                principal,
+                16,
+                "internal",
+                "PERSIST_STORE_FAILED",
+                &format!("failed to persist durable lease store: {err}"),
+                "none",
+                false,
+            ));
+        }
         Ok(())
     }
 
@@ -757,7 +813,8 @@ impl LeaseState {
         Ok(())
     }
 
-    fn compact_store(&mut self) -> (usize, usize, usize, usize) {
+    fn compact_store(&mut self) -> Result<(usize, usize, usize, usize), String> {
+        let snapshot = self.clone();
         let mut compacted_keys = 0usize;
         let mut to_remove = Vec::new();
         for (op_key, entry) in &self.idempotency {
@@ -811,19 +868,23 @@ impl LeaseState {
             .values()
             .filter(|rec| rec.fenced && rec.handoff != "Ready")
             .count();
-        let _ = self.persist_store();
-        (
+        if let Err(err) = self.persist_store() {
+            self.rollback_to(snapshot);
+            return Err(err);
+        }
+        Ok((
             compacted_keys,
             self.idempotency.len(),
             self.leases.len(),
             retained_fences,
-        )
+        ))
     }
 
-    fn advance_to_ms(&mut self, now: u64) -> Result<(), &'static str> {
+    fn advance_to_ms(&mut self, now: u64) -> Result<(), String> {
         if !(self.now_ms..END_MS).contains(&now) {
-            return Err("invalid or regressing lease clock");
+            return Err("invalid or regressing lease clock".into());
         }
+        let snapshot = self.clone();
         self.now_ms = now;
         let mut changed = false;
         while let Some((due, id)) = self.deadlines.first()
@@ -832,7 +893,7 @@ impl LeaseState {
             let rec = self
                 .leases
                 .get_mut(id)
-                .ok_or("lease deadline has no record")?;
+                .ok_or_else(|| "lease deadline has no record".to_string())?;
             if !rec.fenced {
                 rec.fence(&mut self.next_token);
                 changed = true;
@@ -849,8 +910,9 @@ impl LeaseState {
                 changed = true;
             }
         }
-        if changed {
-            let _ = self.persist_store();
+        if changed && let Err(err) = self.persist_store() {
+            self.rollback_to(snapshot);
+            return Err(format!("failed to persist durable lease store: {err}"));
         }
         Ok(())
     }
@@ -1295,22 +1357,18 @@ impl LeaseState {
             },
         };
         let has_mac = req.get("session_mac").is_some();
+        let outer_mac = req.get("session_mac").and_then(JsonValue::as_str);
         if self.require_session_auth
             || has_mac
             || !self.valid_sessions.contains(&req_session)
             || req_epoch != self.epoch
         {
             let mac_ok = if self.require_session_auth || has_mac {
-                req.get("session_mac")
-                    .and_then(JsonValue::as_str)
-                    .is_some_and(|mac| {
-                        mac == sign_session_mac(
-                            &self.session_secret,
-                            principal,
-                            &req_session,
-                            req_epoch,
-                        )
-                    })
+                outer_mac.is_some_and(|mac| {
+                    let expected =
+                        sign_session_mac(&self.session_secret, principal, &req_session, req_epoch);
+                    constant_time_eq(mac.as_bytes(), expected.as_bytes())
+                })
             } else {
                 true
             };
@@ -1393,9 +1451,15 @@ impl LeaseState {
             "approve_challenge" => {
                 self.handle_approve_challenge(surface, principal, &grants, &args)
             }
-            "batch" => {
-                self.handle_batch(surface, principal, &req_session, req_epoch, &grants, &args)
-            }
+            "batch" => self.handle_batch(
+                surface,
+                principal,
+                &req_session,
+                req_epoch,
+                outer_mac,
+                &grants,
+                &args,
+            ),
             "compact" => self.handle_compact(surface, principal, &grants),
             "complete_sync" => self.handle_complete_sync(surface, principal, &args),
             "check_write" => self.handle_check_write(surface, principal, &args),
@@ -1788,6 +1852,7 @@ impl LeaseState {
             return self.ok_envelope(surface, "acquire", principal, data, false);
         };
 
+        let snapshot = self.clone();
         let lease_id = format!("lease-{:04}", self.next_id);
         self.next_id += 1;
         let token = self.next_token;
@@ -1821,7 +1886,9 @@ impl LeaseState {
                 effect_dispatch_seq: self.effect_dispatches,
             },
         );
-        let _ = self.persist_store();
+        if let Err(err_reply) = self.persist_or_rollback(snapshot, surface, "acquire", principal) {
+            return err_reply;
+        }
         self.ok_envelope(surface, "acquire", principal, data, false)
     }
 
@@ -2173,6 +2240,7 @@ impl LeaseState {
                             ],
                         );
                     }
+                    let snapshot = self.clone();
                     let cid = format!("chg-{:04}", self.next_challenge);
                     self.next_challenge += 1;
                     let expires_ms = self.now_ms.saturating_add(challenge_ttl_ms).min(END_MS - 1);
@@ -2194,7 +2262,11 @@ impl LeaseState {
                         consumed_by_key: None,
                     };
                     self.approvals.insert(cid.clone(), rec);
-                    let _ = self.persist_store();
+                    if let Err(err_reply) =
+                        self.persist_or_rollback(snapshot, surface, "revoke", principal)
+                    {
+                        return err_reply;
+                    }
                     return self.err_envelope_with_meta(
                         surface,
                         "revoke",
@@ -2250,11 +2322,16 @@ impl LeaseState {
                         ApprovalState::Pending | ApprovalState::Approved
                     ) && self.now_ms >= approval.expires_ms
                     {
+                        let snapshot = self.clone();
                         approval.state = ApprovalState::Expired;
                         if let Some(slot) = self.approvals.get_mut(aid) {
                             slot.state = ApprovalState::Expired;
                         }
-                        let _ = self.persist_store();
+                        if let Err(err_reply) =
+                            self.persist_or_rollback(snapshot, surface, "revoke", principal)
+                        {
+                            return err_reply;
+                        }
                     }
                     match approval.state {
                         ApprovalState::Pending => {
@@ -2316,7 +2393,11 @@ impl LeaseState {
                             );
                         }
                         ApprovalState::Approved => {
-                            if approval.approval_token.as_deref() != Some(atok) {
+                            let token_ok =
+                                approval.approval_token.as_deref().is_some_and(|expected| {
+                                    constant_time_eq(expected.as_bytes(), atok.as_bytes())
+                                });
+                            if !token_ok {
                                 return self.err_envelope(
                                     surface,
                                     "revoke",
@@ -2349,7 +2430,7 @@ impl LeaseState {
             }
         }
 
-        let Some(rec) = self.leases.get_mut(lease_id) else {
+        let Some(rec) = self.leases.get(lease_id) else {
             return self.err_envelope(
                 surface,
                 "revoke",
@@ -2387,6 +2468,20 @@ impl LeaseState {
             return self.ok_envelope(surface, "revoke", principal, preview, false);
         };
 
+        let snapshot = self.clone();
+        let Some(rec) = self.leases.get_mut(lease_id) else {
+            return self.err_envelope(
+                surface,
+                "revoke",
+                principal,
+                3,
+                "not_found",
+                "NOT_FOUND",
+                "lease identifier not found for revoke",
+                "none",
+                false,
+            );
+        };
         let previous = rec.token;
         rec.fence(&mut self.next_token);
         let advanced = rec.token;
@@ -2417,7 +2512,9 @@ impl LeaseState {
                 effect_dispatch_seq: self.effect_dispatches,
             },
         );
-        let _ = self.persist_store();
+        if let Err(err_reply) = self.persist_or_rollback(snapshot, surface, "revoke", principal) {
+            return err_reply;
+        }
         self.ok_envelope(surface, "revoke", principal, receipt, false)
     }
 
@@ -2498,10 +2595,15 @@ impl LeaseState {
             );
         }
         if self.now_ms >= rec.expires_ms {
+            let snapshot = self.clone();
             if let Some(a) = self.approvals.get_mut(challenge_id) {
                 a.state = ApprovalState::Expired;
             }
-            let _ = self.persist_store();
+            if let Err(err_reply) =
+                self.persist_or_rollback(snapshot, surface, "approve_challenge", principal)
+            {
+                return err_reply;
+            }
             return self.err_envelope(
                 surface,
                 "approve_challenge",
@@ -2527,6 +2629,7 @@ impl LeaseState {
                 false,
             );
         }
+        let snapshot = self.clone();
         let token = if decision == "approve" {
             Some(self.sign_approval(&rec))
         } else {
@@ -2541,7 +2644,11 @@ impl LeaseState {
             a.approver = Some(principal.into());
             a.approval_token = token.clone();
         }
-        let _ = self.persist_store();
+        if let Err(err_reply) =
+            self.persist_or_rollback(snapshot, surface, "approve_challenge", principal)
+        {
+            return err_reply;
+        }
         let mut fields = vec![
             ("challenge_id", jstr(challenge_id)),
             ("decision", jstr(decision)),
@@ -2553,12 +2660,14 @@ impl LeaseState {
         self.ok_envelope(surface, "approve_challenge", principal, jobj(fields), false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_batch(
         &mut self,
         surface: &str,
         principal: &str,
         session: &str,
         epoch: u64,
+        outer_mac: Option<&str>,
         grants: &BTreeSet<String>,
         args: &BTreeMap<String, JsonValue>,
     ) -> JsonValue {
@@ -2620,52 +2729,194 @@ impl LeaseState {
                     false,
                 );
             }
-            op_map
-                .entry("surface".into())
-                .or_insert_with(|| jstr(surface));
-            op_map
-                .entry("principal".into())
-                .or_insert_with(|| jstr(principal));
-            op_map
-                .entry("session".into())
-                .or_insert_with(|| jstr(session));
-            op_map
-                .entry("epoch".into())
-                .or_insert_with(|| jstr(&epoch.to_string()));
-            if self.require_session_auth {
-                let sub_p = op_map
-                    .get("principal")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or(principal)
-                    .to_string();
-                let sub_s = op_map
-                    .get("session")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or(session)
-                    .to_string();
-                op_map.entry("session_mac".into()).or_insert_with(|| {
-                    jstr(&sign_session_mac(
-                        &self.session_secret,
-                        &sub_p,
-                        &sub_s,
-                        epoch,
-                    ))
-                });
-            }
-            op_map
-                .entry("grants".into())
-                .or_insert_with(|| JsonValue::Array(grants.iter().map(|g| jstr(g)).collect()));
             let sub_method = op_map
                 .get("method")
                 .and_then(JsonValue::as_str)
-                .unwrap_or("")
+                .unwrap_or("batch")
                 .to_string();
             let sub_dry = op_map
                 .get("args")
                 .and_then(|v| v.get("dry_run"))
                 .and_then(JsonValue::as_bool)
                 == Some(true);
-            let sub_reply = self.handle_request(&JsonValue::Object(op_map));
+
+            let sub_reply = 'dispatch: {
+                if let Some(sub_surface) = op_map.get("surface") {
+                    if sub_surface.as_str() != Some(surface) {
+                        break 'dispatch self.err_envelope(
+                            surface,
+                            &sub_method,
+                            principal,
+                            5,
+                            "denied",
+                            "PERMISSION_DENIED",
+                            "batch item cannot switch transport surface",
+                            "none",
+                            false,
+                        );
+                    }
+                } else {
+                    op_map.insert("surface".into(), jstr(surface));
+                }
+
+                let sub_principal = match op_map.get("principal") {
+                    None => principal.to_string(),
+                    Some(v) => match v.as_str().filter(|s| !s.trim().is_empty()) {
+                        Some(s) => s.to_string(),
+                        None => {
+                            break 'dispatch self.err_envelope(
+                                surface,
+                                &sub_method,
+                                principal,
+                                2,
+                                "usage",
+                                "INVALID_REQUEST",
+                                "batch item principal must be a nonempty string",
+                                "none",
+                                false,
+                            );
+                        }
+                    },
+                };
+                let sub_session = match op_map.get("session") {
+                    None => session.to_string(),
+                    Some(v) => match v.as_str().filter(|s| !s.trim().is_empty()) {
+                        Some(s) => s.to_string(),
+                        None => {
+                            break 'dispatch self.err_envelope(
+                                surface,
+                                &sub_method,
+                                &sub_principal,
+                                2,
+                                "usage",
+                                "INVALID_REQUEST",
+                                "batch item session must be a nonempty string",
+                                "none",
+                                false,
+                            );
+                        }
+                    },
+                };
+                let sub_epoch = match op_map.get("epoch") {
+                    None => epoch,
+                    Some(JsonValue::Int(n)) if *n >= 1 => *n as u64,
+                    Some(v) => match decode_strict_u64(v, "epoch") {
+                        Ok(e) if e >= 1 => e,
+                        _ => {
+                            break 'dispatch self.err_envelope(
+                                surface,
+                                &sub_method,
+                                &sub_principal,
+                                2,
+                                "usage",
+                                "INVALID_REQUEST",
+                                "batch item epoch must be a positive canonical integer",
+                                "none",
+                                false,
+                            );
+                        }
+                    },
+                };
+
+                let same_identity =
+                    sub_principal == principal && sub_session == session && sub_epoch == epoch;
+                let op_has_mac = op_map.contains_key("session_mac");
+
+                if !same_identity {
+                    // Never mint a session_mac with self.session_secret or copy the outer
+                    // caller's credentials onto another principal, session, or epoch.
+                    if !op_has_mac {
+                        break 'dispatch self.err_envelope(
+                            surface,
+                            &sub_method,
+                            &sub_principal,
+                            5,
+                            "denied",
+                            "STALE_SESSION_OR_EPOCH",
+                            "batch item with different principal, session, or epoch must supply its own valid session_mac",
+                            "none",
+                            false,
+                        );
+                    }
+                    op_map
+                        .entry("principal".into())
+                        .or_insert_with(|| jstr(&sub_principal));
+                    op_map
+                        .entry("session".into())
+                        .or_insert_with(|| jstr(&sub_session));
+                    op_map
+                        .entry("epoch".into())
+                        .or_insert_with(|| jstr(&sub_epoch.to_string()));
+                    // A cross-principal item cannot inherit the outer caller's grants.
+                    op_map
+                        .entry("grants".into())
+                        .or_insert_with(|| JsonValue::Array(Vec::new()));
+                } else {
+                    op_map
+                        .entry("principal".into())
+                        .or_insert_with(|| jstr(principal));
+                    op_map
+                        .entry("session".into())
+                        .or_insert_with(|| jstr(session));
+                    op_map
+                        .entry("epoch".into())
+                        .or_insert_with(|| jstr(&epoch.to_string()));
+                    // Forward the caller's already-verified outer MAC only for the same
+                    // authenticated identity and only when the item did not supply one.
+                    if !op_has_mac && let Some(mac) = outer_mac {
+                        op_map.insert("session_mac".into(), jstr(mac));
+                    }
+                    if let Some(sub_grants_val) = op_map.get("grants") {
+                        let Some(arr) = sub_grants_val.as_array() else {
+                            break 'dispatch self.err_envelope(
+                                surface,
+                                &sub_method,
+                                principal,
+                                2,
+                                "usage",
+                                "INVALID_REQUEST",
+                                "batch item grants must be a JSON array of strings",
+                                "none",
+                                false,
+                            );
+                        };
+                        for g in arr {
+                            let Some(gs) = g.as_str() else {
+                                break 'dispatch self.err_envelope(
+                                    surface,
+                                    &sub_method,
+                                    principal,
+                                    2,
+                                    "usage",
+                                    "INVALID_REQUEST",
+                                    "batch item grants must contain strings",
+                                    "none",
+                                    false,
+                                );
+                            };
+                            if !grants.contains(gs) {
+                                break 'dispatch self.err_envelope(
+                                    surface,
+                                    &sub_method,
+                                    principal,
+                                    5,
+                                    "denied",
+                                    "PERMISSION_DENIED",
+                                    "batch item cannot escalate grants beyond outer caller",
+                                    "none",
+                                    false,
+                                );
+                            }
+                        }
+                    } else {
+                        op_map.insert(
+                            "grants".into(),
+                            JsonValue::Array(grants.iter().map(|g| jstr(g)).collect()),
+                        );
+                    }
+                }
+                self.handle_request(&JsonValue::Object(op_map))
+            };
             let ok = sub_reply.get("ok").and_then(JsonValue::as_bool) == Some(true);
             let exit = sub_reply
                 .get("exit_code")
@@ -2673,7 +2924,11 @@ impl LeaseState {
                 .unwrap_or(16);
             if ok {
                 succeeded += 1;
-                if matches!(sub_method.as_str(), "acquire" | "revoke") && !sub_dry {
+                if matches!(
+                    sub_method.as_str(),
+                    "acquire" | "revoke" | "approve_challenge" | "complete_sync" | "compact"
+                ) && !sub_dry
+                {
                     any_wrote = true;
                 }
             } else {
@@ -2720,14 +2975,42 @@ impl LeaseState {
             );
         }
         if failed > 0 {
+            let all_denied = results
+                .iter()
+                .all(|r| r.get("exit_code") == Some(&JsonValue::Int(5)));
+            let all_internal = results
+                .iter()
+                .all(|r| r.get("exit_code") == Some(&JsonValue::Int(16)));
+            let (exit_code, class, code, msg) = if all_denied {
+                (
+                    5,
+                    "denied",
+                    "BATCH_DENIED",
+                    "all operations in batch were denied without mutation",
+                )
+            } else if all_internal {
+                (
+                    16,
+                    "internal",
+                    "PERSIST_STORE_FAILED",
+                    "all operations in batch failed due to internal persistence failure",
+                )
+            } else {
+                (
+                    4,
+                    "conflict",
+                    "BATCH_ALL_FAILED",
+                    "all operations in batch were refused without mutation",
+                )
+            };
             return self.err_envelope_with_meta(
                 surface,
                 "batch",
                 principal,
-                4,
-                "conflict",
-                "BATCH_ALL_FAILED",
-                "all operations in batch were refused without mutation",
+                exit_code,
+                class,
+                code,
+                msg,
                 "none",
                 false,
                 vec![
@@ -2769,7 +3052,22 @@ impl LeaseState {
             );
         }
         let (compacted_keys, retained_keys, retained_leases, retained_fences) =
-            self.compact_store();
+            match self.compact_store() {
+                Ok(counts) => counts,
+                Err(err) => {
+                    return self.err_envelope(
+                        surface,
+                        "compact",
+                        principal,
+                        16,
+                        "internal",
+                        "PERSIST_STORE_FAILED",
+                        &format!("failed to persist durable lease store: {err}"),
+                        "none",
+                        false,
+                    );
+                }
+            };
         self.ok_envelope(
             surface,
             "compact",
@@ -2833,7 +3131,7 @@ impl LeaseState {
                 false,
             );
         };
-        let Some(rec) = self.leases.get_mut(lease_id) else {
+        let Some(rec) = self.leases.get(lease_id) else {
             return self.err_envelope(
                 surface,
                 "complete_sync",
@@ -2859,12 +3157,30 @@ impl LeaseState {
                 false,
             );
         }
+        let snapshot = self.clone();
         let outcome = if failed { "Failed" } else { "Ready" };
+        let Some(rec) = self.leases.get_mut(lease_id) else {
+            return self.err_envelope(
+                surface,
+                "complete_sync",
+                principal,
+                3,
+                "not_found",
+                "NOT_FOUND",
+                "lease id not found",
+                "none",
+                false,
+            );
+        };
         rec.handoff = outcome.to_string();
         if outcome == "Ready" {
             self.by_path.remove(&rec.path);
         }
-        let _ = self.persist_store();
+        if let Err(err_reply) =
+            self.persist_or_rollback(snapshot, surface, "complete_sync", principal)
+        {
+            return err_reply;
+        }
         let data = jobj(vec![("lease", jstr(lease_id)), ("handoff", jstr(outcome))]);
         self.ok_envelope(surface, "complete_sync", principal, data, false)
     }
@@ -3423,7 +3739,7 @@ fn start_sample_with_config(
         if store.exists() {
             initial_state.load_store(store)?;
             if let Some(secret) = config.session_secret.as_deref()
-                && initial_state.session_secret != secret
+                && !constant_time_eq(initial_state.session_secret.as_bytes(), secret.as_bytes())
             {
                 return Err("configured session_secret disagrees with durable store".into());
             }
@@ -4288,12 +4604,16 @@ impl LabTransport {
         self.state.valid_sessions.insert(session.to_string());
     }
 
-    pub fn advance_epoch(&mut self, next_epoch: u64) -> Result<(), &'static str> {
+    pub fn advance_epoch(&mut self, next_epoch: u64) -> Result<(), String> {
         if next_epoch <= self.state.epoch {
-            return Err("epoch must strictly increase");
+            return Err("epoch must strictly increase".into());
         }
+        let snapshot = self.state.clone();
         self.state.epoch = next_epoch;
-        let _ = self.state.persist_store();
+        if let Err(err) = self.state.persist_store() {
+            self.state.rollback_to(snapshot);
+            return Err(format!("failed to persist durable lease store: {err}"));
+        }
         Ok(())
     }
 
@@ -4301,7 +4621,11 @@ impl LabTransport {
         &self.state.session_secret
     }
 
-    pub fn compact(&mut self) -> (usize, usize, usize, usize) {
+    pub fn set_store_path(&mut self, path: Option<PathBuf>) {
+        self.state.store_path = path;
+    }
+
+    pub fn compact(&mut self) -> Result<(usize, usize, usize, usize), String> {
         self.state.compact_store()
     }
 
@@ -4397,7 +4721,7 @@ impl LabTransport {
     }
 
     /// Advance the trusted virtual clock. Transport clients cannot set time.
-    pub fn advance_to_ms(&mut self, now: u64) -> Result<(), &'static str> {
+    pub fn advance_to_ms(&mut self, now: u64) -> Result<(), String> {
         self.state.advance_to_ms(now)
     }
 

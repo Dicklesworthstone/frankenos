@@ -1278,6 +1278,7 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
     agt02_g1_suite::fos_j48qh_d2_precedence_batches_deadlines_and_compaction();
     agt02_g1_suite::fos_g4bbx_hosted_challenge_approve_race_lose_reply_restart_and_auth();
     agt02_g1_suite::fos_g4bbx_generated_ipc_compiles_and_both_validators_catch_seeded_defects();
+    agt02_g1_suite::fos_p1_security_and_durability_regressions();
 }
 
 /// One method of the hand-worked `fos.lease@1` transcript (fos-ixi).
@@ -1934,7 +1935,7 @@ mod agt02_g1_suite {
         assert_eq!(sync_ok.get("exit_code"), Some(&JsonValue::Int(0)));
 
         lab.advance_to_ms(6_000).expect("advance past 5s key_ttl");
-        let (compacted, retained_keys, _, retained_fences) = lab.compact();
+        let (compacted, retained_keys, _, retained_fences) = lab.compact().expect("compact store");
         assert_eq!(
             compacted, 1,
             "only terminal Ready key k-batch-1 should compact"
@@ -2701,6 +2702,688 @@ mod agt02_g1_suite {
                 .unwrap()
                 .iter()
                 .any(|v| v.code == "SurvivingChildDescendants")
+        );
+    }
+
+    fn flip_hex_byte(hex: &str, idx: usize) -> String {
+        let mut bytes = hex.as_bytes().to_vec();
+        bytes[idx] = if bytes[idx] == b'0' { b'1' } else { b'0' };
+        String::from_utf8(bytes).expect("valid utf8 hex")
+    }
+
+    pub fn fos_p1_security_and_durability_regressions() {
+        let secret = "p1-regression-secret-key";
+        let session_a = "ses-p1-alpha";
+        let session_b = "ses-p1-beta";
+        let epoch = 1u64;
+        let mac_a = sign_session_mac(secret, SAMPLE_PRINCIPAL, session_a, epoch);
+        let mac_rev = sign_session_mac(secret, "warden/Reviewer", session_a, epoch);
+
+        // --- 1. fos-mo6zo: constant-time session_mac and approval_token checks ---
+        let mut lab = LabTransport::with_session_auth(session_a, epoch, secret);
+        lab.enable_approvals();
+        lab.add_valid_session(session_b);
+
+        let mac_first_flip = flip_hex_byte(&mac_a, 0);
+        let mac_last_flip = flip_hex_byte(&mac_a, mac_a.len() - 1);
+        let mac_short = mac_a[..mac_a.len() - 1].to_string();
+        for bad_mac in [&mac_first_flip, &mac_last_flip, &mac_short] {
+            let resp = lab
+                .call(&jobj(vec![
+                    ("surface", jstr("ipc")),
+                    ("method", jstr("list")),
+                    ("principal", jstr(SAMPLE_PRINCIPAL)),
+                    ("session", jstr(session_a)),
+                    ("epoch", jstr("1")),
+                    ("session_mac", jstr(bad_mac)),
+                    ("grants", JsonValue::Array(vec![])),
+                    ("args", jobj(vec![])),
+                ]))
+                .expect("call with bad mac");
+            assert_eq!(resp.get("ok"), Some(&JsonValue::Bool(false)));
+            assert_eq!(resp.get("exit_code"), Some(&JsonValue::Int(5)));
+            assert_eq!(
+                resp.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonValue::as_str),
+                Some("STALE_SESSION_OR_EPOCH")
+            );
+            validate_agent_envelope(&resp, &[]).expect("valid exit 5 envelope");
+        }
+
+        // Acquire a lease cleanly with valid MAC.
+        let acq = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("acquire")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![
+                        ("dir", jstr("workspace")),
+                        ("rel_path", jstr("src/p1-target")),
+                        ("ttl", jstr("5s")),
+                        ("reason", jstr("p1-check")),
+                        ("idempotency_key", jstr("k-p1-acq")),
+                    ]),
+                ),
+            ]))
+            .expect("acquire");
+        assert_eq!(acq.get("exit_code"), Some(&JsonValue::Int(0)));
+        let lease_id = acq
+            .get("data")
+            .and_then(|d| d.get("id"))
+            .and_then(JsonValue::as_str)
+            .expect("lease id")
+            .to_string();
+        let token = acq
+            .get("data")
+            .and_then(|d| d.get("token"))
+            .and_then(JsonValue::as_str)
+            .expect("lease token")
+            .to_string();
+
+        // Trigger R2 approval challenge for revoke.
+        let chg = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("revoke")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("lease(revoke)")])),
+                (
+                    "args",
+                    jobj(vec![
+                        ("lease", jstr(&lease_id)),
+                        ("expected_token", jstr(&token)),
+                        ("reason", jstr("p1-revoke")),
+                        ("idempotency_key", jstr("k-p1-rev")),
+                    ]),
+                ),
+            ]))
+            .expect("revoke challenge");
+        assert_eq!(chg.get("exit_code"), Some(&JsonValue::Int(91)));
+        let chg_id = chg
+            .get("meta")
+            .and_then(|m| m.get("challenge_id"))
+            .and_then(JsonValue::as_str)
+            .expect("challenge_id")
+            .to_string();
+
+        // --- 2. fos-phx3c: batch item cannot forge another principal, session, epoch, or grants ---
+        // Attack A: outer caller attempts to impersonate warden/Reviewer in batch without its MAC.
+        let forged_approver_batch = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("batch")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                (
+                    "grants",
+                    JsonValue::Array(vec![jstr("dir(lease)"), jstr("lease(revoke)")]),
+                ),
+                (
+                    "args",
+                    jobj(vec![(
+                        "operations",
+                        JsonValue::Array(vec![jobj(vec![
+                            ("method", jstr("approve_challenge")),
+                            ("principal", jstr("warden/Reviewer")),
+                            ("grants", JsonValue::Array(vec![jstr("warden(approve)")])),
+                            (
+                                "args",
+                                jobj(vec![
+                                    ("challenge_id", jstr(&chg_id)),
+                                    ("decision", jstr("approve")),
+                                ]),
+                            ),
+                        ])]),
+                    )]),
+                ),
+            ]))
+            .expect("forged approver batch");
+        assert_eq!(
+            forged_approver_batch.get("ok"),
+            Some(&JsonValue::Bool(false)),
+            "cross-principal approver batch item without own MAC MUST be refused"
+        );
+        assert_eq!(
+            forged_approver_batch.get("exit_code"),
+            Some(&JsonValue::Int(5))
+        );
+        validate_agent_envelope(&forged_approver_batch, &[]).expect("valid exit 5 batch envelope");
+
+        // Attack B: cross-principal with outer caller's MAC (wrong principal binding).
+        let wrong_mac_approver = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("batch")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![(
+                        "operations",
+                        JsonValue::Array(vec![jobj(vec![
+                            ("method", jstr("approve_challenge")),
+                            ("principal", jstr("warden/Reviewer")),
+                            ("session_mac", jstr(&mac_a)),
+                            ("grants", JsonValue::Array(vec![jstr("warden(approve)")])),
+                            (
+                                "args",
+                                jobj(vec![
+                                    ("challenge_id", jstr(&chg_id)),
+                                    ("decision", jstr("approve")),
+                                ]),
+                            ),
+                        ])]),
+                    )]),
+                ),
+            ]))
+            .expect("wrong-mac approver batch");
+        assert_eq!(
+            wrong_mac_approver.get("exit_code"),
+            Some(&JsonValue::Int(5))
+        );
+
+        // Attack C: cross-session item without its own session_mac.
+        let cross_session = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("batch")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![(
+                        "operations",
+                        JsonValue::Array(vec![jobj(vec![
+                            ("method", jstr("list")),
+                            ("session", jstr(session_b)),
+                            ("args", jobj(vec![])),
+                        ])]),
+                    )]),
+                ),
+            ]))
+            .expect("cross session batch");
+        assert_eq!(cross_session.get("exit_code"), Some(&JsonValue::Int(5)));
+
+        // Attack D: cross-epoch item without its own session_mac.
+        let cross_epoch = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("batch")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![(
+                        "operations",
+                        JsonValue::Array(vec![jobj(vec![
+                            ("method", jstr("list")),
+                            ("epoch", jstr("2")),
+                            ("args", jobj(vec![])),
+                        ])]),
+                    )]),
+                ),
+            ]))
+            .expect("cross epoch batch");
+        assert_eq!(cross_epoch.get("exit_code"), Some(&JsonValue::Int(5)));
+
+        // Attack E: same-principal grant escalation inside batch.
+        let escalated_grants = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("batch")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![(
+                        "operations",
+                        JsonValue::Array(vec![jobj(vec![
+                            ("method", jstr("compact")),
+                            ("grants", JsonValue::Array(vec![jstr("lease(admin)")])),
+                            ("args", jobj(vec![])),
+                        ])]),
+                    )]),
+                ),
+            ]))
+            .expect("escalated grants batch");
+        assert_eq!(escalated_grants.get("exit_code"), Some(&JsonValue::Int(5)));
+
+        // Attack F: surface spoofing (cli caller attempting ipc sub-item).
+        let spoofed_surface = lab
+            .call(&jobj(vec![
+                ("surface", jstr("cli")),
+                ("method", jstr("batch")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![(
+                        "operations",
+                        JsonValue::Array(vec![jobj(vec![
+                            ("surface", jstr("ipc")),
+                            ("method", jstr("list")),
+                            ("args", jobj(vec![])),
+                        ])]),
+                    )]),
+                ),
+            ]))
+            .expect("spoofed surface batch");
+        assert_eq!(spoofed_surface.get("exit_code"), Some(&JsonValue::Int(5)));
+
+        // Positive control A: same-identity authenticated batch succeeds without item MAC.
+        let same_id_batch = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("batch")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![(
+                        "operations",
+                        JsonValue::Array(vec![jobj(vec![
+                            ("method", jstr("list")),
+                            ("args", jobj(vec![])),
+                        ])]),
+                    )]),
+                ),
+            ]))
+            .expect("same-identity batch");
+        assert_eq!(same_id_batch.get("exit_code"), Some(&JsonValue::Int(0)));
+
+        // Positive control B: cross-principal batch item WITH its own valid session_mac succeeds!
+        let cosigned_batch = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("batch")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![(
+                        "operations",
+                        JsonValue::Array(vec![jobj(vec![
+                            ("method", jstr("approve_challenge")),
+                            ("principal", jstr("warden/Reviewer")),
+                            ("session", jstr(session_a)),
+                            ("epoch", jstr("1")),
+                            ("session_mac", jstr(&mac_rev)),
+                            ("grants", JsonValue::Array(vec![jstr("warden(approve)")])),
+                            (
+                                "args",
+                                jobj(vec![
+                                    ("challenge_id", jstr(&chg_id)),
+                                    ("decision", jstr("approve")),
+                                ]),
+                            ),
+                        ])]),
+                    )]),
+                ),
+            ]))
+            .expect("co-signed approver batch");
+        assert_eq!(
+            cosigned_batch.get("exit_code"),
+            Some(&JsonValue::Int(0)),
+            "cross-principal batch item carrying its own valid MAC must succeed"
+        );
+        let atok = cosigned_batch
+            .get("data")
+            .and_then(|d| d.get("results"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|r| r.get("data"))
+            .and_then(|d| d.get("approval_token"))
+            .and_then(JsonValue::as_str)
+            .expect("approval_token from co-signed batch")
+            .to_string();
+
+        // fos-mo6zo part 2: approval_token differing only in last byte (or first/length) is refused.
+        let atok_first_flip = flip_hex_byte(&atok, 0);
+        let atok_last_flip = flip_hex_byte(&atok, atok.len() - 1);
+        let atok_short = atok[..atok.len() - 1].to_string();
+        for bad_tok in [&atok_first_flip, &atok_last_flip, &atok_short] {
+            let resp = lab
+                .call(&jobj(vec![
+                    ("surface", jstr("ipc")),
+                    ("method", jstr("revoke")),
+                    ("principal", jstr(SAMPLE_PRINCIPAL)),
+                    ("session", jstr(session_a)),
+                    ("epoch", jstr("1")),
+                    ("session_mac", jstr(&mac_a)),
+                    ("grants", JsonValue::Array(vec![jstr("lease(revoke)")])),
+                    (
+                        "args",
+                        jobj(vec![
+                            ("lease", jstr(&lease_id)),
+                            ("expected_token", jstr(&token)),
+                            ("reason", jstr("p1-revoke")),
+                            ("idempotency_key", jstr("k-p1-rev-bad")),
+                            ("approval_id", jstr(&chg_id)),
+                            ("approval_token", jstr(bad_tok)),
+                        ]),
+                    ),
+                ]))
+                .expect("revoke with bad approval token");
+            assert_eq!(resp.get("ok"), Some(&JsonValue::Bool(false)));
+            assert_eq!(resp.get("exit_code"), Some(&JsonValue::Int(5)));
+            assert_eq!(
+                resp.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonValue::as_str),
+                Some("APPROVAL_INVALID")
+            );
+        }
+        assert_eq!(
+            lab.revoke_dispatches(),
+            0,
+            "bad approval tokens must never dispatch revoke"
+        );
+
+        // --- 3. fos-b35gh: failed persist_store() returns typed error and rolls back state ---
+        let dir = unique_dir("p1-persist-fail");
+        let blocker = dir.join("blocker_file");
+        fs::write(&blocker, b"not-a-directory").expect("write blocker file");
+        // Regular file as parent directory fails with ENOTDIR/EEXIST even when running as root.
+        let unwritable_store = blocker.join("store.json");
+        let good_store = dir.join("good_store.json");
+
+        // 3a. LabTransport mutations against unwritable store fail closed and roll back.
+        lab.set_store_path(Some(unwritable_store.clone()));
+
+        // Acquire fails closed with exit 16 and leaves effect_dispatches unchanged.
+        let dispatches_before = lab.effect_dispatches();
+        let acq_fail = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("acquire")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![
+                        ("dir", jstr("workspace")),
+                        ("rel_path", jstr("src/unwritable-acq")),
+                        ("ttl", jstr("5s")),
+                        ("reason", jstr("must-fail")),
+                        ("idempotency_key", jstr("k-unwritable-acq")),
+                    ]),
+                ),
+            ]))
+            .expect("unwritable acquire");
+        assert_eq!(acq_fail.get("ok"), Some(&JsonValue::Bool(false)));
+        assert_eq!(acq_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+        assert_eq!(
+            acq_fail
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("PERSIST_STORE_FAILED")
+        );
+        assert_eq!(
+            acq_fail
+                .get("error")
+                .and_then(|e| e.get("wrote"))
+                .and_then(JsonValue::as_str),
+            Some("none")
+        );
+        validate_agent_envelope(&acq_fail, &[]).expect("valid exit 16 envelope");
+        assert_eq!(
+            lab.effect_dispatches(),
+            dispatches_before,
+            "failed acquire save must roll back effect_dispatches"
+        );
+
+        // Revoke commit with valid approval_token fails closed and leaves lease unfenced + approval unconsumed.
+        let rev_fail = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("revoke")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("lease(revoke)")])),
+                (
+                    "args",
+                    jobj(vec![
+                        ("lease", jstr(&lease_id)),
+                        ("expected_token", jstr(&token)),
+                        ("reason", jstr("p1-revoke")),
+                        ("idempotency_key", jstr("k-p1-rev")),
+                        ("approval_id", jstr(&chg_id)),
+                        ("approval_token", jstr(&atok)),
+                    ]),
+                ),
+            ]))
+            .expect("unwritable revoke");
+        assert_eq!(rev_fail.get("ok"), Some(&JsonValue::Bool(false)));
+        assert_eq!(rev_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+        assert_eq!(lab.revoke_dispatches(), 0, "failed revoke must roll back");
+
+        // Compact, advance_epoch, and advance_to_ms (on lease expiry) all fail closed and roll back.
+        let compact_fail = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("compact")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("lease(admin)")])),
+                ("args", jobj(vec![])),
+            ]))
+            .expect("unwritable compact");
+        assert_eq!(compact_fail.get("ok"), Some(&JsonValue::Bool(false)));
+        assert_eq!(compact_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+        assert!(
+            lab.compact().is_err(),
+            "LabTransport::compact must fail closed"
+        );
+        assert!(
+            lab.advance_epoch(2).is_err(),
+            "advance_epoch must fail closed when store cannot persist"
+        );
+        assert!(
+            lab.advance_to_ms(10_000).is_err(),
+            "advance_to_ms expiring lease must fail closed when store cannot persist"
+        );
+
+        // Switch to writable store: the previously rolled-back approval and lease still commit cleanly!
+        lab.set_store_path(Some(good_store.clone()));
+        let rev_ok = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("revoke")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("lease(revoke)")])),
+                (
+                    "args",
+                    jobj(vec![
+                        ("lease", jstr(&lease_id)),
+                        ("expected_token", jstr(&token)),
+                        ("reason", jstr("p1-revoke")),
+                        ("idempotency_key", jstr("k-p1-rev")),
+                        ("approval_id", jstr(&chg_id)),
+                        ("approval_token", jstr(&atok)),
+                    ]),
+                ),
+            ]))
+            .expect("revoke after store restored");
+        assert_eq!(
+            rev_ok.get("exit_code"),
+            Some(&JsonValue::Int(0)),
+            "rolled-back approval and lease must still succeed once store is writable"
+        );
+
+        // Now break store again and verify complete_sync fails closed!
+        lab.set_store_path(Some(unwritable_store));
+        let mac_mount = sign_session_mac(secret, "mount-daemon", session_a, epoch);
+        let sync_fail = lab
+            .call(&jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("complete_sync")),
+                ("principal", jstr("mount-daemon")),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_mount)),
+                ("grants", JsonValue::Array(vec![])),
+                (
+                    "args",
+                    jobj(vec![
+                        ("lease", jstr(&lease_id)),
+                        ("failed", JsonValue::Bool(false)),
+                    ]),
+                ),
+            ]))
+            .expect("unwritable complete_sync");
+        assert_eq!(sync_fail.get("ok"), Some(&JsonValue::Bool(false)));
+        assert_eq!(sync_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+
+        // 3b. Real Unix-socket hosted server: turning store_path into a directory after start
+        // makes rename() fail with EISDIR (even as root); live acquire MUST return exit 16 and roll back.
+        let srv_sock = dir.join("p1-srv.sock");
+        let srv_store = dir.join("srv_store.json");
+        let cfg = SampleServerConfig {
+            cli_only: false,
+            store_path: Some(srv_store.clone()),
+            counter_path: None,
+            require_r2_approval: false,
+            require_session_auth: true,
+            session: Some(session_a.into()),
+            extra_sessions: vec![],
+            epoch: Some(epoch),
+            session_secret: Some(secret.into()),
+            clock_ms: Some(1_000),
+            concurrent: false,
+        };
+        let (_guard, _) = start_lease_sample_configured(&srv_sock, cfg).expect("start p1 server");
+
+        let ok_first = send_raw_unix(
+            &srv_sock,
+            &jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("acquire")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![
+                        ("dir", jstr("workspace")),
+                        ("rel_path", jstr("src/srv-ok")),
+                        ("ttl", jstr("5s")),
+                        ("reason", jstr("ok-before-fault")),
+                        ("idempotency_key", jstr("k-srv-ok")),
+                    ]),
+                ),
+            ]),
+        )
+        .expect("initial hosted acquire");
+        assert_eq!(ok_first.get("exit_code"), Some(&JsonValue::Int(0)));
+
+        // Replace temp store file with a directory so atomic rename fails with EISDIR.
+        fs::remove_file(&srv_store).expect("remove temp store file in /tmp");
+        fs::create_dir(&srv_store).expect("replace temp store with directory");
+
+        let srv_fail = send_raw_unix(
+            &srv_sock,
+            &jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("acquire")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                (
+                    "args",
+                    jobj(vec![
+                        ("dir", jstr("workspace")),
+                        ("rel_path", jstr("src/srv-must-fail")),
+                        ("ttl", jstr("5s")),
+                        ("reason", jstr("unwritable")),
+                        ("idempotency_key", jstr("k-srv-fail")),
+                    ]),
+                ),
+            ]),
+        )
+        .expect("hosted acquire against unwritable store");
+        assert_eq!(srv_fail.get("ok"), Some(&JsonValue::Bool(false)));
+        assert_eq!(srv_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+        assert_eq!(
+            srv_fail
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("PERSIST_STORE_FAILED")
+        );
+        validate_agent_envelope(&srv_fail, &[]).expect("valid hosted exit 16 envelope");
+
+        // Confirm in-memory state was rolled back: only src/srv-ok exists.
+        let listed = send_raw_unix(
+            &srv_sock,
+            &jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("list")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![])),
+                ("args", jobj(vec![])),
+            ]),
+        )
+        .expect("hosted list after rollback");
+        assert_eq!(listed.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(
+            listed
+                .get("data")
+                .and_then(|d| d.get("items"))
+                .and_then(JsonValue::as_array)
+                .map(<[_]>::len),
+            Some(1),
+            "rolled-back acquire must not appear in live hosted lease table"
         );
     }
 }

@@ -339,7 +339,7 @@ fn fos_j48qh_d2_precedence_batches_deadlines_and_compaction() {
     assert_eq!(sync_ok.get("exit_code"), Some(&JsonValue::Int(0)));
 
     lab.advance_to_ms(6_000).expect("advance past 5s key_ttl");
-    let (compacted, retained_keys, _, retained_fences) = lab.compact();
+    let (compacted, retained_keys, _, retained_fences) = lab.compact().expect("compact store");
     assert_eq!(
         compacted, 1,
         "only terminal Ready key k-batch-1 should compact"
