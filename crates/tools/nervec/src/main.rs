@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -797,7 +797,7 @@ fn cmd_fos(args: &[String]) -> ExitCode {
     let source = lease_src
         .as_deref()
         .unwrap_or(include_str!("../../../../nerve/lease.nerve"));
-    let mut rt = match FosRuntime::from_lease_nerve(source, narrow, false) {
+    let mut rt = match FosRuntime::from_nerve(source, narrow) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("fos runtime init failed: {e}");
@@ -1696,11 +1696,1165 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
     emit_env(0, env)
 }
 
+fn run_nervec_fos_cmd(nervec_bin: &PathBuf, args: &[&str]) -> Result<(u8, String, String), String> {
+    let out = Command::new(nervec_bin)
+        .arg("fos")
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to spawn nervec fos: {e}"))?;
+    let code = out
+        .status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(16);
+    Ok((
+        code,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn send_plane_rpc(sock: &PathBuf, req: &JsonValue) -> Result<JsonValue, String> {
+    let mut stream =
+        UnixStream::connect(sock).map_err(|e| format!("connect {} failed: {e}", sock.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut wire = req.to_canonical_string();
+    wire.push('\n');
+    stream
+        .write_all(wire.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write nerve.sock failed: {e}"))?;
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("read nerve.sock failed: {e}"))?;
+    if n == 0 {
+        return Err("nerve.sock closed without reply".into());
+    }
+    parse_json(line.trim()).map_err(|e| format!("malformed nerve.sock reply: {e:?}"))
+}
+
+fn run_fos_workspace_self_test(
+    hosted_plane_override: Option<PathBuf>,
+    with_agt03: bool,
+) -> Result<JsonValue, String> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let nervec_bin =
+        env::current_exe().map_err(|e| format!("failed to locate nervec executable: {e}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_root = env::temp_dir().join(format!(
+        "fos-nervec-workspace-self-test-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&tmp_root).map_err(|e| format!("mkdir tmp failed: {e}"))?;
+
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanupDir(tmp_root.clone());
+
+    // -------------------------------------------------------------------------
+    // Suite A: Arbitrary custom `.nerve` schema + live v3 -> v4 evolution
+    // (proves zero hardcoded per-service dispatch in `nervec fos`)
+    // -------------------------------------------------------------------------
+    let custom_nerve_v3 = r#"interface fos.telemetry@3;
+
+record SnapshotReport {
+  target: RelPath,
+  depth: u32,
+  verbose: bool,
+  samples: u64,
+}
+
+record ResetReceipt {
+  target: RelPath,
+  cleared: u64,
+}
+
+error Denied: policy {
+  reason: Text,
+}
+
+service Telemetry {
+  method snapshot(target: RelPath, depth: u32, verbose: bool = false) -> SnapshotReport {
+    effect R0;
+    tier core;
+  }
+
+  method reset(target: RelPath, reason: Text) -> ResetReceipt {
+    effect R2;
+    requires target: dir(write);
+    idempotency key;
+    dry_run;
+    errors Denied;
+    tier core;
+  }
+}
+"#;
+    let custom_nerve_v4 = r#"interface fos.telemetry@4;
+
+record SnapshotReport {
+  target: RelPath,
+  depth: u32,
+  verbose: bool,
+  label: Text,
+  samples: u64,
+}
+
+service Telemetry {
+  method capture_metrics(target: RelPath, depth: u32, verbose: bool = false, label: Text) -> SnapshotReport {
+    effect R0;
+    tier core;
+  }
+}
+"#;
+    let custom_nerve_path = tmp_root.join("telemetry.nerve");
+    fs::write(&custom_nerve_path, custom_nerve_v3)
+        .map_err(|e| format!("write telemetry v3 failed: {e}"))?;
+    let custom_nerve_str = custom_nerve_path.to_string_lossy().into_owned();
+
+    // A1: Capabilities discovery & narrow-clearance R2 concealment
+    let (rc, out, err) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &custom_nerve_str,
+            "capabilities",
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite A capabilities failed rc={rc}: {err} {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Simulated"), None)?;
+    let cap_json = parse_json(out.trim()).map_err(|e| format!("parse cap json: {e:?}"))?;
+    let cmds = cap_json
+        .get("data")
+        .and_then(|d| d.get("commands"))
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "capabilities missing data.commands".to_string())?;
+    if cmds.len() != 4 {
+        return Err(format!(
+            "Suite A expected 4 commands (2 discovery + 2 telemetry), got {}",
+            cmds.len()
+        ));
+    }
+
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &custom_nerve_str,
+            "--narrow-clearance",
+            "capabilities",
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 || out.contains("telemetry reset") {
+        return Err(format!(
+            "Suite A narrow-clearance leaked R2 command: rc={rc} out={out}"
+        ));
+    }
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &custom_nerve_str,
+            "--narrow-clearance",
+            "telemetry",
+            "reset",
+            "--target",
+            "src/net",
+            "--reason",
+            "audit",
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 2 || out.contains("telemetry reset") {
+        return Err(format!(
+            "Suite A narrow-clearance hidden reset leaked or wrong exit: rc={rc} out={out}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Simulated"), None)?;
+
+    // A2: Schema-driven negative controls before transport
+    let neg_cases: &[(&str, &[&str], u8)] = &[
+        (
+            "missing_required_param",
+            &[
+                "--nerve",
+                &custom_nerve_str,
+                "telemetry",
+                "snapshot",
+                "--depth",
+                "2",
+                "--format",
+                "json",
+            ],
+            2,
+        ),
+        (
+            "non_canonical_leading_zero_u32",
+            &[
+                "--nerve",
+                &custom_nerve_str,
+                "telemetry",
+                "snapshot",
+                "--target",
+                "src/net",
+                "--depth",
+                "01",
+                "--format",
+                "json",
+            ],
+            2,
+        ),
+        (
+            "forbidden_force_flag",
+            &[
+                "--nerve",
+                &custom_nerve_str,
+                "telemetry",
+                "snapshot",
+                "--target",
+                "src/net",
+                "--depth",
+                "2",
+                "--force",
+                "--format",
+                "json",
+            ],
+            2,
+        ),
+        (
+            "dry_run_on_non_dry_run_method",
+            &[
+                "--nerve",
+                &custom_nerve_str,
+                "telemetry",
+                "snapshot",
+                "--target",
+                "src/net",
+                "--depth",
+                "2",
+                "--dry-run",
+                "--format",
+                "json",
+            ],
+            2,
+        ),
+        (
+            "missing_socket_fail_closed",
+            &[
+                "--nerve",
+                &custom_nerve_str,
+                "telemetry",
+                "snapshot",
+                "--target",
+                "src/net",
+                "--depth",
+                "2",
+                "--format",
+                "json",
+            ],
+            15,
+        ),
+    ];
+    for (name, argv, expected_rc) in neg_cases {
+        let (rc, out, _) = run_nervec_fos_cmd(&nervec_bin, argv)?;
+        if rc != *expected_rc {
+            return Err(format!(
+                "Suite A negative control `{name}` expected exit {expected_rc}, got {rc}: {out}"
+            ));
+        }
+        verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Simulated"), None)?;
+    }
+
+    // A3: Independent Unix-socket peer receiving dynamic frames + drop-on-live-mutation control
+    let mock_sock = tmp_root.join("telemetry.sock");
+    let listener =
+        UnixListener::bind(&mock_sock).map_err(|e| format!("bind telemetry.sock failed: {e}"))?;
+    let _ = listener.set_nonblocking(true);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let observed_frames: Arc<Mutex<Vec<JsonValue>>> = Arc::new(Mutex::new(Vec::new()));
+    let drop_next_reset = Arc::new(AtomicBool::new(false));
+    let srv_stop = Arc::clone(&stop_flag);
+    let srv_frames = Arc::clone(&observed_frames);
+    let srv_drop = Arc::clone(&drop_next_reset);
+    let handled = Arc::new(AtomicUsize::new(0));
+    let srv_handled = Arc::clone(&handled);
+    let srv_thread = std::thread::spawn(move || {
+        while !srv_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let Ok(cloned) = stream.try_clone() else {
+                        continue;
+                    };
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(cloned);
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let Ok(req) = parse_json(line.trim()) else {
+                        continue;
+                    };
+                    if let Ok(mut guard) = srv_frames.lock() {
+                        guard.push(req.clone());
+                    }
+                    srv_handled.fetch_add(1, Ordering::SeqCst);
+                    let req_id = req
+                        .get("request_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("req");
+                    let method = req.get("method").and_then(JsonValue::as_str).unwrap_or("");
+                    let args = req.get("args").cloned().unwrap_or(JsonValue::Null);
+                    let is_dry = args
+                        .get("dry_run")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    if method == "telemetry.reset" && !is_dry && srv_drop.load(Ordering::SeqCst) {
+                        // Intentionally drop socket after receiving live R2 mutation!
+                        drop(stream);
+                        continue;
+                    }
+                    let reply = jobj(vec![
+                        ("ok", JsonValue::Bool(true)),
+                        (
+                            "data",
+                            jobj(vec![
+                                ("echo_method", jstr(method)),
+                                ("echo_args", args),
+                                ("witness_seq", JsonValue::Int(42)),
+                            ]),
+                        ),
+                        ("meta", jobj(vec![("request_id", jstr(req_id))])),
+                    ]);
+                    let mut wire = reply.to_canonical_string();
+                    wire.push('\n');
+                    let _ = stream.write_all(wire.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mock_sock_str = mock_sock.to_string_lossy().into_owned();
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &custom_nerve_str,
+            "telemetry",
+            "snapshot",
+            "--target",
+            "src/net",
+            "--depth",
+            "2",
+            "--verbose",
+            "--socket",
+            &mock_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+        return Err(format!(
+            "Suite A telemetry snapshot live failed rc={rc}: {out}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+    let snap_json = parse_json(out.trim()).map_err(|e| format!("parse snap: {e:?}"))?;
+    if snap_json
+        .get("data")
+        .and_then(|d| d.get("echo_method"))
+        .and_then(JsonValue::as_str)
+        != Some("telemetry.snapshot")
+        || snap_json
+            .get("data")
+            .and_then(|d| d.get("echo_args"))
+            .and_then(|a| a.get("depth"))
+            .and_then(JsonValue::as_i64)
+            != Some(2)
+        || snap_json
+            .get("data")
+            .and_then(|d| d.get("echo_args"))
+            .and_then(|a| a.get("verbose"))
+            .and_then(JsonValue::as_bool)
+            != Some(true)
+    {
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+        return Err(format!("Suite A telemetry snapshot wire mismatch: {out}"));
+    }
+
+    // Dry-run R2 reset in TOON format
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &custom_nerve_str,
+            "telemetry",
+            "reset",
+            "--target",
+            "src/net",
+            "--reason",
+            "maintenance",
+            "--idempotency-key",
+            "k-reset-1",
+            "--dry-run",
+            "--socket",
+            &mock_sock_str,
+            "--format",
+            "toon",
+        ],
+    )?;
+    if rc != 0 {
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+        return Err(format!(
+            "Suite A telemetry reset dry-run TOON failed rc={rc}: {out}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Toon, rc, &out, Some("Hosted"), None)?;
+
+    // Fault control: live R2 reset with mid-flight peer disconnect MUST return exit 11 OUTCOME_UNKNOWN
+    drop_next_reset.store(true, Ordering::SeqCst);
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &custom_nerve_str,
+            "telemetry",
+            "reset",
+            "--target",
+            "src/net",
+            "--reason",
+            "live-fault",
+            "--idempotency-key",
+            "k-reset-drop",
+            "--socket",
+            &mock_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 11 {
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+        return Err(format!(
+            "Suite A dropped live mutation expected exit 11, got {rc}: {out}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Simulated"), None)?;
+
+    // A4: Live schema evolution v3 -> v4 WITHOUT recompiling or modifying `nervec`!
+    fs::write(&custom_nerve_path, custom_nerve_v4)
+        .map_err(|e| format!("write telemetry v4 failed: {e}"))?;
+    let (rc_old, _, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &custom_nerve_str,
+            "telemetry",
+            "snapshot",
+            "--target",
+            "src/net",
+            "--depth",
+            "3",
+            "--socket",
+            &mock_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc_old != 2 {
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+        return Err(format!(
+            "Suite A v4 evolution: removed v3 method should exit 2, got {rc_old}"
+        ));
+    }
+    let (rc_new, out_new, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &custom_nerve_str,
+            "telemetry",
+            "capture-metrics",
+            "--target",
+            "src/net",
+            "--depth",
+            "3",
+            "--verbose",
+            "--label",
+            "canary",
+            "--socket",
+            &mock_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = srv_thread.join();
+    let observed_count = observed_frames.lock().map(|g| g.len()).unwrap_or(0);
+    if observed_count != 4 {
+        return Err(format!(
+            "Suite A expected exactly 4 observed socket frames (negative controls must send 0), got {observed_count}"
+        ));
+    }
+    if rc_new != 0 {
+        return Err(format!(
+            "Suite A v4 capture-metrics failed rc={rc_new}: {out_new}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc_new, &out_new, Some("Hosted"), None)?;
+    let v4_json = parse_json(out_new.trim()).map_err(|e| format!("parse v4: {e:?}"))?;
+    if v4_json
+        .get("meta")
+        .and_then(|m| m.get("schema"))
+        .and_then(JsonValue::as_str)
+        != Some("fos.telemetry.capture_metrics.v4")
+        || v4_json
+            .get("data")
+            .and_then(|d| d.get("echo_args"))
+            .and_then(|a| a.get("label"))
+            .and_then(JsonValue::as_str)
+            != Some("canary")
+    {
+        return Err(format!("Suite A v4 response mismatch: {out_new}"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Suite B: Real Cross-Binary `nervec fos --nerve nerve/workspace.nerve`
+    //          <-> Live `hosted-plane workspace-serve` over `nerve.sock`
+    // -------------------------------------------------------------------------
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .map_err(|e| format!("resolve repo root failed: {e}"))?;
+    let ws_nerve_path = repo_root.join("nerve/workspace.nerve");
+    let ws_nerve_str = ws_nerve_path.to_string_lossy().into_owned();
+
+    let hosted_plane_bin = if let Some(bin) = hosted_plane_override {
+        bin
+    } else {
+        let plane_target = tmp_root.join("plane-target");
+        let build_status = Command::new("cargo")
+            .args([
+                "build",
+                "-j",
+                "1",
+                "--manifest-path",
+                repo_root
+                    .join("crates/services/hosted-plane/Cargo.toml")
+                    .to_string_lossy()
+                    .as_ref(),
+                "--bin",
+                "hosted-plane",
+                "--target-dir",
+                plane_target.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .map_err(|e| format!("failed to build hosted-plane: {e}"))?;
+        if !build_status.success() {
+            return Err(format!(
+                "building hosted-plane failed with status {build_status}"
+            ));
+        }
+        plane_target.join("debug/hosted-plane")
+    };
+
+    let prof_dir = tmp_root.join("profile");
+    let ws_dir = tmp_root.join("workspace");
+    fs::create_dir_all(&prof_dir).map_err(|e| format!("mkdir profile: {e}"))?;
+    fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir workspace: {e}"))?;
+    fs::write(ws_dir.join("seed.txt"), b"initial-seed\n")
+        .map_err(|e| format!("write seed.txt: {e}"))?;
+
+    let init_out = Command::new(&hosted_plane_bin)
+        .args([
+            "workspace-init",
+            "--profile",
+            prof_dir.to_string_lossy().as_ref(),
+            "--workspace",
+            ws_dir.to_string_lossy().as_ref(),
+            "--budget",
+            "1000",
+            "--cleanup-reserve",
+            "100",
+            "--final-turn-reserve",
+            "100",
+        ])
+        .output()
+        .map_err(|e| format!("spawn hosted-plane workspace-init failed: {e}"))?;
+    if !init_out.status.success() {
+        return Err(format!(
+            "hosted-plane workspace-init failed: {}",
+            String::from_utf8_lossy(&init_out.stdout)
+        ));
+    }
+
+    let mut serve_child = Command::new(&hosted_plane_bin)
+        .args([
+            "workspace-serve",
+            "--profile",
+            prof_dir.to_string_lossy().as_ref(),
+            "--workspace",
+            ws_dir.to_string_lossy().as_ref(),
+            "--timeout-secs",
+            "60",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn hosted-plane workspace-serve failed: {e}"))?;
+
+    struct KillChild(std::process::Child);
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let stdout_pipe = serve_child
+        .stdout
+        .take()
+        .ok_or_else(|| "hosted-plane stdout missing".to_string())?;
+    let _serve_guard = KillChild(serve_child);
+    let mut ready_line = String::new();
+    let mut ready_reader = BufReader::new(stdout_pipe);
+    let ready_n = ready_reader
+        .read_line(&mut ready_line)
+        .map_err(|e| format!("read workspace.serve.ready failed: {e}"))?;
+    if ready_n == 0 {
+        return Err("hosted-plane exited before printing workspace.serve.ready".into());
+    }
+    let ready_json =
+        parse_json(ready_line.trim()).map_err(|e| format!("parse ready json: {e:?}"))?;
+    if ready_json.get("event").and_then(JsonValue::as_str) != Some("workspace.serve.ready") {
+        return Err(format!("unexpected readiness line: {ready_line}"));
+    }
+    let nerve_sock_str = ready_json
+        .get("nerve_sock")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "workspace.serve.ready missing nerve_sock".to_string())?
+        .to_string();
+    let nerve_sock = PathBuf::from(&nerve_sock_str);
+
+    // B1: Full & narrow-clearance discovery of `nerve/workspace.nerve`
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &["--nerve", &ws_nerve_str, "capabilities", "--format", "json"],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite B capabilities failed rc={rc}: {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Simulated"), None)?;
+    let ws_cap = parse_json(out.trim()).map_err(|e| format!("parse ws cap: {e:?}"))?;
+    let ws_cmds = ws_cap
+        .get("data")
+        .and_then(|d| d.get("commands"))
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "Suite B capabilities missing commands".to_string())?;
+    if ws_cmds.len() != 41 {
+        return Err(format!(
+            "Suite B expected 41 commands (2 discovery + 39 fos.workspace@2), got {}",
+            ws_cmds.len()
+        ));
+    }
+
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "--narrow-clearance",
+            "capabilities",
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 || out.contains("workspace undo") || out.contains("workspace discard") {
+        return Err(format!(
+            "Suite B narrow-clearance leaked R2/R3 commands: rc={rc}"
+        ));
+    }
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "robot-docs",
+            "guide",
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite B robot-docs guide failed rc={rc}: {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Simulated"), None)?;
+
+    // B2: Missing socket fails closed (exit 15)
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "situation",
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 15 {
+        return Err(format!(
+            "Suite B missing socket expected exit 15, got {rc}: {out}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Simulated"), None)?;
+
+    // B3: Live `workspace situation` in JSON, TOON, and Human!
+    for (fmt_name, fmt_enum) in [
+        ("json", OutputFormat::Json),
+        ("toon", OutputFormat::Toon),
+        ("human", OutputFormat::Human),
+    ] {
+        let (rc, out, _) = run_nervec_fos_cmd(
+            &nervec_bin,
+            &[
+                "--nerve",
+                &ws_nerve_str,
+                "workspace",
+                "situation",
+                "--plane-socket",
+                &nerve_sock_str,
+                "--format",
+                fmt_name,
+            ],
+        )?;
+        if rc != 0 {
+            return Err(format!(
+                "Suite B workspace situation ({fmt_name}) failed rc={rc}: {out}"
+            ));
+        }
+        verify_cli_stream_with_options(
+            fmt_enum,
+            rc,
+            &out,
+            if matches!(fmt_enum, OutputFormat::Human) {
+                None
+            } else {
+                Some("Hosted")
+            },
+            None,
+        )?;
+    }
+
+    // B4: Live `workspace atlas`, `workspace doctor`, `workspace confinement`
+    for sub in ["atlas", "doctor", "confinement"] {
+        let (rc, out, _) = run_nervec_fos_cmd(
+            &nervec_bin,
+            &[
+                "--nerve",
+                &ws_nerve_str,
+                "workspace",
+                sub,
+                "--plane-socket",
+                &nerve_sock_str,
+                "--format",
+                "json",
+            ],
+        )?;
+        if rc != 0 {
+            return Err(format!("Suite B workspace {sub} failed rc={rc}: {out}"));
+        }
+        verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+    }
+
+    // B5: Live `workspace carve-budget`
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "carve-budget",
+            "--agent",
+            "agent/BlueLake",
+            "--amount",
+            "20",
+            "--cleanup-reserve",
+            "2",
+            "--final-turn-reserve",
+            "1",
+            "--plane-socket",
+            &nerve_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite B carve-budget failed rc={rc}: {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+
+    // B6: Fail-closed unleased `workspace edit` -> exit 5, file MUST NOT exist on disk!
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "edit",
+            "--principal",
+            "agent/BlueLake",
+            "--path",
+            "demo.txt",
+            "--content",
+            "blocked-without-lease",
+            "--cost",
+            "2",
+            "--idempotency-key",
+            "k-nolease-1",
+            "--plane-socket",
+            &nerve_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 5 || ws_dir.join("demo.txt").exists() {
+        return Err(format!(
+            "Suite B unleased edit expected exit 5 and absent file, got rc={rc}: {out}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+
+    // B7: Acquire lease over `nerve.sock`, execute real leased `workspace edit`, verify disk bytes,
+    //     reconcile with `workspace edit-status`, then roll back via `workspace undo`!
+    let lease_resp = send_plane_rpc(
+        &nerve_sock,
+        &jobj(vec![
+            ("request_id", jstr("self-test-lease-1")),
+            ("surface", jstr("fos")),
+            ("principal", jstr("agent/BlueLake")),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("op_id", jstr("op-self-test-lease-1")),
+            ("method", jstr("workspace.lease.acquire")),
+            (
+                "args",
+                jobj(vec![
+                    ("path", jstr("demo.txt")),
+                    ("reason", jstr("nervec-fos-self-test")),
+                ]),
+            ),
+        ]),
+    )?;
+    if lease_resp.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+        return Err(format!(
+            "Suite B workspace.lease.acquire failed: {}",
+            lease_resp.to_canonical_string()
+        ));
+    }
+
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "edit",
+            "--principal",
+            "agent/BlueLake",
+            "--path",
+            "demo.txt",
+            "--content",
+            "written-via-nervec-fos",
+            "--cost",
+            "2",
+            "--idempotency-key",
+            "k-live-edit-1",
+            "--plane-socket",
+            &nerve_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite B leased edit failed rc={rc}: {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+    let disk_content = fs::read_to_string(ws_dir.join("demo.txt"))
+        .map_err(|e| format!("demo.txt not written on disk: {e}"))?;
+    if disk_content != "written-via-nervec-fos" {
+        return Err(format!(
+            "Suite B demo.txt content mismatch: {disk_content:?}"
+        ));
+    }
+
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "edit-status",
+            "--principal",
+            "agent/BlueLake",
+            "--idempotency-key",
+            "k-live-edit-1",
+            "--plane-socket",
+            &nerve_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite B edit-status failed rc={rc}: {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "undo",
+            "--principal",
+            "agent/BlueLake",
+            "--plane-socket",
+            &nerve_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 || ws_dir.join("demo.txt").exists() {
+        return Err(format!(
+            "Suite B workspace undo failed or left demo.txt: rc={rc} out={out}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+
+    // B8: Live Fork -> Fork-Edit -> Compare -> Discard workflow!
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "fork",
+            "--principal",
+            "agent/BlueLake",
+            "--branch",
+            "exp-nervec",
+            "--plane-socket",
+            &nerve_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite B workspace fork failed rc={rc}: {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "fork-edit",
+            "--principal",
+            "agent/BlueLake",
+            "--branch",
+            "exp-nervec",
+            "--path",
+            "seed.txt",
+            "--content",
+            "branch-experiment\n",
+            "--cost",
+            "1",
+            "--plane-socket",
+            &nerve_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite B workspace fork-edit failed rc={rc}: {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "compare",
+            "--plane-socket",
+            &nerve_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite B workspace compare failed rc={rc}: {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &ws_nerve_str,
+            "workspace",
+            "discard",
+            "--principal",
+            "agent/BlueLake",
+            "--branch",
+            "exp-nervec",
+            "--plane-socket",
+            &nerve_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 0 {
+        return Err(format!("Suite B workspace discard failed rc={rc}: {out}"));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+
+    let agt03_passed = if with_agt03 {
+        let agt03_out = Command::new("python3")
+            .args([
+                "-IB",
+                repo_root
+                    .join("scripts/test_agt03_e2e.py")
+                    .to_string_lossy()
+                    .as_ref(),
+                "--bin",
+                nervec_bin.to_string_lossy().as_ref(),
+            ])
+            .current_dir(&repo_root)
+            .output()
+            .map_err(|e| format!("spawn scripts/test_agt03_e2e.py failed: {e}"))?;
+        if !agt03_out.status.success() {
+            return Err(format!(
+                "scripts/test_agt03_e2e.py failed ({}): stdout={} stderr={}",
+                agt03_out.status,
+                String::from_utf8_lossy(&agt03_out.stdout),
+                String::from_utf8_lossy(&agt03_out.stderr),
+            ));
+        }
+        true
+    } else {
+        false
+    };
+
+    Ok(jobj(vec![
+        ("status", jstr("passed")),
+        ("embedding", jstr("Hosted")),
+        (
+            "suite_a_custom_nerve_frames",
+            JsonValue::Int(handled.load(Ordering::SeqCst) as i64),
+        ),
+        (
+            "suite_a_v3_to_v4_zero_code_evolution",
+            JsonValue::Bool(true),
+        ),
+        (
+            "suite_b_workspace_commands_discovered",
+            JsonValue::Int(ws_cmds.len() as i64),
+        ),
+        (
+            "suite_b_formats_verified",
+            JsonValue::Array(vec![jstr("json"), jstr("toon"), jstr("human")]),
+        ),
+        ("suite_b_unleased_edit_refused", JsonValue::Bool(true)),
+        (
+            "suite_b_leased_edit_status_undo_verified",
+            JsonValue::Bool(true),
+        ),
+        (
+            "suite_b_fork_edit_compare_discard_verified",
+            JsonValue::Bool(true),
+        ),
+        (
+            "agt03_regression_suite_passed",
+            JsonValue::Bool(agt03_passed),
+        ),
+    ]))
+}
+
+fn cmd_fos_workspace_self_test(args: &[String]) -> ExitCode {
+    let mut hosted_plane_override: Option<PathBuf> = None;
+    let mut with_agt03 = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hosted-plane" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!(
+                        "usage: nervec fos-workspace-self-test [--hosted-plane <path>] [--with-agt03]"
+                    );
+                    return ExitCode::from(2);
+                };
+                hosted_plane_override = Some(PathBuf::from(p));
+            }
+            "--with-agt03" => with_agt03 = true,
+            other => {
+                eprintln!("unknown fos-workspace-self-test flag `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    match run_fos_workspace_self_test(hosted_plane_override, with_agt03) {
+        Ok(report) => {
+            print_json(&report);
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            print_json(&jobj(vec![
+                ("status", jstr("failed")),
+                ("code", jstr("FOS_WORKSPACE_SELF_TEST_FAILED")),
+                ("message", jstr(&msg)),
+            ]));
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: nervec <parse|generate|check|validate-binding|verify-wire|verify-bundle|verify-parity|contract-kit|retry-matrix|fos|fos-scenario|fos-verify-stream|hosted-sample|mcp-call|approve-challenge|wait-child> ..."
+            "usage: nervec <parse|generate|check|validate-binding|verify-wire|verify-bundle|verify-parity|contract-kit|retry-matrix|fos|fos-scenario|fos-workspace-self-test|fos-verify-stream|hosted-sample|mcp-call|approve-challenge|wait-child> ..."
         );
         return ExitCode::from(2);
     };
@@ -1716,6 +2870,7 @@ fn main() -> ExitCode {
         "retry-matrix" => cmd_retry_matrix(rest),
         "fos" => cmd_fos(rest),
         "fos-scenario" => cmd_fos_scenario(rest),
+        "fos-workspace-self-test" => cmd_fos_workspace_self_test(rest),
         "fos-verify-stream" => cmd_fos_verify_stream(rest),
         "hosted-sample" => cmd_hosted_sample(rest),
         "mcp-call" => cmd_mcp_call(rest),

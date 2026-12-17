@@ -5,20 +5,22 @@
 //! dry-run/idempotency routing, and output-stream verifier (`§23.4`, `§D.1–D.9`).
 #![forbid(unsafe_code)]
 
-use crate::ast::{InterfaceDef, TypeExpr};
+use crate::ast::{EffectClass, InterfaceDef, MethodDef, ServiceDef, TypeExpr};
 use crate::codegen::{cli_commands, is_valid_duration_str};
 use crate::contract_kit::{exit_class, valid_disposition, validate_agent_envelope};
 use crate::hosted::{
     LabFault, LabTransport, SAMPLE_PRINCIPAL, exchange_lease, request_digest, start_lease_sample,
     valid_lease_path, valid_lease_timestamp,
 };
-use crate::json::{JsonValue, parse_json};
+use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::parser::parse_and_validate;
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 pub const FOS_TOOL_VERSION: &str = "fos 1.0.0";
 
@@ -142,6 +144,8 @@ pub struct LeaseItem {
 pub struct FosRuntime {
     embedding: &'static str,
     lab: LabTransport,
+    dynamic_iface: Option<InterfaceDef>,
+    next_plane_req: u64,
     pub principal: String,
     pub session: String,
     pub zone: String,
@@ -613,7 +617,357 @@ fn build_command_tree(
     Ok(out)
 }
 
+/// Build a 100% AST-driven command tree for `fos.workspace@2` or any dynamically loaded
+/// non-`fos.lease` Nerve interface (`fos-rgwtt`, `fos-qrl56`), without hardcoding methods.
+fn build_dynamic_command_tree(
+    iface: &InterfaceDef,
+    narrow_clearance: bool,
+) -> Result<Vec<CommandSpec>, String> {
+    if iface.services.is_empty() {
+        return Err("Nerve interface declares no services".into());
+    }
+    let generated = cli_commands(iface);
+    let iface_tag = format!("{}@{}", iface.name, iface.major);
+    let mut out = vec![
+        CommandSpec {
+            path: vec!["capabilities".to_string()],
+            flags: vec![],
+            interface: "fos.discovery@1".to_string(),
+            method: "capabilities".to_string(),
+            summary: "List reachable Nerve methods, effects, and held grants".to_string(),
+            effect: "R0".to_string(),
+            requires: "none".to_string(),
+            idempotency: "natural".to_string(),
+            dry_run: false,
+            paged: false,
+            local_r0_discovery: true,
+            visible: true,
+            held: true,
+            tier: "core".to_string(),
+            errors: vec![],
+        },
+        CommandSpec {
+            path: vec!["robot-docs".to_string(), "guide".to_string()],
+            flags: vec![],
+            interface: "fos.discovery@1".to_string(),
+            method: "robot_docs_guide".to_string(),
+            summary: "Token-bounded machine orientation generated from reachable interfaces"
+                .to_string(),
+            effect: "R0".to_string(),
+            requires: "none".to_string(),
+            idempotency: "natural".to_string(),
+            dry_run: false,
+            paged: false,
+            local_r0_discovery: true,
+            visible: true,
+            held: true,
+            tier: "core".to_string(),
+            errors: vec![],
+        },
+    ];
+
+    let mut gen_iter = generated.iter();
+    for svc in &iface.services {
+        let svc_kebab = svc.name.to_ascii_lowercase().replace('_', "-");
+        for m in &svc.methods {
+            let binding = gen_iter
+                .next()
+                .ok_or("generated CLI descriptor count mismatch")?;
+            let eff = m
+                .effect
+                .ok_or_else(|| format!("method {} missing effect class", m.name))?;
+            let mut flags = binding
+                .get("flags")
+                .and_then(JsonValue::as_array)
+                .ok_or("missing generated flags")?
+                .iter()
+                .map(|f| {
+                    f.get("flag")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned)
+                        .ok_or("missing generated option")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for extra in [
+                "--socket",
+                "--plane-socket",
+                "--principal",
+                "--stale-authority",
+                "--session",
+                "--epoch",
+                "--session-mac",
+            ] {
+                if !flags.iter().any(|f| f == extra) {
+                    flags.push(extra.to_string());
+                }
+            }
+            let held = !(narrow_clearance && matches!(eff, EffectClass::R2 | EffectClass::R3));
+            let visible = held;
+            let req = if m.requires.is_empty() {
+                "none".to_string()
+            } else {
+                m.requires
+                    .iter()
+                    .map(|r| format!("{}:{}({})", r.param, r.kind, r.right))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let summary = m
+                .doc
+                .first()
+                .map(|line| line.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Invoke {iface_tag} {}.{}", svc.name, m.name));
+            let method_kebab = m.name.replace('_', "-");
+            out.push(CommandSpec {
+                path: vec![svc_kebab.clone(), method_kebab],
+                flags,
+                interface: iface_tag.clone(),
+                method: m.name.clone(),
+                summary,
+                effect: eff.as_str().to_string(),
+                requires: req,
+                idempotency: if m.idempotency_key {
+                    "key".to_string()
+                } else {
+                    "natural".to_string()
+                },
+                dry_run: m.dry_run,
+                paged: matches!(m.ret, TypeExpr::Page(_)),
+                local_r0_discovery: false,
+                visible,
+                held,
+                tier: m.tier.clone().unwrap_or_else(|| "core".to_string()),
+                errors: m.errors.clone(),
+            });
+        }
+    }
+    let mut seen = BTreeSet::new();
+    if out.iter().any(|c| !seen.insert(c.key())) {
+        return Err("duplicate command path".into());
+    }
+    Ok(out)
+}
+
+fn is_bool_type(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named(n) => n == "bool",
+        TypeExpr::Option(inner) => is_bool_type(inner),
+        _ => false,
+    }
+}
+
+fn is_dir_handle_type(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named(n) => n == "DirHandle",
+        TypeExpr::Option(inner) => is_dir_handle_type(inner),
+        _ => false,
+    }
+}
+
+fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
+    match ty {
+        TypeExpr::Option(inner) | TypeExpr::Epistemic(inner) | TypeExpr::Untrusted(inner) => {
+            decode_typed_cli_arg(inner, raw)
+        }
+        TypeExpr::Named(n) => match n.as_str() {
+            "bool" => match raw {
+                "true" => Ok(JsonValue::Bool(true)),
+                "false" => Ok(JsonValue::Bool(false)),
+                _ => Err("expected boolean true or false".into()),
+            },
+            "u64" => {
+                let v = parse_canonical_u64_str(raw)
+                    .map_err(|_| "expected canonical unsigned integer".to_string())?;
+                if let Ok(signed) = i64::try_from(v) {
+                    Ok(JsonValue::Int(signed))
+                } else {
+                    Ok(jstr(&v.to_string()))
+                }
+            }
+            "u32" => {
+                let v = parse_canonical_u64_str(raw)
+                    .map_err(|_| "expected canonical u32 integer".to_string())?;
+                if v > u64::from(u32::MAX) {
+                    return Err("integer exceeds u32 range".into());
+                }
+                Ok(JsonValue::Int(v as i64))
+            }
+            "u16" => {
+                let v = parse_canonical_u64_str(raw)
+                    .map_err(|_| "expected canonical u16 integer".to_string())?;
+                if v > u64::from(u16::MAX) {
+                    return Err("integer exceeds u16 range".into());
+                }
+                Ok(JsonValue::Int(v as i64))
+            }
+            "u8" => {
+                let v = parse_canonical_u64_str(raw)
+                    .map_err(|_| "expected canonical u8 integer".to_string())?;
+                if v > u64::from(u8::MAX) {
+                    return Err("integer exceeds u8 range".into());
+                }
+                Ok(JsonValue::Int(v as i64))
+            }
+            "i64" | "i32" => {
+                if raw.starts_with('+')
+                    || (raw.starts_with('0') && raw.len() > 1)
+                    || (raw.starts_with("-0") && raw.len() > 2)
+                {
+                    return Err("non-canonical signed integer".into());
+                }
+                let v = raw
+                    .parse::<i64>()
+                    .map_err(|_| "expected canonical signed integer".to_string())?;
+                if n == "i32" && i32::try_from(v).is_err() {
+                    return Err("integer exceeds i32 range".into());
+                }
+                Ok(JsonValue::Int(v))
+            }
+            "Duration" => {
+                if !is_valid_duration_str(raw) {
+                    return Err("invalid duration literal".into());
+                }
+                Ok(jstr(raw))
+            }
+            "Hash" => {
+                if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+                    return Err("invalid hash value".into());
+                }
+                Ok(jstr(raw))
+            }
+            "RelPath" => {
+                if raw.trim().is_empty() || !valid_lease_path(raw) {
+                    return Err("invalid relative path".into());
+                }
+                Ok(jstr(raw))
+            }
+            _ => {
+                if raw.chars().any(char::is_control) && n != "Text" {
+                    return Err("control character in non-Text parameter".into());
+                }
+                Ok(jstr(raw))
+            }
+        },
+        TypeExpr::List(_) => {
+            let items = if raw.is_empty() {
+                Vec::new()
+            } else {
+                raw.split(',').map(jstr).collect()
+            };
+            Ok(JsonValue::Array(items))
+        }
+        TypeExpr::Page(_) => Ok(jstr(raw)),
+    }
+}
+
+fn resolve_dynamic_wire_method(iface: &InterfaceDef, svc: &ServiceDef, m: &MethodDef) -> String {
+    if iface.name == "fos.workspace" && iface.major == 2 && svc.name == "Workspace" {
+        return match m.name.as_str() {
+            "situation" => "workspace.situation".into(),
+            "atlas" => "workspace.atlas".into(),
+            "carve_budget" => "workspace.budget.carve".into(),
+            "edit" => "workspace.edit".into(),
+            "edit_status" => "workspace.edit.status".into(),
+            "undo" => "workspace.undo".into(),
+            "swarm_run" => "workspace.swarm.run".into(),
+            "swarm_status" => "workspace.swarm.status".into(),
+            "fork" => "workspace.fork".into(),
+            "fork_edit" => "workspace.fork.edit".into(),
+            "compare" => "workspace.compare".into(),
+            "promote" => "workspace.promote".into(),
+            "discard" => "workspace.discard".into(),
+            "oci_import" => "oci.import".into(),
+            "oci_list" => "oci.list".into(),
+            "oci_materialize" => "oci.materialize".into(),
+            "service_start" => "service.start".into(),
+            "service_restart" => "service.restart".into(),
+            "service_fault" => "service.fault".into(),
+            "approval_challenge" => "approval.challenge".into(),
+            "approval_vote" => "approval.vote".into(),
+            "secret_sign" => "secret.sign".into(),
+            "secret_rotate" => "secret.rotate".into(),
+            "secret_revoke" => "secret.revoke".into(),
+            "doctor" => "plane.doctor".into(),
+            "confinement" => "plane.confinement".into(),
+            "config_commit" => "config.commit".into(),
+            "config_rollback" => "config.rollback".into(),
+            "config_views" => "config.views".into(),
+            "audit_use_cert" => "audit.cert.use".into(),
+            "audit_non_use_cert" => "audit.cert.non-use".into(),
+            "crash_list" => "crash.list".into(),
+            "crash_seal_core" => "crash.seal-core".into(),
+            "graph_query" => "graph.query".into(),
+            "identity_bind_agent" => "identity.bind-agent".into(),
+            "anchor_as_of" => "anchor.as-of".into(),
+            "anchor_export_verify" => "anchor.export-verify".into(),
+            "exposure_reconcile" => "exposure.reconcile".into(),
+            "capsule_assemble" => "capsule.assemble".into(),
+            other => format!("workspace.{other}"),
+        };
+    }
+    format!("{}.{}", svc.name.to_ascii_lowercase(), m.name)
+}
+
+fn map_plane_error_exit(code: &str) -> (u8, &'static str) {
+    match code {
+        "INVALID_ARGUMENT"
+        | "INVALID_REQUEST"
+        | "INVALID_INPUT"
+        | "INVALID_BUDGET_RESERVES"
+        | "EDIT_TOO_LARGE"
+        | "PROFILE_WORKSPACE_OVERLAP"
+        | "WORKSPACE_MISMATCH"
+        | "MALFORMED_JSON"
+        | "UNKNOWN_METHOD" => (2, "usage"),
+        "NOT_FOUND" | "BRANCH_NOT_FOUND" | "SERVICE_NOT_FOUND" | "WORKSPACE_NOT_FOUND" => {
+            (3, "not_found")
+        }
+        "CONFLICT"
+        | "LEASE_CONFLICT"
+        | "WORKSPACE_CONFLICT"
+        | "WORKSPACE_BUSY"
+        | "WORKSPACE_ALREADY_INITIALIZED"
+        | "BRANCH_ALREADY_EXISTS"
+        | "BRANCH_NOT_ACTIVE"
+        | "DUPLICATE_CHILD_BUDGET"
+        | "EXTERNAL_MODIFICATION_CONFLICT"
+        | "PROMOTE_BASE_CONFLICT"
+        | "UNDO_ORDER_CONFLICT"
+        | "IDEMPOTENCY_CONFLICT"
+        | "ALREADY_EXISTS"
+        | "STALE_FENCE" => (4, "conflict"),
+        "PERMISSION_DENIED"
+        | "LEASE_REQUIRED"
+        | "LEASE_NOT_HELD"
+        | "LEASE_HOLDER_MISMATCH"
+        | "EXFIL_REFUSED"
+        | "WORKSPACE_ESCAPE_REFUSED"
+        | "LIVE_PATH_FORBIDDEN"
+        | "UNSUPPORTED_POSTURE_CLAIM"
+        | "SECRET_REFUSED"
+        | "CUSTODY_UNAVAILABLE"
+        | "STALE_AUTHORITY"
+        | "STALE_SESSION_OR_EPOCH"
+        | "UNTRUSTED_OR_DENIED" => (5, "denied"),
+        "BUDGET_EXHAUSTED" | "BUDGET_EXCEEDED" | "BUDGET_ERROR" => (6, "budget"),
+        "WORKSPACE_NOT_BOUND" | "WORKSPACE_NOT_INITIALIZED" | "UNAVAILABLE" => (7, "unavailable"),
+        "OUTCOME_UNKNOWN" => (11, "unknown_outcome"),
+        "WITNESS_CHAIN_TAMPERED" | "DEPOT_INTEGRITY_ERROR" => (14, "integrity"),
+        "APPROVAL_REQUIRED" => (91, "challenge"),
+        _ => (16, "internal"),
+    }
+}
+
 impl FosRuntime {
+    /// Construct a `FosRuntime` from ANY valid `.nerve` interface file:
+    /// - `fos.lease@1` keeps its exact strict G1 bootstrap binding contract (`fos-rgwtt`);
+    /// - `fos.workspace@2` and any other `.nerve` interface use the 100% AST-driven dynamic
+    ///   command tree and Unix-socket dispatcher (`fos-rgwtt`, `fos-qrl56`).
+    pub fn from_nerve(nerve_src: &str, narrow_clearance: bool) -> Result<Self, String> {
+        Self::from_lease_nerve(nerve_src, narrow_clearance, false)
+    }
+
     pub fn from_lease_nerve(
         lease_src: &str,
         narrow_clearance: bool,
@@ -623,10 +977,19 @@ impl FosRuntime {
         if include_secret_admin {
             return Err("no administrative service in the lease binding".into());
         }
-        let commands = build_command_tree(&iface, !narrow_clearance)?;
+        let (commands, dynamic_iface) = if iface.name == "fos.lease" {
+            (build_command_tree(&iface, !narrow_clearance)?, None)
+        } else {
+            (
+                build_dynamic_command_tree(&iface, narrow_clearance)?,
+                Some(iface),
+            )
+        };
         Ok(Self {
             embedding: "Simulated",
             lab: LabTransport::new(),
+            dynamic_iface,
+            next_plane_req: 1,
             principal: SAMPLE_PRINCIPAL.to_string(),
             session: "ses_g1_01".to_string(),
             zone: "zone_dev_01".to_string(),
@@ -641,6 +1004,9 @@ impl FosRuntime {
     }
 
     pub fn execute(&mut self, args: &[String], foreign_stdin: Option<&str>) -> FosReply {
+        if self.dynamic_iface.is_some() {
+            return self.execute_dynamic(args, foreign_stdin);
+        }
         // Only an actual transport exchange can upgrade this operation's origin.
         self.embedding = "Simulated";
         let mut requested_embedding = None;
@@ -1226,6 +1592,803 @@ impl FosRuntime {
         )
     }
 
+    fn execute_dynamic(&mut self, args: &[String], foreign_stdin: Option<&str>) -> FosReply {
+        self.embedding = "Simulated";
+        let mut format = args
+            .windows(2)
+            .find(|pair| pair[0] == "--format")
+            .and_then(|pair| OutputFormat::parse(&pair[1]).ok())
+            .unwrap_or(OutputFormat::Toon);
+        let mut meta_full = false;
+        let mut requested_embedding: Option<String> = None;
+
+        if foreign_stdin.is_some() {
+            return self.invalid_options(format, meta_full);
+        }
+
+        // Pass 1: locate leading non-flag command path and global format/meta flags without
+        // guessing parameter arity before matching the AST MethodDef.
+        let mut positional: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < args.len() {
+            let tok = args[i].as_str();
+            if tok.starts_with("--") {
+                if matches!(
+                    tok,
+                    "--format"
+                        | "--meta"
+                        | "--embedding"
+                        | "--socket"
+                        | "--plane-socket"
+                        | "--principal"
+                        | "--idempotency-key"
+                        | "--session"
+                        | "--epoch"
+                        | "--session-mac"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                // Once we reach command-specific flags after positional tokens, stop collecting
+                // positional command words so flag values never pollute command lookup.
+                if !positional.is_empty() {
+                    break;
+                }
+                i += 1;
+            } else {
+                positional.push(tok.to_string());
+                i += 1;
+            }
+        }
+
+        if positional.is_empty() {
+            return self.err_reply(
+                2,
+                "USAGE_ERROR",
+                "usage",
+                "missing command noun",
+                "cli.dispatch",
+                "none",
+                false,
+                "Run `fos capabilities` or `fos robot-docs guide`",
+                format,
+                meta_full,
+            );
+        }
+
+        // Local R0 discovery typo correction (strictly limited to visible R0 local discovery).
+        let mut warnings: Vec<String> = Vec::new();
+        if positional.len() == 1 {
+            let alias = positional[0].as_str();
+            let target = match alias {
+                "capabilitie" => Some("capabilities"),
+                "robot-docs" | "robot-doc" => Some("robot-docs guide"),
+                _ => None,
+            };
+            if let Some(c) = self.commands.iter().find(|c| {
+                c.visible
+                    && c.effect == "R0"
+                    && c.local_r0_discovery
+                    && target.is_some_and(|t| t == c.key())
+            }) {
+                if alias != "robot-docs" {
+                    warnings.push(format!("intent_corrected: `{alias}` -> `{}`", c.key()));
+                }
+                positional.clone_from(&c.path);
+            }
+        }
+
+        let cmd_key = positional.join(" ");
+        let Some(spec) = self
+            .commands
+            .iter()
+            .find(|c| c.visible && c.path == positional)
+            .cloned()
+        else {
+            let safe_visible: Vec<String> = self
+                .commands
+                .iter()
+                .filter(|c| c.visible && edit_distance(&cmd_key, &c.key()) <= 2)
+                .map(CommandSpec::cli_form)
+                .collect();
+            let fix = if safe_visible.is_empty() {
+                "Run `fos capabilities` to list reachable commands".to_string()
+            } else {
+                format!("Did you mean one of: {}", safe_visible.join(", "))
+            };
+            return self.err_reply(
+                2,
+                "USAGE_ERROR",
+                "usage",
+                "unknown or unreachable command; nothing was dispatched",
+                "cli.dispatch",
+                "none",
+                false,
+                &fix,
+                format,
+                meta_full,
+            );
+        };
+
+        // Pass 2: schema-driven option parsing using the matched CommandSpec + AST MethodDef.
+        let Some(iface) = self.dynamic_iface.clone() else {
+            return self.invalid_options(format, meta_full);
+        };
+        let matched_ast: Option<(&ServiceDef, &MethodDef)> = if spec.local_r0_discovery {
+            None
+        } else {
+            let svc_kebab = spec.path.first().map(String::as_str).unwrap_or("");
+            iface.services.iter().find_map(|s| {
+                if s.name.to_ascii_lowercase().replace('_', "-") == svc_kebab {
+                    s.methods
+                        .iter()
+                        .find(|m| m.name == spec.method)
+                        .map(|m| (s, m))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let mut seen_opts = BTreeSet::new();
+        let mut socket_path: Option<String> = None;
+        let mut principal_override: Option<String> = None;
+        let mut stale_authority = false;
+        let mut dry_run = false;
+        let mut idempotency_key: Option<String> = None;
+        let mut session_arg: Option<String> = None;
+        let mut epoch_arg: Option<u64> = None;
+        let mut session_mac: Option<String> = None;
+        let mut raw_params: BTreeMap<String, String> = BTreeMap::new();
+
+        let mut pos_matched = 0usize;
+        let mut j = 0usize;
+        while j < args.len() {
+            let tok = args[j].as_str();
+            if !tok.starts_with("--") {
+                if pos_matched < positional.len()
+                    && (tok == positional[pos_matched]
+                        || (pos_matched == 0
+                            && matches!(tok, "capabilitie" | "robot-docs" | "robot-doc")))
+                {
+                    pos_matched += 1;
+                    j += 1;
+                    continue;
+                }
+                return self.invalid_options(format, meta_full);
+            }
+            if matches!(tok, "--force" | "--yes") {
+                return self.err_reply(
+                    2,
+                    "FORBIDDEN_FLAG",
+                    "usage",
+                    &format!(
+                        "flag `{tok}` is forbidden; destructive actions require explicit approval"
+                    ),
+                    "cli.flags",
+                    "none",
+                    false,
+                    "Use --dry-run to preview effects or supply an explicit warden approval",
+                    format,
+                    meta_full,
+                );
+            }
+            let norm_flag = if tok == "--plane-socket" {
+                "--socket"
+            } else {
+                tok
+            };
+            if !seen_opts.insert(norm_flag.to_string()) {
+                return self.invalid_options(format, meta_full);
+            }
+            match norm_flag {
+                "--format" => {
+                    j += 1;
+                    let Some(v) = args.get(j).filter(|v| !v.starts_with("--")) else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    match OutputFormat::parse(v) {
+                        Ok(f) => format = f,
+                        Err(_) => return self.invalid_options(format, meta_full),
+                    }
+                }
+                "--meta" => {
+                    j += 1;
+                    match args.get(j).map(String::as_str) {
+                        Some("full") => meta_full = true,
+                        Some("compact") => meta_full = false,
+                        _ => return self.invalid_options(format, meta_full),
+                    }
+                }
+                "--embedding" => {
+                    j += 1;
+                    match args.get(j).map(String::as_str) {
+                        Some("Simulated" | "Hosted" | "Native") => {
+                            requested_embedding = args.get(j).cloned();
+                        }
+                        _ => return self.invalid_options(format, meta_full),
+                    }
+                }
+                "--socket" => {
+                    if spec.local_r0_discovery {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    j += 1;
+                    let Some(v) = args
+                        .get(j)
+                        .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                    else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    socket_path = Some(v.clone());
+                }
+                "--principal" => {
+                    if spec.local_r0_discovery {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    j += 1;
+                    let Some(v) = args
+                        .get(j)
+                        .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                    else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    principal_override = Some(v.clone());
+                }
+                "--stale-authority" => {
+                    if spec.local_r0_discovery {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    stale_authority = true;
+                }
+                "--dry-run" => {
+                    if !spec.dry_run {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    dry_run = true;
+                }
+                "--idempotency-key" => {
+                    let has_idem_param = matched_ast
+                        .is_some_and(|(_, m)| m.params.iter().any(|p| p.name == "idempotency_key"));
+                    if spec.idempotency != "key" && !has_idem_param {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    j += 1;
+                    let Some(v) = args
+                        .get(j)
+                        .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                    else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    idempotency_key = Some(v.clone());
+                }
+                "--session" => {
+                    if spec.local_r0_discovery {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    j += 1;
+                    let Some(v) = args
+                        .get(j)
+                        .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                    else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    session_arg = Some(v.clone());
+                }
+                "--epoch" => {
+                    if spec.local_r0_discovery {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    j += 1;
+                    let Some(v) = args
+                        .get(j)
+                        .and_then(|s| parse_canonical_u64_str(s).ok())
+                        .filter(|&e| e >= 1)
+                    else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    epoch_arg = Some(v);
+                }
+                "--session-mac" => {
+                    if spec.local_r0_discovery {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    j += 1;
+                    let Some(v) = args
+                        .get(j)
+                        .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                    else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    session_mac = Some(v.clone());
+                }
+                other => {
+                    let Some((_, m)) = matched_ast else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    let param_name = other.trim_start_matches("--").replace('-', "_");
+                    let Some(pdef) = m.params.iter().find(|p| p.name == param_name) else {
+                        return self.err_reply(
+                            2,
+                            "USAGE_ERROR",
+                            "usage",
+                            &format!(
+                                "unrecognized option `{other}` for `{}`. Selectors and write flags are never auto-corrected",
+                                spec.cli_form()
+                            ),
+                            "cli.flags",
+                            "none",
+                            false,
+                            "Run `fos robot-docs guide` to inspect allowed flags",
+                            format,
+                            meta_full,
+                        );
+                    };
+                    if is_bool_type(&pdef.ty) {
+                        if let Some(next_val) = args
+                            .get(j + 1)
+                            .filter(|v| matches!(v.as_str(), "true" | "false"))
+                        {
+                            j += 1;
+                            raw_params.insert(param_name, next_val.clone());
+                        } else {
+                            raw_params.insert(param_name, "true".to_string());
+                        }
+                    } else {
+                        j += 1;
+                        let Some(val) = args.get(j).filter(|v| !v.starts_with("--")) else {
+                            return self.invalid_options(format, meta_full);
+                        };
+                        raw_params.insert(param_name, val.clone());
+                    }
+                }
+            }
+            j += 1;
+        }
+
+        // Local R0 discovery commands
+        if spec.interface == "fos.discovery@1" {
+            if requested_embedding
+                .as_deref()
+                .is_some_and(|e| e != "Simulated")
+            {
+                return self.err_reply(
+                    15,
+                    "UNAVAILABLE_EMBEDDING",
+                    "unsupported",
+                    "requested backend is unavailable for local R0 discovery",
+                    "cli.dispatch",
+                    "none",
+                    false,
+                    "fos capabilities",
+                    format,
+                    meta_full,
+                );
+            }
+            return match spec.method.as_str() {
+                "capabilities" => self.handle_capabilities(format, meta_full, warnings),
+                "robot_docs_guide" => self.handle_robot_docs(format, meta_full, warnings),
+                _ => self.invalid_options(format, meta_full),
+            };
+        }
+
+        let Some((svc_def, method_def)) = matched_ast else {
+            return self.invalid_options(format, meta_full);
+        };
+
+        // Validate every declared parameter strictly against the Nerve AST schema!
+        let mut wire_args: Vec<(&str, JsonValue)> = Vec::new();
+        for p in &method_def.params {
+            if p.name == "idempotency_key" {
+                if let Some(ref k) = idempotency_key {
+                    wire_args.push(("idempotency_key", jstr(k)));
+                    continue;
+                } else if !p.ty.is_optional() && p.default_value.is_none() {
+                    return self.err_reply(
+                        2,
+                        "MISSING_REQUIRED_PARAM",
+                        "usage",
+                        "missing required --idempotency-key",
+                        "cli.flags",
+                        "none",
+                        false,
+                        "Supply --idempotency-key <key>",
+                        format,
+                        meta_full,
+                    );
+                }
+                continue;
+            }
+            if is_dir_handle_type(&p.ty) {
+                if let Some(raw) = raw_params.get(&p.name) {
+                    if raw.trim().is_empty() {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    wire_args.push((p.name.as_str(), jstr(raw)));
+                }
+                continue;
+            }
+            if let Some(raw) = raw_params.get(&p.name) {
+                match decode_typed_cli_arg(&p.ty, raw) {
+                    Ok(val) => wire_args.push((p.name.as_str(), val)),
+                    Err(msg) => {
+                        return self.err_reply(
+                            2,
+                            "INVALID_ARGUMENT",
+                            "usage",
+                            &format!("invalid value for --{}: {msg}", p.name.replace('_', "-")),
+                            "cli.flags",
+                            "none",
+                            false,
+                            "Run `fos robot-docs guide` to inspect parameter types",
+                            format,
+                            meta_full,
+                        );
+                    }
+                }
+            } else if !p.ty.is_optional() && p.default_value.is_none() {
+                return self.err_reply(
+                    2,
+                    "MISSING_REQUIRED_PARAM",
+                    "usage",
+                    &format!("missing required option --{}", p.name.replace('_', "-")),
+                    "cli.flags",
+                    "none",
+                    false,
+                    "Run `fos robot-docs guide` to inspect required flags",
+                    format,
+                    meta_full,
+                );
+            }
+        }
+        if let Some(ref k) = idempotency_key
+            && !wire_args.iter().any(|(name, _)| *name == "idempotency_key")
+        {
+            wire_args.push(("idempotency_key", jstr(k)));
+        }
+        if dry_run {
+            wire_args.push(("dry_run", JsonValue::Bool(true)));
+        }
+
+        if stale_authority {
+            return self.err_reply(
+                5,
+                "STALE_AUTHORITY",
+                "denied",
+                "current grant does not permit this operation",
+                &spec.interface,
+                "none",
+                false,
+                "fos capabilities",
+                format,
+                meta_full,
+            );
+        }
+
+        let Some(sock) = socket_path else {
+            return self.err_reply(
+                15,
+                "UNAVAILABLE_EMBEDDING",
+                "unsupported",
+                "dynamic Nerve method requires --socket or --plane-socket; refusing synthetic local execution",
+                &spec.interface,
+                "none",
+                false,
+                "Pass --plane-socket <nerve.sock> or --socket <path.sock>",
+                format,
+                meta_full,
+            );
+        };
+        if requested_embedding
+            .as_deref()
+            .is_some_and(|e| e != "Hosted")
+        {
+            return self.err_reply(
+                15,
+                "UNAVAILABLE_EMBEDDING",
+                "unsupported",
+                "requested backend is unavailable for this Unix-socket transport",
+                &spec.interface,
+                "none",
+                false,
+                "Use --embedding Hosted or omit --embedding",
+                format,
+                meta_full,
+            );
+        }
+
+        let req_id = format!("nervec-fos-req-{}", self.next_plane_req);
+        let op_id = format!("nervec-fos-op-{}", self.next_plane_req);
+        self.next_plane_req = self.next_plane_req.saturating_add(1);
+        let eff_principal = principal_override
+            .as_deref()
+            .unwrap_or(self.principal.as_str());
+        let wire_method = resolve_dynamic_wire_method(&iface, svc_def, method_def);
+
+        let mut req_fields = vec![
+            ("request_id", jstr(&req_id)),
+            ("surface", jstr("fos")),
+            ("interface", jstr(&spec.interface)),
+            ("principal", jstr(eff_principal)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("op_id", jstr(&op_id)),
+            ("method", jstr(&wire_method)),
+            ("args", jobj(wire_args)),
+        ];
+        if let Some(ref s) = session_arg {
+            req_fields.push(("session", jstr(s)));
+        }
+        if let Some(ep) = epoch_arg {
+            req_fields.push(("epoch", jstr(&ep.to_string())));
+        }
+        if let Some(ref mac) = session_mac {
+            req_fields.push(("session_mac", jstr(mac)));
+        }
+        let req_json = jobj(req_fields);
+        let mut wire_line = req_json.to_canonical_string();
+        wire_line.push('\n');
+
+        let mut stream = match UnixStream::connect(&sock) {
+            Ok(s) => s,
+            Err(e) => {
+                return self.err_reply(
+                    7,
+                    "TRANSPORT_UNAVAILABLE",
+                    "unavailable",
+                    &format!("failed to connect to {sock}: {e}"),
+                    &spec.interface,
+                    "none",
+                    true,
+                    "Ensure the target Nerve Unix socket daemon is running",
+                    format,
+                    meta_full,
+                );
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        if let Err(e) = stream
+            .write_all(wire_line.as_bytes())
+            .and_then(|()| stream.flush())
+        {
+            return self.err_reply(
+                7,
+                "TRANSPORT_WRITE_FAILED",
+                "unavailable",
+                &format!("failed to send request frame: {e}"),
+                &spec.interface,
+                "none",
+                true,
+                "Retry once the Unix socket peer is healthy",
+                format,
+                meta_full,
+            );
+        }
+
+        let is_live_mutation = spec.effect != "R0" && !dry_run;
+        let mut reader = BufReader::new(stream);
+        let mut reply_line = String::new();
+        const MAX_DYNAMIC_REPLY_BYTES: u64 = 1_048_576;
+        let read_res = reader
+            .by_ref()
+            .take(MAX_DYNAMIC_REPLY_BYTES + 1)
+            .read_line(&mut reply_line);
+        let n = match read_res {
+            Ok(n) if n > 0 && (n as u64) <= MAX_DYNAMIC_REPLY_BYTES => n,
+            _ => {
+                if is_live_mutation {
+                    return self.err_reply(
+                        11,
+                        "OUTCOME_UNKNOWN",
+                        "unknown_outcome",
+                        "peer closed or timed out after request dispatch; reconcile by saved key",
+                        &spec.interface,
+                        "unknown",
+                        false,
+                        "Query operation status by saved key before retrying",
+                        format,
+                        meta_full,
+                    );
+                }
+                return self.err_reply(
+                    7,
+                    "TRANSPORT_INTERRUPTED",
+                    "unavailable",
+                    "peer closed Unix socket before sending reply",
+                    &spec.interface,
+                    "none",
+                    true,
+                    "Retry the read-only query",
+                    format,
+                    meta_full,
+                );
+            }
+        };
+        let _ = n;
+        let Ok(parsed) = parse_json(reply_line.trim()) else {
+            if is_live_mutation {
+                return self.err_reply(
+                    11,
+                    "OUTCOME_UNKNOWN",
+                    "unknown_outcome",
+                    "peer returned malformed or duplicate-key JSON reply after mutation dispatch",
+                    &spec.interface,
+                    "unknown",
+                    false,
+                    "Query operation status by saved key before retrying",
+                    format,
+                    meta_full,
+                );
+            }
+            return self.err_reply(
+                16,
+                "MALFORMED_PEER_REPLY",
+                "internal",
+                "peer returned malformed or duplicate-key JSON reply",
+                &spec.interface,
+                "none",
+                false,
+                "Inspect peer diagnostics before retrying",
+                format,
+                meta_full,
+            );
+        };
+        if let Some(obs_req_id) = parsed
+            .get("meta")
+            .and_then(|m| m.get("request_id"))
+            .and_then(JsonValue::as_str)
+            && obs_req_id != req_id
+        {
+            if is_live_mutation {
+                return self.err_reply(
+                    11,
+                    "OUTCOME_UNKNOWN",
+                    "unknown_outcome",
+                    "peer reply request_id did not match transmitted mutation request",
+                    &spec.interface,
+                    "unknown",
+                    false,
+                    "Query operation status by saved key before retrying",
+                    format,
+                    meta_full,
+                );
+            }
+            return self.err_reply(
+                16,
+                "MISMATCHED_REQUEST_ID",
+                "internal",
+                "peer reply request_id did not match transmitted request",
+                &spec.interface,
+                "none",
+                false,
+                "Inspect transport framing before retrying",
+                format,
+                meta_full,
+            );
+        }
+
+        self.embedding = "Hosted";
+        let ok = parsed.get("ok").and_then(JsonValue::as_bool);
+        let schema = format!("{}.{}.v{}", iface.name, method_def.name, iface.major);
+        match ok {
+            Some(true) => {
+                let raw_data = parsed.get("data").cloned().unwrap_or(JsonValue::Null);
+                let data = match raw_data {
+                    JsonValue::Object(_) | JsonValue::Null => raw_data,
+                    other => jobj(vec![("value", other)]),
+                };
+                let seq = data
+                    .get("witness_head_seq")
+                    .or_else(|| data.get("witness_seq"))
+                    .and_then(|v| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                    .unwrap_or(self.projection_seq);
+                let anchor = format_anchor(self.projection_gen, seq);
+                if is_live_mutation {
+                    self.mutations += 1;
+                }
+                self.ok_reply(
+                    &schema,
+                    &anchor,
+                    data,
+                    None,
+                    Some(true),
+                    warnings,
+                    vec![],
+                    format,
+                    meta_full,
+                    true,
+                )
+            }
+            Some(false) => {
+                let err_obj = parsed.get("error");
+                let err_details = err_obj.and_then(|e| e.get("details"));
+                let err_code = err_obj
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("PEER_ERROR");
+                let err_msg = err_obj
+                    .and_then(|e| e.get("message"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("peer refused operation");
+                let (mut exit_code, mut class) = parsed
+                    .get("exit_code")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|c| u8::try_from(c).ok())
+                    .filter(|&c| c != 0 && exit_class(i64::from(c)).is_some())
+                    .map(|c| (c, exit_class(i64::from(c)).unwrap_or("internal")))
+                    .unwrap_or_else(|| map_plane_error_exit(err_code));
+                let raw_wrote = err_obj
+                    .and_then(|e| e.get("wrote"))
+                    .or_else(|| err_details.and_then(|d| d.get("wrote")))
+                    .and_then(JsonValue::as_str)
+                    .filter(|w| matches!(*w, "none" | "partial" | "complete" | "unknown"));
+                if raw_wrote == Some("unknown") && exit_code != 11 {
+                    exit_code = 11;
+                    class = "unknown_outcome";
+                }
+                let wrote = if exit_code == 11 {
+                    "unknown"
+                } else if matches!(exit_code, 2..=5 | 15) {
+                    "none"
+                } else {
+                    raw_wrote.unwrap_or("none")
+                };
+                let retryable = err_obj
+                    .and_then(|e| e.get("retryable"))
+                    .or_else(|| err_details.and_then(|d| d.get("retryable")))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false)
+                    && wrote == "none"
+                    && !matches!(exit_code, 5 | 11 | 12 | 14 | 16 | 91..=95);
+                let fix = if exit_code == 11 {
+                    "Query operation status by saved key before retrying"
+                } else {
+                    "fos capabilities"
+                };
+                self.err_reply(
+                    exit_code,
+                    err_code,
+                    class,
+                    err_msg,
+                    &spec.interface,
+                    wrote,
+                    retryable,
+                    fix,
+                    format,
+                    meta_full,
+                )
+            }
+            None => {
+                if is_live_mutation {
+                    return self.err_reply(
+                        11,
+                        "OUTCOME_UNKNOWN",
+                        "unknown_outcome",
+                        "peer reply missing boolean `ok` disposition after mutation dispatch",
+                        &spec.interface,
+                        "unknown",
+                        false,
+                        "Query operation status by saved key before retrying",
+                        format,
+                        meta_full,
+                    );
+                }
+                self.err_reply(
+                    16,
+                    "MALFORMED_PEER_REPLY",
+                    "internal",
+                    "peer reply missing boolean `ok` disposition",
+                    &spec.interface,
+                    "none",
+                    false,
+                    "Inspect peer diagnostics before retrying",
+                    format,
+                    meta_full,
+                )
+            }
+        }
+    }
+
     fn build_meta(
         &self,
         schema: &str,
@@ -1235,6 +2398,12 @@ impl FosRuntime {
         meta_full: bool,
         data: &JsonValue,
     ) -> JsonValue {
+        let mediation_key = self
+            .dynamic_iface
+            .as_ref()
+            .and_then(|i| i.services.first())
+            .map(|s| s.name.to_ascii_lowercase())
+            .unwrap_or_else(|| "leases".to_string());
         let mut entries = vec![
             ("schema", jstr(schema)),
             ("request_id", jstr("rq_g1_01")),
@@ -1243,7 +2412,7 @@ impl FosRuntime {
             (
                 "mediation",
                 jobj(vec![(
-                    "leases",
+                    mediation_key.as_str(),
                     jstr(if self.embedding == "Hosted" {
                         "COOPERATIVE_GATE"
                     } else {
@@ -2834,7 +4003,14 @@ fn render_toon_obj(map: &BTreeMap<String, JsonValue>, indent: usize, out: &mut S
                 let has_nested_foreign = items
                     .iter()
                     .any(|it| it.get("path").is_some() || it.get("reason").is_some());
-                if k == "leases" && !items.is_empty() && !has_nested_foreign {
+                if indent == 2
+                    && k == "leases"
+                    && !items.is_empty()
+                    && !has_nested_foreign
+                    && items
+                        .iter()
+                        .all(|it| it.get("id").is_some() && it.get("holder").is_some())
+                {
                     out.push_str(&format!(
                         "{pad}leases[{}]{{id,target,holder_state,holder_value,token,expires}}:\n",
                         items.len()
@@ -2867,7 +4043,7 @@ fn render_toon_obj(map: &BTreeMap<String, JsonValue>, indent: usize, out: &mut S
                             "{pad}  {id},{target},{h_state},{h_val},{tok},{exp}\n"
                         ));
                     }
-                } else if k == "commands" && !items.is_empty() {
+                } else if indent == 0 && k == "commands" && !items.is_empty() {
                     out.push_str(&format!(
                         "{pad}commands[{}]{{command,rationale,effect,destructive}}:\n",
                         items.len()
