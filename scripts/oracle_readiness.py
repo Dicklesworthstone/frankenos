@@ -265,6 +265,70 @@ def run_suite(lab, cases, args):
     all_statuses = statuses + [r["status"] for r in refinements]
     status = ("failed" if "failed" in all_statuses else
               "did-not-run" if "did-not-run" in all_statuses else "passed")
+    raw_lab04_run = os.getenv("FOS_LAB04_RUN") if lab == "lab04" else None
+    if raw_lab04_run:
+        import lab04_evidence as lab04_ev
+        gate_run = str(uuid.UUID(raw_lab04_run))
+        gate_tree = os.getenv("RCH_BUILD_SOURCE") or args.tree
+        gate_fixture = lab04_ev.fixture_digest()
+        gate_attempt = f"fos-lab04-{uuid.uuid4().hex[:12]}"
+        gate_canary = hashlib.sha256(gate_run.encode("utf-8")).hexdigest()
+        sens_passed = 0
+        for idx, ((name, unit, page), ev) in enumerate(zip(cases, events, strict=True), 1):
+            is_sens = unit in CONTROLS
+            obs_rep = ev.get("observed", {})
+            if is_sens:
+                if "controls" in obs_rep and isinstance(obs_rep["controls"], list):
+                    faults = [str(c.get("observed_fault", "")) for c in obs_rep["controls"]]
+                elif "observed_fault" in obs_rep:
+                    faults = [str(obs_rep["observed_fault"])]
+                else:
+                    faults = []
+            else:
+                faults = []
+            matched = ev["status"] == "passed" and not ev.get("leaked_canary", False)
+            if is_sens and matched:
+                sens_passed += 1
+            leaked = bool(ev.get("leaked_canary", False)) or (gate_canary in json.dumps(ev))
+            row = dict(
+                run=gate_run,
+                attempt=gate_attempt,
+                tree=gate_tree,
+                step=idx,
+                case=name,
+                unit=unit,
+                page_size=page,
+                is_sensitivity=is_sens,
+                detected_faults=faults,
+                embedding="Simulated",
+                target=lab04_ev.TARGET,
+                fixture=gate_fixture,
+                expected=0,
+                observed=int(obs_rep.get("exit", 2)) if isinstance(obs_rep.get("exit"), int) else 2,
+                matched=matched and not leaked,
+                first_divergence=ev.get("first_divergence"),
+                leaked_canary=leaked,
+                elapsed_ms=int(ev.get("elapsed_ms", 0)),
+                replay_cmd=lab04_ev.REPLAY_CMD,
+            )
+            print(lab04_ev.ROW_PREFIX + json.dumps(row, sort_keys=True), flush=True)
+        gate_summary = dict(
+            run=gate_run,
+            attempt=gate_attempt,
+            tree=gate_tree,
+            embedding="Simulated",
+            target=lab04_ev.TARGET,
+            fixture=gate_fixture,
+            expected=len(cases),
+            passed=statuses.count("passed"),
+            sensitivity_passed=sens_passed,
+            failed=[e["case"] for e in events if e["status"] == "failed"],
+            unrun=[e["case"] for e in events if e["status"] == "did-not-run"],
+            duplicates=[],
+            foreign=[],
+            replay_cmd=lab04_ev.REPLAY_CMD,
+        )
+        print(lab04_ev.SUMMARY_PREFIX + json.dumps(gate_summary, sort_keys=True), flush=True)
     summary = dict(run=run_id, tree=args.tree, binary_sha256=binary_hash, status=status,
                    cases_total=len(cases), cases_passed=statuses.count("passed"),
                    cases_failed=statuses.count("failed"), cases_unrun=statuses.count("did-not-run"),

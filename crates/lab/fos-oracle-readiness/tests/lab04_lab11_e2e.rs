@@ -24,6 +24,21 @@ fn lab11_and_lab04_e2e_harnesses_pass_all_cases() {
             .expect("launch E2E harness");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if script == "scripts/test_lab04_e2e.py" && std::env::var_os("FOS_LAB04_RUN").is_some() {
+            let mut row_count = 0usize;
+            let mut summary_count = 0usize;
+            for line in stdout.lines() {
+                if line.starts_with("row=lab04 ") {
+                    row_count += 1;
+                    println!("{line}");
+                } else if line.starts_with("row=lab04-summary ") {
+                    summary_count += 1;
+                    println!("{line}");
+                }
+            }
+            assert_eq!(row_count, expected_cases, "missing or extra LAB.04 gate rows");
+            assert_eq!(summary_count, 1, "missing LAB.04 gate summary");
+        }
         assert!(
             output.status.success(),
             "{script} failed (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",

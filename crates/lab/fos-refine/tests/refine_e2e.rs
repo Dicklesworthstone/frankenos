@@ -5,6 +5,10 @@ use fos_refine::{
     run_funded_guests_grace_differential, run_hand_worked_and_seeded_faults,
     run_objects_v1_differential,
 };
+#[cfg(not(miri))]
+use std::path::Path;
+#[cfg(not(miri))]
+use std::process::Command;
 
 #[cfg(miri)]
 const E2E_SEEDS: u64 = 4;
@@ -17,4 +21,42 @@ fn refine_e2e_harness_passes_controls() {
     run_funded_guests_grace_differential().unwrap();
     let stats = run_objects_v1_differential(E2E_SEEDS, 16384).unwrap();
     assert_eq!(stats.total_steps, E2E_SEEDS * 64);
+
+    #[cfg(not(miri))]
+    {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let bin = env!("CARGO_BIN_EXE_fos-refine");
+        let output = Command::new("python3")
+            .args(["-IB", "scripts/nuc_diff_evidence.py", "--bin", bin])
+            .current_dir(&root)
+            .output()
+            .expect("launch NUC.01/02 differential E2E harness");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut count = 0usize;
+        let mut summaries = 0usize;
+        for line in stdout.lines() {
+            if line.starts_with("row=nuc-diff ") {
+                count += 1;
+                println!("{line}");
+            } else if line.starts_with("row=nuc-diff-summary ") {
+                summaries += 1;
+                println!("{line}");
+            }
+        }
+        assert!(
+            output.status.success(),
+            "NUC.01/02 differential E2E harness exited with {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status.code()
+        );
+        assert_eq!(count, 6, "missing or extra NUC.01/02 differential cases");
+        assert_eq!(summaries, 1, "missing NUC.01/02 differential summary");
+        assert!(
+            stdout.contains("\"failed\": []")
+                && stdout.contains("\"unrun\": []")
+                && stdout.contains("\"duplicates\": []")
+                && stdout.contains("\"foreign\": []"),
+            "NUC.01/02 differential summary reported failed, unrun, duplicate, or foreign cases"
+        );
+    }
 }

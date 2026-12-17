@@ -1,0 +1,1008 @@
+#!/usr/bin/env python3
+"""Independent G0 verifier and evidence contract for Appendix C G0 checkers (fos-ov2g6).
+
+Qualifies the `Appendix C G0 checkers` obligation (`registries/invariants.toml`) across:
+  - Exact 1-to-1 reconciliation between Appendix C in `COMPREHENSIVE_PLAN_FOR_FRANKENOS.md`
+    and `registries/invariants.toml` for all eight G0 invariants (`FOS-INV-01`..`07`, `09`).
+  - Live Rust source verification of every declared `checker` symbol (comment/string-stripped)
+    so no phantom checker path can pass.
+  - Live Rust test-symbol verification binding every G0 invariant to non-zero real check
+    definitions (`executed_checks >= 1`).
+  - Proof-lane manifest verification (`registries/proof_manifest.toml` + `models/M1_regions.tla`
+    + `models/M2_handles.tla`) ensuring every due G0 model names an owner, live model file,
+    and registered G0 invariants.
+  - Exact `fos-ov2g6` Notes negative control: leave a registered G0 invariant with zero
+    executed checks -> name that invariant (`FOS-INV-05`) and withhold the gate verdict
+    (`did-not-run` / `withheld`); plus missing Rust checker symbol, missing registered
+    invariant, illegal embedding promotion, and missing proof-manifest owner controls.
+
+Usage:
+    python3 -IB scripts/g0_invariants_evidence.py --tree <tree> --run <run>
+    python3 -IB scripts/g0_invariants_evidence.py --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import unittest
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import test_spec_template as spec_tpl  # noqa: E402
+
+
+OBLIGATION = "Appendix C G0 checkers"
+CHECKER = "g0-invariants"
+EMBEDDING = "Static"
+TARGET = "registries/invariants.toml"
+KIND = "invariants"
+ROW_PREFIX = "row=g0-invariants "
+SUMMARY_PREFIX = "row=g0-invariants-summary "
+REPLAY_CMD = "python3 -IB scripts/g0_invariants_evidence.py --tree <tree> --run <run>"
+
+# Independently frozen G0 Appendix C invariants:
+# id -> (owner, embedding, checker_path, source_file, symbol_kind, symbol_name, [(test_file, fn_name), ...])
+G0_INVARIANTS: dict[str, dict] = {
+    "FOS-INV-01": dict(
+        owner="GOV.02",
+        embedding="Static",
+        checker="registry_check::registries::check_registry_texts",
+        source_file="crates/tools/registry-check/src/registries.rs",
+        symbol_kind="fn",
+        symbol_name="check_registry_texts",
+        checks=(
+            ("crates/tools/registry-check/tests/gov02_e2e.rs", "gov02_e2e_harness_passes_all_cases"),
+        ),
+    ),
+    "FOS-INV-02": dict(
+        owner="NUC.01",
+        embedding="Simulated",
+        checker="fos_lab::oracle::Fault::Authority",
+        source_file="crates/lab/fos-lab/src/oracle.rs",
+        symbol_kind="enum_variant",
+        enum_name="Fault",
+        symbol_name="Authority",
+        checks=(
+            ("crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs", "fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls"),
+            ("crates/lab/fos-refine/tests/refine.rs", "nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04"),
+        ),
+    ),
+    "FOS-INV-03": dict(
+        owner="NUC.01",
+        embedding="Simulated",
+        checker="fos_lab::oracle::Fault::Rights",
+        source_file="crates/lab/fos-lab/src/oracle.rs",
+        symbol_kind="enum_variant",
+        enum_name="Fault",
+        symbol_name="Rights",
+        checks=(
+            ("crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs", "fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls"),
+            ("crates/lab/fos-refine/tests/refine.rs", "nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04"),
+        ),
+    ),
+    "FOS-INV-04": dict(
+        owner="NUC.02",
+        embedding="Simulated",
+        checker="fos_lab::oracle::Fault::Quiescence",
+        source_file="crates/lab/fos-lab/src/oracle.rs",
+        symbol_kind="enum_variant",
+        enum_name="Fault",
+        symbol_name="Quiescence",
+        checks=(
+            ("crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs", "fos_ofj_quiescence_and_obligation_linearity_controls"),
+            ("crates/lab/fos-refine/tests/refine.rs", "nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04"),
+        ),
+    ),
+    "FOS-INV-05": dict(
+        owner="NUC.02",
+        embedding="Simulated",
+        checker="fos_lab::oracle::Fault::Ownership",
+        source_file="crates/lab/fos-lab/src/oracle.rs",
+        symbol_kind="enum_variant",
+        enum_name="Fault",
+        symbol_name="Ownership",
+        checks=(
+            ("crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs", "fos_vfw_live_census_and_foreign_reference_survival"),
+            ("crates/lab/fos-refine/tests/refine.rs", "nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04"),
+        ),
+    ),
+    "FOS-INV-06": dict(
+        owner="NUC.02",
+        embedding="Simulated",
+        checker="fos_lab::oracle::Fault::ObligationLeaked",
+        source_file="crates/lab/fos-lab/src/oracle.rs",
+        symbol_kind="enum_variant",
+        enum_name="Fault",
+        symbol_name="ObligationLeaked",
+        checks=(
+            ("crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs", "fos_ofj_quiescence_and_obligation_linearity_controls"),
+            ("crates/lab/fos-refine/tests/refine.rs", "nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab04"),
+        ),
+    ),
+    "FOS-INV-07": dict(
+        owner="NUC.02",
+        embedding="Simulated",
+        checker="fos_lab::oracle::Fault::Budget",
+        source_file="crates/lab/fos-lab/src/oracle.rs",
+        symbol_kind="enum_variant",
+        enum_name="Fault",
+        symbol_name="Budget",
+        checks=(
+            ("crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs", "fos_1iq_budget_terms_and_double_refund_detection"),
+            ("crates/lab/fos-refine/tests/refine.rs", "nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04"),
+        ),
+    ),
+    "FOS-INV-09": dict(
+        owner="LAB.02",
+        embedding="Simulated",
+        checker="fos_lab::replay",
+        source_file="crates/lab/fos-lab/src/lib.rs",
+        symbol_kind="fn",
+        symbol_name="replay",
+        checks=(
+            ("crates/lab/fos-lab/tests/replay.rs", "budget_deadlines_and_cleanup_replay_across_processes"),
+            ("crates/lab/fos-lab/tests/replay.rs", "replay_rejects_reassigned_or_prematurely_refunded_scheduler_tickets"),
+        ),
+    ),
+}
+
+G0_MODELS: dict[str, dict] = {
+    "M1": dict(
+        task="NUC.02",
+        owner="NUC.02",
+        due_gate="G0",
+        tool="TLA+",
+        file="models/M1_regions.tla",
+        invariants=("FOS-INV-04", "FOS-INV-06", "FOS-INV-07"),
+    ),
+    "M2": dict(
+        task="NUC.01",
+        owner="NUC.01",
+        due_gate="G0",
+        tool="TLA+",
+        file="models/M2_handles.tla",
+        invariants=("FOS-INV-02", "FOS-INV-03"),
+    ),
+}
+
+FROZEN_INPUT_PATHS: tuple[str, ...] = (
+    "scripts/g0_invariants_evidence.py",
+    "registries/invariants.toml",
+    "registries/proof_manifest.toml",
+    "models/M1_regions.tla",
+    "models/M2_handles.tla",
+    "crates/tools/registry-check/src/registries.rs",
+    "crates/lab/fos-lab/src/oracle.rs",
+    "crates/lab/fos-lab/src/lib.rs",
+)
+
+# Frozen case inventory: (case_id, expected_exit_code, expected_diagnostic)
+CASES: tuple[tuple[str, int, str], ...] = (
+    *(
+        (
+            f"inv-{inv_id}",
+            0,
+            f"invariant={inv_id} owner={meta['owner']} embedding={meta['embedding']} checker=present checks={len(meta['checks'])}",
+        )
+        for inv_id, meta in G0_INVARIANTS.items()
+    ),
+    ("proof-manifest-g0-models", 0, "models=M1,M2 owners=ok files=present"),
+    ("neg-zero-executed-checks-withheld", 2, "withheld invariant=FOS-INV-05 reason=ZeroExecutedChecks"),
+    ("neg-missing-rust-checker-symbol", 1, "invariant=FOS-INV-07 reason=MissingCheckerSymbol"),
+    ("neg-missing-registered-invariant", 1, "invariant=FOS-INV-09 reason=MissingRegisteredInvariant"),
+    ("neg-embedding-promotion-rejected", 1, "invariant=FOS-INV-02 reason=EmbeddingMismatch"),
+    ("neg-proof-manifest-missing-owner", 1, "model=M1 reason=MissingModelOwner"),
+    ("repeat-clean-g0-invariants", 0, "invariants=8/8 withheld=0 deterministic=true"),
+)
+
+LIVE_INVARIANT_CASES = frozenset(f"inv-{inv_id}" for inv_id in G0_INVARIANTS)
+
+ROW_KEYS = frozenset({
+    "attempt",
+    "case",
+    "diagnostic",
+    "elapsed_ms",
+    "embedding",
+    "executed_checks",
+    "expected",
+    "first_divergence",
+    "fixture",
+    "leaked_canary",
+    "matched",
+    "observed",
+    "replay_cmd",
+    "run",
+    "step",
+    "target",
+    "tree",
+    "verdict",
+})
+
+SUMMARY_KEYS = frozenset({
+    "attempt",
+    "duplicates",
+    "embedding",
+    "expected",
+    "failed",
+    "fixture",
+    "foreign",
+    "invariants_sha256",
+    "passed",
+    "replay_cmd",
+    "run",
+    "target",
+    "tree",
+    "unrun",
+    "withheld_invariants",
+})
+
+
+def fixture_digest(root: Path = ROOT) -> str:
+    """Compute a deterministic SHA-256 over all frozen Appendix C G0 invariant inputs."""
+    h = hashlib.sha256()
+    root = Path(root).resolve()
+    for rel in FROZEN_INPUT_PATHS:
+        path = root / rel
+        h.update(rel.encode("utf-8") + b"\0")
+        if spec_tpl.local_file(root, path):
+            h.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii") + b"\n")
+        else:
+            h.update(b"MISSING\n")
+    return h.hexdigest()
+
+
+def invariants_digest(root: Path) -> str:
+    """Compute deterministic SHA-256 of registries/invariants.toml + registries/proof_manifest.toml."""
+    h = hashlib.sha256()
+    root = Path(root).resolve()
+    for rel in ("registries/invariants.toml", "registries/proof_manifest.toml"):
+        h.update(rel.encode("utf-8") + b"\0")
+        h.update((root / rel).read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def _enum_block(cleaned_src: str, enum_name: str) -> str | None:
+    """Extract the brace-delimited body of `pub enum <enum_name>` from comment-stripped Rust."""
+    m = re.search(rf"\bpub\s+enum\s+{re.escape(enum_name)}\b[^{{]*\{{", cleaned_src)
+    if not m:
+        return None
+    depth = 1
+    i = m.end()
+    n = len(cleaned_src)
+    while i < n and depth > 0:
+        if cleaned_src[i] == "{":
+            depth += 1
+        elif cleaned_src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return cleaned_src[m.end():i]
+        i += 1
+    return None
+
+
+def checker_symbol_exists(root: Path, meta: dict) -> bool:
+    """Verify the declared Rust checker symbol exists in the exact candidate source file."""
+    path = Path(root).resolve() / meta["source_file"]
+    if not spec_tpl.local_file(Path(root).resolve(), path):
+        return False
+    cleaned = spec_tpl.strip_rust_comments_and_strings(path.read_text("utf-8"))
+    if meta["symbol_kind"] == "fn":
+        return bool(re.search(rf"\bpub\s+fn\s+{re.escape(meta['symbol_name'])}\s*\(", cleaned))
+    if meta["symbol_kind"] == "enum_variant":
+        body = _enum_block(cleaned, meta["enum_name"])
+        if body is None:
+            return False
+        # Top-level variant inside the enum body (brace depth 0 inside enum).
+        top_chars: list[str] = []
+        depth = 0
+        for ch in body:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                top_chars.append(ch)
+        top_level = "".join(top_chars)
+        return bool(re.search(rf"\b{re.escape(meta['symbol_name'])}\b", top_level))
+    return False
+
+
+def count_live_checks(root: Path, checks: tuple[tuple[str, str], ...]) -> int:
+    """Count how many bound Rust test functions exist in the candidate tree."""
+    root = Path(root).resolve()
+    count = 0
+    cache: dict[str, str] = {}
+    for rel_file, fn_name in checks:
+        path = root / rel_file
+        if not spec_tpl.local_file(root, path):
+            continue
+        if rel_file not in cache:
+            cache[rel_file] = spec_tpl.strip_rust_comments_and_strings(path.read_text("utf-8"))
+        if re.search(rf"\bfn\s+{re.escape(fn_name)}\s*\(", cache[rel_file]):
+            count += 1
+    return count
+
+
+def evaluate_invariants(
+    root: Path,
+    *,
+    executed_override: dict[str, int] | None = None,
+) -> dict:
+    """Evaluate all Appendix C G0 invariants in `root`.
+
+    Returns:
+      {
+        "verdict": "passed" | "failed" | "withheld",
+        "exit": 0 | 1 | 2,
+        "defects": [...],
+        "withheld_invariants": [...],
+        "rows": {inv_id: {"status": ..., "executed_checks": int, "diagnostic": str, "reason": str | None}},
+      }
+    """
+    root = Path(root).resolve()
+    defects: list[str] = []
+    withheld: list[str] = []
+    rows_out: dict[str, dict] = {}
+
+    plan_path = root / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md"
+    inv_path = root / "registries/invariants.toml"
+    if not spec_tpl.local_file(root, plan_path):
+        return dict(verdict="failed", exit=1, defects=["missing COMPREHENSIVE_PLAN_FOR_FRANKENOS.md"],
+                    withheld_invariants=[], rows={})
+    if not spec_tpl.local_file(root, inv_path):
+        return dict(verdict="failed", exit=1, defects=["missing registries/invariants.toml"],
+                    withheld_invariants=[], rows={})
+
+    appendix_rows, app_defects = spec_tpl.registry(plan_path.read_text("utf-8"))
+    defects.extend(app_defects)
+    appendix_g0 = {ident for ident, (_, gate) in appendix_rows.items() if gate == "G0"}
+    if appendix_g0 != set(G0_INVARIANTS):
+        defects.append(
+            f"Appendix C G0 set mismatch: expected {sorted(G0_INVARIANTS)}, observed {sorted(appendix_g0)}"
+        )
+
+    reg_data = tomllib.loads(inv_path.read_text("utf-8"))
+    if reg_data.get("schema") != 1 or not isinstance(reg_data.get("invariants"), list):
+        return dict(verdict="failed", exit=1, defects=["malformed registries/invariants.toml"],
+                    withheld_invariants=[], rows={})
+
+    reg_by_id: dict[str, dict] = {}
+    for entry in reg_data["invariants"]:
+        ident = entry.get("id")
+        if ident in reg_by_id:
+            defects.append(f"invariant={ident} reason=DuplicateId")
+        elif isinstance(ident, str):
+            reg_by_id[ident] = entry
+
+    extra = sorted(set(reg_by_id) - set(G0_INVARIANTS))
+    if extra:
+        defects.append(f"invariant={extra[0]} reason=UnexpectedInvariant")
+
+    for inv_id, meta in G0_INVARIANTS.items():
+        entry = reg_by_id.get(inv_id)
+        if entry is None:
+            reason = "MissingRegisteredInvariant"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
+            continue
+
+        if entry.get("required_from") != "G0":
+            reason = "InvalidStage"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
+            continue
+
+        if entry.get("owner") != meta["owner"] or meta["owner"] not in appendix_rows.get(inv_id, (set(), None))[0]:
+            reason = "WrongOwner"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
+            continue
+
+        if entry.get("embedding") != meta["embedding"]:
+            reason = "EmbeddingMismatch"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
+            continue
+
+        if entry.get("checker") != meta["checker"]:
+            reason = "WrongChecker"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
+            continue
+
+        if not checker_symbol_exists(root, meta):
+            reason = "MissingCheckerSymbol"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
+            continue
+
+        if executed_override is not None and inv_id in executed_override:
+            checks_count = executed_override[inv_id]
+        else:
+            checks_count = count_live_checks(root, meta["checks"])
+
+        if checks_count <= 0:
+            withheld.append(inv_id)
+            msg = f"withheld invariant={inv_id} reason=ZeroExecutedChecks"
+            rows_out[inv_id] = dict(status="withheld", executed_checks=0, diagnostic=msg, reason="ZeroExecutedChecks")
+            continue
+
+        if executed_override is None and checks_count < len(meta["checks"]):
+            reason = "MissingBoundCheck"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=checks_count, diagnostic=msg, reason=reason)
+            continue
+
+        rows_out[inv_id] = dict(
+            status="passed",
+            executed_checks=checks_count,
+            diagnostic=(
+                f"invariant={inv_id} owner={meta['owner']} embedding={meta['embedding']} "
+                f"checker=present checks={checks_count}"
+            ),
+            reason=None,
+        )
+
+    if defects:
+        return dict(verdict="failed", exit=1, defects=defects, withheld_invariants=withheld, rows=rows_out)
+    if withheld:
+        return dict(verdict="withheld", exit=2, defects=[], withheld_invariants=withheld, rows=rows_out)
+    return dict(verdict="passed", exit=0, defects=[], withheld_invariants=[], rows=rows_out)
+
+
+def evaluate_proof_manifest(root: Path) -> tuple[int, str, str | None]:
+    """Verify registries/proof_manifest.toml models, owners, due_gate, files, and invariants."""
+    root = Path(root).resolve()
+    pm_path = root / "registries/proof_manifest.toml"
+    inv_path = root / "registries/invariants.toml"
+    if not spec_tpl.local_file(root, pm_path) or not spec_tpl.local_file(root, inv_path):
+        return 1, "model=manifest reason=MissingFile", "missing proof_manifest.toml or invariants.toml"
+    pm = tomllib.loads(pm_path.read_text("utf-8"))
+    inv_ids = {row["id"] for row in tomllib.loads(inv_path.read_text("utf-8")).get("invariants", [])}
+    models = {m.get("id"): m for m in pm.get("models", []) if isinstance(m, dict) and m.get("id")}
+    for mid, want in G0_MODELS.items():
+        row = models.get(mid)
+        if row is None:
+            return 1, f"model={mid} reason=MissingModel", f"missing model {mid}"
+        if not row.get("owner") or row.get("owner") != want["owner"]:
+            return 1, f"model={mid} reason=MissingModelOwner", f"model {mid} missing or wrong owner"
+        if row.get("task") != want["task"] or row.get("due_gate") != want["due_gate"]:
+            return 1, f"model={mid} reason=WrongModelScope", f"model {mid} task/due_gate mismatch"
+        if not spec_tpl.local_file(root, root / want["file"]):
+            return 1, f"model={mid} reason=MissingModelFile", f"missing {want['file']}"
+        ref_invs = tuple(row.get("invariants", ()))
+        if ref_invs != want["invariants"] or any(inv not in inv_ids for inv in ref_invs):
+            return 1, f"model={mid} reason=MissingInvariantRef", f"model {mid} invariants mismatch"
+    return 0, "models=M1,M2 owners=ok files=present", None
+
+
+def _copy_invariants_sandbox(src_root: Path, dst_root: Path) -> None:
+    """Create a lightweight isolated sandbox for Appendix C invariant negative controls."""
+    dst_root.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_root / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md", dst_root / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md")
+    shutil.copytree(src_root / "registries", dst_root / "registries", symlinks=True)
+    shutil.copytree(src_root / "models", dst_root / "models", symlinks=True)
+    needed_files = {
+        "crates/tools/registry-check/src/registries.rs",
+        "crates/lab/fos-lab/src/oracle.rs",
+        "crates/lab/fos-lab/src/lib.rs",
+    }
+    for meta in G0_INVARIANTS.values():
+        for test_file, _ in meta["checks"]:
+            needed_files.add(test_file)
+    for rel in sorted(needed_files):
+        src_file = src_root / rel
+        if src_file.is_file():
+            dst_file = dst_root / rel
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
+
+
+def run_case(
+    root: Path,
+    scratch: Path,
+    live_eval: dict,
+    case_id: str,
+    expected_rc: int,
+    expected_diag: str,
+    first_inv_hash: list[str],
+) -> tuple[int, str, str, int, str | None]:
+    """Return (observed_rc, diagnostic, verdict_tag, executed_checks, divergence)."""
+    if case_id in LIVE_INVARIANT_CASES:
+        inv_id = case_id.removeprefix("inv-")
+        row = live_eval["rows"].get(inv_id)
+        if row is None:
+            return 1, f"invariant={inv_id} reason=Unchecked", "failed", 0, f"{inv_id} not evaluated"
+        checks = int(row["executed_checks"])
+        if row["status"] == "withheld" or checks == 0:
+            return 2, row["diagnostic"], "withheld", 0, f"{inv_id} has zero executed checks"
+        if row["status"] != "passed":
+            return 1, row["diagnostic"], "failed", checks, row["diagnostic"]
+        return 0, row["diagnostic"], "passed", checks, None
+
+    if case_id == "proof-manifest-g0-models":
+        rc, diag, div = evaluate_proof_manifest(root)
+        return rc, diag, ("passed" if rc == 0 else "failed"), len(G0_MODELS), div
+
+    if case_id == "neg-zero-executed-checks-withheld":
+        # Exact fos-ov2g6 Notes control: leave FOS-INV-05 registered with zero executed checks.
+        res = evaluate_invariants(root, executed_override={"FOS-INV-05": 0})
+        if res["verdict"] == "withheld" and res["exit"] == 2 and res["withheld_invariants"] == ["FOS-INV-05"]:
+            return 2, expected_diag, "withheld", 1, None
+        return 0, f"missed_zero_checks verdict={res['verdict']}", "failed", 0, f"expected withheld FOS-INV-05, got {res}"
+
+    if case_id == "neg-missing-rust-checker-symbol":
+        box = scratch / case_id
+        _copy_invariants_sandbox(root, box)
+        oracle_rs = box / "crates/lab/fos-lab/src/oracle.rs"
+        orig = oracle_rs.read_text("utf-8")
+        mutated = re.sub(r"(?m)^\s*Budget,\s*\n", "", orig, count=1)
+        if mutated == orig:
+            return 0, "failed_to_seed_missing_symbol", "failed", 0, "could not drop Budget variant"
+        oracle_rs.write_text(mutated, "utf-8")
+        res = evaluate_invariants(box)
+        row = res["rows"].get("FOS-INV-07", {})
+        if res["exit"] == 1 and row.get("reason") == "MissingCheckerSymbol":
+            return 1, expected_diag, "failed", 1, None
+        return 0, f"missed_missing_symbol={row}", "failed", 0, f"expected MissingCheckerSymbol, got {res}"
+
+    if case_id == "neg-missing-registered-invariant":
+        box = scratch / case_id
+        _copy_invariants_sandbox(root, box)
+        inv_toml = box / "registries/invariants.toml"
+        orig = inv_toml.read_text("utf-8")
+        idx = orig.find('[[invariants]]\nid = "FOS-INV-09"')
+        if idx < 0:
+            return 0, "failed_to_seed_missing_inv", "failed", 0, "FOS-INV-09 block not found"
+        inv_toml.write_text(orig[:idx], "utf-8")
+        res = evaluate_invariants(box)
+        row = res["rows"].get("FOS-INV-09", {})
+        if res["exit"] == 1 and row.get("reason") == "MissingRegisteredInvariant":
+            return 1, expected_diag, "failed", 1, None
+        return 0, f"missed_missing_inv={row}", "failed", 0, f"expected MissingRegisteredInvariant, got {res}"
+
+    if case_id == "neg-embedding-promotion-rejected":
+        box = scratch / case_id
+        _copy_invariants_sandbox(root, box)
+        inv_toml = box / "registries/invariants.toml"
+        orig = inv_toml.read_text("utf-8")
+        target_block = 'id = "FOS-INV-02"'
+        idx = orig.find(target_block)
+        if idx < 0:
+            return 0, "failed_to_seed_promotion", "failed", 0, "FOS-INV-02 not found"
+        mutated = orig[:idx] + orig[idx:].replace('embedding = "Simulated"', 'embedding = "Native"', 1)
+        inv_toml.write_text(mutated, "utf-8")
+        res = evaluate_invariants(box)
+        row = res["rows"].get("FOS-INV-02", {})
+        if res["exit"] == 1 and row.get("reason") == "EmbeddingMismatch":
+            return 1, expected_diag, "failed", 1, None
+        return 0, f"missed_embedding_promotion={row}", "failed", 0, f"expected EmbeddingMismatch, got {res}"
+
+    if case_id == "neg-proof-manifest-missing-owner":
+        box = scratch / case_id
+        _copy_invariants_sandbox(root, box)
+        pm = box / "registries/proof_manifest.toml"
+        orig = pm.read_text("utf-8")
+        mutated = re.sub(r'(?m)^owner\s*=\s*"NUC\.02"\s*\n', "", orig, count=1)
+        if mutated == orig:
+            return 0, "failed_to_seed_missing_owner", "failed", 0, "M1 owner line not found"
+        pm.write_text(mutated, "utf-8")
+        rc, diag, _ = evaluate_proof_manifest(box)
+        if rc == 1 and diag == expected_diag:
+            return 1, expected_diag, "failed", 1, None
+        return 0, f"missed_missing_owner={diag}", "failed", 0, f"expected {expected_diag}, got {diag}"
+
+    if case_id == "repeat-clean-g0-invariants":
+        second_eval = evaluate_invariants(root)
+        second_hash = invariants_digest(root)
+        if second_eval["verdict"] != "passed":
+            return second_eval["exit"], f"repeat_failed={second_eval['verdict']}", second_eval["verdict"], 0, str(second_eval["defects"] or second_eval["withheld_invariants"])
+        if first_inv_hash and second_hash != first_inv_hash[0]:
+            return 1, "invariants_hash_drifted", "failed", 0, f"expected {first_inv_hash[0]}, observed {second_hash}"
+        return 0, expected_diag, "passed", len(G0_INVARIANTS), None
+
+    return 2, f"unknown_case={case_id}", "withheld", 0, f"unknown case {case_id}"
+
+
+def _decode_unique(text: str) -> dict:
+    def _unique(pairs):
+        if len(pairs) != len(dict(pairs)):
+            raise ValueError("duplicate JSON key")
+        return dict(pairs)
+
+    return json.loads(text, object_pairs_hook=_unique)
+
+
+def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool = False) -> str:
+    """Independently verify captured `row=g0-invariants` evidence.
+
+    Returns:
+      - "passed" iff every frozen case executed in order with non-zero live executed_checks,
+        zero withheld invariants, exact diagnostics, and matching summary.
+      - "did not run" for honest incomplete/zero runs OR when any registered live G0 invariant
+        has `executed_checks == 0` or `verdict == "withheld"` (exact fos-ov2g6 Notes control).
+      - Raises ValueError on any contradiction, foreign receipt, forged summary, or leaked canary.
+    """
+    run = manifest["run"]
+    tree = manifest["tree"]
+    lane_row = manifest["subjects"][OBLIGATION]
+    expected_fixture = lane_row["fixture"]
+    canary = hashlib.sha256(run.encode("utf-8")).hexdigest()
+    if canary in log:
+        raise ValueError("unredacted g0-invariants canary in log")
+
+    lines = [line for line in log.splitlines() if line.startswith("row=g0-invariants")]
+    if interrupted and lines and not lines[-1].endswith("}"):
+        lines.pop()
+
+    summary = None
+    if lines and lines[-1].startswith(SUMMARY_PREFIX):
+        summary = decode(lines.pop()[len(SUMMARY_PREFIX):])
+
+    count = len(CASES)
+    if not lines:
+        if summary is not None:
+            if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
+                raise ValueError("malformed g0-invariants summary")
+            if summary["passed"] != 0 or summary["expected"] != count:
+                raise ValueError("forged g0-invariants summary for zero rows")
+        return "did not run"
+
+    seen: set[int] = set()
+    attempt: str | None = None
+    prev_step = 0
+    withheld_live: list[str] = []
+
+    for line in lines:
+        if not line.startswith(ROW_PREFIX):
+            raise ValueError("unexpected g0-invariants row prefix")
+        row = decode(line[len(ROW_PREFIX):])
+        if not isinstance(row, dict) or set(row.keys()) != ROW_KEYS:
+            raise ValueError("malformed g0-invariants row keys")
+        step = row["step"]
+        if type(step) is not int or not 1 <= step <= count or step in seen or step <= prev_step:
+            raise ValueError("duplicate, unknown, or out-of-order g0-invariants step")
+        prev_step = step
+        seen.add(step)
+        case_id, expected_rc, expected_diag = CASES[step - 1]
+        if attempt is None:
+            attempt = row["attempt"]
+        if (
+            not isinstance(attempt, str)
+            or not re.fullmatch(r"fos-g0-inv-[\w-]+", attempt)
+            or row["attempt"] != attempt
+            or row["run"] != run
+            or row["tree"] != tree
+            or row["case"] != case_id
+            or row["embedding"] != EMBEDDING
+            or row["target"] != TARGET
+            or row["fixture"] != expected_fixture
+            or row["replay_cmd"] != REPLAY_CMD
+            or type(row["elapsed_ms"]) is not int
+            or row["elapsed_ms"] < 0
+            or type(row["executed_checks"]) is not int
+            or row["executed_checks"] < 0
+            or row["leaked_canary"] is not False
+        ):
+            raise ValueError(f"invalid g0-invariants observation at step {step}")
+
+        # Exact fos-ov2g6 Notes enforcement: ANY live registered invariant with zero executed
+        # checks or a withheld status MUST withhold the gate verdict (even if child exited 0).
+        if case_id in LIVE_INVARIANT_CASES and (
+            row["executed_checks"] == 0 or row["verdict"] == "withheld"
+        ):
+            inv_id = case_id.removeprefix("inv-")
+            withheld_live.append(inv_id)
+            continue
+
+        expected_verdict = {0: "passed", 1: "failed", 2: "withheld"}[expected_rc]
+        if (
+            type(row["expected"]) is not int
+            or row["expected"] != expected_rc
+            or type(row["observed"]) is not int
+            or row["observed"] != expected_rc
+            or row["verdict"] != expected_verdict
+            or row["diagnostic"] != expected_diag
+            or row["matched"] is not True
+            or row["first_divergence"] is not None
+            or row["executed_checks"] < 1
+        ):
+            raise ValueError(f"invalid g0-invariants result at step {step}")
+
+    if withheld_live:
+        return "did not run"
+
+    if summary is not None:
+        if len(seen) != count:
+            raise ValueError("forged g0-invariants summary with omitted rows")
+        if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
+            raise ValueError("malformed g0-invariants summary")
+        inv_hash = summary.get("invariants_sha256")
+        if not isinstance(inv_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", inv_hash):
+            raise ValueError("invalid g0-invariants digest")
+        if summary.get("withheld_invariants"):
+            return "did not run"
+        want_summary = dict(
+            run=run,
+            attempt=attempt,
+            tree=tree,
+            embedding=EMBEDDING,
+            target=TARGET,
+            fixture=expected_fixture,
+            expected=count,
+            passed=count,
+            failed=[],
+            unrun=[],
+            duplicates=[],
+            foreign=[],
+            withheld_invariants=[],
+            replay_cmd=REPLAY_CMD,
+            invariants_sha256=inv_hash,
+        )
+        if summary != want_summary:
+            raise ValueError("invalid g0-invariants summary")
+
+    if len(seen) == count and summary is not None:
+        return "passed"
+    return "did not run"
+
+
+def judge(log: str, rc: int | None, expected: dict, lane_row: dict) -> str:
+    """Three-state landing-gate verifier callable for `Appendix C G0 checkers`."""
+    if lane_row.get("embedding") != EMBEDDING or lane_row.get("target") != TARGET:
+        return "failed"
+    interrupted = rc is None or rc in (2, 102, 103, 120, 124) or rc < 0
+    if rc != 0 and not interrupted:
+        return "failed"
+    try:
+        status = complete(log, expected, _decode_unique, interrupted)
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return "failed"
+    if status == "passed" and rc == 0:
+        return "passed"
+    return "did not run"
+
+
+def run_cli(root: Path, tree: str, run_id: str) -> int:
+    """Execute all frozen Appendix C G0 invariant cases and emit canonical `row=g0-invariants` lines."""
+    root = Path(root).resolve()
+    fixture = fixture_digest(root)
+    attempt = f"fos-g0-inv-{uuid.uuid4().hex[:12]}"
+    canary = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    os.environ["FOS_G0_INV_CANARY"] = canary
+
+    first_hash: list[str] = []
+    try:
+        first_hash.append(invariants_digest(root))
+    except OSError:
+        first_hash = []
+
+    live_eval = evaluate_invariants(root)
+    passed = 0
+    failed: list[str] = []
+    unrun: list[str] = []
+    withheld_live = list(live_eval.get("withheld_invariants", []))
+
+    scratch_base = os.environ.get("BIG_SCRATCH")
+    with tempfile.TemporaryDirectory(prefix="fos-g0-inv-", dir=scratch_base) as tmp:
+        scratch = Path(tmp).resolve()
+        for step, (case_id, expected_rc, expected_diag) in enumerate(CASES, 1):
+            t0 = time.monotonic()
+            observed_rc, diag, verdict_tag, executed_checks, div = run_case(
+                root, scratch, live_eval, case_id, expected_rc, expected_diag, first_hash
+            )
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            leaked = canary in diag or (div is not None and canary in div)
+            if leaked:
+                diag = "REDACTED_CANARY"
+                div = "canary leaked in diagnostic"
+            matched = (
+                observed_rc == expected_rc
+                and diag == expected_diag
+                and div is None
+                and not leaked
+            )
+            if case_id in LIVE_INVARIANT_CASES and (verdict_tag == "withheld" or executed_checks == 0):
+                unrun.append(case_id)
+            elif matched:
+                passed += 1
+            elif observed_rc == 2 and expected_rc != 2:
+                unrun.append(case_id)
+            else:
+                failed.append(case_id)
+            row = dict(
+                run=run_id,
+                attempt=attempt,
+                tree=tree,
+                step=step,
+                case=case_id,
+                embedding=EMBEDDING,
+                target=TARGET,
+                fixture=fixture,
+                expected=expected_rc,
+                observed=observed_rc,
+                verdict=verdict_tag,
+                executed_checks=executed_checks,
+                diagnostic=diag,
+                matched=matched,
+                first_divergence=div,
+                leaked_canary=leaked,
+                elapsed_ms=elapsed_ms,
+                replay_cmd=REPLAY_CMD,
+            )
+            print(ROW_PREFIX + json.dumps(row, sort_keys=True), flush=True)
+
+    summary = dict(
+        run=run_id,
+        attempt=attempt,
+        tree=tree,
+        embedding=EMBEDDING,
+        target=TARGET,
+        fixture=fixture,
+        expected=len(CASES),
+        passed=passed,
+        failed=failed,
+        unrun=unrun,
+        duplicates=[],
+        foreign=[],
+        withheld_invariants=withheld_live,
+        replay_cmd=REPLAY_CMD,
+        invariants_sha256=first_hash[0] if first_hash else ("0" * 64),
+    )
+    print(SUMMARY_PREFIX + json.dumps(summary, sort_keys=True), flush=True)
+    if failed:
+        return 1
+    if withheld_live or unrun or passed != len(CASES):
+        return 2
+    return 0
+
+
+def verifier_descriptor(tree: str, run: str, root: Path = ROOT) -> dict:
+    """Return the landing_gate.py QUALIFIED_G0_VERIFIERS entry for `Appendix C G0 checkers`."""
+    return dict(
+        obligation=OBLIGATION,
+        gate="G0",
+        increment="GOV.02",
+        target=TARGET,
+        embedding=EMBEDDING,
+        kind=KIND,
+        min_cases=1,
+        checker=CHECKER,
+        fixture=fixture_digest(root),
+        cases=[case_id for case_id, _, _ in CASES],
+        command=[
+            "python3", "-IB", "scripts/g0_invariants_evidence.py",
+            "--tree", tree, "--run", run,
+        ],
+        judge=judge,
+        require_source_receipt=False,
+        local_static=True,
+    )
+
+
+class G0InvariantsEvidenceTests(unittest.TestCase):
+    """Self-contained controls for fos-ov2g6 (valid, zero-check withhold, omitted, foreign, canary)."""
+
+    def _run_live(self, tree: str, run_id: str) -> tuple[int, str, dict]:
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(Path(__file__).resolve()), "--tree", tree, "--run", run_id],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        manifest = dict(
+            run=run_id,
+            tree=tree,
+            subjects={
+                OBLIGATION: dict(
+                    embedding=EMBEDDING,
+                    target=TARGET,
+                    fixture=fixture_digest(ROOT),
+                    cases=[c for c, _, _ in CASES],
+                )
+            },
+        )
+        return proc.returncode, proc.stdout, manifest
+
+    def test_live_tree_passes_and_judges_valid(self):
+        run_id = "00000000-0000-0000-0000-000000002901"
+        tree = "a" * 40
+        rc, log, manifest = self._run_live(tree, run_id)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(judge(log, rc, manifest, manifest["subjects"][OBLIGATION]), "passed")
+
+    def test_notes_control_zero_executed_checks_names_invariant_and_withholds_verdict(self):
+        res = evaluate_invariants(ROOT, executed_override={"FOS-INV-05": 0})
+        self.assertEqual(res["verdict"], "withheld")
+        self.assertEqual(res["exit"], 2)
+        self.assertEqual(res["withheld_invariants"], ["FOS-INV-05"])
+        self.assertEqual(res["rows"]["FOS-INV-05"]["diagnostic"],
+                         "withheld invariant=FOS-INV-05 reason=ZeroExecutedChecks")
+
+        # Also prove judge() withholds the gate verdict if a live invariant row claims executed_checks=0
+        # even when the child exited 0 and claimed matched=True!
+        run_id = "00000000-0000-0000-0000-000000002902"
+        tree = "b" * 40
+        rc, log, manifest = self._run_live(tree, run_id)
+        self.assertEqual(rc, 0)
+        lane_row = manifest["subjects"][OBLIGATION]
+        mutated_lines = []
+        for line in log.splitlines():
+            if line.startswith(ROW_PREFIX):
+                row = json.loads(line[len(ROW_PREFIX):])
+                if row["case"] == "inv-FOS-INV-05":
+                    row["executed_checks"] = 0
+                mutated_lines.append(ROW_PREFIX + json.dumps(row, sort_keys=True))
+            else:
+                mutated_lines.append(line)
+        self.assertEqual(judge("\n".join(mutated_lines), 0, manifest, lane_row), "did not run")
+
+    def test_omitted_case_foreign_receipt_zero_cases_and_leaked_canary(self):
+        run_id = "00000000-0000-0000-0000-000000002903"
+        tree = "c" * 40
+        rc, log, manifest = self._run_live(tree, run_id)
+        self.assertEqual(rc, 0)
+        lane_row = manifest["subjects"][OBLIGATION]
+        lines = log.splitlines()
+
+        # 1. Zero executed cases -> did not run.
+        self.assertEqual(judge("", 0, manifest, lane_row), "did not run")
+
+        # 2. Omitted row with forged summary -> failed.
+        self.assertEqual(judge("\n".join(lines[:-2] + [lines[-1]]), 0, manifest, lane_row), "failed")
+
+        # 3. Cleanly truncated without summary -> did not run.
+        self.assertEqual(judge("\n".join(lines[:-2]), 0, manifest, lane_row), "did not run")
+
+        # 4. Foreign run / tree / fixture -> failed.
+        for field, bad_val in (("run", "00000000-0000-0000-0000-00000000ffff"), ("tree", "d" * 40)):
+            other = dict(manifest, **{field: bad_val})
+            self.assertEqual(judge(log, 0, other, lane_row), "failed")
+
+        bad_fixture = dict(manifest, subjects={OBLIGATION: dict(lane_row, fixture="0" * 64)})
+        self.assertEqual(judge(log, 0, bad_fixture, bad_fixture["subjects"][OBLIGATION]), "failed")
+
+        # 5. Leaked canary -> failed.
+        canary = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+        self.assertEqual(judge(log + "\n" + canary, 0, manifest, lane_row), "failed")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Appendix C G0 checkers verifier (fos-ov2g6).")
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--tree", default="local")
+    parser.add_argument("--run", default=None)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(G0InvariantsEvidenceTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    run_id = args.run or str(uuid.uuid4())
+    return run_cli(args.root, args.tree, run_id)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

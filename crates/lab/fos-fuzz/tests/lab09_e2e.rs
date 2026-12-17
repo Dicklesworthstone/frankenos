@@ -19,6 +19,21 @@ fn lab09_e2e_harness_passes_all_cases() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    if std::env::var_os("FOS_LAB09_RUN").is_some() {
+        let mut row_count = 0usize;
+        let mut summary_count = 0usize;
+        for line in stdout.lines() {
+            if line.starts_with("row=lab09 ") {
+                row_count += 1;
+                println!("{line}");
+            } else if line.starts_with("row=lab09-summary ") {
+                summary_count += 1;
+                println!("{line}");
+            }
+        }
+        assert_eq!(row_count, 29, "missing or extra LAB.09 gate rows");
+        assert_eq!(summary_count, 1, "missing LAB.09 gate summary");
+    }
     assert!(
         output.status.success(),
         "LAB.09 E2E harness failed (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",

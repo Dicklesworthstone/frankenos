@@ -50,6 +50,7 @@ class Cases:
         self.binary = args.bin.resolve()
         self.scratch = Path(tempfile.mkdtemp(prefix=f"{lab}-e2e-", dir=os.getenv("BIG_SCRATCH")))
         self.events = []
+        self._payload_meta = []
         self.meta = {
             "run": f"{lab}-{uuid.uuid4().hex}", "tree": args.tree,
             "runner_sha256": digest(Path(script).read_bytes()),
@@ -64,6 +65,10 @@ class Cases:
         start = time.monotonic()
         observed = {}
         status, reason, leaked = "did-not-run", None, False
+        payload_meta = dict(
+            parser_target=None, error_code=None, replay_digest=None,
+            input_sha256=None, minimized_sha256=None,
+        )
         try:
             result = subprocess.run(command, capture_output=True, timeout=30, check=False,
                                     env={**os.environ, f"FOS_{self.lab.upper()}_CANARY_TOKEN": canary})
@@ -80,6 +85,13 @@ class Cases:
                 raise Invalid("expected a JSON object")
             if payload.get("status") in ("passed", "failed", "faulted", "unavailable"):
                 observed["status"] = payload["status"]
+            payload_meta = dict(
+                parser_target=payload.get("target") if isinstance(payload.get("target"), str) else None,
+                error_code=payload.get("error_code") if isinstance(payload.get("error_code"), str) else None,
+                replay_digest=payload.get("replay_digest") if isinstance(payload.get("replay_digest"), str) else None,
+                input_sha256=payload.get("input_sha256") if isinstance(payload.get("input_sha256"), str) else None,
+                minimized_sha256=payload.get("minimized_sha256") if isinstance(payload.get("minimized_sha256"), str) else None,
+            )
             if validate:
                 reason = validate(payload)
             reason = reason or check_fields(expected, payload)
@@ -90,6 +102,7 @@ class Cases:
             reason = str(exc)
         except (subprocess.TimeoutExpired, OSError):
             reason = "subject or fixture unavailable"
+        self._payload_meta.append(payload_meta)
         self.events.append(dict(
             self.meta, case=name, attempt=attempt, step=len(self.events) + 1,
             status=status, first_divergence=reason, leaked_canary=leaked,
@@ -118,6 +131,58 @@ def main(lab, script, binary, cases, run_suite, argv=None):
         with path.open("x", encoding="utf-8") as out:
             for event in run.events:
                 print(json.dumps(event, sort_keys=True), file=out)
+        raw_lab09_run = os.getenv("FOS_LAB09_RUN") if lab == "lab09" else None
+        if raw_lab09_run:
+            import hashlib
+            import lab09_evidence as lab09_ev
+            gate_run = str(uuid.UUID(raw_lab09_run))
+            gate_tree = os.getenv("RCH_BUILD_SOURCE") or args.tree
+            gate_fixture = lab09_ev.fixture_digest()
+            gate_attempt = f"fos-lab09-{uuid.uuid4().hex[:12]}"
+            gate_canary = hashlib.sha256(gate_run.encode("utf-8")).hexdigest()
+            for idx, (ev, pmeta) in enumerate(zip(run.events, run._payload_meta, strict=True), 1):
+                leaked = bool(ev.get("leaked_canary", False)) or (gate_canary in json.dumps(ev))
+                obs_exit = ev.get("observed", {}).get("exit")
+                exp_exit = ev.get("expected", {}).get("exit")
+                row = dict(
+                    run=gate_run,
+                    attempt=gate_attempt,
+                    tree=gate_tree,
+                    step=idx,
+                    case=ev["case"],
+                    embedding="Simulated",
+                    target=lab09_ev.TARGET,
+                    fixture=gate_fixture,
+                    expected=int(exp_exit) if isinstance(exp_exit, int) else 0,
+                    observed=int(obs_exit) if isinstance(obs_exit, int) else 2,
+                    parser_target=pmeta["parser_target"],
+                    error_code=pmeta["error_code"],
+                    replay_digest=pmeta["replay_digest"],
+                    input_sha256=pmeta["input_sha256"],
+                    minimized_sha256=pmeta["minimized_sha256"],
+                    matched=(ev["status"] == "passed") and not leaked,
+                    first_divergence=ev.get("first_divergence"),
+                    leaked_canary=leaked,
+                    elapsed_ms=int(ev.get("elapsed_ms", 0)),
+                    replay_cmd=lab09_ev.REPLAY_CMD,
+                )
+                print(lab09_ev.ROW_PREFIX + json.dumps(row, sort_keys=True), flush=True)
+            gate_summary = dict(
+                run=gate_run,
+                attempt=gate_attempt,
+                tree=gate_tree,
+                embedding="Simulated",
+                target=lab09_ev.TARGET,
+                fixture=gate_fixture,
+                expected=len(cases),
+                passed=summary["cases_passed"],
+                failed=[e["case"] for e in run.events if e["status"] == "failed"],
+                unrun=summary["unrun"],
+                duplicates=[],
+                foreign=[],
+                replay_cmd=lab09_ev.REPLAY_CMD,
+            )
+            print(lab09_ev.SUMMARY_PREFIX + json.dumps(gate_summary, sort_keys=True), flush=True)
         print(json.dumps(dict(run.meta, events_path=str(path), **summary), sort_keys=True, indent=2))
         return code
     except OSError:
