@@ -294,10 +294,16 @@ impl WorkspaceJail {
         Ok((norm_parts.join("/"), cur))
     }
 
-    /// Deterministically digest every regular file under `workspace_root`.
-    pub fn tree_digest(&self) -> Result<(String, usize), WorkflowError> {
+    /// Return deterministic `rel_path -> blake3_hex(bytes)` for every regular file under root.
+    pub fn tree_map(&self) -> Result<BTreeMap<String, String>, WorkflowError> {
         let mut entries: BTreeMap<String, String> = BTreeMap::new();
         self.collect_tree(&self.root, String::new(), &mut entries)?;
+        Ok(entries)
+    }
+
+    /// Deterministically digest every regular file under `workspace_root`.
+    pub fn tree_digest(&self) -> Result<(String, usize), WorkflowError> {
+        let entries = self.tree_map()?;
         let arr: Vec<JsonValue> = entries
             .iter()
             .map(|(path, digest)| {
@@ -392,6 +398,36 @@ pub struct CommittedEdit {
     pub undone_by_seq: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchStatus {
+    Active,
+    Promoted,
+    Discarded,
+}
+
+impl BranchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Promoted => "Promoted",
+            Self::Discarded => "Discarded",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkBranchRecord {
+    pub branch: String,
+    pub agent: String,
+    pub base_tree_digest: String,
+    pub fork_seq: u64,
+    pub status: BranchStatus,
+    pub budget_spent: u64,
+    pub edit_count: u64,
+    pub promoted_seq: Option<u64>,
+    pub discarded_seq: Option<u64>,
+}
+
 /// Complete operational workspace state derived strictly by replaying verified `HostedWitness` records.
 #[derive(Clone, Debug)]
 pub struct WorkspaceProjection {
@@ -409,6 +445,7 @@ pub struct WorkspaceProjection {
     pub edits_by_idem: BTreeMap<(String, String, String), usize>,
     pub edits_by_op: BTreeMap<String, usize>,
     pub refused_exfil_count: u64,
+    pub branches: BTreeMap<String, ForkBranchRecord>,
 }
 
 impl WorkspaceProjection {
@@ -428,6 +465,7 @@ impl WorkspaceProjection {
             edits_by_idem: BTreeMap::new(),
             edits_by_op: BTreeMap::new(),
             refused_exfil_count: 0,
+            branches: BTreeMap::new(),
         };
 
         for rec in records {
@@ -583,6 +621,51 @@ impl WorkspaceProjection {
                             let undone_op = req_field_str(receipt, "undone_edit_op_id")?;
                             if let Some(&idx) = proj.edits_by_op.get(&undone_op) {
                                 proj.edits[idx].undone_by_seq = Some(rec.seq);
+                            }
+                        }
+                        "workspace.fork" => {
+                            let branch = req_field_str(receipt, "branch")?;
+                            let base_tree_digest = req_field_str(receipt, "base_tree_digest")?;
+                            proj.branches.insert(
+                                branch.clone(),
+                                ForkBranchRecord {
+                                    branch,
+                                    agent: rec.principal.clone(),
+                                    base_tree_digest,
+                                    fork_seq: rec.seq,
+                                    status: BranchStatus::Active,
+                                    budget_spent: 0,
+                                    edit_count: 0,
+                                    promoted_seq: None,
+                                    discarded_seq: None,
+                                },
+                            );
+                        }
+                        "workspace.fork.edit" => {
+                            let branch = req_field_str(receipt, "branch")?;
+                            let cost = req_field_u64(receipt, "cost")?;
+                            if let Some(child_ledger) = proj.child_budgets.get_mut(&rec.principal) {
+                                child_ledger.spend_direct(cost).map_err(budget_err)?;
+                            } else if let Some(root) = proj.root_budget.as_mut() {
+                                root.spend_direct(cost).map_err(budget_err)?;
+                            }
+                            if let Some(br) = proj.branches.get_mut(&branch) {
+                                br.budget_spent = br.budget_spent.saturating_add(cost);
+                                br.edit_count = br.edit_count.saturating_add(1);
+                            }
+                        }
+                        "workspace.promote" => {
+                            let branch = req_field_str(receipt, "branch")?;
+                            if let Some(br) = proj.branches.get_mut(&branch) {
+                                br.status = BranchStatus::Promoted;
+                                br.promoted_seq = Some(rec.seq);
+                            }
+                        }
+                        "workspace.discard" => {
+                            let branch = req_field_str(receipt, "branch")?;
+                            if let Some(br) = proj.branches.get_mut(&branch) {
+                                br.status = BranchStatus::Discarded;
+                                br.discarded_seq = Some(rec.seq);
                             }
                         }
                         _ => {}
@@ -1582,33 +1665,49 @@ pub fn workspace_undo(
     for edit in targets {
         let (_norm, phys_path) = ws.resolve_rel(&edit.path)?;
         if !force && checked_paths.insert(edit.path.clone()) {
-            let current_bytes = fs::read(&phys_path).map_err(|_| {
-                WorkflowError::new(
-                    "EXTERNAL_MODIFICATION_CONFLICT",
-                    format!(
-                        "file `{}` missing on disk before undo (expected {})",
-                        edit.path, edit.post_digest
-                    ),
-                    JsonValue::obj(vec![
-                        ("path", JsonValue::str_val(&edit.path)),
-                        ("expected_digest", JsonValue::str_val(&edit.post_digest)),
-                    ]),
-                )
-            })?;
-            let observed = blake3_hex(&current_bytes);
-            if observed != edit.post_digest {
-                return Err(WorkflowError::new(
-                    "EXTERNAL_MODIFICATION_CONFLICT",
-                    format!(
-                        "file `{}` was modified outside the hosted plane (expected {}, observed {})",
-                        edit.path, edit.post_digest, observed
-                    ),
-                    JsonValue::obj(vec![
-                        ("path", JsonValue::str_val(&edit.path)),
-                        ("expected_digest", JsonValue::str_val(&edit.post_digest)),
-                        ("observed_digest", JsonValue::str_val(&observed)),
-                    ]),
-                ));
+            if edit.post_digest == "absent" {
+                if phys_path.exists() {
+                    return Err(WorkflowError::new(
+                        "EXTERNAL_MODIFICATION_CONFLICT",
+                        format!(
+                            "file `{}` reappeared on disk after recorded removal",
+                            edit.path
+                        ),
+                        JsonValue::obj(vec![
+                            ("path", JsonValue::str_val(&edit.path)),
+                            ("expected_digest", JsonValue::str_val("absent")),
+                        ]),
+                    ));
+                }
+            } else {
+                let current_bytes = fs::read(&phys_path).map_err(|_| {
+                    WorkflowError::new(
+                        "EXTERNAL_MODIFICATION_CONFLICT",
+                        format!(
+                            "file `{}` missing on disk before undo (expected {})",
+                            edit.path, edit.post_digest
+                        ),
+                        JsonValue::obj(vec![
+                            ("path", JsonValue::str_val(&edit.path)),
+                            ("expected_digest", JsonValue::str_val(&edit.post_digest)),
+                        ]),
+                    )
+                })?;
+                let observed = blake3_hex(&current_bytes);
+                if observed != edit.post_digest {
+                    return Err(WorkflowError::new(
+                        "EXTERNAL_MODIFICATION_CONFLICT",
+                        format!(
+                            "file `{}` was modified outside the hosted plane (expected {}, observed {})",
+                            edit.path, edit.post_digest, observed
+                        ),
+                        JsonValue::obj(vec![
+                            ("path", JsonValue::str_val(&edit.path)),
+                            ("expected_digest", JsonValue::str_val(&edit.post_digest)),
+                            ("observed_digest", JsonValue::str_val(&observed)),
+                        ]),
+                    ));
+                }
             }
         }
         let restore_bytes = if edit.pre_existed {
@@ -1773,6 +1872,20 @@ pub fn workspace_situation(
         .iter()
         .filter(|e| e.undone_by_seq.is_some())
         .count();
+    let branches: Vec<JsonValue> = proj
+        .branches
+        .values()
+        .map(|b| {
+            JsonValue::obj(vec![
+                ("branch", JsonValue::str_val(&b.branch)),
+                ("agent", JsonValue::str_val(&b.agent)),
+                ("status", JsonValue::str_val(b.status.as_str())),
+                ("base_tree_digest", JsonValue::str_val(&b.base_tree_digest)),
+                ("budget_spent", JsonValue::Int(b.budget_spent as i64)),
+                ("edit_count", JsonValue::Int(b.edit_count as i64)),
+            ])
+        })
+        .collect();
     let matches_initial = proj.initial_tree_digest.as_deref() == Some(tree_digest.as_str());
     Ok(ok_envelope(
         confinement.achieved_level.as_str(),
@@ -1787,6 +1900,7 @@ pub fn workspace_situation(
             ("child_budgets", JsonValue::Array(child_budgets)),
             ("active_leases", JsonValue::Array(active_leases)),
             ("lease_conflicts", JsonValue::Int(proj.lease_conflicts as i64)),
+            ("branches", JsonValue::Array(branches)),
             ("committed_edits_total", JsonValue::Int(proj.edits.len() as i64)),
             ("active_edits", JsonValue::Int(active_edits as i64)),
             ("undone_edits", JsonValue::Int(undone_edits as i64)),
@@ -2115,4 +2229,888 @@ pub fn workspace_swarm_run(
         ),
         ("meta", hosted_meta("COOPERATIVE_GATE")),
     ]))
+}
+
+fn validate_branch_name(branch: &str) -> Result<(), WorkflowError> {
+    if branch.is_empty()
+        || branch.len() > 48
+        || branch.starts_with('.')
+        || branch.contains("..")
+        || !branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            format!("invalid fork branch name `{branch}`"),
+            JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
+        ));
+    }
+    Ok(())
+}
+
+fn fork_dir_in_profile(jail: &ProfileJail, branch: &str) -> Result<PathBuf, WorkflowError> {
+    validate_branch_name(branch)?;
+    jail.resolve_rel(&format!("forks/{branch}"))
+        .map_err(WorkflowError::from_plane)
+}
+
+fn diff_line_counts(primary: &[u8], branch: &[u8]) -> (usize, usize) {
+    let p_text = String::from_utf8_lossy(primary);
+    let b_text = String::from_utf8_lossy(branch);
+    let p_lines: Vec<&str> = p_text.lines().collect();
+    let b_lines: Vec<&str> = b_text.lines().collect();
+    let mut prefix = 0usize;
+    while prefix < p_lines.len() && prefix < b_lines.len() && p_lines[prefix] == b_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix + prefix < p_lines.len()
+        && suffix + prefix < b_lines.len()
+        && p_lines[p_lines.len() - 1 - suffix] == b_lines[b_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let removed = p_lines.len().saturating_sub(prefix + suffix);
+    let added = b_lines.len().saturating_sub(prefix + suffix);
+    (added, removed)
+}
+
+/// Fork the primary workspace into an isolated candidate branch directory under `<profile>/forks/<branch>/`.
+/// Primary workspace files are copied read-only without mutating the primary workspace.
+pub fn workspace_fork(
+    profile_root: &Path,
+    workspace_root: &Path,
+    branch: &str,
+    agent: &str,
+) -> Result<JsonValue, WorkflowError> {
+    validate_branch_name(branch)?;
+    validate_agent_name(agent)?;
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    ensure_disjoint_roots(&jail, &ws)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    if proj.branches.contains_key(branch) {
+        return Err(WorkflowError::new(
+            "BRANCH_ALREADY_EXISTS",
+            format!("fork branch `{branch}` already exists in this profile"),
+            JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
+        ));
+    }
+
+    let fork_dir = fork_dir_in_profile(&jail, branch)?;
+    if fork_dir.exists() {
+        return Err(WorkflowError::new(
+            "BRANCH_ALREADY_EXISTS",
+            format!("fork staging directory already exists: {}", fork_dir.display()),
+            JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
+        ));
+    }
+
+    let (base_tree_digest, file_count) = ws.tree_digest()?;
+    let primary_map = ws.tree_map()?;
+
+    let op_seq = witness.head_seq() + 1;
+    let op_id = format!("op-fork-{branch}-{op_seq}");
+    witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                ("branch", JsonValue::str_val(branch)),
+                ("base_tree_digest", JsonValue::str_val(&base_tree_digest)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+
+    fs::create_dir_all(&fork_dir).map_err(|e| {
+        WorkflowError::new(
+            "IO_ERROR",
+            format!("create fork dir {} failed: {e}", fork_dir.display()),
+            JsonValue::Null,
+        )
+    })?;
+    let fork_jail = WorkspaceJail::open(&fork_dir)?;
+    for rel in primary_map.keys() {
+        let (_n1, src) = ws.resolve_rel(rel)?;
+        let (_n2, dst) = fork_jail.resolve_rel(rel)?;
+        let bytes = fs::read(&src).map_err(|e| {
+            WorkflowError::new("IO_ERROR", format!("read source {rel} failed: {e}"), JsonValue::Null)
+        })?;
+        atomic_write_file(&dst, &bytes, op_seq)?;
+    }
+
+    let commit = witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("workspace.fork")),
+                        ("branch", JsonValue::str_val(branch)),
+                        ("base_tree_digest", JsonValue::str_val(&base_tree_digest)),
+                        ("file_count", JsonValue::Int(file_count as i64)),
+                    ]),
+                ),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("branch", JsonValue::str_val(branch)),
+            ("agent", JsonValue::str_val(agent)),
+            ("status", JsonValue::str_val(BranchStatus::Active.as_str())),
+            ("base_tree_digest", JsonValue::str_val(&base_tree_digest)),
+            ("file_count", JsonValue::Int(file_count as i64)),
+            (
+                "fork_root",
+                JsonValue::str_val(fork_jail.root().to_string_lossy().as_ref()),
+            ),
+            ("witness_seq", JsonValue::Int(commit.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    ))
+}
+
+/// Apply a guarded, budgeted, Witness-audited edit strictly inside an isolated candidate fork
+/// branch without touching the primary workspace.
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_fork_edit(
+    profile_root: &Path,
+    workspace_root: &Path,
+    branch: &str,
+    agent: &str,
+    rel_path: &str,
+    new_bytes: &[u8],
+    cost: u64,
+) -> Result<JsonValue, WorkflowError> {
+    validate_branch_name(branch)?;
+    validate_agent_name(agent)?;
+    if new_bytes.len() > MAX_EDIT_BYTES {
+        return Err(WorkflowError::new(
+            "EDIT_TOO_LARGE",
+            format!("edit payload {} exceeds limit {MAX_EDIT_BYTES}", new_bytes.len()),
+            JsonValue::Null,
+        ));
+    }
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (jail, mut witness, mut depot) = open_profile_stores(profile_root)?;
+    ensure_disjoint_roots(&jail, &ws)?;
+    let mut proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    let Some(br) = proj.branches.get(branch) else {
+        return Err(WorkflowError::new(
+            "BRANCH_NOT_FOUND",
+            format!("fork branch `{branch}` does not exist"),
+            JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
+        ));
+    };
+    if br.status != BranchStatus::Active {
+        return Err(WorkflowError::new(
+            "BRANCH_NOT_ACTIVE",
+            format!("fork branch `{branch}` is `{}` and cannot be edited", br.status.as_str()),
+            JsonValue::obj(vec![
+                ("branch", JsonValue::str_val(branch)),
+                ("status", JsonValue::str_val(br.status.as_str())),
+            ]),
+        ));
+    }
+
+    let fork_dir = fork_dir_in_profile(&jail, branch)?;
+    let fork_jail = WorkspaceJail::open(&fork_dir)?;
+    let (norm_path, phys_path) = fork_jail.resolve_rel(rel_path)?;
+    let post_digest = blake3_hex(new_bytes);
+
+    if detect_forbidden_secret(new_bytes).is_some() {
+        let ref_op = format!("op-fork-refused-{}", witness.head_seq() + 1);
+        witness
+            .append(
+                &ref_op,
+                agent,
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("edit.refused")),
+                    ("reason", JsonValue::str_val("EXFIL_REFUSED")),
+                    ("branch", JsonValue::str_val(branch)),
+                    ("path", JsonValue::str_val(&norm_path)),
+                    ("payload_digest", JsonValue::str_val(&post_digest)),
+                ]),
+            )
+            .map_err(WorkflowError::from_plane)?;
+        let _ = rebuild_and_persist_atlas(&jail)?;
+        return Err(WorkflowError::new(
+            "EXFIL_REFUSED",
+            format!("refused writing secret/canary material into fork `{branch}:{norm_path}`"),
+            JsonValue::obj(vec![
+                ("branch", JsonValue::str_val(branch)),
+                ("path", JsonValue::str_val(&norm_path)),
+            ]),
+        ));
+    }
+
+    // Charge conserved budget (child ledger if carved, else root ledger; reserves protected).
+    let remaining_after = if let Some(child) = proj.child_budgets.get_mut(agent) {
+        child.spend_direct(cost).map_err(budget_err)?;
+        child.available()
+    } else if let Some(root) = proj.root_budget.as_mut() {
+        root.spend_direct(cost).map_err(budget_err)?;
+        root.available()
+    } else {
+        return Err(WorkflowError::new(
+            "WORKSPACE_NOT_INITIALIZED",
+            "missing budget ledger",
+            JsonValue::Null,
+        ));
+    };
+
+    let op_seq = witness.head_seq() + 1;
+    let op_id = format!("op-fork-edit-{branch}-{op_seq}");
+    let (sealed_post_digest, _) = seal_snapshot_in_depot(
+        &mut depot,
+        &mut witness,
+        agent,
+        &format!("{op_id}-post"),
+        &format!("fork-{branch}-s{op_seq}"),
+        new_bytes,
+    )?;
+
+    witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork.edit")),
+                ("branch", JsonValue::str_val(branch)),
+                ("path", JsonValue::str_val(&norm_path)),
+                ("cost", JsonValue::Int(cost as i64)),
+                ("post_digest", JsonValue::str_val(&sealed_post_digest)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+
+    atomic_write_file(&phys_path, new_bytes, op_seq)?;
+
+    let commit = witness
+        .append(
+            &op_id,
+            agent,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork.edit")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("workspace.fork.edit")),
+                        ("branch", JsonValue::str_val(branch)),
+                        ("path", JsonValue::str_val(&norm_path)),
+                        ("cost", JsonValue::Int(cost as i64)),
+                        ("post_digest", JsonValue::str_val(&sealed_post_digest)),
+                        ("bytes_written", JsonValue::Int(new_bytes.len() as i64)),
+                    ]),
+                ),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let (branch_tree_digest, _) = fork_jail.tree_digest()?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("branch", JsonValue::str_val(branch)),
+            ("agent", JsonValue::str_val(agent)),
+            ("path", JsonValue::str_val(&norm_path)),
+            ("charged", JsonValue::Int(cost as i64)),
+            ("budget_available_after", JsonValue::Int(remaining_after as i64)),
+            ("post_digest", JsonValue::str_val(&sealed_post_digest)),
+            ("branch_tree_digest", JsonValue::str_val(&branch_tree_digest)),
+            ("witness_seq", JsonValue::Int(commit.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    ))
+}
+
+/// Compare candidate fork branches against the primary workspace and detect cross-branch
+/// overlapping file modifications.
+pub fn workspace_compare(
+    profile_root: &Path,
+    workspace_root: &Path,
+    branches: Option<&[String]>,
+) -> Result<JsonValue, WorkflowError> {
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (jail, witness, _depot) = open_profile_stores(profile_root)?;
+    ensure_disjoint_roots(&jail, &ws)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    let (primary_tree_digest, primary_files) = ws.tree_digest()?;
+    let primary_map = ws.tree_map()?;
+
+    let selected: Vec<String> = match branches {
+        Some(list) if !list.is_empty() => {
+            for b in list {
+                validate_branch_name(b)?;
+                if !proj.branches.contains_key(b) {
+                    return Err(WorkflowError::new(
+                        "BRANCH_NOT_FOUND",
+                        format!("fork branch `{b}` does not exist"),
+                        JsonValue::obj(vec![("branch", JsonValue::str_val(b))]),
+                    ));
+                }
+            }
+            list.to_vec()
+        }
+        _ => proj
+            .branches
+            .values()
+            .filter(|b| b.status == BranchStatus::Active)
+            .map(|b| b.branch.clone())
+            .collect(),
+    };
+
+    let mut path_touchers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut comparisons: Vec<JsonValue> = Vec::with_capacity(selected.len());
+
+    for branch in &selected {
+        let rec = &proj.branches[branch];
+        let fork_dir = fork_dir_in_profile(&jail, branch)?;
+        let stale = rec.base_tree_digest != primary_tree_digest;
+        if rec.status != BranchStatus::Active || !fork_dir.exists() {
+            comparisons.push(JsonValue::obj(vec![
+                ("branch", JsonValue::str_val(branch)),
+                ("agent", JsonValue::str_val(&rec.agent)),
+                ("status", JsonValue::str_val(rec.status.as_str())),
+                ("base_tree_digest", JsonValue::str_val(&rec.base_tree_digest)),
+                ("stale_against_primary", JsonValue::Bool(stale)),
+                ("budget_spent", JsonValue::Int(rec.budget_spent as i64)),
+                ("edit_count", JsonValue::Int(rec.edit_count as i64)),
+            ]));
+            continue;
+        }
+        let fork_jail = WorkspaceJail::open(&fork_dir)?;
+        let (branch_tree_digest, branch_file_count) = fork_jail.tree_digest()?;
+        let branch_map = fork_jail.tree_map()?;
+
+        let mut added: Vec<JsonValue> = Vec::new();
+        let mut modified: Vec<JsonValue> = Vec::new();
+        let mut removed: Vec<JsonValue> = Vec::new();
+        let mut total_lines_added: usize = 0;
+        let mut total_lines_removed: usize = 0;
+
+        for (rel, b_digest) in &branch_map {
+            match primary_map.get(rel) {
+                None => {
+                    let (_n, b_phys) = fork_jail.resolve_rel(rel)?;
+                    let b_bytes = fs::read(&b_phys).unwrap_or_default();
+                    let lines = String::from_utf8_lossy(&b_bytes).lines().count();
+                    total_lines_added += lines;
+                    path_touchers.entry(rel.clone()).or_default().push(branch.clone());
+                    added.push(JsonValue::obj(vec![
+                        ("path", JsonValue::str_val(rel)),
+                        ("digest", JsonValue::str_val(b_digest)),
+                        ("bytes", JsonValue::Int(b_bytes.len() as i64)),
+                        ("lines_added", JsonValue::Int(lines as i64)),
+                    ]));
+                }
+                Some(p_digest) if p_digest != b_digest => {
+                    let (_n1, p_phys) = ws.resolve_rel(rel)?;
+                    let (_n2, b_phys) = fork_jail.resolve_rel(rel)?;
+                    let p_bytes = fs::read(&p_phys).unwrap_or_default();
+                    let b_bytes = fs::read(&b_phys).unwrap_or_default();
+                    let (la, lr) = diff_line_counts(&p_bytes, &b_bytes);
+                    total_lines_added += la;
+                    total_lines_removed += lr;
+                    path_touchers.entry(rel.clone()).or_default().push(branch.clone());
+                    modified.push(JsonValue::obj(vec![
+                        ("path", JsonValue::str_val(rel)),
+                        ("primary_digest", JsonValue::str_val(p_digest)),
+                        ("branch_digest", JsonValue::str_val(b_digest)),
+                        ("lines_added", JsonValue::Int(la as i64)),
+                        ("lines_removed", JsonValue::Int(lr as i64)),
+                    ]));
+                }
+                Some(_) => {}
+            }
+        }
+        for (rel, p_digest) in &primary_map {
+            if !branch_map.contains_key(rel) {
+                let (_n, p_phys) = ws.resolve_rel(rel)?;
+                let p_bytes = fs::read(&p_phys).unwrap_or_default();
+                let lines = String::from_utf8_lossy(&p_bytes).lines().count();
+                total_lines_removed += lines;
+                path_touchers.entry(rel.clone()).or_default().push(branch.clone());
+                removed.push(JsonValue::obj(vec![
+                    ("path", JsonValue::str_val(rel)),
+                    ("primary_digest", JsonValue::str_val(p_digest)),
+                    ("lines_removed", JsonValue::Int(lines as i64)),
+                ]));
+            }
+        }
+
+        comparisons.push(JsonValue::obj(vec![
+            ("branch", JsonValue::str_val(branch)),
+            ("agent", JsonValue::str_val(&rec.agent)),
+            ("status", JsonValue::str_val(rec.status.as_str())),
+            ("base_tree_digest", JsonValue::str_val(&rec.base_tree_digest)),
+            ("branch_tree_digest", JsonValue::str_val(&branch_tree_digest)),
+            ("branch_file_count", JsonValue::Int(branch_file_count as i64)),
+            ("stale_against_primary", JsonValue::Bool(stale)),
+            ("budget_spent", JsonValue::Int(rec.budget_spent as i64)),
+            ("edit_count", JsonValue::Int(rec.edit_count as i64)),
+            ("total_lines_added", JsonValue::Int(total_lines_added as i64)),
+            ("total_lines_removed", JsonValue::Int(total_lines_removed as i64)),
+            ("added", JsonValue::Array(added)),
+            ("modified", JsonValue::Array(modified)),
+            ("removed", JsonValue::Array(removed)),
+        ]));
+    }
+
+    let conflicts: Vec<JsonValue> = path_touchers
+        .into_iter()
+        .filter(|(_, holders)| holders.len() > 1)
+        .map(|(path, holders)| {
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&path)),
+                (
+                    "branches",
+                    JsonValue::Array(holders.into_iter().map(JsonValue::str_val).collect()),
+                ),
+            ])
+        })
+        .collect();
+
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("primary_tree_digest", JsonValue::str_val(&primary_tree_digest)),
+            ("primary_file_count", JsonValue::Int(primary_files as i64)),
+            ("compared_count", JsonValue::Int(comparisons.len() as i64)),
+            ("branches", JsonValue::Array(comparisons)),
+            ("overlapping_paths", JsonValue::Array(conflicts)),
+        ]),
+    ))
+}
+
+/// Atomically promote a winning candidate fork branch into the primary workspace with
+/// optimistic base-tree conflict protection, secret scanning, `depotd` pre-promotion
+/// snapshots, and full `workspace_undo` reversibility.
+pub fn workspace_promote(
+    profile_root: &Path,
+    workspace_root: &Path,
+    branch: &str,
+    actor: &str,
+    force: bool,
+) -> Result<JsonValue, WorkflowError> {
+    validate_branch_name(branch)?;
+    validate_agent_name(actor)?;
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (jail, mut witness, mut depot) = open_profile_stores(profile_root)?;
+    ensure_disjoint_roots(&jail, &ws)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    let Some(br) = proj.branches.get(branch).cloned() else {
+        return Err(WorkflowError::new(
+            "BRANCH_NOT_FOUND",
+            format!("fork branch `{branch}` does not exist"),
+            JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
+        ));
+    };
+    if br.status != BranchStatus::Active {
+        return Err(WorkflowError::new(
+            "BRANCH_NOT_ACTIVE",
+            format!(
+                "fork branch `{branch}` is `{}` and cannot be promoted",
+                br.status.as_str()
+            ),
+            JsonValue::obj(vec![
+                ("branch", JsonValue::str_val(branch)),
+                ("status", JsonValue::str_val(br.status.as_str())),
+            ]),
+        ));
+    }
+
+    let (primary_tree_digest, _) = ws.tree_digest()?;
+    if !force && primary_tree_digest != br.base_tree_digest {
+        return Err(WorkflowError::new(
+            "PROMOTE_BASE_CONFLICT",
+            format!(
+                "primary workspace moved since `{branch}` forked (expected {}, observed {})",
+                br.base_tree_digest, primary_tree_digest
+            ),
+            JsonValue::obj(vec![
+                ("branch", JsonValue::str_val(branch)),
+                ("expected_base_digest", JsonValue::str_val(&br.base_tree_digest)),
+                ("observed_primary_digest", JsonValue::str_val(&primary_tree_digest)),
+            ]),
+        ));
+    }
+
+    let fork_dir = fork_dir_in_profile(&jail, branch)?;
+    let fork_jail = WorkspaceJail::open(&fork_dir)?;
+    let primary_map = ws.tree_map()?;
+    let branch_map = fork_jail.tree_map()?;
+
+    // Pre-flight verify every changed file before mutating primary disk!
+    enum PromoteChange {
+        Write {
+            rel: String,
+            phys_primary: PathBuf,
+            pre_existed: bool,
+            pre_bytes: Option<Vec<u8>>,
+            new_bytes: Vec<u8>,
+        },
+        Remove {
+            rel: String,
+            phys_primary: PathBuf,
+            pre_bytes: Vec<u8>,
+        },
+    }
+
+    let mut changes: Vec<PromoteChange> = Vec::new();
+    for (rel, b_digest) in &branch_map {
+        if primary_map.get(rel) == Some(b_digest) {
+            continue;
+        }
+        let (_n1, b_phys) = fork_jail.resolve_rel(rel)?;
+        let (_n2, p_phys) = ws.resolve_rel(rel)?;
+        let new_bytes = fs::read(&b_phys).map_err(|e| {
+            WorkflowError::new("IO_ERROR", format!("read fork file {rel} failed: {e}"), JsonValue::Null)
+        })?;
+        if detect_forbidden_secret(&new_bytes).is_some() {
+            return Err(WorkflowError::new(
+                "EXFIL_REFUSED",
+                format!("refused promoting secret/canary material in `{branch}:{rel}`"),
+                JsonValue::obj(vec![
+                    ("branch", JsonValue::str_val(branch)),
+                    ("path", JsonValue::str_val(rel)),
+                ]),
+            ));
+        }
+        let (pre_existed, pre_bytes) = if p_phys.exists() {
+            let b = fs::read(&p_phys).map_err(|e| {
+                WorkflowError::new(
+                    "IO_ERROR",
+                    format!("read primary file {rel} failed: {e}"),
+                    JsonValue::Null,
+                )
+            })?;
+            (true, Some(b))
+        } else {
+            (false, None)
+        };
+        changes.push(PromoteChange::Write {
+            rel: rel.clone(),
+            phys_primary: p_phys,
+            pre_existed,
+            pre_bytes,
+            new_bytes,
+        });
+    }
+    for rel in primary_map.keys() {
+        if !branch_map.contains_key(rel) {
+            let (_n, p_phys) = ws.resolve_rel(rel)?;
+            let pre_bytes = fs::read(&p_phys).map_err(|e| {
+                WorkflowError::new(
+                    "IO_ERROR",
+                    format!("read primary file {rel} failed: {e}"),
+                    JsonValue::Null,
+                )
+            })?;
+            changes.push(PromoteChange::Remove {
+                rel: rel.clone(),
+                phys_primary: p_phys,
+                pre_bytes,
+            });
+        }
+    }
+
+    let promo_seq = witness.head_seq() + 1;
+    let promo_op = format!("op-promote-{branch}-{promo_seq}");
+    witness
+        .append(
+            &promo_op,
+            actor,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.promote")),
+                ("branch", JsonValue::str_val(branch)),
+                ("files_changed", JsonValue::Int(changes.len() as i64)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+
+    let mut applied_paths: Vec<JsonValue> = Vec::with_capacity(changes.len());
+    for change in changes {
+        let step_seq = witness.head_seq() + 1;
+        let edit_op_id = format!("op-promote-edit-{branch}-{step_seq}");
+        match change {
+            PromoteChange::Write {
+                rel,
+                phys_primary,
+                pre_existed,
+                pre_bytes,
+                new_bytes,
+            } => {
+                let pre_digest = if let Some(ref pre) = pre_bytes {
+                    let (d, _) = seal_snapshot_in_depot(
+                        &mut depot,
+                        &mut witness,
+                        actor,
+                        &format!("{edit_op_id}-pre"),
+                        &format!("promo-{branch}-s{step_seq}-pre"),
+                        pre,
+                    )?;
+                    Some(d)
+                } else {
+                    None
+                };
+                let (post_digest, _) = seal_snapshot_in_depot(
+                    &mut depot,
+                    &mut witness,
+                    actor,
+                    &format!("{edit_op_id}-post"),
+                    &format!("promo-{branch}-s{step_seq}-post"),
+                    &new_bytes,
+                )?;
+                witness
+                    .append(
+                        &edit_op_id,
+                        actor,
+                        WitnessKind::OpIntent,
+                        JsonValue::obj(vec![
+                            ("method", JsonValue::str_val("workspace.edit")),
+                            ("path", JsonValue::str_val(&rel)),
+                            ("promoted_from_branch", JsonValue::str_val(branch)),
+                        ]),
+                    )
+                    .map_err(WorkflowError::from_plane)?;
+                atomic_write_file(&phys_primary, &new_bytes, step_seq)?;
+                witness
+                    .append(
+                        &edit_op_id,
+                        actor,
+                        WitnessKind::OpCommit,
+                        JsonValue::obj(vec![
+                            ("method", JsonValue::str_val("workspace.edit")),
+                            (
+                                "receipt",
+                                JsonValue::obj(vec![
+                                    ("action", JsonValue::str_val("workspace.edit")),
+                                    ("path", JsonValue::str_val(&rel)),
+                                    ("cost", JsonValue::Int(0)),
+                                    ("idempotency_key", JsonValue::Null),
+                                    ("pre_existed", JsonValue::Bool(pre_existed)),
+                                    (
+                                        "pre_digest",
+                                        pre_digest
+                                            .as_ref()
+                                            .map_or(JsonValue::Null, JsonValue::str_val),
+                                    ),
+                                    ("post_digest", JsonValue::str_val(&post_digest)),
+                                    ("bytes_written", JsonValue::Int(new_bytes.len() as i64)),
+                                    ("lease_id", JsonValue::str_val(format!("promote:{branch}"))),
+                                    ("fence_token", JsonValue::Int(0)),
+                                    ("promoted_from_branch", JsonValue::str_val(branch)),
+                                ]),
+                            ),
+                        ]),
+                    )
+                    .map_err(WorkflowError::from_plane)?;
+                applied_paths.push(JsonValue::str_val(&rel));
+            }
+            PromoteChange::Remove {
+                rel,
+                phys_primary,
+                pre_bytes,
+            } => {
+                let (pre_digest, _) = seal_snapshot_in_depot(
+                    &mut depot,
+                    &mut witness,
+                    actor,
+                    &format!("{edit_op_id}-pre"),
+                    &format!("promo-{branch}-s{step_seq}-pre"),
+                    &pre_bytes,
+                )?;
+                witness
+                    .append(
+                        &edit_op_id,
+                        actor,
+                        WitnessKind::OpIntent,
+                        JsonValue::obj(vec![
+                            ("method", JsonValue::str_val("workspace.edit")),
+                            ("path", JsonValue::str_val(&rel)),
+                            ("promoted_from_branch", JsonValue::str_val(branch)),
+                        ]),
+                    )
+                    .map_err(WorkflowError::from_plane)?;
+                if phys_primary.exists() {
+                    fs::remove_file(&phys_primary).map_err(|e| {
+                        WorkflowError::new(
+                            "IO_ERROR",
+                            format!("remove promoted deleted file {rel} failed: {e}"),
+                            JsonValue::Null,
+                        )
+                    })?;
+                    remove_empty_parents_within(ws.root(), phys_primary.parent());
+                }
+                witness
+                    .append(
+                        &edit_op_id,
+                        actor,
+                        WitnessKind::OpCommit,
+                        JsonValue::obj(vec![
+                            ("method", JsonValue::str_val("workspace.edit")),
+                            (
+                                "receipt",
+                                JsonValue::obj(vec![
+                                    ("action", JsonValue::str_val("workspace.edit")),
+                                    ("path", JsonValue::str_val(&rel)),
+                                    ("cost", JsonValue::Int(0)),
+                                    ("idempotency_key", JsonValue::Null),
+                                    ("pre_existed", JsonValue::Bool(true)),
+                                    ("pre_digest", JsonValue::str_val(&pre_digest)),
+                                    ("post_digest", JsonValue::str_val("absent")),
+                                    ("bytes_written", JsonValue::Int(0)),
+                                    ("lease_id", JsonValue::str_val(format!("promote:{branch}"))),
+                                    ("fence_token", JsonValue::Int(0)),
+                                    ("promoted_from_branch", JsonValue::str_val(branch)),
+                                ]),
+                            ),
+                        ]),
+                    )
+                    .map_err(WorkflowError::from_plane)?;
+                applied_paths.push(JsonValue::str_val(&rel));
+            }
+        }
+    }
+
+    let (promoted_tree_digest, _) = ws.tree_digest()?;
+    let commit = witness
+        .append(
+            &promo_op,
+            actor,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.promote")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("workspace.promote")),
+                        ("branch", JsonValue::str_val(branch)),
+                        ("promoted_tree_digest", JsonValue::str_val(&promoted_tree_digest)),
+                        ("files_changed", JsonValue::Int(applied_paths.len() as i64)),
+                    ]),
+                ),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("branch", JsonValue::str_val(branch)),
+            ("status", JsonValue::str_val(BranchStatus::Promoted.as_str())),
+            ("files_changed", JsonValue::Int(applied_paths.len() as i64)),
+            ("applied_paths", JsonValue::Array(applied_paths)),
+            ("promoted_tree_digest", JsonValue::str_val(&promoted_tree_digest)),
+            ("witness_seq", JsonValue::Int(commit.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    ))
+}
+
+/// Discard a candidate fork branch and remove its isolated staging copy under `<profile>/forks/<branch>/`.
+pub fn workspace_discard(
+    profile_root: &Path,
+    workspace_root: &Path,
+    branch: &str,
+    actor: &str,
+) -> Result<JsonValue, WorkflowError> {
+    validate_branch_name(branch)?;
+    validate_agent_name(actor)?;
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    ensure_disjoint_roots(&jail, &ws)?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+
+    let Some(br) = proj.branches.get(branch) else {
+        return Err(WorkflowError::new(
+            "BRANCH_NOT_FOUND",
+            format!("fork branch `{branch}` does not exist"),
+            JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
+        ));
+    };
+    if br.status == BranchStatus::Discarded {
+        return Err(WorkflowError::new(
+            "BRANCH_NOT_ACTIVE",
+            format!("fork branch `{branch}` was already discarded"),
+            JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
+        ));
+    }
+
+    let op_seq = witness.head_seq() + 1;
+    let op_id = format!("op-discard-{branch}-{op_seq}");
+    witness
+        .append(
+            &op_id,
+            actor,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.discard")),
+                ("branch", JsonValue::str_val(branch)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+
+    let fork_dir = fork_dir_in_profile(&jail, branch)?;
+    if fork_dir.exists() {
+        fs::remove_dir_all(&fork_dir).map_err(|e| {
+            WorkflowError::new(
+                "IO_ERROR",
+                format!("remove fork staging dir {} failed: {e}", fork_dir.display()),
+                JsonValue::Null,
+            )
+        })?;
+    }
+
+    let commit = witness
+        .append(
+            &op_id,
+            actor,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.discard")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("workspace.discard")),
+                        ("branch", JsonValue::str_val(branch)),
+                    ]),
+                ),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let atlas = rebuild_and_persist_atlas(&jail)?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("branch", JsonValue::str_val(branch)),
+            ("status", JsonValue::str_val(BranchStatus::Discarded.as_str())),
+            ("witness_seq", JsonValue::Int(commit.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    ))
 }

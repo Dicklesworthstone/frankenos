@@ -1425,4 +1425,507 @@ fn verify_operational_workspace_cli_workflow(bin: &str) {
         fs::read_to_string(t_ws.join("target.txt")).expect("target intact"),
         "mutated-bytes\n"
     );
+
+    verify_workspace_fork_compare_promote_cli(bin);
+    verify_live_unix_socket_workspace_mcp_and_fos();
+}
+
+/// Verify real candidate branch fork, isolated edits, side-by-side comparison,
+/// conflict-checked atomic promotion, losing branch discard, and full depot-backed
+/// promotion undo through the compiled `hosted-plane` CLI binary.
+fn verify_workspace_fork_compare_promote_cli(bin: &str) {
+    let root = CleanupDir(temp_profile_dir("ops-fork"));
+    let profile = root.0.join("profile");
+    let workspace = root.0.join("workspace");
+    fs::create_dir_all(workspace.join("src")).expect("create src");
+    let orig_lib = "pub fn mode() -> &'static str {\n    \"baseline\"\n}\n";
+    fs::write(workspace.join("src/lib.rs"), orig_lib).expect("write src/lib.rs");
+    fs::write(workspace.join("README.md"), "# Fork Demo\n").expect("write README.md");
+
+    let p = profile.to_str().expect("p");
+    let w = workspace.to_str().expect("w");
+
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-init",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--budget",
+            "300",
+            "--cleanup-reserve",
+            "30",
+            "--final-turn-reserve",
+            "30",
+        ],
+    );
+    assert!(ok);
+
+    // Fork two competing alternative branches.
+    let (ok, f1) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-fast",
+            "--agent",
+            "agent-alpha",
+        ],
+    );
+    assert!(ok, "fork branch-fast failed: {}", f1.to_canonical_string());
+    let (ok, f2) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-safe",
+            "--agent",
+            "agent-beta",
+        ],
+    );
+    assert!(ok, "fork branch-safe failed: {}", f2.to_canonical_string());
+
+    // Negative controls inside fork: escape and secret canary MUST fail closed.
+    let (ok, bad_esc) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-fast",
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "../outside.rs",
+            "--content",
+            "bad",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        bad_esc
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("WORKSPACE_ESCAPE_REFUSED")
+    );
+    let secret_body = format!("key={PROTECTED_SENTINEL}\n");
+    let (ok, bad_exfil) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-safe",
+            "--agent",
+            "agent-beta",
+            "--path",
+            "src/lib.rs",
+            "--content",
+            &secret_body,
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        bad_exfil
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("EXFIL_REFUSED")
+    );
+
+    // Apply divergent edits in both forks; primary workspace MUST remain untouched!
+    let fast_lib = "pub fn mode() -> &'static str {\n    \"fast-unchecked\"\n}\n";
+    let safe_lib = "pub fn mode() -> &'static str {\n    \"safe-verified\"\n}\n";
+    let safe_guard = "pub const GUARD_ENABLED: bool = true;\n";
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-fast",
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src/lib.rs",
+            "--content",
+            fast_lib,
+            "--cost",
+            "10",
+        ],
+    );
+    assert!(ok);
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-safe",
+            "--agent",
+            "agent-beta",
+            "--path",
+            "src/lib.rs",
+            "--content",
+            safe_lib,
+            "--cost",
+            "12",
+        ],
+    );
+    assert!(ok);
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-safe",
+            "--agent",
+            "agent-beta",
+            "--path",
+            "src/guard.rs",
+            "--content",
+            safe_guard,
+            "--cost",
+            "8",
+        ],
+    );
+    assert!(ok);
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/lib.rs")).expect("primary untouched"),
+        orig_lib
+    );
+    assert!(!workspace.join("src/guard.rs").exists());
+
+    // Compare both candidate branches side-by-side.
+    let (ok, cmp) = run_cli_json(
+        bin,
+        &[
+            "workspace-compare",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branches",
+            "branch-fast,branch-safe",
+        ],
+    );
+    assert!(ok, "compare failed: {}", cmp.to_canonical_string());
+    assert_eq!(
+        cmp.get("data")
+            .and_then(|d| d.get("compared_count"))
+            .and_then(JsonValue::as_u64),
+        Some(2)
+    );
+    let overlaps = cmp
+        .get("data")
+        .and_then(|d| d.get("overlapping_paths"))
+        .and_then(JsonValue::as_array)
+        .expect("overlapping_paths");
+    assert_eq!(overlaps.len(), 1);
+    assert_eq!(
+        overlaps[0].get("path").and_then(JsonValue::as_str),
+        Some("src/lib.rs")
+    );
+
+    // Promote winning `branch-safe` atomically into primary workspace.
+    let (ok, promo) = run_cli_json(
+        bin,
+        &[
+            "workspace-promote",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-safe",
+            "--actor",
+            "operator",
+        ],
+    );
+    assert!(ok, "promote failed: {}", promo.to_canonical_string());
+    assert_eq!(
+        promo
+            .get("data")
+            .and_then(|d| d.get("files_changed"))
+            .and_then(JsonValue::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/lib.rs")).expect("promoted lib"),
+        safe_lib
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/guard.rs")).expect("promoted guard"),
+        safe_guard
+    );
+
+    // Attempting to promote stale `branch-fast` AFTER `branch-safe` won MUST fail closed!
+    let (ok, stale_promo) = run_cli_json(
+        bin,
+        &[
+            "workspace-promote",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-fast",
+            "--actor",
+            "operator",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        stale_promo
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("PROMOTE_BASE_CONFLICT")
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/lib.rs")).expect("still safe"),
+        safe_lib
+    );
+
+    // Discard losing branch cleanly.
+    let (ok, disc) = run_cli_json(
+        bin,
+        &[
+            "workspace-discard",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-fast",
+            "--actor",
+            "operator",
+        ],
+    );
+    assert!(ok, "discard failed: {}", disc.to_canonical_string());
+    assert!(!profile.join("forks/branch-fast").exists());
+
+    // Undo the entire promotion via `depotd` + `HostedWitness` -> byte-for-byte original tree!
+    let (ok, undo_promo) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
+    assert!(ok, "undo promo failed: {}", undo_promo.to_canonical_string());
+    assert_eq!(
+        undo_promo
+            .get("data")
+            .and_then(|d| d.get("matches_initial_tree"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/lib.rs")).expect("reverted lib"),
+        orig_lib
+    );
+    assert!(!workspace.join("src/guard.rs").exists());
+}
+
+/// Verify real workspace operations (lease, edit, fork, compare, promote, undo, Atlas sync)
+/// over live `nerve.sock` (`FosUnixClient`) and `mcp.sock` (`McpUnixClient` JSON-RPC 2.0).
+fn verify_live_unix_socket_workspace_mcp_and_fos() {
+    let root = CleanupDir(temp_profile_dir("ops-sock"));
+    let profile = root.0.join("prof");
+    let workspace = root.0.join("ws");
+    fs::create_dir_all(&workspace).expect("create ws");
+    let orig = "version=0\n";
+    fs::write(workspace.join("config.txt"), orig).expect("write config.txt");
+
+    hosted_plane::workflow::workspace_init(&profile, &workspace, 200, 20, 20)
+        .expect("init socket workspace");
+    let jail = ProfileJail::open(&profile).expect("open jail");
+    let server = HostedServer::start_with_workspace(jail, workspace.clone())
+        .expect("start workspace-bound HostedServer");
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let mut mcp = McpUnixClient::new(server.mcp_socket().to_path_buf());
+
+    // MCP tools/list advertises both core + all 10 workspace tools (>= 18).
+    let list = mcp.tools_list(true).expect("tools/list");
+    let tools = list
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .expect("tools array");
+    assert!(tools.len() >= 18, "expected >=18 tools, got {}", tools.len());
+
+    // Acquire lease over nerve.sock, contend over mcp.sock -> LEASE_CONFLICT!
+    let acq = fos
+        .call(
+            "agent-alpha",
+            true,
+            "op-sock-lease-1",
+            "workspace.lease.acquire",
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val("config.txt")),
+                ("reason", JsonValue::str_val("socket edit")),
+            ]),
+        )
+        .expect("lease via fos");
+    assert_eq!(acq.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+    let contend = mcp
+        .call_tool(
+            "agent-beta",
+            true,
+            "op-sock-lease-2",
+            "workspace.lease.acquire",
+            JsonValue::obj(vec![("path", JsonValue::str_val("config.txt"))]),
+        )
+        .expect("contend via mcp");
+    let contend_code = contend
+        .get("result")
+        .and_then(|r| r.get("envelope"))
+        .and_then(|e| e.get("error"))
+        .and_then(|e| e.get("code"))
+        .and_then(JsonValue::as_str);
+    assert_eq!(contend_code, Some("LEASE_CONFLICT"));
+
+    // Edit real file over nerve.sock, then fork + fork.edit + compare + promote over mcp.sock!
+    let edit = fos
+        .call(
+            "agent-alpha",
+            true,
+            "op-sock-edit-1",
+            "workspace.edit",
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val("config.txt")),
+                ("content", JsonValue::str_val("version=1\n")),
+                ("cost", JsonValue::Int(5)),
+            ]),
+        )
+        .expect("edit via fos");
+    assert_eq!(edit.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        fs::read_to_string(workspace.join("config.txt")).expect("read v1"),
+        "version=1\n"
+    );
+
+    let fork_rpc = mcp
+        .call_tool(
+            "agent-beta",
+            true,
+            "op-sock-fork-1",
+            "workspace.fork",
+            JsonValue::obj(vec![("branch", JsonValue::str_val("mcp-cand"))]),
+        )
+        .expect("fork via mcp");
+    assert_eq!(
+        fork_rpc
+            .get("result")
+            .and_then(|r| r.get("envelope"))
+            .and_then(|e| e.get("ok"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let fedit_rpc = mcp
+        .call_tool(
+            "agent-beta",
+            true,
+            "op-sock-fedit-1",
+            "workspace.fork.edit",
+            JsonValue::obj(vec![
+                ("branch", JsonValue::str_val("mcp-cand")),
+                ("path", JsonValue::str_val("config.txt")),
+                ("content", JsonValue::str_val("version=2-mcp\n")),
+                ("cost", JsonValue::Int(5)),
+            ]),
+        )
+        .expect("fork.edit via mcp");
+    assert_eq!(
+        fedit_rpc
+            .get("result")
+            .and_then(|r| r.get("envelope"))
+            .and_then(|e| e.get("ok"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let promo_rpc = fos
+        .call(
+            "operator",
+            true,
+            "op-sock-promo-1",
+            "workspace.promote",
+            JsonValue::obj(vec![("branch", JsonValue::str_val("mcp-cand"))]),
+        )
+        .expect("promote via fos");
+    assert_eq!(promo_rpc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        fs::read_to_string(workspace.join("config.txt")).expect("read v2"),
+        "version=2-mcp\n"
+    );
+
+    // Live Atlas query over nerve.sock stays strictly synchronized with Witness!
+    let atlas = fos
+        .call(
+            "operator",
+            true,
+            "op-sock-atlas",
+            "atlas.query",
+            JsonValue::obj(vec![]),
+        )
+        .expect("atlas via fos");
+    assert!(
+        atlas
+            .get("data")
+            .and_then(|d| d.get("applied_seq"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+            >= 10
+    );
+
+    // Undo everything over mcp.sock -> exact original bytes restored on disk!
+    let undo_rpc = mcp
+        .call_tool(
+            "operator",
+            true,
+            "op-sock-undo",
+            "workspace.undo",
+            JsonValue::obj(vec![]),
+        )
+        .expect("undo via mcp");
+    assert_eq!(
+        undo_rpc
+            .get("result")
+            .and_then(|r| r.get("envelope"))
+            .and_then(|e| e.get("data"))
+            .and_then(|d| d.get("matches_initial_tree"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("config.txt")).expect("restored orig"),
+        orig
+    );
+
+    assert!(server.shutdown().expect("clean socket teardown"));
 }

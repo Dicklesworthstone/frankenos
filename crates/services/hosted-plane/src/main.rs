@@ -12,23 +12,30 @@ use hosted_plane::doctor::run_rel05_integrated;
 use hosted_plane::graph::run_sta09_integrated;
 use hosted_plane::identity::run_sec08_integrated;
 use hosted_plane::migration::run_hst04_integrated;
+use hosted_plane::bus::HostedServer;
+use hosted_plane::json::JsonValue;
 use hosted_plane::secrets::run_sec05_integrated;
+use hosted_plane::witness::ProfileJail;
 use hosted_plane::workflow::{
-    WorkflowError, workspace_atlas_query, workspace_budget_carve, workspace_edit, workspace_init,
-    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_situation,
-    workspace_swarm_run, workspace_undo,
+    WorkflowError, workspace_atlas_query, workspace_budget_carve, workspace_compare,
+    workspace_discard, workspace_edit, workspace_fork, workspace_fork_edit, workspace_init,
+    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_promote,
+    workspace_situation, workspace_swarm_run, workspace_undo,
 };
 use hosted_plane::{run_hst02_integrated, run_hst02_negative_control};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm> --profile <dir> ..."
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve> --profile <dir> ..."
         );
         return ExitCode::from(2);
     };
@@ -610,6 +617,373 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             emit_workflow_result(workspace_swarm_run(&p, &w, agents, budget, !keep_edits))
+        }
+        "workspace-fork" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut branch: Option<String> = None;
+            let mut agent: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--branch" => {
+                        i += 1;
+                        branch = rest.get(i).cloned();
+                    }
+                    "--agent" => {
+                        i += 1;
+                        agent = rest.get(i).cloned();
+                    }
+                    other => {
+                        eprintln!("unknown workspace-fork flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w), Some(b), Some(a)) = (profile, workspace, branch, agent) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-fork --profile <dir> --workspace <dir> --branch <name> --agent <name>"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_fork(&p, &w, &b, &a))
+        }
+        "workspace-fork-edit" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut branch: Option<String> = None;
+            let mut agent: Option<String> = None;
+            let mut path: Option<String> = None;
+            let mut content: Option<String> = None;
+            let mut content_file: Option<PathBuf> = None;
+            let mut cost: u64 = 1;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--branch" => {
+                        i += 1;
+                        branch = rest.get(i).cloned();
+                    }
+                    "--agent" => {
+                        i += 1;
+                        agent = rest.get(i).cloned();
+                    }
+                    "--path" => {
+                        i += 1;
+                        path = rest.get(i).cloned();
+                    }
+                    "--content" => {
+                        i += 1;
+                        content = rest.get(i).cloned();
+                    }
+                    "--content-file" => {
+                        i += 1;
+                        content_file = rest.get(i).map(PathBuf::from);
+                    }
+                    "--cost" => {
+                        i += 1;
+                        match parse_u64_arg("--cost", rest.get(i)) {
+                            Ok(v) => cost = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown workspace-fork-edit flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w), Some(b), Some(a), Some(rel)) =
+                (profile, workspace, branch, agent, path)
+            else {
+                eprintln!(
+                    "usage: hosted-plane workspace-fork-edit --profile <dir> --workspace <dir> --branch <name> --agent <name> --path <rel> (--content <str> | --content-file <file>) [--cost <n>]"
+                );
+                return ExitCode::from(2);
+            };
+            let bytes = match (content, content_file) {
+                (Some(s), None) => s.into_bytes(),
+                (None, Some(src)) => match fs::read(&src) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("failed to read --content-file {}: {e}", src.display());
+                        return ExitCode::from(2);
+                    }
+                },
+                _ => {
+                    eprintln!("provide exactly one of --content or --content-file");
+                    return ExitCode::from(2);
+                }
+            };
+            emit_workflow_result(workspace_fork_edit(&p, &w, &b, &a, &rel, &bytes, cost))
+        }
+        "workspace-compare" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut branches: Option<Vec<String>> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--branches" => {
+                        i += 1;
+                        if let Some(raw) = rest.get(i) {
+                            let list: Vec<String> = raw
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .collect();
+                            branches = Some(list);
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown workspace-compare flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w)) = (profile, workspace) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-compare --profile <dir> --workspace <dir> [--branches <b1,b2,...>]"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_compare(&p, &w, branches.as_deref()))
+        }
+        "workspace-promote" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut branch: Option<String> = None;
+            let mut actor = String::from("operator");
+            let mut force = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--branch" => {
+                        i += 1;
+                        branch = rest.get(i).cloned();
+                    }
+                    "--actor" => {
+                        i += 1;
+                        if let Some(v) = rest.get(i) {
+                            actor = v.clone();
+                        }
+                    }
+                    "--force" => {
+                        force = true;
+                    }
+                    other => {
+                        eprintln!("unknown workspace-promote flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w), Some(b)) = (profile, workspace, branch) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-promote --profile <dir> --workspace <dir> --branch <name> [--actor <name>] [--force]"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_promote(&p, &w, &b, &actor, force))
+        }
+        "workspace-discard" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut branch: Option<String> = None;
+            let mut actor = String::from("operator");
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--branch" => {
+                        i += 1;
+                        branch = rest.get(i).cloned();
+                    }
+                    "--actor" => {
+                        i += 1;
+                        if let Some(v) = rest.get(i) {
+                            actor = v.clone();
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown workspace-discard flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w), Some(b)) = (profile, workspace, branch) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-discard --profile <dir> --workspace <dir> --branch <name> [--actor <name>]"
+                );
+                return ExitCode::from(2);
+            };
+            emit_workflow_result(workspace_discard(&p, &w, &b, &actor))
+        }
+        "workspace-serve" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut max_requests: Option<u64> = None;
+            let mut timeout_secs: u64 = 60;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--max-requests" => {
+                        i += 1;
+                        match parse_u64_arg("--max-requests", rest.get(i)) {
+                            Ok(v) => max_requests = Some(v),
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--timeout-secs" => {
+                        i += 1;
+                        match parse_u64_arg("--timeout-secs", rest.get(i)) {
+                            Ok(v) => timeout_secs = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown workspace-serve flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w)) = (profile, workspace) else {
+                eprintln!(
+                    "usage: hosted-plane workspace-serve --profile <dir> --workspace <dir> [--max-requests <n>] [--timeout-secs <n>]"
+                );
+                return ExitCode::from(2);
+            };
+            // Verify profile/workspace validity before binding Unix sockets.
+            if let Err(err) = workspace_situation(&p, &w) {
+                println!("{}", err.to_envelope().to_canonical_string());
+                return ExitCode::from(1);
+            }
+            let jail = match ProfileJail::open(&p) {
+                Ok(j) => j,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        WorkflowError::from_plane(e).to_envelope().to_canonical_string()
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            let server = match HostedServer::start_with_workspace(jail, w.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        WorkflowError::from_plane(e).to_envelope().to_canonical_string()
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            let ready = JsonValue::obj(vec![
+                ("ok", JsonValue::Bool(true)),
+                ("event", JsonValue::str_val("workspace.serve.ready")),
+                (
+                    "nerve_sock",
+                    JsonValue::str_val(server.nerve_socket().to_string_lossy().as_ref()),
+                ),
+                (
+                    "mcp_sock",
+                    JsonValue::str_val(server.mcp_socket().to_string_lossy().as_ref()),
+                ),
+                (
+                    "workspace_root",
+                    JsonValue::str_val(w.to_string_lossy().as_ref()),
+                ),
+                ("embedding", JsonValue::str_val("Hosted")),
+                ("kernel_fencing", JsonValue::Bool(false)),
+            ]);
+            println!("{}", ready.to_canonical_string());
+            let _ = io::stdout().flush();
+
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+            while Instant::now() < deadline {
+                if let Some(limit) = max_requests
+                    && server.handled_requests() >= limit
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let handled = server.handled_requests();
+            let clean = server.shutdown().unwrap_or(false);
+            let done = JsonValue::obj(vec![
+                ("ok", JsonValue::Bool(clean)),
+                ("event", JsonValue::str_val("workspace.serve.stopped")),
+                ("handled_requests", JsonValue::Int(handled as i64)),
+                ("clean_teardown", JsonValue::Bool(clean)),
+            ]);
+            println!("{}", done.to_canonical_string());
+            if clean {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
         }
         other => {
             eprintln!("unknown subcommand `{other}`");

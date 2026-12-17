@@ -6,6 +6,11 @@
 use crate::atlas::{HostedAtlas, OpLifecycle};
 use crate::json::{JsonValue, parse_json};
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
+use crate::workflow::{
+    WorkflowError, workspace_compare, workspace_discard, workspace_edit, workspace_fork,
+    workspace_fork_edit, workspace_lease_acquire, workspace_lease_release, workspace_promote,
+    workspace_situation, workspace_undo,
+};
 use depotd::{Depot, ObjectKind, blake3_hex};
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -72,6 +77,7 @@ pub struct FaultHooks {
 /// Shared state behind both `nerve.sock` (`fos`) and `mcp.sock` (MCP gateway).
 pub struct HostedState {
     jail: ProfileJail,
+    workspace_root: Option<PathBuf>,
     witness: HostedWitness,
     depot: Depot,
     atlas: HostedAtlas,
@@ -92,6 +98,14 @@ enum DispatchOutcome {
 
 impl HostedState {
     pub fn open(jail: ProfileJail) -> Result<Self, PlaneError> {
+        Self::open_internal(jail, None)
+    }
+
+    pub fn open_with_workspace(jail: ProfileJail, workspace_root: PathBuf) -> Result<Self, PlaneError> {
+        Self::open_internal(jail, Some(workspace_root))
+    }
+
+    fn open_internal(jail: ProfileJail, workspace_root: Option<PathBuf>) -> Result<Self, PlaneError> {
         let witness = HostedWitness::open(&jail, WITNESS_FILE)?;
         let depot_dir = jail.resolve_rel("depot")?;
         let depot = Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
@@ -108,6 +122,7 @@ impl HostedState {
         let next_mail_seq = (atlas.mail.len() as u64).saturating_add(1);
         Ok(Self {
             jail,
+            workspace_root,
             witness,
             depot,
             atlas,
@@ -118,6 +133,14 @@ impl HostedState {
             protected_bodies: BTreeMap::new(),
             faults: FaultHooks::default(),
         })
+    }
+
+    fn reload_from_disk(&mut self) -> Result<(), PlaneError> {
+        self.witness = HostedWitness::open(&self.jail, WITNESS_FILE)?;
+        let depot_dir = self.jail.resolve_rel("depot")?;
+        self.depot = Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
+        self.atlas = HostedAtlas::rebuild_from_witness(&self.jail, WITNESS_FILE, ATLAS_FILE)?;
+        Ok(())
     }
 
     pub fn jail(&self) -> &ProfileJail {
@@ -866,6 +889,125 @@ impl HostedState {
                     )),
                 }
             }
+            "workspace.situation"
+            | "workspace.lease.acquire"
+            | "workspace.lease.release"
+            | "workspace.edit"
+            | "workspace.undo"
+            | "workspace.fork"
+            | "workspace.fork.edit"
+            | "workspace.compare"
+            | "workspace.promote"
+            | "workspace.discard" => {
+                let Some(ws_root) = self.workspace_root.clone() else {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "WORKSPACE_NOT_BOUND",
+                        "hosted server has no bound workspace_root",
+                        JsonValue::Null,
+                    ));
+                };
+                let prof_root = self.jail.root().to_path_buf();
+                let res: Result<JsonValue, WorkflowError> = match method {
+                    "workspace.situation" => workspace_situation(&prof_root, &ws_root),
+                    "workspace.lease.acquire" => {
+                        let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
+                        let reason = args.get("reason").and_then(JsonValue::as_str).unwrap_or("");
+                        workspace_lease_acquire(&prof_root, &ws_root, principal, path, reason)
+                    }
+                    "workspace.lease.release" => {
+                        let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
+                        workspace_lease_release(&prof_root, &ws_root, principal, path)
+                    }
+                    "workspace.edit" => {
+                        let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
+                        let content = args.get("content").and_then(JsonValue::as_str).unwrap_or("");
+                        let cost = args.get("cost").and_then(JsonValue::as_u64).unwrap_or(1);
+                        let idem = args.get("idempotency_key").and_then(JsonValue::as_str);
+                        workspace_edit(
+                            &prof_root,
+                            &ws_root,
+                            principal,
+                            path,
+                            content.as_bytes(),
+                            cost,
+                            idem,
+                        )
+                    }
+                    "workspace.undo" => {
+                        let filter_agent = args.get("agent").and_then(JsonValue::as_str);
+                        let to_seq = args.get("to_seq").and_then(JsonValue::as_u64);
+                        let force = args.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
+                        workspace_undo(&prof_root, &ws_root, principal, filter_agent, to_seq, force)
+                    }
+                    "workspace.fork" => {
+                        let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
+                        workspace_fork(&prof_root, &ws_root, branch, principal)
+                    }
+                    "workspace.fork.edit" => {
+                        let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
+                        let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
+                        let content = args.get("content").and_then(JsonValue::as_str).unwrap_or("");
+                        let cost = args.get("cost").and_then(JsonValue::as_u64).unwrap_or(1);
+                        workspace_fork_edit(
+                            &prof_root,
+                            &ws_root,
+                            branch,
+                            principal,
+                            path,
+                            content.as_bytes(),
+                            cost,
+                        )
+                    }
+                    "workspace.compare" => {
+                        let branches: Option<Vec<String>> = args
+                            .get("branches")
+                            .and_then(JsonValue::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(String::from))
+                                    .collect()
+                            });
+                        workspace_compare(&prof_root, &ws_root, branches.as_deref())
+                    }
+                    "workspace.promote" => {
+                        let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
+                        let force = args.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
+                        workspace_promote(&prof_root, &ws_root, branch, principal, force)
+                    }
+                    "workspace.discard" => {
+                        let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
+                        workspace_discard(&prof_root, &ws_root, branch, principal)
+                    }
+                    _ => unreachable!(),
+                };
+                if let Err(e) = self.reload_from_disk() {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "WITNESS_RELOAD_ERROR",
+                        &e.to_string(),
+                        JsonValue::Null,
+                    ));
+                }
+                match res {
+                    Ok(env) => {
+                        let data = env.get("data").cloned().unwrap_or(JsonValue::Null);
+                        DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, data))
+                    }
+                    Err(err) => DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        err.code,
+                        &err.message,
+                        err.details,
+                    )),
+                }
+            }
             other => DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
@@ -970,7 +1112,7 @@ impl HostedState {
         };
 
         if rpc_method == "tools/list" {
-            let tools: Vec<JsonValue> = [
+            let mut tool_names: Vec<&str> = vec![
                 "session.register",
                 "depot.publish",
                 "lease.acquire",
@@ -979,15 +1121,30 @@ impl HostedState {
                 "atlas.rebuild",
                 "session.replay",
                 "op.reconcile",
-            ]
-            .iter()
-            .map(|name| {
-                JsonValue::obj(vec![
-                    ("name", JsonValue::str_val(*name)),
-                    ("surface", JsonValue::str_val("mcp")),
-                ])
-            })
-            .collect();
+            ];
+            if self.workspace_root.is_some() {
+                tool_names.extend_from_slice(&[
+                    "workspace.situation",
+                    "workspace.lease.acquire",
+                    "workspace.lease.release",
+                    "workspace.edit",
+                    "workspace.undo",
+                    "workspace.fork",
+                    "workspace.fork.edit",
+                    "workspace.compare",
+                    "workspace.promote",
+                    "workspace.discard",
+                ]);
+            }
+            let tools: Vec<JsonValue> = tool_names
+                .iter()
+                .map(|name| {
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::str_val(*name)),
+                        ("surface", JsonValue::str_val("mcp")),
+                    ])
+                })
+                .collect();
             let participating = params
                 .get("tool_participating")
                 .and_then(JsonValue::as_bool)
@@ -1073,6 +1230,7 @@ impl HostedState {
 pub struct HostedServer {
     state: Arc<Mutex<HostedState>>,
     stop: Arc<AtomicBool>,
+    handled: Arc<AtomicU64>,
     nerve_sock: PathBuf,
     mcp_sock: PathBuf,
     nerve_thread: Option<JoinHandle<()>>,
@@ -1081,6 +1239,20 @@ pub struct HostedServer {
 
 impl HostedServer {
     pub fn start(jail: ProfileJail) -> Result<Self, PlaneError> {
+        Self::start_internal(jail, None)
+    }
+
+    pub fn start_with_workspace(
+        jail: ProfileJail,
+        workspace_root: PathBuf,
+    ) -> Result<Self, PlaneError> {
+        Self::start_internal(jail, Some(workspace_root))
+    }
+
+    fn start_internal(
+        jail: ProfileJail,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Self, PlaneError> {
         let nerve_sock = jail.resolve_rel(NERVE_SOCK)?;
         let mcp_sock = jail.resolve_rel(MCP_SOCK)?;
         if nerve_sock.exists() {
@@ -1090,8 +1262,12 @@ impl HostedServer {
             let _ = fs::remove_file(&mcp_sock);
         }
 
-        let state = Arc::new(Mutex::new(HostedState::open(jail)?));
+        let state = Arc::new(Mutex::new(match workspace_root {
+            Some(ws) => HostedState::open_with_workspace(jail, ws)?,
+            None => HostedState::open(jail)?,
+        }));
         let stop = Arc::new(AtomicBool::new(false));
+        let handled = Arc::new(AtomicU64::new(0));
 
         let nerve_listener = UnixListener::bind(&nerve_sock).map_err(|e| {
             PlaneError::Io(format!("bind {} failed: {e}", nerve_sock.display()))
@@ -1104,17 +1280,34 @@ impl HostedServer {
         fs::set_permissions(&mcp_sock, fs::Permissions::from_mode(0o600))
             .map_err(|e| PlaneError::Io(e.to_string()))?;
 
-        let nerve_thread = spawn_listener(nerve_listener, Arc::clone(&state), Arc::clone(&stop), false);
-        let mcp_thread = spawn_listener(mcp_listener, Arc::clone(&state), Arc::clone(&stop), true);
+        let nerve_thread = spawn_listener(
+            nerve_listener,
+            Arc::clone(&state),
+            Arc::clone(&stop),
+            Arc::clone(&handled),
+            false,
+        );
+        let mcp_thread = spawn_listener(
+            mcp_listener,
+            Arc::clone(&state),
+            Arc::clone(&stop),
+            Arc::clone(&handled),
+            true,
+        );
 
         Ok(Self {
             state,
             stop,
+            handled,
             nerve_sock,
             mcp_sock,
             nerve_thread: Some(nerve_thread),
             mcp_thread: Some(mcp_thread),
         })
+    }
+
+    pub fn handled_requests(&self) -> u64 {
+        self.handled.load(Ordering::SeqCst)
     }
 
     pub fn nerve_socket(&self) -> &Path {
@@ -1154,6 +1347,7 @@ fn spawn_listener(
     listener: UnixListener,
     state: Arc<Mutex<HostedState>>,
     stop: Arc<AtomicBool>,
+    handled: Arc<AtomicU64>,
     is_mcp: bool,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -1201,6 +1395,7 @@ fn spawn_listener(
                 let _ = stream.write_all(wire.as_bytes());
                 let _ = stream.flush();
             }
+            handled.fetch_add(1, Ordering::SeqCst);
             // DropConnection simply closes `stream` without writing a reply!
         }
     })
