@@ -1067,6 +1067,156 @@ fn check_initial_journal(arch: Arch) {
     }
 }
 
+/// `fos-n2tl3`: only the dev root's certificate for this architecture turns a
+/// run's release key into authority to run the sealed `/sbin/init`. The root
+/// here is a scratch key that exists only in this test; nothing executes.
+fn check_qemu_authority(arch: Arch, esp: &[u8], pin: [u8; 32]) {
+    use fos_boot::cold::{Authority, QemuSelection, dev_certificate_message};
+    use fos_boot::nucleus::boot_volumes;
+    use fos_nucleus_region::block_ring::{BlockBackend, SimDisk};
+
+    let (isa, other) = match arch {
+        Arch::X86_64 => (Architecture::X86_64, Architecture::Aarch64),
+        Arch::Aarch64 => (Architecture::Aarch64, Architecture::X86_64),
+    };
+    let root_seed = [0x52; 32];
+    let root = public_key_from_seed(&root_seed);
+    let release_seed = [0x37; 32];
+    let release = public_key_from_seed(&release_seed);
+    let fixture = public_key_from_seed(&TEST_SEED);
+    let init = build_minimal_elf64(arch, "init");
+    // The owner signs exactly these bytes with openssl, from the REL.01 harness's own copy.
+    let statement = |isa: u8| [&b"FOS-QEMU-DEV-RELEASE-V1\0"[..], &[isa, 0], &release].concat();
+    assert_eq!(
+        dev_certificate_message(Architecture::X86_64, &release)[..],
+        statement(1)
+    );
+    assert_eq!(
+        dev_certificate_message(Architecture::Aarch64, &release)[..],
+        statement(2)
+    );
+    // Selector bytes for one built disk: the fixture form, then the grant.
+    let selector = |built: &fos_image::candidate::BuiltImage| {
+        let gpt = validate_gpt_image(&built.image_bytes).unwrap();
+        let initial = ColdUpdateJournal::new_idle(SlotId::SlotA, built.payload_sha256, 2);
+        let mut map = gpt.total_sectors.to_le_bytes().to_vec();
+        for entry in built.image_bytes[1024..]
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .take(10)
+        {
+            map.extend_from_slice(&entry[..48]);
+        }
+        let mut fixed = b"FOSRAW01".to_vec();
+        fixed.extend_from_slice(&sha256(&initial.encode_segment(&TEST_JOURNAL_KEY)));
+        fixed.extend_from_slice(&built.envelope_sha256);
+        fixed.extend_from_slice(&built.layout_identity);
+        fixed.extend_from_slice(&sha256(&map));
+        fixed
+    };
+    let grant = |fixed: &[u8], signer: &[u8; 32], isa: Architecture, key: [u8; 32]| {
+        let mut wire = b"FOSRAW02".to_vec();
+        wire.extend_from_slice(&fixed[8..]);
+        wire.extend_from_slice(&key);
+        wire.extend_from_slice(&sign(signer, &dev_certificate_message(isa, &key)));
+        wire
+    };
+    let boot = |built: &fos_image::candidate::BuiltImage, selection: &QemuSelection| {
+        let mut budget = AllocBudget::unlimited();
+        let sectors = built.image_bytes.len() as u64 / 512;
+        let mut disk = SimDisk::<512>::try_new(sectors, &mut budget).unwrap();
+        disk.write_blocks(0, built.image_bytes.as_chunks::<512>().0)
+            .unwrap();
+        boot_volumes(&mut disk, None, Some(selection), &mut budget, |_| {
+            Err("stop_before_write")
+        })
+        .map(|(_, written, init)| {
+            assert_eq!(written, Err("stop_before_write"));
+            init
+        })
+    };
+    let mut spec = sample_spec(arch, 0x19);
+    spec.signing_seed = release_seed;
+    spec.init_elf = Some(init.clone());
+    let built = build_qemu_image(&spec, esp, pin).unwrap();
+    assert_eq!(built.public_key, release);
+    let fixed = selector(&built);
+    let wire = grant(&fixed, &root_seed, isa, release);
+    assert_eq!(wire.len(), fos_boot::cold::QEMU_DEV_SELECTOR_BYTES);
+    let granted = QemuSelection::parse_with_root(&wire, isa, Some(root)).unwrap();
+    assert_eq!(granted.authority(), Authority::Execute);
+    // Under the grant Nucleus reads exactly the sealed file.
+    assert_eq!(boot(&built, &granted), Ok(Some(init.clone())));
+    // The loader's embedded root is the owner's, never this scratch root nor a
+    // fixture: the same grant confers nothing on it.
+    let embedded = fos_boot::cold::QEMU_DEV_ROOT;
+    assert!(![Some(root), Some(fixture), Some([0; 32])].contains(&embedded));
+    assert_eq!(
+        QemuSelection::parse(&wire, isa).err(),
+        Some("reason=raw_authority")
+    );
+    let refused =
+        |wire: &[u8], root: Option<[u8; 32]>| QemuSelection::parse_with_root(wire, isa, root).err();
+    for (wire, root, reason) in [
+        // The fixture key is never a root, nor a certified release key.
+        (
+            grant(&fixed, &TEST_SEED, isa, release),
+            Some(fixture),
+            "reason=raw_authority",
+        ),
+        (
+            grant(&fixed, &root_seed, isa, fixture),
+            Some(root),
+            "reason=raw_authority",
+        ),
+        // Another signer, the other architecture, no root.
+        (
+            grant(&fixed, &[0x99; 32], isa, release),
+            Some(root),
+            "reason=raw_authority",
+        ),
+        (
+            grant(&fixed, &root_seed, other, release),
+            Some(root),
+            "reason=raw_authority",
+        ),
+        (wire.clone(), None, "reason=raw_authority"),
+        (
+            wire[..wire.len() - 1].to_vec(),
+            Some(root),
+            "reason=raw_selector",
+        ),
+        (
+            [wire.as_slice(), &[0]].concat(),
+            Some(root),
+            "reason=raw_selector",
+        ),
+    ] {
+        assert_eq!(refused(&wire, root), Some(reason));
+    }
+    let mut forged = wire.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert_eq!(refused(&forged, Some(root)), Some("reason=raw_authority"));
+    // The certificate names the key that must sign the slot.
+    let elsewhere = grant(&fixed, &root_seed, isa, public_key_from_seed(&[0x38; 32]));
+    let wrong = QemuSelection::parse_with_root(&elsewhere, isa, Some(root)).unwrap();
+    assert_eq!(boot(&built, &wrong), Err("raw_selection"));
+    // A granted slot whose bootfs has no init is refused, never skipped.
+    spec.init_elf = None;
+    let bare = build_qemu_image(&spec, esp, pin).unwrap();
+    let bare_grant = grant(&selector(&bare), &root_seed, isa, release);
+    let selection = QemuSelection::parse_with_root(&bare_grant, isa, Some(root)).unwrap();
+    assert_eq!(boot(&bare, &selection), Err("raw_init"));
+    // The fixtures validate a disk that carries init and read none of it.
+    let mut validated = sample_spec(arch, 0x19);
+    validated.init_elf = Some(init);
+    let validated = build_qemu_image(&validated, esp, pin).unwrap();
+    let selection = QemuSelection::parse(&selector(&validated), isa).unwrap();
+    assert_eq!(selection.authority(), Authority::Validate);
+    assert_eq!(boot(&validated, &selection), Ok(None));
+}
+
 fn check_qemu_disk(arch: Arch) {
     use fos_boot::cold::QemuSelection;
     use fos_boot::esp::Fat16;
@@ -1123,9 +1273,7 @@ sys.stdout.buffer.write(rel.prepare_esp(root, arch, pe, "simulated"))"#,
     esp[32] = 1; // conflicting 32-bit sector count
     assert!(build(&esp).is_err());
     esp[32] = 0;
-    let mut with_init = spec.clone();
-    with_init.init_elf = Some(build_minimal_elf64(arch, "init"));
-    assert!(build_qemu_image(&with_init, &esp, pin).is_err());
+    check_qemu_authority(arch, &esp, pin);
     check_installed_recovery(arch, Some(&esp));
     let built = build(&esp).unwrap();
     let mut image = built.image_bytes;
@@ -1245,7 +1393,7 @@ sys.stdout.buffer.write(rel.prepare_esp(root, arch, pe, "simulated"))"#,
     // Discover every charged allocation before write admission, including
     // both raw buffers and the selected archive. Fail each in isolation.
     let mut preflight = AllocBudget::unlimited();
-    let (_, stopped) = boot_volumes(&mut disk, None, Some(&selection), &mut preflight, |_| {
+    let (_, stopped, _) = boot_volumes(&mut disk, None, Some(&selection), &mut preflight, |_| {
         Err("stop_before_write")
     })
     .unwrap();
@@ -1266,8 +1414,9 @@ sys.stdout.buffer.write(rel.prepare_esp(root, arch, pe, "simulated"))"#,
     disk.read_blocks(0, observed.as_chunks_mut::<512>().0)
         .unwrap();
     assert!(observed == image);
-    let (_, written) =
+    let (_, written, init) =
         boot_volumes(&mut disk, None, Some(&selection), &mut budget, |_| Ok(())).unwrap();
+    assert_eq!(init, None);
     assert_eq!(
         written,
         Ok(Some((data.first_lba, data.byte_len() as u64 / 512, record)))

@@ -129,12 +129,20 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut init_path: Option<PathBuf> = None;
     let mut esp_path = None;
     let mut esp_pin = None;
+    let mut seed_path: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--arch" if i + 1 < args.len() => {
                 arch_s = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--release-seed" if i + 1 < args.len() && seed_path.is_none() => {
+                seed_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--release-seed" => {
+                return Err("provide --release-seed once with a 32-byte seed file".into());
             }
             "--out" if i + 1 < args.len() => {
                 out_path = Some(PathBuf::from(&args[i + 1]));
@@ -169,28 +177,37 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         None => sha256(include_bytes!("../../../../constellation.lock")),
     };
     let mut spec = default_spec(arch, lock_hash, 0x10);
-    let built = match (esp_path, esp_pin) {
-        (None, None) => {
-            spec.init_elf = init_path
-                .as_deref()
-                .map(|path| read_artifact(path, "--init", MAX_INIT_BYTES))
-                .transpose()?;
-            build_guest_image(&spec)
+    // A throwaway release key for one run, which the dev root certifies
+    // outside this tool. The default is the public REL.01 fixture.
+    if let Some(path) = seed_path.as_deref() {
+        spec.signing_seed = read_artifact(path, "--release-seed", 32)?
+            .try_into()
+            .map_err(|_| "--release-seed requires exactly 32 bytes".to_string())?;
+        if spec.signing_seed == DEFAULT_CHANNEL_SEED {
+            return Err("--release-seed must not be the public fixture seed".into());
         }
-        (Some(path), Some(pin)) if init_path.is_none() => {
+    }
+    spec.init_elf = init_path
+        .as_deref()
+        .map(|path| read_artifact(path, "--init", MAX_INIT_BYTES))
+        .transpose()?;
+    let built = match (esp_path, esp_pin) {
+        (None, None) => build_guest_image(&spec),
+        (Some(path), Some(pin)) => {
             let esp = read_artifact(path, "--qemu-esp", QEMU_ESP_BYTES)?;
             build_qemu_image(&spec, &esp, pin)
         }
-        _ => return Err("use --qemu-esp with --expected-esp and without --init".into()),
+        _ => return Err("use --qemu-esp with --expected-esp".into()),
     }
     .map_err(|e| e.to_string())?;
     fs::File::create_new(&out)
         .and_then(|mut file| file.write_all(&built.image_bytes))
         .map_err(|e| format!("write {}: {e}", out.display()))?;
     println!(
-        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{}}}",
+        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"release_public_key\":\"{}\",\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{}}}",
         arch.as_str(),
         built.image_bytes.len(),
+        hex_encode(&built.public_key),
         hex_encode(&built.image_sha256),
         hex_encode(&built.layout_identity),
         hex_encode(&built.payload_sha256),
@@ -209,9 +226,15 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut expected_init = None;
     let mut expected_esp = None;
     let mut min_floor = 1u64;
+    let mut release_key = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--release-key" if i + 1 < args.len() && release_key.is_none() => {
+                release_key = Some(parse_hex32(&args[i + 1])?);
+                i += 2;
+            }
+            "--release-key" => return Err("provide --release-key once".into()),
             "--image" if i + 1 < args.len() => {
                 img_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -246,7 +269,8 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let arch = Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?)
         .ok_or("invalid --arch")?;
     let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let pk = public_key_from_seed(&DEFAULT_CHANNEL_SEED);
+    // The key the caller certified for this run, or the public fixture.
+    let pk = release_key.unwrap_or_else(|| public_key_from_seed(&DEFAULT_CHANNEL_SEED));
     let verified = verify_candidate_image(
         &bytes,
         arch,

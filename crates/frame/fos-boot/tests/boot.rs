@@ -1309,7 +1309,8 @@ fn boot_disk_first_read_completes_by_the_routed_interrupt() {
     disk.completes = true;
     disk.msix_entry = Some(3);
     disk.irqs = vec![Some(1)];
-    let (capacity, _) = read_boot_disk(&mut disk, 4, None).unwrap();
+    let (capacity, _, init) = read_boot_disk(&mut disk, 4, None).unwrap();
+    assert!(init.is_none());
     assert!(matches!(disk.recorded, Some(Ok((n, _))) if n == capacity));
     assert_eq!((disk.vectors.clone(), disk.waits), (vec![3], 1));
     assert_eq!(disk.master, [true, false]);

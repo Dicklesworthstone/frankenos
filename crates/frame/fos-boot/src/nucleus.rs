@@ -521,14 +521,24 @@ fn read_raw<B: BlockBackend<SECTOR>>(
     Ok(bytes)
 }
 
+/// The most pages `/sbin/init` may take from the sealed bootfs: the image
+/// builder's own bound (`MAX_INIT_BYTES`).
+pub const SEALED_INIT_PAGES: u32 = 4;
+
+/// `/sbin/init` from the verified raw slot's bootfs, read only under
+/// [`Authority::Execute`](crate::cold::Authority::Execute): every page
+/// checked against the sealed root, the whole file and nothing past it.
+pub type SealedInit = Option<Vec<u8>>;
+
 fn check_raw_slot<B: BlockBackend<SECTOR>>(
     backend: &mut B,
     parts: &[GptPartitionSpec],
     selection: &QemuSelection,
     budget: &mut AllocBudget,
-) -> Result<(), &'static str> {
+) -> Result<SealedInit, &'static str> {
+    use crate::cold::Authority;
     use fos_kernel_crypto::sha256::Sha256;
-    use fos_nucleus_region::bootfs::MODE_READ;
+    use fos_nucleus_region::bootfs::{MODE_EXEC, MODE_READ};
 
     let mut map = Sha256::new();
     map.update(&backend.blocks().to_le_bytes());
@@ -583,7 +593,34 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
     if !page.starts_with(b"NAME=FrankenOS\nID=frankenos\n") {
         return Err("raw_contents");
     }
-    Ok(())
+    // Without the dev root's grant nothing more is read from this bootfs.
+    if selection.authority() != Authority::Execute {
+        return Ok(None);
+    }
+    let init = archive
+        .open_sealed("/sbin/init", budget)
+        .map_err(|_| "raw_init")?;
+    let len = usize::try_from(init.body_len).map_err(|_| "raw_init")?;
+    if init.mode != MODE_READ | MODE_EXEC
+        || init.page_count == 0
+        || init.page_count > SEALED_INIT_PAGES
+        || len > init.page_count as usize * BOOTFS_PAGE_SIZE
+    {
+        return Err("raw_init");
+    }
+    budget.charge().map_err(|_| "raw_budget")?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(init.page_count as usize * BOOTFS_PAGE_SIZE)
+        .map_err(|_| "raw_budget")?;
+    for index in 0..init.page_count {
+        let page = archive
+            .fault_page_from_image(&init, index, selected.bootfs, budget)
+            .map_err(|_| "raw_init")?;
+        bytes.extend_from_slice(&page);
+    }
+    bytes.truncate(len);
+    Ok(Some(bytes))
 }
 
 /// Use the same verified partition table for all volumes. A later table
@@ -594,11 +631,12 @@ pub fn boot_volumes<B: BlockBackend<SECTOR>>(
     selection: Option<&QemuSelection>,
     budget: &mut AllocBudget,
     permit_write: impl FnOnce(&B) -> Result<(), &'static str>,
-) -> Result<(BootVolume, DataWrite), &'static str> {
+) -> Result<(BootVolume, DataWrite, SealedInit), &'static str> {
     let parts = block_ring::read_gpt(backend, budget).map_err(volume_error)?;
     let volume = read_esp(backend, parts.as_slice(), bootfs, budget)?;
+    let mut init = None;
     if let Some(selection) = selection {
-        check_raw_slot(backend, parts.as_slice(), selection, budget)?;
+        init = check_raw_slot(backend, parts.as_slice(), selection, budget)?;
     } else {
         // A partial REL.01 table is not a selector-free Frame probe.
         let frame_probe = match parts.as_slice() {
@@ -620,7 +658,7 @@ pub fn boot_volumes<B: BlockBackend<SECTOR>>(
         write_data_partition(backend, parts.as_slice(), &record, budget)
             .map(|d| d.map(|(first, blocks)| (first, blocks, record)))
     });
-    Ok((volume, data))
+    Ok((volume, data, init))
 }
 
 /// Inputs retained across firmware exit, separate from the mutable disk.
@@ -644,9 +682,14 @@ pub fn read_boot_disk(
     disk: &mut dyn Disk,
     polls: u32,
     bootfs: Option<DiskHandoff<'_>>,
-) -> Result<(u64, [u8; SECTOR]), &'static str> {
+) -> Result<(u64, [u8; SECTOR], SealedInit), &'static str> {
     let signed = bootfs.is_some();
-    let Session { read, volume, data } = read_disk(disk, polls, bootfs);
+    let Session {
+        read,
+        volume,
+        data,
+        init,
+    } = read_disk(disk, polls, bootfs);
     disk.record(
         read.as_ref()
             .map(|(n, sector)| (*n, sector))
@@ -670,7 +713,7 @@ pub fn read_boot_disk(
         volume?;
         data?;
     }
-    read
+    read.map(|(capacity, sector)| (capacity, sector, init))
 }
 
 /// QEMU's user-mode network: the address it leases first, and its gateway.
@@ -1185,6 +1228,7 @@ struct Session {
     read: Result<(u64, [u8; SECTOR]), &'static str>,
     volume: Result<BootVolume, &'static str>,
     data: DataWrite,
+    init: SealedInit,
 }
 
 impl Session {
@@ -1193,6 +1237,7 @@ impl Session {
             read: Err(reason),
             volume: Err(reason),
             data: Err(reason),
+            init: None,
         }
     }
 }
@@ -1242,14 +1287,14 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
         ),
     };
     let mut poisoned = read == Err(ProbeError::FramesPoisoned);
-    let (volume, data) = if poisoned {
+    let (volume, data, init) = if poisoned {
         let reason = probe_reason(ProbeError::FramesPoisoned);
-        (Err(reason), Err(reason))
+        (Err(reason), Err(reason), None)
     } else {
         match VirtioBlkBackend::open(layout, &port, &port, frames, polls) {
             Err(e) => {
                 poisoned = e == ProbeError::FramesPoisoned;
-                (Err(probe_reason(e)), Err(probe_reason(e)))
+                (Err(probe_reason(e)), Err(probe_reason(e)), None)
             }
             Ok(mut backend) => {
                 let budget = &mut AllocBudget::unlimited();
@@ -1276,8 +1321,8 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
                 };
                 poisoned = backend.poisoned();
                 match result {
-                    Ok((volume, data)) => (Ok(volume), data),
-                    Err(reason) => (Err(reason), Err(reason)),
+                    Ok((volume, data, init)) => (Ok(volume), data, init),
+                    Err(reason) => (Err(reason), Err(reason), None),
                 }
             }
         }
@@ -1299,6 +1344,7 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
             .map_err(probe_reason),
         volume,
         data,
+        init,
     }
 }
 
@@ -3022,13 +3068,15 @@ mod tests {
             Err("data_readback")
         );
         let mut disk = boot_disk(&mut alloc);
-        let (volume, data) = boot_volumes(&mut disk, None, None, &mut alloc, |_| Ok(())).unwrap();
+        let (volume, data, init) =
+            boot_volumes(&mut disk, None, None, &mut alloc, |_| Ok(())).unwrap();
+        assert!(init.is_none());
         let record = data_record(&[0x41; SECTOR]);
         assert_eq!(volume, (4, 4, [0x41; SECTOR], None));
         assert_eq!(data, Ok(Some((8, 3, record))));
         assert_eq!(disk.headers, 1);
         let mut refused = boot_disk(&mut alloc);
-        let (_, data) = boot_volumes(&mut refused, None, None, &mut alloc, |_| {
+        let (_, data, _) = boot_volumes(&mut refused, None, None, &mut alloc, |_| {
             Err("disk_refused")
         })
         .unwrap();

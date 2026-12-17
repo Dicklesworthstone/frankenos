@@ -110,7 +110,8 @@ publication and recovery on a real device still require separate checks.
 
 For a fresh REL.01 validation disk, provision a separate disposable EDK2
 variable store before launching QEMU. The vendor variable `FosRel01`
-contains `FOSRAW01` followed by four SHA-256 values in order. Pin the
+contains `FOSRAW01` followed by four SHA-256 values in order ([or the
+dev form](#sealed-init-under-the-local-dev-root)). Pin the
 generation-one journal sector, signed envelope, layout identity and the
 partition map used by blockd. Hash the device sector count as LE64 followed
 by the first 48 bytes of each of the ten occupied GPT entries, in order
@@ -133,6 +134,49 @@ trust or external execution authority. Without a selector accept only the
 Frame probe layout with one ESP in entry zero and optionally DATA in
 entry one. A partial REL.01 table must not select the probe path by
 dropping an entry. Neither path transfers control to slot code.
+
+### Sealed init under the local dev root
+
+The owner's local dev root (§22.9, DEC-66, `fos-n2tl3`) is an Ed25519 key
+held outside the repository, at `~/.config/frankenos/qemu-dev-root.pem`
+on the owner's machine. Its public half is the loader's `QEMU_DEV_ROOT`
+constant. A loader built with `None` runs nothing from any bootfs. Agents
+sign with the key only through `openssl pkeyutl -sign -rawin`. They never
+print, copy or move it.
+
+A selector can grant execution. `FOSRAW02` carries the four `FOSRAW01`
+pins, then a 32-byte release key, then the root's 64-byte signature over
+`FOS-QEMU-DEV-RELEASE-V1\0`, the ISA as LE16 (1 x86_64, 2 aarch64) and that
+key. The variable holds exactly 136 or 232 bytes. Before firmware exit,
+refuse a `FOSRAW02` selector with `reason=raw_authority` at the loader
+stage in each of these cases:
+- the loader embeds no root;
+- the root is a fixture key;
+- the release key is a fixture key;
+- the signature does not verify for this ISA.
+
+Never fall back to validation in any of them. `FOSRAW01` keeps the pinned
+fixture release key and grants validation only.
+
+The release key in the selector must sign the slot envelope. Under a grant,
+open `/sbin/init` from the mounted slot bootfs after `/etc/os-release`. It
+must be mode r-x and at most four pages. Check every page against the
+sealed root and stop at the file's length. Run those bytes through the
+general loader path in place of the program linked into the loader. A
+granted slot without that file is refused (`reason=raw_init`). Without a
+grant, read nothing more from the bootfs and run only the linked program.
+
+The `FOS_SLOT:verified` line ends with `authority=validate init=withheld`
+or `authority=execute init=sealed` before `ok`. REL.01 refuses a
+certificate signed by the fixture key and one signed by any other key on
+every machine. While the loader embeds a root, two more cases are due:
+- a granted disk whose sealed init exits 0;
+- one whose sealed init has its first data byte inverted, so ready fails
+  with `reason=loaded_status` and the program reports `status=6`. This
+  proves the sealed copy ran.
+
+Both cases need the owner's key on the machine; without it they did not
+run.
 
 [FRM.01, G0](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-hb9ap`, §§6.4, 21.3, 22.9, 31.5 and DEC-01 / DEC-02) defines the UEFI loader (`fos-boot`) hand-off contract, content-addressed signed image bundle format, `BootInfo` ownership and memory-map invariants, and fixed early-console marker grammar for both `x86_64` (4 KiB granule) and `aarch64` (4 KiB and 16 KiB granules).
 

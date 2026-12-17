@@ -24,7 +24,12 @@ ESPs at LBAs 2048 and 8192, followed by both slots, both journals, Witness,
 the vault, the recovery log and DATA. Preserve the prepared ESP bytes in
 A. Relocate the hidden-sector field for B. Check the input length, digest,
 FAT geometry, mirror and architecture of the fallback EFI application.
-Reject a separate `--init` in this profile.
+`--init` seals `/sbin/init` in the slot bootfs as in the compact profile.
+The REL.01 harness seals the loader's own linked program there
+(`fos-n2tl3`). `--release-seed FILE` signs with a run's throwaway release
+key instead of the public fixture. `verify --release-key HEX` checks
+against that key. Only the dev root's certificate in the selector lets the
+guest [run the sealed init](boot.md#sealed-init-under-the-local-dev-root).
 
 Seal the two whole-volume SHA-256 digests in A then B order in the read-only
 raw slot bootfs file `/boot/qemu-esp.sha256`. Check both volumes on every
@@ -60,7 +65,12 @@ one row with the run, tree, EFI, builder, firmware, variable-store template,
 CPU profile and first observed stage. A guest that runs past its deadline fails
 and is kept as observed. QEMU stopped by a signal the harness did not send did
 not run. The lane passes only when every planned disk boots or refuses as
-planned and the FRM.02 or FRM.03 suite passed on the same EFI.
+planned and the FRM.02 or FRM.03 suite passed on the same EFI. Each row
+also carries the sealed init's digest and the loaded program's exit line.
+The planned disks are the seven above, plus one certified by the fixture
+key and one certified by a stranger key; both are refused at the loader.
+While the loader embeds the owner's dev root, the two dev-root disks are
+planned as well.
 
 ## Objects and transitions
 

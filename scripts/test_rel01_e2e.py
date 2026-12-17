@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import base64
 import hashlib
 import json
 import os
@@ -114,7 +115,108 @@ RAW_REFUSALS = {
     "raw-journal": "raw_mac",
     "raw-payload": "raw_digest",
 }
-GUEST_CASES = ("clean-1", "clean-2", "journal-mac", *RAW_REFUSALS)
+# fos-n2tl3: every generated disk seals the loader's own init at /sbin/init. Only a release key the
+# owner's dev root certified may run it. A selector whose certificate comes from the public fixture
+# key or from any other signer is refused before firmware exit, on every machine.
+AUTHORITY_REFUSALS = {
+    "fixture-root": "raw_authority",
+    "impostor-root": "raw_authority",
+}
+GUEST_CASES = ("clean-1", "clean-2", "journal-mac", *RAW_REFUSALS, *AUTHORITY_REFUSALS)
+# The owner's local dev root (§22.9, DEC-66). Agents sign with it through openssl alone and never
+# read, copy or move it. Its cases are due only while the loader embeds its public half: the sealed
+# init runs and exits 0, and a sealed init with its first data byte inverted exits 6 at check 6.
+DEV_ROOT_KEY = Path.home() / ".config" / "frankenos" / "qemu-dev-root.pem"
+DEV_ROOT_CASES = ("dev-root", "dev-root-init")
+
+
+def planned_cases(source: Path = ROOT) -> tuple[str, ...]:
+    import frame_evidence
+
+    return GUEST_CASES + (DEV_ROOT_CASES if frame_evidence.dev_root(source) is not None else ())
+
+
+def authority_signer(case: str, scratch: Path) -> tuple[Path, bytes | None]:
+    """The key that certifies this disk's release key, and its public half when it is a scratch key:
+    the public fixture, a stranger made for this disk, or the owner's dev root, which is never read."""
+    if case == "fixture-root":
+        pem, _, public = scratch_key(scratch, "fixture", FIXTURE_SEED)
+        return pem, public
+    if case == "impostor-root":
+        pem, _, public = scratch_key(scratch, "impostor")
+        return pem, public
+    if case in DEV_ROOT_CASES:
+        return DEV_ROOT_KEY, None
+    raise ValueError(f"{case} is certified by no one")
+
+
+def status_defect(elf: bytes) -> bytes:
+    """The loaded program with the first byte of its first writable PT_LOAD inverted, as Nucleus's
+    `LoadedDefect::Status` builds it: its own check 6 fails before either yield."""
+    phoff, = struct.unpack_from("<Q", elf, 32)
+    phentsize, phnum = struct.unpack_from("<HH", elf, 54)
+    for index in range(phnum):
+        kind, flags, offset, _, _, filesz = struct.unpack_from("<IIQQQQ", elf, phoff + index * phentsize)
+        if kind == 1 and flags & 2 and filesz:
+            return elf[:offset] + bytes([elf[offset] ^ 0xFF]) + elf[offset + 1:]
+    raise ValueError("no writable segment to invert")
+# The public REL.01 release seed (fos-image's default). Its key validates and is never a root.
+FIXTURE_SEED = b"FOS-REL01-CHANNEL-SEED-V1\0" + bytes.fromhex("112233445566")
+DEV_CERT_DOMAIN = b"FOS-QEMU-DEV-RELEASE-V1\0"
+ED25519_PRIVATE_DER = bytes.fromhex("302e020100300506032b657004220420")
+
+
+def dev_certificate_message(arch: str, release_key: bytes) -> bytes:
+    """What the dev root signs: the domain, the ISA (1 x86_64, 2 aarch64) and the release key."""
+    if len(release_key) != 32:
+        raise ValueError("release key must be 32 bytes")
+    return DEV_CERT_DOMAIN + {"x86_64": 1, "aarch64": 2}[arch].to_bytes(2, "little") + release_key
+
+
+def openssl(args: list[str], data: bytes | None = None) -> bytes:
+    p = subprocess.run(["openssl", *args], input=data, capture_output=True, timeout=60, check=False)
+    if p.returncode:
+        raise ValueError(f"openssl {args[0]} exit {p.returncode}")
+    return p.stdout
+
+
+def scratch_key(root: Path, name: str, seed: bytes | None = None) -> tuple[Path, bytes, bytes]:
+    """A scratch Ed25519 key for this run: its PEM path, raw seed and raw public key."""
+    pem = root / f"{name}.pem"
+    if seed is None:
+        openssl(["genpkey", "-algorithm", "ed25519", "-out", str(pem)])
+        der = openssl(["pkey", "-in", str(pem), "-outform", "DER"])
+        if len(der) != 48 or der[:16] != ED25519_PRIVATE_DER:
+            raise ValueError("unexpected Ed25519 key encoding")
+        seed = der[16:]
+    else:
+        body = base64.encodebytes(ED25519_PRIVATE_DER + seed).decode("ascii")
+        with pem.open("x") as out:
+            out.write(f"-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n")
+    public = openssl(["pkey", "-in", str(pem), "-pubout", "-outform", "DER"])
+    if len(public) != 44:
+        raise ValueError("unexpected Ed25519 public key encoding")
+    return pem, seed, public[12:]
+
+
+def ed25519_sign(pem: Path, message: bytes, scratch: Path) -> bytes:
+    """Sign through openssl alone, so a held key is used without being read (owner decision). The
+    message goes to a new file in `scratch`, never beside the key."""
+    path = scratch / f"message-{uuid.uuid4().hex}"
+    with path.open("xb") as out:
+        out.write(message)
+    signature = openssl(["pkeyutl", "-sign", "-rawin", "-inkey", str(pem), "-in", str(path)])
+    if len(signature) != 64:
+        raise ValueError("unexpected Ed25519 signature length")
+    return signature
+
+
+def granted_selector(selector: bytes, arch: str, release_key: bytes, signer: Path, scratch: Path) -> bytes:
+    """The dev form of a selector: the fixture fields, the release key and its certificate."""
+    if len(selector) != 136 or not selector.startswith(b"FOSRAW01"):
+        raise ValueError("expected a fixture selector")
+    return (b"FOSRAW02" + selector[8:] + release_key
+            + ed25519_sign(signer, dev_certificate_message(arch, release_key), scratch))
 
 
 def initial_selector(reference: bytes, build: dict[str, Any]) -> bytes:
@@ -186,9 +288,11 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     import test_frm02_e2e as frame
     from test_frm03_e2e import VIRT_INVENTORY
 
+    import check_frm01
+
     arch, attempt = event["arch"], event["attempt"]
     case = event["case"]
-    refuse = case == "journal-mac"
+    refuse = case == "journal-mac" or case in AUTHORITY_REFUSALS
     qemu = shutil.which(f"qemu-system-{arch}")
     firmware = frame.lab06.find_edk2_firmware(arch)
     if not qemu or not firmware:
@@ -207,11 +311,31 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
                  if template and template.is_file() else None)
     root = Path(tempfile.mkdtemp(prefix=f"{attempt}-", dir=frame.safe_scratch_base()))
     event.update(root=str(root), efi_sha256=hashlib.sha256(efi).hexdigest())
-    esp = prepare_esp(root, arch, efi, attempt, bad_mac=refuse)
+    esp = prepare_esp(root, arch, efi, attempt, bad_mac=case == "journal-mac")
     pin = hashlib.sha256(esp).hexdigest()
     volume = root / "stage.fat"
     with volume.open("xb") as out:
         out.write(esp)
+    # The slot's bootfs seals the loader's own program at /sbin/init (fos-n2tl3).
+    init = check_frm01.init_elf_from_efi(efi, arch)
+    if case == "dev-root-init":
+        init = status_defect(init)
+    init_path = root / "init.elf"
+    with init_path.open("xb") as out:
+        out.write(init)
+    event["init_sha256"] = hashlib.sha256(init).hexdigest()
+    sealing = ["--init", str(init_path)]
+    trust = []
+    if case in DEV_ROOT_CASES and not DEV_ROOT_KEY.is_file():
+        raise FileNotFoundError("the owner's dev root key is not on this machine")
+    if case in AUTHORITY_REFUSALS or case in DEV_ROOT_CASES:
+        # A throwaway release key for this disk, certified below by a key that is no root.
+        _, seed, release_key = scratch_key(root, "release")
+        seed_path = root / "release.seed"
+        with seed_path.open("xb") as out:
+            out.write(seed)
+        sealing += ["--release-seed", str(seed_path)]
+        trust = ["--release-key", release_key.hex()]
 
     def command(args: list[str], *, reject: bool = False) -> dict[str, Any]:
         rc, stdout, _, _, leak = run_bin(bin_path, [*args, "--arch", arch, "--expected-esp", pin], canary)
@@ -230,8 +354,10 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     )
     if leak or rc != 1 or "--expected-esp" not in err or guest.exists():
         raise ValueError("missing ESP pin must name --expected-esp and leave no output")
-    builds = [command(["build", "--qemu-esp", str(volume), "--out", str(target)])
+    builds = [command(["build", "--qemu-esp", str(volume), *sealing, "--out", str(target)])
               for target in (guest, repeat)]
+    if builds[0]["init_sha256"] != event["init_sha256"]:
+        raise ValueError("generated image sealed a different init")
     before = guest.read_bytes()
     digest = hashlib.sha256(before).hexdigest()
     if (builds[0] != builds[1] or repeat.read_bytes() != before
@@ -239,7 +365,7 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         raise ValueError("generated image digest, size or repeat build differs")
     layout = builds[0]["layout_identity"]
     event.update(image_sha256=digest, layout_identity=layout, esp_sha256=pin)
-    verify = ["verify", "--expected-layout", layout, "--image"]
+    verify = ["verify", *trust, "--expected-init", event["init_sha256"], "--expected-layout", layout, "--image"]
     original = command([*verify, str(guest)])
     if original["payload_sha256"] != builds[0]["payload_sha256"]:
         raise ValueError("verification selected a different payload")
@@ -247,6 +373,14 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     rc, out, _, _, leak = run_bin(
         bin_path, [*verify, str(guest), "--arch", arch, "--expected-esp", wrong_pin], canary
     )
+    # The fixture key does not verify a disk signed by this run's release key, nor the reverse.
+    if trust or case == "clean-1":
+        other = [] if trust else ["--release-key", scratch_key(root, "stranger")[2].hex()]
+        rc_other, out_other, _, _, leak_other = run_bin(
+            bin_path, ["verify", *other, "--image", str(guest), "--arch", arch, "--expected-esp", pin], canary
+        )
+        if leak_other or rc_other != 1 or json.loads(out_other).get("status") != "failed":
+            raise ValueError("verification accepted a disk under another release key")
     if (leak or rc != 1 or json.loads(out).get("reason") != "QEMU ESP layout, loader or digest mismatch"):
         raise ValueError("verification did not enforce the external ESP pin")
     first, length, _, _ = frame.boot_volume(guest)
@@ -280,6 +414,8 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         selector = selector[:8] + bytes([selector[8] ^ 1]) + selector[9:]
     if case == "raw-missing":
         selector = None
+    if case in AUTHORITY_REFUSALS or case in DEV_ROOT_CASES:
+        selector = granted_selector(selector, arch, bytes.fromhex(trust[1]), authority_signer(case, root)[0], root)
     event["selector_sha256"] = hashlib.sha256(selector).hexdigest() if selector else None
 
     # Damage only a separate guest copy, after provisioning. Preserve the
@@ -309,11 +445,12 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         raise ValueError("generated disk changed before boot")
     result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, [], attempt,
                                  rel01_selector=selector)
-    required = (("FOS_BOOT:loader", "reason=journal_mac", "fail") if refuse else
+    loader_reason = "reason=journal_mac" if case == "journal-mac" else f"reason={AUTHORITY_REFUSALS.get(case)}"
+    required = (("FOS_BOOT:loader", loader_reason, "fail") if refuse else
                 ("elf=1", "bootfs=1", "file=1", "calls=8", "table=1", "retired=1", "reclaimed=64"))
     after = guest.read_bytes()
     lines = result["marker_lines"]
-    event.update(markers=lines, slot_lines=result["slot_lines"],
+    event.update(markers=lines, slot_lines=result["slot_lines"], proc_lines=result.get("proc_lines"),
                  stages=result["judged"]["stages_passed"], returncode=result["returncode"],
                  stop=stop_kind(result), first_stage=lines[0][9:].split(" ", 1)[0] if lines else None,
                  after_sha256=hashlib.sha256(after).hexdigest(), replay_argv=result["argv"])
@@ -324,9 +461,14 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         return
     if event["stop"] == "deadline":
         raise ValueError(f"guest deadline: no shutdown within the cap, first stage {event['first_stage']}")
-    expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 ok"]
-                     if event["mode"] == "pass" else [])
-    if case in RAW_REFUSALS:
+    grant = "authority=execute init=sealed" if case in DEV_ROOT_CASES else "authority=validate init=withheld"
+    expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
+                      f"{grant} ok"] if event["mode"] in ("pass", "loaded") else [])
+    if case == "dev-root-init":
+        # Only the sealed copy fails its own check 6: the loader's embedded program exits 0.
+        problem = frame.case_divergence(result, arch, attempt, "loaded",
+                                        ("reason=loaded_status", frame.LOADED["status"][1]))
+    elif case in RAW_REFUSALS:
         # A post-firmware refusal must end at ready, before either program.
         reason = f"reason={RAW_REFUSALS[case]}"
         problem = frame.case_divergence(result, arch, attempt, "loaded", (reason, None))
@@ -348,7 +490,7 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
 
 def guest_verdict(events: list[dict[str, Any]],
                   arches: tuple[str, ...] = ("x86_64", "aarch64")) -> dict[str, Any]:
-    expected = Counter((arch, case) for arch in arches for case in GUEST_CASES)
+    expected = Counter((arch, case) for arch in arches for case in planned_cases())
     observed = Counter((row["arch"], row["case"]) for row in events)
     missing = sorted((expected - observed).elements())
     unexpected = sorted((observed - expected).elements())
@@ -366,11 +508,12 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str) -
     events = []
     arches = tuple(arch for arch in ("x86_64", "aarch64") if arch in images)
     for arch in arches:
-        for case in GUEST_CASES:
+        for case in planned_cases():
             started = time.monotonic()
             event = {"run": run, "arch": arch, "case": case, "step": len(events) + 1,
                      "attempt": f"{run}-{arch}-{case}", "status": "did-not-run",
-                     "mode": "refuse" if case in RAW_REFUSALS or case == "journal-mac" else "pass"}
+                     "mode": "refuse" if case in (*RAW_REFUSALS, *AUTHORITY_REFUSALS, "journal-mac")
+                     else "loaded" if case == "dev-root-init" else "pass"}
             events.append(event)
             try:
                 boot_generated(bin_path, images[arch].read_bytes(), event, canary)
@@ -387,7 +530,7 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str) -
 # The landing gate judges these fields of each guest case (frame_evidence.rel_observation).
 ROW_KEYS = ("run", "tree", "arch", "case", "step", "attempt", "status", "machine", "cpu",
             "efi_sha256", "loader_sha256", "stack_depth", "firmware_sha256", "vars_template_sha256",
-            "image_sha256", "first_stage", "stop", "returncode", "slot_lines")
+            "image_sha256", "init_sha256", "first_stage", "stop", "returncode", "slot_lines", "proc_lines")
 
 
 def gate_rows(native: dict[str, Any], tree: str) -> list[str]:

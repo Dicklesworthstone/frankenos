@@ -179,10 +179,52 @@ pub struct CommittedSlot<'a> {
 /// Read-only validation inputs from the QEMU variable store. These fixtures
 /// can check a freshly built disk but cannot confer execution authority.
 pub const QEMU_SELECTOR_BYTES: usize = 136;
+/// A selector that names a release key with the dev root's certificate:
+/// the fixture form, then the key and the root's Ed25519 signature.
+pub const QEMU_DEV_SELECTOR_BYTES: usize = QEMU_SELECTOR_BYTES + 32 + 64;
+
+/// The owner's local QEMU dev root (channel `qemu-dev`, §22.9, DEC-66): the
+/// public half of the Ed25519 key held outside the repository at
+/// `~/.config/frankenos/qemu-dev-root.pem` (created 2026-12-17). Only a
+/// release key it certifies lets a QEMU image run its sealed init.
+pub const QEMU_DEV_ROOT: Option<[u8; 32]> = Some([
+    0x18, 0x66, 0x85, 0xe6, 0x59, 0xc7, 0x24, 0xf2, 0x93, 0x24, 0x3f, 0xbc, 0x86, 0x93, 0x76, 0x45,
+    0x61, 0xcd, 0x32, 0xa6, 0x98, 0x80, 0xb1, 0xcc, 0x3e, 0x3b, 0x71, 0x2b, 0xfc, 0xbb, 0x1e, 0x22,
+]);
+
+/// Domain of the dev root's statement that a release key may sign QEMU
+/// images for one architecture.
+pub const DEV_CERT_DOMAIN: &[u8; 24] = b"FOS-QEMU-DEV-RELEASE-V1\0";
+pub const DEV_CERT_BYTES: usize = DEV_CERT_DOMAIN.len() + 2 + 32;
+
+/// What a verified selection permits (`fos-n2tl3`, `fos-bx7y4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// The public fixtures: check the disk, run nothing from its bootfs.
+    Validate,
+    /// A release key the dev root certified for this architecture: Nucleus
+    /// may run the sealed `/sbin/init`.
+    Execute,
+}
+
+/// The bytes the dev root signs: the domain, the ISA (1 x86_64, 2 aarch64)
+/// and the release key.
+pub fn dev_certificate_message(arch: Architecture, release_key: &[u8; 32]) -> [u8; DEV_CERT_BYTES] {
+    let mut message = [0; DEV_CERT_BYTES];
+    let isa: u16 = match arch {
+        Architecture::X86_64 => 1,
+        Architecture::Aarch64 => 2,
+    };
+    message[..24].copy_from_slice(DEV_CERT_DOMAIN);
+    message[24..26].copy_from_slice(&isa.to_le_bytes());
+    message[26..].copy_from_slice(release_key);
+    message
+}
 
 pub struct QemuSelection {
     pub(crate) committed: CommittedSelection,
     pub(crate) partition_map: [u8; 32],
+    authority: Authority,
 }
 
 // Public REL.01 disposable-image fixtures, pinned independently of the disk.
@@ -196,8 +238,47 @@ const QEMU_JOURNAL: [u8; 32] = [
 ];
 
 impl QemuSelection {
+    /// Parse the selector under the dev root built into this loader.
     pub fn parse(raw: &[u8], arch: Architecture) -> Result<Self, &'static str> {
-        let Some(body) = raw.strip_prefix(b"FOSRAW01") else {
+        Self::parse_with_root(raw, arch, QEMU_DEV_ROOT)
+    }
+
+    /// `FOSRAW01` names the public fixture release key and grants
+    /// [`Authority::Validate`]. `FOSRAW02` names another release key and
+    /// grants [`Authority::Execute`] only with `root`'s certificate for this
+    /// architecture. Without a root, or for a fixture key or root, it is
+    /// refused (`reason=raw_authority`), never downgraded to validation.
+    pub fn parse_with_root(
+        raw: &[u8],
+        arch: Architecture,
+        root: Option<[u8; 32]>,
+    ) -> Result<Self, &'static str> {
+        let (body, release_key, authority) = if let Some(body) = raw.strip_prefix(b"FOSRAW01") {
+            (body, QEMU_RELEASE, Authority::Validate)
+        } else if let Some(rest) = raw.strip_prefix(b"FOSRAW02") {
+            let Some((body, grant)) = rest.split_at_checked(128) else {
+                return Err("reason=raw_selector");
+            };
+            let Some((release_key, signature)) = grant.split_first_chunk::<32>() else {
+                return Err("reason=raw_selector");
+            };
+            let signature = <&[u8; 64]>::try_from(signature).map_err(|_| "reason=raw_selector")?;
+            let fixture = |key: &[u8; 32]| *key == QEMU_RELEASE || *key == PROBE_KEY;
+            let Some(root) = root.filter(|root| !fixture(root)) else {
+                return Err("reason=raw_authority");
+            };
+            if fixture(release_key)
+                || ed25519::verify(
+                    &root,
+                    &dev_certificate_message(arch, release_key),
+                    signature,
+                )
+                .is_err()
+            {
+                return Err("reason=raw_authority");
+            }
+            (body, *release_key, Authority::Execute)
+        } else {
             return Err("reason=raw_selector");
         };
         let ([sector, envelope, layout, map], []) = body.as_chunks::<32>() else {
@@ -212,10 +293,15 @@ impl QemuSelection {
                 arch,
                 layout: *layout,
                 envelope_digest: *envelope,
-                release_key: QEMU_RELEASE,
+                release_key,
             },
             partition_map: *map,
+            authority,
         })
+    }
+
+    pub fn authority(&self) -> Authority {
+        self.authority
     }
 
     pub(crate) fn verify_fresh<'a>(

@@ -723,8 +723,7 @@ fn assemble_guest_image(
 
     // 1. Establish the final geometry before signing the slot.
     let (sectors, partitions) = if let Some((esp, pin)) = qemu_esp {
-        if spec.init_elf.is_some() || esp.len() != crate::gpt::QEMU_ESP_BYTES || sha256(esp) != pin
-        {
+        if esp.len() != crate::gpt::QEMU_ESP_BYTES || sha256(esp) != pin {
             return Err(VerifyError::EspMismatch);
         }
         check_loader(esp, spec.arch)?;
@@ -1247,8 +1246,7 @@ fn verify_signed_slot(
         .iter()
         .find(|entry| entry.path == ESP_BINDING);
     let qemu_esp_sha256 = if let Some(binding) = binding {
-        if init.is_some()
-            || binding.mode != 0o444
+        if binding.mode != 0o444
             || gpt.total_sectors != QEMU_IMAGE_SECTORS
             || gpt.partitions != qemu_partition_specs(gpt.disk_guid)
         {

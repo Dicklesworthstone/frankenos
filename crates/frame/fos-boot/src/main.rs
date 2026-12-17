@@ -1351,10 +1351,10 @@ mod uefi_entry {
         rs: &EfiRuntimeServices,
         signed: bool,
     ) -> Result<Option<fos_boot::cold::QemuSelection>, &'static str> {
-        use fos_boot::cold::{QEMU_SELECTOR_BYTES, QemuSelection};
+        use fos_boot::cold::{QEMU_DEV_SELECTOR_BYTES, QemuSelection};
         use fos_boot::kernel::Architecture;
 
-        let mut raw = [0u8; QEMU_SELECTOR_BYTES];
+        let mut raw = [0u8; QEMU_DEV_SELECTOR_BYTES];
         let mut size = raw.len();
         let mut attributes = 0;
         let status = (rs.get_variable)(
@@ -1367,7 +1367,7 @@ mod uefi_entry {
         if status == EFI_NOT_FOUND {
             return Ok(None);
         }
-        if status != EFI_SUCCESS || size != raw.len() || attributes != EFI_VAR_NV_BS_RT || !signed {
+        if status != EFI_SUCCESS || size > raw.len() || attributes != EFI_VAR_NV_BS_RT || !signed {
             return Err("reason=raw_selector");
         }
         let arch = if cfg!(target_arch = "aarch64") {
@@ -1375,7 +1375,7 @@ mod uefi_entry {
         } else {
             Architecture::X86_64
         };
-        QemuSelection::parse(&raw, arch).map(Some)
+        QemuSelection::parse(&raw[..size], arch).map(Some)
     }
 }
 
@@ -1906,9 +1906,15 @@ fn enter_nucleus(
                     pages: images,
                     selection,
                 });
-                match fos_boot::nucleus::read_boot_disk(disk, DISK_POLLS, handoff) {
-                    Ok(_) if selection.is_some() => report_raw_slot(cfg.attempt()),
-                    Err(reason) if seal.is_some() => Err(match reason {
+                match (
+                    fos_boot::nucleus::read_boot_disk(disk, DISK_POLLS, handoff),
+                    selection,
+                ) {
+                    (Ok((_, _, init)), Some(selection)) => {
+                        report_raw_slot(cfg.attempt(), selection.authority(), init.is_some())
+                            .map(|()| init)
+                    }
+                    (Err(reason), _) if seal.is_some() => Err(match reason {
                         "raw_missing" => "reason=raw_missing",
                         "raw_selector" => "reason=raw_selector",
                         "raw_digest" => "reason=raw_digest",
@@ -1916,21 +1922,28 @@ fn enter_nucleus(
                         "raw_signature" => "reason=raw_signature",
                         "raw_map" => "reason=raw_map",
                         "raw_selection" => "reason=raw_selection",
+                        "raw_init" => "reason=raw_init",
                         _ => "reason=boot_volume",
                     }),
-                    _ => Ok(()),
+                    _ => Ok(None),
                 }
             }
             None if selection.is_some() => Err("reason=raw_disk"),
-            None => Ok(()),
+            None => Ok(None),
         };
-        if let Err(reason) = check {
-            let slab = BSP_HEAP
-                .access(|heap| heap.finish())
-                .ok_or("reason=heap_busy")??;
-            scrub()?;
-            return Ok((Err(reason), slab, pages));
-        }
+        // `fos-n2tl3`: `/sbin/init` from the verified slot, present only
+        // under the dev root's grant. It lives on the heap until the
+        // programs are done.
+        let sealed = match check {
+            Ok(sealed) => sealed,
+            Err(reason) => {
+                let slab = BSP_HEAP
+                    .access(|heap| heap.finish())
+                    .ok_or("reason=heap_busy")??;
+                scrub()?;
+                return Ok((Err(reason), slab, pages));
+            }
+        };
         // Then the gateway, by one ARP exchange on the claimed network
         // function; Frame prints the answer once this call returns.
         if let Some(nic) = nic {
@@ -2012,13 +2025,15 @@ fn enter_nucleus(
             enter: user,
             handoff: seal.map(|seal| (seal, images)),
         };
-        // `fos-jotdz`: then the static program linked into this image. A
-        // `probe_loaded` control (`fos-bx7y4`) runs a defective copy instead,
-        // which lives on the heap until the programs are done.
+        // `fos-jotdz`: then the sealed init, or else the static program
+        // linked into this image. A `probe_loaded` control (`fos-bx7y4`)
+        // runs a defective copy instead, which lives on the heap until the
+        // programs are done.
+        let source = sealed.as_deref().unwrap_or(init_elf());
         let defect = loaded.as_ref().and_then(|&(_, _, defect)| defect);
-        let defective = defect.map(|defect| defect.apply(init_elf()));
+        let defective = defect.map(|defect| defect.apply(source));
         let elf = match &defective {
-            None => Ok(init_elf()),
+            None => Ok(source),
             Some(Some(copy)) => Ok(copy.as_slice()),
             Some(None) => Err("reason=loaded_probe"),
         };
@@ -2037,6 +2052,7 @@ fn enter_nucleus(
             fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded)
         });
         drop(defective);
+        drop(sealed);
         let slab = BSP_HEAP
             .access(|heap| heap.finish())
             .ok_or("reason=heap_busy")??;
@@ -2056,7 +2072,11 @@ fn enter_nucleus(
 }
 
 #[cfg(target_os = "uefi")]
-fn report_raw_slot(attempt: &str) -> Result<(), &'static str> {
+fn report_raw_slot(
+    attempt: &str,
+    authority: fos_boot::cold::Authority,
+    sealed: bool,
+) -> Result<(), &'static str> {
     use core::fmt::Write;
     #[cfg(target_arch = "aarch64")]
     use fos_frame_aarch64::{hw::pl011_write_str as print, markers::MarkerBuf};
@@ -2068,10 +2088,16 @@ fn report_raw_slot(attempt: &str) -> Result<(), &'static str> {
     } else {
         "x86_64"
     };
+    // The fixtures check the disk; only the dev root's grant runs its init.
+    let grant = match (authority, sealed) {
+        (fos_boot::cold::Authority::Validate, false) => "authority=validate init=withheld",
+        (fos_boot::cold::Authority::Execute, true) => "authority=execute init=sealed",
+        _ => return Err("reason=raw_init"),
+    };
     let mut line = MarkerBuf::new();
     writeln!(
         line,
-        "FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 ok"
+        "FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 {grant} ok"
     )
     .map_err(|_| "reason=raw_marker")?;
     print(line.as_str());
