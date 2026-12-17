@@ -17,9 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))  # Also load from the export under python -I.
 import agt01_evidence as agt01
 import frame_evidence as frame
+import g0_invariants_evidence as g0_inv
+import g0_spec_evidence as g0_spec
 import gov01_scaffold as gov01
 import gov02_evidence as gov02
+import lab04_evidence as lab04
+import lab09_evidence as lab09
 import mir_evidence as mir
+import nuc_diff_evidence as nuc_diff
 import test_agt01_e2e as agt01_fixtures
 import test_gov02_e2e as gov02_fixtures
 import test_gov09_e2e as mir_fixtures
@@ -925,7 +930,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 70),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 75),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 10),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -935,18 +940,10 @@ PYTHON_SUITES = {
     "boot-judge": ("scripts/test_lab06_e2e.py", "Lab06UnitTests", 9, "--unit"),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
-# These G0 obligations still lack complete evidence from a qualified verifier.
-# Each entry corresponds to an independent producer task (fos-60ssf, fos-7o1s9,
-# fos-4otap, fos-z8knu, fos-ov2g6). Replacing all five leaves G0 empty without
-# stranding judge(), because DUE_OBLIGATIONS stays frozen independently.
-G0 = {
-    "NUC.01/02 differential": ("Simulated", "differential"),
-    "LAB.04 kernel oracles": ("Simulated", "oracle"),
-    "LAB.09 fuzz replay": ("Simulated", "corpus"),
-    # spec-template cannot qualify GFT.01, SEC.01 and FRM.18 (fos-z8knu).
-    "GOV.04 G0 specifications": ("Static", "specifications"),
-    "Appendix C G0 checkers": ("Static", "invariants"),
-}
+# All five G0 obligations in PENDING_G0_OBLIGATIONS are now bound to independent
+# verifiers in QUALIFIED_G0_VERIFIERS (fos-60ssf, fos-7o1s9, fos-4otap, fos-z8knu,
+# fos-ov2g6). G0 stays empty while FROZEN_OBLIGATIONS keeps every due obligation.
+G0 = {}
 
 # Frozen independently of producer selection and of the remaining missing map G0.
 # Every due obligation carries gate, increment, target, embedding, kind and a
@@ -1052,9 +1049,32 @@ FIXTURE_CHECKERS = frozenset({"registry", "boot", "proof"})
 FORBIDDEN_CHECKERS = frozenset({
     "self", "self-attest", "self-attestation", "attest", "claimed", "noop", "skip", "pass", "trust",
 })
-# Product map of transitioned G0 verifiers. Stays empty until the five
-# independent producer tasks (fos-60ssf..fos-ov2g6) land verified checkers.
-QUALIFIED_G0_VERIFIERS = {}
+LOCAL_STATIC_G0_LANES = frozenset({g0_spec.OBLIGATION, g0_inv.OBLIGATION})
+G0_CANARY_SCRUB = {
+    g0_spec.OBLIGATION: "row=g0-specs {}",
+    g0_inv.OBLIGATION: "row=g0-invariants {}",
+    nuc_diff.OBLIGATION: "row=nuc-diff {}",
+    lab04.OBLIGATION: "row=lab04 {}",
+    lab09.OBLIGATION: "row=lab09 {}",
+}
+
+
+def product_g0_verifiers(*, tree="unbound", run="00000000-0000-0000-0000-000000000000", remote=None):
+    """Build the five independent G0 verifiers bound to `(tree, run, remote)`."""
+    rem = list(remote) if remote is not None else ["rch", "exec", "--", "cargo"]
+    return {
+        nuc_diff.OBLIGATION: nuc_diff.verifier_descriptor(rem, run, ROOT),
+        lab04.OBLIGATION: lab04.verifier_descriptor(rem, run, ROOT),
+        lab09.OBLIGATION: lab09.verifier_descriptor(rem, run, ROOT),
+        g0_spec.OBLIGATION: g0_spec.verifier_descriptor(tree, run, ROOT),
+        g0_inv.OBLIGATION: g0_inv.verifier_descriptor(tree, run, ROOT),
+    }
+
+
+# Product map of transitioned G0 verifiers (fos-60ssf, fos-7o1s9, fos-4otap,
+# fos-z8knu, fos-ov2g6). Each verifier runs an independent checker with strict
+# negative controls and never self-attests.
+QUALIFIED_G0_VERIFIERS = product_g0_verifiers()
 
 
 def require(condition, detail):
@@ -1969,7 +1989,7 @@ def partition_obligations(obligations, lanes, commands, *, staged=False, missing
         require(staged == (mode == "staged"), "staged mode mismatch")
     frozen = freeze_obligations(obligations, staged=False)
     missing_map = G0 if missing is None else missing
-    verifier_map = QUALIFIED_G0_VERIFIERS if verifiers is None else verifiers
+    verifier_map = product_g0_verifiers() if verifiers is None else verifiers
     require(isinstance(lanes, dict) and isinstance(commands, dict), "invalid subject inventory")
     require(isinstance(missing_map, dict) and isinstance(verifier_map, dict), "invalid partition inputs")
 
@@ -2089,7 +2109,7 @@ def _attach_obligation(name, row, obligations=FROZEN_OBLIGATIONS):
 
 def subjects(staged, *, missing=None, verifiers=None, mode=None):
     missing_map = G0 if missing is None else missing
-    verifier_map = QUALIFIED_G0_VERIFIERS if verifiers is None else verifiers
+    verifier_map = product_g0_verifiers() if verifiers is None else verifiers
     effective_mode = ("staged" if staged else "committed") if mode is None else mode
     rows = freeze_python()
     for name, row in list(rows.items()):
@@ -2547,7 +2567,7 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     lanes = expected["subjects"]
     active_obligations = FROZEN_OBLIGATIONS if obligations is None else obligations
     active_missing = G0 if missing is None else missing
-    active_verifiers = QUALIFIED_G0_VERIFIERS if verifiers is None else verifiers
+    active_verifiers = product_g0_verifiers() if verifiers is None else verifiers
     if mode != "fixture":
         staged = mode == "staged"
         if obligations is None:
@@ -2715,7 +2735,8 @@ def record(manifest, target, rc, log):
         r"|\{\"status\": \"unavailable\")")
     lines = []
     canary = (hashlib.sha256(manifest["run"].encode()).hexdigest()
-              if target in (mir.LANE, mir.G2_LANE, gov02.LANE, agt01.LANE) else None)
+              if target in (mir.LANE, mir.G2_LANE, gov02.LANE, agt01.LANE)
+              or target in G0_CANARY_SCRUB else None)
     for line in log.splitlines():
         if target in frame.LANES:
             if not line.startswith("row="):
@@ -2751,7 +2772,9 @@ def record(manifest, target, rc, log):
             except (KeyError, TypeError, ValueError, AttributeError):
                 lines.append(lab02_diagnostic(line, manifest))
         elif canary and canary in line:
-            if target == mir.LANE:
+            if target in G0_CANARY_SCRUB:
+                lines.append(G0_CANARY_SCRUB[target])
+            elif target == mir.LANE:
                 lines.append("row=gov09 {}")
             elif target == mir.G2_LANE:
                 lines.append("row=gov09-g2 {}")
@@ -2822,13 +2845,15 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
         if frame_only and name not in frame.BUILDS and name not in frame.LANES:
             records.append(record(manifest, name, None, "not executed in --frame-only mode"))
             continue
-        if static_only and name not in ("fmt", LAB10_LANE) and name not in PYTHON_SUITES:
+        if (static_only and name not in ("fmt", LAB10_LANE)
+                and name not in PYTHON_SUITES and name not in LOCAL_STATIC_G0_LANES):
             records.append(record(manifest, name, None, "not executed in --static-only mode"))
             continue
         print(f"running {name}", flush=True)
         try:
             local = (name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE)
-                     or name in PYTHON_SUITES or name in frame.LANES)
+                     or name in PYTHON_SUITES or name in frame.LANES
+                     or name in LOCAL_STATIC_G0_LANES)
             if not local and not matching_overlay(paths):
                 raise OSError("working overlay differs from staged tree")
             # unittest owns stderr. Diagnostic stdout, including a partial
@@ -2962,7 +2987,10 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
     require(mode in ("committed", "staged"), "invalid gate mode")
     staged = mode == "staged"
     missing_map = G0 if missing is None else missing
-    verifier_map = QUALIFIED_G0_VERIFIERS if verifiers is None else verifiers
+    verifier_map = (
+        product_g0_verifiers(tree=tree, run=run, remote=remote)
+        if verifiers is None else verifiers
+    )
     flags = ["--workspace", "--locked", "--offline", "-j", "2"]
     commands = {
         **{name: ["python3", "-B", path, *opts, "-v"]
@@ -3093,6 +3121,16 @@ def main():
         print(f"gov02 cases={len(gov02.CASES)} passed={len(gov02.CASES)}")
     if results[agt01.LANE] == PASS:
         print(f"agt01 cases={len(agt01.CASES)} passed={len(agt01.CASES)}")
+    if results.get(g0_spec.OBLIGATION) == PASS:
+        print(f"g0-specs cases={len(g0_spec.CASES)} passed={len(g0_spec.CASES)}")
+    if results.get(g0_inv.OBLIGATION) == PASS:
+        print(f"g0-invariants cases={len(g0_inv.CASES)} passed={len(g0_inv.CASES)}")
+    if results.get(nuc_diff.OBLIGATION) == PASS:
+        print(f"nuc-diff cases={len(nuc_diff.CASES)} passed={len(nuc_diff.CASES)}")
+    if results.get(lab04.OBLIGATION) == PASS:
+        print(f"lab04 cases={len(lab04.CASES)} passed={len(lab04.CASES)}")
+    if results.get(lab09.OBLIGATION) == PASS:
+        print(f"lab09 cases={len(lab09.CASES)} passed={len(lab09.CASES)}")
     for name, result in results.items():
         print(f"{result}  {name}")
     counts = Counter(results.values())

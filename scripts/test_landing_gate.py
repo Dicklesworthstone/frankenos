@@ -1929,6 +1929,8 @@ class Landing(unittest.TestCase):
         import test_frm03_e2e
 
         self.assertEqual(tuple(test_frm02_e2e.REFUSALS.items()), frame_evidence.SIGNED_REFUSALS)
+        self.assertEqual(tuple((key, reason) for key, (reason, _) in test_frm02_e2e.LOADED.items()),
+                         frame_evidence.LOADED_DEFECTS)
         for arch, runner in (("x86_64", test_frm02_e2e), ("aarch64", test_frm03_e2e)):
             native = tuple(row[0] for row in frame_evidence.CASES[arch])
             self.assertEqual(runner.EXPECTED[:-3], native)
@@ -1937,11 +1939,8 @@ class Landing(unittest.TestCase):
 
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
-        self.assertEqual({k for k in lanes if lanes[k]["checker"] is None}, {
-            "NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
-            "GOV.04 G0 specifications", "Appendix C G0 checkers",
-        })
-        for name, count in (("FRM.02 QEMU x86_64", 30), ("FRM.03 QEMU aarch64", 34)):
+        self.assertEqual({k for k in lanes if lanes[k]["checker"] is None}, set())
+        for name, count in (("FRM.02 QEMU x86_64", 34), ("FRM.03 QEMU aarch64", 38)):
             self.assertEqual(lanes[name]["checker"], "frame")
             self.assertEqual(lanes[name]["embedding"], "Native")
             self.assertEqual(len(set(lanes[name]["cases"])), count)
@@ -1956,7 +1955,16 @@ class Landing(unittest.TestCase):
         self.assertEqual(lanes["AGT.01 Nerve surfaces"]["checker"], "agt01")
         self.assertEqual(lanes["AGT.01 Nerve surfaces"]["embedding"], "Hosted+Contract")
         self.assertEqual(len(lanes["AGT.01 Nerve surfaces"]["cases"]), 23)
-        self.assertIsNone(lanes["GOV.04 G0 specifications"]["checker"])
+        for ob_name, checker_name, emb, want_cases in (
+            ("GOV.04 G0 specifications", "g0-specs", "Static", len(gate.g0_spec.CASES)),
+            ("Appendix C G0 checkers", "g0-invariants", "Static", len(gate.g0_inv.CASES)),
+            ("NUC.01/02 differential", "nuc-diff", "Simulated", len(gate.nuc_diff.CASES)),
+            ("LAB.04 kernel oracles", "lab04-oracles", "Simulated", len(gate.lab04.CASES)),
+            ("LAB.09 fuzz replay", "lab09-fuzz", "Simulated", len(gate.lab09.CASES)),
+        ):
+            self.assertEqual(lanes[ob_name]["checker"], checker_name)
+            self.assertEqual(lanes[ob_name]["embedding"], emb)
+            self.assertEqual(len(set(lanes[ob_name]["cases"])), want_cases)
         spec = lanes["spec-template"]
         self.assertEqual(spec["checker"], "unittest")
         self.assertEqual(spec["embedding"], "Static")
@@ -2262,16 +2270,20 @@ class Landing(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "non-positive denominator"):
                 gate.freeze_obligations(bad_obs)
 
-        # Product defaults keep all five independent G0 producer obligations unresolved.
-        self.assertEqual(set(gate.G0), set(gate.PENDING_G0_OBLIGATIONS))
-        self.assertEqual(gate.QUALIFIED_G0_VERIFIERS, {})
+        # Product defaults qualify all five independent G0 producer verifiers with zero placeholders left.
+        self.assertEqual(gate.G0, {})
+        self.assertEqual(set(gate.QUALIFIED_G0_VERIFIERS), set(gate.PENDING_G0_OBLIGATIONS))
 
         # Transition step-by-step from 5 missing cells down to 0 missing cells (last cell!).
         pending_order = list(gate.PENDING_G0_OBLIGATIONS)
+        all_missing = {
+            name: (ob["embedding"], ob["kind"])
+            for name, ob in gate.PENDING_G0_OBLIGATIONS.items()
+        }
         all_verifiers = {name: self._controlled_g0_verifier(name) for name in pending_order}
         for qualified_count in range(len(pending_order) + 1):
             qualified_names = set(pending_order[:qualified_count])
-            missing_sub = {k: v for k, v in gate.G0.items() if k not in qualified_names}
+            missing_sub = {k: v for k, v in all_missing.items() if k not in qualified_names}
             verifiers_sub = {k: v for k, v in all_verifiers.items() if k in qualified_names}
             lanes = {
                 name: (
@@ -2351,17 +2363,21 @@ class Landing(unittest.TestCase):
 
     def test_partition_rejects_omissions_renames_self_attestations_and_duplicate_producers(self):
         pending = list(gate.PENDING_G0_OBLIGATIONS)
+        all_missing = {
+            name: (ob["embedding"], ob["kind"])
+            for name, ob in gate.PENDING_G0_OBLIGATIONS.items()
+        }
         all_verifiers = {name: self._controlled_g0_verifier(name) for name in pending}
 
-        # 1. Silent omission: dropping one entry from G0 without a qualified verifier is rejected.
-        shrunk_g0 = {k: v for k, v in gate.G0.items() if k != "LAB.04 kernel oracles"}
+        # 1. Silent omission: dropping one entry from missing without a qualified verifier is rejected.
+        shrunk_g0 = {k: v for k, v in all_missing.items() if k != "LAB.04 kernel oracles"}
         with self.assertRaisesRegex(ValueError, "omitted obligation"):
             gate.subjects(False, missing=shrunk_g0, verifiers={})
 
         # 2. Renamed omission: renaming a missing obligation cannot satisfy the frozen obligation.
         renamed_g0 = dict(shrunk_g0)
         renamed_g0["LAB.04 kernel oracles (deferred)"] = ("Simulated", "oracle")
-        base_lanes = gate.subjects(False)
+        base_lanes = gate.subjects(False, missing=all_missing, verifiers={})
         renamed_lanes = {k: v for k, v in base_lanes.items() if k != "LAB.04 kernel oracles"}
         renamed_lanes["LAB.04 kernel oracles (deferred)"] = base_lanes["LAB.04 kernel oracles"]
         with self.assertRaisesRegex(ValueError, "renamed or unknown missing cells"):
@@ -2373,14 +2389,14 @@ class Landing(unittest.TestCase):
         # 3. Overlapping partition: an obligation cannot be simultaneously missing and qualified.
         overlap_v = {"LAB.04 kernel oracles": all_verifiers["LAB.04 kernel oracles"]}
         with self.assertRaisesRegex(ValueError, "both missing and qualified"):
-            gate.subjects(False, missing=gate.G0, verifiers=overlap_v)
+            gate.subjects(False, missing=all_missing, verifiers=overlap_v)
 
         # 4. Missing cell with a command producer is rejected.
         with self.assertRaisesRegex(ValueError, "unverified G0 producer"):
             gate.partition_obligations(
                 gate.FROZEN_OBLIGATIONS, base_lanes,
                 {"LAB.04 kernel oracles": ["echo", "ok"]},
-                staged=False, missing=gate.G0, verifiers={}, mode="committed",
+                staged=False, missing=all_missing, verifiers={}, mode="committed",
             )
 
         # 5. Self-attestations, fixture shims in product, and borrowed checkers are rejected.
@@ -2415,7 +2431,7 @@ class Landing(unittest.TestCase):
             gate.partition_obligations(
                 gate.FROZEN_OBLIGATIONS, base_lanes,
                 {"cargo-test": ["cargo"], gate.GOV01_LANE: ["python3"]},
-                staged=False, missing=gate.G0, verifiers={}, mode="committed",
+                staged=False, missing=all_missing, verifiers={}, mode="committed",
             )
 
         # 8. Verifier bound to a different obligation or embedding cannot replace a placeholder.
@@ -2428,20 +2444,20 @@ class Landing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "embedding mismatch"):
             gate.subjects(False, missing={}, verifiers=wrong_emb, mode="committed")
 
-        # 9. Product judge() never accepts fixture-promoted lanes when QUALIFIED_G0_VERIFIERS is empty.
+        # 9. Product judge() never accepts foreign/unregistered synthetic verifiers.
         promoted_lanes = gate.subjects(False, missing={}, verifiers=all_verifiers, mode="committed")
         forged_manifest = dict(self.expected, mode="committed", subjects=promoted_lanes, commands={})
         with self.assertRaisesRegex(ValueError, "invalid subject inventory"):
             gate.judge(forged_manifest, dict(manifest=forged_manifest, receipts=[]))
 
         # 10. Altered committed-tree blocker in staged mode is rejected.
-        staged_lanes = gate.subjects(True)
+        staged_lanes = gate.subjects(True, missing=all_missing, verifiers={})
         tampered = copy.deepcopy(staged_lanes)
         tampered[gate.STAGED_OBLIGATION_NAME]["checker"] = "unittest"
         with self.assertRaisesRegex(ValueError, "committed tree blocker|invalid subject inventory"):
             gate.partition_obligations(
                 gate.FROZEN_OBLIGATIONS, tampered, {}, staged=True,
-                missing=gate.G0, verifiers={}, mode="staged",
+                missing=all_missing, verifiers={}, mode="staged",
             )
 
     def test_partition_rejects_stale_corrupt_partial_skipped_duplicate_and_mismatched_reports(self):
@@ -2675,6 +2691,213 @@ class Landing(unittest.TestCase):
         del all_isolated[crate]
         with self.assertRaisesRegex(ValueError, "isolated crate mismatch"):
             gate.validate_isolated_manifest(all_isolated, require_all=True)
+
+    def test_fos_z8knu_g0_spec_verifier_through_gate(self):
+        run = "00000000-0000-0000-0000-00000000z801"
+        tree = "a" * 40
+        ob = gate.g0_spec.OBLIGATION
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(gate.ROOT / "scripts/g0_spec_evidence.py"),
+             "--tree", tree, "--run", run],
+            cwd=gate.ROOT, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lanes = gate.subjects(False)
+        manifest = dict(
+            self.expected, mode="committed", tree=tree, base=tree, run=run,
+            commands={ob: ["python3", "-IB", "scripts/g0_spec_evidence.py", "--tree", tree, "--run", run]},
+            subjects=lanes, files={},
+        )
+        good_rec = gate.record(manifest, ob, 0, proc.stdout)
+        verdicts = gate.judge(manifest, dict(manifest=manifest, receipts=[good_rec]))
+        self.assertEqual(verdicts[ob], gate.PASS)
+        self.assertEqual(verdicts[gate.g0_inv.OBLIGATION], gate.MISSING)
+
+        # Zero executed cases -> MISSING; omitted row with forged summary -> FAIL; foreign -> FAIL.
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, "")]))[ob],
+            gate.MISSING,
+        )
+        lines = proc.stdout.splitlines()
+        forged_omit = "\n".join(lines[:-2] + [lines[-1]])
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, forged_omit)]))[ob],
+            gate.FAIL,
+        )
+        foreign_log = proc.stdout.replace(tree, "b" * 40)
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, foreign_log)]))[ob],
+            gate.FAIL,
+        )
+        # Canary scrub inside gate.record() refuses leaked canary.
+        canary = hashlib.sha256(run.encode()).hexdigest()
+        scrubbed = gate.record(manifest, ob, 0, proc.stdout + "\n" + canary)
+        self.assertNotIn(canary, scrubbed["log"])
+        self.assertEqual(gate.judge(manifest, dict(manifest=manifest, receipts=[scrubbed]))[ob], gate.FAIL)
+        # Notes control: missing Failures section names exact incomplete contract.
+        self.assertIn("incomplete_contract=docs/spec/nerve.md reason=missing_failures", proc.stdout)
+        self.assertIn("incomplete_contract=docs/spec/locking.md reason=missing_failures", proc.stdout)
+
+    def test_fos_ov2g6_g0_invariants_verifier_through_gate(self):
+        run = "00000000-0000-0000-0000-000000000296"
+        tree = "b" * 40
+        ob = gate.g0_inv.OBLIGATION
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(gate.ROOT / "scripts/g0_invariants_evidence.py"),
+             "--tree", tree, "--run", run],
+            cwd=gate.ROOT, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lanes = gate.subjects(False)
+        manifest = dict(
+            self.expected, mode="committed", tree=tree, base=tree, run=run,
+            commands={ob: ["python3", "-IB", "scripts/g0_invariants_evidence.py", "--tree", tree, "--run", run]},
+            subjects=lanes, files={},
+        )
+        good_rec = gate.record(manifest, ob, 0, proc.stdout)
+        verdicts = gate.judge(manifest, dict(manifest=manifest, receipts=[good_rec]))
+        self.assertEqual(verdicts[ob], gate.PASS)
+        self.assertEqual(verdicts[gate.g0_spec.OBLIGATION], gate.MISSING)
+
+        # Notes control: leaving registered FOS-INV-05 with zero executed checks withholds gate verdict!
+        self.assertIn("withheld invariant=FOS-INV-05 reason=ZeroExecutedChecks", proc.stdout)
+        zero_check_lines = []
+        for ln in proc.stdout.splitlines():
+            if ln.startswith(gate.g0_inv.ROW_PREFIX):
+                row = json.loads(ln[len(gate.g0_inv.ROW_PREFIX):])
+                if row["case"] == "inv-FOS-INV-05":
+                    row["executed_checks"] = 0
+                zero_check_lines.append(gate.g0_inv.ROW_PREFIX + json.dumps(row, sort_keys=True))
+            else:
+                zero_check_lines.append(ln)
+        withheld_rec = gate.record(manifest, ob, 0, "\n".join(zero_check_lines))
+        self.assertEqual(gate.judge(manifest, dict(manifest=manifest, receipts=[withheld_rec]))[ob], gate.MISSING)
+
+        # Zero executed rows -> MISSING; foreign run -> FAIL; leaked canary -> scrubbed & FAIL.
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, "")]))[ob],
+            gate.MISSING,
+        )
+        foreign_log = proc.stdout.replace(run, "00000000-0000-0000-0000-00000000ffff")
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, foreign_log)]))[ob],
+            gate.FAIL,
+        )
+        canary = hashlib.sha256(run.encode()).hexdigest()
+        scrubbed = gate.record(manifest, ob, 0, proc.stdout + "\n" + canary)
+        self.assertNotIn(canary, scrubbed["log"])
+        self.assertEqual(gate.judge(manifest, dict(manifest=manifest, receipts=[scrubbed]))[ob], gate.FAIL)
+
+    def test_fos_60ssf_nuc_diff_verifier_through_gate(self):
+        ob = gate.nuc_diff.OBLIGATION
+        helper = gate.nuc_diff.NucDiffEvidenceTests()
+        sample_m, harness, rows, summary = helper._sample()
+        harness_no_rch = harness.replace("[RCH] remote worker (1.0s)\n", "")
+        cmd = ["rch", "exec", "--require-remote", "--base", sample_m["base"],
+               "--clean-overlay", "--source-content-receipt", "--no-overlay", "--", "cargo"]
+        lanes = gate.subjects(False)
+        manifest = dict(
+            self.expected, mode="committed", tree=sample_m["base"], base=sample_m["base"],
+            run=sample_m["run"], commands={ob: cmd}, subjects=lanes,
+        )
+        valid_log = signed(cmd, helper._render(harness_no_rch, rows, summary))
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, valid_log)]))[ob],
+            gate.PASS,
+        )
+        # Notes control: drop last differential op while keeping matching digest -> FAIL!
+        short_rows = [dict(r) for r in rows]
+        short_rows[2]["observed_ops"] = gate.nuc_diff.SEEDS_4K * 64 - 1
+        short_log = signed(cmd, helper._render(harness_no_rch, short_rows, summary))
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, short_log)]))[ob],
+            gate.FAIL,
+        )
+        # Zero rows -> MISSING; missing source receipt -> MISSING; foreign tree -> FAIL.
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, harness_no_rch))]))[ob],
+            gate.MISSING,
+        )
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, helper._render(harness, rows, summary))]))[ob],
+            gate.MISSING,
+        )
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, rows, summary).replace(sample_m["base"], "c" * 40)))]))[ob],
+            gate.FAIL,
+        )
+
+    def test_fos_7o1s9_lab04_oracles_verifier_through_gate(self):
+        ob = gate.lab04.OBLIGATION
+        helper = gate.lab04.Lab04EvidenceTests()
+        sample_m, harness, rows, summary = helper._sample()
+        harness_no_rch = harness.replace("[RCH] remote worker (1.0s)\n", "")
+        cmd = ["rch", "exec", "--require-remote", "--base", sample_m["base"],
+               "--clean-overlay", "--source-content-receipt", "--no-overlay", "--", "cargo"]
+        lanes = gate.subjects(False)
+        manifest = dict(
+            self.expected, mode="committed", tree=sample_m["base"], base=sample_m["base"],
+            run=sample_m["run"], commands={ob: cmd}, subjects=lanes,
+        )
+        valid_log = signed(cmd, helper._render(harness_no_rch, rows, summary))
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, valid_log)]))[ob],
+            gate.PASS,
+        )
+        # Notes control: keep positive 12-unit traces, drop seeded double refund -> FAIL (with summary) / MISSING (without).
+        no_dr = [r for r in rows if r["case"] not in gate.lab04.DOUBLE_REFUND_CASES]
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, no_dr, summary)))]))[ob],
+            gate.FAIL,
+        )
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, no_dr, None)))]))[ob],
+            gate.MISSING,
+        )
+        # Zero rows -> MISSING; foreign run -> FAIL.
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, harness_no_rch))]))[ob],
+            gate.MISSING,
+        )
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, rows, summary).replace(sample_m["run"], "00000000-0000-0000-0000-00000000ffff")))]))[ob],
+            gate.FAIL,
+        )
+
+    def test_fos_4otap_lab09_fuzz_verifier_through_gate(self):
+        ob = gate.lab09.OBLIGATION
+        helper = gate.lab09.Lab09EvidenceTests()
+        sample_m, harness, rows, summary = helper._sample()
+        harness_no_rch = harness.replace("[RCH] remote worker (1.0s)\n", "")
+        cmd = ["rch", "exec", "--require-remote", "--base", sample_m["base"],
+               "--clean-overlay", "--source-content-receipt", "--no-overlay", "--", "cargo"]
+        lanes = gate.subjects(False)
+        manifest = dict(
+            self.expected, mode="committed", tree=sample_m["base"], base=sample_m["base"],
+            run=sample_m["run"], commands={ob: cmd}, subjects=lanes,
+        )
+        valid_log = signed(cmd, helper._render(harness_no_rch, rows, summary))
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, valid_log)]))[ob],
+            gate.PASS,
+        )
+        # Notes control: substitute handle_ops minimized input into boot_info replay -> FAIL even when exit 0!
+        swapped = [dict(r) for r in rows]
+        idx = next(i for i, r in enumerate(rows) if r["case"] == "fos-2ii-replay-minimized-boot-overflow")
+        swapped[idx]["input_sha256"] = "2" * 64
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, swapped, summary)))]))[ob],
+            gate.FAIL,
+        )
+        # Zero rows -> MISSING; foreign run -> FAIL.
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, harness_no_rch))]))[ob],
+            gate.MISSING,
+        )
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, rows, summary).replace(sample_m["run"], "00000000-0000-0000-0000-00000000ffff")))]))[ob],
+            gate.FAIL,
+        )
 
 
 if __name__ == "__main__":

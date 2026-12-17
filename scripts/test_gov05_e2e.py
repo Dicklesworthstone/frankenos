@@ -590,11 +590,15 @@ def main():
         with events_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
-    # 1. Verify independently pinned obligations and untouched real G0 placeholders.
+    # 1. Verify independently pinned obligations and all five qualified G0 product verifiers.
     pending_names = [row[0] for row in INDEPENDENT_PENDING_G0]
+    all_missing_g0 = {
+        n: (emb, kind)
+        for n, _, _, _, emb, kind, _ in INDEPENDENT_PENDING_G0
+    }
     pin_ok = (
-        set(gate.G0) == set(pending_names)
-        and gate.QUALIFIED_G0_VERIFIERS == {}
+        gate.G0 == {}
+        and set(gate.QUALIFIED_G0_VERIFIERS) == set(pending_names)
         and set(gate.FROZEN_OBLIGATIONS) == set(pending_names) | set(INDEPENDENT_OTHER_DUE)
         and all(
             (gate.FROZEN_OBLIGATIONS[n]["gate"], gate.FROZEN_OBLIGATIONS[n]["increment"],
@@ -606,11 +610,11 @@ def main():
     )
     record_event(
         "independent-obligation-pinning",
-        dict(pending_g0=5, other_due=16, total=21, product_qualified_g0=0),
+        dict(pending_g0=0, other_due=21, total=21, product_qualified_g0=5),
         dict(pending_g0=len(gate.G0), other_due=len(gate.FROZEN_OBLIGATIONS) - len(gate.G0),
              total=len(gate.FROZEN_OBLIGATIONS), product_qualified_g0=len(gate.QUALIFIED_G0_VERIFIERS)),
         pin_ok,
-        "all 5 outstanding G0 obligations + 16 other due cells pinned independently",
+        "all 5 G0 obligations qualified with independent verifiers + 16 other due cells pinned independently",
         "python3 -IB scripts/test_gov05_e2e.py",
     )
 
@@ -643,9 +647,9 @@ def main():
     with mock.patch.object(gate, "ROOT", export_dir):
         base_manifest = gate.build_manifest(
             commit, staged_tree, "committed", run_id, lab02_target, remote,
-            missing=gate.G0, verifiers={},
+            missing=all_missing_g0, verifiers={},
         )
-        one_left_missing = {pending_names[-1]: gate.G0[pending_names[-1]]}
+        one_left_missing = {pending_names[-1]: all_missing_g0[pending_names[-1]]}
         one_left_verifiers = {n: all_verifiers[n] for n in pending_names[:-1]}
         m15 = gate.build_manifest(
             commit, staged_tree, "committed", run_id, lab02_target, remote,
@@ -666,7 +670,7 @@ def main():
         all_32_ok = True
         for mask in range(32):
             qualified = {pending_names[i] for i in range(5) if (mask >> i) & 1}
-            missing_sub = {n: gate.G0[n] for n in pending_names if n not in qualified}
+            missing_sub = {n: all_missing_g0[n] for n in pending_names if n not in qualified}
             verifiers_sub = {n: all_verifiers[n] for n in pending_names if n in qualified}
             if mask == 0:
                 sub_manifest = base_manifest
@@ -724,7 +728,7 @@ def main():
 
         # 3a. Omission of 1 G0 obligation without qualified verifier -> ValueError.
         try:
-            gate.subjects(False, missing={k: v for k, v in gate.G0.items() if k != pending_names[0]}, verifiers={})
+            gate.subjects(False, missing={k: v for k, v in all_missing_g0.items() if k != pending_names[0]}, verifiers={})
             omission_rejected = False
         except ValueError:
             omission_rejected = True
@@ -931,10 +935,13 @@ def main():
     cv_rc, cv_out, cv_err, _ = run_check_sh(["--verify", str(c_report)], cwd=ctrl_repo)
     cv_verdicts = parse_verdict_lines(cv_out)
     c_unresolved = sorted(k for k, v in c_verdicts.items() if v == gate.MISSING)
+    static_g0_names = ("GOV.04 G0 specifications", "Appendix C G0 checkers")
+    sim_g0_names = ("NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay")
     committed_parity_ok = (
         c_rc == 2 and cv_rc == 2
         and c_verdicts == cv_verdicts
-        and all(c_verdicts.get(n) == gate.MISSING for n in pending_names)
+        and all(c_verdicts.get(n) == gate.PASS for n in static_g0_names)
+        and all(c_verdicts.get(n) == gate.MISSING for n in sim_g0_names)
         and gate.STAGED_OBLIGATION_NAME not in c_verdicts
         and c_verdicts.get("runner-controls") == gate.PASS
         and c_verdicts.get("spec-template") == gate.PASS
@@ -942,10 +949,11 @@ def main():
     )
     record_event(
         "live-committed-static-and-offline-verify-parity",
-        dict(live_exit=2, verify_exit=2, verdicts_equal=True, g0_unresolved=5,
+        dict(live_exit=2, verify_exit=2, verdicts_equal=True, g0_static_passed=2, g0_sim_unresolved=3,
              runner_controls=gate.PASS, spec_template=gate.PASS, lab10=gate.PASS),
         dict(live_exit=c_rc, verify_exit=cv_rc, verdicts_equal=(c_verdicts == cv_verdicts),
-             g0_unresolved=sum(1 for n in pending_names if c_verdicts.get(n) == gate.MISSING),
+             g0_static_passed=sum(1 for n in static_g0_names if c_verdicts.get(n) == gate.PASS),
+             g0_sim_unresolved=sum(1 for n in sim_g0_names if c_verdicts.get(n) == gate.MISSING),
              runner_controls=c_verdicts.get("runner-controls"),
              spec_template=c_verdicts.get("spec-template"),
              lab10=c_verdicts.get(gate.LAB10_LANE),
@@ -990,7 +998,8 @@ def main():
         s_rc == 2 and sv_rc == 2
         and s_verdicts == sv_verdicts
         and s_verdicts.get(gate.STAGED_OBLIGATION_NAME) == gate.MISSING
-        and all(s_verdicts.get(n) == gate.MISSING for n in pending_names)
+        and all(s_verdicts.get(n) == gate.PASS for n in static_g0_names)
+        and all(s_verdicts.get(n) == gate.MISSING for n in sim_g0_names)
         and s_verdicts.get("runner-controls") == gate.PASS
         and s_verdicts.get("spec-template") == gate.PASS
         and s_verdicts.get(gate.LAB10_LANE) == gate.PASS
@@ -1016,10 +1025,10 @@ def main():
     )
     ran_match = re.search(r"Ran (\d+) tests in", unit_proc.stderr)
     unit_count = int(ran_match.group(1)) if ran_match else 0
-    unit_ok = unit_proc.returncode == 0 and unit_count >= 70
+    unit_ok = unit_proc.returncode == 0 and unit_count >= 75
     record_event(
         "pre-existing-and-new-landing-unit-controls",
-        dict(exit=0, min_tests=70),
+        dict(exit=0, min_tests=75),
         dict(exit=unit_proc.returncode, tests_run=unit_count),
         unit_ok,
         "all pre-existing and new landing_gate negative controls pass",

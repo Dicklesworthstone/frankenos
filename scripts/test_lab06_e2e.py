@@ -415,11 +415,72 @@ def run_e2e(events_path: Path | None, lane: str, guests: dict[str, list[str] | N
 
 
 class Lab06UnitTests(unittest.TestCase):
+    def test_frm03_bounds_the_loader_stack_from_its_entry_point(self) -> None:
+        import struct
+
+        import frame_evidence as frame
+
+        def pe(words: list[int], machine: int = 0xAA64) -> bytes:
+            """One executable section at RVA 0x1000 holding `words`; the entry is its first word."""
+            text = b"".join(struct.pack("<I", w) for w in words)
+            head = bytearray(0x200)
+            head[:2], head[0x40:0x44] = b"MZ", b"PE\0\0"
+            struct.pack_into("<I", head, 0x3C, 0x40)
+            struct.pack_into("<HH", head, 0x44, machine, 1)
+            struct.pack_into("<H", head, 0x54, 0xF0)
+            struct.pack_into("<HxxxxxxxxxxxxxxI", head, 0x58, 0x20B, 0x1000)
+            struct.pack_into("<8sIIII", head, 0x148, b".text", len(text), 0x1000, len(text), 0x200)
+            struct.pack_into("<I", head, 0x148 + 36, 0x60000020)
+            return bytes(head) + text
+
+        def bl(at: int, to: int) -> int:
+            return 0x94000000 | ((to - at) & 0x3FFFFFF)
+
+        push_pair, push_lr, ret = 0xA9BF7BFD, 0xF81F0FFE, 0xD65F03C0  # STP X29, X30 / STR X30, [SP, #-16]!
+
+        def program(frame_words: list[int], tail: int = ret) -> list[int]:
+            """entry (16 bytes) calls `big` and `small`; `big` is `frame_words`, then a __chkstk
+            stub; `small` pushes 16, subtracts 64 and makes one indirect call."""
+            big = 4
+            chkstk = big + len(frame_words) + 1
+            small = chkstk + 1
+            words = [push_pair, bl(1, big), bl(2, small), ret]
+            words += [w if w != "chkstk" else bl(big + i, chkstk) for i, w in enumerate(frame_words)]
+            words += [tail, ret, push_lr, 0xD10103FF, 0xD63F0100, ret]  # SUB SP, SP, #64; BLR X8
+            return words
+
+        def probe(units: int) -> list:  # MOVZ X15, #units; BL __chkstk; SUB SP, SP, X15, UXTX #4
+            return [0xD280000F | (units << 5), "chkstk", 0xCB2F73FF]
+
+        self.assertEqual(frame.stack_depth(pe(program(probe(0x80)))), (16 + 0x800, [(0x1000, 16), (0x1010, 0x800)]))
+        # The small branch wins once the probed frame is smaller than its 80 bytes.
+        self.assertEqual(frame.stack_depth(pe(program(probe(1))))[0], 16 + 80)
+        # A 96 KiB frame below the entry exceeds the budget; one 16 bytes smaller does not.
+        big = pe(program([0xD14063FF]))  # SUB SP, SP, #0x18, LSL #12
+        self.assertEqual(frame.stack_depth(big)[0], 16 + 96 * 1024)
+        self.assertGreater(frame.stack_depth(big)[0], frame.STACK_BUDGET)
+        fits = pe(program(probe(96 * 64 - 1)))
+        self.assertEqual(frame.stack_depth(fits)[0], frame.STACK_BUDGET)
+        # A tail call (B into another function) counts as a call, and ends the prologue: the
+        # 96 KiB subtracted after it is not counted.
+        self.assertEqual(frame.stack_depth(pe(program([push_lr, 0x14000004, 0xD14063FF])))[0], 16 + 16 + 80)
+        # What the bound cannot cover is refused, never undercounted.
+        for words, message in (
+            (program([push_lr, 0xCB2963FF]), "register-sized"),  # SUB SP, SP, X9
+            (program([push_lr, 0x9100013F]), "register-sized"),  # MOV SP, X9
+            ([push_pair, bl(1, 0), ret], "recursion"),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                frame.stack_depth(pe(words))
+        for image in (pe(program([ret]), machine=0x8664), pe(program([ret]))[:0x100], b"MZ" + bytes(62)):
+            with self.assertRaises(ValueError):
+                frame.stack_depth(image)
+
     def test_frame_suites_require_unique_current_results_and_precise_refusal(self) -> None:
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 33), ("aarch64", arm.EXPECTED, 37)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 37), ("aarch64", arm.EXPECTED, 41)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -465,6 +526,42 @@ class Lab06UnitTests(unittest.TestCase):
             proc = f"FOS_PROC:exit arch={arch} attempt=one {x86.LOADED_FACTS}"
             self.assertEqual(x86.case_divergence(dict(result, console=firmware, proc_lines=[proc]), arch, "one",
                                                  "refuse", required), "refused boot reported a loaded program")
+
+            # fos-bx7y4: a loaded-program control passes every stage before ready and fails there with
+            # its own reason. Only a program that exited prints its line.
+            stages = list(lab06.REQUIRED_STAGES[:-1])
+            head = f"arch={arch} attempt=one"
+            ran = [loader, f"FOS_BOOT:handoff {head} ok", f"FOS_BOOT:mmu {head} bootinfo_bytes=296 ok",
+                   f"FOS_BOOT:trap {head} ok", f"FOS_BOOT:timer {head} ok"]
+            elf = f"FOS_BOOT:ready {head} reason=loaded_elf fail"
+            status = f"FOS_BOOT:ready {head} reason=loaded_status fail"
+            exited = f"FOS_PROC:exit {head} pages=5 yields=0 status=6 ok"
+            elf_required = ("reason=loaded_elf", None)
+            status_required = ("reason=loaded_status", "pages=5 yields=0 status=6 ok")
+
+            def loaded(lines, proc, required, passed=stages, error="BootStageFailed", rc=0):
+                result = dict(marker_lines=lines, returncode=rc, timed_out=False, proc_lines=proc,
+                              judged=dict(verdict="failed", error_code=error, stages_passed=passed))
+                return x86.case_divergence(result, arch, "one", "loaded", required)
+
+            self.assertIsNone(loaded([*ran, elf], [], elf_required))
+            self.assertIsNone(loaded([*ran, status], [exited], status_required))
+            for args in (
+                ([*ran, elf], [exited], elf_required),
+                ([*ran, status], [], status_required),
+                ([*ran, status], [exited, exited], status_required),
+                ([*ran, status], [exited.replace("status=6", "status=0")], status_required),
+                ([*ran, status], [exited], elf_required),
+                ([*ran, elf.replace("one", "old")], [], elf_required),
+                ([*ran, elf.replace(" fail", " ok")], [], elf_required),
+                ([*ran[:-1], elf], [], elf_required),
+                ([*ran, elf, elf], [], elf_required),
+                ([*ran, elf], [], ("reason=loaded_elf",)),
+            ):
+                self.assertIsNotNone(loaded(*args), args)
+            self.assertIsNotNone(loaded([*ran, elf], [], elf_required, passed=stages[:-1]))
+            self.assertIsNotNone(loaded([*ran, elf], [], elf_required, error="MissingMandatoryStages"))
+            self.assertIsNotNone(loaded([*ran, elf], [], elf_required, rc=1))
 
         # A passing x86 boot also lists exactly the machine's PCI functions,
         # once each in address order, closed by a matching count, then shows
@@ -643,6 +740,9 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(after[: 8192 * 512] + after[8193 * 512 :], data[: 8192 * 512] + data[8193 * 512 :])
             self.assertIsNone(x86.image_divergence(data, after, "pass"))
             self.assertIsNone(x86.image_divergence(data, data, "refuse"))
+            # A loaded-program control fails only at ready, after the guest wrote its record.
+            self.assertIsNone(x86.image_divergence(data, after, "loaded"))
+            self.assertIsNotNone(x86.image_divergence(data, data, "loaded"))
             stray = bytearray(after)
             stray[9215 * 512] ^= 1
             foreign = after[: 8192 * 512] + facts[1][2][2] + after[8193 * 512 :]
