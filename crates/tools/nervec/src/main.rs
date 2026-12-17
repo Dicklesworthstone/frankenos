@@ -1839,14 +1839,15 @@ service Telemetry {
     }
     verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Simulated"), None)?;
     let cap_json = parse_json(out.trim()).map_err(|e| format!("parse cap json: {e:?}"))?;
+    // `fos.capabilities.v1` lists reachable commands under `data.methods`.
     let cmds = cap_json
         .get("data")
-        .and_then(|d| d.get("commands"))
+        .and_then(|d| d.get("methods"))
         .and_then(JsonValue::as_array)
-        .ok_or_else(|| "capabilities missing data.commands".to_string())?;
+        .ok_or_else(|| "capabilities missing data.methods".to_string())?;
     if cmds.len() != 4 {
         return Err(format!(
-            "Suite A expected 4 commands (2 discovery + 2 telemetry), got {}",
+            "Suite A expected 4 methods (2 discovery + 2 telemetry), got {}",
             cmds.len()
         ));
     }
@@ -2374,12 +2375,12 @@ service Telemetry {
     let ws_cap = parse_json(out.trim()).map_err(|e| format!("parse ws cap: {e:?}"))?;
     let ws_cmds = ws_cap
         .get("data")
-        .and_then(|d| d.get("commands"))
+        .and_then(|d| d.get("methods"))
         .and_then(JsonValue::as_array)
-        .ok_or_else(|| "Suite B capabilities missing commands".to_string())?;
+        .ok_or_else(|| "Suite B capabilities missing data.methods".to_string())?;
     if ws_cmds.len() != 41 {
         return Err(format!(
-            "Suite B expected 41 commands (2 discovery + 39 fos.workspace@2), got {}",
+            "Suite B expected 41 methods (2 discovery + 39 fos.workspace@2), got {}",
             ws_cmds.len()
         ));
     }

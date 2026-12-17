@@ -250,6 +250,7 @@ ISOLATED = {
                 "fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli",
                 "fos_mqo_evolution_checker_and_independent_binding_validator",
                 "pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted",
+                "fos_6s70x_workspace_self_test_runs_both_suites",
             ],
             "agt01_e2e": ["agt01_e2e_harness_passes_all_23_cases"],
             "agt14": [

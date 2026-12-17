@@ -1599,6 +1599,53 @@ fn pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted() {
     );
 }
 
+/// fos-6s70x: `nervec fos-workspace-self-test` drives the schema-driven `fos`
+/// CLI end to end. Suite A covers a custom interface, a wire peer, the dropped
+/// live mutation and v3 -> v4 evolution. Suite B runs `nerve/workspace.nerve`
+/// against a live `hosted-plane`. Nothing ran it, so it broke at its first
+/// check unnoticed. Require every suite to report, not just exit 0.
+#[test]
+fn fos_6s70x_workspace_self_test_runs_both_suites() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
+        .arg("fos-workspace-self-test")
+        .output()
+        .expect("run nervec fos-workspace-self-test");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "self-test failed: {stdout}\n{stderr}"
+    );
+    let report = parse_json(stdout.trim()).expect("self-test prints one JSON report");
+    let field = |key: &str| report.get(key).cloned().unwrap_or(JsonValue::Null);
+    assert_eq!(field("status").as_str(), Some("passed"), "{stdout}");
+    // Four frames reach the wire peer: snapshot, dry-run reset, the dropped
+    // live reset and v4 capture-metrics. Negative controls must send none.
+    assert_eq!(
+        field("suite_a_custom_nerve_frames").as_i64(),
+        Some(4),
+        "{stdout}"
+    );
+    assert_eq!(
+        field("suite_a_v3_to_v4_zero_code_evolution").as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        field("suite_b_workspace_commands_discovered").as_i64(),
+        Some(41)
+    );
+    assert_eq!(field("suite_b_unleased_edit_refused").as_bool(), Some(true));
+    assert_eq!(
+        field("suite_b_leased_edit_status_undo_verified").as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        field("suite_b_fork_edit_compare_discard_verified").as_bool(),
+        Some(true)
+    );
+}
+
 mod agt02_g1_suite {
     use super::LEASE_NERVE;
     use nervec::codegen::{generate_bundle, write_bundle};
