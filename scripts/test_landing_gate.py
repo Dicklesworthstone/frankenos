@@ -2089,6 +2089,11 @@ class Landing(unittest.TestCase):
         self.assertEqual(test_rel01_e2e.stop_kind(dict(timed_out=True, returncode=None)), "deadline")
         self.assertEqual(test_rel01_e2e.stop_kind(dict(timed_out=False, returncode=-9)), "host")
         self.assertEqual(test_rel01_e2e.stop_kind(dict(timed_out=False, returncode=0)), "exit")
+        # fos-zzfwd: a deadline before the firmware handed over, with the disk exactly as built, did not run.
+        self.assertTrue(test_rel01_e2e.deadline_unrun(dict(unreached=True), disk, disk))
+        for result, after in ((dict(unreached=True), disk[:-1] + bytes([disk[-1] ^ 1])), (dict(unreached=False), disk),
+                              (dict(unreached=1), disk)):
+            self.assertFalse(test_rel01_e2e.deadline_unrun(result, disk, after))
 
         manifest = dict(self.expected, run=str(uuid.uuid4()))
         stale = dict(manifest, run=str(uuid.uuid4()))

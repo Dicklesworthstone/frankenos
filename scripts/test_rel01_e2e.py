@@ -284,7 +284,14 @@ def stop_kind(result: dict[str, Any]) -> str:
     return "host" if result["returncode"] < 0 else "exit"
 
 
-def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str) -> None:
+def deadline_unrun(result: dict[str, Any], before: bytes, after: bytes) -> bool:
+    """fos-zzfwd: the deadline passed before the firmware handed any boot option control, nothing of
+    ours printed and the disk is exactly as built. No guest of ours ran, so the case did not run."""
+    return result["unreached"] is True and after == before
+
+
+def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str,
+                   timeout_s: float = 20.0) -> None:
     import test_frm02_e2e as frame
     from test_frm03_e2e import VIRT_INVENTORY
 
@@ -443,7 +450,7 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     disk = frame.disk_facts(guest)
     if guest.read_bytes() != before:
         raise ValueError("generated disk changed before boot")
-    result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, [], attempt,
+    result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, [], attempt, timeout_s,
                                  rel01_selector=selector)
     loader_reason = "reason=journal_mac" if case == "journal-mac" else f"reason={AUTHORITY_REFUSALS.get(case)}"
     required = (("FOS_BOOT:loader", loader_reason, "fail") if refuse else
@@ -455,11 +462,15 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
                  stop=stop_kind(result), first_stage=lines[0][9:].split(" ", 1)[0] if lines else None,
                  after_sha256=hashlib.sha256(after).hexdigest(), replay_argv=result["argv"])
     # A signal this harness did not send means the host stopped QEMU early: the guest was never
-    # judged. Running past the deadline is the guest's own failure, kept as observed (fos-h47gg.1).
+    # judged. Running past the deadline is the guest's own failure, kept as observed (fos-h47gg.1),
+    # unless the firmware never handed over and the disk is untouched: then no guest ran (fos-zzfwd).
     if event["stop"] == "host":
         event["detail"] = f"host stopped QEMU with signal {-result['returncode']}"
         return
     if event["stop"] == "deadline":
+        if deadline_unrun(result, before, after):
+            event["detail"] = "deadline passed before the firmware handed over"
+            return
         raise ValueError(f"guest deadline: no shutdown within the cap, first stage {event['first_stage']}")
     grant = "authority=execute init=sealed" if case in DEV_ROOT_CASES else "authority=validate init=withheld"
     expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
@@ -504,7 +515,8 @@ def guest_verdict(events: list[dict[str, Any]],
             "missing": missing, "unexpected": unexpected}
 
 
-def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str) -> dict[str, Any]:
+def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
+               timeout_s: float = 20.0) -> dict[str, Any]:
     events = []
     arches = tuple(arch for arch in ("x86_64", "aarch64") if arch in images)
     for arch in arches:
@@ -516,7 +528,7 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str) -
                      else "loaded" if case == "dev-root-init" else "pass"}
             events.append(event)
             try:
-                boot_generated(bin_path, images[arch].read_bytes(), event, canary)
+                boot_generated(bin_path, images[arch].read_bytes(), event, canary, timeout_s)
             except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
                 event["detail"] = str(exc)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
@@ -805,6 +817,7 @@ def main() -> int:
     # The landing gate's per-ISA lane: only the Native generated-disk cases, one row each.
     parser.add_argument("--arch", choices=("x86_64", "aarch64"))
     parser.add_argument("--efi", type=Path)
+    parser.add_argument("--timeout", type=float, default=20.0, help="Per-guest deadline in seconds")
     args = parser.parse_args()
     if bool(args.efi_x86_64) != bool(args.efi_aarch64):
         parser.error("provide both --efi-x86_64 and --efi-aarch64")
@@ -826,7 +839,7 @@ def main() -> int:
             print(json.dumps({"run": run_id, "tree": tree, "arch": args.arch, "status": "did-not-run",
                               "reason": "unbound tree" if tree == "unbound" else f"missing {args.efi}"}))
             return 2
-        native = run_guests(bin_path, {args.arch: args.efi}, run_id, canary)
+        native = run_guests(bin_path, {args.arch: args.efi}, run_id, canary, args.timeout)
         print(json.dumps({"status": native["status"], "tree": tree, "native": native}, indent=2, sort_keys=True))
         if landing:
             print("\n".join(gate_rows(native, tree)))
@@ -927,7 +940,7 @@ def main() -> int:
     }
     if args.efi_x86_64 and args.efi_aarch64:
         images = {"x86_64": args.efi_x86_64, "aarch64": args.efi_aarch64}
-        native = run_guests(bin_path, images, run_id, canary)
+        native = run_guests(bin_path, images, run_id, canary, args.timeout)
         status = next(s for s in ("failed", "did-not-run", "passed")
                       if s in (summary["status"], native["status"]))
         print(json.dumps({"status": status, "hosted": summary, "native": native}, indent=2, sort_keys=True))
