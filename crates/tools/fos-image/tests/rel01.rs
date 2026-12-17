@@ -29,8 +29,8 @@ use fos_image::gpt::{
 };
 use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, JournalState, SlotId};
 use fos_image::update::{
-    BootResult, FormatTable, HealthCreditOutcome, SignedChannelIndex, SignedSlotManifest,
-    UpdateEngine, UpdateError, WarmHealthDeclaration,
+    BootResult, FormatTable, HealthCreditOutcome, HealthCut, SignedChannelIndex,
+    SignedSlotManifest, UpdateEngine, UpdateError, WarmHealthDeclaration,
 };
 use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::sha256;
@@ -986,6 +986,7 @@ fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
 
 #[test]
 fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
+    check_trial_history();
     check_debit_recovery();
     check_recovered_health();
     check_selected_slot_binding();
@@ -1127,6 +1128,12 @@ fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
         j.arm_trial(8, SlotId::SlotB, img_b.payload_sha256, 3, 1),
         Err(JournalError::ExcludedFailedTrial(7))
     );
+    let rolled_back = j.clone();
+    assert_eq!(
+        j.arm_trial(7, SlotId::SlotB, sha256(b"fresh bytes"), 4, 1),
+        Err(JournalError::ExcludedFailedTrial(7))
+    );
+    assert_eq!(j, rolled_back);
 
     // Arm a new healthy candidate C (k=1) -> debit -> credit -> commits SlotB and raises floor to 4!
     let c_digest = sha256(b"candidate-c-healthy");
@@ -1183,6 +1190,140 @@ fn armed_engine() -> UpdateEngine {
     engine
 }
 
+fn check_trial_history() {
+    let mut trial = armed_engine().recover_cold().unwrap();
+    // Generate the reachable counter tuples by playing every possible
+    // three-boot outcome, independent of either reader's bounds checks.
+    for threshold in 1..=3 {
+        let mut reachable = std::collections::BTreeSet::from([(3, 0, false)]);
+        for outcomes in 0..8 {
+            let mut credited = 0;
+            for attempt in 0..3 {
+                let left = 2 - attempt;
+                reachable.insert((left, credited, true));
+                if outcomes & (1 << attempt) != 0 {
+                    credited += 1;
+                    if credited == threshold {
+                        break;
+                    }
+                    reachable.insert((left, credited, false));
+                }
+            }
+        }
+        trial.required_healthy_boots = threshold;
+        for generation in [10, 11] {
+            trial.generation = generation;
+            for left in [0, 1, 2, 3, 4, u8::MAX] {
+                for credits in [0, 1, 2, 3, u8::MAX] {
+                    for outstanding in [false, true] {
+                        trial.remaining_attempts = left;
+                        trial.healthy_credits = credits;
+                        trial.outstanding_boot = outstanding;
+                        check_selected_history(
+                            &trial,
+                            reachable.contains(&(left, credits, outstanding)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let trial = armed_engine().recover_cold().unwrap();
+    let mut changed = trial.clone();
+    changed.previous_digest[0] ^= 1;
+    check_selected_history(&changed, false);
+    changed = trial.clone();
+    changed.trial_id = 0;
+    check_selected_history(&changed, false);
+    changed = trial.clone();
+    changed.excluded_trial_id = trial.trial_id;
+    changed.excluded_digest = sha256(b"earlier failed trial");
+    check_selected_history(&changed, false);
+    changed.excluded_trial_id = 41;
+    check_selected_history(&changed, true);
+    changed.excluded_digest = trial.candidate_digest;
+    check_selected_history(&changed, false);
+    changed.excluded_trial_id = 0;
+    check_selected_history(&changed, false);
+
+    let idle = ColdUpdateJournal::new_idle(SlotId::SlotA, trial.committed_digest, 7);
+    let mut changed = idle.clone();
+    assert_eq!(
+        changed.arm_trial(0, SlotId::SlotB, trial.candidate_digest, 7, 1),
+        Err(JournalError::ZeroTrialId)
+    );
+    assert_eq!(changed, idle);
+    for state in [JournalState::Idle, JournalState::Staged] {
+        changed = idle.clone();
+        changed.state = state;
+        check_selected_history(&changed, true);
+        changed.trial_id = trial.trial_id;
+        check_selected_history(&changed, false);
+        changed.trial_id = 0;
+        changed.required_healthy_boots = 1;
+        check_selected_history(&changed, false);
+    }
+}
+
+fn check_selected_history(journal: &ColdUpdateJournal, valid: bool) {
+    // Encode directly to model a faulty writer even if publication refuses.
+    let raw = journal.encode_segment(&TEST_JOURNAL_KEY);
+    let mut partition = [0u8; fos_boot::cold::PARTITION_MIN_BYTES];
+    let offset = if journal.generation.is_multiple_of(2) {
+        0
+    } else {
+        8192
+    };
+    partition[offset..offset + raw.len()].copy_from_slice(&raw);
+    let host = ColdUpdateJournal::recover_selected_from_partition(
+        &partition,
+        &TEST_JOURNAL_KEY,
+        journal.generation,
+        sha256(&raw),
+        7,
+    );
+    let loader = fos_boot::cold::recover(
+        &partition,
+        &TEST_JOURNAL_KEY,
+        journal.generation,
+        sha256(&raw),
+        7,
+    );
+    assert_eq!(
+        (host.is_ok(), loader.is_ok()),
+        (valid, valid),
+        "threshold={} remaining={} credits={} outstanding={}",
+        journal.required_healthy_boots,
+        journal.remaining_attempts,
+        journal.healthy_credits,
+        journal.outstanding_boot
+    );
+    if valid {
+        assert_eq!(host.unwrap().journal, *journal);
+        assert_eq!(loader.unwrap(), &raw);
+    } else {
+        assert_eq!(host, Err(JournalError::RecoveryEnvironmentRequired));
+        assert_eq!(loader, Err("reason=journal_state"));
+        let mut invalid = journal.clone();
+        assert!(invalid.debit_attempt_before_launch().is_err());
+        assert_eq!(invalid, *journal);
+        assert!(
+            invalid
+                .credit_healthy_boot(journal.trial_id, journal.candidate_digest, false)
+                .is_err()
+        );
+        assert_eq!(invalid, *journal);
+        partition.fill(0x55);
+        assert!(
+            invalid
+                .write_to_partition(&mut partition, &TEST_JOURNAL_KEY)
+                .is_err()
+        );
+        assert!(partition.iter().all(|&b| b == 0x55));
+    }
+}
+
 fn check_debit_recovery() {
     let mut engine = armed_engine();
     let interrupted = engine.next_boot_id;
@@ -1191,7 +1332,7 @@ fn check_debit_recovery() {
     let phantom =
         WarmHealthDeclaration::create(&[8; 32], 42, interrupted, SlotId::SlotB, sha256(b"B"), 90);
     assert_eq!(
-        engine.submit_health_declaration(phantom, true, false),
+        engine.submit_health_declaration(phantom, None),
         Err(UpdateError::StaleOrForeignHealthDeclaration),
         "a cut before handoff must not earn health credit"
     );
@@ -1233,14 +1374,14 @@ fn check_recovered_health() {
     let valid = health(boot_id, SlotId::SlotB, 100);
     let foreign = health(boot_id, SlotId::SlotA, 100);
     assert_eq!(
-        engine.submit_health_declaration(valid.clone(), false, false),
+        engine.submit_health_declaration(valid.clone(), None),
         Ok(HealthCreditOutcome::CreditedPendingMore {
             credits: 1,
             required: 2
         })
     );
     assert_eq!(
-        engine.submit_health_declaration(foreign.clone(), false, false),
+        engine.submit_health_declaration(foreign.clone(), None),
         Err(UpdateError::StaleOrForeignHealthDeclaration)
     );
     let mut bad_mac = valid.clone();
@@ -1291,15 +1432,18 @@ fn check_recovered_health() {
     assert_eq!(engine.cold_publications, before + 1);
     assert_eq!(engine.recover_cold().unwrap().healthy_credits, 1);
     assert_eq!(
-        engine.submit_health_declaration(valid, false, false),
+        engine.submit_health_declaration(valid, None),
         Ok(HealthCreditOutcome::DuplicateIgnored { boot_id })
     );
     assert_eq!(
-        engine.submit_health_declaration(foreign, false, false),
+        engine.submit_health_declaration(foreign, None),
         Err(UpdateError::StaleOrForeignHealthDeclaration)
     );
     assert_eq!(
-        engine.submit_health_declaration(health(second, SlotId::SlotB, 180), true, true),
+        engine.submit_health_declaration(
+            health(second, SlotId::SlotB, 180),
+            Some(HealthCut::BeforeWitness)
+        ),
         Ok(HealthCreditOutcome::Committed {
             slot: SlotId::SlotB,
             floor_pending: false
@@ -1375,13 +1519,11 @@ fn check_selected_slot_binding() {
     let mut changed = first.clone();
     replace(&mut changed, b"C", 7);
     assert_eq!(
-        changed.submit_health_declaration(health.clone(), false, false),
+        changed.submit_health_declaration(health.clone(), None),
         Err(UpdateError::SlotSelectionMismatch)
     );
     unchanged(&changed, &first);
-    first
-        .submit_health_declaration(health, false, false)
-        .unwrap();
+    first.submit_health_declaration(health, None).unwrap();
     let mut changed = first.clone();
     replace(&mut changed, b"C", 7);
     assert_eq!(
@@ -1431,9 +1573,7 @@ fn check_generation_limit() {
     };
     let health =
         WarmHealthDeclaration::create(&[8; 32], 42, boot_id, SlotId::SlotB, sha256(b"B"), 90);
-    engine
-        .submit_health_declaration(health, false, false)
-        .unwrap();
+    engine.submit_health_declaration(health, None).unwrap();
     // Credit plus debit is one publication. The final generation is usable.
     engine.loader_select_and_boot(200, false).unwrap();
     let last = engine.recover_cold().unwrap();
@@ -1463,14 +1603,18 @@ fn check_cold_cuts() {
         panic!("expected a first trial launch");
     };
     let health = |id| WarmHealthDeclaration::create(&[8; 32], 42, id, SlotId::SlotB, sha256(b"B"), 90);
-    engine.submit_health_declaration(health(boot_id), false, false).unwrap();
+    engine
+        .submit_health_declaration(health(boot_id), None)
+        .unwrap();
     let debited = engine.clone();
     let second = engine.loader_select_and_boot(200, false).unwrap();
     let BootResult::LaunchedTrial { boot_id, .. } = second else {
         panic!("expected a second trial launch");
     };
     let credited = engine.clone();
-    engine.submit_health_declaration(health(boot_id), false, false).unwrap();
+    engine
+        .submit_health_declaration(health(boot_id), None)
+        .unwrap();
     let states = [armed, debited, credited, engine];
     for (state, (generation, slot, remaining, credits)) in states.iter().zip([
         (2, SlotId::SlotA, 3, 0),
@@ -1563,7 +1707,7 @@ fn check_cold_cuts() {
     );
     let mut conflict_media = armed_check.cold_partition.clone();
     let mut alt = armed_check.recover_cold().unwrap();
-    alt.remaining_attempts = 1; // different body, SAME generation
+    alt.trial_id += 1; // different legal trial, SAME generation
     let alt_raw = alt.encode_segment(&TEST_JOURNAL_KEY);
     let spare_off = if sel_gen.is_multiple_of(2) { 8192 } else { 0 };
     conflict_media[spare_off..spare_off + 512].copy_from_slice(&alt_raw);

@@ -6,9 +6,9 @@ use fos_image::ed25519_sign::public_key_from_seed;
 use fos_image::installer::validate_disposable_target;
 use fos_image::journal::{JournalError, SlotId};
 use fos_image::update::{
-    BootResult, ExecutionPhase, FloorTransitionAuth, FormatTable, SignedChannelIndex,
-    SignedSlotManifest, SlotStatus, UpdateEngine, UpdateError, WarmHealthDeclaration,
-    run_sta08_case,
+    BootResult, ExecutionPhase, FloorTransitionAuth, FormatTable, HealthCreditOutcome, HealthCut,
+    SignedChannelIndex, SignedSlotManifest, SlotStatus, UpdateEngine, UpdateError,
+    WarmHealthDeclaration, run_sta08_case,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -189,7 +189,7 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         50,
     );
     assert_eq!(
-        eng.submit_health_declaration(decl.clone(), true, false),
+        eng.submit_health_declaration(decl.clone(), None),
         Err(UpdateError::PayloadDigestMismatch)
     );
     assert!(!eng.credited_boots.contains_key(&boot_id));
@@ -201,7 +201,12 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
     // A recovered terminal declaration sets the same floor fence as a
     // direct submission. It cannot launch the committed slot in this call.
     let mut recovered = eng.clone();
-    recovered.pending_warm_health = Some(decl.clone());
+    assert_eq!(
+        recovered.submit_health_declaration(decl.clone(), Some(HealthCut::AfterWarmWrite)),
+        Ok(HealthCreditOutcome::InterruptedAfterWarmWrite { boot_id })
+    );
+    assert_eq!(recovered.cold_selector(), eng.cold_selector());
+    assert!(recovered.floor_pending.is_none());
     let next = recovered.next_boot_id;
     assert_eq!(
         recovered.loader_select_and_boot(200, false),
@@ -216,14 +221,14 @@ fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() 
         Err(UpdateError::FloorPendingBlocksOperation)
     );
     let mut cut = eng.clone();
-    cut.submit_health_declaration(decl.clone(), true, true)
+    cut.submit_health_declaration(decl.clone(), Some(HealthCut::BeforeWitness))
         .unwrap();
     assert_eq!(cut.witness_records, eng.witness_records);
     assert_eq!(
         cut.loader_select_and_boot(200, false),
         Err(UpdateError::FloorPendingBlocksOperation)
     );
-    assert!(eng.submit_health_declaration(decl, true, false).is_ok());
+    assert!(eng.submit_health_declaration(decl, None).is_ok());
     assert!(eng.floor_pending.is_some());
     assert_eq!(recovered.floor_pending, eng.floor_pending);
     assert_eq!(recovered.cold_selector(), eng.cold_selector());
@@ -335,18 +340,27 @@ fn fos_0c1ty_fos_sulbf_spent_grant_migration_fence_and_dual_journal_recovery() {
     ] {
         eng.stage_inactive_slot(idx, man.clone(), pay, 1500, 1, None)
             .unwrap();
+        if tid == 12 {
+            let before = eng.cold_selector();
+            assert_eq!(
+                eng.arm_trial(11, 1, BTreeMap::new(), None, 1500),
+                Err(UpdateError::Journal(JournalError::ExcludedFailedTrial(11)))
+            );
+            assert_eq!(eng.cold_selector(), before);
+        }
         eng.arm_trial(tid, 1, BTreeMap::new(), None, 1500).unwrap();
         for _ in 0..4 {
             let _ = eng.loader_select_and_boot(100, true).unwrap();
         }
     }
-    // Re-staging and attempting to re-arm Trial #1 MUST still fail via failed_trial_digests!
+    // Report the original failure, even after a later rollback took its
+    // place in the sector's single exclusion field.
     eng.stage_inactive_slot(&idx_f1, man_f1, &pay_f1, 1500, 1, None)
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         eng.arm_trial(13, 1, BTreeMap::new(), None, 1500),
-        Err(UpdateError::Journal(JournalError::ExcludedFailedTrial(_)))
-    ));
+        Err(UpdateError::Journal(JournalError::ExcludedFailedTrial(11)))
+    );
 
     // Corrupt both cold-journal sectors -> authenticated recovery MUST advance cold_selector generation!
     let prev_gen = eng.cold_selector().0;
@@ -358,6 +372,44 @@ fn fos_0c1ty_fos_sulbf_spent_grant_migration_fence_and_dual_journal_recovery() {
     );
     assert_eq!(eng.cold_selector().0, prev_gen + 1);
     assert_eq!(eng.recover_cold().unwrap().generation, prev_gen + 1);
+    let recovered = eng.cold_selector();
+    assert_eq!(
+        eng.arm_trial(13, 1, BTreeMap::new(), None, 1500),
+        Err(UpdateError::Journal(JournalError::ExcludedFailedTrial(11)))
+    );
+    let next = b"MULTI-FAIL-FRESH";
+    let manifest = SignedSlotManifest::create_signed(
+        "1.3.0",
+        "fresh",
+        next,
+        3,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let index = SignedChannelIndex::create_signed("stable", &manifest, 1000, 2000, &root_seed);
+    eng.stage_inactive_slot(&index, manifest, next, 1500, 2, None)
+        .unwrap();
+    for id in [11, 12] {
+        assert_eq!(
+            eng.arm_trial(id, 1, BTreeMap::new(), None, 1500),
+            Err(UpdateError::Journal(JournalError::ExcludedFailedTrial(id)))
+        );
+        assert_eq!(eng.cold_selector(), recovered);
+    }
+    assert_eq!(
+        eng.arm_trial(13, 1, BTreeMap::new(), None, 1500),
+        Ok(SlotId::SlotB)
+    );
+    assert!(matches!(
+        eng.loader_select_and_boot(100, false),
+        Ok(BootResult::LaunchedTrial {
+            trial_id: 13,
+            slot: SlotId::SlotB,
+            remaining_attempts: 2,
+            ..
+        })
+    ));
 }
 
 #[test]

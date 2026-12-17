@@ -110,6 +110,7 @@ pub struct RecoveredJournal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JournalError {
     InvalidRequiredBoots(u8),
+    ZeroTrialId,
     CannotOverwriteCommittedSlot(SlotId),
     TrialAlreadyActive(u64),
     RollbackBelowFloor { candidate: u64, floor: u64 },
@@ -130,6 +131,7 @@ impl std::fmt::Display for JournalError {
             Self::InvalidRequiredBoots(k) => {
                 write!(f, "required healthy boots k={k} outside valid range 1..=3")
             }
+            Self::ZeroTrialId => write!(f, "trial ID zero denotes no active trial"),
             Self::CannotOverwriteCommittedSlot(s) => {
                 write!(f, "cannot stage or arm trial onto committed slot {}", s.partition_name())
             }
@@ -195,6 +197,84 @@ impl ColdUpdateJournal {
         }
     }
 
+    fn check_trial_identity(&self, id: u64, digest: [u8; 32]) -> Result<(), JournalError> {
+        if id == 0 {
+            return Err(JournalError::ZeroTrialId);
+        }
+        if self.excluded_trial_id != 0
+            && (id == self.excluded_trial_id || digest == self.excluded_digest)
+        {
+            return Err(JournalError::ExcludedFailedTrial(self.excluded_trial_id));
+        }
+        Ok(())
+    }
+
+    // Both recovered sectors and locally constructed records must describe
+    // a possible history before we credit a boot or overwrite the spare.
+    fn validate_state(&self) -> Result<(), JournalError> {
+        if self.generation == 0 {
+            return Err(JournalError::CorruptSegment("zero generation".into()));
+        }
+        if self.excluded_trial_id == 0 && self.excluded_digest != [0; 32] {
+            return Err(JournalError::CorruptSegment(
+                "missing failed trial ID".into(),
+            ));
+        }
+        if self.state != JournalState::Trial {
+            if self.trial_id != 0
+                || self.required_healthy_boots != 0
+                || self.remaining_attempts != 0
+                || self.healthy_credits != 0
+                || self.outstanding_boot
+            {
+                return Err(JournalError::CorruptSegment(
+                    "non-trial state carries a trial ID or counters".into(),
+                ));
+            }
+            return Ok(());
+        }
+        self.check_trial_identity(self.trial_id, self.candidate_digest)?;
+        if !(1..=DEFAULT_TRIAL_ATTEMPTS).contains(&self.required_healthy_boots) {
+            return Err(JournalError::InvalidRequiredBoots(
+                self.required_healthy_boots,
+            ));
+        }
+        // A debit leaves a boot outstanding until it is credited or
+        // superseded by another debit or a terminal publication.
+        let accounted = u16::from(self.remaining_attempts)
+            + u16::from(self.healthy_credits)
+            + u16::from(self.outstanding_boot);
+        if self.healthy_credits >= self.required_healthy_boots
+            || accounted > u16::from(DEFAULT_TRIAL_ATTEMPTS)
+            || (self.remaining_attempts < DEFAULT_TRIAL_ATTEMPTS
+                && !self.outstanding_boot
+                && self.healthy_credits == 0)
+        {
+            return Err(JournalError::CorruptSegment(
+                "trial counters do not match spent attempts".into(),
+            ));
+        }
+        if self.candidate_slot == self.committed_slot {
+            return Err(JournalError::CannotOverwriteCommittedSlot(
+                self.candidate_slot,
+            ));
+        }
+        if self.previous_slot != self.committed_slot
+            || self.previous_digest != self.committed_digest
+        {
+            return Err(JournalError::CorruptSegment(
+                "trial fallback differs from committed slot or payload".into(),
+            ));
+        }
+        if self.candidate_rollback < self.anti_rollback_floor {
+            return Err(JournalError::RollbackBelowFloor {
+                candidate: self.candidate_rollback,
+                floor: self.anti_rollback_floor,
+            });
+        }
+        Ok(())
+    }
+
     /// §21.3 step 2 (*Arm*): freeze trial identity, verified candidate digest,
     /// previous committed slot/digest, and required healthy boots `k` in `1..=3`
     /// with 3 total attempts, no outstanding boot, and zero credits.
@@ -206,7 +286,8 @@ impl ColdUpdateJournal {
         candidate_rollback: u64,
         required_healthy_boots: u8,
     ) -> Result<(), JournalError> {
-        if !(1..=3).contains(&required_healthy_boots) {
+        self.validate_state()?;
+        if !(1..=DEFAULT_TRIAL_ATTEMPTS).contains(&required_healthy_boots) {
             return Err(JournalError::InvalidRequiredBoots(required_healthy_boots));
         }
         if self.state == JournalState::Trial {
@@ -221,9 +302,7 @@ impl ColdUpdateJournal {
                 floor: self.anti_rollback_floor,
             });
         }
-        if self.excluded_digest != [0u8; 32] && self.excluded_digest == candidate_digest {
-            return Err(JournalError::ExcludedFailedTrial(self.excluded_trial_id));
-        }
+        self.check_trial_identity(trial_id, candidate_digest)?;
 
         self.generation = self.next_generation()?;
         self.state = JournalState::Trial;
@@ -244,6 +323,7 @@ impl ColdUpdateJournal {
     /// If all attempts are exhausted without reaching `k` healthy credits, falls
     /// back to `previous_slot` and records the failed trial exclusion.
     pub fn debit_attempt_before_launch(&mut self) -> Result<DebitOutcome, JournalError> {
+        self.validate_state()?;
         if self.state != JournalState::Trial {
             return Ok(DebitOutcome::BootCommitted {
                 slot: self.committed_slot,
@@ -287,6 +367,7 @@ impl ColdUpdateJournal {
         booted_digest: [u8; 32],
         raise_floor: bool,
     ) -> Result<bool, JournalError> {
+        self.validate_state()?;
         if self.state != JournalState::Trial || !self.outstanding_boot {
             return Err(JournalError::NoOutstandingTrialBoot);
         }
@@ -393,46 +474,12 @@ impl ColdUpdateJournal {
         let mut excluded_digest = [0u8; 32];
         excluded_digest.copy_from_slice(&raw[152..184]);
 
-        if generation == 0 {
-            return Err(JournalError::CorruptSegment("zero generation".into()));
-        }
         if raw[184..480].iter().any(|&b| b != 0) {
             return Err(JournalError::CorruptSegment(
                 "non-zero reserved bytes".into(),
             ));
         }
-        if state == JournalState::Trial {
-            if !(1..=3).contains(&required_healthy_boots) {
-                return Err(JournalError::InvalidRequiredBoots(required_healthy_boots));
-            }
-            if remaining_attempts > DEFAULT_TRIAL_ATTEMPTS
-                || healthy_credits >= required_healthy_boots
-            {
-                return Err(JournalError::CorruptSegment(
-                    "trial counters out of valid bounds".into(),
-                ));
-            }
-            if candidate_slot == committed_slot {
-                return Err(JournalError::CannotOverwriteCommittedSlot(candidate_slot));
-            }
-            if previous_slot != committed_slot {
-                return Err(JournalError::CorruptSegment(
-                    "trial previous_slot diverges from committed_slot".into(),
-                ));
-            }
-            if candidate_rollback < anti_rollback_floor {
-                return Err(JournalError::RollbackBelowFloor {
-                    candidate: candidate_rollback,
-                    floor: anti_rollback_floor,
-                });
-            }
-        } else if remaining_attempts != 0 || healthy_credits != 0 || outstanding_boot {
-            return Err(JournalError::CorruptSegment(
-                "non-trial journal state carries active trial counters".into(),
-            ));
-        }
-
-        Ok(Self {
+        let journal = Self {
             generation,
             anti_rollback_floor,
             committed_slot,
@@ -450,7 +497,9 @@ impl ColdUpdateJournal {
             outstanding_boot,
             excluded_trial_id,
             excluded_digest,
-        })
+        };
+        journal.validate_state()?;
+        Ok(journal)
     }
 
     /// Persist this journal record into the alternating segment (`generation % 2`)
@@ -460,6 +509,7 @@ impl ColdUpdateJournal {
         partition_bytes: &mut [u8],
         journal_key: &[u8; 32],
     ) -> Result<u8, JournalError> {
+        self.validate_state()?;
         let min_len = JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES;
         if partition_bytes.len() < min_len {
             return Err(JournalError::PartitionTooSmall(partition_bytes.len()));

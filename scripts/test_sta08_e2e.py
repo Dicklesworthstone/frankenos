@@ -54,12 +54,23 @@ def check_result(case: str, result: dict[str, Any], singles: list[dict[str, Any]
         return None
     if result.get("unit") != case:
         return f"missing or incorrect unit for {case}"
-    if case == "fos-hgl71":
+    if case == "fos-uwmif":
+        expected_fields = {
+            "staging_cuts_verified": 12,
+            "esp_writes": 0,
+            "cold_publications": 0,
+            "expired_index_refused": True,
+            "bad_sig_refused": True,
+            "mid_stage_cut_preserved_committed": True,
+            "esp_a_sha256": hashlib.sha256(b"FOS-ESP-A-STAGE0-FROZEN-V1").hexdigest(),
+            "esp_b_sha256": hashlib.sha256(b"FOS-ESP-B-STAGE0-FROZEN-V1").hexdigest(),
+        }
+    elif case == "fos-hgl71":
         # Two initial cuts (k=1,2), a cut after a folded credit and one
-        # between selector publication and the Witness append.
+        # after the final warm write and one before the Witness append.
         expected_fields = {
             "thresholds_verified": 3,
-            "crash_cuts_verified": 4,
+            "crash_cuts_verified": 5,
             "interrupted_credits_refused": 2,
             "recovered_commit_records": 1,
             "fourth_trial_boot_prohibited": True,
@@ -67,9 +78,11 @@ def check_result(case: str, result: dict[str, Any], singles: list[dict[str, Any]
             "watchdog_rollback_verified": True,
             "max_cold_publications": 5,
         }
-        for name, value in expected_fields.items():
-            if type(result.get(name)) is not type(value) or result[name] != value:
-                return f"{case} missing or incorrect {name}"
+    else:
+        return None
+    for name, value in expected_fields.items():
+        if type(result.get(name)) is not type(value) or result[name] != value:
+            return f"{case} missing or incorrect {name}"
     return None
 
 

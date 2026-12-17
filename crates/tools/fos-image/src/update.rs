@@ -140,6 +140,16 @@ impl SignedSlotManifest {
         let msg = self.signing_message();
         verify_ed25519(root_pubkey, &msg, &self.signature).is_ok()
     }
+
+    fn verify_payload(&self, bytes: &[u8]) -> Result<(), UpdateError> {
+        if bytes.is_empty() {
+            return Err(UpdateError::EmptySlotPayload);
+        }
+        if bytes.len() as u64 != self.payload_len || sha256(bytes) != self.payload_digest {
+            return Err(UpdateError::PayloadDigestMismatch);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,7 +420,7 @@ pub enum SlotStatus {
     Trial,
     Retired,
     FailedTrial,
-    CorruptPartial,
+    Unverified,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,7 +447,14 @@ pub struct MigrationFence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthCut {
+    AfterWarmWrite,
+    BeforeWitness,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HealthCreditOutcome {
+    InterruptedAfterWarmWrite { boot_id: u64 },
     CreditedPendingMore { credits: u8, required: u8 },
     Committed { slot: SlotId, floor_pending: bool },
     DuplicateIgnored { boot_id: u64 },
@@ -480,11 +497,16 @@ pub enum UpdateError {
     ChannelIndexExpired { now_secs: u64, expires_at_secs: u64 },
     ChannelManifestDigestMismatch,
     InvalidManifestSignature,
+    EmptySlotPayload,
     PayloadDigestMismatch,
     SlotSelectionMismatch,
     RollbackBelowFloor { candidate: u64, floor: u64 },
     IncompatibleFormatTable,
     StagingInterrupted { written_chunks: usize, total_chunks: usize },
+    InvalidStagingCut {
+        requested: usize,
+        total_chunks: usize,
+    },
     NotStaged,
     FloorPendingBlocksOperation,
     SecurityReleaseRequiresFloorAuth,
@@ -551,7 +573,9 @@ pub struct UpdateEngine {
     pub trial_early_config: Option<BTreeMap<String, String>>,
     pub spent_grants: BTreeSet<String>,
     pub retired_digests: BTreeSet<[u8; 32]>,
-    pub failed_trial_digests: BTreeSet<[u8; 32]>,
+    // The sector records the last rollback only. The simulated owner keeps
+    // earlier failures so reconstruction cannot silently re-admit them.
+    failed_trials: BTreeMap<[u8; 32], u64>,
     pub migration_fence: MigrationFence,
     pub pending_security_floor_auth: Option<FloorTransitionAuth>,
 }
@@ -569,11 +593,7 @@ impl UpdateEngine {
         if !initial_manifest.verify_signature(&root_pubkey) {
             return Err(UpdateError::InvalidManifestSignature);
         }
-        if sha256(&initial_payload) != initial_manifest.payload_digest
-            || initial_payload.len() as u64 != initial_manifest.payload_len
-        {
-            return Err(UpdateError::PayloadDigestMismatch);
-        }
+        initial_manifest.verify_payload(&initial_payload)?;
         let initial_floor = initial_manifest.rollback_counter;
         let cold = ColdUpdateJournal::new_idle(
             SlotId::SlotA,
@@ -646,7 +666,7 @@ impl UpdateEngine {
             trial_early_config: None,
             spent_grants: BTreeSet::new(),
             retired_digests: BTreeSet::new(),
-            failed_trial_digests: BTreeSet::new(),
+            failed_trials: BTreeMap::new(),
             migration_fence: MigrationFence {
                 write_generation: 1,
                 active_write_format_ver: write_ver,
@@ -791,10 +811,7 @@ impl UpdateEngine {
         if !manifest.verify_signature(&self.root_pubkey) {
             return Err(UpdateError::InvalidManifestSignature);
         }
-        if sha256(payload) != manifest.payload_digest || payload.len() as u64 != manifest.payload_len
-        {
-            return Err(UpdateError::PayloadDigestMismatch);
-        }
+        manifest.verify_payload(payload)?;
         let cold = self.recover_cold()?;
         if cold.state == JournalState::Trial {
             return Err(UpdateError::Journal(JournalError::TrialAlreadyActive(
@@ -812,48 +829,47 @@ impl UpdateEngine {
         if !manifest.formats.can_read_written_by(&committed.manifest.formats) {
             return Err(UpdateError::IncompatibleFormatTable);
         }
+        let total_chunks = chunk_count.clamp(1, payload.len());
+        if let Some(requested) = interrupt_after_chunks
+            && requested > total_chunks
+        {
+            return Err(UpdateError::InvalidStagingCut {
+                requested,
+                total_chunks,
+            });
+        }
         self.reconcile_commit_witness(&cold)?;
+        if interrupt_after_chunks == Some(0) {
+            return Err(UpdateError::StagingInterrupted {
+                written_chunks: 0,
+                total_chunks,
+            });
+        }
 
         let target_slot = cold.committed_slot.other();
-        let total_chunks = chunk_count.max(1);
-        let chunk_size = payload.len().div_ceil(total_chunks).max(1);
-        let mut written = Vec::with_capacity(payload.len());
-
+        let staged = self.slot_mut(target_slot).insert(SlotRecord {
+            slot: target_slot,
+            manifest,
+            payload: Vec::with_capacity(payload.len()),
+            status: SlotStatus::Unverified,
+            trial_settings: BTreeMap::new(),
+        });
+        let chunk_size = payload.len() / total_chunks;
+        let extra = payload.len() % total_chunks;
         for idx in 0..total_chunks {
-            if let Some(cut) = interrupt_after_chunks
-                && idx >= cut
-            {
-                // Leave partial corrupted inactive slot; committed slot & ESPs untouched!
-                *self.slot_mut(target_slot) = Some(SlotRecord {
-                    slot: target_slot,
-                    manifest,
-                    payload: written,
-                    status: SlotStatus::CorruptPartial,
-                    trial_settings: BTreeMap::new(),
-                });
+            let start = staged.payload.len();
+            let end = start + chunk_size + usize::from(idx < extra);
+            staged.payload.extend_from_slice(&payload[start..end]);
+            if interrupt_after_chunks == Some(idx + 1) {
                 return Err(UpdateError::StagingInterrupted {
-                    written_chunks: idx,
+                    written_chunks: idx + 1,
                     total_chunks,
                 });
             }
-            let start = idx * chunk_size;
-            let end = ((idx + 1) * chunk_size).min(payload.len());
-            if start < payload.len() {
-                written.extend_from_slice(&payload[start..end]);
-            }
         }
 
-        // Readback verification before marking Staged.
-        if sha256(&written) != manifest.payload_digest {
-            return Err(UpdateError::PayloadDigestMismatch);
-        }
-        *self.slot_mut(target_slot) = Some(SlotRecord {
-            slot: target_slot,
-            manifest,
-            payload: written,
-            status: SlotStatus::Staged,
-            trial_settings: BTreeMap::new(),
-        });
+        staged.manifest.verify_payload(&staged.payload)?;
+        staged.status = SlotStatus::Staged;
         Ok(target_slot)
     }
 
@@ -881,11 +897,7 @@ impl UpdateEngine {
         if !staged.manifest.verify_signature(&self.root_pubkey) {
             return Err(UpdateError::InvalidManifestSignature);
         }
-        if sha256(&staged.payload) != staged.manifest.payload_digest
-            || staged.payload.len() as u64 != staged.manifest.payload_len
-        {
-            return Err(UpdateError::PayloadDigestMismatch);
-        }
+        staged.manifest.verify_payload(&staged.payload)?;
         let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
         // During trial, writes must remain readable by the prior committed image.
         if !committed
@@ -916,10 +928,11 @@ impl UpdateEngine {
 
         let cand_digest = staged.manifest.payload_digest;
         let cand_rollback = staged.manifest.rollback_counter;
-        if self.failed_trial_digests.contains(&cand_digest) {
-            return Err(UpdateError::Journal(JournalError::ExcludedFailedTrial(
-                cold.excluded_trial_id,
-            )));
+        if let Some(&failed_id) = self.failed_trials.get(&cand_digest) {
+            return Err(JournalError::ExcludedFailedTrial(failed_id).into());
+        }
+        if self.failed_trials.values().any(|&id| id == trial_id) {
+            return Err(JournalError::ExcludedFailedTrial(trial_id).into());
         }
         if self.retired_digests.contains(&cand_digest) {
             return Err(UpdateError::RollbackBelowFloor {
@@ -1023,8 +1036,8 @@ impl UpdateEngine {
             } => {
                 self.verify_slot_bootable(slot, &cold)?;
                 self.publish_cold(&cold)?;
-                // Disqualify failed trial digest and discard trial settings!
-                self.failed_trial_digests.insert(cold.excluded_digest);
+                self.failed_trials
+                    .insert(cold.excluded_digest, excluded_trial_id);
                 self.trial_early_config = None;
                 let failed_slot = slot.other();
                 if let Some(rec) = self.slot_mut(failed_slot).as_mut() {
@@ -1074,11 +1087,7 @@ impl UpdateEngine {
         if !rec.manifest.verify_signature(&self.root_pubkey) {
             return Err(UpdateError::InvalidManifestSignature);
         }
-        if sha256(&rec.payload) != rec.manifest.payload_digest
-            || rec.payload.len() as u64 != rec.manifest.payload_len
-        {
-            return Err(UpdateError::PayloadDigestMismatch);
-        }
+        rec.manifest.verify_payload(&rec.payload)?;
         // A signed payload can still belong to a different publication.
         // Match the selected record before consuming an attempt or credit.
         let selected = if slot == cold.committed_slot {
@@ -1225,8 +1234,7 @@ impl UpdateEngine {
     pub fn submit_health_declaration(
         &mut self,
         decl: WarmHealthDeclaration,
-        persist_terminal_immediately: bool,
-        cut_before_witness_record: bool,
+        cut: Option<HealthCut>,
     ) -> Result<HealthCreditOutcome, UpdateError> {
         if !decl.verify_mac(&self.warm_key) {
             return Err(UpdateError::InvalidWarmMac);
@@ -1250,35 +1258,26 @@ impl UpdateEngine {
 
         let mut cold = self.recover_cold()?;
         self.verify_outstanding_health(&cold, &decl)?;
-        let next_credits = cold.healthy_credits.saturating_add(1);
-        let reaches_threshold = next_credits >= cold.required_healthy_boots;
-
-        if !reaches_threshold && !persist_terminal_immediately {
-            // Buffer verified warm evidence so it folds into the next debit's
-            // single cold publication (endurance <= 5 cold writes for 3 attempts).
-            self.pending_warm_health = Some(decl);
+        // Save the exact evidence before attempting the terminal decision.
+        // Intermediate credits never get their own selector publication.
+        self.pending_warm_health = Some(decl.clone());
+        if cut == Some(HealthCut::AfterWarmWrite) {
+            return Ok(HealthCreditOutcome::InterruptedAfterWarmWrite {
+                boot_id: decl.boot_id,
+            });
+        }
+        if !cold.credit_healthy_boot(decl.trial_id, decl.booted_digest, false)? {
             return Ok(HealthCreditOutcome::CreditedPendingMore {
-                credits: next_credits,
+                credits: cold.healthy_credits,
                 required: cold.required_healthy_boots,
             });
         }
-
-        let committed = cold.credit_healthy_boot(decl.trial_id, decl.booted_digest, false)?;
-        if committed {
-            let floor_pending =
-                self.publish_trial_commit(&cold, decl, cut_before_witness_record)?;
-            Ok(HealthCreditOutcome::Committed {
-                slot: cold.committed_slot,
-                floor_pending,
-            })
-        } else {
-            self.publish_cold(&cold)?;
-            self.credited_boots.insert(decl.boot_id, decl.mac);
-            Ok(HealthCreditOutcome::CreditedPendingMore {
-                credits: cold.healthy_credits,
-                required: cold.required_healthy_boots,
-            })
-        }
+        let floor_pending =
+            self.publish_trial_commit(&cold, decl, cut == Some(HealthCut::BeforeWitness))?;
+        Ok(HealthCreditOutcome::Committed {
+            slot: cold.committed_slot,
+            floor_pending,
+        })
     }
 
     /// Reconcile any timely declaration first. A reset with no declaration
@@ -1556,9 +1555,7 @@ impl UpdateEngine {
             if !rec.manifest.verify_signature(&self.root_pubkey) {
                 continue;
             }
-            if sha256(&rec.payload) != rec.manifest.payload_digest
-                || rec.payload.len() as u64 != rec.manifest.payload_len
-            {
+            if rec.manifest.verify_payload(&rec.payload).is_err() {
                 continue;
             }
             if rec.manifest.rollback_counter < required_floor {
@@ -1566,8 +1563,8 @@ impl UpdateEngine {
             }
             if self.retired_digests.contains(&rec.manifest.payload_digest)
                 || self
-                    .failed_trial_digests
-                    .contains(&rec.manifest.payload_digest)
+                    .failed_trials
+                    .contains_key(&rec.manifest.payload_digest)
             {
                 continue;
             }
@@ -1659,6 +1656,90 @@ fn make_candidate_v2(
     (idx, man, payload)
 }
 
+fn check_staging_cuts(original: &UpdateEngine) -> Result<usize, String> {
+    let bytes = b"abcde";
+    let manifest = SignedSlotManifest::create_signed(
+        "1.3.0",
+        "uneven",
+        bytes,
+        3,
+        false,
+        FormatTable::v1(),
+        &ROOT_SEED,
+    );
+    let index = SignedChannelIndex::create_signed("stable", &manifest, 1000, 2000, &ROOT_SEED);
+    let mut invalid = original.clone();
+    if invalid.stage_inactive_slot(&index, manifest.clone(), bytes, 1500, 3, Some(4))
+        != Err(UpdateError::InvalidStagingCut {
+            requested: 4,
+            total_chunks: 3,
+        })
+        || invalid.slot_b != original.slot_b
+    {
+        return Err("out-of-range cut was accepted or wrote the slot".into());
+    }
+    let empty = SignedSlotManifest::create_signed(
+        "1.3.0",
+        "empty",
+        b"",
+        3,
+        false,
+        FormatTable::v1(),
+        &ROOT_SEED,
+    );
+    let empty_index = SignedChannelIndex::create_signed("stable", &empty, 1000, 2000, &ROOT_SEED);
+    if invalid.stage_inactive_slot(&empty_index, empty, b"", 1500, 1, None)
+        != Err(UpdateError::EmptySlotPayload)
+        || invalid.slot_b != original.slot_b
+    {
+        return Err("empty slot was accepted or wrote the slot".into());
+    }
+    let mut verified = 0;
+    for (requested, lengths) in [
+        (3, &[0, 2, 4, 5][..]),
+        (usize::MAX, &[0, 1, 2, 3, 4, 5]),
+        (0, &[0, 5]),
+    ] {
+        for (cut, &len) in lengths.iter().enumerate() {
+            let mut eng = original.clone();
+            let result = eng.stage_inactive_slot(
+                &index,
+                manifest.clone(),
+                bytes,
+                1500,
+                requested,
+                Some(cut),
+            );
+            if result
+                != Err(UpdateError::StagingInterrupted {
+                    written_chunks: cut,
+                    total_chunks: lengths.len() - 1,
+                })
+                || eng.slot_a != original.slot_a
+                || eng.esp_digests() != original.esp_digests()
+                || eng.esp_writes != 0
+                || eng.cold_selector() != original.cold_selector()
+                || eng.cold_partition != original.cold_partition
+            {
+                return Err(format!("bad staging cut {cut} of {requested}: {result:?}"));
+            }
+            if cut == 0 {
+                if eng.slot_b != original.slot_b {
+                    return Err("cut before first write replaced the inactive slot".into());
+                }
+            } else if !eng.slot_b.as_ref().is_some_and(|slot| {
+                slot.status == SlotStatus::Unverified && slot.payload == bytes[..len]
+            }) || eng.arm_trial(5, 1, BTreeMap::new(), None, 1500)
+                != Err(UpdateError::NotStaged)
+            {
+                return Err(format!("incorrect or armable slot after write {cut}"));
+            }
+            verified += 1;
+        }
+    }
+    Ok(verified)
+}
+
 pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
     match case_id {
         "fos-uwmif" => {
@@ -1727,8 +1808,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 return Err("clean staging wrote ESP or cold journal".into());
             }
 
+            let cuts = check_staging_cuts(&eng)?;
             Ok(format!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-uwmif\",\"esp_writes\":{},\"cold_publications\":{},\"esp_a_sha256\":\"{}\",\"esp_b_sha256\":\"{}\",\"expired_index_refused\":true,\"bad_sig_refused\":true,\"mid_stage_cut_preserved_committed\":true}}",
+                "{{\"status\":\"passed\",\"unit\":\"fos-uwmif\",\"staging_cuts_verified\":{cuts},\"esp_writes\":{},\"cold_publications\":{},\"esp_a_sha256\":\"{}\",\"esp_b_sha256\":\"{}\",\"expired_index_refused\":true,\"bad_sig_refused\":true,\"mid_stage_cut_preserved_committed\":true}}",
                 eng.esp_writes,
                 eng.cold_publications,
                 hex_encode(&esp_before.0),
@@ -1775,7 +1857,7 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             let pubs_before = eng.cold_publications;
 
             // Replay old warm health declaration against new cold boot_id -> MUST reject with zero selector change!
-            let replay_res = eng.submit_health_declaration(old_warm, true, false);
+            let replay_res = eng.submit_health_declaration(old_warm, None);
             if !matches!(replay_res, Err(UpdateError::StaleOrForeignHealthDeclaration)) {
                 return Err(format!("replayed warm declaration accepted: {replay_res:?}"));
             }
@@ -1789,7 +1871,7 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 150,
             );
             if !matches!(
-                eng.submit_health_declaration(cross_domain, true, false),
+                eng.submit_health_declaration(cross_domain, None),
                 Err(UpdateError::InvalidWarmMac)
             ) {
                 return Err("cross-domain warm MAC not rejected".into());
@@ -1856,7 +1938,7 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                         150,
                     );
                     if eng.active_boot_id.is_some()
-                        || eng.submit_health_declaration(phantom, true, false)
+                        || eng.submit_health_declaration(phantom, None)
                             != Err(UpdateError::StaleOrForeignHealthDeclaration)
                         || eng.cold_selector() != spent
                         || eng.next_boot_id <= boot_id
@@ -1891,18 +1973,54 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                         man.payload_digest,
                         400 + u64::from(step) * 100,
                     );
+                    let debited = eng.cold_selector();
+                    let cut = (k == 3 && step == k).then(|| eng.clone());
                     let first = eng
-                        .submit_health_declaration(decl.clone(), false, false)
+                        .submit_health_declaration(decl.clone(), None)
                         .map_err(|e| e.to_string())?;
+                    if let Some(mut restart) = cut {
+                        let interrupted = restart
+                            .submit_health_declaration(
+                                decl.clone(),
+                                Some(HealthCut::AfterWarmWrite),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if interrupted
+                            != (HealthCreditOutcome::InterruptedAfterWarmWrite { boot_id })
+                            || restart.cold_selector() != debited
+                            || restart.cold_publications != 4
+                        {
+                            return Err("warm write changed the final debit".into());
+                        }
+                        let resumed = restart
+                            .loader_select_and_boot(900, false)
+                            .map_err(|e| e.to_string())?;
+                        if !matches!(
+                            resumed,
+                            BootResult::LaunchedCommitted {
+                                slot: SlotId::SlotB,
+                                ..
+                            }
+                        ) || restart.cold_selector() != eng.cold_selector()
+                            || restart.witness_records != eng.witness_records
+                            || restart.credited_boots != eng.credited_boots
+                            || restart.cold_publications != 5
+                        {
+                            return Err("last warm credit did not recover the same commit".into());
+                        }
+                        cuts_verified += 1;
+                    }
                     // Inject duplicate declaration immediately -> MUST be ignored with zero extra credit!
                     let dup = eng
-                        .submit_health_declaration(decl, false, false)
+                        .submit_health_declaration(decl, None)
                         .map_err(|e| e.to_string())?;
                     if !matches!(dup, HealthCreditOutcome::DuplicateIgnored { .. }) {
                         return Err(format!("k={k}: duplicate declaration not ignored: {dup:?}"));
                     }
                     if step < k {
-                        if !matches!(first, HealthCreditOutcome::CreditedPendingMore { .. }) {
+                        if !matches!(first, HealthCreditOutcome::CreditedPendingMore { .. })
+                            || eng.cold_selector() != debited
+                        {
                             return Err(format!("k={k}: premature commit at step {step}: {first:?}"));
                         }
                     } else if matches!(first, HealthCreditOutcome::Committed { slot: SlotId::SlotB, .. }) {
@@ -1911,7 +2029,11 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                         return Err(format!("k={k}: did not commit at threshold: {first:?}"));
                     }
                 }
-                if !committed || eng.cold_publications > MAX_ORDINARY_COLD_PUBLICATIONS {
+                let expected = 2 + u64::from(k) + u64::from(lose_first);
+                if !committed
+                    || eng.cold_publications != expected
+                    || eng.cold_publications > MAX_ORDINARY_COLD_PUBLICATIONS
+                {
                     return Err(format!(
                         "k={k}: committed={committed} cold_pubs={}",
                         eng.cold_publications
@@ -1936,8 +2058,11 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 return Err("expected boot 1 trial".into());
             };
             let d1 = WarmHealthDeclaration::create(&WARM_KEY, 77, b1, SlotId::SlotB, man.payload_digest, 50);
-            let _ = eng.submit_health_declaration(d1.clone(), false, false).map_err(|e| e.to_string())?;
-            let dup1 = eng.submit_health_declaration(d1, false, false).map_err(|e| e.to_string())?;
+            eng.submit_health_declaration(d1.clone(), None)
+                .map_err(|e| e.to_string())?;
+            let dup1 = eng
+                .submit_health_declaration(d1, None)
+                .map_err(|e| e.to_string())?;
             if !matches!(dup1, HealthCreditOutcome::DuplicateIgnored { .. }) {
                 return Err("duplicate boot 1 health credited twice".into());
             }
@@ -1972,7 +2097,7 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             }
             let late = WarmHealthDeclaration::create(&WARM_KEY, 77, b3, SlotId::SlotB, man.payload_digest, 350);
             if !matches!(
-                eng.submit_health_declaration(late, true, false),
+                eng.submit_health_declaration(late, None),
                 Err(UpdateError::HealthDeadlineMissed { .. })
             ) {
                 return Err("late health declaration past deadline was accepted".into());
@@ -2008,7 +2133,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 return Err("expected cut trial boot".into());
             };
             let dc = WarmHealthDeclaration::create(&WARM_KEY, 99, bc, SlotId::SlotB, man_c.payload_digest, 80);
-            let _ = eng_cut.submit_health_declaration(dc, true, true).map_err(|e| e.to_string())?;
+            eng_cut
+                .submit_health_declaration(dc, Some(HealthCut::BeforeWitness))
+                .map_err(|e| e.to_string())?;
             cuts_verified += 1;
             let committed = eng_cut.cold_selector();
             let commits = |engine: &UpdateEngine| {
@@ -2079,7 +2206,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 return Err("expected security trial launch".into());
             };
             let decl = WarmHealthDeclaration::create(&WARM_KEY, 200, boot_id, SlotId::SlotB, man.payload_digest, 50);
-            let commit_res = eng.submit_health_declaration(decl, true, false).map_err(|e| e.to_string())?;
+            let commit_res = eng
+                .submit_health_declaration(decl, None)
+                .map_err(|e| e.to_string())?;
             if !matches!(
                 commit_res,
                 HealthCreditOutcome::Committed {
@@ -2224,7 +2353,8 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
 
             // Commit Slot B!
             let decl = WarmHealthDeclaration::create(&WARM_KEY, 401, boot_id, SlotId::SlotB, man.payload_digest, 50);
-            let _ = eng.submit_health_declaration(decl, true, false).map_err(|e| e.to_string())?;
+            eng.submit_health_declaration(decl, None)
+                .map_err(|e| e.to_string())?;
 
             // Register dual-generation reader, then WITHDRAW it -> migration MUST block!
             eng.register_recovery_reader(RecoveryReader {

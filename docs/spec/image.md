@@ -79,6 +79,15 @@ selection. After installation use the [published selector](boot.md#cold-selector
 for recovery. An intact older sector cannot replace a lost selected debit.
 An unpublished newer spare does not supersede the selected record.
 
+Validate the selected record's trial history in both readers. A trial has
+a nonzero ID and its fallback slot and digest equal the committed pair.
+Each credit and the outstanding boot consume distinct attempts. Neither
+may count against an unspent attempt. With no trial the ID, threshold,
+attempts, credits and outstanding flag are zero. A prior exclusion bars
+both its ID and its payload from automatic reuse. Refuse inconsistent
+state even with an authentic MAC and matching selector, before writing
+the spare or returning a launch decision.
+
 * **`GptDiskImage` (`src/gpt.rs`):** 512-byte sector disposable loop image carrying Protective MBR (LBA 0), Primary GPT Header (LBA 1) + 128-entry Partition Array (LBAs 2..34), all 10 §21.3 partitions (`ESP-A`, `ESP-B`, `SLOT-A`, `SLOT-B`, `COLD-JOURNAL`, `WARM-JOURNAL`, `WITNESS`, `PRE-ROOT-VAULT`, `RECOVERY-LOG`, `DATA`), and Backup Partition Array + Backup GPT Header at `last_lba`. `layout_identity` is the SHA-256 digest of the canonical sorted GPT partition geometry table.
 * **`BootfsArchive` (`src/bootfs.rs`):** Deterministic read-only `FOSBFS01` archive of sorted entries with zero timestamps, embedding `/etc/os-release`, `/boot/constellation.lock.sha256`, `/boot/trust-roots.bin`, and early service manifests (`init`, `devd`, `blockd`, `witnessd`, `secretd`, `ffsd`).
 * **`DetachedSidecar` & `SignedSlotEnvelope` (`src/candidate.rs`):** Stored inside a raw slot at non-overlapping bounded offsets `[envelope | payload | sidecar]`. The sidecar is excluded from the measured payload digest and MUST NOT contain its enclosing envelope digest. The outer envelope is signed with RFC 8032 Ed25519 (`src/ed25519_sign.rs`) by a role-scoped channel key and verified independently by `fos_kernel_crypto::ed25519::verify`.
