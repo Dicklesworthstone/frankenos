@@ -1749,7 +1749,10 @@ fn run_fos_workspace_self_test(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_root = env::temp_dir().join(format!(
+    // Both suites bind Unix sockets under this directory, and a socket path must
+    // fit in `sockaddr_un.sun_path` (104 bytes on macOS, 108 on Linux). RCH
+    // workers set TMPDIR deep inside the synced checkout, so stay under /tmp.
+    let tmp_root = PathBuf::from("/tmp").join(format!(
         "fos-nervec-workspace-self-test-{}-{stamp}",
         std::process::id()
     ));
