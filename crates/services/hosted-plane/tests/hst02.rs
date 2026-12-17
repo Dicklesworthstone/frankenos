@@ -590,6 +590,78 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
             .iter()
             .any(|r| r.op_id == "op-cut-intent" && r.kind == WitnessKind::OpCommit)
     );
+    verify_durable_edit_retries();
+}
+
+// Use a new process on each call. Neither an in-memory dedup table nor the
+// contents of the file can establish that a particular edit committed.
+fn verify_durable_edit_retries() {
+    use hosted_plane::workflow::{
+        WorkspaceProjection, workspace_budget_carve, workspace_init, workspace_lease_acquire,
+        workspace_undo,
+    };
+
+    let root = CleanupDir(temp_profile_dir("retry"));
+    let profile = root.0.join("profile");
+    let ws = root.0.join("work");
+    fs::create_dir(&ws).unwrap();
+    fs::write(ws.join("first"), b"A").unwrap();
+    fs::write(ws.join("second"), b"P").unwrap();
+    workspace_init(&profile, &ws, 1000, 20, 20).unwrap();
+    workspace_budget_carve(&profile, &ws, "alice", 100, 5, 5).unwrap();
+    for path in ["first", "second"] {
+        workspace_lease_acquire(&profile, &ws, "alice", path, "retry test").unwrap();
+    }
+    let edit = |path: &str, cost: &str, content: &str, key: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_hosted-plane"))
+            .args(["workspace-edit", "--profile"])
+            .arg(&profile)
+            .arg("--workspace")
+            .arg(&ws)
+            .args(["--agent", "alice", "--path", path, "--cost", cost])
+            .args(["--content", content, "--idempotency-key", key])
+            .output()
+            .unwrap();
+        let reply = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+        (out.status.code().unwrap(), reply)
+    };
+    let (rc, original) = edit("first", "2", "B", "one");
+    assert_eq!(rc, 0);
+    let data = original.get("data").unwrap();
+    assert_eq!(data.get("budget_available_after").and_then(JsonValue::as_u64), Some(88));
+    let journal = profile.join("witness.log");
+    let cut = fs::read(&journal).unwrap();
+    let (rc, repeated) = edit("first", "2", "B", "one");
+    assert_eq!(rc, 0);
+    let replay = repeated.get("data").unwrap();
+    assert_eq!(replay.get("op_id"), data.get("op_id"));
+    assert_eq!(replay.get("charged"), Some(&JsonValue::Int(0)));
+    assert_eq!(replay.get("replayed"), Some(&JsonValue::Bool(true)));
+    for (path, cost, content) in [("second", "2", "B"), ("first", "3", "B"), ("first", "2", "C")] {
+        let (rc, refused) = edit(path, cost, content, "one");
+        assert_eq!(rc, 4, "changed arguments on {path} with cost {cost}");
+        assert_eq!(
+            refused.get("error").unwrap().get("code").and_then(JsonValue::as_str),
+            Some("IDEMPOTENCY_CONFLICT")
+        );
+        assert_eq!(fs::read(&journal).unwrap(), cut);
+        assert_eq!(fs::read(ws.join("first")).unwrap(), b"B");
+        assert_eq!(fs::read(ws.join("second")).unwrap(), b"P");
+    }
+    let jail = ProfileJail::open(&profile).unwrap();
+    let records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+    let state = WorkspaceProjection::replay(&records).unwrap();
+    assert_eq!(state.edits.len(), 1);
+    assert_eq!(state.child_budgets["alice"].available(), 88);
+    assert_eq!(state.active_leases.len(), 2);
+    assert_eq!(edit("second", "2", "B", "two").0, 0);
+    assert_eq!(fs::read(ws.join("second")).unwrap(), b"B");
+    workspace_undo(&profile, &ws, "operator", None, None, false).unwrap();
+    let (rc, after_undo) = edit("first", "2", "B", "one");
+    assert_eq!(rc, 0);
+    assert_eq!(after_undo.get("data").unwrap().get("op_id"), data.get("op_id"));
+    assert_eq!(fs::read(ws.join("first")).unwrap(), b"A");
+    assert_eq!(fs::read(ws.join("second")).unwrap(), b"P");
 }
 
 #[test]

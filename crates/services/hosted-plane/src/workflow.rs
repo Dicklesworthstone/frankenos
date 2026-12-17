@@ -398,6 +398,43 @@ pub struct CommittedEdit {
     pub undone_by_seq: Option<u64>,
 }
 
+// One initialized profile has one workspace and one hosted session per
+// principal. The target, content and cost are arguments, never key components.
+fn edit_key_commitment(agent: &str, key: &str) -> String {
+    let mut bytes = b"fos.hosted/workspace.edit/v1/live\0".to_vec();
+    for field in [agent, key] {
+        bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(field.as_bytes());
+    }
+    blake3_hex(&bytes)
+}
+
+#[derive(Clone, Debug)]
+enum EditDecision {
+    Committed(usize),
+    Unresolved {
+        op_id: String,
+        path: String,
+        post_digest: String,
+        cost: u64,
+    },
+    // Older versions admitted the same (principal, key) on different paths.
+    // Preserve all charges and undo records, but never pick a winner.
+    Ambiguous,
+}
+
+fn edit_unknown(op_id: Option<&str>) -> WorkflowError {
+    WorkflowError::new(
+        "OUTCOME_UNKNOWN",
+        "edit outcome is uncertain. Query workspace-edit-status with the original key before taking further action",
+        JsonValue::obj(vec![
+            ("wrote", JsonValue::str_val("unknown")),
+            ("retryable", JsonValue::Bool(false)),
+            ("op_id", op_id.map_or(JsonValue::Null, JsonValue::str_val)),
+        ]),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BranchStatus {
     Active,
@@ -442,7 +479,8 @@ pub struct WorkspaceProjection {
     pub next_fence_token: u64,
     pub lease_conflicts: u64,
     pub edits: Vec<CommittedEdit>,
-    pub edits_by_idem: BTreeMap<(String, String, String), usize>,
+    edit_decisions: BTreeMap<String, EditDecision>,
+    unidentified_edits: BTreeSet<String>,
     pub edits_by_op: BTreeMap<String, usize>,
     pub refused_exfil_count: u64,
     pub branches: BTreeMap<String, ForkBranchRecord>,
@@ -462,14 +500,27 @@ impl WorkspaceProjection {
             next_fence_token: 1,
             lease_conflicts: 0,
             edits: Vec::new(),
-            edits_by_idem: BTreeMap::new(),
+            edit_decisions: BTreeMap::new(),
+            unidentified_edits: BTreeSet::new(),
             edits_by_op: BTreeMap::new(),
             refused_exfil_count: 0,
             branches: BTreeMap::new(),
         };
 
+        let mut intents = BTreeMap::new();
         for rec in records {
             match rec.kind {
+                WitnessKind::OpIntent
+                    if rec.payload.get("method").and_then(JsonValue::as_str)
+                        == Some("workspace.edit")
+                        && rec.payload.get("promoted_from_branch").is_none() =>
+                {
+                    if intents.insert(rec.op_id.as_str(), rec).is_some()
+                        || proj.edits_by_op.contains_key(&rec.op_id)
+                    {
+                        return Err(invalid_edit_history());
+                    }
+                }
                 WitnessKind::SessionRegister => {
                     proj.registered_agents.insert(rec.principal.clone());
                 }
@@ -581,10 +632,30 @@ impl WorkspaceProjection {
                             let bytes_written = req_field_u64(receipt, "bytes_written")? as usize;
                             let lease_id = req_field_str(receipt, "lease_id")?;
                             let fence_token = req_field_u64(receipt, "fence_token")?;
-                            let idempotency_key = receipt
-                                .get("idempotency_key")
-                                .and_then(JsonValue::as_str)
-                                .map(String::from);
+                            let intent = intents.remove(rec.op_id.as_str());
+                            let idempotency_key = match receipt.get("idempotency_key") {
+                                Some(JsonValue::Str(key)) => Some(key.clone()),
+                                None | Some(JsonValue::Null) => None,
+                                _ => return Err(invalid_edit_history()),
+                            };
+                            let commitment = receipt.get("edit_key_v1");
+                            if proj.edits_by_op.contains_key(&rec.op_id)
+                                || intent.and_then(|i| i.payload.get("edit_key_v1")) != commitment
+                                || intent.is_some_and(|i| {
+                                    i.principal != rec.principal
+                                        || ["path", "cost", "post_digest", "lease_id", "fence_token"]
+                                            .iter()
+                                            .any(|f| i.payload.get(f) != receipt.get(f))
+                                })
+                            {
+                                return Err(invalid_edit_history());
+                            }
+                            let key = match (commitment, idempotency_key.as_deref()) {
+                                (Some(JsonValue::Str(digest)), None) => Some(digest.clone()),
+                                (Some(JsonValue::Null), None) | (None, None) => None,
+                                (None, Some(key)) => Some(edit_key_commitment(&rec.principal, key)),
+                                _ => return Err(invalid_edit_history()),
+                            };
 
                             // Replay conserved budget spend on child ledger if carved, else root ledger.
                             if let Some(child_ledger) = proj.child_budgets.get_mut(&rec.principal) {
@@ -594,11 +665,8 @@ impl WorkspaceProjection {
                             }
 
                             let idx = proj.edits.len();
-                            if let Some(ref idem) = idempotency_key {
-                                proj.edits_by_idem.insert(
-                                    (rec.principal.clone(), path.clone(), idem.clone()),
-                                    idx,
-                                );
+                            if let Some(key) = key {
+                                proj.index_edit(key, EditDecision::Committed(idx));
                             }
                             proj.edits_by_op.insert(rec.op_id.clone(), idx);
                             proj.edits.push(CommittedEdit {
@@ -674,7 +742,74 @@ impl WorkspaceProjection {
                 _ => {}
             }
         }
+        // A verified intent alone cannot tell us which side of rename the
+        // process reached. Protect its exposure even if the file looks right.
+        for (op_id, intent) in intents {
+            let cost = req_field_u64(&intent.payload, "cost")?;
+            let ledger = proj.child_budgets.get_mut(&intent.principal)
+                .or(proj.root_budget.as_mut())
+                .ok_or_else(invalid_edit_history)?;
+            ledger.reserve_max_exposure(op_id, cost).map_err(budget_err)?;
+            match intent.payload.get("edit_key_v1") {
+                Some(JsonValue::Str(key)) => proj.index_edit(key.clone(), EditDecision::Unresolved {
+                    op_id: op_id.to_owned(),
+                    path: req_field_str(&intent.payload, "path")?,
+                    post_digest: req_field_str(&intent.payload, "post_digest")?,
+                    cost,
+                }),
+                // Old intents did not identify the key until commit. A new
+                // request cannot safely be distinguished from a lost retry.
+                None => { proj.unidentified_edits.insert(intent.principal.clone()); }
+                Some(JsonValue::Null) => {}
+                _ => return Err(invalid_edit_history()),
+            }
+        }
         Ok(proj)
+    }
+
+    fn index_edit(&mut self, key: String, decision: EditDecision) {
+        self.edit_decisions.entry(key)
+            .and_modify(|entry| *entry = EditDecision::Ambiguous)
+            .or_insert(decision);
+    }
+
+    fn lookup_edit(
+        &self,
+        agent: &str,
+        key: &str,
+        args: Option<(&str, &str, u64)>,
+    ) -> Result<Option<&CommittedEdit>, WorkflowError> {
+        if self.unidentified_edits.contains(agent) {
+            return Err(edit_unknown(None));
+        }
+        let (path, digest, cost, outcome) = match self.edit_decisions.get(key) {
+            None => return Ok(None),
+            Some(EditDecision::Ambiguous) => return Err(edit_unknown(None)),
+            Some(EditDecision::Unresolved { op_id, path, post_digest, cost }) => {
+                (path, post_digest, *cost, Err(edit_unknown(Some(op_id))))
+            }
+            Some(EditDecision::Committed(index)) => {
+                let edit = &self.edits[*index];
+                (&edit.path, &edit.post_digest, edit.cost, Ok(Some(edit)))
+            }
+        };
+        if self.active_leases.get(path).is_none_or(|l| l.holder != agent) {
+            return Err(WorkflowError::new(
+                "LEASE_REQUIRED",
+                "a current lease is required to disclose this edit",
+                JsonValue::Null,
+            ));
+        }
+        if let Some(requested) = args
+            && requested != (path.as_str(), digest.as_str(), cost)
+        {
+            return Err(WorkflowError::new(
+                "IDEMPOTENCY_CONFLICT",
+                "the saved key is bound to different workspace edit arguments",
+                JsonValue::Null,
+            ));
+        }
+        outcome
     }
 
     fn require_initialized(&self, workspace: &WorkspaceJail) -> Result<(), WorkflowError> {
@@ -709,6 +844,14 @@ impl WorkspaceProjection {
         }
         Ok(())
     }
+}
+
+fn invalid_edit_history() -> WorkflowError {
+    WorkflowError::new(
+        "WITNESS_CHAIN_TAMPERED",
+        "inconsistent workspace edit intent or receipt",
+        JsonValue::Null,
+    )
 }
 
 fn budget_err(err: BudgetError) -> WorkflowError {
@@ -805,17 +948,37 @@ fn ensure_disjoint_roots(jail: &ProfileJail, ws: &WorkspaceJail) -> Result<(), W
     Ok(())
 }
 
+// Clients can be separate processes. Lock the stable directory inode before
+// opening either store, not a file replaced during an atomic update. Contention
+// must return to the caller without waiting or dispatching a second operation.
+fn workspace_guard(jail: &ProfileJail) -> Result<File, WorkflowError> {
+    let dir = File::open(jail.root())
+        .map_err(|e| WorkflowError::new("IO_ERROR", e.to_string(), JsonValue::Null))?;
+    dir.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => WorkflowError::new(
+            "WORKSPACE_BUSY",
+            "another workspace operation is active. Check its status before retrying",
+            JsonValue::obj(vec![("dispatched", JsonValue::Bool(false))]),
+        ),
+        std::fs::TryLockError::Error(err) => {
+            WorkflowError::new("IO_ERROR", err.to_string(), JsonValue::Null)
+        }
+    })?;
+    Ok(dir)
+}
+
 fn open_profile_stores(
     profile_root: &Path,
-) -> Result<(ProfileJail, HostedWitness, Depot), WorkflowError> {
+) -> Result<(ProfileJail, HostedWitness, Depot, File), WorkflowError> {
     let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
+    let guard = workspace_guard(&jail)?;
     let witness = HostedWitness::open(&jail, WITNESS_FILE).map_err(WorkflowError::from_plane)?;
     let depot_dir = jail
         .resolve_rel("depot")
         .map_err(WorkflowError::from_plane)?;
     let depot = Depot::open_hosted(&depot_dir)
         .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
-    Ok((jail, witness, depot))
+    Ok((jail, witness, depot, guard))
 }
 
 fn rebuild_and_persist_atlas(jail: &ProfileJail) -> Result<HostedAtlas, WorkflowError> {
@@ -939,7 +1102,7 @@ pub fn workspace_init(
     let ws = WorkspaceJail::open(workspace_root)?;
     let ledger = BudgetLedger::new(total_budget, cleanup_reserve, final_turn_reserve)
         .map_err(budget_err)?;
-    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     if proj.initialized {
@@ -1019,7 +1182,7 @@ pub fn workspace_budget_carve(
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
     let mut proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
@@ -1109,7 +1272,7 @@ pub fn workspace_lease_acquire(
     validate_agent_name(agent)?;
     let ws = WorkspaceJail::open(workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
-    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -1251,7 +1414,7 @@ pub fn workspace_lease_release(
     validate_agent_name(agent)?;
     let ws = WorkspaceJail::open(workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
-    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -1307,7 +1470,7 @@ pub fn workspace_lease_release(
 
 /// List all active advisory leases replayed from verified `HostedWitness`.
 pub fn workspace_lease_list(profile_root: &Path) -> Result<JsonValue, WorkflowError> {
-    let (_jail, witness, _depot) = open_profile_stores(profile_root)?;
+    let (_jail, witness, _depot, _guard) = open_profile_stores(profile_root)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     let leases: Vec<JsonValue> = proj
         .active_leases
@@ -1332,6 +1495,61 @@ pub fn workspace_lease_list(profile_root: &Path) -> Result<JsonValue, WorkflowEr
     ))
 }
 
+fn edit_receipt(edit: &CommittedEdit, atlas: &HostedAtlas) -> JsonValue {
+    ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("op_id", JsonValue::str_val(&edit.op_id)),
+            ("path", JsonValue::str_val(&edit.path)),
+            ("agent", JsonValue::str_val(&edit.agent)),
+            ("replayed", JsonValue::Bool(true)),
+            ("charged", JsonValue::Int(0)),
+            ("cost", JsonValue::Int(edit.cost as i64)),
+            ("post_digest", JsonValue::str_val(&edit.post_digest)),
+            ("bytes_written", JsonValue::Int(edit.bytes_written as i64)),
+            ("witness_seq", JsonValue::Int(edit.commit_seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ]),
+    )
+}
+
+/// Resolve a lost response without accepting mutation arguments or dispatching
+/// an edit. Even a missing record cannot establish that a write did not occur.
+pub fn workspace_edit_status(
+    profile_root: &Path,
+    workspace_root: &Path,
+    agent: &str,
+    key: &str,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(agent)?;
+    validate_edit_key(key)?;
+    let ws = WorkspaceJail::open(workspace_root)?;
+    if !profile_root.is_dir() {
+        return Err(edit_unknown(None));
+    }
+    let jail = ProfileJail::open_existing(profile_root).map_err(WorkflowError::from_plane)?;
+    let _guard = workspace_guard(&jail)?;
+    let records = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE)
+        .map_err(WorkflowError::from_plane)?;
+    let proj = WorkspaceProjection::replay(&records)?;
+    proj.require_initialized(&ws)?;
+    let edit = proj.lookup_edit(agent, &edit_key_commitment(agent, key), None)?
+        .ok_or_else(|| edit_unknown(None))?;
+    let atlas = HostedAtlas::rebuild_from_records(&records).map_err(WorkflowError::from_plane)?;
+    Ok(edit_receipt(edit, &atlas))
+}
+
+fn validate_edit_key(key: &str) -> Result<(), WorkflowError> {
+    if key.is_empty() {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            "an edit key must be nonempty",
+            JsonValue::Null,
+        ));
+    }
+    Ok(())
+}
+
 /// Execute a guarded, leased, budgeted, content-snapshotted, Witness-intent-first atomic edit
 /// against a real file in `workspace_root`.
 #[allow(clippy::too_many_arguments)]
@@ -1345,6 +1563,16 @@ pub fn workspace_edit(
     idempotency_key: Option<&str>,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
+    if let Some(key) = idempotency_key {
+        validate_edit_key(key)?;
+    }
+    if cost > i64::MAX as u64 {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            "cost exceeds the Witness integer range",
+            JsonValue::Null,
+        ));
+    }
     if new_bytes.len() > MAX_EDIT_BYTES {
         return Err(WorkflowError::new(
             "EDIT_TOO_LARGE",
@@ -1354,45 +1582,18 @@ pub fn workspace_edit(
     }
     let ws = WorkspaceJail::open(workspace_root)?;
     let (norm_path, phys_path) = ws.resolve_rel(rel_path)?;
-    let (jail, mut witness, mut depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile_root)?;
     let mut proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
     let post_digest = blake3_hex(new_bytes);
 
     // 1. Idempotency check BEFORE any budget charge or disk write.
-    if let Some(idem) = idempotency_key {
-        let key = (agent.to_string(), norm_path.clone(), idem.to_string());
-        if let Some(&idx) = proj.edits_by_idem.get(&key) {
-            let prev = &proj.edits[idx];
-            if prev.post_digest == post_digest {
-                let atlas = rebuild_and_persist_atlas(&jail)?;
-                return Ok(ok_envelope(
-                    "COOPERATIVE_GATE",
-                    JsonValue::obj(vec![
-                        ("op_id", JsonValue::str_val(&prev.op_id)),
-                        ("path", JsonValue::str_val(&norm_path)),
-                        ("agent", JsonValue::str_val(agent)),
-                        ("replayed", JsonValue::Bool(true)),
-                        ("charged", JsonValue::Int(0)),
-                        ("post_digest", JsonValue::str_val(&prev.post_digest)),
-                        ("witness_seq", JsonValue::Int(prev.commit_seq as i64)),
-                        ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
-                    ]),
-                ));
-            }
-            return Err(WorkflowError::new(
-                "IDEMPOTENCY_CONFLICT",
-                format!(
-                    "idempotency_key `{idem}` already committed different content on `{norm_path}`"
-                ),
-                JsonValue::obj(vec![
-                    ("idempotency_key", JsonValue::str_val(idem)),
-                    ("existing_digest", JsonValue::str_val(&prev.post_digest)),
-                    ("requested_digest", JsonValue::str_val(&post_digest)),
-                ]),
-            ));
-        }
+    let key = idempotency_key.map(|raw| edit_key_commitment(agent, raw));
+    if let Some(key) = &key
+        && let Some(edit) = proj.lookup_edit(agent, key, Some((&norm_path, &post_digest, cost)))?
+    {
+        return Ok(edit_receipt(edit, &rebuild_and_persist_atlas(&jail)?));
     }
 
     // 2. Lease check: caller MUST hold an active advisory lease on the target path.
@@ -1509,6 +1710,7 @@ pub fn workspace_edit(
     )?;
 
     // 6. Durable `OpIntent` BEFORE disk mutation (`FOS-INV-16`).
+    let commitment = key.map_or(JsonValue::Null, JsonValue::Str);
     witness
         .append(
             &op_id,
@@ -1516,6 +1718,7 @@ pub fn workspace_edit(
             WitnessKind::OpIntent,
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("workspace.edit")),
+                ("edit_key_v1", commitment.clone()),
                 ("path", JsonValue::str_val(&norm_path)),
                 ("cost", JsonValue::Int(cost as i64)),
                 ("pre_existed", JsonValue::Bool(pre_existed)),
@@ -1533,7 +1736,7 @@ pub fn workspace_edit(
         .map_err(WorkflowError::from_plane)?;
 
     // 7. Atomic write + fsync + rename into real workspace file.
-    atomic_write_file(&phys_path, new_bytes, op_seq)?;
+    atomic_write_file(&phys_path, new_bytes, op_seq).map_err(|_| edit_unknown(Some(&op_id)))?;
 
     // 8. Durable `OpCommit` receipt + Atlas rebuild (`FOS-INV-15`, `FOS-INV-16`).
     let commit_rec = witness
@@ -1549,10 +1752,7 @@ pub fn workspace_edit(
                         ("action", JsonValue::str_val("workspace.edit")),
                         ("path", JsonValue::str_val(&norm_path)),
                         ("cost", JsonValue::Int(cost as i64)),
-                        (
-                            "idempotency_key",
-                            idempotency_key.map_or(JsonValue::Null, JsonValue::str_val),
-                        ),
+                        ("edit_key_v1", commitment),
                         ("pre_existed", JsonValue::Bool(pre_existed)),
                         (
                             "pre_digest",
@@ -1568,8 +1768,8 @@ pub fn workspace_edit(
                 ),
             ]),
         )
-        .map_err(WorkflowError::from_plane)?;
-    let atlas = rebuild_and_persist_atlas(&jail)?;
+        .map_err(|_| edit_unknown(Some(&op_id)))?;
+    let atlas = rebuild_and_persist_atlas(&jail).map_err(|_| edit_unknown(Some(&op_id)))?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -1577,6 +1777,7 @@ pub fn workspace_edit(
             ("path", JsonValue::str_val(&norm_path)),
             ("agent", JsonValue::str_val(agent)),
             ("replayed", JsonValue::Bool(false)),
+            ("cost", JsonValue::Int(cost as i64)),
             ("charged", JsonValue::Int(cost as i64)),
             ("budget_available_after", JsonValue::Int(remaining_after as i64)),
             ("pre_existed", JsonValue::Bool(pre_existed)),
@@ -1609,7 +1810,7 @@ pub fn workspace_undo(
         validate_agent_name(a)?;
     }
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, mut depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile_root)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
@@ -1824,7 +2025,7 @@ pub fn workspace_situation(
     workspace_root: &Path,
 ) -> Result<JsonValue, WorkflowError> {
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, witness, _depot) = open_profile_stores(profile_root)?;
+    let (jail, witness, _depot, _guard) = open_profile_stores(profile_root)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
     proj.verify_all_budgets_conserved()?;
@@ -1922,7 +2123,7 @@ pub fn workspace_atlas_query(
     path_substr: Option<&str>,
     reset_view: bool,
 ) -> Result<JsonValue, WorkflowError> {
-    let (jail, witness, _depot) = open_profile_stores(profile_root)?;
+    let (jail, witness, _depot, _guard) = open_profile_stores(profile_root)?;
     if reset_view {
         HostedAtlas::reset_view_file(&jail, ATLAS_FILE).map_err(WorkflowError::from_plane)?;
     }
@@ -2287,7 +2488,7 @@ pub fn workspace_fork(
     validate_branch_name(branch)?;
     validate_agent_name(agent)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -2404,7 +2605,7 @@ pub fn workspace_fork_edit(
         ));
     }
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, mut depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile_root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let mut proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -2549,7 +2750,7 @@ pub fn workspace_compare(
     branches: Option<&[String]>,
 ) -> Result<JsonValue, WorkflowError> {
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, witness, _depot) = open_profile_stores(profile_root)?;
+    let (jail, witness, _depot, _guard) = open_profile_stores(profile_root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -2715,7 +2916,7 @@ pub fn workspace_promote(
     validate_branch_name(branch)?;
     validate_agent_name(actor)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, mut depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile_root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -3041,7 +3242,7 @@ pub fn workspace_discard(
     validate_branch_name(branch)?;
     validate_agent_name(actor)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, _depot) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
