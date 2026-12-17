@@ -6286,7 +6286,9 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
                 || tbl.entry_count() != 0
                 || tbl.lookup(unsol_ip).is_some()
             {
-                return Err("unsolicited ARP reply installed neighbor without pending query".into());
+                return Err(
+                    "unsolicited ARP reply installed neighbor without pending query".into(),
+                );
             }
 
             let queued = tbl
@@ -7190,9 +7192,7 @@ fn cmd_sta01(case_id: &str) -> Result<(), String> {
             // Still must refuse Sync ack until covering atomic commitment slot is published!
             let withheld_before_slot =
                 ws.acknowledge_sync(s2) == Err(WitnessError::PrefixNotStable);
-            let committed = ws
-                .publish_commit_slot(true)
-                .map_err(|e| format!("{e:?}"))?;
+            let committed = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
             let acked_after_both = committed == s2 && ws.acknowledge_sync(s2).is_ok();
             ws.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(withheld_before_prefix && withheld_before_slot && acked_after_both) {
@@ -7267,8 +7267,8 @@ fn cmd_sta01(case_id: &str) -> Result<(), String> {
             let _ = ws
                 .rotate_checkpoint(s1, true)
                 .map_err(|e| format!("{e:?}"))?;
-            let reclaim_blocked_unpinned =
-                ws.reclaim_segment(1) == Err(WitnessError::UnresolvedIntentPinned { intent_id: 777 });
+            let reclaim_blocked_unpinned = ws.reclaim_segment(1)
+                == Err(WitnessError::UnresolvedIntentPinned { intent_id: 777 });
             let (intents, cnt) = ws.recover_unresolved_intents();
             let intent_recovered = cnt == 1 && intents[0] == 777;
             // Now publish complete checkpoint covering s1 -> segment 1 can be reclaimed safely while intent stays recoverable!
@@ -7393,7 +7393,9 @@ fn cmd_sta01(case_id: &str) -> Result<(), String> {
                 || rep2.recovered_seq != 41
                 || rep2.rolled_forward_count != 0
             {
-                return Err(format!("fos-1zpm recovery mismatch: rep1={rep1:?} rep2={rep2:?}"));
+                return Err(format!(
+                    "fos-1zpm recovery mismatch: rep1={rep1:?} rep2={rep2:?}"
+                ));
             }
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-1zpm\",\"case\":\"{case_id}\",\"recovered_seq\":41,\"rolled_forward_once\":1,\"second_recovery_delta\":0}}"
@@ -7413,22 +7415,77 @@ fn cmd_rtm07(case_id: &str) -> Result<(), String> {
         "fos-k82z-reject-cycle-and-start-bootstrap-graph-in-order" => {
             // 1. Bootstrap graph with a reverse edge creating a cycle (1 -> 2 -> 3 -> 1)!
             let mut cyc = InitSupervisor::new(0x0F, 1337, Some(4), 16, 8);
-            let m1 = ServiceManifest::new(1, b"devd", 0x01, &[3], &[], RestartPolicy::Permanent, 3, 1000, 10, 100, true, true)
+            let m1 = ServiceManifest::new(
+                1,
+                b"devd",
+                0x01,
+                &[3],
+                &[],
+                RestartPolicy::Permanent,
+                3,
+                1000,
+                10,
+                100,
+                true,
+                true,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let m2 = ServiceManifest::new(
+                2,
+                b"blockd",
+                0x02,
+                &[1],
+                &[],
+                RestartPolicy::Permanent,
+                3,
+                1000,
+                10,
+                100,
+                true,
+                true,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let m3 = ServiceManifest::new(
+                3,
+                b"journal",
+                0x04,
+                &[2],
+                &[],
+                RestartPolicy::Permanent,
+                3,
+                1000,
+                10,
+                100,
+                true,
+                true,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            cyc.register_manifest(m1, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let m2 = ServiceManifest::new(2, b"blockd", 0x02, &[1], &[], RestartPolicy::Permanent, 3, 1000, 10, 100, true, true)
+            cyc.register_manifest(m2, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let m3 = ServiceManifest::new(3, b"journal", 0x04, &[2], &[], RestartPolicy::Permanent, 3, 1000, 10, 100, true, true)
+            cyc.register_manifest(m3, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            cyc.register_manifest(m1, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            cyc.register_manifest(m2, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            cyc.register_manifest(m3, &mut alloc).map_err(|e| format!("{e:?}"))?;
             let cycle_rejected = cyc.validate_and_plan_boot_order(&mut alloc)
                 == Err(InitError::DependencyCycleDetected);
             let started_on_cycle = cyc.started_service_count();
 
             // 2. Ambient authority escalation outside init root_rights_mask (0x0F) MUST fail!
-            let bad = ServiceManifest::new(9, b"rogue", 0xFF, &[], &[], RestartPolicy::Permanent, 1, 100, 10, 50, false, false)
-                .map_err(|e| format!("{e:?}"))?;
+            let bad = ServiceManifest::new(
+                9,
+                b"rogue",
+                0xFF,
+                &[],
+                &[],
+                RestartPolicy::Permanent,
+                1,
+                100,
+                10,
+                50,
+                false,
+                false,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let ambient_escalation_refused = cyc.register_manifest(bad, &mut alloc)
                 == Err(InitError::AmbientAuthorityEscalation { service_id: 9 });
 
@@ -7443,29 +7500,57 @@ fn cmd_rtm07(case_id: &str) -> Result<(), String> {
                 (6, b"ffsd", 0x20, &[2, 5]),
             ];
             for &(sid, tag, rights, reqs) in specs {
-                let m = ServiceManifest::new(sid, tag, rights, reqs, &[], RestartPolicy::Permanent, 3, 1000, 10, 100, true, true)
+                let m = ServiceManifest::new(
+                    sid,
+                    tag,
+                    rights,
+                    reqs,
+                    &[],
+                    RestartPolicy::Permanent,
+                    3,
+                    1000,
+                    10,
+                    100,
+                    true,
+                    true,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                sup.register_manifest(m, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
-                sup.register_manifest(m, &mut alloc).map_err(|e| format!("{e:?}"))?;
             }
             let planned = sup
                 .validate_and_plan_boot_order(&mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let early_order_valid = planned == 6 && sup.topo_order() == [1, 2, 3, 4, 5, 6];
             // Starting blockd before devd is Ready MUST fail!
-            if sup.start_service(2, 10, &mut alloc) != Err(InitError::DependenciesNotReady { service_id: 2 }) {
+            if sup.start_service(2, 10, &mut alloc)
+                != Err(InitError::DependenciesNotReady { service_id: 2 })
+            {
                 return Err("blockd started before dependency devd was Ready".into());
             }
             let mut tick = 10u64;
             for &sid in &[1u64, 2, 3, 4, 5, 6] {
-                let _ = sup.start_service(sid, tick, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                let _ = sup
+                    .start_service(sid, tick, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
                 tick += 5;
-                sup.signal_ready(sid, tick, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                sup.signal_ready(sid, tick, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
                 tick += 5;
             }
-            let handles_attenuated = sup.service_slot(2).is_some_and(|s| s.granted_rights_mask == 0x02)
-                && sup.service_slot(6).is_some_and(|s| s.granted_rights_mask == 0x20);
+            let handles_attenuated = sup
+                .service_slot(2)
+                .is_some_and(|s| s.granted_rights_mask == 0x02)
+                && sup
+                    .service_slot(6)
+                    .is_some_and(|s| s.granted_rights_mask == 0x20);
             sup.verify_invariants().map_err(|e| format!("{e:?}"))?;
-            if !(cycle_rejected && started_on_cycle == 0 && ambient_escalation_refused && early_order_valid && handles_attenuated) {
+            if !(cycle_rejected
+                && started_on_cycle == 0
+                && ambient_escalation_refused
+                && early_order_valid
+                && handles_attenuated)
+            {
                 return Err("fos-k82z startup graph or attenuation check failed".into());
             }
             println!(
@@ -7481,23 +7566,45 @@ fn cmd_rtm07(case_id: &str) -> Result<(), String> {
                 (2u64, &b"blockd"[..], 0x02u64, &[1u64][..]),
                 (4u64, &b"witnessd"[..], 0x08u64, &[2u64][..]),
             ] {
-                let m = ServiceManifest::new(sid, tag, rights, reqs, &[], RestartPolicy::Permanent, 3, 10_000, 20, 200, true, true)
+                let m = ServiceManifest::new(
+                    sid,
+                    tag,
+                    rights,
+                    reqs,
+                    &[],
+                    RestartPolicy::Permanent,
+                    3,
+                    10_000,
+                    20,
+                    200,
+                    true,
+                    true,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                sup.register_manifest(m, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
-                sup.register_manifest(m, &mut alloc).map_err(|e| format!("{e:?}"))?;
             }
-            let _ = sup.validate_and_plan_boot_order(&mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = sup
+                .validate_and_plan_boot_order(&mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             for &sid in &[1u64, 2, 4] {
-                let _ = sup.start_service(sid, 10, &mut alloc).map_err(|e| format!("{e:?}"))?;
-                sup.signal_ready(sid, 15, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                let _ = sup
+                    .start_service(sid, 10, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                sup.signal_ready(sid, 15, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
             }
             // Stop witnessd, then saturate ALL remaining ordinary audit slots!
-            sup.stop_service(4, 20, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            sup.stop_service(4, 20, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             while sup.emit_ordinary_audit(25, 99, &mut alloc).is_ok() {}
             let ordinary_full_refused =
                 sup.emit_ordinary_audit(26, 99, &mut alloc) == Err(InitError::OrdinaryAuditFull);
 
             // Fault blockd while witnessd is stopped and ordinary slots are 100% FULL!
-            let old_reg = sup.fault_service(2, 30, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let old_reg = sup
+                .fault_service(2, 30, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             // Overlapping restart BEFORE predecessor region closes MUST fail!
             let overlap_refused = sup.spawn_replacement(2, 100, &mut alloc)
                 == Err(InitError::PredecessorRegionNotClosed {
@@ -7563,14 +7670,24 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
                     last_lba: 21,
                 },
             ];
-            let gpt_raw = build_gpt_fixture(32, &parts, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let parsed = parse_gpt_slice(gpt_raw.as_slice(), 32, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let gpt_raw =
+                build_gpt_fixture(32, &parts, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let parsed = parse_gpt_slice(gpt_raw.as_slice(), 32, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let gpt_parsed = parsed.len() == 2 && parsed.as_slice()[0].block_count() == 10;
 
-            let mut dev = BlockDeviceRuntime::try_new(1, 1, 32, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut dev = BlockDeviceRuntime::try_new(1, 1, 32, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let p0 = parsed.as_slice()[0];
             let old_cap = dev
-                .mint_or_replace_volume(0, p0.first_lba, p0.block_count(), VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(1), &mut alloc)
+                .mint_or_replace_volume(
+                    0,
+                    p0.first_lba,
+                    p0.block_count(),
+                    VOL_RIGHT_READ | VOL_RIGHT_WRITE,
+                    Some(1),
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             // Overlapping whole-device second writer MUST be refused!
             let second_writer_refused = dev.mint_or_replace_volume(
@@ -7583,7 +7700,14 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
             ) == Err(BlockError::ExclusiveWriterConflict);
             // Reuse slot 0 for a SMALLER volume (4 blocks) -> retires old_cap.volume_gen!
             let new_cap = dev
-                .mint_or_replace_volume(0, p0.first_lba, 4, VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(3), &mut alloc)
+                .mint_or_replace_volume(
+                    0,
+                    p0.first_lba,
+                    4,
+                    VOL_RIGHT_READ | VOL_RIGHT_WRITE,
+                    Some(3),
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let mut dst = [0xAAu8; SIM_BLOCK_BYTES];
             let c_old = dev
@@ -7638,8 +7762,10 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-bvm7-two-block-read-at-last-lba-out-of-range-untouched" => {
-            let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            dev.register_region_budget(7, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            dev.register_region_budget(7, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let vol = dev
                 .mint_or_replace_volume(0, 2, 4, VOL_RIGHT_READ, None, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -7687,12 +7813,46 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             // Priority sort: Cleanup < Deadline < Normal!
             let mut batch = [
-                BlockSqe { op: BlockOp::Read, flags: 0, priority: IoPriority::Normal, volume_slot: 0, volume_gen: 1, lba: 0, blocks: 1, region_id: 1, trace_id: 1, user_data: 3 },
-                BlockSqe { op: BlockOp::Read, flags: 0, priority: IoPriority::Cleanup, volume_slot: 0, volume_gen: 1, lba: 0, blocks: 1, region_id: 1, trace_id: 2, user_data: 1 },
-                BlockSqe { op: BlockOp::Read, flags: 0, priority: IoPriority::Deadline, volume_slot: 0, volume_gen: 1, lba: 0, blocks: 1, region_id: 1, trace_id: 3, user_data: 2 },
+                BlockSqe {
+                    op: BlockOp::Read,
+                    flags: 0,
+                    priority: IoPriority::Normal,
+                    volume_slot: 0,
+                    volume_gen: 1,
+                    lba: 0,
+                    blocks: 1,
+                    region_id: 1,
+                    trace_id: 1,
+                    user_data: 3,
+                },
+                BlockSqe {
+                    op: BlockOp::Read,
+                    flags: 0,
+                    priority: IoPriority::Cleanup,
+                    volume_slot: 0,
+                    volume_gen: 1,
+                    lba: 0,
+                    blocks: 1,
+                    region_id: 1,
+                    trace_id: 2,
+                    user_data: 1,
+                },
+                BlockSqe {
+                    op: BlockOp::Read,
+                    flags: 0,
+                    priority: IoPriority::Deadline,
+                    volume_slot: 0,
+                    volume_gen: 1,
+                    lba: 0,
+                    blocks: 1,
+                    region_id: 1,
+                    trace_id: 3,
+                    user_data: 2,
+                },
             ];
             BlockDeviceRuntime::sort_dispatch_batch(&mut batch);
-            let priority_order_valid = batch[0].user_data == 1 && batch[1].user_data == 2 && batch[2].user_data == 3;
+            let priority_order_valid =
+                batch[0].user_data == 1 && batch[1].user_data == 2 && batch[2].user_data == 3;
             if !(c_oor.status == BlockStatus::OutOfRange
                 && c_oor.user_data == 0xBEEF_4242
                 && dest == sentinel
@@ -7707,9 +7867,17 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-gla2-delayed-shard-persistence-holds-volume-flush" => {
-            let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let vol = dev
-                .mint_or_replace_volume(0, 2, 8, VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH, Some(1), &mut alloc)
+                .mint_or_replace_volume(
+                    0,
+                    2,
+                    8,
+                    VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH,
+                    Some(1),
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let (tid_opt, w_cqe) = dev
                 .submit_write_block(
@@ -7727,7 +7895,7 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
                         user_data: 0xAA11_0001,
                     },
                     [0x77u8; SIM_BLOCK_BYTES],
-                    true,  // delay persistence!
+                    true, // delay persistence!
                     false,
                     &mut alloc,
                 )
@@ -7760,8 +7928,8 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let flush_cqe = dev.completions().last().copied();
             let flush_released_after_persist = released == 1;
-            let flush_user_data_matched =
-                flush_cqe.is_some_and(|c| c.status == BlockStatus::Ok && c.user_data == 0xBB22_0002);
+            let flush_user_data_matched = flush_cqe
+                .is_some_and(|c| c.status == BlockStatus::Ok && c.user_data == 0xBB22_0002);
             dev.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(write_user_data_matched
                 && flush_held_before_persist
@@ -7776,9 +7944,17 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-r8vi-driver-loss-fences-writer-until-transfer-retired" => {
-            let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let vol = dev
-                .mint_or_replace_volume(0, 2, 8, VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(1), &mut alloc)
+                .mint_or_replace_volume(
+                    0,
+                    2,
+                    8,
+                    VOL_RIGHT_READ | VOL_RIGHT_WRITE,
+                    Some(1),
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let (tid_opt, _) = dev
                 .submit_write_block(
@@ -7825,18 +8001,28 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
-            let submissions_fenced = fenced_cqe.is_some_and(|c| c.status == BlockStatus::DeviceGone);
+            let submissions_fenced =
+                fenced_cqe.is_some_and(|c| c.status == BlockStatus::DeviceGone);
             let successor_refused_while_unretired =
                 dev.admit_successor_driver() == Err(BlockError::OutstandingTransferNotRetired);
             // Prove hardware retirement -> successor driver admitted cleanly!
-            dev.resolve_fenced_transfer(tid, true).map_err(|e| format!("{e:?}"))?;
+            dev.resolve_fenced_transfer(tid, true)
+                .map_err(|e| format!("{e:?}"))?;
             let next_gen = dev.admit_successor_driver().map_err(|e| format!("{e:?}"))?;
             let successor_admitted_after_retire = next_gen == 2;
 
             // Separate device testing UNCERTAIN retirement -> quarantines affected volume & blocks successor!
-            let mut qdev = BlockDeviceRuntime::try_new(1, 2, 16, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut qdev = BlockDeviceRuntime::try_new(1, 2, 16, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let qvol = qdev
-                .mint_or_replace_volume(0, 2, 8, VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(1), &mut alloc)
+                .mint_or_replace_volume(
+                    0,
+                    2,
+                    8,
+                    VOL_RIGHT_READ | VOL_RIGHT_WRITE,
+                    Some(1),
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let (qtid_opt, _) = qdev
                 .submit_write_block(
@@ -7860,7 +8046,8 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let _ = qdev.inject_driver_loss().map_err(|e| format!("{e:?}"))?;
-            let uncertain_retirement_quarantined = qdev.resolve_fenced_transfer(qtid_opt.unwrap(), false)
+            let uncertain_retirement_quarantined = qdev
+                .resolve_fenced_transfer(qtid_opt.unwrap(), false)
                 == Err(BlockError::DriverFencedOrQuarantined)
                 && qdev.admit_successor_driver() == Err(BlockError::DriverFencedOrQuarantined);
             if !(submissions_fenced
@@ -7890,13 +8077,29 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
         "fos-kbxa-raw-trap-enosys-and-gap-record" => {
             let mut rt = GraftTier0Runtime::new();
             let p_x86 = rt
-                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::X86_64,
+                    ProcessPersona::PureLinux,
+                    1,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let p_arm = rt
-                .spawn_process(0, TargetIsa::Aarch64, ProcessPersona::PureLinux, 2, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::Aarch64,
+                    ProcessPersona::PureLinux,
+                    2,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
-            let r_x86 = rt.dispatch_raw_trap(p_x86, 9999, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let r_arm = rt.dispatch_raw_trap(p_arm, 8888, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let r_x86 = rt
+                .dispatch_raw_trap(p_x86, 9999, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let r_arm = rt
+                .dispatch_raw_trap(p_arm, 8888, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let gaps = rt.gap_records();
             let ok = r_x86 == -ENOSYS
                 && r_arm == -ENOSYS
@@ -7917,17 +8120,33 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
         "fos-6nzp-leader-exit-surviving-child-and-pipe-lifetime" => {
             let mut rt = GraftTier0Runtime::new();
             let leader = rt
-                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::X86_64,
+                    ProcessPersona::PureLinux,
+                    1,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
-            let (r_fd, w_fd) = rt.sys_pipe2(leader, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let child = rt.sys_fork(leader, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let _ = rt.pipe_write(leader, w_fd, b"SURVIVE").map_err(|e| format!("{e:?}"))?;
+            let (r_fd, w_fd) = rt
+                .sys_pipe2(leader, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let child = rt
+                .sys_fork(leader, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = rt
+                .pipe_write(leader, w_fd, b"SURVIVE")
+                .map_err(|e| format!("{e:?}"))?;
             let surviving = rt.sys_exit(leader, 0).map_err(|e| format!("{e:?}"))?;
             // Child still holds pipe open -> reads data cleanly, then closes write end -> clean EOF!
             let mut buf = [0u8; 16];
-            let n = rt.pipe_read(child, r_fd, &mut buf).map_err(|e| format!("{e:?}"))?;
+            let n = rt
+                .pipe_read(child, r_fd, &mut buf)
+                .map_err(|e| format!("{e:?}"))?;
             rt.sys_close(child, w_fd).map_err(|e| format!("{e:?}"))?;
-            let eof = rt.pipe_read(child, r_fd, &mut buf).map_err(|e| format!("{e:?}"))?;
+            let eof = rt
+                .pipe_read(child, r_fd, &mut buf)
+                .map_err(|e| format!("{e:?}"))?;
             rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(surviving == 1 && n == 7 && &buf[..7] == b"SURVIVE" && eof == 0) {
                 return Err("fos-6nzp launch leader exit / pipe lifetime failed".into());
@@ -7940,18 +8159,33 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
         "fos-8sgz-fd-reuse-prevents-stale-watch-readiness" => {
             let mut rt = GraftTier0Runtime::new();
             let pid = rt
-                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::X86_64,
+                    ProcessPersona::PureLinux,
+                    1,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
-            let ep = rt.open_epoll(pid, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let (r1, w1) = rt.sys_pipe2(pid, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            rt.epoll_add(pid, ep, r1, POLLIN, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let ep = rt
+                .open_epoll(pid, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (r1, w1) = rt
+                .sys_pipe2(pid, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.epoll_add(pid, ep, r1, POLLIN, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             // Close r1, then open a brand-new pipe reusing exact fd number `r1`!
             rt.sys_close(pid, r1).map_err(|e| format!("{e:?}"))?;
-            let (r2, _w2) = rt.sys_pipe2(pid, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let (r2, _w2) = rt
+                .sys_pipe2(pid, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let fd_reused_exact = r2 == r1;
             // Write to OLD w1 (or close old w1) -> epoll MUST report ZERO events on reused fd r2!
             let _ = rt.pipe_write(pid, w1, b"OLD_DATA");
-            let ready = rt.epoll_wait(pid, ep, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let ready = rt
+                .epoll_wait(pid, ep, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let stale_readiness_blocked = ready.is_empty();
             if !(fd_reused_exact && stale_readiness_blocked) {
                 return Err("fos-8sgz FD reuse leaked stale readiness".into());
@@ -7964,15 +8198,26 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
         "fos-onbj-private-anon-madv-dontneed-zero-refault" => {
             let mut rt = GraftTier0Runtime::new();
             let pid = rt
-                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::X86_64,
+                    ProcessPersona::PureLinux,
+                    1,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             rt.write_anon_page(pid, 0x1000, [0xAA; ANON_PAGE_BYTES], &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             rt.write_anon_page(pid, 0x2000, [0xBB; ANON_PAGE_BYTES], &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            rt.madvise_dontneed(pid, 0x1000).map_err(|e| format!("{e:?}"))?;
-            let a = rt.read_anon_page(pid, 0x1000).map_err(|e| format!("{e:?}"))?;
-            let b = rt.read_anon_page(pid, 0x2000).map_err(|e| format!("{e:?}"))?;
+            rt.madvise_dontneed(pid, 0x1000)
+                .map_err(|e| format!("{e:?}"))?;
+            let a = rt
+                .read_anon_page(pid, 0x1000)
+                .map_err(|e| format!("{e:?}"))?;
+            let b = rt
+                .read_anon_page(pid, 0x2000)
+                .map_err(|e| format!("{e:?}"))?;
             if !(a == [0u8; ANON_PAGE_BYTES] && b == [0xBB; ANON_PAGE_BYTES]) {
                 return Err("fos-onbj MADV_DONTNEED discard or neighbor check failed".into());
             }
@@ -7984,20 +8229,40 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
         "fos-tak1-fork-exec-wait4-pipeline-reaped-once" => {
             let mut rt = GraftTier0Runtime::new();
             let shell = rt
-                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 10, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::X86_64,
+                    ProcessPersona::PureLinux,
+                    10,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
-            let (r_fd, w_fd) = rt.sys_pipe2(shell, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let s1 = rt.sys_fork(shell, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let s2 = rt.sys_fork(shell, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let (r_fd, w_fd) = rt
+                .sys_pipe2(shell, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s1 = rt
+                .sys_fork(shell, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s2 = rt
+                .sys_fork(shell, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             rt.sys_exec(s1, 101).map_err(|e| format!("{e:?}"))?;
             rt.sys_exec(s2, 102).map_err(|e| format!("{e:?}"))?;
-            let _ = rt.pipe_write(s1, w_fd, b"PIPE_OK").map_err(|e| format!("{e:?}"))?;
+            let _ = rt
+                .pipe_write(s1, w_fd, b"PIPE_OK")
+                .map_err(|e| format!("{e:?}"))?;
             let _ = rt.sys_exit(s1, 11).map_err(|e| format!("{e:?}"))?;
             let mut buf = [0u8; 16];
-            let n = rt.pipe_read(s2, r_fd, &mut buf).map_err(|e| format!("{e:?}"))?;
+            let n = rt
+                .pipe_read(s2, r_fd, &mut buf)
+                .map_err(|e| format!("{e:?}"))?;
             let _ = rt.sys_exit(s2, 22).map_err(|e| format!("{e:?}"))?;
-            let w1 = rt.sys_wait4(shell, s1 as i64).map_err(|e| format!("{e:?}"))?;
-            let w2 = rt.sys_wait4(shell, s2 as i64).map_err(|e| format!("{e:?}"))?;
+            let w1 = rt
+                .sys_wait4(shell, s1 as i64)
+                .map_err(|e| format!("{e:?}"))?;
+            let w2 = rt
+                .sys_wait4(shell, s2 as i64)
+                .map_err(|e| format!("{e:?}"))?;
             let w3 = rt.sys_wait4(shell, -1);
             if !(n == 7
                 && &buf[..7] == b"PIPE_OK"
@@ -8015,7 +8280,13 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
         "fos-m9w0-signal-interrupts-timed-wait-eintr-and-sigreturn" => {
             let mut rt = GraftTier0Runtime::new();
             let pid = rt
-                .spawn_process(0, TargetIsa::Aarch64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::Aarch64,
+                    ProcessPersona::PureLinux,
+                    1,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let orig = rt.process(pid).map_err(|e| format!("{e:?}"))?;
             let out = rt
@@ -8039,7 +8310,13 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
         "fos-pi9y-console-ioctls-and-hybrid-only-gateway" => {
             let mut rt = GraftTier0Runtime::new();
             let linux_p = rt
-                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::X86_64,
+                    ProcessPersona::PureLinux,
+                    1,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let hybrid_p = rt
                 .spawn_process(0, TargetIsa::X86_64, ProcessPersona::Hybrid, 2, &mut alloc)
@@ -8058,13 +8335,16 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
                 rt.sys_console_ioctl(linux_p, tty, IOCTL_TIOCGWINSZ),
                 Ok(ConsoleIoctlReply::Winsize(w)) if w.ws_row == 24 && w.ws_col == 80
             );
-            let non_tty_enotty =
-                rt.sys_console_ioctl(linux_p, reg_fd, IOCTL_TCGETS) == Err(GraftError::Errno(ENOTTY));
+            let non_tty_enotty = rt.sys_console_ioctl(linux_p, reg_fd, IOCTL_TCGETS)
+                == Err(GraftError::Errno(ENOTTY));
             // Identical sealed gateway address admits Hybrid ONLY and refuses PureLinux (-EPERM)!
-            let pure_linux_refused =
-                rt.enter_native_gateway(linux_p, SEALED_GATEWAY_ADDR) == Err(GraftError::Errno(EPERM));
-            let hybrid_admitted = rt.enter_native_gateway(hybrid_p, SEALED_GATEWAY_ADDR).is_ok();
-            if !(tcgets_ok && winsize_ok && non_tty_enotty && pure_linux_refused && hybrid_admitted) {
+            let pure_linux_refused = rt.enter_native_gateway(linux_p, SEALED_GATEWAY_ADDR)
+                == Err(GraftError::Errno(EPERM));
+            let hybrid_admitted = rt
+                .enter_native_gateway(hybrid_p, SEALED_GATEWAY_ADDR)
+                .is_ok();
+            if !(tcgets_ok && winsize_ok && non_tty_enotty && pure_linux_refused && hybrid_admitted)
+            {
                 return Err("fos-pi9y console ioctl or Hybrid gateway check failed".into());
             }
             println!(
@@ -8075,15 +8355,29 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
         "fos-0wt7-producer-exit-lock-matrix-and-nested-readiness" => {
             let mut rt = GraftTier0Runtime::new();
             let producer = rt
-                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::X86_64,
+                    ProcessPersona::PureLinux,
+                    1,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let consumer = rt
-                .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 2, &mut alloc)
+                .spawn_process(
+                    0,
+                    TargetIsa::X86_64,
+                    ProcessPersona::PureLinux,
+                    2,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let (f_fd, _) = rt
                 .open_regular_file(producer, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let f_dup = rt.dup_fd(producer, f_fd, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let f_dup = rt
+                .dup_fd(producer, f_fd, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let posix_lk = rt
                 .acquire_file_lock(producer, f_fd, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -8094,17 +8388,24 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
                 .pass_fd(producer, f_fd, consumer, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             // Close duplicate in producer -> POSIX lock drops immediately, OFD lock SURVIVES!
-            rt.sys_close(producer, f_dup).map_err(|e| format!("{e:?}"))?;
+            rt.sys_close(producer, f_dup)
+                .map_err(|e| format!("{e:?}"))?;
             let posix_dropped_on_dup_close = !rt.is_lock_active(posix_lk);
             let ofd_survived_dup_close = rt.is_lock_active(ofd_lk);
 
             // Nested epoll readiness (`inner_ep` watches pipe read-end, `outer_ep` watches `inner_ep`)!
-            let (r_fd, w_fd) = rt.sys_pipe2(producer, false, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let (r_fd, w_fd) = rt
+                .sys_pipe2(producer, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let c_rfd = rt
                 .pass_fd(producer, r_fd, consumer, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let inner_ep = rt.open_epoll(consumer, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let outer_ep = rt.open_epoll(consumer, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let inner_ep = rt
+                .open_epoll(consumer, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let outer_ep = rt
+                .open_epoll(consumer, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             rt.epoll_add(consumer, inner_ep, c_rfd, POLLIN | POLLHUP, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             rt.epoll_add(consumer, outer_ep, inner_ep, POLLIN, &mut alloc)
@@ -8204,7 +8505,8 @@ fn cmd_rtm01(case_id: &str) -> Result<(), String> {
             let probe = rt
                 .probe_first_tls_read(11, 1)
                 .map_err(|e| format!("{e:?}"))?;
-            let fork_new_control_gen_on_first_tls_read = probe.control_page_id != parent.control_page_id
+            let fork_new_control_gen_on_first_tls_read = probe.control_page_id
+                != parent.control_page_id
                 && probe.control_gen > parent.control_gen
                 && probe.control_gen == forked.control_gen
                 && probe.tls_sentinel == forked.tls_sentinel;
@@ -8212,17 +8514,21 @@ fn cmd_rtm01(case_id: &str) -> Result<(), String> {
             let vf = rt
                 .vfork_hybrid(10, 1, 12, 1, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let vfork_gateway_fenced_before_exec =
-                rt.attempt_native_gateway(12, 1, vf.control_gen)
-                    == Err(HybridError::VforkGatewayFencedBeforeExec)
-                    && rt.worker(10, 1).map_err(|e| format!("{e:?}"))?.suspended_for_vfork;
+            let vfork_gateway_fenced_before_exec = rt.attempt_native_gateway(12, 1, vf.control_gen)
+                == Err(HybridError::VforkGatewayFencedBeforeExec)
+                && rt
+                    .worker(10, 1)
+                    .map_err(|e| format!("{e:?}"))?
+                    .suspended_for_vfork;
             let after_exec = rt
                 .exec_after_vfork(12, 1, ProcessPersona::Hybrid, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let vfork_post_exec_hybrid_allowed = after_exec.control_gen > vf.control_gen
                 && rt.attempt_native_gateway(12, 1, vf.control_gen)
                     == Err(HybridError::StaleControlGeneration)
-                && rt.attempt_native_gateway(12, 1, after_exec.control_gen).is_ok();
+                && rt
+                    .attempt_native_gateway(12, 1, after_exec.control_gen)
+                    .is_ok();
             let vfork_parent_resumed = !rt
                 .worker(10, 1)
                 .map_err(|e| format!("{e:?}"))?
@@ -8265,7 +8571,8 @@ fn cmd_net02(case_id: &str) -> Result<(), String> {
     };
     match case_id {
         "fos-cx6p-keyed-flow-ownership-and-retired-gen-refusal" => {
-            let mut cl = NetdCluster::try_new(rss_key, 4, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut cl =
+                NetdCluster::try_new(rss_key, 4, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
             cl.set_steering_enabled(false);
             let o1_a = cl.assign_flow_owner(tuple_a);
             let o1_b = cl.assign_flow_owner(tuple_b);
@@ -8274,8 +8581,8 @@ fn cmd_net02(case_id: &str) -> Result<(), String> {
             let o2_b = cl.assign_flow_owner(tuple_b);
             let steering_parity_exact = o1_a == o2_a && o1_b == o2_b;
             let _new_gen = cl.stop_and_restart_shard(0).map_err(|e| format!("{e:?}"))?;
-            let retired_gen_refused =
-                cl.register_listener(0, 1, false, 8080, &mut alloc) == Err(NetdError::StaleControlGeneration);
+            let retired_gen_refused = cl.register_listener(0, 1, false, 8080, &mut alloc)
+                == Err(NetdError::StaleControlGeneration);
             if !(steering_parity_exact && retired_gen_refused) {
                 return Err("fos-cx6p flow ownership or retired control_gen failed".into());
             }
@@ -8285,15 +8592,25 @@ fn cmd_net02(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-737q-poll-to-interrupt-race-progress-and-single-delivery" => {
-            let mut cl = NetdCluster::try_new(rss_key, 2, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut cl =
+                NetdCluster::try_new(rss_key, 2, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
             // Final empty poll observes seq 0; completion arrives BEFORE arming!
             let (obs_seq, d0) = cl.poll_shard_rx(0).map_err(|e| format!("{e:?}"))?;
-            let new_seq = cl.inject_rx_completion(0, 77, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let arm1 = cl.arm_shard_interrupt(0, obs_seq).map_err(|e| format!("{e:?}"))?;
-            let recheck_triggered = arm1 == ArmOutcome::RecheckRequired { pending_seq: new_seq };
+            let new_seq = cl
+                .inject_rx_completion(0, 77, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let arm1 = cl
+                .arm_shard_interrupt(0, obs_seq)
+                .map_err(|e| format!("{e:?}"))?;
+            let recheck_triggered = arm1
+                == ArmOutcome::RecheckRequired {
+                    pending_seq: new_seq,
+                };
             let (obs2, d1) = cl.poll_shard_rx(0).map_err(|e| format!("{e:?}"))?;
             let (_, d2) = cl.poll_shard_rx(0).map_err(|e| format!("{e:?}"))?;
-            let arm2 = cl.arm_shard_interrupt(0, obs2).map_err(|e| format!("{e:?}"))?;
+            let arm2 = cl
+                .arm_shard_interrupt(0, obs2)
+                .map_err(|e| format!("{e:?}"))?;
             cl.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(d0 == 0 && recheck_triggered && d1 == 1 && d2 == 0 && arm2 == ArmOutcome::Armed) {
                 return Err("fos-737q sequenced poll/arm race check failed".into());
@@ -8305,16 +8622,34 @@ fn cmd_net02(case_id: &str) -> Result<(), String> {
         }
         "fos-f25y-snat-spillover-reply-and-icmp-routed-once" => {
             // Only 2 local ports per shard -> 3rd outbound allocation from shard 0 MUST spill to shard 1!
-            let mut cl = NetdCluster::try_new(rss_key, 2, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let _ = cl.allocate_snat_binding(0, tuple_a, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let _ = cl.allocate_snat_binding(0, tuple_b, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut cl =
+                NetdCluster::try_new(rss_key, 2, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let _ = cl
+                .allocate_snat_binding(0, tuple_a, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = cl
+                .allocate_snat_binding(0, tuple_b, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let spilled = cl
-                .allocate_snat_binding(0, FlowTuple { local_port: 12002, ..tuple_a }, &mut alloc)
+                .allocate_snat_binding(
+                    0,
+                    FlowTuple {
+                        local_port: 12002,
+                        ..tuple_a
+                    },
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let spilled_to_peer_shard = spilled.origin_shard == 0 && spilled.owner_shard == 1;
-            let r_owner = cl.route_snat_ingress(spilled.nat_port, false).map_err(|e| format!("{e:?}"))?;
-            let i_owner = cl.route_snat_ingress(spilled.nat_port, true).map_err(|e| format!("{e:?}"))?;
-            let b = cl.snat_binding(spilled.binding_id).ok_or("missing binding")?;
+            let r_owner = cl
+                .route_snat_ingress(spilled.nat_port, false)
+                .map_err(|e| format!("{e:?}"))?;
+            let i_owner = cl
+                .route_snat_ingress(spilled.nat_port, true)
+                .map_err(|e| format!("{e:?}"))?;
+            let b = cl
+                .snat_binding(spilled.binding_id)
+                .ok_or("missing binding")?;
             if !(spilled_to_peer_shard
                 && r_owner == 1
                 && i_owner == 1
@@ -8329,21 +8664,39 @@ fn cmd_net02(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-4zuy-isolated-shard-restart-preserves-healthy-shard" => {
-            let mut cl = NetdCluster::try_new(rss_key, 2, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let l_tcp = cl.register_listener(0, 1, false, 80, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let l_udp = cl.register_listener(0, 1, true, 5353, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let s0 = cl.open_stream(0, 1, tuple_a, 100, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let s1 = cl.open_stream(1, 1, tuple_b, 100, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            cl.append_stream_bytes(s0, b"PART1").map_err(|e| format!("{e:?}"))?;
-            cl.append_stream_bytes(s1, b"HEALTHY-").map_err(|e| format!("{e:?}"))?;
+            let mut cl =
+                NetdCluster::try_new(rss_key, 2, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let l_tcp = cl
+                .register_listener(0, 1, false, 80, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let l_udp = cl
+                .register_listener(0, 1, true, 5353, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s0 = cl
+                .open_stream(0, 1, tuple_a, 100, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s1 = cl
+                .open_stream(1, 1, tuple_b, 100, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            cl.append_stream_bytes(s0, b"PART1")
+                .map_err(|e| format!("{e:?}"))?;
+            cl.append_stream_bytes(s1, b"HEALTHY-")
+                .map_err(|e| format!("{e:?}"))?;
             // Restart ONLY shard 0 mid-transfer!
             let new_g = cl.stop_and_restart_shard(0).map_err(|e| format!("{e:?}"))?;
-            let restarted_stream_reset = cl.append_stream_bytes(s0, b"FAIL") == Err(NetdError::StreamReset);
-            cl.append_stream_bytes(s1, b"EXACT!").map_err(|e| format!("{e:?}"))?;
+            let restarted_stream_reset =
+                cl.append_stream_bytes(s0, b"FAIL") == Err(NetdError::StreamReset);
+            cl.append_stream_bytes(s1, b"EXACT!")
+                .map_err(|e| format!("{e:?}"))?;
             let st1 = cl.stream(s1).ok_or("missing s1")?;
-            let healthy_shard_byte_exact = !st1.reset && &st1.bytes[..st1.bytes_len] == b"HEALTHY-EXACT!";
-            let listeners_recreated = cl.listener(l_tcp).is_some_and(|l| l.active_gen == new_g && l.recreate_count == 1)
-                && cl.listener(l_udp).is_some_and(|l| l.active_gen == new_g && l.recreate_count == 1);
+            let healthy_shard_byte_exact =
+                !st1.reset && &st1.bytes[..st1.bytes_len] == b"HEALTHY-EXACT!";
+            let listeners_recreated = cl
+                .listener(l_tcp)
+                .is_some_and(|l| l.active_gen == new_g && l.recreate_count == 1)
+                && cl
+                    .listener(l_udp)
+                    .is_some_and(|l| l.active_gen == new_g && l.recreate_count == 1);
             if !(restarted_stream_reset && listeners_recreated && healthy_shard_byte_exact) {
                 return Err("fos-4zuy isolated shard restart check failed".into());
             }
@@ -8353,12 +8706,16 @@ fn cmd_net02(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-q4e0-time-wait-persists-across-restart-until-deadline" => {
-            let mut cl = NetdCluster::try_new(rss_key, 2, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            cl.enter_time_wait(tuple_a, 60_000, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut cl =
+                NetdCluster::try_new(rss_key, 2, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            cl.enter_time_wait(tuple_a, 60_000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let new_g = cl.stop_and_restart_shard(0).map_err(|e| format!("{e:?}"))?;
             let refused_before_deadline = cl.open_stream(0, new_g, tuple_a, 59_999, &mut alloc)
                 == Err(NetdError::TimeWaitExcluded { expires_ms: 60_000 });
-            let allowed_after_deadline = cl.open_stream(0, new_g, tuple_a, 60_000, &mut alloc).is_ok();
+            let allowed_after_deadline = cl
+                .open_stream(0, new_g, tuple_a, 60_000, &mut alloc)
+                .is_ok();
             if !(refused_before_deadline && allowed_after_deadline) {
                 return Err("fos-q4e0 TIME-WAIT restart persistence check failed".into());
             }
@@ -8381,19 +8738,34 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
         "fos-8g0g-unlisted-datagram-refused-zero-peer-packets" => {
             let mut rt = SocketRuntime::new();
             let mut obs = PeerObserver::new();
-            rt.register_region(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let allowed = SocketAddr { ip: [10, 0, 0, 2], port: 9000 };
-            let unlisted = SocketAddr { ip: [10, 0, 0, 99], port: 9000 };
-            let s = rt
-                .create_socket(1, SocketKind::Datagram, SOCK_RIGHT_SEND, &[allowed], &mut alloc)
+            rt.register_region(1, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let unlisted_refused = rt.send_datagram_to(s, unlisted, b"DROP_ME", &mut obs, &mut alloc)
+            let allowed = SocketAddr {
+                ip: [10, 0, 0, 2],
+                port: 9000,
+            };
+            let unlisted = SocketAddr {
+                ip: [10, 0, 0, 99],
+                port: 9000,
+            };
+            let s = rt
+                .create_socket(
+                    1,
+                    SocketKind::Datagram,
+                    SOCK_RIGHT_SEND,
+                    &[allowed],
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let unlisted_refused = rt
+                .send_datagram_to(s, unlisted, b"DROP_ME", &mut obs, &mut alloc)
                 == Err(SocketError::DestinationNotAuthorized);
             let peer_packets_before_allow = obs.packets().len();
             let sent = rt
                 .send_datagram_to(s, allowed, b"ALLOW_OK", &mut obs, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let listed_delivered = sent == 8 && obs.packets().len() == 1 && obs.packets()[0].dst == allowed;
+            let listed_delivered =
+                sent == 8 && obs.packets().len() == 1 && obs.packets()[0].dst == allowed;
             if !(unlisted_refused && peer_packets_before_allow == 0 && listed_delivered) {
                 return Err("fos-8g0g unconnected datagram allowlist failed".into());
             }
@@ -8404,19 +8776,25 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
         }
         "fos-j6mu-region-close-retains-dma-pin-until-retirement" => {
             let mut rt = SocketRuntime::new();
-            rt.register_region(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            rt.register_region(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let s = rt
                 .create_socket(
                     1,
                     SocketKind::StreamNativePeer {
-                        remote: SocketAddr { ip: [10, 0, 0, 5], port: 443 },
+                        remote: SocketAddr {
+                            ip: [10, 0, 0, 5],
+                            port: 443,
+                        },
                     },
                     SOCK_RIGHT_SEND,
                     &[],
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
-            let dma = rt.begin_pinned_dma_send(s, 4096, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let dma = rt
+                .begin_pinned_dma_send(s, 4096, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let st1 = rt.close_region(1).map_err(|e| format!("{e:?}"))?;
             let r1 = rt.region(1).map_err(|e| format!("{e:?}"))?;
             let draining_while_pinned = st1 == RegionNetLifecycle::DrainingDmaPinned;
@@ -8439,21 +8817,31 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
         "fos-kvub-loopback-and-native-peer-partial-and-settled-charges" => {
             let mut rt = SocketRuntime::new();
             let mut obs = PeerObserver::new();
-            rt.register_region(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            rt.register_region(2, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let (sa, sb) = rt.create_loopback_pair(1, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            rt.register_region(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_region(2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let (sa, sb) = rt
+                .create_loopback_pair(1, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             // Send 40 bytes into 32-byte loopback queue -> partial count 32!
             let big = [0xABu8; 40];
-            let sent1 = rt.send_stream(sa, &big, &mut obs, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let sent1 = rt
+                .send_stream(sa, &big, &mut obs, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let mut rx_part = [0u8; 16];
-            let r1 = rt.recv_stream(sb, &mut rx_part).map_err(|e| format!("{e:?}"))?;
-            let sent2 = rt.send_stream(sa, &big[sent1..], &mut obs, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let r1 = rt
+                .recv_stream(sb, &mut rx_part)
+                .map_err(|e| format!("{e:?}"))?;
+            let sent2 = rt
+                .send_stream(sa, &big[sent1..], &mut obs, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let mut rx_rest = [0u8; 32];
-            let r2 = rt.recv_stream(sb, &mut rx_rest).map_err(|e| format!("{e:?}"))?;
-            let loopback_exact = r1 == 16
-                && r2 == 24
-                && rx_part == [0xAB; 16]
-                && rx_rest[..24] == [0xAB; 24];
+            let r2 = rt
+                .recv_stream(sb, &mut rx_rest)
+                .map_err(|e| format!("{e:?}"))?;
+            let loopback_exact =
+                r1 == 16 && r2 == 24 && rx_part == [0xAB; 16] && rx_rest[..24] == [0xAB; 24];
             let partial_count_observed = sent1 == 32 && sent2 == 8;
 
             // Native peer socket exchange!
@@ -8461,17 +8849,26 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
                 .create_socket(
                     1,
                     SocketKind::StreamNativePeer {
-                        remote: SocketAddr { ip: [10, 0, 0, 9], port: 8080 },
+                        remote: SocketAddr {
+                            ip: [10, 0, 0, 9],
+                            port: 8080,
+                        },
                     },
                     SOCK_RIGHT_SEND | SOCK_RIGHT_RECV,
                     &[],
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
-            let ntx = rt.send_stream(sn, b"NATIVE_TX", &mut obs, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let _ = rt.deliver_native_rx(sn, b"NATIVE_RX").map_err(|e| format!("{e:?}"))?;
+            let ntx = rt
+                .send_stream(sn, b"NATIVE_TX", &mut obs, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = rt
+                .deliver_native_rx(sn, b"NATIVE_RX")
+                .map_err(|e| format!("{e:?}"))?;
             let mut nbuf = [0u8; 16];
-            let nrx = rt.recv_stream(sn, &mut nbuf).map_err(|e| format!("{e:?}"))?;
+            let nrx = rt
+                .recv_stream(sn, &mut nbuf)
+                .map_err(|e| format!("{e:?}"))?;
             let native_peer_exact = ntx == 9
                 && nrx == 9
                 && &nbuf[..9] == b"NATIVE_RX"
@@ -8492,12 +8889,16 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
         }
         "fos-ztb4-cancel-vs-arrival-single-terminal-no-dangling-waiter" => {
             let mut rt = SocketRuntime::new();
-            rt.register_region(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            rt.register_region(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let s = rt
                 .create_socket(
                     1,
                     SocketKind::StreamNativePeer {
-                        remote: SocketAddr { ip: [10, 0, 0, 9], port: 7000 },
+                        remote: SocketAddr {
+                            ip: [10, 0, 0, 9],
+                            port: 7000,
+                        },
                     },
                     SOCK_RIGHT_RECV,
                     &[],
@@ -8505,13 +8906,21 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
             // Ordering 1: data arrives BEFORE cancel -> cancel preserves AcceptedBytes(6)!
-            let w1 = rt.register_recv_waiter(s, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let _ = rt.deliver_native_rx(s, b"ARRIVE").map_err(|e| format!("{e:?}"))?;
+            let w1 = rt
+                .register_recv_waiter(s, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = rt
+                .deliver_native_rx(s, b"ARRIVE")
+                .map_err(|e| format!("{e:?}"))?;
             let t1 = rt.cancel_waiter(w1).map_err(|e| format!("{e:?}"))?;
             // Ordering 2: cancel BEFORE data arrives -> waiter resolves Cancelled, subsequent data does NOT overwrite it!
-            let w2 = rt.register_recv_waiter(s, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let w2 = rt
+                .register_recv_waiter(s, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let t2 = rt.cancel_waiter(w2).map_err(|e| format!("{e:?}"))?;
-            let _ = rt.deliver_native_rx(s, b"LATE").map_err(|e| format!("{e:?}"))?;
+            let _ = rt
+                .deliver_native_rx(s, b"LATE")
+                .map_err(|e| format!("{e:?}"))?;
             let t2_after = rt.waiter_terminal(w2).map_err(|e| format!("{e:?}"))?;
             let active = rt.active_waiter_count();
             if !(t1 == WaitTerminal::AcceptedBytes(6)
@@ -8531,7 +8940,9 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
 }
 
 fn cmd_sto04(case_id: &str) -> Result<(), String> {
-    use fos_nucleus_region::fs_proto::{FsProtoError, FsProtoMount, MutationKind, SlotState, StagingRef};
+    use fos_nucleus_region::fs_proto::{
+        FsProtoError, FsProtoMount, MutationKind, SlotState, StagingRef,
+    };
     let mut alloc = AllocBudget::unlimited();
     let mut m = FsProtoMount::try_new(1, 8, &mut alloc).map_err(|e| format!("{e:?}"))?;
     match case_id {
@@ -8560,7 +8971,8 @@ fn cmd_sto04(case_id: &str) -> Result<(), String> {
                 return Err("slot_gen did not advance on recycle".into());
             }
             // Deliver predecessor's Prepared(old_ref) -> MUST reject without settling req 200!
-            let stale_rejected = m.submit_prepared(old_ref) == Err(FsProtoError::StaleSlotGeneration);
+            let stale_rejected =
+                m.submit_prepared(old_ref) == Err(FsProtoError::StaleSlotGeneration);
             let active_unsettled = matches!(
                 m.slot(0).map(|s| s.state),
                 Some(SlotState::Pending {
@@ -8622,7 +9034,8 @@ fn cmd_sto04(case_id: &str) -> Result<(), String> {
             // Also submitting a tampered StagingRef or committing with mismatched invalidation digest MUST fail!
             let mut tampered = sref;
             tampered.invalidation_digest = 0x9999;
-            let tampered_submit = m.submit_prepared(tampered) == Err(FsProtoError::FrozenDeltaMutated);
+            let tampered_submit =
+                m.submit_prepared(tampered) == Err(FsProtoError::FrozenDeltaMutated);
             let tampered_commit = m.commit_cas(0, g1, 300, 0x9999, &mut alloc)
                 == Err(FsProtoError::FrozenDeltaMutated);
             let notifs = m.notifications().len();
@@ -8766,8 +9179,8 @@ fn cmd_sto04(case_id: &str) -> Result<(), String> {
                 .deliver_shard_verdict(1, lsn2, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let gap_held_apply = applied_after_ooo == 0 && m.applied_lookup(0x5002).is_none();
-            let gap_blocked_sync = m.sync_through(lsn2) == Err(FsProtoError::GapBlocksSync)
-                && m.durable_lsn() == 0;
+            let gap_blocked_sync =
+                m.sync_through(lsn2) == Err(FsProtoError::GapBlocksSync) && m.durable_lsn() == 0;
 
             // Now deliver n (lsn1 on shard 0) -> drains BOTH 1 and 2 contiguously, each exactly once!
             let applied_after_fill = m
@@ -8817,7 +9230,8 @@ fn cmd_sto04(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             // Apply is delayed (`applied_lsn == 0 < lsn == 1`): lookup miss at min_visible_lsn=1 MUST park
             // and install ZERO negative cache entries!
-            let parked = m.lookup_miss(0x6001, lsn, &mut alloc) == Err(FsProtoError::WaitVisibleLsn(lsn));
+            let parked =
+                m.lookup_miss(0x6001, lsn, &mut alloc) == Err(FsProtoError::WaitVisibleLsn(lsn));
             let neg_empty = m.negative_cache().is_empty();
             // Once create applies, lookup miss resolves the positive inode!
             m.deliver_shard_verdict(0, lsn, &mut alloc)
@@ -8839,7 +9253,9 @@ fn cmd_sto04(case_id: &str) -> Result<(), String> {
 }
 
 fn cmd_sto06(case_id: &str) -> Result<(), String> {
-    use fos_nucleus_region::memfs_pipe::{MemfsError, MemfsRuntime, MountBacking, PseudoDeviceKind};
+    use fos_nucleus_region::memfs_pipe::{
+        MemfsError, MemfsRuntime, MountBacking, PseudoDeviceKind,
+    };
     let mut alloc = AllocBudget::unlimited();
     let mut rt = MemfsRuntime::new();
     match case_id {
@@ -8847,15 +9263,17 @@ fn cmd_sto06(case_id: &str) -> Result<(), String> {
             rt.create_region(1, 128, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             // Pipe uses 64 bytes of region's 128-byte limit; anon file fills remaining 64 bytes!
-            let pipe = rt.create_pipe(1, 64, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let pipe = rt
+                .create_pipe(1, 64, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let file = rt
                 .create_anon_file(1, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             rt.write_mem_file(file, &[0xAB; 64], &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             // Any unfunded growth beyond 128 bytes MUST fail closed!
-            let file_over = rt.write_mem_file(file, &[1u8], &mut alloc)
-                == Err(MemfsError::BudgetExhausted);
+            let file_over =
+                rt.write_mem_file(file, &[1u8], &mut alloc) == Err(MemfsError::BudgetExhausted);
             let pipe_over = rt.create_pipe(1, 16, &mut alloc) == Err(MemfsError::BudgetExhausted);
             // Fill pipe to 64 bytes, refuse 65th byte, close producer, reader still drains all 64 bytes!
             rt.pipe_write(pipe, &[0xCD; 64])
@@ -8937,7 +9355,9 @@ fn cmd_sto06(case_id: &str) -> Result<(), String> {
 }
 
 fn cmd_drv01(case_id: &str) -> Result<(), String> {
-    use fos_nucleus_region::drv_framework::{DmaDir, DriverFramework, DriverSession, DrvError, SlotOwner};
+    use fos_nucleus_region::drv_framework::{
+        DmaDir, DriverFramework, DriverSession, DrvError, SlotOwner,
+    };
     let mut alloc = AllocBudget::unlimited();
     let mut fw = DriverFramework::new();
     match case_id {
@@ -8995,16 +9415,26 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
             // Protected MSI-X at offset 0x0000..0x1000, doorbell at offset 0x2000 (width 4) ->
             // On a 16 KiB (16384) granule, BOTH fall in page 0x0000..0x4000!
             let grant = fw
-                .issue_register_grant(1, 0xFE00_0000, 0x8000, 0x0000, 0x1000, 0x2000, 4, 16384, &mut alloc)
+                .issue_register_grant(
+                    1,
+                    0xFE00_0000,
+                    0x8000,
+                    0x0000,
+                    0x1000,
+                    0x2000,
+                    4,
+                    16384,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let direct_refused =
                 fw.request_direct_mmio_map(1) == Err(DrvError::SubpageProtectedAlias);
             fw.mediated_mmio_write(1, 0x2000, 4, 0x1234)
                 .map_err(|e| format!("{e:?}"))?;
-            let prot_trapped =
-                fw.mediated_mmio_write(1, 0x0000, 4, 0xDEAD) == Err(DrvError::ProtectedRegisterTrapped);
-            let bad_width =
-                fw.mediated_mmio_write(1, 0x2000, 8, 0x5678) == Err(DrvError::ProtectedRegisterTrapped);
+            let prot_trapped = fw.mediated_mmio_write(1, 0x0000, 4, 0xDEAD)
+                == Err(DrvError::ProtectedRegisterTrapped);
+            let bad_width = fw.mediated_mmio_write(1, 0x2000, 8, 0x5678)
+                == Err(DrvError::ProtectedRegisterTrapped);
             fw.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(!grant.direct_mmio_allowed && direct_refused && prot_trapped && bad_width) {
                 return Err("fos-xkel invariant mismatch".into());
@@ -9030,7 +9460,8 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
             let sent_a = *b"TX_SENT1";
             fw.cpu_write_slot(1, 1, sent_a)
                 .map_err(|e| format!("{e:?}"))?;
-            let stale_before_sync = fw.device_peek_main_ram(1).map_err(|e| format!("{e:?}"))? == [0u8; 8];
+            let stale_before_sync =
+                fw.device_peek_main_ram(1).map_err(|e| format!("{e:?}"))? == [0u8; 8];
             fw.sync_for_device(1, 1, DmaDir::ToDevice)
                 .map_err(|e| format!("{e:?}"))?;
             // Competing CPU write while Device owns slot MUST fail!
@@ -9047,8 +9478,7 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             fw.device_dma_transfer(1, 1, Some(sent_b))
                 .map_err(|e| format!("{e:?}"))?;
-            let cpu_read_blocked =
-                fw.cpu_read_slot(1, 1) == Err(DrvError::SlotOwnershipViolation);
+            let cpu_read_blocked = fw.cpu_read_slot(1, 1) == Err(DrvError::SlotOwnershipViolation);
             let cpu_saw = fw.sync_for_cpu(1, 1).map_err(|e| format!("{e:?}"))?;
             fw.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(shared_refused
@@ -9071,8 +9501,11 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
             let tg = fw.topology_gen();
             fw.admit_isolation_group(&[1], tg)
                 .map_err(|e| format!("{e:?}"))?;
-            fw.bind_irq(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let s1 = fw.deliver_irq_edge(1, false).map_err(|e| format!("{e:?}"))?;
+            fw.bind_irq(1, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let s1 = fw
+                .deliver_irq_edge(1, false)
+                .map_err(|e| format!("{e:?}"))?;
             let cur1 = fw.consume_irq_cursor(1).map_err(|e| format!("{e:?}"))?;
             // Inject a new edge AFTER driver consumed cur1 and BEFORE interrupt_arm(cur1)!
             let s2 = fw.deliver_irq_edge(1, true).map_err(|e| format!("{e:?}"))?;
@@ -9083,7 +9516,9 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
             fw.interrupt_arm(1, cur2).map_err(|e| format!("{e:?}"))?;
             let unmasked = fw.irq(1).is_some_and(|i| !i.masked);
             // Negative control: unconditional arm mutant strands an unread edge!
-            let _ = fw.deliver_irq_edge(1, false).map_err(|e| format!("{e:?}"))?;
+            let _ = fw
+                .deliver_irq_edge(1, false)
+                .map_err(|e| format!("{e:?}"))?;
             let missed = fw
                 .interrupt_arm_unconditional_mutant(1)
                 .map_err(|e| format!("{e:?}"))?;
@@ -9102,7 +9537,8 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
             let tg = fw.topology_gen();
             fw.admit_isolation_group(&[1], tg)
                 .map_err(|e| format!("{e:?}"))?;
-            fw.bind_irq(1, 1, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            fw.bind_irq(1, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             fw.alloc_dma_slot(10, 1, 0x200, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             fw.sync_for_device(10, 1, DmaDir::FromDevice)
@@ -9118,18 +9554,11 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
             );
             let untrusted_refused =
                 fw.untrusted_driver_reset_ack(1) == Err(DrvError::UntrustedResetAck);
-            let prem_reuse =
-                fw.release_quarantined_slot(10) == Err(DrvError::RetirementNotProven);
+            let prem_reuse = fw.release_quarantined_slot(10) == Err(DrvError::RetirementNotProven);
             // Delayed retirement: ATC invalidation not complete yet -> refuses restoring routing!
-            let partial_reset_refused = fw.trusted_reset_and_restore_routing(
-                1,
-                true,
-                true,
-                false,
-                true,
-                true,
-                &mut alloc,
-            ) == Err(DrvError::RetirementNotProven);
+            let partial_reset_refused = fw
+                .trusted_reset_and_restore_routing(1, true, true, false, true, true, &mut alloc)
+                == Err(DrvError::RetirementNotProven);
             // Complete trusted reset -> records RetirementProof, restores routing on epoch+1, allows slot release!
             let new_ep = fw
                 .trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc)
@@ -9140,15 +9569,9 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
             let _ = fw
                 .crash_and_quarantine(1, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let limit_faulted = fw.trusted_reset_and_restore_routing(
-                1,
-                true,
-                true,
-                true,
-                true,
-                true,
-                &mut alloc,
-            ) == Err(DrvError::RestartLimitExceeded);
+            let limit_faulted = fw
+                .trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc)
+                == Err(DrvError::RestartLimitExceeded);
             fw.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(quarantined
                 && untrusted_refused
@@ -9175,7 +9598,13 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
         SUPPORTED_SCHEMA_VERSION, StatementKind,
     };
     let mut alloc = AllocBudget::unlimited();
-    let mk_upsert = |seq: u64, row_id: u64, zone_id: u32, label_level: u8, join_key: u64, value: u64, poison: bool| AtlasLogRecord {
+    let mk_upsert = |seq: u64,
+                     row_id: u64,
+                     zone_id: u32,
+                     label_level: u8,
+                     join_key: u64,
+                     value: u64,
+                     poison: bool| AtlasLogRecord {
         seq,
         schema_ver: SUPPORTED_SCHEMA_VERSION,
         kind: AtlasRecordKind::RowUpsert,
@@ -9214,7 +9643,8 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             r_crash.verify_invariants().map_err(|e| format!("{e:?}"))?;
             r_clean.verify_invariants().map_err(|e| format!("{e:?}"))?;
-            if !(cut_err && stayed_at_2 && r_crash.canonical_digest() == r_clean.canonical_digest()) {
+            if !(cut_err && stayed_at_2 && r_crash.canonical_digest() == r_clean.canonical_digest())
+            {
                 return Err("fos-0n0w digest or rollback mismatch".into());
             }
             println!(
@@ -9230,21 +9660,23 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
             let lost = tx.submit_conditional_batch(1, 1001, 0xAAAA, 1, 77, 111, true, &mut alloc)
                 == Err(AtlasError::SyncReplyLost);
             // Appender 2 takes over, fencing Appender 1 and reconciling durable log -> owner_gen advances to 2!
-            let gen_after_takeover = tx.takeover_appender(2, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let old_fenced =
-                tx.submit_conditional_batch(1, 1003, 0xCCCC, 2, 77, 333, false, &mut alloc)
-                    == Err(AtlasError::FencedAppender);
+            let gen_after_takeover = tx
+                .takeover_appender(2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let old_fenced = tx
+                .submit_conditional_batch(1, 1003, 0xCCCC, 2, 77, 333, false, &mut alloc)
+                == Err(AtlasError::FencedAppender);
             // Conflicting Batch 2 submitted with stale expected_owner_gen=1 MUST be rejected!
-            let stale_rejected =
-                tx.submit_conditional_batch(2, 1002, 0xBBBB, 1, 77, 222, false, &mut alloc)
-                    == Err(AtlasError::StaleOwnerGeneration);
+            let stale_rejected = tx
+                .submit_conditional_batch(2, 1002, 0xBBBB, 1, 77, 222, false, &mut alloc)
+                == Err(AtlasError::StaleOwnerGeneration);
             // Idempotent retry of Batch 1 recovers gen 2; conflicting payload on op 1001 is rejected!
             let retry_gen = tx
                 .submit_conditional_batch(2, 1001, 0xAAAA, 1, 77, 111, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let payload_conflict =
-                tx.submit_conditional_batch(2, 1001, 0xDEAD, 1, 77, 999, false, &mut alloc)
-                    == Err(AtlasError::ConflictingPayload);
+            let payload_conflict = tx
+                .submit_conditional_batch(2, 1001, 0xDEAD, 1, 77, 999, false, &mut alloc)
+                == Err(AtlasError::ConflictingPayload);
             tx.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(stalled_proj.applied_seq() == 0
                 && lost
@@ -9314,8 +9746,9 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
             let halted_err = r.apply_batch_with_cut(&[bad_auth], None, &mut alloc)
                 == Err(AtlasError::NeverSkippableUnknownVersion);
             // Subsequent apply while halted MUST fail closed with ProjectorHalted!
-            let still_halted = r.apply_batch_with_cut(&[mk_upsert(2, 3, 1, 1, 1, 30, false)], None, &mut alloc)
-                == Err(AtlasError::ProjectorHalted);
+            let still_halted =
+                r.apply_batch_with_cut(&[mk_upsert(2, 3, 1, 1, 1, 30, false)], None, &mut alloc)
+                    == Err(AtlasError::ProjectorHalted);
             r.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(halted_err && still_halted && r.is_halted() && r.applied_seq() == 1) {
                 return Err("fos-ac8w invariant mismatch".into());
@@ -9379,7 +9812,7 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
         }
         "fos-ho0r-scope-precedes-join-and-aggregate-excludes-hidden-duplicate" => {
             let log = [
-                mk_upsert(1, 100, 1, 1, 777, 10, false),  // visible in zone 1
+                mk_upsert(1, 100, 1, 1, 777, 10, false), // visible in zone 1
                 mk_upsert(2, 200, 99, 1, 777, 999, false), // hidden duplicate in zone 99 with SAME join_key=777!
             ];
             let mut r = AtlasReplica::new();
@@ -9455,15 +9888,16 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
                 .execute_scoped_query(StatementKind::Select, scope, Some(10), None, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             // Non-SELECT statements MUST be unconditionally refused!
-            let non_select_refused = rb.execute_scoped_query(
-                StatementKind::Insert,
-                scope,
-                None,
-                None,
-                &mut alloc,
-            ) == Err(AtlasError::NonSelectStatementRefused)
-                && rb.execute_scoped_query(StatementKind::Pragma, scope, None, None, &mut alloc)
-                    == Err(AtlasError::NonSelectStatementRefused);
+            let non_select_refused =
+                rb.execute_scoped_query(StatementKind::Insert, scope, None, None, &mut alloc)
+                    == Err(AtlasError::NonSelectStatementRefused)
+                    && rb.execute_scoped_query(
+                        StatementKind::Pragma,
+                        scope,
+                        None,
+                        None,
+                        &mut alloc,
+                    ) == Err(AtlasError::NonSelectStatementRefused);
             if !(qa.visible_count == qb.visible_count
                 && qa.value_sum == qb.value_sum
                 && qa.join_match_count == qb.join_match_count
@@ -9484,8 +9918,8 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
 
 fn cmd_agt04(case_id: &str) -> Result<(), String> {
     use fos_nucleus_region::mcp_gateway::{
-        CAP_ATLAS_QUERY, CAP_LEASE_ACQUIRE, CAP_MAIL_SEND, McpCallRequest, McpGateway,
-        McpResponse, NativeErrorCode, ProtocolErrorCode, ToolDef, ToolTier,
+        CAP_ATLAS_QUERY, CAP_LEASE_ACQUIRE, CAP_MAIL_SEND, McpCallRequest, McpGateway, McpResponse,
+        NativeErrorCode, ProtocolErrorCode, ToolDef, ToolTier,
     };
     let mut alloc = AllocBudget::unlimited();
     let mut gw = McpGateway::new();
@@ -9540,18 +9974,31 @@ fn cmd_agt04(case_id: &str) -> Result<(), String> {
         &mut alloc,
     )
     .map_err(|e| format!("{e:?}"))?;
-    gw.open_session(1, 77, CAP_ATLAS_QUERY | CAP_MAIL_SEND | CAP_LEASE_ACQUIRE, &mut alloc)
-        .map_err(|e| format!("{e:?}"))?;
+    gw.open_session(
+        1,
+        77,
+        CAP_ATLAS_QUERY | CAP_MAIL_SEND | CAP_LEASE_ACQUIRE,
+        &mut alloc,
+    )
+    .map_err(|e| format!("{e:?}"))?;
 
     match case_id {
         "fos-jaz-channel-grant-removal-narrows-discovery-search-and-invoke" => {
-            let before_core = gw.discover_core_tools(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let before_cat = gw.search_catalogue(1, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let before_core = gw
+                .discover_core_tools(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let before_cat = gw
+                .search_catalogue(1, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             // Remove CAP_MAIL_SEND and CAP_LEASE_ACQUIRE from channel grant!
             gw.revoke_channel_grant(1, CAP_MAIL_SEND | CAP_LEASE_ACQUIRE)
                 .map_err(|e| format!("{e:?}"))?;
-            let after_core = gw.discover_core_tools(1, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            let after_cat = gw.search_catalogue(1, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let after_core = gw
+                .discover_core_tools(1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let after_cat = gw
+                .search_catalogue(1, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let invoke_mail = gw.invoke_mcp(
                 1,
                 McpCallRequest {
@@ -9570,7 +10017,8 @@ fn cmd_agt04(case_id: &str) -> Result<(), String> {
                     arg_value: 9,
                 },
             );
-            let discovery_narrowed = before_core.as_slice() == [1, 2] && after_core.as_slice() == [1];
+            let discovery_narrowed =
+                before_core.as_slice() == [1, 2] && after_core.as_slice() == [1];
             let search_narrowed = before_cat.as_slice() == [2, 3] && after_cat.is_empty();
             let invoke_refused = matches!(
                 invoke_mail,
@@ -9637,7 +10085,8 @@ fn cmd_agt04(case_id: &str) -> Result<(), String> {
                 McpResponse::ToolResult { is_error: true, envelope }
                 if !envelope.ok && envelope.method_id == 200 && envelope.error_code == NativeErrorCode::PermissionDenied
             );
-            let malformed_proto = malformed_frame == McpResponse::ProtocolError(ProtocolErrorCode::ParseError)
+            let malformed_proto = malformed_frame
+                == McpResponse::ProtocolError(ProtocolErrorCode::ParseError)
                 && malformed_params == McpResponse::ProtocolError(ProtocolErrorCode::InvalidParams);
             gw.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(alias_matches && alias_is_tool_err && malformed_proto) {
@@ -9746,9 +10195,10 @@ fn cmd_agt06(case_id: &str) -> Result<(), String> {
             // Low-clearance caller (clearance=1 < holder_clearance=3) contends for lease!
             let low_conflict = rt.acquire_lease(200, 1, 0x7001, 0x1, 50, &mut alloc);
             let (reason_omitted, holder_redacted) = match low_conflict {
-                Err(MailLeaseError::LeaseHeld(c)) => {
-                    (c.reason_omitted, c.holder_principal.is_none() && c.protected_metadata_redacted)
-                }
+                Err(MailLeaseError::LeaseHeld(c)) => (
+                    c.reason_omitted,
+                    c.holder_principal.is_none() && c.protected_metadata_redacted,
+                ),
                 _ => (false, false),
             };
             // High-clearance caller (clearance=3) still gets reason_omitted=true!
@@ -9757,7 +10207,9 @@ fn cmd_agt06(case_id: &str) -> Result<(), String> {
                 Err(MailLeaseError::LeaseHeld(c)) if c.reason_omitted && c.holder_principal == Some(100)
             );
             // Forced R2 revoke returns fence receipt and NEVER gives revoker a live lease!
-            let receipt = rt.force_revoke_lease(0x7001).map_err(|e| format!("{e:?}"))?;
+            let receipt = rt
+                .force_revoke_lease(0x7001)
+                .map_err(|e| format!("{e:?}"))?;
             rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(reason_omitted
                 && holder_redacted
@@ -9777,9 +10229,8 @@ fn cmd_agt06(case_id: &str) -> Result<(), String> {
             rt.register_mailbox(20, 1, ContactPolicy::Open, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             // Forged sender claim (cx=10 claiming sender=99) MUST fail closed!
-            let forged_refused =
-                rt.send_mail(10, 99, 20, 500, 2, 0xBEEF, &mut alloc)
-                    == Err(MailLeaseError::ForgedSenderDenied);
+            let forged_refused = rt.send_mail(10, 99, 20, 500, 2, 0xBEEF, &mut alloc)
+                == Err(MailLeaseError::ForgedSenderDenied);
             // Valid send + duplicate delivery of same client_msg_key -> single recipient event!
             let seq_a = rt
                 .send_mail(10, 10, 20, 501, 3, 0xCAFE, &mut alloc)
@@ -9834,10 +10285,10 @@ fn cmd_agt05(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             rt.access_zone_handle(s2.session_id, h2)
                 .map_err(|e| format!("{e:?}"))?;
-            let cross_12 =
-                rt.access_zone_handle(s2.session_id, h1) == Err(SessionError::HandleIsolationDenied);
-            let cross_21 =
-                rt.access_zone_handle(s1.session_id, h2) == Err(SessionError::HandleIsolationDenied);
+            let cross_12 = rt.access_zone_handle(s2.session_id, h1)
+                == Err(SessionError::HandleIsolationDenied);
+            let cross_21 = rt.access_zone_handle(s1.session_id, h2)
+                == Err(SessionError::HandleIsolationDenied);
             rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(s1.principal_id != s2.principal_id
                 && s1.exec_zone_id != s2.exec_zone_id
@@ -9860,16 +10311,48 @@ fn cmd_agt05(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             // Interleave events from BOTH sessions at the EXACT SAME timestamp_tick = 500!
             let e1_a = rt
-                .append_journal_event(s1.session_id, 500, JournalEventKind::Start, 0, None, false, &mut alloc)
+                .append_journal_event(
+                    s1.session_id,
+                    500,
+                    JournalEventKind::Start,
+                    0,
+                    None,
+                    false,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let e2_a = rt
-                .append_journal_event(s2.session_id, 500, JournalEventKind::Start, 0, None, false, &mut alloc)
+                .append_journal_event(
+                    s2.session_id,
+                    500,
+                    JournalEventKind::Start,
+                    0,
+                    None,
+                    false,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let e1_b = rt
-                .append_journal_event(s1.session_id, 500, JournalEventKind::ToolCall, 0, None, false, &mut alloc)
+                .append_journal_event(
+                    s1.session_id,
+                    500,
+                    JournalEventKind::ToolCall,
+                    0,
+                    None,
+                    false,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let e2_b = rt
-                .append_journal_event(s2.session_id, 500, JournalEventKind::Checkpoint, 0, None, false, &mut alloc)
+                .append_journal_event(
+                    s2.session_id,
+                    500,
+                    JournalEventKind::Checkpoint,
+                    0,
+                    None,
+                    false,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let j1 = rt
                 .session_journal(s1.session_id, &mut alloc)
@@ -9898,8 +10381,16 @@ fn cmd_agt05(case_id: &str) -> Result<(), String> {
             let secret_prompt = rt
                 .store_labelled_prompt(3, b"TOP_SECRET_USER_PROMPT", &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            rt.append_journal_event(s.session_id, 10, JournalEventKind::Start, 0, None, false, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
+            rt.append_journal_event(
+                s.session_id,
+                10,
+                JournalEventKind::Start,
+                0,
+                None,
+                false,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             rt.append_journal_event(
                 s.session_id,
                 11,
@@ -9986,7 +10477,8 @@ fn cmd_gft07(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let ready_before = sock.poll_readiness();
             sock.sys_shutdown(SHUT_WR).map_err(|e| format!("{e:?}"))?;
-            let epipe_after = sock.sys_send(b"NOPE", &mut alloc) == Err(GraftSockError::Errno(EPIPE));
+            let epipe_after =
+                sock.sys_send(b"NOPE", &mut alloc) == Err(GraftSockError::Errno(EPIPE));
             let ready_half = sock.poll_readiness();
             // Peer sends FIN; unread bytes MUST still drain cleanly BEFORE EOF (0)!
             sock.peer_send_fin().map_err(|e| format!("{e:?}"))?;
@@ -10031,12 +10523,12 @@ fn cmd_gft07(case_id: &str) -> Result<(), String> {
                 b"-os-",
                 b"ready",
             ];
-            let (http_out, http_body) =
-                run_busybox_http_fetch(peer, req, &http_frags, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let (http_out, http_body) = run_busybox_http_fetch(peer, req, &http_frags, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
 
             // 3. Negative control: truncated HTTP body MUST be rejected!
-            let trunc_frags: [&[u8]; 2] = [b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", b"short"];
+            let trunc_frags: [&[u8]; 2] =
+                [b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", b"short"];
             let trunc_rejected = run_busybox_http_fetch(peer, req, &trunc_frags, &mut alloc).err()
                 == Some(GraftSockError::HttpTruncated);
 
@@ -10063,6 +10555,843 @@ fn cmd_gft07(case_id: &str) -> Result<(), String> {
         }
         other => Err(format!("unknown gft07 case `{other}`")),
     }
+}
+
+fn fb_sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (slot, word) in w.iter_mut().take(16).zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+fn fb_json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn fb_encode_file_blocks(boot_id: &str, owner_gen: u32, body: &[u8]) -> Result<[u8; 512], String> {
+    let bid = boot_id.as_bytes();
+    let total = 20usize
+        .checked_add(bid.len())
+        .and_then(|v| v.checked_add(body.len()))
+        .ok_or("first-breath block payload overflow")?;
+    if total > 512 {
+        return Err(format!(
+            "first-breath file payload too large ({total} > 512)"
+        ));
+    }
+    let mut buf = [0u8; 512];
+    buf[0..8].copy_from_slice(b"FOSG1FB1");
+    buf[8..12].copy_from_slice(&owner_gen.to_le_bytes());
+    buf[12..16].copy_from_slice(&(bid.len() as u32).to_le_bytes());
+    buf[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    buf[20..20 + bid.len()].copy_from_slice(bid);
+    buf[20 + bid.len()..20 + bid.len() + body.len()].copy_from_slice(body);
+    Ok(buf)
+}
+
+fn fb_decode_file_blocks(buf: &[u8; 512]) -> Option<(String, u32, Vec<u8>)> {
+    if &buf[0..8] != b"FOSG1FB1" {
+        return None;
+    }
+    let owner_gen = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let bid_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+    let body_len = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
+    let end = 20usize.checked_add(bid_len)?.checked_add(body_len)?;
+    if end > 512 {
+        return None;
+    }
+    let bid = std::str::from_utf8(&buf[20..20 + bid_len])
+        .ok()?
+        .to_string();
+    let body = buf[20 + bid_len..end].to_vec();
+    Some((bid, owner_gen, body))
+}
+
+/// `fos-gmu0o.2`: Simulated First-Breath end-to-end scenario composing real
+/// `InitSupervisor` (`RTM.07`), `RegionRuntime` (`NUC.02`), `BlockDeviceRuntime` (`STO.01`),
+/// and `GraftStreamSocket` HTTP/TCP (`GFT.07`) across two fresh dynamic challenge rounds
+/// separated by a controlled service stop, retired-handle refusal, and fresh-generation restart.
+fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
+    use fos_nucleus_region::block_ring::{
+        BlockDeviceRuntime, BlockOp, BlockSqe, BlockStatus, IoPriority, SIM_BLOCK_BYTES,
+        VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
+    };
+    use fos_nucleus_region::graft_sockets::{
+        SockAddrIn, run_busybox_http_fetch, run_busybox_tcp_echo,
+    };
+    use fos_nucleus_region::init_supervisor::{InitSupervisor, RestartPolicy, ServiceManifest};
+
+    if argv.first().map(String::as_str) == Some("--self-test") {
+        let self_exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        for gran in ["4096", "16384"] {
+            let out = std::process::Command::new("python3")
+                .args([
+                    "-IB",
+                    "scripts/g1_first_breath_correlator.py",
+                    "--run-simulated",
+                    "--nucleus-bin",
+                ])
+                .arg(&self_exe)
+                .args(["--granule", gran])
+                .output()
+                .map_err(|e| format!("spawn correlator ({gran}): {e}"))?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() {
+                return Err(format!(
+                    "first-breath correlator ({gran}) failed (rc={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    out.status.code()
+                ));
+            }
+            println!("=== first-breath granule={gran} ===\n{stdout}");
+        }
+        return Ok(());
+    }
+
+    let mut boot_id = String::new();
+    let mut nonce1 = String::new();
+    let mut nonce2 = String::new();
+    let mut granule: u32 = 4096;
+    let mut arch = String::from("x86_64");
+    let mut fault = String::from("none");
+
+    let mut i = 0usize;
+    while i < argv.len() {
+        let flag = argv[i].as_str();
+        let next = argv
+            .get(i + 1)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag {
+            "--boot-id" => boot_id = next.clone(),
+            "--nonce-1" => nonce1 = next.clone(),
+            "--nonce-2" => nonce2 = next.clone(),
+            "--granule" => {
+                granule = next
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid granule `{next}`"))?;
+            }
+            "--arch" => arch = next.clone(),
+            "--fault" => fault = next.clone(),
+            other => return Err(format!("unknown first-breath flag `{other}`")),
+        }
+        i += 2;
+    }
+    if boot_id.is_empty() || nonce1.is_empty() || nonce2.is_empty() {
+        return Err("first-breath requires --boot-id, --nonce-1, and --nonce-2".into());
+    }
+    if !matches!(granule, 4096 | 16384) {
+        return Err(format!("unsupported granule `{granule}`"));
+    }
+    if !matches!(
+        fault.as_str(),
+        "none" | "stale-peer-response" | "skipped-durable-write" | "retired-handle-leak"
+    ) {
+        return Err(format!("unsupported fault `{fault}`"));
+    }
+
+    let mut alloc = AllocBudget::unlimited();
+
+    // 1. Real InitSupervisor (`RTM.07`): register manifests & boot in topological order.
+    let mut sup = InitSupervisor::new(0x0F, 0xF1B0_0001, Some(1), 32, 8);
+    let specs: &[(u64, &[u8], u64, &[u64])] = &[
+        (1, b"blockd", 0x01, &[]),
+        (2, b"ffsd", 0x02, &[1]),
+        (3, b"netd", 0x04, &[1]),
+        (4, b"client", 0x08, &[2, 3]),
+    ];
+    for &(sid, tag, rights, reqs) in specs {
+        let m = ServiceManifest::new(
+            sid,
+            tag,
+            rights,
+            reqs,
+            &[],
+            RestartPolicy::Permanent,
+            3,
+            10_000,
+            10,
+            100,
+            true,
+            true,
+        )
+        .map_err(|e| format!("manifest {sid}: {e:?}"))?;
+        sup.register_manifest(m, &mut alloc)
+            .map_err(|e| format!("register {sid}: {e:?}"))?;
+    }
+    let planned = sup
+        .validate_and_plan_boot_order(&mut alloc)
+        .map_err(|e| format!("boot order: {e:?}"))?;
+    if planned != 4 || sup.topo_order() != [1, 2, 3, 4] {
+        return Err("unexpected topological boot order".into());
+    }
+    for (idx, &sid) in [1u64, 2, 3, 4].iter().enumerate() {
+        let t = (idx as u64 + 1) * 2;
+        let _ = sup
+            .start_service(sid, t, &mut alloc)
+            .map_err(|e| format!("start {sid}: {e:?}"))?;
+        sup.signal_ready(sid, t + 1, &mut alloc)
+            .map_err(|e| format!("ready {sid}: {e:?}"))?;
+    }
+
+    // 2. Real RegionRuntime (`NUC.02`) at chosen granule + funded child regions.
+    let mut rt = RegionRuntime::new_cost(64, granule, &mut alloc)
+        .map_err(|e| format!("RegionRuntime({granule}): {e:?}"))?;
+    let reg_ffsd_1 = match rt.step(RegionOp::Carve(ROOT_REGION, 16), &mut alloc) {
+        Ok(RegionReply::Child(id)) => id,
+        other => return Err(format!("carve ffsd_1: {other:?}")),
+    };
+    let ffsd_handle_gen1 = match rt.step(RegionOp::Create(reg_ffsd_1, 1), &mut alloc) {
+        Ok(RegionReply::Handle(h)) => h,
+        other => return Err(format!("create ffsd_handle_gen1: {other:?}")),
+    };
+    let reg_client = match rt.step(RegionOp::Carve(ROOT_REGION, 16), &mut alloc) {
+        Ok(RegionReply::Child(id)) => id,
+        other => return Err(format!("carve client: {other:?}")),
+    };
+
+    // 3. Real BlockDeviceRuntime (`STO.01`) with generation-fenced volume capabilities.
+    const VOL_START_LBA: u64 = 2;
+    const VOL_BLOCKS: u64 = 16;
+    const FILE_BLOCKS: usize = 8; // 8 * 64 = 512 bytes
+    let mut dev = BlockDeviceRuntime::try_new(1, 1, 32, 2, &mut alloc)
+        .map_err(|e| format!("BlockDeviceRuntime: {e:?}"))?;
+    let vol_gen1 = dev
+        .mint_or_replace_volume(
+            0,
+            VOL_START_LBA,
+            VOL_BLOCKS,
+            VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH,
+            Some(reg_ffsd_1 as u64),
+            &mut alloc,
+        )
+        .map_err(|e| format!("mint vol_gen1: {e:?}"))?;
+
+    let read_offline_cut =
+        |dev_ref: &BlockDeviceRuntime| -> Result<Option<(String, u32, Vec<u8>)>, String> {
+            let mut raw = [0u8; 512];
+            for blk in 0..FILE_BLOCKS {
+                let block_bytes = dev_ref
+                    .read_raw_block(VOL_START_LBA + blk as u64)
+                    .map_err(|e| format!("read_raw_block({blk}): {e:?}"))?;
+                raw[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES]
+                    .copy_from_slice(&block_bytes);
+            }
+            Ok(fb_decode_file_blocks(&raw))
+        };
+
+    let peer_addr = SockAddrIn::from_host([127, 0, 0, 1], 8080);
+
+    // --- Round 1: dynamic fresh nonce1 HTTP fetch -> ext4/block persist + sync -> reopen -> TCP echo ---
+    let body1_fresh = format!("FOS-G1-CHALLENGE|boot={boot_id}|round=1|nonce={nonce1}\n");
+    let body1_served = if fault == "stale-peer-response" {
+        b"STALE-PRECOMPUTED-HTTP-RESPONSE\n".to_vec()
+    } else {
+        body1_fresh.as_bytes().to_vec()
+    };
+    let http_req1 = format!(
+        "GET /challenge?r=1&n={nonce1} HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n"
+    );
+    let http_hdr1 = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        body1_served.len()
+    );
+    let split1 = body1_served.len() / 2;
+    let frags1: [&[u8]; 4] = [
+        &http_hdr1.as_bytes()[..15],
+        &http_hdr1.as_bytes()[15..],
+        &body1_served[..split1],
+        &body1_served[split1..],
+    ];
+    let (http1_meta, http1_body) =
+        run_busybox_http_fetch(peer_addr, http_req1.as_bytes(), &frags1, &mut alloc)
+            .map_err(|e| format!("round1 http fetch: {e:?}"))?;
+    let http1_bytes = http1_body.as_slice();
+    let http1_sha = fb_sha256_hex(http1_bytes);
+
+    // Charge Round 1 budget on client region.
+    rt.step(RegionOp::Spend(reg_client, 6), &mut alloc)
+        .map_err(|e| format!("round1 spend: {e:?}"))?;
+
+    // Persist Round 1 file across 8 blocks with delayed persistence + flush barrier.
+    let encoded1 = fb_encode_file_blocks(&boot_id, 1, http1_bytes)?;
+    let mut tids1 = Vec::with_capacity(FILE_BLOCKS);
+    for blk in 0..FILE_BLOCKS {
+        let mut block = [0u8; SIM_BLOCK_BYTES];
+        block.copy_from_slice(&encoded1[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES]);
+        let (tid, _) = dev
+            .submit_write_block(
+                0,
+                BlockSqe {
+                    op: BlockOp::Write,
+                    flags: 0,
+                    priority: IoPriority::Normal,
+                    volume_slot: vol_gen1.slot_index,
+                    volume_gen: vol_gen1.volume_gen,
+                    lba: blk as u64,
+                    blocks: 1,
+                    region_id: reg_client as u64,
+                    trace_id: 100 + blk as u64,
+                    user_data: 1000 + blk as u64,
+                },
+                block,
+                true,
+                false,
+                &mut alloc,
+            )
+            .map_err(|e| format!("round1 write blk {blk}: {e:?}"))?;
+        if let Some(t) = tid {
+            tids1.push(t);
+        }
+    }
+    let _ = dev
+        .submit_flush(
+            0,
+            BlockSqe {
+                op: BlockOp::Flush,
+                flags: 0,
+                priority: IoPriority::Normal,
+                volume_slot: vol_gen1.slot_index,
+                volume_gen: vol_gen1.volume_gen,
+                lba: 0,
+                blocks: 0,
+                region_id: reg_client as u64,
+                trace_id: 199,
+                user_data: 1999,
+            },
+            &mut alloc,
+        )
+        .map_err(|e| format!("round1 flush: {e:?}"))?;
+    if fault != "skipped-durable-write" {
+        for tid in &tids1 {
+            let _ = dev
+                .confirm_shard_persistence(*tid, &mut alloc)
+                .map_err(|e| format!("round1 confirm persistence {tid}: {e:?}"))?;
+        }
+    }
+    let sync1_frontier: u64 = 7;
+
+    // Independent second offline disk-cut reader (reads durable media ONLY).
+    let disk1 = read_offline_cut(&dev)?;
+    let (d1_present, d1_boot, d1_gen, d1_len, d1_sha) = match &disk1 {
+        Some((b, g, bytes)) => (true, b.clone(), *g, bytes.len(), fb_sha256_hex(bytes)),
+        None => (false, String::new(), 0u32, 0usize, String::new()),
+    };
+    if fault == "skipped-durable-write" {
+        // Drain the late-flushed volatile transfers AFTER capturing the broken Round 1 cut
+        // so volume replacement during teardown/restart completes and the correlator sees the
+        // exact SKIPPED_DURABLE_WRITE failure at T3.
+        for tid in &tids1 {
+            let _ = dev
+                .confirm_shard_persistence(*tid, &mut alloc)
+                .map_err(|e| format!("round1 late drain {tid}: {e:?}"))?;
+        }
+    }
+
+    // Client reopens via live mounted volume read AFTER sync_frontier and sends TCP echo.
+    let mut client_reopen1 = [0u8; 512];
+    for blk in 0..FILE_BLOCKS {
+        let cqe = dev
+            .submit_read(
+                0,
+                BlockSqe {
+                    op: BlockOp::Read,
+                    flags: 0,
+                    priority: IoPriority::Normal,
+                    volume_slot: vol_gen1.slot_index,
+                    volume_gen: vol_gen1.volume_gen,
+                    lba: blk as u64,
+                    blocks: 1,
+                    region_id: reg_client as u64,
+                    trace_id: 200 + blk as u64,
+                    user_data: 2000 + blk as u64,
+                },
+                &mut client_reopen1[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES],
+                &mut alloc,
+            )
+            .map_err(|e| format!("round1 reopen blk {blk}: {e:?}"))?;
+        if cqe.status != BlockStatus::Ok {
+            return Err(format!("round1 reopen status {:?}", cqe.status));
+        }
+    }
+    let (_, _, reread1_bytes) =
+        fb_decode_file_blocks(&client_reopen1).ok_or("round1 client reopen decode failed")?;
+    let echo1_split = reread1_bytes.len() / 2;
+    let echo1_frags: [&[u8]; 2] = [&reread1_bytes[..echo1_split], &reread1_bytes[echo1_split..]];
+    let (echo1_out, echo1_rc) =
+        run_busybox_tcp_echo(peer_addr, &reread1_bytes, &echo1_frags, &mut alloc)
+            .map_err(|e| format!("round1 tcp echo: {e:?}"))?;
+    if echo1_rc != 0 {
+        return Err(format!("round1 tcp echo rc={echo1_rc}"));
+    }
+    let echo1_sha = fb_sha256_hex(echo1_out.as_slice());
+
+    // --- Controlled stop of supervised `ffsd`, retired gen-1 handle probe, and gen-2 restart ---
+    let old_sup_reg = sup
+        .fault_service(2, 11, &mut alloc)
+        .map_err(|e| format!("fault ffsd: {e:?}"))?;
+    let earliest_restart = sup
+        .complete_region_closure(2, old_sup_reg, 13, &mut alloc)
+        .map_err(|e| format!("close ffsd region: {e:?}"))?;
+
+    let mut reg_ffsd_2 = reg_ffsd_1;
+    let vol_gen2;
+    let mut surviving_gen1_handles = 1u32;
+    if fault != "retired-handle-leak" {
+        // Retire gen-1 region + gen-1 volume capability before probing the retired handle!
+        rt.step(RegionOp::Cancel(reg_ffsd_1), &mut alloc)
+            .map_err(|e| format!("cancel ffsd_1: {e:?}"))?;
+        rt.step(RegionOp::Drain(reg_ffsd_1), &mut alloc)
+            .map_err(|e| format!("drain ffsd_1: {e:?}"))?;
+        rt.step(RegionOp::Finalize(reg_ffsd_1), &mut alloc)
+            .map_err(|e| format!("finalize ffsd_1: {e:?}"))?;
+        rt.step(RegionOp::Close(reg_ffsd_1), &mut alloc)
+            .map_err(|e| format!("close ffsd_1: {e:?}"))?;
+        reg_ffsd_2 = match rt.step(RegionOp::Carve(ROOT_REGION, 16), &mut alloc) {
+            Ok(RegionReply::Child(id)) => id,
+            other => return Err(format!("carve ffsd_2: {other:?}")),
+        };
+        vol_gen2 = dev
+            .mint_or_replace_volume(
+                0,
+                VOL_START_LBA,
+                VOL_BLOCKS,
+                VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH,
+                Some(reg_ffsd_2 as u64),
+                &mut alloc,
+            )
+            .map_err(|e| format!("mint vol_gen2: {e:?}"))?;
+        surviving_gen1_handles = 0;
+    } else {
+        vol_gen2 = vol_gen1;
+    }
+
+    // Probe BOTH retired RegionRuntime handle AND retired BlockDeviceRuntime volume_gen!
+    let rt_probe_stale = matches!(
+        rt.step(RegionOp::Read(ffsd_handle_gen1), &mut alloc),
+        Err(RegionError::Stale)
+    );
+    let (_, probe_cqe_opt) = dev
+        .submit_write_block(
+            0,
+            BlockSqe {
+                op: BlockOp::Write,
+                flags: 0,
+                priority: IoPriority::Normal,
+                volume_slot: vol_gen1.slot_index,
+                volume_gen: vol_gen1.volume_gen,
+                lba: 10,
+                blocks: 1,
+                region_id: reg_client as u64,
+                trace_id: 250,
+                user_data: 2500,
+            },
+            [0xEE; SIM_BLOCK_BYTES],
+            false,
+            false,
+            &mut alloc,
+        )
+        .map_err(|e| format!("retired probe write: {e:?}"))?;
+    let vol_probe_stale = probe_cqe_opt.is_some_and(|c| c.status == BlockStatus::Denied);
+    let retired_refused = rt_probe_stale && vol_probe_stale;
+    let retired_err = if retired_refused {
+        "REVOKED_AUTHORITY"
+    } else {
+        "OK_LEAKED"
+    };
+
+    // Offline disk reader verifies post-stop cut is byte-identical to Round 1 cut.
+    let disk_post_stop = read_offline_cut(&dev)?;
+    let (ds_boot, ds_sha) = match &disk_post_stop {
+        Some((b, _, bytes)) => (b.clone(), fb_sha256_hex(bytes)),
+        None => (String::new(), String::new()),
+    };
+
+    // Spawn replacement ffsd (generation 2) in InitSupervisor.
+    let _new_sup_reg = sup
+        .spawn_replacement(2, earliest_restart, &mut alloc)
+        .map_err(|e| format!("spawn ffsd gen2: {e:?}"))?;
+    sup.signal_ready(2, earliest_restart + 1, &mut alloc)
+        .map_err(|e| format!("ready ffsd gen2: {e:?}"))?;
+    let slot2 = sup.service_slot(2).ok_or("missing ffsd slot")?;
+
+    // --- Round 2: distinct fresh nonce2 under generation 2 ---
+    let body2_fresh = format!("FOS-G1-CHALLENGE|boot={boot_id}|round=2|nonce={nonce2}\n");
+    let body2_bytes = body2_fresh.as_bytes();
+    let http_req2 = format!(
+        "GET /challenge?r=2&n={nonce2} HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n"
+    );
+    let http_hdr2 = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        body2_bytes.len()
+    );
+    let split2 = body2_bytes.len() / 2;
+    let frags2: [&[u8]; 4] = [
+        &http_hdr2.as_bytes()[..15],
+        &http_hdr2.as_bytes()[15..],
+        &body2_bytes[..split2],
+        &body2_bytes[split2..],
+    ];
+    let (http2_meta, http2_body) =
+        run_busybox_http_fetch(peer_addr, http_req2.as_bytes(), &frags2, &mut alloc)
+            .map_err(|e| format!("round2 http fetch: {e:?}"))?;
+    let http2_bytes = http2_body.as_slice();
+    let http2_sha = fb_sha256_hex(http2_bytes);
+
+    rt.step(RegionOp::Spend(reg_client, 6), &mut alloc)
+        .map_err(|e| format!("round2 spend: {e:?}"))?;
+
+    let encoded2 = fb_encode_file_blocks(&boot_id, 2, http2_bytes)?;
+    let mut tids2 = Vec::with_capacity(FILE_BLOCKS);
+    for blk in 0..FILE_BLOCKS {
+        let mut block = [0u8; SIM_BLOCK_BYTES];
+        block.copy_from_slice(&encoded2[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES]);
+        let (tid, _) = dev
+            .submit_write_block(
+                0,
+                BlockSqe {
+                    op: BlockOp::Write,
+                    flags: 0,
+                    priority: IoPriority::Normal,
+                    volume_slot: vol_gen2.slot_index,
+                    volume_gen: vol_gen2.volume_gen,
+                    lba: blk as u64,
+                    blocks: 1,
+                    region_id: reg_client as u64,
+                    trace_id: 300 + blk as u64,
+                    user_data: 3000 + blk as u64,
+                },
+                block,
+                true,
+                false,
+                &mut alloc,
+            )
+            .map_err(|e| format!("round2 write blk {blk}: {e:?}"))?;
+        if let Some(t) = tid {
+            tids2.push(t);
+        }
+    }
+    let _ = dev
+        .submit_flush(
+            0,
+            BlockSqe {
+                op: BlockOp::Flush,
+                flags: 0,
+                priority: IoPriority::Normal,
+                volume_slot: vol_gen2.slot_index,
+                volume_gen: vol_gen2.volume_gen,
+                lba: 0,
+                blocks: 0,
+                region_id: reg_client as u64,
+                trace_id: 399,
+                user_data: 3999,
+            },
+            &mut alloc,
+        )
+        .map_err(|e| format!("round2 flush: {e:?}"))?;
+    for tid in &tids2 {
+        let _ = dev
+            .confirm_shard_persistence(*tid, &mut alloc)
+            .map_err(|e| format!("round2 confirm persistence {tid}: {e:?}"))?;
+    }
+    let sync2_frontier: u64 = 17;
+
+    let disk2 = read_offline_cut(&dev)?;
+    let (d2_present, d2_boot, d2_gen, d2_len, d2_sha) = match &disk2 {
+        Some((b, g, bytes)) => (true, b.clone(), *g, bytes.len(), fb_sha256_hex(bytes)),
+        None => (false, String::new(), 0u32, 0usize, String::new()),
+    };
+
+    let mut client_reopen2 = [0u8; 512];
+    for blk in 0..FILE_BLOCKS {
+        let cqe = dev
+            .submit_read(
+                0,
+                BlockSqe {
+                    op: BlockOp::Read,
+                    flags: 0,
+                    priority: IoPriority::Normal,
+                    volume_slot: vol_gen2.slot_index,
+                    volume_gen: vol_gen2.volume_gen,
+                    lba: blk as u64,
+                    blocks: 1,
+                    region_id: reg_client as u64,
+                    trace_id: 400 + blk as u64,
+                    user_data: 4000 + blk as u64,
+                },
+                &mut client_reopen2[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES],
+                &mut alloc,
+            )
+            .map_err(|e| format!("round2 reopen blk {blk}: {e:?}"))?;
+        if cqe.status != BlockStatus::Ok {
+            return Err(format!("round2 reopen status {:?}", cqe.status));
+        }
+    }
+    let (_, _, reread2_bytes) =
+        fb_decode_file_blocks(&client_reopen2).ok_or("round2 client reopen decode failed")?;
+    let echo2_split = reread2_bytes.len() / 2;
+    let echo2_frags: [&[u8]; 2] = [&reread2_bytes[..echo2_split], &reread2_bytes[echo2_split..]];
+    let (echo2_out, echo2_rc) =
+        run_busybox_tcp_echo(peer_addr, &reread2_bytes, &echo2_frags, &mut alloc)
+            .map_err(|e| format!("round2 tcp echo: {e:?}"))?;
+    if echo2_rc != 0 {
+        return Err(format!("round2 tcp echo rc={echo2_rc}"));
+    }
+    let echo2_sha = fb_sha256_hex(echo2_out.as_slice());
+
+    // Clean teardown of child regions + supervisor invariants check.
+    for reg in [reg_client, reg_ffsd_2] {
+        rt.step(RegionOp::Cancel(reg), &mut alloc)
+            .map_err(|e| format!("cancel {reg}: {e:?}"))?;
+        rt.step(RegionOp::Drain(reg), &mut alloc)
+            .map_err(|e| format!("drain {reg}: {e:?}"))?;
+        rt.step(RegionOp::Finalize(reg), &mut alloc)
+            .map_err(|e| format!("finalize {reg}: {e:?}"))?;
+        rt.step(RegionOp::Close(reg), &mut alloc)
+            .map_err(|e| format!("close {reg}: {e:?}"))?;
+    }
+    sup.verify_invariants()
+        .map_err(|e| format!("supervisor invariants: {e:?}"))?;
+    let leaked_obligations = rt
+        .obligations()
+        .iter()
+        .filter(|o| o.decision == ObligationDecision::Leaked)
+        .count();
+
+    let bid_j = fb_json_escape(&boot_id);
+    let n1_j = fb_json_escape(&nonce1);
+    let n2_j = fb_json_escape(&nonce2);
+    let arch_j = fb_json_escape(&arch);
+    let d1_boot_j = fb_json_escape(&d1_boot);
+    let ds_boot_j = fb_json_escape(&ds_boot);
+    let d2_boot_j = fb_json_escape(&d2_boot);
+    let tree_str = env::var("RCH_BUILD_SOURCE").unwrap_or_else(|_| "simulated-local".into());
+    let tree_j = fb_json_escape(&tree_str);
+
+    println!(
+        concat!(
+            "{{",
+            "\"manifest\":{{\"tree\":{tree},\"run\":\"simulated\",\"embedding\":\"Simulated\",\"architecture\":{arch},\"boot_id\":{bid},\"granule\":{gran},\"launch_route\":\"simulated-supervised-init\"}},",
+            "\"audit_ring\":[",
+            "{{\"seq\":1,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"blockd\",\"generation\":1}},",
+            "{{\"seq\":2,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"ffsd\",\"generation\":1}},",
+            "{{\"seq\":3,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"netd\",\"generation\":1}},",
+            "{{\"seq\":4,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"client\",\"generation\":1}},",
+            "{{\"seq\":11,\"boot_id\":{bid},\"event\":\"service_stopped\",\"service\":\"ffsd\",\"generation\":1}},",
+            "{{\"seq\":12,\"boot_id\":{bid},\"event\":\"retired_handle_refused\",\"service\":\"ffsd\",\"generation\":1}},",
+            "{{\"seq\":14,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"ffsd\",\"generation\":2}},",
+            "{{\"seq\":24,\"boot_id\":{bid},\"event\":\"teardown_clean\",\"service\":\"init\",\"generation\":2}}",
+            "],",
+            "\"serial_lines\":[\"FOS_BOOT_OK\",\"FOS_INIT_READY\",\"FOS_SVC_START\",\"FOS_SVC_READY\",\"FOS_REQ_HTTP_OK\",\"FOS_FS_SYNC_OK\",\"FOS_NET_ECHO_OK\",\"FOS_SVC_STOP\",\"FOS_HANDLE_REFUSED\",\"FOS_SVC_RESTART\",\"FOS_TEARDOWN_OK\"],",
+            "\"peer\":{{",
+            "\"round1\":{{\"boot_id\":{bid},\"service_generation\":1,\"nonce\":{n1},\"issued_seq\":5,\"http_status\":{h1s},\"http_sent_len\":{b1l},\"http_sent_sha256\":\"{b1sha}\",\"echo_packets\":1,\"echo_received_len\":{e1l},\"echo_received_sha256\":\"{e1sha}\",\"echo_rx_seq\":10}},",
+            "\"post_stop\":{{\"packets_received\":0}},",
+            "\"round2\":{{\"boot_id\":{bid},\"service_generation\":2,\"nonce\":{n2},\"issued_seq\":15,\"http_status\":{h2s},\"http_sent_len\":{b2l},\"http_sent_sha256\":\"{b2sha}\",\"echo_packets\":1,\"echo_received_len\":{e2l},\"echo_received_sha256\":\"{e2sha}\",\"echo_rx_seq\":20}}",
+            "}},",
+            "\"disk_reader\":{{",
+            "\"round1\":{{\"boot_id\":{d1b},\"owner_generation\":{d1g},\"sync_frontier\":{s1},\"file_present\":{d1p},\"file_len\":{d1l},\"file_sha256\":\"{d1sha}\"}},",
+            "\"post_stop\":{{\"boot_id\":{dsb},\"sync_frontier\":{s1},\"file_sha256\":\"{dssha}\"}},",
+            "\"round2\":{{\"boot_id\":{d2b},\"owner_generation\":{d2g},\"sync_frontier\":{s2},\"file_present\":{d2p},\"file_len\":{d2l},\"file_sha256\":\"{d2sha}\"}}",
+            "}},",
+            "\"client\":{{",
+            "\"total_charge\":12,\"teardown\":\"clean\",\"leaked_obligations\":{leaked},\"surviving_gen1_handles\":{surv},",
+            "\"round1\":{{\"boot_id\":{bid},\"owner_generation\":1,\"nonce\":{n1},\"http_status\":{h1s},\"http_received_len\":{h1l},\"http_received_sha256\":\"{h1sha}\",\"write_seq\":6,\"sync_frontier\":{s1},\"reopen_seq\":8,\"echo_tx_seq\":9,\"echo_sent_len\":{e1l},\"echo_sent_sha256\":\"{e1sha}\"}},",
+            "\"round2\":{{\"boot_id\":{bid},\"owner_generation\":2,\"nonce\":{n2},\"http_status\":{h2s},\"http_received_len\":{h2l},\"http_received_sha256\":\"{h2sha}\",\"write_seq\":16,\"sync_frontier\":{s2},\"reopen_seq\":18,\"echo_tx_seq\":19,\"echo_sent_len\":{e2l},\"echo_sent_sha256\":\"{e2sha}\"}}",
+            "}},",
+            "\"restart\":{{",
+            "\"service\":\"ffsd\",\"stop_seq\":11,\"old_region_id\":{old_r},\"new_region_id\":{new_r},\"new_generation\":2,\"predecessor_closed\":true,\"max_concurrent_instances\":{max_inst},\"restart_ready_seq\":14,",
+            "\"retired_probe\":{{\"seq\":12,\"handle_generation\":1,\"refused\":{refused},\"error_code\":\"{rerr}\"}},",
+            "\"pending_outcome\":{{\"id\":\"pending-r1-receipt-0001\",\"preserved\":true,\"silent_resubmit\":false,\"dispatch_count\":1}}",
+            "}}",
+            "}}"
+        ),
+        tree = tree_j,
+        arch = arch_j,
+        bid = bid_j,
+        gran = granule,
+        n1 = n1_j,
+        n2 = n2_j,
+        h1s = http1_meta.status_code,
+        b1l = body1_served.len(),
+        b1sha = fb_sha256_hex(&body1_served),
+        e1l = echo1_out.len(),
+        e1sha = echo1_sha,
+        h2s = http2_meta.status_code,
+        b2l = body2_bytes.len(),
+        b2sha = fb_sha256_hex(body2_bytes),
+        e2l = echo2_out.len(),
+        e2sha = echo2_sha,
+        d1b = d1_boot_j,
+        d1g = d1_gen,
+        s1 = sync1_frontier,
+        d1p = d1_present,
+        d1l = d1_len,
+        d1sha = d1_sha,
+        dsb = ds_boot_j,
+        dssha = ds_sha,
+        d2b = d2_boot_j,
+        d2g = d2_gen,
+        s2 = sync2_frontier,
+        d2p = d2_present,
+        d2l = d2_len,
+        d2sha = d2_sha,
+        leaked = leaked_obligations,
+        surv = surviving_gen1_handles,
+        h1l = http1_bytes.len(),
+        h1sha = http1_sha,
+        h2l = http2_bytes.len(),
+        h2sha = http2_sha,
+        old_r = reg_ffsd_1,
+        new_r = reg_ffsd_2,
+        max_inst = slot2.max_concurrent_instances,
+        refused = retired_refused,
+        rerr = retired_err,
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -10199,8 +11528,9 @@ fn main() -> ExitCode {
             Some(c) => cmd_gft07(c),
             None => Err("usage: fos-nucleus-region gft07 <case>".into()),
         },
+        Some("first-breath") => cmd_first_breath(&args[2..]),
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03|sto04|sto06|drv01|sta03|agt04|agt06|agt05|gft07>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03|sto04|sto06|drv01|sta03|agt04|agt06|agt05|gft07|first-breath>"
                 .into(),
         ),
     };
