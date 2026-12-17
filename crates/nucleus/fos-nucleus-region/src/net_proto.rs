@@ -1595,7 +1595,8 @@ pub struct L2LinkConfig {
     pub seed: u64,
 }
 
-/// Encode a complete Ethernet II + IPv4 + TCP frame ready for raw NIC TX (`virtio-net`).
+/// Encode a complete Ethernet II + IPv4 + TCP frame directly into `out` (zero large stack buffers,
+/// protecting the aarch64 EDK2 128 KiB boot stack).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_tcp_eth_frame(
     local_mac: [u8; 6],
@@ -1607,28 +1608,35 @@ pub fn encode_tcp_eth_frame(
     payload: &[u8],
     out: &mut [u8],
 ) -> Result<usize, NetError> {
-    let mut tcp_buf = [0u8; MAX_ETH_FRAME_BYTES];
-    let tcp_len = encode_tcp_ipv4(src_ip, dst_ip, hdr, payload, &mut tcp_buf)?;
-    let mut ip_buf = [0u8; MAX_ETH_FRAME_BYTES];
-    let ip_len = encode_ipv4(
-        src_ip,
-        dst_ip,
-        PROTO_TCP,
-        ip_ident,
-        0,
-        false,
-        &tcp_buf[..tcp_len],
-        &mut ip_buf,
-    )?;
-    encode_eth(
-        EthHeader {
-            dst: dst_mac,
-            src: local_mac,
-            ethertype: ETHERTYPE_IPV4,
-        },
-        &ip_buf[..ip_len],
-        out,
-    )
+    let tcp_off = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN;
+    if out.len() < tcp_off {
+        return Err(NetError::BufferFull);
+    }
+    let tcp_len = encode_tcp_ipv4(src_ip, dst_ip, hdr, payload, &mut out[tcp_off..])?;
+    let ip_total = IPV4_MIN_HEADER_LEN
+        .checked_add(tcp_len)
+        .ok_or(NetError::OversizedLength)?;
+    if ip_total > u16::MAX as usize {
+        return Err(NetError::BufferFull);
+    }
+    let ip_hdr = &mut out[ETH_HEADER_LEN..tcp_off];
+    ip_hdr[0] = 0x45;
+    ip_hdr[1] = 0;
+    ip_hdr[2..4].copy_from_slice(&(ip_total as u16).to_be_bytes());
+    ip_hdr[4..6].copy_from_slice(&ip_ident.to_be_bytes());
+    ip_hdr[6..8].copy_from_slice(&0u16.to_be_bytes());
+    ip_hdr[8] = 64;
+    ip_hdr[9] = PROTO_TCP;
+    ip_hdr[10..12].copy_from_slice(&[0, 0]);
+    ip_hdr[12..16].copy_from_slice(&src_ip);
+    ip_hdr[16..20].copy_from_slice(&dst_ip);
+    let csum = internet_checksum(ip_hdr);
+    ip_hdr[10..12].copy_from_slice(&csum.to_be_bytes());
+
+    out[0..6].copy_from_slice(&dst_mac);
+    out[6..12].copy_from_slice(&local_mac);
+    out[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    Ok(ETH_HEADER_LEN + ip_total)
 }
 
 /// Decode and validate a complete Ethernet II + IPv4 + TCP frame from raw NIC RX.
@@ -1729,8 +1737,21 @@ where
     let mut ip_ident = 1u16;
     let mut frames_sent = 0u32;
     let mut frames_received = 0u32;
-    let mut tx_frame = [0u8; MAX_ETH_FRAME_BYTES];
-    let mut rx_frame = [0u8; MAX_ETH_FRAME_BYTES];
+    // Allocate frame scratch on the heap (charging `budget`) so UEFI/aarch64 stays well under
+    // its 128 KiB stack ceiling (`fos-m65l`).
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut tx_frame = alloc::vec::Vec::new();
+    tx_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    tx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut rx_frame = alloc::vec::Vec::new();
+    rx_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    rx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
 
     let mut pending_tx: Option<TcpSegment> = Some(ep.connect(0, budget)?);
     let mut req_sent_offset = 0usize;
@@ -1772,18 +1793,19 @@ where
                 ip_ident,
                 seg.hdr,
                 seg.payload_slice(),
-                &mut tx_frame,
+                tx_frame.as_mut_slice(),
             )?;
             ip_ident = ip_ident.wrapping_add(1);
             frames_sent += 1;
-            transport(Some(&tx_frame[..n]), &mut rx_frame)?
+            transport(Some(&tx_frame.as_slice()[..n]), rx_frame.as_mut_slice())?
         } else {
-            transport(None, &mut rx_frame)?
+            transport(None, rx_frame.as_mut_slice())?
         };
 
         if let Some(rx_len) = maybe_rx
             && rx_len <= rx_frame.len()
-            && let Ok((_eth, ip, tcp, payload)) = decode_tcp_eth_frame(&rx_frame[..rx_len])
+            && let Ok((_eth, ip, tcp, payload)) =
+                decode_tcp_eth_frame(&rx_frame.as_slice()[..rx_len])
             && ip.src == cfg.remote_ip
             && ip.dst == cfg.local_ip
             && tcp.src_port == cfg.remote_port
@@ -1811,7 +1833,9 @@ where
         }
     }
 
-    if ep.state != TcpState::Closed && !(fin_sent && ep.delivered_bytes().len() >= expected_min_response) {
+    if ep.state != TcpState::Closed
+        && !(fin_sent && ep.delivered_bytes().len() >= expected_min_response)
+    {
         return Err(NetError::InvalidTcpState);
     }
 

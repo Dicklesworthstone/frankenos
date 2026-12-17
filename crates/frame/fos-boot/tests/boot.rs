@@ -801,6 +801,500 @@ fn boot_gateway_request_and_reply_are_net01_arp() {
     }
     assert_eq!(gateway_reply(NIC_MAC, &good[..41]), Err("net_reply"));
     assert_eq!(gateway_reply(NIC_MAC, &good[..13]), Err("net_reply"));
+
+    // End-to-end split-virtqueue virtio-net loopback: real 8-page DMA rings +
+    // independent RFC 9293 server proving ARP -> TCP echo -> HTTP/1.0 GET and
+    // negative controls (RST, RTO retransmit recovery, MMIO refusal, stuck reset).
+    verify_virtio_nic_tcp_and_http_loopback();
+}
+
+/// Real 8-page split-virtqueue virtio-net loopback device backed by an independent
+/// RFC 9293 `TcpEndpoint` peer responding to ARP, TCP echo, and HTTP/1.0 GET.
+enum LoopbackPeer {
+    Echo {
+        srv: fos_nucleus_region::net_proto::TcpEndpoint,
+        echoed: usize,
+        ident: u16,
+        drop_first_data: bool,
+        rst_on_syn: bool,
+    },
+    Http {
+        srv: fos_nucleus_region::net_proto::TcpEndpoint,
+        replied: bool,
+        ident: u16,
+        body: Vec<u8>,
+    },
+}
+
+struct LoopbackVirtioNic {
+    inner: FakeDisk,
+    dma: [[u8; 4096]; 8],
+    rx_avail_seen: u16,
+    rx_used_idx: u16,
+    tx_avail_seen: u16,
+    tx_used_idx: u16,
+    rx_queue: std::collections::VecDeque<Vec<u8>>,
+    peer: LoopbackPeer,
+    rx_slots_seen: std::collections::BTreeSet<u64>,
+}
+
+impl LoopbackVirtioNic {
+    const BASE: u64 = 0x4000_0000;
+    const GW_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+
+    fn new(peer: LoopbackPeer) -> Self {
+        Self {
+            inner: FakeDisk::nic(),
+            dma: [[0u8; 4096]; 8],
+            rx_avail_seen: 0,
+            rx_used_idx: 0,
+            tx_avail_seen: 0,
+            tx_used_idx: 0,
+            rx_queue: std::collections::VecDeque::new(),
+            peer,
+            rx_slots_seen: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn dma_slice(&self, pa: u64, len: usize) -> Option<&[u8]> {
+        let rel = pa.checked_sub(Self::BASE)?;
+        let page = (rel / 4096) as usize;
+        let off = (rel % 4096) as usize;
+        self.dma.get(page)?.get(off..off.checked_add(len)?)
+    }
+
+    fn dma_slice_mut(&mut self, pa: u64, len: usize) -> Option<&mut [u8]> {
+        let rel = pa.checked_sub(Self::BASE)?;
+        let page = (rel / 4096) as usize;
+        let off = (rel % 4096) as usize;
+        self.dma.get_mut(page)?.get_mut(off..off.checked_add(len)?)
+    }
+
+    fn read_u16(&self, page: usize, off: usize) -> u16 {
+        u16::from_le_bytes([self.dma[page][off], self.dma[page][off + 1]])
+    }
+
+    fn write_u16(&mut self, page: usize, off: usize, v: u16) {
+        self.dma[page][off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn read_desc(&self, desc_page: usize, head: u16) -> (u64, u32, u16) {
+        let off = usize::from(head) * 16;
+        let d = &self.dma[desc_page][off..off + 16];
+        let addr = u64::from_le_bytes(d[0..8].try_into().unwrap());
+        let len = u32::from_le_bytes(d[8..12].try_into().unwrap());
+        let flags = u16::from_le_bytes(d[12..14].try_into().unwrap());
+        (addr, len, flags)
+    }
+
+    fn handle_tx_frame(&mut self, frame: &[u8]) {
+        use fos_boot::nucleus::{LAB_GATEWAY, LAB_IP};
+        use fos_nucleus_region::net_proto::{
+            ETHERTYPE_ARP, MAX_ETH_FRAME_BYTES, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN,
+            TcpHeader, TcpSegment, TcpState, decode_eth, decode_tcp_eth_frame,
+            encode_tcp_eth_frame,
+        };
+        let Ok((eth, _)) = decode_eth(frame) else {
+            return;
+        };
+        if eth.ethertype == ETHERTYPE_ARP {
+            self.rx_queue.push_back(gateway_answer(NIC_MAC));
+            return;
+        }
+        let Ok((_eth, ip, tcp, payload)) = decode_tcp_eth_frame(frame) else {
+            return;
+        };
+        assert_eq!(ip.src, LAB_IP);
+        assert_eq!(ip.dst, LAB_GATEWAY);
+        let mut alloc = fos_frame_sync::AllocBudget::unlimited();
+        let push_tcp = |queue: &mut std::collections::VecDeque<Vec<u8>>,
+                        ident: &mut u16,
+                        hdr: TcpHeader,
+                        body: &[u8]| {
+            let mut buf = [0u8; MAX_ETH_FRAME_BYTES];
+            let n = encode_tcp_eth_frame(
+                Self::GW_MAC,
+                NIC_MAC,
+                LAB_GATEWAY,
+                LAB_IP,
+                *ident,
+                hdr,
+                body,
+                &mut buf,
+            )
+            .unwrap();
+            *ident = ident.wrapping_add(1);
+            queue.push_back(buf[..n].to_vec());
+        };
+        let mut seg_buf = [0u8; 128];
+        seg_buf[..payload.len()].copy_from_slice(payload);
+        let seg = TcpSegment {
+            hdr: tcp,
+            len: payload.len(),
+            payload: seg_buf,
+        };
+        match &mut self.peer {
+            LoopbackPeer::Echo {
+                srv,
+                echoed,
+                ident,
+                drop_first_data,
+                rst_on_syn,
+            } => {
+                if *rst_on_syn && (tcp.flags & TCP_SYN) != 0 {
+                    let rst = TcpHeader {
+                        src_port: tcp.dst_port,
+                        dst_port: tcp.src_port,
+                        seq: 0,
+                        ack: tcp.seq.wrapping_add(1),
+                        flags: TCP_RST | TCP_ACK,
+                        window: 0,
+                    };
+                    push_tcp(&mut self.rx_queue, ident, rst, &[]);
+                    return;
+                }
+                if *drop_first_data && !payload.is_empty() {
+                    *drop_first_data = false;
+                    return;
+                }
+                if let Some(reply) = srv.on_segment(&seg, 10, &mut alloc).unwrap() {
+                    push_tcp(&mut self.rx_queue, ident, reply.hdr, reply.payload_slice());
+                }
+                while *echoed < srv.delivered_bytes().len() && srv.state == TcpState::Established {
+                    let end = (*echoed + 128).min(srv.delivered_bytes().len());
+                    let chunk = srv.delivered_bytes()[*echoed..end].to_vec();
+                    *echoed = end;
+                    let dseg = srv.send_data(&chunk, 10, &mut alloc).unwrap();
+                    push_tcp(&mut self.rx_queue, ident, dseg.hdr, dseg.payload_slice());
+                }
+                if srv.state == TcpState::CloseWait {
+                    let fseg = srv.close(20, &mut alloc).unwrap();
+                    push_tcp(&mut self.rx_queue, ident, fseg.hdr, &[]);
+                }
+            }
+            LoopbackPeer::Http {
+                srv,
+                replied,
+                ident,
+                body,
+            } => {
+                if let Some(reply) = srv.on_segment(&seg, 10, &mut alloc).unwrap() {
+                    push_tcp(&mut self.rx_queue, ident, reply.hdr, reply.payload_slice());
+                }
+                if !*replied && srv.delivered_bytes().ends_with(b"\r\n\r\n") {
+                    assert!(
+                        srv.delivered_bytes()
+                            .starts_with(b"GET /os-release HTTP/1.0\r\nHost: 10.0.2.2\r\n")
+                    );
+                    *replied = true;
+                    let mut wire = b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n".to_vec();
+                    wire.extend_from_slice(body);
+                    let resp_hdr = TcpHeader {
+                        src_port: tcp.dst_port,
+                        dst_port: tcp.src_port,
+                        seq: srv.snd_nxt,
+                        ack: srv.rcv_nxt,
+                        flags: TCP_ACK | TCP_PSH | TCP_FIN,
+                        window: 4096,
+                    };
+                    srv.snd_nxt = srv.snd_nxt.wrapping_add(wire.len() as u32 + 1);
+                    push_tcp(&mut self.rx_queue, ident, resp_hdr, &wire);
+                }
+            }
+        }
+    }
+
+    fn pump_queues(&mut self) {
+        let tx_avail_idx = self.read_u16(5, 2);
+        while self.tx_avail_seen != tx_avail_idx {
+            let ring_slot = usize::from(self.tx_avail_seen % 8);
+            let head = self.read_u16(5, 4 + 2 * ring_slot);
+            self.tx_avail_seen = self.tx_avail_seen.wrapping_add(1);
+            let (addr, len, _flags) = self.read_desc(4, head);
+            let bytes = self
+                .dma_slice(addr, len as usize)
+                .expect("TX desc in DMA")
+                .to_vec();
+            assert!(bytes.len() >= 12 + 14);
+            let frame = bytes[12..].to_vec();
+            self.handle_tx_frame(&frame);
+            let u_slot = usize::from(self.tx_used_idx % 8);
+            let u_off = 4 + 8 * u_slot;
+            self.dma[6][u_off..u_off + 4].copy_from_slice(&u32::from(head).to_le_bytes());
+            self.dma[6][u_off + 4..u_off + 8].copy_from_slice(&0u32.to_le_bytes());
+            self.tx_used_idx = self.tx_used_idx.wrapping_add(1);
+            self.write_u16(6, 2, self.tx_used_idx);
+        }
+        let rx_avail_idx = self.read_u16(1, 2);
+        while self.rx_avail_seen != rx_avail_idx {
+            let Some(frame) = self.rx_queue.pop_front() else {
+                break;
+            };
+            let ring_slot = usize::from(self.rx_avail_seen % 8);
+            let head = self.read_u16(1, 4 + 2 * ring_slot);
+            self.rx_avail_seen = self.rx_avail_seen.wrapping_add(1);
+            let (addr, cap, _flags) = self.read_desc(0, head);
+            let total = 12 + frame.len();
+            assert!(total <= cap as usize);
+            self.rx_slots_seen.insert(addr - (Self::BASE + 0x3000));
+            let dst = self.dma_slice_mut(addr, total).expect("RX desc in DMA");
+            dst[..12].fill(0);
+            dst[12..total].copy_from_slice(&frame);
+            let u_slot = usize::from(self.rx_used_idx % 8);
+            let u_off = 4 + 8 * u_slot;
+            self.dma[2][u_off..u_off + 4].copy_from_slice(&u32::from(head).to_le_bytes());
+            self.dma[2][u_off + 4..u_off + 8].copy_from_slice(&(total as u32).to_le_bytes());
+            self.rx_used_idx = self.rx_used_idx.wrapping_add(1);
+            self.write_u16(2, 2, self.rx_used_idx);
+        }
+    }
+}
+
+impl fos_frame_pci::Device for LoopbackVirtioNic {
+    fn claim(&self) -> &fos_frame_pci::Claim {
+        self.inner.claim()
+    }
+
+    fn read(&mut self, pa: u64, len: u8) -> Option<u32> {
+        self.inner.read(pa, len)
+    }
+
+    fn write(&mut self, pa: u64, len: u8, value: u32) -> Option<()> {
+        self.inner.write(pa, len, value)?;
+        if pa == BAR4 + 0x14 && value == 0 {
+            self.rx_avail_seen = 0;
+            self.rx_used_idx = 0;
+            self.tx_avail_seen = 0;
+            self.tx_used_idx = 0;
+        }
+        if (BAR4 + 0x3000..BAR4 + 0x4000).contains(&pa) {
+            self.pump_queues();
+        }
+        Some(())
+    }
+
+    fn page_read(&mut self, pa: u64, out: &mut [u8]) -> Option<()> {
+        self.inner.pages += 1;
+        out.copy_from_slice(self.dma_slice(pa, out.len())?);
+        Some(())
+    }
+
+    fn page_write(&mut self, pa: u64, bytes: &[u8]) -> Option<()> {
+        self.inner.pages += 1;
+        self.dma_slice_mut(pa, bytes.len())?.copy_from_slice(bytes);
+        Some(())
+    }
+
+    fn store_u16_release(&mut self, pa: u64, value: u16) -> Option<()> {
+        self.page_write(pa, &value.to_le_bytes())
+    }
+
+    fn load_u16_acquire(&mut self, pa: u64) -> Option<u16> {
+        let mut bytes = [0u8; 2];
+        self.page_read(pa, &mut bytes)?;
+        Some(u16::from_le_bytes(bytes))
+    }
+
+    fn bus_master(&mut self, on: bool) -> Result<(), fos_frame_pci::PciError> {
+        self.inner.bus_master(on)
+    }
+
+    fn poison(&mut self) {
+        self.inner.poison();
+    }
+
+    fn msix_entry(&self) -> Option<u16> {
+        self.inner.msix_entry()
+    }
+
+    fn wait_interrupt(&mut self) -> Option<u64> {
+        self.inner.wait_interrupt()
+    }
+}
+
+impl fos_frame_pci::Nic for LoopbackVirtioNic {
+    fn pages(&self) -> [u64; 8] {
+        self.inner.pages()
+    }
+
+    fn record_arp(&mut self, arp: Result<fos_frame_pci::Arp, &'static str>) {
+        self.inner.record_arp(arp);
+    }
+}
+
+fn verify_virtio_nic_tcp_and_http_loopback() {
+    use fos_boot::nucleus::{
+        LAB_GATEWAY, LAB_IP, NET_HTTP_GET_PATH, NET_TCP_ECHO_PAYLOAD, http_get_on_nic,
+        resolve_boot_gateway, tcp_echo_on_nic,
+    };
+    use fos_nucleus_region::net_proto::TcpEndpoint;
+
+    // 1. ARP -> TCP echo over real 8-page split virtqueues (proves double-buffered RX slots!).
+    let mut echo_nic = LoopbackVirtioNic::new(LoopbackPeer::Echo {
+        srv: TcpEndpoint::new(101, LAB_GATEWAY, 18081, LAB_IP, 49152, true),
+        echoed: 0,
+        ident: 10,
+        drop_first_data: false,
+        rst_on_syn: false,
+    });
+    let arp = resolve_boot_gateway(&mut echo_nic, 16).unwrap();
+    assert_eq!(arp.mac, NIC_MAC);
+    assert_eq!(arp.gateway_mac, LoopbackVirtioNic::GW_MAC);
+    echo_nic.inner.master.clear();
+    let echo = tcp_echo_on_nic(
+        &mut echo_nic,
+        arp,
+        LAB_GATEWAY,
+        18081,
+        49152,
+        NET_TCP_ECHO_PAYLOAD,
+        48,
+        16,
+        4,
+    )
+    .unwrap();
+    assert_eq!(echo.port, 18081);
+    assert_eq!(echo.echo_len, NET_TCP_ECHO_PAYLOAD.len());
+    assert!(echo.frames_sent >= 4);
+    assert!(echo.frames_received >= 3);
+    assert_eq!(echo.retransmits, 0);
+    assert!(echo.peer_closed);
+    assert_eq!(echo_nic.inner.master, [true, false]);
+    assert!(!echo_nic.inner.poisoned);
+    assert!(echo_nic.rx_slots_seen.contains(&0));
+    assert!(echo_nic.rx_slots_seen.contains(&2048));
+
+    // 2. Single dropped data segment -> RTO retransmit fires and completes TCP echo cleanly!
+    let mut retx_nic = LoopbackVirtioNic::new(LoopbackPeer::Echo {
+        srv: TcpEndpoint::new(102, LAB_GATEWAY, 18081, LAB_IP, 49152, true),
+        echoed: 0,
+        ident: 20,
+        drop_first_data: true,
+        rst_on_syn: false,
+    });
+    let retx = tcp_echo_on_nic(
+        &mut retx_nic,
+        arp,
+        LAB_GATEWAY,
+        18081,
+        49152,
+        NET_TCP_ECHO_PAYLOAD,
+        48,
+        16,
+        4,
+    )
+    .unwrap();
+    assert_eq!(retx.echo_len, NET_TCP_ECHO_PAYLOAD.len());
+    assert!(retx.retransmits >= 1);
+    assert!(retx.peer_closed);
+    assert_eq!(retx_nic.inner.master, [true, false]);
+
+    // 3. HTTP/1.0 GET /os-release with >128-byte payload + BLAKE3 body digest prefix verification!
+    let http_body = b"NAME=\"FrankenOS\"\nID=frankenos\nVERSION=\"0.1-nic\"\n\
+                      PROOF=virtio-net-http-loopback-0123456789abcdefghijklmnopqrstuvwxyz\n\
+                      SECOND_LINE=multi-chunk-ingest-over-split-virtqueue-verified\n";
+    let expected_hash = fos_nucleus_region::bootfs::blake3_hash(http_body);
+    let mut http_nic = LoopbackVirtioNic::new(LoopbackPeer::Http {
+        srv: TcpEndpoint::new(202, LAB_GATEWAY, 18082, LAB_IP, 49153, true),
+        replied: false,
+        ident: 30,
+        body: http_body.to_vec(),
+    });
+    let http = http_get_on_nic(
+        &mut http_nic,
+        arp,
+        LAB_GATEWAY,
+        18082,
+        49153,
+        "10.0.2.2",
+        NET_HTTP_GET_PATH,
+        48,
+        16,
+        4,
+    )
+    .unwrap();
+    assert_eq!(http.port, 18082);
+    assert_eq!(http.status_code, 200);
+    assert_eq!(http.body_len, http_body.len());
+    assert_eq!(http.body_hash8, expected_hash[..8]);
+    assert!(http.frames_sent >= 4);
+    assert!(http.frames_received >= 2);
+    assert_eq!(http_nic.inner.master, [true, false]);
+    assert!(!http_nic.inner.poisoned);
+
+    // 4. Negative controls: RST -> net_tcp; refused MMIO -> net_refused; stuck reset -> poisoned!
+    let mut rst_nic = LoopbackVirtioNic::new(LoopbackPeer::Echo {
+        srv: TcpEndpoint::new(103, LAB_GATEWAY, 18081, LAB_IP, 49152, true),
+        echoed: 0,
+        ident: 40,
+        drop_first_data: false,
+        rst_on_syn: true,
+    });
+    assert_eq!(
+        tcp_echo_on_nic(
+            &mut rst_nic,
+            arp,
+            LAB_GATEWAY,
+            18081,
+            49152,
+            NET_TCP_ECHO_PAYLOAD,
+            16,
+            16,
+            4,
+        ),
+        Err("net_tcp")
+    );
+    assert_eq!(rst_nic.inner.master, [true, false]);
+    assert!(!rst_nic.inner.poisoned);
+
+    let mut refused_nic = LoopbackVirtioNic::new(LoopbackPeer::Echo {
+        srv: TcpEndpoint::new(104, LAB_GATEWAY, 18081, LAB_IP, 49152, true),
+        echoed: 0,
+        ident: 50,
+        drop_first_data: false,
+        rst_on_syn: false,
+    });
+    refused_nic.inner.refuse = Some(BAR4 + 0x3000);
+    assert_eq!(
+        tcp_echo_on_nic(
+            &mut refused_nic,
+            arp,
+            LAB_GATEWAY,
+            18081,
+            49152,
+            NET_TCP_ECHO_PAYLOAD,
+            16,
+            16,
+            4,
+        ),
+        Err("net_refused")
+    );
+    assert_eq!(refused_nic.inner.master, [true, false]);
+
+    let mut stuck_nic = LoopbackVirtioNic::new(LoopbackPeer::Echo {
+        srv: TcpEndpoint::new(105, LAB_GATEWAY, 18081, LAB_IP, 49152, true),
+        echoed: 0,
+        ident: 60,
+        drop_first_data: false,
+        rst_on_syn: false,
+    });
+    stuck_nic.inner.stuck_after = Some(2);
+    assert_eq!(
+        tcp_echo_on_nic(
+            &mut stuck_nic,
+            arp,
+            LAB_GATEWAY,
+            18081,
+            49152,
+            NET_TCP_ECHO_PAYLOAD,
+            16,
+            16,
+            4,
+        ),
+        Err("probe_poisoned")
+    );
+    assert_eq!(stuck_nic.inner.master, [true, false]);
+    assert!(stuck_nic.inner.poisoned);
 }
 
 #[test]

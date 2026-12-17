@@ -989,3 +989,150 @@ pub fn exchange_frame(
         Ok(len)
     })
 }
+
+/// Active guarded multi-frame virtio-net session inside [`with_net_session`].
+/// Keeps two non-overlapping 1526-byte receive slots (offsets `0` and `2048` inside the
+/// 4096-byte RX page) armed across multiple TX/RX steps so back-to-back TCP bursts from
+/// QEMU SLIRP (`ACK` + `PSH|ACK` + `FIN`) never stall the receive ring.
+pub struct NetSession<'a, R: Regs, M: RingMemory> {
+    session: &'a mut Session<2>,
+    regs: &'a mut R,
+    mem: &'a mut M,
+    frames: NetFrames,
+    /// Descriptor head currently posted in RX slot 0 (offset 0) and slot 1 (offset 2048).
+    rx_slots: [Option<u16>; 2],
+}
+
+const NET_RX_SLOT_OFFSETS: [u64; 2] = [0, 2048];
+
+impl<R: Regs, M: RingMemory> NetSession<'_, R, M> {
+    fn arm_rx(&mut self) -> Result<(), ProbeError> {
+        let [rx, _] = self.session.lanes;
+        let mut posted_any = false;
+        for (slot, &offset) in self.rx_slots.iter_mut().zip(&NET_RX_SLOT_OFFSETS) {
+            if slot.is_none() {
+                self.mem
+                    .write(self.frames.receive.buffer + offset, &[0; NET_HEADER]);
+                let desc = device_write(rx.buffer, offset, (NET_HEADER + MAX_FRAME) as u64);
+                let (head, _) = publish(
+                    &mut self.session.guard,
+                    self.mem,
+                    rx.queue,
+                    &[desc],
+                    &mut self.session.budget,
+                )?;
+                *slot = Some(head);
+                posted_any = true;
+            }
+        }
+        if posted_any {
+            self.regs.write(rx.notify, Width::B2, u32::from(rx.queue));
+        }
+        Ok(())
+    }
+
+    /// Arm both receive slots if empty, optionally transmit one raw Ethernet II frame
+    /// (14..=1514 bytes, no FCS), and poll the receive queue up to `rx_polls` times.
+    ///
+    /// Returns `Ok(Some(len))` when a valid Ethernet frame arrives into `rx_out[..len]`,
+    /// or `Ok(None)` when `rx_polls` expires without a frame (leaving both RX slots armed
+    /// for the next step). Any transport/guard error or malformed virtio-net header fails
+    /// closed immediately.
+    pub fn step(
+        &mut self,
+        tx: Option<&[u8]>,
+        rx_out: &mut [u8],
+        tx_polls: u32,
+        rx_polls: u32,
+    ) -> Result<Option<usize>, ProbeError> {
+        self.arm_rx()?;
+        let [rx, tx_lane] = self.session.lanes;
+        if let Some(frame) = tx {
+            if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) {
+                return Err(ProbeError::Request(frame.len()));
+            }
+            self.mem
+                .write(self.frames.transmit.buffer, &[0; NET_HEADER]);
+            self.mem
+                .write(self.frames.transmit.buffer + NET_HEADER as u64, frame);
+            let sent = device_read(tx_lane.buffer, 0, (NET_HEADER + frame.len()) as u64);
+            self.session
+                .exchange(self.regs, self.mem, tx_lane, &[sent], tx_polls)?;
+        }
+        let mut got = None;
+        for _ in 0..rx_polls {
+            if let Some(reaped) = reap(
+                &mut self.session.guard,
+                self.mem,
+                rx.queue,
+                &mut self.session.budget,
+            )? {
+                got = Some(reaped);
+                break;
+            }
+        }
+        let Some(reaped) = got else {
+            return Ok(None);
+        };
+        let slot_idx = self
+            .rx_slots
+            .iter()
+            .position(|&h| h == Some(reaped.head))
+            .ok_or(ProbeError::BadFrame)?;
+        self.rx_slots[slot_idx] = None;
+        let offset = NET_RX_SLOT_OFFSETS[slot_idx];
+        let len = (reaped.written as usize)
+            .checked_sub(NET_HEADER)
+            .filter(|len| *len >= MIN_FRAME)
+            .ok_or(ProbeError::BadFrame)?;
+        let mut header = [0u8; NET_HEADER];
+        self.mem
+            .read(self.frames.receive.buffer + offset, &mut header);
+        let [flags, gso, _, _, _, _, _, _, _, _, lo, hi] = header;
+        if flags != 0 || gso != 0 || u16::from_le_bytes([lo, hi]) > 1 {
+            return Err(ProbeError::BadFrame);
+        }
+        let received = rx_out.get_mut(..len).ok_or(ProbeError::BadFrame)?;
+        self.mem.read(
+            self.frames.receive.buffer + offset + NET_HEADER as u64,
+            received,
+        );
+        Ok(Some(len))
+    }
+}
+
+/// Run a guarded multi-frame virtio-net exchange over one RX/TX queue pair and always
+/// reset the function before returning. If reset is not confirmed, returns
+/// [`ProbeError::FramesPoisoned`] so the caller poisons the DMA loan.
+pub fn with_net_session<R, M, T, F>(
+    layout: &Layout,
+    regs: &mut R,
+    mem: &mut M,
+    frames: NetFrames,
+    f: F,
+) -> Result<T, ProbeError>
+where
+    R: Regs,
+    M: RingMemory,
+    F: FnOnce(&mut NetSession<'_, R, M>) -> Result<T, ProbeError>,
+{
+    let plan = Plan {
+        class: VirtioDeviceClass::Net,
+        requested: NET_REQUESTED,
+        lanes: [
+            (NET_RECEIVE, frames.receive),
+            (NET_TRANSMIT, frames.transmit),
+        ],
+        vector: None,
+    };
+    with_session(layout, plan, regs, mem, |session, regs, mem| {
+        let mut net = NetSession {
+            session,
+            regs,
+            mem,
+            frames,
+            rx_slots: [None; 2],
+        };
+        f(&mut net)
+    })
+}
