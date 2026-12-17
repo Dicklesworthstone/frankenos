@@ -7,8 +7,8 @@
 schema = 1
 
 # ============================================================================
-# fos-boot / bin / fos-boot (crates/frame/fos-boot/src/main.rs) — 25 sites
-# Source inventory: 23 on x86_64-unknown-uefi, 23 on aarch64-unknown-uefi (union: 25)
+# fos-boot / bin / fos-boot (crates/frame/fos-boot/src/main.rs) — 29 sites
+# Source inventory: 27 on x86_64-unknown-uefi, 27 on aarch64-unknown-uefi (union: 29)
 # ============================================================================
 
 [[sites]]
@@ -121,7 +121,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 613
+line = 648
 invariant = "FOS-INV-01"
 safety_invariant = "firmware_table (arm_resources on aarch64, x86_ecam on x86_64) runs before ExitBootServices over a stable initialized firmware table and verifies addr..addr+len is non-zero and contained inside one readable UEFI table memory descriptor before slicing; only decoded scalars escape"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;unit:fos-frame-aarch64-tests-frm03;unit:fos-frame-pci-tests-frm10_pci;observed:oq60-table-memory"
@@ -134,7 +134,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 895
+line = 934
 invariant = "FOS-INV-01"
 safety_invariant = "Unique unmangled UEFI PE entry point symbol efi_main exported once in the final fos-boot binary"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;static:registry-check"
@@ -147,7 +147,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 905
+line = 944
 invariant = "FOS-INV-01"
 safety_invariant = "system_table was checked non-null at UEFI efi_main entry and remains valid for the boot phase"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;static:registry-check"
@@ -160,7 +160,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 910
+line = 949
 invariant = "FOS-INV-01"
 safety_invariant = "st.boot_services was checked non-null and is used strictly prior to ExitBootServices"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;static:registry-check"
@@ -173,7 +173,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 912
+line = 951
 invariant = "FOS-INV-01"
 safety_invariant = "st.runtime_services was checked non-null and is only invoked for fail-closed shutdown before ExitBootServices"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;static:registry-check"
@@ -950,7 +950,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1282
+line = 1353
 invariant = "FOS-INV-01"
 safety_invariant = "An atomic claim serializes every borrow of the BSP allocation metadata, with no allocator use by IRQ handlers"
 evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
@@ -963,7 +963,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1304
+line = 1375
 invariant = "FOS-INV-01"
 safety_invariant = "Frame exclusively lends a checked, aligned range of conventional RAM for all slab slots and whole runs until successful drain"
 evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
@@ -976,7 +976,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1307
+line = 1378
 invariant = "FOS-INV-01"
 safety_invariant = "Each returned physical address names an aligned claimed slot or run in identity mapped RAM outside the image and firmware reservations"
 evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
@@ -989,7 +989,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1316
+line = 1387
 invariant = "FOS-INV-01"
 safety_invariant = "GlobalAlloc caller transfers a live pointer and matching layout after the last use, allowing release of its slot or whole run"
 evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
@@ -1002,7 +1002,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1294
+line = 1365
 invariant = "FOS-INV-01"
 safety_invariant = "Only the successful acquire claimant borrows the UnsafeCell contents and the exclusive borrow ends before the release store"
 evidence = "static:registry-check;FRM.02:ready;FRM.03:ready"
@@ -1015,7 +1015,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1757
+line = 1828
 invariant = "FOS-INV-01"
 safety_invariant = "Volatile aligned words cover only the audited supervisor RW NX identity span with no live allocations before publication and after drain"
 evidence = "static:registry-check;lab09:final_efi_map_owns_each_bootstrap_frame_once;FRM.02:ready;FRM.03:ready"
@@ -1028,7 +1028,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1344
+line = 1415
 invariant = "FOS-INV-01"
 safety_invariant = "global_asm of data and ring-3 code in read-only data: the x86_64 loaded program's ELF image, which the loader never executes; Nucleus copies it into the loaded window and Frame maps it for ring 3 only"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:loaded_program_pages_and_stack_are_composed_exactly;FRM.02:proc"
@@ -1041,7 +1041,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1504
+line = 1575
 invariant = "FOS-INV-01"
 safety_invariant = "global_asm of data and EL0 code in read-only data: the aarch64 loaded program's ELF image, which the loader never executes; Nucleus copies it into the loaded window and Frame maps it for EL0 only"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:loaded_program_pages_and_stack_are_composed_exactly;FRM.03:proc"
@@ -1054,7 +1054,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1708
+line = 1779
 invariant = "FOS-INV-01"
 safety_invariant = "Declares the x86_64 loaded program's two global_asm labels, used only for their addresses"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;FRM.02:proc"
@@ -1067,7 +1067,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1715
+line = 1786
 invariant = "FOS-INV-01"
 safety_invariant = "Declares the aarch64 loaded program's two global_asm labels, used only for their addresses"
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;FRM.03:proc"
@@ -1080,12 +1080,64 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 1723
+line = 1794
 invariant = "FOS-INV-01"
 safety_invariant = "A shared slice between two labels of one assembled blob in the loader's read-only data, start before end; nothing writes it"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;static:registry-check;FRM.02:proc;FRM.03:proc"
 fallback = "Nucleus's ELF validation refuses a malformed image (reason=loaded_elf)"
 no_claim = "No claim beyond the blob's bounds"
+
+[[sites]]
+id = "SITE-BOOT-026"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 589
+invariant = "FOS-INV-01"
+safety_invariant = "An atomic claim serializes every borrow of the firmware memory-map buffer; the loader runs on the boot CPU alone"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;static:registry-check;FRM.02:ready;FRM.03:ready"
+fallback = "A nested claim gets no buffer and the boot fails closed (a refused discovery or reason=map_buffer_busy)"
+no_claim = "No concurrent or multicore access"
+
+[[sites]]
+id = "SITE-BOOT-027"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 600
+invariant = "FOS-INV-01"
+safety_invariant = "Only the successful acquire claimant borrows the map bytes; the closure cannot keep the borrow, which ends before the release store"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;static:registry-check;FRM.02:ready;FRM.03:ready"
+fallback = "On contention return no buffer, without waiting"
+no_claim = "No fairness or progress guarantee"
+
+[[sites]]
+id = "SITE-BOOT-028"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 1263
+invariant = "FOS-INV-01"
+safety_invariant = "The boot frame pool is reached only through a claim that is taken once and never released"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;static:registry-check;FRM.02:ready;FRM.03:ready"
+fallback = "A second claim gets no slot and the boot fails closed (reason=frame_pool_taken)"
+no_claim = "No shared or multicore access to the pool"
+
+[[sites]]
+id = "SITE-BOOT-029"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 1274
+invariant = "FOS-INV-01"
+safety_invariant = "The one successful acquire claimant receives the only reference to the pool's slot, for the rest of the boot"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi+aarch64-unknown-uefi;static:registry-check;FRM.02:ready;FRM.03:ready"
+fallback = "Refuse every later claim"
+no_claim = "No release or reuse of the slot"
 
 [[sites]]
 id = "SITE-X86-029"
