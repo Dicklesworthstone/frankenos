@@ -99,12 +99,37 @@ def prepare_esp(root: Path, arch: str, efi: bytes, attempt: str, *, bad_mac: boo
     return source.read_bytes()[first * 512:(first + length) * 512]
 
 
+RAW_REFUSALS = {
+    "raw-missing": "raw_missing",
+    "raw-selector": "raw_selector",
+    "raw-journal": "raw_mac",
+    "raw-payload": "raw_digest",
+}
+GUEST_CASES = ("clean-1", "clean-2", "journal-mac", *RAW_REFUSALS)
+
+
+def initial_selector(reference: bytes, build: dict[str, Any]) -> bytes:
+    """Provision the initial selection from the independently verified repeat build."""
+    if hashlib.sha256(reference).hexdigest() != build["image_sha256"]:
+        raise ValueError("reference changed after verification")
+    offset = cold_partition_start(reference) + 8192
+    sector = reference[offset:offset + 512]
+    if (sector[:8] != b"FOSJRNL1" or int.from_bytes(sector[8:16], "little") != 1
+            or sector[24:26] != b"\x01\0" or sector[32:64].hex() != build["payload_sha256"]):
+        raise ValueError("expected the initial committed A publication")
+    table = (len(reference) // 512).to_bytes(8, "little")
+    table += b"".join(reference[i:i + 48] for i in range(1024, 1024 + 10 * 128, 128))
+    return (b"FOSRAW01" + hashlib.sha256(sector).digest() + bytes.fromhex(build["envelope_sha256"])
+            + bytes.fromhex(build["layout_identity"]) + hashlib.sha256(table).digest())
+
+
 def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str) -> None:
     import test_frm02_e2e as frame
     from test_frm03_e2e import VIRT_INVENTORY
 
     arch, attempt = event["arch"], event["attempt"]
-    refuse = event["mode"] == "refuse"
+    case = event["case"]
+    refuse = case == "journal-mac"
     qemu = shutil.which(f"qemu-system-{arch}")
     firmware = frame.lab06.find_edk2_firmware(arch)
     if not qemu or not firmware:
@@ -137,6 +162,11 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
 
     guest = root / "guest.img"
     repeat = root / "repeat.img"
+    rc, _, err, _, leak = run_bin(
+        bin_path, ["build", "--arch", arch, "--qemu-esp", str(volume), "--out", str(guest)], canary
+    )
+    if leak or rc != 1 or "--expected-esp" not in err or guest.exists():
+        raise ValueError("missing ESP pin must name --expected-esp and leave no output")
     builds = [command(["build", "--qemu-esp", str(volume), "--out", str(target)])
               for target in (guest, repeat)]
     before = guest.read_bytes()
@@ -167,48 +197,111 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         out.write(altered)
     if command([*verify, str(corrupt)], reject=True)["reason"] != "QEMU ESP layout, loader or digest mismatch":
         raise ValueError("altered ESP did not trip its signed binding")
-    event["host_checks"] = ["repeat-build", "verify", "reject-wrong-pin", "reject-changed-esp"]
+    event["host_checks"] = ["reject-missing-pin", "repeat-build", "verify",
+                            "reject-wrong-pin", "reject-changed-esp"]
 
+    if command([*verify, str(repeat)]) != original:
+        raise ValueError("independent reference failed signed verification")
+    selector = initial_selector(repeat.read_bytes(), builds[1])
+    if case == "raw-selector":
+        selector = selector[:8] + bytes([selector[8] ^ 1]) + selector[9:]
+    if case == "raw-missing":
+        selector = None
+    event["selector_sha256"] = hashlib.sha256(selector).hexdigest() if selector else None
+
+    # Damage only a separate guest copy, after provisioning. Preserve the
+    # signed build, reference, and external choice for independent inspection.
+    expected_verify = original
+    damaged = case in ("raw-journal", "raw-payload")
+    if damaged:
+        if case == "raw-journal":
+            offset = cold_partition_start(before) + 8192 + 480
+            reason = "initial cold journal check failed"
+        else:
+            entry = 1024 + 2 * 128
+            start = int.from_bytes(before[entry + 32:entry + 40], "little") * 512
+            offset = start + int.from_bytes(before[start + 40:start + 48], "little")
+            reason = "slot payload SHA-256 mismatch"
+        before = before[:offset] + bytes([before[offset] ^ 1]) + before[offset + 1:]
+        guest = root / "fault.img"
+        with guest.open("xb") as out:
+            out.write(before)
+        expected_verify = command([*verify, str(guest)], reject=True)
+        if not expected_verify["reason"].startswith(reason):
+            raise ValueError("wrong host refusal of damaged raw partition")
+        event["fault_offset"] = offset
+    event["before_sha256"] = hashlib.sha256(before).hexdigest()
     disk = frame.disk_facts(guest)
     if guest.read_bytes() != before:
         raise ValueError("generated disk changed before boot")
-    result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, [], attempt)
+    result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, [], attempt,
+                                 rel01_selector=selector)
     required = (("FOS_BOOT:loader", "reason=journal_mac", "fail") if refuse else
                 ("elf=1", "bootfs=1", "file=1", "calls=8", "table=1", "retired=1", "reclaimed=64"))
     after = guest.read_bytes()
-    event.update(markers=result["marker_lines"], stages=result["judged"]["stages_passed"],
+    event.update(markers=result["marker_lines"], slot_lines=result["slot_lines"],
+                 stages=result["judged"]["stages_passed"],
                  after_sha256=hashlib.sha256(after).hexdigest(), replay_argv=result["argv"])
-    problem = frame.case_divergence(result, arch, attempt, event["mode"], required,
-                                    frame.case_inventory(inventory, []), disk)
+    if result["timed_out"]:
+        event["detail"] = "QEMU did not shut down before the deadline"
+        return
+    expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 ok"]
+                     if event["mode"] == "pass" else [])
+    if case in RAW_REFUSALS:
+        # A post-firmware refusal must end at ready, before either program.
+        reason = f"reason={RAW_REFUSALS[case]}"
+        problem = frame.case_divergence(result, arch, attempt, "loaded", (reason, None))
+        if b"FOS_" in (result.get("console") or b""):
+            raise ValueError("raw refusal reached the user console")
+    else:
+        problem = frame.case_divergence(result, arch, attempt, event["mode"], required,
+                                        frame.case_inventory(inventory, []), disk)
+    if not problem and result["slot_lines"] != expected_slot:
+        problem = "wrong or missing raw slot verification marker"
     problem = problem or frame.image_divergence(before, after, event["mode"])
     if problem:
         raise ValueError(problem)
-    if command([*verify, str(guest)]) != original:
+    if command([*verify, str(guest)], reject=damaged) != expected_verify:
         raise ValueError("signed verification changed after boot")
     event["host_checks"].append("verify-after-shutdown")
     event["status"] = "passed"
 
 
+def guest_verdict(events: list[dict[str, Any]]) -> dict[str, Any]:
+    expected = Counter((arch, case) for arch in ("x86_64", "aarch64")
+                       for case in GUEST_CASES)
+    observed = Counter((row["arch"], row["case"]) for row in events)
+    missing = sorted((expected - observed).elements())
+    unexpected = sorted((observed - expected).elements())
+    counts = Counter(row["status"] for row in events)
+    if missing or unexpected or set(counts) - {"passed", "did-not-run"}:
+        status = "failed"
+    else:
+        status = "did-not-run" if counts["did-not-run"] else "passed"
+    return {"status": status, "expected": len(expected), "passed": counts["passed"],
+            "failed": counts["failed"], "unrun": counts["did-not-run"] + len(missing),
+            "missing": missing, "unexpected": unexpected}
+
+
 def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str) -> dict[str, Any]:
     events = []
     for arch in ("x86_64", "aarch64"):
-        for case in ("clean-1", "clean-2", "journal-mac"):
-            event = {"run": run, "arch": arch, "step": len(events) + 1,
+        for case in GUEST_CASES:
+            started = time.monotonic()
+            event = {"run": run, "arch": arch, "case": case, "step": len(events) + 1,
                      "attempt": f"{run}-{arch}-{case}", "status": "did-not-run",
-                     "mode": "refuse" if case == "journal-mac" else "pass"}
+                     "mode": "refuse" if case in RAW_REFUSALS or case == "journal-mac" else "pass"}
             events.append(event)
             try:
                 boot_generated(bin_path, images[arch].read_bytes(), event, canary)
-            except FileNotFoundError as exc:
+            except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
                 event["detail"] = str(exc)
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
                 event.update(status="failed", detail=str(exc))
-    counts = Counter(row["status"] for row in events)
-    status = "failed" if counts["failed"] else "passed" if counts["passed"] == 6 else "did-not-run"
+            event["elapsed_ms"] = int((time.monotonic() - started) * 1000)
     return {"evidence_class": "Native", "scope": "fixed QEMU validation guests",
             "builder_sha256": hashlib.sha256(bin_path.read_bytes()).hexdigest(),
-            "status": status, "passed": counts["passed"], "failed": counts["failed"],
-            "unrun": counts["did-not-run"], "events": events}
+            **guest_verdict(events), "events": events}
 
 
 def run_cli_disposable_suite(
@@ -419,7 +512,9 @@ def run_cli_disposable_suite(
             "layout_mismatch_refused": True,
         }
         return True, payload, "ok", total_ms, leaked
-    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         # Keep both attempts and every case in the report, including bad
         # JSON and missing outputs. Never echo potentially sensitive bytes.
         return False, {}, f"disposable image check failed ({type(exc).__name__})", total_ms, leaked
@@ -428,14 +523,17 @@ def run_cli_disposable_suite(
 
 
 def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
+    if not isinstance(p, dict) or p.get("status") != "passed" or p.get("unit") != unit:
+        return f"expected a passing result from {unit}"
     if unit == "fos-p3h":
-        if not (p.get("x86_64_verified") and p.get("aarch64_verified") and p.get("swapped_x86_rejected") and p.get("swapped_arm_rejected")):
+        if not all(p.get(k) is True for k in ("x86_64_verified", "aarch64_verified",
+                                               "swapped_x86_rejected", "swapped_arm_rejected")):
             return f"missing fos-p3h invariants: {p}"
     elif unit == "fos-4877":
-        if not (p.get("clean_gpt_verified") and p.get("overlap_refused")):
+        if not (p.get("clean_gpt_verified") is True and p.get("overlap_refused") is True):
             return f"missing fos-4877 invariants: {p}"
     elif unit == "fos-01nn":
-        if not (p.get("deterministic_rebuild") and p.get("offset_tamper_refused")):
+        if not (p.get("deterministic_rebuild") is True and p.get("offset_tamper_refused") is True):
             return f"missing fos-01nn invariants: {p}"
     elif unit == "fos-m521":
         controls = ("layout_mismatch_refused", "invalid_k_refused", "single_segment_preserved_debit",
@@ -448,12 +546,14 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
                 or any(type(v) is not int for v in generations.values())):
             return "expected selected generation 4 after both installed slot B commits"
     elif unit == "fos-y6wn":
-        if not (p.get("swapped_rejected") and p.get("image_bytes") == 524288
+        if not (p.get("swapped_rejected") is True and p.get("image_bytes") == 524288
                 and p.get("journal_refusals") == 6 and p.get("init_refusals") == 6):
             return f"missing fos-y6wn invariants: {p}"
     elif unit == "fos-lax0":
-        if not (p.get("deterministic_rebuild") and p.get("layout_mismatch_refused")):
+        if not (p.get("deterministic_rebuild") is True and p.get("layout_mismatch_refused") is True):
             return f"missing fos-lax0 invariants: {p}"
+    else:
+        return "unknown REL.01 unit"
     return None
 
 
@@ -475,43 +575,42 @@ def main() -> int:
     events: list[dict[str, Any]] = []
     step = 0
     failed = False
+    unrun = 0
 
     for attempt_idx in (1, 2):
         attempt = f"attempt-{attempt_idx}"
         for case_id, unit in FROZEN_CASES:
             step += 1
-            if unit in ("fos-y6wn", "fos-lax0"):
-                ok, payload, detail, ms, leaked = run_cli_disposable_suite(bin_path, case_id, canary)
-                replay = f"python3 -IB scripts/test_rel01_e2e.py --bin {bin_path}"
-            else:
-                rc, out, err, ms, leaked = run_bin(bin_path, ["rel01", case_id], canary)
-                replay = f"fos-image rel01 {case_id}"
-                ok = False
-                payload = {}
-                detail = "ok"
-                if rc != 0:
-                    detail = f"rc={rc} err={err[:200]!r}"
+            disposable = unit in ("fos-y6wn", "fos-lax0")
+            replay = (f"python3 -IB scripts/test_rel01_e2e.py --bin {bin_path}" if disposable
+                      else f"fos-image rel01 {case_id}")
+            started = time.monotonic()
+            payload = {}
+            leaked = False
+            status = "failed"
+            try:
+                if disposable:
+                    ok, payload, detail, _, leaked = run_cli_disposable_suite(bin_path, case_id, canary)
                 else:
-                    try:
+                    rc, out, _, _, leaked = run_bin(bin_path, ["rel01", case_id], canary)
+                    ok = rc == 0
+                    detail = f"rc={rc}"
+                    if ok:
                         payload = json.loads(out)
-                        inv = check_unit_invariants(unit, payload)
-                        if inv is not None:
-                            detail = inv
-                        else:
-                            ok = True
-                    except json.JSONDecodeError as exc:
-                        detail = f"invalid json: {exc}"
-            if ok and unit in ("fos-y6wn", "fos-lax0"):
-                inv = check_unit_invariants(unit, payload)
-                if inv is not None:
-                    ok = False
-                    detail = inv
+                if ok:
+                    problem = check_unit_invariants(unit, payload)
+                    if not problem and not disposable and payload.get("case") != case_id:
+                        problem = "result belongs to another case"
+                    status = "failed" if problem else "passed"
+                    detail = problem or "ok"
+            except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+                status, detail = "did-not-run", type(exc).__name__
+            except (OSError, ValueError) as exc:
+                detail = type(exc).__name__
             if leaked:
-                ok = False
-                detail = "canary leaked into stdout/stderr"
-
-            if not ok:
-                failed = True
+                status, detail = "failed", "canary leaked into stdout/stderr"
+            failed |= status == "failed"
+            unrun += status == "did-not-run"
             fixture_digest = hashlib.sha256(
                 json.dumps(payload, sort_keys=True).encode("utf-8")
             ).hexdigest()[:16]
@@ -522,9 +621,9 @@ def main() -> int:
                     "step": step,
                     "unit": unit,
                     "case": case_id,
-                    "status": "passed" if ok else "failed",
+                    "status": status,
                     "detail": detail,
-                    "elapsed_ms": ms,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
                     "leaked_canary": leaked,
                     "fixture_digest": fixture_digest,
                     "evidence_class": "Hosted",
@@ -549,17 +648,20 @@ def main() -> int:
         for case_id in sorted(set(c.keys()) - expected):
             unexpected.append(f"{att}:{case_id}")
 
-    if missing or unexpected:
+    if not expected or missing or unexpected:
         failed = True
 
     summary = {
         "run": run_id,
-        "status": "failed" if failed else "passed",
+        "status": "failed" if failed else "did-not-run" if unrun else "passed",
         "evidence_class": "Hosted",
         "qualifies_qemu_boot": False,
         "attempts": 2,
         "expected_cases_per_attempt": len(FROZEN_CASES),
         "total_events": len(events),
+        "passed": sum(row["status"] == "passed" for row in events),
+        "failed": sum(row["status"] == "failed" for row in events),
+        "unrun": unrun,
         "missing": missing,
         "unexpected": unexpected,
         "events": events,
@@ -567,11 +669,12 @@ def main() -> int:
     if args.efi_x86_64 and args.efi_aarch64:
         images = {"x86_64": args.efi_x86_64, "aarch64": args.efi_aarch64}
         native = run_guests(bin_path, images, run_id, canary)
-        status = "failed" if failed else native["status"]
+        status = next(s for s in ("failed", "did-not-run", "passed")
+                      if s in (summary["status"], native["status"]))
         print(json.dumps({"status": status, "hosted": summary, "native": native}, indent=2, sort_keys=True))
         return {"passed": 0, "failed": 1, "did-not-run": 2}[status]
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 1 if failed else 0
+    return 1 if failed else 2 if unrun else 0
 
 
 if __name__ == "__main__":

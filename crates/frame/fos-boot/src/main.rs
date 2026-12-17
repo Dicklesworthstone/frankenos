@@ -195,7 +195,7 @@ mod uefi_entry {
         set_wakeup_time: *const c_void,
         set_virtual_address_map: *const c_void,
         convert_pointer: *const c_void,
-        get_variable: *const c_void,
+        get_variable: GetVariable,
         get_next_variable_name: *const c_void,
         set_variable: extern "efiapi" fn(
             variable_name: *const u16,
@@ -1016,6 +1016,13 @@ mod uefi_entry {
             (None, None)
         };
 
+        let selection = match raw_selection(rs, seal.is_some()) {
+            Ok(value) => value,
+            Err(reason) => {
+                emit_early_loader_marker(boot_cfg.attempt(), false, reason);
+                (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+            }
+        };
         // 3. Collect firmware RNG seed and ACPI/DTB pointers BEFORE `ExitBootServices`.
         let firmware_seed = if boot_cfg.disable_fw_rng {
             None
@@ -1188,6 +1195,7 @@ mod uefi_entry {
             fos_frame_aarch64::hw::pl011_write_str(line.as_str());
         }
 
+        let pin = selection.as_ref();
         #[cfg(target_arch = "x86_64")]
         {
             fos_frame_x86_64::hw::early_bringup(
@@ -1210,7 +1218,7 @@ mod uefi_entry {
                     let (seal, cfg) = (seal.as_ref(), &boot_cfg);
                     let loaded = Some((l, w, cfg.probe_loaded));
                     super::enter_nucleus(
-                        p, r, m, u, loaded, images, seal, disk, nic, console, &boot_cfg,
+                        p, r, m, u, loaded, images, seal, disk, nic, console, cfg, pin,
                     )
                 },
             )
@@ -1239,7 +1247,7 @@ mod uefi_entry {
                     let (seal, cfg) = (seal.as_ref(), &boot_cfg);
                     let loaded = Some((l, w, cfg.probe_loaded));
                     super::enter_nucleus(
-                        p, r, m, u, loaded, images, seal, disk, nic, console, &boot_cfg,
+                        p, r, m, u, loaded, images, seal, disk, nic, console, cfg, pin,
                     )
                 },
             )
@@ -1327,6 +1335,47 @@ mod uefi_entry {
             );
             fos_frame_aarch64::hw::psci_system_off();
         }
+    }
+
+    type GetVariable = extern "efiapi" fn(
+        *const u16,
+        *const EfiGuid,
+        *mut u32,
+        *mut usize,
+        *mut c_void,
+    ) -> EfiStatus;
+
+    /// Copy the validation selector before firmware exit. No guest write or
+    /// pointer into the variable store survives this call.
+    fn raw_selection(
+        rs: &EfiRuntimeServices,
+        signed: bool,
+    ) -> Result<Option<fos_boot::cold::QemuSelection>, &'static str> {
+        use fos_boot::cold::{QEMU_SELECTOR_BYTES, QemuSelection};
+        use fos_boot::kernel::Architecture;
+
+        let mut raw = [0u8; QEMU_SELECTOR_BYTES];
+        let mut size = raw.len();
+        let mut attributes = 0;
+        let status = (rs.get_variable)(
+            b"FosRel01\0".map(u16::from).as_ptr(),
+            &FOS_OQ60_VENDOR_GUID,
+            &mut attributes,
+            &mut size,
+            raw.as_mut_ptr().cast(),
+        );
+        if status == EFI_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != EFI_SUCCESS || size != raw.len() || attributes != EFI_VAR_NV_BS_RT || !signed {
+            return Err("reason=raw_selector");
+        }
+        let arch = if cfg!(target_arch = "aarch64") {
+            Architecture::Aarch64
+        } else {
+            Architecture::X86_64
+        };
+        QemuSelection::parse(&raw, arch).map(Some)
     }
 }
 
@@ -1812,6 +1861,7 @@ fn enter_nucleus(
     nic: Option<&mut dyn fos_frame_pci::Nic>,
     console: Option<&mut dyn fos_frame_pci::Console>,
     cfg: &crate::cfg::BootCfg,
+    selection: Option<&fos_boot::cold::QemuSelection>,
 ) -> Result<(), &'static str> {
     use fos_boot::nucleus::{
         CONSOLE_POLLS, DISK_POLLS, HEAP_PAGES, HEAP_SIZE, HeapBudget, NET_POLLS,
@@ -1849,8 +1899,37 @@ fn enter_nucleus(
         // The first native read of the claimed disk needs the heap; Frame
         // prints what it read once this call returns. It rereads the sealed
         // bootfs from the disk's ESP and checks it against the loader's seal.
-        if let Some(disk) = disk {
-            let _ = fos_boot::nucleus::read_boot_disk(disk, DISK_POLLS, seal.map(|s| (s, images)));
+        let check = match disk {
+            Some(disk) => {
+                let handoff = seal.map(|seal| fos_boot::nucleus::DiskHandoff {
+                    seal,
+                    pages: images,
+                    selection,
+                });
+                match fos_boot::nucleus::read_boot_disk(disk, DISK_POLLS, handoff) {
+                    Ok(_) if selection.is_some() => report_raw_slot(cfg.attempt()),
+                    Err(reason) if seal.is_some() => Err(match reason {
+                        "raw_missing" => "reason=raw_missing",
+                        "raw_selector" => "reason=raw_selector",
+                        "raw_digest" => "reason=raw_digest",
+                        "raw_mac" => "reason=raw_mac",
+                        "raw_signature" => "reason=raw_signature",
+                        "raw_map" => "reason=raw_map",
+                        "raw_selection" => "reason=raw_selection",
+                        _ => "reason=boot_volume",
+                    }),
+                    _ => Ok(()),
+                }
+            }
+            None if selection.is_some() => Err("reason=raw_disk"),
+            None => Ok(()),
+        };
+        if let Err(reason) = check {
+            let slab = BSP_HEAP
+                .access(|heap| heap.finish())
+                .ok_or("reason=heap_busy")??;
+            scrub()?;
+            return Ok((Err(reason), slab, pages));
         }
         // Then the gateway, by one ARP exchange on the claimed network
         // function; Frame prints the answer once this call returns.
@@ -1964,7 +2043,6 @@ fn enter_nucleus(
         scrub()?;
         Ok((result, slab, pages))
     })?;
-    result?;
     let reclaimed = frames
         .available()
         .checked_sub(remaining)
@@ -1972,8 +2050,32 @@ fn enter_nucleus(
     if !slab || reclaimed != HEAP_PAGES {
         return Err("reason=heap_accounting");
     }
+    result?;
     write!(marker, " heap={HEAP_PAGES} slab=1 reclaimed={reclaimed}")
         .map_err(|_| "reason=heap_marker")
+}
+
+#[cfg(target_os = "uefi")]
+fn report_raw_slot(attempt: &str) -> Result<(), &'static str> {
+    use core::fmt::Write;
+    #[cfg(target_arch = "aarch64")]
+    use fos_frame_aarch64::{hw::pl011_write_str as print, markers::MarkerBuf};
+    #[cfg(target_arch = "x86_64")]
+    use fos_frame_x86_64::{hw::com1_write_str as print, markers::MarkerBuf};
+
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let mut line = MarkerBuf::new();
+    writeln!(
+        line,
+        "FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 ok"
+    )
+    .map_err(|_| "reason=raw_marker")?;
+    print(line.as_str());
+    Ok(())
 }
 
 #[cfg(not(target_os = "uefi"))]

@@ -31,7 +31,8 @@ raw slot bootfs file `/boot/qemu-esp.sha256`. Check both volumes on every
 candidate verification. Use `verify --expected-esp SHA256` to require the
 exact input. The fixed ESP probe archive and linked program are distinct
 from the raw slot payload. The host validates the slot and the guest checks
-its existing probe chain. Neither the fixture key nor a host check grants
+its probe chain and [reads back the selected raw slot](boot.md#qemu-readback-of-the-selected-raw-slot)
+using a separate QEMU variable store. Neither the fixture key nor a host check grants
 authority to execute an external payload.
 
 An ordinary A/B update keeps both installed ESPs unchanged. Require the
@@ -44,7 +45,10 @@ to exercise both targets. Keep the Hosted checks and Native observations
 separate. Compare identical builds before boot, run the generated image
 unchanged, check the guest markers, require exactly the expected DATA
 write, then verify the signed image again. A changed ESP must fail host
-verification before guest launch. No QEMU result qualifies hardware.
+verification before guest launch. After provisioning the selector, separately
+corrupt the active journal and the selected payload. Require a precise
+guest refusal before DATA or user entry in each case. No QEMU result
+qualifies hardware.
 
 ## Objects and transitions
 

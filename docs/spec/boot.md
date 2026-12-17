@@ -106,6 +106,34 @@ Compare the host and allocation-free loader at each step. This covers the
 FrankenOS record layer only. The upstream journal storage, protected
 publication and recovery on a real device still require separate checks.
 
+### QEMU readback of the selected raw slot
+
+For a fresh REL.01 validation disk, provision a separate disposable EDK2
+variable store before launching QEMU. The vendor variable `FosRel01`
+contains `FOSRAW01` followed by four SHA-256 values in order. Pin the
+generation-one journal sector, signed envelope, layout identity and the
+partition map used by blockd. Hash the device sector count as LE64 followed
+by the first 48 bytes of each of the ten occupied GPT entries, in order
+with no gaps. Use an independently built, host-verified copy for these
+inputs. Never derive the pins from the running guest's disk.
+
+Read the variable before leaving firmware. On the BSP, after the sealed
+ESP read and before writing DATA or starting either user program, require
+the original GPT snapshot to match the pin. Read the journal and selected
+slot through read-only blockd volumes. Require the initial Idle publication
+on A, rollback floor at least one, the pinned validation key and envelope,
+valid kernel and sidecar, a mounted STO.02 archive and a sealed read of
+`/etc/os-release`. Refuse a missing selector on the REL.01 disk, a missing
+disk with a selector, a mismatched pin or damaged bytes. Emit a separate
+`FOS_SLOT:verified` observation only after successful readback.
+
+This check validates the installed bytes after firmware exit. The public
+keys, writable guest variable store and fixed selector confer no production
+trust or external execution authority. Without a selector accept only the
+Frame probe layout with one ESP in entry zero and optionally DATA in
+entry one. A partial REL.01 table must not select the probe path by
+dropping an entry. Neither path transfers control to slot code.
+
 [FRM.01, G0](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-hb9ap`, §§6.4, 21.3, 22.9, 31.5 and DEC-01 / DEC-02) defines the UEFI loader (`fos-boot`) hand-off contract, content-addressed signed image bundle format, `BootInfo` ownership and memory-map invariants, and fixed early-console marker grammar for both `x86_64` (4 KiB granule) and `aarch64` (4 KiB and 16 KiB granules).
 
 The principal for this contract is the early boot chain prior to Frame initialization; `fos-boot` has no post-handoff execution lifetime. This G0 readiness increment specifies the `BootInfo` wire layout, overlap and alignment rejections, signed fixture verification, and marker grammar before guest startup. It excludes production slot-switching (`STA.08`), hardware TPM unsealing (`SEC.06`), and live QEMU kernel bring-up (`FRM.02`, `FRM.03`, `LAB.06`).

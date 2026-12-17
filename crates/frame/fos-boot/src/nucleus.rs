@@ -1,6 +1,7 @@
 //! Safe composition of the existing Nucleus runtimes at the BSP boundary.
 //! Neither Frame nor Nucleus needs a dependency on the other one's internals.
 
+use crate::cold::QemuSelection;
 use crate::esp::{EspError, Fat16};
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -474,22 +475,159 @@ fn read_esp<B: BlockBackend<SECTOR>>(
     ))
 }
 
-/// Use the same verified partition table for both volumes. A later table
+/// A fresh REL.01 installation has fixed-size raw areas. Read each through
+/// a read-only volume and require completion of the entire request.
+fn read_raw<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    part: GptPartitionSpec,
+    blocks: u32,
+    budget: &mut AllocBudget,
+) -> Result<Vec<u8>, &'static str> {
+    let mut service = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
+        .map_err(|_| "raw_runtime")?;
+    let volume = service
+        .mint_or_replace_volume(
+            0,
+            part.first_lba,
+            part.block_count(),
+            VOL_RIGHT_READ,
+            None,
+            budget,
+        )
+        .map_err(|_| "raw_volume")?;
+    let sqe = BlockSqe {
+        op: BlockOp::Read,
+        flags: 0,
+        priority: IoPriority::Normal,
+        volume_slot: volume.slot_index,
+        volume_gen: volume.volume_gen,
+        lba: 0,
+        blocks,
+        region_id: 0,
+        trace_id: 0,
+        user_data: 1,
+    };
+    let len = blocks as usize * SECTOR;
+    budget.charge().map_err(|_| "raw_budget")?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| "raw_budget")?;
+    bytes.resize(len, 0);
+    let read = service
+        .submit_read(0, sqe, &mut bytes, budget)
+        .map_err(|_| "raw_read")?;
+    if read.status != BlockStatus::Ok || read.bytes_transferred as usize != len {
+        return Err("raw_read");
+    }
+    Ok(bytes)
+}
+
+fn check_raw_slot<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    parts: &[GptPartitionSpec],
+    selection: &QemuSelection,
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    use fos_kernel_crypto::sha256::Sha256;
+    use fos_nucleus_region::bootfs::MODE_READ;
+
+    let mut map = Sha256::new();
+    map.update(&backend.blocks().to_le_bytes());
+    for (index, p) in parts.iter().enumerate() {
+        if usize::from(p.slot_index) != index {
+            return Err("raw_map");
+        }
+        map.update(&p.type_guid);
+        map.update(&p.unique_guid);
+        map.update(&p.first_lba.to_le_bytes());
+        map.update(&p.last_lba.to_le_bytes());
+    }
+    if parts.len() != 10
+        || map.finalize() != selection.partition_map
+        || parts[2].block_count() != 256
+        || parts[4].block_count() != 32
+        || parts[9].type_guid != DATA_TYPE
+    {
+        return Err("raw_map");
+    }
+    let journal = read_raw(backend, parts[4], 17, budget)?;
+    let slot = read_raw(backend, parts[2], 256, budget)?;
+    let selected = selection
+        .verify_fresh(&journal, &slot)
+        .map_err(|e| match e {
+            "reason=journal_mac" => "raw_mac",
+            "reason=journal_selector" => "raw_selector",
+            "slot_signature" => "raw_signature",
+            "slot_digest" => "raw_digest",
+            _ => "raw_selection",
+        })?;
+    let sidecar = selected.sidecar;
+    if !sidecar.starts_with(b"FOSSIDE2\x02\0\0\0") {
+        return Err("raw_sidecar");
+    }
+    let root = sidecar
+        .get(184..216)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("raw_sidecar")?;
+    let mut archive =
+        BootfsArchive::mount(selected.bootfs, Some(root), budget).map_err(|_| "raw_bootfs")?;
+    archive.verify_wx_audit().map_err(|_| "raw_permissions")?;
+    let file = archive
+        .open_sealed("/etc/os-release", budget)
+        .map_err(|_| "raw_file")?;
+    if file.mode != MODE_READ || file.page_count != 1 {
+        return Err("raw_file");
+    }
+    let page = archive
+        .fault_page_from_image(&file, 0, selected.bootfs, budget)
+        .map_err(|_| "raw_page")?;
+    if !page.starts_with(b"NAME=FrankenOS\nID=frankenos\n") {
+        return Err("raw_contents");
+    }
+    Ok(())
+}
+
+/// Use the same verified partition table for all volumes. A later table
 /// must not redirect the data write onto the ESP we just read.
-fn boot_volumes<B: BlockBackend<SECTOR>>(
+pub fn boot_volumes<B: BlockBackend<SECTOR>>(
     backend: &mut B,
     bootfs: Option<(&mut BootfsArchive, SealedBootfsObject)>,
+    selection: Option<&QemuSelection>,
     budget: &mut AllocBudget,
     permit_write: impl FnOnce(&B) -> Result<(), &'static str>,
 ) -> Result<(BootVolume, DataWrite), &'static str> {
     let parts = block_ring::read_gpt(backend, budget).map_err(volume_error)?;
     let volume = read_esp(backend, parts.as_slice(), bootfs, budget)?;
+    if let Some(selection) = selection {
+        check_raw_slot(backend, parts.as_slice(), selection, budget)?;
+    } else {
+        // A partial REL.01 table is not a selector-free Frame probe.
+        let frame_probe = match parts.as_slice() {
+            [esp] => esp.slot_index == 0 && esp.type_guid == ESP_TYPE,
+            [esp, data] => {
+                esp.slot_index == 0
+                    && esp.type_guid == ESP_TYPE
+                    && data.slot_index == 1
+                    && data.type_guid == DATA_TYPE
+            }
+            _ => false,
+        };
+        if !frame_probe {
+            return Err("raw_missing");
+        }
+    }
     let data = permit_write(backend).and_then(|()| {
         let record = data_record(&volume.2);
         write_data_partition(backend, parts.as_slice(), &record, budget)
             .map(|d| d.map(|(first, blocks)| (first, blocks, record)))
     });
     Ok((volume, data))
+}
+
+/// Inputs retained across firmware exit, separate from the mutable disk.
+pub struct DiskHandoff<'a> {
+    pub seal: &'a crate::boot_info::BootSeal,
+    pub pages: &'a BootPages,
+    pub selection: Option<&'a QemuSelection>,
 }
 
 /// Read the disk Frame lent, through Nucleus's virtio-blk probe and then
@@ -505,8 +643,9 @@ fn boot_volumes<B: BlockBackend<SECTOR>>(
 pub fn read_boot_disk(
     disk: &mut dyn Disk,
     polls: u32,
-    bootfs: Option<(&crate::boot_info::BootSeal, &fos_frame_mm::BootPages)>,
+    bootfs: Option<DiskHandoff<'_>>,
 ) -> Result<(u64, [u8; SECTOR]), &'static str> {
+    let signed = bootfs.is_some();
     let Session { read, volume, data } = read_disk(disk, polls, bootfs);
     disk.record(
         read.as_ref()
@@ -527,6 +666,10 @@ pub fn read_boot_disk(
             })
             .map_err(|e| *e),
     );
+    if signed {
+        volume?;
+        data?;
+    }
     read
 }
 
@@ -1054,11 +1197,7 @@ impl Session {
     }
 }
 
-fn read_disk(
-    disk: &mut dyn Disk,
-    polls: u32,
-    bootfs: Option<(&crate::boot_info::BootSeal, &fos_frame_mm::BootPages)>,
-) -> Session {
+fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -> Session {
     let both = Session::refused;
     let Some((layout, reached)) = claimed_layout(disk.claim()) else {
         return both("disk_layout");
@@ -1123,11 +1262,13 @@ fn read_disk(
                     }
                     read.map(|_| ()).map_err(probe_reason)
                 };
-                let result = match bootfs.map(|(seal, pages)| open_release(seal, pages, budget)) {
-                    None => boot_volumes(&mut backend, None, budget, permit_write),
+                let selection = bootfs.as_ref().and_then(|h| h.selection);
+                let result = match bootfs.map(|h| open_release(h.seal, h.pages, budget)) {
+                    None => boot_volumes(&mut backend, None, None, budget, permit_write),
                     Some(Ok((mut archive, file))) => boot_volumes(
                         &mut backend,
                         Some((&mut archive, file)),
+                        selection,
                         budget,
                         permit_write,
                     ),
@@ -2881,14 +3022,16 @@ mod tests {
             Err("data_readback")
         );
         let mut disk = boot_disk(&mut alloc);
-        let (volume, data) = boot_volumes(&mut disk, None, &mut alloc, |_| Ok(())).unwrap();
+        let (volume, data) = boot_volumes(&mut disk, None, None, &mut alloc, |_| Ok(())).unwrap();
         let record = data_record(&[0x41; SECTOR]);
         assert_eq!(volume, (4, 4, [0x41; SECTOR], None));
         assert_eq!(data, Ok(Some((8, 3, record))));
         assert_eq!(disk.headers, 1);
         let mut refused = boot_disk(&mut alloc);
-        let (_, data) =
-            boot_volumes(&mut refused, None, &mut alloc, |_| Err("disk_refused")).unwrap();
+        let (_, data) = boot_volumes(&mut refused, None, None, &mut alloc, |_| {
+            Err("disk_refused")
+        })
+        .unwrap();
         assert_eq!(data, Err("disk_refused"));
         let mut sector = [[0xff; SECTOR]];
         refused.read_blocks(8, &mut sector).unwrap();

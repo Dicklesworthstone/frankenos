@@ -351,17 +351,35 @@ FIRMWARE_VARS = {
 }
 
 
-def firmware_vars(arch: str, firmware_path: str, img_path: Path) -> list[str]:
-    """On x86, a fresh writable copy of the firmware's variable store beside the case image, as
-    the second pflash unit."""
-    if arch != "x86_64":
+def firmware_vars(arch: str, firmware_path: str, img_path: Path,
+                  rel01_selector: bytes | None = None) -> list[str]:
+    """Create only a fresh QEMU pflash copy. REL.01 pins its slot outside the boot disk."""
+    if arch != "x86_64" and rel01_selector is None:
         return []
     code = Path(firmware_path)
-    name = FIRMWARE_VARS.get(code.name)
+    name = "edk2-arm-vars.fd" if arch == "aarch64" else FIRMWARE_VARS.get(code.name)
     if name is None or not (code.parent / name).is_file():
-        raise ValueError("x86 firmware has no variable store template beside it")
+        raise ValueError(f"{arch} firmware has no variable store template beside it")
     copy = img_path.with_suffix(".vars")
     with (code.parent / name).open("rb") as template, copy.open("xb") as output:
+        if rel01_selector is not None:
+            # Require an empty EDK2 authenticated-format store. Provision one
+            # ordinary NV|BS|RT variable without touching the supplied template.
+            header = template.read(100)
+            store = uuid.UUID("aaf32c78-947b-439a-a180-2e144ec37792").bytes_le
+            if (header[40:44] != b"_FVH" or header[48:50] != b"H\0"
+                    or header[72:88] != store or header[92:94] != b"\x5a\xfe"):
+                raise ValueError("unsupported EDK2 variable store")
+            size = int.from_bytes(header[88:92], "little") - 28
+            if not 256 <= size <= 4 * 1024 * 1024 or template.read(size) != b"\xff" * size:
+                raise ValueError("expected a fresh EDK2 variable store")
+            vendor = uuid.UUID("464f5330-0060-4f51-6672-616e6b656e30").bytes_le
+            key = "FosRel01\0".encode("utf-16-le")
+            record = struct.pack("<HBBI28xII16s", 0x55aa, 0x3f, 0, 7, len(key),
+                                 len(rel01_selector), vendor) + key + rel01_selector
+            if len(record) > size:
+                raise ValueError("oversized REL.01 selector")
+            output.write(header + record + b"\xff" * (size - len(record)))
         shutil.copyfileobj(template, output)
     return ["-drive", f"if=pflash,format=raw,file={copy}"]
 
@@ -460,6 +478,8 @@ def run_qemu_case(
     extra_args: list[str],
     attempt: str,
     timeout_s: float = 20.0,
+    *,
+    rel01_selector: bytes | None = None,
 ) -> dict[str, object]:
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("expected a positive finite timeout")
@@ -487,7 +507,7 @@ def run_qemu_case(
         *console_args(img_path),
         "-drive",
         f"if=pflash,format=raw,readonly=on,file={firmware_path}",
-        *firmware_vars(arch, firmware_path, img_path),
+        *firmware_vars(arch, firmware_path, img_path, rel01_selector),
         "-drive",
         f"if=virtio,format=raw,file={img_path}",
         *extra_args,
@@ -515,6 +535,8 @@ def run_qemu_case(
         "returncode": rc,
         "elapsed_ms": elapsed_ms,
         "marker_lines": marker_lines,
+        "slot_lines": [line.strip() for line in clean_out.splitlines()
+                       if line.lstrip().startswith("FOS_SLOT:")],
         "pci_lines": pci_lines,
         "acpi_lines": acpi_lines,
         "topology_lines": topology_lines,

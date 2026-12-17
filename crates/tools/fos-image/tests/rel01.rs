@@ -1068,8 +1068,9 @@ fn check_initial_journal(arch: Arch) {
 }
 
 fn check_qemu_disk(arch: Arch) {
+    use fos_boot::cold::QemuSelection;
     use fos_boot::esp::Fat16;
-    use fos_boot::nucleus::{data_record, read_boot_volume, write_boot_data};
+    use fos_boot::nucleus::{boot_volumes, data_record, read_boot_volume};
     use fos_nucleus_region::block_ring::{BlockBackend, SimDisk};
 
     // Exercise the actual FRM formatter, with a PE header only. No code runs.
@@ -1178,11 +1179,99 @@ sys.stdout.buffer.write(rel.prepare_esp(root, arch, pe, "simulated"))"#,
     read_boot_volume(&mut disk, None, &mut budget).unwrap();
     let data = gpt.partition("DATA").unwrap();
     let record = data_record(esp[..512].try_into().unwrap());
-    assert_eq!(
-        write_boot_data(&mut disk, &record, &mut budget),
-        Ok(Some((data.first_lba, data.byte_len() as u64 / 512)))
-    );
+    let isa = match arch {
+        Arch::Aarch64 => Architecture::Aarch64,
+        Arch::X86_64 => Architecture::X86_64,
+    };
+    let initial = ColdUpdateJournal::new_idle(SlotId::SlotA, built.payload_sha256, 2);
+    let mut map = gpt.total_sectors.to_le_bytes().to_vec();
+    for entry in image[1024..].as_chunks::<128>().0.iter().take(10) {
+        map.extend_from_slice(&entry[..48]);
+    }
+    let mut wire = b"FOSRAW01".to_vec();
+    wire.extend_from_slice(&sha256(&initial.encode_segment(&TEST_JOURNAL_KEY)));
+    wire.extend_from_slice(&built.envelope_sha256);
+    wire.extend_from_slice(&built.layout_identity);
+    wire.extend_from_slice(&sha256(&map));
+    let selection = QemuSelection::parse(&wire, isa).unwrap();
+    assert!(QemuSelection::parse(&wire[1..], isa).is_err());
     let mut observed = vec![0; image.len()];
+    let mut refuse = |disk: &mut SimDisk<512>, selection: Option<&QemuSelection>, reason: &str| {
+        let result = boot_volumes(disk, None, selection, &mut budget, |_| {
+            panic!("invalid disk reached write admission")
+        });
+        assert_eq!(result.unwrap_err(), reason);
+    };
+    refuse(&mut disk, None, "raw_missing");
+    // A CRC-valid partial layout must not turn a slot disk into an ESP probe.
+    let mut partial = gpt.partitions.clone();
+    partial.retain(|p| p.name != "RECOVERY-LOG");
+    assert_eq!(partial.len(), 9);
+    write_gpt_tables(&mut image, gpt.disk_guid, &partial).unwrap();
+    disk.write_blocks(0, image.as_chunks::<512>().0).unwrap();
+    refuse(&mut disk, None, "raw_missing");
+    refuse(&mut disk, Some(&selection), "raw_map");
+    write_gpt_tables(&mut image, gpt.disk_guid, &gpt.partitions).unwrap();
+    disk.write_blocks(0, image.as_chunks::<512>().0).unwrap();
+    for (offset, reason) in [
+        (8, "raw_selector"),
+        (40, "raw_selection"),
+        (72, "raw_selection"),
+        (104, "raw_map"),
+    ] {
+        wire[offset] ^= 1;
+        let wrong = QemuSelection::parse(&wire, isa).unwrap();
+        refuse(&mut disk, Some(&wrong), reason);
+        wire[offset] ^= 1;
+    }
+    let cold = gpt.partition("COLD-JOURNAL").unwrap().byte_offset();
+    let slot = gpt.partition("SLOT-A").unwrap().byte_offset();
+    for (offset, reason) in [
+        (cold + 8192 + 480, "raw_mac"),
+        (cold, "raw_selection"),
+        (slot + 304, "raw_signature"),
+        (slot + DEFAULT_PAYLOAD_OFFSET as usize, "raw_digest"),
+        (slot + DEFAULT_SIDECAR_OFFSET as usize, "raw_digest"),
+    ] {
+        image[offset] ^= 1;
+        disk.write_blocks(0, image.as_chunks::<512>().0).unwrap();
+        refuse(&mut disk, Some(&selection), reason);
+        disk.read_blocks(0, observed.as_chunks_mut::<512>().0)
+            .unwrap();
+        assert!(observed == image);
+        image[offset] ^= 1;
+    }
+    disk.write_blocks(0, image.as_chunks::<512>().0).unwrap();
+    // Discover every charged allocation before write admission, including
+    // both raw buffers and the selected archive. Fail each in isolation.
+    let mut preflight = AllocBudget::unlimited();
+    let (_, stopped) = boot_volumes(&mut disk, None, Some(&selection), &mut preflight, |_| {
+        Err("stop_before_write")
+    })
+    .unwrap();
+    assert_eq!(stopped, Err("stop_before_write"));
+    let mut raw_failures = 0;
+    for nth in 1..=preflight.allocations {
+        let reason = boot_volumes(
+            &mut disk,
+            None,
+            Some(&selection),
+            &mut AllocBudget::fail_on(nth),
+            |_| panic!("allocation failure {nth} reached write admission"),
+        )
+        .unwrap_err();
+        raw_failures += usize::from(reason == "raw_budget");
+    }
+    assert_eq!(raw_failures, 2);
+    disk.read_blocks(0, observed.as_chunks_mut::<512>().0)
+        .unwrap();
+    assert!(observed == image);
+    let (_, written) =
+        boot_volumes(&mut disk, None, Some(&selection), &mut budget, |_| Ok(())).unwrap();
+    assert_eq!(
+        written,
+        Ok(Some((data.first_lba, data.byte_len() as u64 / 512, record)))
+    );
     disk.read_blocks(0, observed.as_chunks_mut::<512>().0)
         .unwrap();
     image[data.byte_offset()..data.byte_offset() + 512].copy_from_slice(&record);

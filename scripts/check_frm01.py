@@ -125,6 +125,109 @@ def sha256_bytes(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
 
+# BLAKE3 (2021-11-02 specification), unkeyed, 32-byte output, written from the
+# public specification for STO.02 page and root digests. No guest code.
+_B3_IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
+_B3_PERMUTE = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+_B3_CHUNK_START, _B3_CHUNK_END, _B3_PARENT, _B3_ROOT = 1, 2, 4, 8
+
+
+def _b3_compress(cv: tuple[int, ...], block: bytes, counter: int, block_len: int, flags: int) -> list[int]:
+    mask = 0xFFFFFFFF
+    m = list(struct.unpack("<16I", block.ljust(64, b"\0")))
+    s = [*cv, *_B3_IV[:4], counter & mask, counter >> 32, block_len, flags]
+
+    def g(a: int, b: int, c: int, d: int, x: int, y: int) -> None:
+        s[a] = (s[a] + s[b] + x) & mask
+        s[d] = ((s[d] ^ s[a]) >> 16 | (s[d] ^ s[a]) << 16) & mask
+        s[c] = (s[c] + s[d]) & mask
+        s[b] = ((s[b] ^ s[c]) >> 12 | (s[b] ^ s[c]) << 20) & mask
+        s[a] = (s[a] + s[b] + y) & mask
+        s[d] = ((s[d] ^ s[a]) >> 8 | (s[d] ^ s[a]) << 24) & mask
+        s[c] = (s[c] + s[d]) & mask
+        s[b] = ((s[b] ^ s[c]) >> 7 | (s[b] ^ s[c]) << 25) & mask
+
+    for round_no in range(7):
+        g(0, 4, 8, 12, m[0], m[1]); g(1, 5, 9, 13, m[2], m[3])
+        g(2, 6, 10, 14, m[4], m[5]); g(3, 7, 11, 15, m[6], m[7])
+        g(0, 5, 10, 15, m[8], m[9]); g(1, 6, 11, 12, m[10], m[11])
+        g(2, 7, 8, 13, m[12], m[13]); g(3, 4, 9, 14, m[14], m[15])
+        if round_no < 6:
+            m = [m[i] for i in _B3_PERMUTE]
+    return [s[i] ^ s[i + 8] for i in range(8)] + [s[i + 8] ^ cv[i] for i in range(8)]
+
+
+def _b3_node(data: bytes, chunk: int) -> tuple[tuple[int, ...], bytes, int, int, int]:
+    """The final compression inputs of the subtree over `data`, not yet compressed:
+    (chaining value, block, counter, block length, flags)."""
+    if len(data) > 1024:
+        left = 1024 << ((len(data) - 1) // 1024).bit_length() - 1
+        halves = [_b3_node(part, at) for part, at in ((data[:left], chunk), (data[left:], chunk + left // 1024))]
+        block = b"".join(struct.pack("<8I", *_b3_compress(*node)[:8]) for node in halves)
+        return _B3_IV, block, 0, 64, _B3_PARENT
+    blocks = [data[i:i + 64] for i in range(0, len(data), 64)] or [b""]
+    cv = _B3_IV
+    for i, block in enumerate(blocks[:-1]):
+        cv = tuple(_b3_compress(cv, block, chunk, 64, _B3_CHUNK_START if i == 0 else 0)[:8])
+    start = _B3_CHUNK_START if len(blocks) == 1 else 0
+    return cv, blocks[-1], chunk, len(blocks[-1]), start | _B3_CHUNK_END
+
+
+def blake3(data: bytes) -> bytes:
+    cv, block, _, block_len, flags = _b3_node(data, 0)
+    return struct.pack("<8I", *_b3_compress(cv, block, 0, block_len, flags | _B3_ROOT)[:8])
+
+
+BOOTFS_MODE_READ, BOOTFS_MODE_EXEC = 1, 2
+
+
+def build_bootfs(files: dict[str, tuple[int, bytes]]) -> tuple[bytes, bytes]:
+    """An STO.02 archive of sealed files {path: (mode, body)} and its root digest:
+    sorted 60-byte entries, a flat table of per-page BLAKE3 hashes, 4 KiB-aligned bodies."""
+    paths = sorted(files, key=str.encode)
+    pages = {p: [files[p][1][i:i + 4096].ljust(4096, b"\0") for i in range(0, len(files[p][1]), 4096)]
+             for p in paths}
+    table_len = sum(60 + len(p.encode()) for p in paths)
+    hashes_at = 64 + table_len
+    total_pages = sum(len(v) for v in pages.values())
+    bodies_at = -(-(hashes_at + 32 * total_pages) // 4096) * 4096
+    table, hashes, bodies, first = b"", b"", b"", 0
+    for path in paths:
+        mode, body = files[path]
+        page_hashes = [blake3(page) for page in pages[path]]
+        file_hash = (blake3(b"") if not page_hashes else page_hashes[0] if len(page_hashes) == 1
+                     else blake3(b"".join(page_hashes)))
+        table += struct.pack("<HHIIQQ32s", len(path.encode()), mode, first, len(page_hashes),
+                             bodies_at + len(bodies), len(body), file_hash) + path.encode()
+        hashes += b"".join(page_hashes)
+        bodies += b"".join(pages[path])
+        first += len(page_hashes)
+    header = struct.pack("<8sIIIIQQQ16x", b"FOSBFS01", 1, 4096, len(paths), 64, hashes_at, bodies_at,
+                         bodies_at + len(bodies))
+    meta = (header + table + hashes).ljust(bodies_at, b"\0")
+    return meta + bodies, blake3(meta)
+
+
+def init_elf_from_efi(efi: bytes, arch: str) -> bytes:
+    """The loaded program that `fos-boot` assembles into its read-only data, copied out of the
+    loader image under test: the one ELF64 ET_DYN for the ISA, ending where its last PT_LOAD's
+    file bytes end."""
+    machine = {"x86_64": 62, "aarch64": 183}[arch]
+    found = []
+    at = efi.find(b"\x7fELF\x02\x01\x01")
+    while at >= 0:
+        if efi[at + 16:at + 20] == struct.pack("<HH", 3, machine):
+            phoff, = struct.unpack_from("<Q", efi, at + 32)
+            phentsize, phnum = struct.unpack_from("<HH", efi, at + 54)
+            loads = [struct.unpack_from("<IIQQQQQQ", efi, at + phoff + i * phentsize) for i in range(phnum)]
+            end = max((offset + filesz for kind, _, offset, _, _, filesz, _, _ in loads if kind == 1), default=0)
+            found.append(efi[at:at + end])
+        at = efi.find(b"\x7fELF\x02\x01\x01", at + 1)
+    if len(found) != 1 or not found[0]:
+        raise ValueError(f"expected one embedded {arch} init ELF, found {len(found)}")
+    return found[0]
+
+
 def encode_boot_info(info: BootInfo) -> bytes:
     hdr = struct.pack(
         BOOTINFO_HDR_FMT,

@@ -176,6 +176,64 @@ pub struct CommittedSlot<'a> {
     pub sidecar: &'a [u8],
 }
 
+/// Read-only validation inputs from the QEMU variable store. These fixtures
+/// can check a freshly built disk but cannot confer execution authority.
+pub const QEMU_SELECTOR_BYTES: usize = 136;
+
+pub struct QemuSelection {
+    pub(crate) committed: CommittedSelection,
+    pub(crate) partition_map: [u8; 32],
+}
+
+// Public REL.01 disposable-image fixtures, pinned independently of the disk.
+const QEMU_RELEASE: [u8; 32] = [
+    0x2f, 0xce, 0x1a, 0x16, 0x69, 0x4e, 0x31, 0xb7, 0x5e, 0x9e, 0xd1, 0x43, 0x96, 0xd2, 0x6c, 0x5d,
+    0x40, 0x45, 0xab, 0x5c, 0xf8, 0x84, 0xbd, 0xf9, 0xc4, 0xc5, 0xde, 0x9b, 0x97, 0x80, 0xee, 0x9f,
+];
+const QEMU_JOURNAL: [u8; 32] = [
+    0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7, 0xe8, 0x19, 0x2a, 0x3b, 0x4c, 0x5d, 0x6e, 0x7f, 0x80,
+    0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0,
+];
+
+impl QemuSelection {
+    pub fn parse(raw: &[u8], arch: Architecture) -> Result<Self, &'static str> {
+        let Some(body) = raw.strip_prefix(b"FOSRAW01") else {
+            return Err("reason=raw_selector");
+        };
+        let ([sector, envelope, layout, map], []) = body.as_chunks::<32>() else {
+            return Err("reason=raw_selector");
+        };
+        Ok(Self {
+            committed: CommittedSelection {
+                generation: 1,
+                sector_digest: *sector,
+                min_floor: 1,
+                floor_pending: false,
+                arch,
+                layout: *layout,
+                envelope_digest: *envelope,
+                release_key: QEMU_RELEASE,
+            },
+            partition_map: *map,
+        })
+    }
+
+    pub(crate) fn verify_fresh<'a>(
+        &self,
+        journal: &[u8],
+        slot_a: &'a [u8],
+    ) -> Result<CommittedSlot<'a>, &'static str> {
+        // An inactive slot is never a recovery source for this publication.
+        let selected = self
+            .committed
+            .verify(journal, &QEMU_JOURNAL, [slot_a, &[]])?;
+        if selected.slot != 1 || journal[..SEGMENT_BYTES] != [0; SEGMENT_BYTES] {
+            return Err("slot_initial");
+        }
+        Ok(selected)
+    }
+}
+
 fn packed_file(bytes: &[u8]) -> Result<(&[u8], &[u8]), &'static str> {
     let (length, rest) = bytes.split_first_chunk::<4>().ok_or("slot_payload")?;
     let len = u32::from_le_bytes(*length) as usize;

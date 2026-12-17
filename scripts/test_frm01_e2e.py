@@ -21,6 +21,7 @@ import json
 import os
 import re
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -475,6 +476,53 @@ class Frm01UnitTests(unittest.TestCase):
                     with self.assertRaises(frm01.ValidationError) as failure:
                         frm01.verify_signed_fixture(record, arch)
                     self.assertEqual(failure.exception.code, code)
+
+    def test_fos_bx7y4_blake3_bootfs_builder_and_embedded_init(self) -> None:
+        # Published BLAKE3 vectors, and the guest-independent page digest of a sealed file.
+        for data, digest in (
+            (b"", "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"),
+            (b"abc", "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"),
+            (bytes(range(65)), "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"),
+            (b"NAME=FrankenOS\nID=frankenos\n".ljust(4096, b"\0"),
+             "274ad2fca29fb496e70a9a0f247541e5792413e5a9011be939e8a0b0bfd6e706"),
+        ):
+            self.assertEqual(frm01.blake3(data).hex(), digest)
+        # The builder reproduces the signed one-file fixture and its pinned root.
+        release = b"NAME=FrankenOS\nID=frankenos\n"
+        image, root = frm01.build_bootfs({"/etc/os-release": (frm01.BOOTFS_MODE_READ, release)})
+        self.assertEqual(image, frm01.staging_inputs("x86_64")[2])
+        self.assertEqual(root.hex(), "84e78e6afa30d7f8468f5512c63c6f430c1c72d4c226b09d33db26b6a50b00d7")
+        # Several files: path order, one hash per page, a multi-page file hash over its page hashes.
+        init = bytes(range(256)) * 33
+        image, root = frm01.build_bootfs({"/sbin/init": (3, init), "/etc/os-release": (1, release)})
+        magic, _, _, count, table, hashes, bodies, total = struct.unpack_from("<8sIIIIQQQ", image)
+        self.assertEqual((magic, count, table, bodies, total, len(image)), (b"FOSBFS01", 2, 64, 4096, 4096 * 5, 4096 * 5))
+        first = struct.unpack_from("<HHIIQQ32s", image, 64)
+        second = struct.unpack_from("<HHIIQQ32s", image, 64 + 60 + first[0])
+        pages = [init[i:i + 4096].ljust(4096, b"\0") for i in (0, 4096, 8192)]
+        self.assertEqual(image[124:124 + first[0]], b"/etc/os-release")
+        self.assertEqual(first[1:6], (1, 0, 1, 4096, len(release)))
+        self.assertEqual(second[1:6], (3, 1, 3, 8192, len(init)))
+        self.assertEqual(second[6], frm01.blake3(b"".join(frm01.blake3(p) for p in pages)))
+        self.assertEqual(image[hashes + 32:hashes + 128], b"".join(frm01.blake3(p) for p in pages))
+        self.assertEqual(image[8192:], b"".join(pages))
+        self.assertEqual(root, frm01.blake3(image[:4096]))
+        self.assertEqual(frm01.build_bootfs({"/etc/os-release": (1, release), "/sbin/init": (3, init)}),
+                         (image, root))
+        # The loaded program is copied out of the loader image: exactly one ELF64 ET_DYN for the
+        # ISA, cut at its last PT_LOAD's file end. None, two or another ISA's is refused.
+        def elf(machine: int) -> bytes:
+            header = struct.pack("<4sBBBB8xHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 0, 3, machine, 1, 0x1000,
+                                 64, 0, 0, 64, 56, 2, 0, 0, 0)
+            loads = struct.pack("<IIQQQQQQ", 1, 6, 0x1000, 0x1000, 0x1000, 0x20, 0x2000, 4096)
+            loads += struct.pack("<IIQQQQQQ", 0x6474E551, 6, 0, 0, 0, 0, 0, 16)
+            return (header + loads).ljust(0x1020, b"\xcc")
+        x86 = elf(62)
+        loader = b"MZ" + bytes(4094) + x86 + b"tail"
+        self.assertEqual(frm01.init_elf_from_efi(loader, "x86_64"), x86)
+        for image, arch in ((loader, "aarch64"), (loader + x86, "x86_64"), (b"MZ" + bytes(64), "x86_64")):
+            with self.assertRaises(ValueError):
+                frm01.init_elf_from_efi(image, arch)
 
     def test_fos_5qk_full_qemu_lane_exits_2_did_not_run(self) -> None:
         proc = subprocess.run(
