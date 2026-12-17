@@ -32,6 +32,35 @@ This specification covers work item `AGT.04`, design decision `DEC-10`, and firs
 * **Malformed request (`InvalidParams` / `MethodNotFound` / `MalformedEnvelope`):** Returns a protocol-level `ProtocolError`, never misclassified as a tool result.
 * **Closed session (`SessionClosed`):** Fails closed on all discovery and invocation attempts.
 
+### Hosted channel (`fos-vcejd`)
+
+Each accepted profile-private Unix stream owns one session. For MCP
+`2024-11-05`, require `initialize` and the one-way
+`notifications/initialized` on that stream before tool traffic. FastMCP
+`2026-07-28` uses `server/discover` and versioned request metadata. Reject
+mixed dialects, malformed IDs, oversized or incomplete lines, and authority
+fields supplied by the peer. Preserve string and integer IDs. A disconnect
+ends that session and never replays a call.
+
+An ordinary peer of the workspace socket gets only the bound workspace's
+R0 situation report under `hosted.observer`. Without a workspace it gets
+no tools. Serve the validated `fos.workspace@2` core descriptor from
+`nervec`, accepting only the channel-local handle `bound`. Project the
+declared fields and encode wide counters as decimal strings. Neither the
+workspace path nor private lease and budget records belong in this report.
+Check the grant again on invocation, including when using a hosted method
+name directly. The in-process profile owner can bind the existing HST.02
+operator workflows to a fresh channel before completing initialization.
+That grant never crosses the wire. A connection number is for correlation
+only and cannot be presented to the gateway to obtain rights.
+
+The Hosted control uses two simultaneous connections, attempts to call
+before initialization, tries a forged principal and a hidden mutator,
+and checks discovery and a successful read against the workspace. It also
+checks a second profile without that grant. FastMCP is an external client
+until its dependency closure is admitted. This does not qualify native
+transport, client OAuth, or the complete AGT.04 tool catalogue.
+
 ## Nerve interface
 
 * **Caller:** Agent harness running inside a zone (`fos mcp serve`) or native client on a Nerve channel under `Cx`.

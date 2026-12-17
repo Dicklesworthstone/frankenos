@@ -23,7 +23,9 @@ communicating over a live Unix domain socket (`nerve.sock`):
      - `fos zone create dev` + `fos zone exec dev -- fos situation` with `FOS_NERVE_SOCK` set ->
        exit 1 (`PERMISSION_DENIED`, Doctrine C12 zone confinement!)
      - Hostile mock `nerve.sock` returning mismatched `request_id` -> exit 1 (`MISMATCHED_REQUEST_ID`!)
-  5. If `nervec` binary is supplied/found, also validates `nerve/workspace.nerve` parses cleanly!
+  5. The MCP stdio adapter lists and calls the bound workspace observer and refuses a hidden write.
+     With nervec, compare the live catalogue with the generated workspace descriptor.
+     With --fastmcp, also require legacy and modern discovery and invocation by that CLI.
 
 Strict Doctrine C5 three-state exit codes:
   0 = passed (`Hosted` live two-process E2E)
@@ -47,6 +49,7 @@ import tarfile
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -137,21 +140,9 @@ def check_worker_crash(fos: Path, server: Path, profile: Path, worker: dict) -> 
     return {"count": len(crashes), "signal": original["signal"], "rejected_fields": 7}
 
 
-def check_edit_retry(fos: Path, plane: Path, server: Path, profile: Path, workspace: Path) -> dict[str, object]:
-    """Forward one real request and discard the acknowledged reply before the shell sees it."""
-    journal = profile / "witness.log"
-    other = "src/peer.rs"
-    key = os.urandom(16).hex()
-    edit = "fos edit alice src/app.rs 'pub fn answer() -> u32 { 1 }'"
-    opts = f" --cost 2 --idem {key}"
-    proxy = profile.parent / "drop.sock"
+def intercept_reply(fos: Path, server: Path, proxy: Path, command: str, *, corrupt: dict | None = None):
+    """Wait for the actual service decision, then drop or misbind that one reply."""
     observed = []
-
-    def require(ok: bool, step: str) -> None:
-        if not ok:
-            raise ValueError(f"workspace edit recovery diverged at {step}")
-
-    require(run_fos(fos, server, f"fos lease acquire alice {other}").returncode == 0, "second lease")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.settimeout(5)
         listener.bind(str(proxy))
@@ -166,18 +157,40 @@ def check_edit_retry(fos: Path, plane: Path, server: Path, profile: Path, worksp
                     upstream.connect(str(server))
                     with client.makefile("rb") as request, upstream.makefile("rb") as response:
                         upstream.sendall(request.readline(65537))
-                        observed.append(json.loads(response.readline(1048577)))
+                        reply = json.loads(response.readline(1048577))
+                        if corrupt:
+                            bad = {**reply, "data": {**reply["data"], **corrupt}}
+                            client.sendall((json.dumps(bad) + "\n").encode())
+                        observed.append(reply)
             except (OSError, ValueError):
                 return  # No complete receipt. The caller requires one below.
 
         worker = threading.Thread(target=relay)
         worker.start()
         try:
-            lost = run_fos(fos, proxy, edit + opts + " --json")
+            lost = run_fos(fos, proxy, command)
         finally:
             worker.join(timeout=12)
-    require(not worker.is_alive() and len(observed) == 1 and observed[0].get("ok"), "real dispatch")
-    original = observed[0]["data"]
+    if worker.is_alive() or len(observed) != 1 or not observed[0].get("ok"):
+        raise ValueError("relay did not observe one successful service decision")
+    return lost, observed[0]["data"]
+
+
+def check_edit_retry(fos: Path, plane: Path, server: Path, profile: Path, workspace: Path) -> dict[str, object]:
+    """Forward one real request and discard the acknowledged reply before the shell sees it."""
+    journal = profile / "witness.log"
+    other = "src/peer.rs"
+    key = os.urandom(16).hex()
+    edit = "fos edit alice src/app.rs 'pub fn answer() -> u32 { 1 }'"
+    opts = f" --cost 2 --idem {key}"
+    proxy = profile.parent / "drop.sock"
+
+    def require(ok: bool, step: str) -> None:
+        if not ok:
+            raise ValueError(f"workspace edit recovery diverged at {step}")
+
+    require(run_fos(fos, server, f"fos lease acquire alice {other}").returncode == 0, "second lease")
+    lost, original = intercept_reply(fos, server, proxy, edit + opts + " --json")
     require(original["charged"] == 2 and original["replayed"] is False, "first charge")
     require(lost.returncode == 11 and key not in lost.stdout + lost.stderr, "lost reply")
     error = json.loads(lost.stdout)["error"]
@@ -268,6 +281,126 @@ def check_edit_retry(fos: Path, plane: Path, server: Path, profile: Path, worksp
             "witness_sha256": hashlib.sha256(cut).hexdigest(), "conflicts": ["target", "cost", "content"]}
 
 
+def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
+    """Keep the full 12-agent positive run separate from the fault injection."""
+    def require(ok: bool, step: str) -> None:
+        if not ok:
+            raise ValueError(f"swarm recovery diverged at {step}")
+
+    ws, profile = root / "sw-ws", root / "sw-prof"
+    shared = ws / "swarm/ack/shared.txt"
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(b"before")
+    init = subprocess.run([str(plane), "workspace-init", "--profile", str(profile), "--workspace", str(ws),
+                           "--budget", "200", "--cleanup-reserve", "10", "--final-turn-reserve", "10"],
+                          capture_output=True, timeout=20)
+    require(init.returncode == 0, "initialization")
+    journal = profile / "witness.log"
+    start = "fos swarm start --run-id ack --actor lead --agents 2 --per-agent 8 --undo --json"
+    status = "fos swarm status --run-id ack --actor lead --json"
+
+    @contextmanager
+    def serve(directory: Path, count: int):
+        with subprocess.Popen(
+            [str(plane), "workspace-serve", "--profile", str(directory), "--workspace", str(ws),
+             "--max-requests", str(count), "--timeout-secs", "20"],
+            stdout=subprocess.PIPE, text=True,
+        ) as proc:
+            try:
+                require(proc.stdout is not None and bool(select.select([proc.stdout], [], [], 8)[0]), "startup")
+                ready = json.loads(proc.stdout.readline())
+                require(ready.get("event") == "workspace.serve.ready", "socket")
+                yield Path(ready["nerve_sock"])
+                require(proc.wait(timeout=12) == 0, "exit")
+                done = json.loads(proc.stdout.readline())
+                require(done["handled_requests"] == count and done["clean_teardown"], "teardown")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+
+    def check_transport(reply, unknown: bool) -> None:
+        error = json.loads(reply.stdout)["error"]
+        require(reply.returncode == (11 if unknown else 7)
+                and error["code"] == ("OUTCOME_UNKNOWN" if unknown else "TRANSPORT_INTERRUPTED")
+                and error["details"]["wrote"] == ("unknown" if unknown else "none")
+                and error["details"]["retryable"] is not unknown, "transport outcome")
+
+    before = journal.read_bytes()
+    check_transport(run_fos(fos, root / "absent.sock", start), False)
+    require(journal.read_bytes() == before, "pre-dispatch")
+    with serve(profile, 1) as server:
+        lost, original = intercept_reply(fos, server, root / "lost.sock", start)
+        check_transport(lost, True)
+    cut = journal.read_bytes()
+    rows = list(map(json.loads, cut[len(before):].splitlines()))
+    commits = [r for r in rows if r["kind"] == "OpCommit"]
+    methods = [r["payload"].get("method") for r in commits]
+    require(cut.startswith(before) and rows[0]["op_id"] == original["op_id"] == rows[-1]["op_id"]
+            and rows[0]["kind"] == "OpIntent" and rows[-1]["kind"] == "OpCommit"
+            and rows[-1]["payload"]["receipt"] == original and original["replayed"] is False
+            and methods.count("budget.carve") == 2 and methods.count("workspace.edit") == 4
+            and methods.count("workspace.undo") == 4 and methods.count("workspace.swarm.run") == 1
+            and sum(r["kind"] == "LeaseAcquire" for r in rows) == 4
+            and shared.read_bytes() == b"before" and list(ws.rglob("*.txt")) == [shared], "durable cut")
+    shared.write_bytes(b"later")
+    cold = root / "sw-cold"
+    cold.mkdir(mode=0o700)
+    (cold / "witness.log").write_bytes(cut)
+    expected = {**original, "replayed": True}
+    relays = [
+        (status, "query.sock", None),
+        (start, "wrong.sock", {"actor": "other"}),
+        (start, "op.sock", {"op_id": original["op_id"] + "-other"}),
+        (start, "seq.sock", {"witness_head_seq": original["before_witness_seq"] + 1}),
+    ]
+    with serve(cold, 6 + len(relays)) as server:
+        for command in (status, start):
+            reply = run_fos(fos, server, command)
+            require(reply.returncode == 0 and json.loads(reply.stdout)["data"] == expected, "cold receipt")
+        for command in (start.replace("agents 2", "agents 3"), start.replace("agent 8", "agent 9"),
+                        start.replace("--undo", "")):
+            refusal = run_fos(fos, server, command)
+            require(refusal.returncode == 4 and json.loads(refusal.stdout)["error"]["code"]
+                    == "IDEMPOTENCY_CONFLICT", "changed arguments")
+        for command, path, corruption in relays:
+            reply, observed = intercept_reply(fos, server, root / path, command, corrupt=corruption)
+            check_transport(reply, command == start)
+            require(observed == expected, "relay receipt")
+        view = json.loads(run_fos(fos, server, "fos situation --json").stdout)["data"]
+        require(not view["active_leases"] and sorted((b["agent"], b["budget"]["spent"])
+                for b in view["child_budgets"]) == [("ack-agent-1", 2), ("ack-agent-2", 2)], "charges")
+    require((cold / "witness.log").read_bytes() == cut and shared.read_bytes() == b"later"
+            and list(ws.rglob("*.txt")) == [shared], "replay effects")
+    # A new run under contention must elect one dispatch across both clients.
+    with serve(profile, 2) as server:
+        barrier = threading.Barrier(2, timeout=5)
+
+        def race():
+            barrier.wait()
+            return run_fos(fos, server, start.replace("ack", "race"))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(race) for _ in range(2)]
+            replies = [job.result(timeout=26) for job in jobs]
+        data = [json.loads(reply.stdout)["data"] for reply in replies]
+        require(all(reply.returncode == 0 for reply in replies)
+                and sorted(d["replayed"] for d in data) == [False, True]
+                and data[0]["op_id"] == data[1]["op_id"], "concurrent callers")
+    tail = journal.read_bytes()
+    extra = list(map(json.loads, tail[len(cut):].splitlines()))
+    require(tail.startswith(cut) and sum(r["kind"] == "OpCommit" and
+            r["payload"]["method"] == "workspace.swarm.run" for r in extra) == 1, "one dispatch")
+    # An absent socket would return 7 if the command actually reached transport.
+    for options in ("--run-id --undo", "--run-id valid --actor --undo", "--agents 2",
+                    "--run-id valid --agents 2 --agents 3", "--run-id valid --actor a --actor b",
+                    "--run-id valid --per-agent 7 --per-agent 8", "--run-id valid --undo --undo"):
+        invalid = run_fos(fos, root / "absent.sock", f"fos swarm start {options} --json")
+        require(invalid.returncode == 2 and json.loads(invalid.stdout)["error"]["code"] == "INVALID_ARGUMENT",
+                f"ambiguous arguments {options}")
+    return {"recovered_seq": original["witness_head_seq"], "edits": methods.count("workspace.edit"),
+            "undo": methods.count("workspace.undo"), "concurrent_replays": sum(d["replayed"] for d in data)}
+
+
 def _build_ustar_layer(items: list[tuple[str, str, int, bytes]]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
@@ -356,11 +489,111 @@ def run_mismatch_socket_control(fos_bin: Path, scratch: Path) -> tuple[bool, str
     return ok, f"rc={res.returncode} stderr={res.stderr.strip()!r}"
 
 
+def check_mcp(plane: Path, profile: Path, client: Path | None, nervec: Path | None) -> dict:
+    """Exercise a fresh stdio channel, then the supplied stock FastMCP client."""
+    adapter = [str(plane.resolve()), "mcp-stdio", "--profile", str(profile)]
+    tool = "fos_workspace_situation"
+    params = {"name": tool, "arguments": {"workspace": "bound", "fields": "budget_total"}}
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}}
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": meta}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": meta}},
+        {"jsonrpc": "2.0", "id": "2", "method": "tools/call", "params": {"_meta": meta, **params}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"_meta": meta, "name": "workspace.edit", "arguments": {}}},
+    ]
+    wire = "".join(json.dumps(m) + "\n" for m in messages)
+    probe = subprocess.run(adapter, input=wire, text=True, capture_output=True, timeout=10)
+    replies = [json.loads(line) for line in probe.stdout.splitlines()]
+    if probe.returncode or [r["id"] for r in replies] != [1, 2, "2", 3]:
+        raise ValueError("MCP frame count or correlation mismatch")
+    discovery, listed, called, denied = (r["result"] for r in replies)
+    if discovery["supportedVersions"] != ["2026-07-28"] or "tools" not in discovery["capabilities"]:
+        raise ValueError("MCP version or capability mismatch")
+    if [t["name"] for t in listed["tools"]] != [tool]:
+        raise ValueError("MCP observer catalogue differs from its grant")
+    schema = listed["tools"][0]["inputSchema"]
+    if schema["required"] != ["workspace"] or schema["properties"]["workspace"]["enum"] != ["bound"]:
+        raise ValueError("MCP workspace input schema mismatch")
+    if called["isError"] or called["structuredContent"]["data"] != {"budget_total": "1000"}:
+        raise ValueError("MCP field projection or wide integer encoding mismatch")
+    if not denied["isError"] or denied["structuredContent"]["error"]["code"] != "PERMISSION_DENIED":
+        raise ValueError("MCP hidden mutator was not refused")
+    observed = {"stdio_frames": len(replies), "fastmcp": "did-not-run", "schema": "did-not-run"}
+    if nervec is not None:
+        bundle = profile.parent / "generated"
+        generated = subprocess.run(
+            [str(nervec.resolve()), "generate", str(ROOT / "nerve/workspace.nerve"), "--out", str(bundle)],
+            text=True, capture_output=True, timeout=20,
+        )
+        if generated.returncode:
+            raise ValueError(f"nervec generate failed (exit {generated.returncode})")
+        catalogue = json.loads((bundle / "mcp_tools.json").read_text(encoding="utf-8"))
+        descriptor, = [entry for entry in catalogue["tools"] if entry["name"] == tool]
+        binding = descriptor["schema"]
+        if (binding["schema_id"] != "fos.workspace.situation.v2" or binding["tier"] != "core"
+                or binding["effect"] != "R0" or binding["requires"] or binding["returns"] != "SituationReport"):
+            raise ValueError("generated workspace observer binding changed")
+        expected = descriptor["inputSchema"]
+        expected["properties"]["workspace"]["enum"] = ["bound"]
+        if schema != expected:
+            raise ValueError("MCP schema differs from the scoped Nerve descriptor")
+        observed["schema"] = binding["schema_id"]
+    if client is None:
+        return observed
+    client = client.resolve()
+
+    # Keep the upstream client out of the service's dependency closure.
+    cases = []
+    for policy in ("legacy-only", "modern-only"):
+        inspect = subprocess.run(
+            [str(client), "inspect", "--format", "json", "--protocol-policy", policy, *adapter],
+            text=True, capture_output=True, timeout=15,
+        )
+        if inspect.returncode or [t["name"] for t in json.loads(inspect.stdout)["tools"]] != [tool]:
+            raise ValueError(f"FastMCP {policy} discovery failed (exit {inspect.returncode})")
+        cases.append(f"{policy}/inspect")
+        def invoke(name: str, arguments: dict) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [str(client), "call", name, "--protocol-policy", policy, "--json",
+                 "--arguments", json.dumps(arguments), "--server", adapter[0],
+                 *(f"--server-arg={arg}" for arg in adapter[1:])],
+                text=True, capture_output=True, timeout=15,
+            )
+
+        call = invoke(tool, params["arguments"])
+        if call.returncode:
+            raise ValueError(f"FastMCP {policy} invocation failed (exit {call.returncode})")
+        result = json.loads(call.stdout)
+        envelope = json.loads(result["content"][0]["text"])
+        if (result.get("isError") or result["structuredContent"] != envelope or envelope["ok"] is not True or
+                envelope["data"] != {"budget_total": "1000"} or
+                envelope["meta"]["posture"] != "OBSERVE_ONLY"):
+            raise ValueError(f"FastMCP {policy} receipt mismatch")
+        cases.append(f"{policy}/call")
+        # Bypass discovery and name a hidden method directly. A CLI parse
+        # failure or a transport error must never count as a policy refusal.
+        blocked = invoke("fos_workspace_edit", {})
+        if blocked.returncode != 1:
+            raise ValueError(f"FastMCP {policy} hidden edit returned exit {blocked.returncode}")
+        failure = json.loads(blocked.stdout)
+        refusal = failure["structuredContent"]
+        if (failure["isError"] is not True or refusal["ok"] is not False
+                or refusal["error"]["code"] != "PERMISSION_DENIED"
+                or json.loads(failure["content"][0]["text"]) != refusal):
+            raise ValueError(f"FastMCP {policy} hidden edit did not yield a scoped refusal")
+        cases.append(f"{policy}/denied")
+    observed["fastmcp"] = {"passed": cases, "sha256": hashlib.sha256(client.read_bytes()).hexdigest()}
+    return observed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Live two-process fos-sh <-> hosted-plane nerve.sock E2E.")
     parser.add_argument("--fos-sh", type=Path, default=None)
     parser.add_argument("--hosted-plane", type=Path, default=None)
     parser.add_argument("--nervec", type=Path, default=None)
+    parser.add_argument("--fastmcp", type=Path, help="Also require a stock FastMCP CLI to inspect and invoke both protocols")
     args = parser.parse_args()
 
     fos_bin = find_bin(args.fos_sh, (
@@ -387,6 +620,10 @@ def main() -> int:
         missing.append("fos-sh binary")
     if plane_bin is None:
         missing.append("hosted-plane binary")
+    if args.fastmcp is not None and not args.fastmcp.is_file():
+        missing.append("FastMCP CLI")
+    if args.nervec is not None and nervec_bin is None:
+        missing.append("nervec binary")
     if missing:
         print(json.dumps({
             "status": "did-not-run",
@@ -456,6 +693,10 @@ def main() -> int:
                 raise RuntimeError(f"unexpected ready line: {ready_line!r}")
             nerve_sock = Path(ready_obj["nerve_sock"])
             results["nerve_sock"] = str(nerve_sock)
+            try:
+                results["mcp"] = check_mcp(plane_bin, profile, args.fastmcp, nervec_bin)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"Hosted MCP channel failed: {exc}")
 
             # 3. Live fos situation (human + --json)
             r_sit = run_fos(fos_bin, nerve_sock, "fos situation")
@@ -829,7 +1070,6 @@ def main() -> int:
                 or "CAPSULE_SECRET_CANARY_777" in r_ex.stdout
             ):
                 errors.append(f"exposure/capsule check failed: {r_ex.stdout!r} {r_ex.stderr!r}")
-            results["hosted_plane_100pct_wired"] = len(errors) == 0
 
         finally:
             srv_proc.terminate()
@@ -838,6 +1078,13 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 srv_proc.kill()
                 srv_proc.wait(timeout=5)
+
+        try:
+            results["swarm_retry"] = check_swarm_retry(fos_bin, plane_bin, tmp_path)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired,
+                threading.BrokenBarrierError) as exc:
+            errors.append(str(exc) if str(exc).startswith("swarm recovery") else f"swarm recovery incomplete ({type(exc).__name__})")
+        results["hosted_plane_100pct_wired"] = len(errors) == 0
 
     report = {
         "evidence_class": "Hosted",

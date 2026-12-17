@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 depotd = { path = "../depotd" }
+fos-kernel-crypto = { path = "../../lab/fos-kernel-crypto" }
 
 [lints.rust]
 unsafe_code = "forbid"

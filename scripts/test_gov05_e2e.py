@@ -370,6 +370,47 @@ def build_frame_log(manifest, arch, efi_digest):
     return "\n".join(lines)
 
 
+def build_rel_log(manifest, arch, efi_digest, builder):
+    run_id = "rel01-" + uuid.UUID(manifest["run"]).hex
+    machine, cpu = gate.frame.REL_PROFILE[arch]
+    lines = []
+    for step, (case, refusal) in enumerate(gate.frame.REL_CASES, 1):
+        attempt = f"{run_id}-{arch}-{case}"
+        markers = []
+        for stage, fields in gate.frame.stages(arch, machine, cpu):
+            prefix = f"FOS_BOOT:{stage} arch={arch} attempt={attempt} "
+            if refusal and stage == refusal[0]:
+                markers.append(prefix + refusal[1] + " fail")
+                break
+            concrete = (
+                fields.replace("[12]", "2")
+                .replace("[01]", "0")
+                .replace(r"frames=([1-9][0-9]{0,5}) restored=\1", "frames=7153 restored=7153")
+            )
+            markers.append(prefix + concrete + " ok")
+        slot = [] if refusal else [
+            f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 ok"]
+        store = None if arch == "aarch64" and case == "raw-missing" else "6" * 64
+        row = dict(
+            run=run_id, tree=manifest["tree"], arch=arch, case=case, step=step, attempt=attempt,
+            embedding="Native", status="passed", machine=machine, cpu=cpu, first_stage="loader",
+            stop="exit", returncode=0, efi_sha256=efi_digest, loader_sha256=efi_digest,
+            image_sha256=hashlib.sha256(f"rel01:{arch}:{case}".encode()).hexdigest(),
+            builder_sha256=builder, firmware_sha256="5" * 64, vars_template_sha256=store,
+            stack_depth=91232, marker_lines=markers, slot_lines=slot,
+        )
+        lines.append("row=rel01 " + json.dumps(row, sort_keys=True))
+    return "\n".join(lines)
+
+
+def build_nic_log(manifest, arch, efi_digest):
+    http = f"ok:200:{gate.frame.NIC_BODY_BYTES[arch]}:0123456789abcdef"
+    row = dict(arch=arch, run="nic-" + uuid.UUID(manifest["run"]).hex, tree=manifest["tree"],
+               embedding="Native", efi_sha256=efi_digest, status="passed", tcp="ok:21:6/5",
+               http=http, expected_http=http, host_echo_hits=1, host_http_hits=1, rst_tcp="err:net_tcp")
+    return "row=nic " + json.dumps(row, sort_keys=True)
+
+
 def build_lab02_log(manifest, binaries):
     tree, run, target = manifest["tree"], manifest["run"], manifest["lab02_target"]
     slots = []
@@ -400,6 +441,7 @@ def build_complete_positive_receipts(manifest, verifiers, lab10_stdout):
     receipts = []
     efi_digests = {"x86_64": "1" * 64, "aarch64": "2" * 64}
     lab02_bins = {"fos-lab": "a" * 64, "spark-replay": "b" * 64}
+    rel01_builder = "4" * 64
 
     for name, cmd in manifest["commands"].items():
         if name in gate.PYTHON_SUITES:
@@ -429,6 +471,17 @@ def build_complete_positive_receipts(manifest, verifiers, lab10_stdout):
         elif name in gate.frame.LANES:
             arch = gate.frame.LANES[name]
             receipts.append(gate.record(manifest, name, 0, build_frame_log(manifest, arch, efi_digests[arch])))
+        elif name in gate.frame.NIC_LANES:
+            arch = gate.frame.NIC_LANES[name]
+            receipts.append(gate.record(manifest, name, 0, build_nic_log(manifest, arch, efi_digests[arch])))
+        elif name == gate.REL01_BUILD:
+            body = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.2s\n"
+            log = signed_rch_log(cmd, body, files) + f"row=rel01-build {rel01_builder}\n"
+            receipts.append(gate.record(manifest, name, 0, log))
+        elif name in gate.frame.REL_LANES:
+            arch = gate.frame.REL_LANES[name]
+            log = build_rel_log(manifest, arch, efi_digests[arch], rel01_builder)
+            receipts.append(gate.record(manifest, name, 0, log))
         elif name == gate.mir.LANE:
             g0_text, g1_text = build_mir_rows(manifest)
             body = build_cargo_blocks(
@@ -935,13 +988,16 @@ def main():
     cv_rc, cv_out, cv_err, _ = run_check_sh(["--verify", str(c_report)], cwd=ctrl_repo)
     cv_verdicts = parse_verdict_lines(cv_out)
     c_unresolved = sorted(k for k, v in c_verdicts.items() if v == gate.MISSING)
-    static_g0_names = ("GOV.04 G0 specifications", "Appendix C G0 checkers")
-    sim_g0_names = ("NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay")
+    static_g0_names = ("GOV.04 G0 specifications",)
+    # Each needs tests executed in this run. Appendix C joins its static rows to the bound
+    # harnesses' results (fos-z4qz1.1), so a static-only run leaves it did-not-run too.
+    runtime_g0_names = ("NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
+                        "Appendix C G0 checkers")
     committed_parity_ok = (
         c_rc == 2 and cv_rc == 2
         and c_verdicts == cv_verdicts
         and all(c_verdicts.get(n) == gate.PASS for n in static_g0_names)
-        and all(c_verdicts.get(n) == gate.MISSING for n in sim_g0_names)
+        and all(c_verdicts.get(n) == gate.MISSING for n in runtime_g0_names)
         and gate.STAGED_OBLIGATION_NAME not in c_verdicts
         and c_verdicts.get("runner-controls") == gate.PASS
         and c_verdicts.get("spec-template") == gate.PASS
@@ -949,11 +1005,11 @@ def main():
     )
     record_event(
         "live-committed-static-and-offline-verify-parity",
-        dict(live_exit=2, verify_exit=2, verdicts_equal=True, g0_static_passed=2, g0_sim_unresolved=3,
+        dict(live_exit=2, verify_exit=2, verdicts_equal=True, g0_static_passed=1, g0_sim_unresolved=4,
              runner_controls=gate.PASS, spec_template=gate.PASS, lab10=gate.PASS),
         dict(live_exit=c_rc, verify_exit=cv_rc, verdicts_equal=(c_verdicts == cv_verdicts),
              g0_static_passed=sum(1 for n in static_g0_names if c_verdicts.get(n) == gate.PASS),
-             g0_sim_unresolved=sum(1 for n in sim_g0_names if c_verdicts.get(n) == gate.MISSING),
+             g0_sim_unresolved=sum(1 for n in runtime_g0_names if c_verdicts.get(n) == gate.MISSING),
              runner_controls=c_verdicts.get("runner-controls"),
              spec_template=c_verdicts.get("spec-template"),
              lab10=c_verdicts.get(gate.LAB10_LANE),
@@ -999,7 +1055,7 @@ def main():
         and s_verdicts == sv_verdicts
         and s_verdicts.get(gate.STAGED_OBLIGATION_NAME) == gate.MISSING
         and all(s_verdicts.get(n) == gate.PASS for n in static_g0_names)
-        and all(s_verdicts.get(n) == gate.MISSING for n in sim_g0_names)
+        and all(s_verdicts.get(n) == gate.MISSING for n in runtime_g0_names)
         and s_verdicts.get("runner-controls") == gate.PASS
         and s_verdicts.get("spec-template") == gate.PASS
         and s_verdicts.get(gate.LAB10_LANE) == gate.PASS

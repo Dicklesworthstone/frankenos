@@ -3,20 +3,33 @@
 
 use core::fmt::{self, Write};
 
-// The complete ready record includes a 64-byte attempt ID, two six-digit
-// frame counts, worker accounting and the user-mode round trip.
 const LINE_CAPACITY: usize = 384;
 
+/// The `ready` record alone: a 64-byte attempt ID, two six-digit frame counts,
+/// worker accounting, the user-mode round trip and, when BOOT.CFG names the lab
+/// ports, the TCP and HTTP results come to about 443 bytes at their widest. A
+/// line that does not fit is reported as the stage's failure, so at least 64
+/// bytes stay free (fos-a5cnf; `tests/frm02.rs` checks it). Only this record
+/// gets the larger buffer: the loader holds dozens of 384-byte lines on its
+/// stack, which is bounded against EDK2's (`frame_evidence.STACK_BUDGET`).
+pub const READY_CAPACITY: usize = 512;
+
 /// Fixed-capacity stack buffer for formatting single `FOS_BOOT:` lines with zero heap allocation.
-pub struct MarkerBuf {
-    buf: [u8; LINE_CAPACITY],
+pub struct MarkerBuf<const N: usize = LINE_CAPACITY> {
+    buf: [u8; N],
     len: usize,
 }
 
 impl MarkerBuf {
     pub const fn new() -> Self {
+        Self::sized()
+    }
+}
+
+impl<const N: usize> MarkerBuf<N> {
+    pub const fn sized() -> Self {
         Self {
-            buf: [0; LINE_CAPACITY],
+            buf: [0; N],
             len: 0,
         }
     }
@@ -36,7 +49,7 @@ impl Default for MarkerBuf {
     }
 }
 
-impl Write for MarkerBuf {
+impl<const N: usize> Write for MarkerBuf<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let bytes = s.as_bytes();
         let avail = self.buf.len().saturating_sub(self.len);
@@ -65,7 +78,16 @@ pub fn format_marker(
     details: &str,
     ok: bool,
 ) -> Result<MarkerBuf, fmt::Error> {
-    let mut out = MarkerBuf::new();
+    format_in(stage, attempt, details, ok)
+}
+
+fn format_in<const N: usize>(
+    stage: &str,
+    attempt: &str,
+    details: &str,
+    ok: bool,
+) -> Result<MarkerBuf<N>, fmt::Error> {
+    let mut out = MarkerBuf::<N>::sized();
     let verdict = if ok { "ok" } else { "fail" };
     if details.is_empty() {
         writeln!(
@@ -89,6 +111,24 @@ pub fn marker_line(
     details: &str,
     ok: bool,
 ) -> Result<MarkerBuf, fmt::Error> {
-    format_marker(stage, attempt, details, ok)
-        .or_else(|_| format_marker(stage, attempt, "reason=marker_overflow", false))
+    line_in(stage, attempt, details, ok)
+}
+
+/// [`marker_line`] for the `ready` record, in its [`READY_CAPACITY`] buffer.
+pub fn ready_line(
+    attempt: &str,
+    details: &str,
+    ok: bool,
+) -> Result<MarkerBuf<READY_CAPACITY>, fmt::Error> {
+    line_in("ready", attempt, details, ok)
+}
+
+fn line_in<const N: usize>(
+    stage: &str,
+    attempt: &str,
+    details: &str,
+    ok: bool,
+) -> Result<MarkerBuf<N>, fmt::Error> {
+    format_in(stage, attempt, details, ok)
+        .or_else(|_| format_in(stage, attempt, "reason=marker_overflow", false))
 }

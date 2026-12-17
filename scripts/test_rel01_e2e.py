@@ -16,6 +16,14 @@ Evidence honesty (Doctrine C5):
   Default checks are Hosted. Supply --efi-x86_64 PATH --efi-aarch64 PATH for
   separate Native observations of the generated validation disks. The guest
   runs its linked program. The raw slot is verified on the host.
+
+Landing lane (fos-h47gg.1):
+  --arch ISA --efi PATH runs only that ISA's Native disk cases. Each disk's ESP
+  loader must be the checked EFI byte for byte, and the static stack bound is
+  recomputed on those bytes. Under FOS_FRAME_RUN each case prints one
+  `row=rel01` line bound to the run, the tree, the EFI, the builder, the
+  firmware and the variable-store template. A guest that runs past its deadline
+  fails; QEMU stopped by a signal the harness did not send did not run.
 """
 
 from __future__ import annotations
@@ -27,6 +35,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -123,6 +132,56 @@ def initial_selector(reference: bytes, build: dict[str, Any]) -> bytes:
             + bytes.fromhex(build["layout_identity"]) + hashlib.sha256(table).digest())
 
 
+LOADER_PATH = {
+    "x86_64": (b"EFI        ", b"BOOT       ", b"BOOTX64 EFI"),
+    "aarch64": (b"EFI        ", b"BOOT       ", b"BOOTAA64EFI"),
+}
+
+
+def esp_file(esp: bytes, path: tuple[bytes, ...]) -> bytes:
+    """A file as firmware reads it from a FAT16 volume: each directory entry in turn, then the
+    file's cluster chain in the first FAT, cut to the size its entry records."""
+    sector, spc, reserved, fats, root_entries, _, _, fat_size = struct.unpack_from("<HBHBHHBH", esp, 11)
+    if sector != 512 or not spc or not fat_size:
+        raise ValueError("ESP is not FAT16 with 512-byte sectors")
+    root = reserved + fats * fat_size
+    data = root + root_entries * 32 // 512
+
+    def chain(cluster: int) -> bytes:
+        blocks: list[bytes] = []
+        while 2 <= cluster < 0xFFF8:
+            if len(blocks) > 65536:
+                raise ValueError("ESP cluster chain loops")
+            blocks.append(esp[(data + (cluster - 2) * spc) * 512:(data + (cluster - 1) * spc) * 512])
+            cluster = struct.unpack_from("<H", esp, reserved * 512 + cluster * 2)[0]
+        return b"".join(blocks)
+
+    blob, size = esp[root * 512:data * 512], 0
+    for depth, name in enumerate(path):
+        entry = b""
+        for at in range(0, len(blob) - 31, 32):
+            if blob[at] == 0:
+                break
+            if blob[at:at + 11] == name and not blob[at + 11] & 0x08:
+                entry = blob[at:at + 32]
+                break
+        # Every component but the last is a directory, and the last is a file.
+        if not entry or bool(entry[11] & 0x10) != (depth < len(path) - 1):
+            raise ValueError(f"ESP has no {name.decode(errors='replace').strip()!r}")
+        blob = chain(struct.unpack_from("<H", entry, 26)[0])
+        size = struct.unpack_from("<I", entry, 28)[0]
+    if size > len(blob):
+        raise ValueError("ESP file is shorter than its directory entry")
+    return blob[:size]
+
+
+def stop_kind(result: dict[str, Any]) -> str:
+    """How QEMU ended: the harness's guest deadline elapsed, a signal it did not send, or its exit."""
+    if result["timed_out"]:
+        return "deadline"
+    return "host" if result["returncode"] < 0 else "exit"
+
+
 def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str) -> None:
     import test_frm02_e2e as frame
     from test_frm03_e2e import VIRT_INVENTORY
@@ -136,14 +195,18 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         raise FileNotFoundError(f"missing QEMU or EDK2 for {arch}")
     if arch == "x86_64":
         machine, cpu, inventory = "q35", "qemu64,+smep,+smap,+x2apic,+rdrand", frame.Q35_INVENTORY
-        depth, _ = frame.frame_evidence.stack_depth_x86(efi)
+        bound, store = frame.frame_evidence.stack_depth_x86, frame.FIRMWARE_VARS.get(Path(firmware).name)
     else:
         machine, cpu, inventory = "virt,gic-version=3", "max", VIRT_INVENTORY
-        depth, _ = frame.frame_evidence.stack_depth(efi)
-    if depth > frame.frame_evidence.STACK_BUDGET:
-        raise ValueError(f"EFI stack depth {depth} exceeds the Frame budget")
+        # Arm boots with a variable store only when REL.01 provisions its selection there.
+        bound, store = frame.frame_evidence.stack_depth, "edk2-arm-vars.fd" if case != "raw-missing" else None
+    template = Path(firmware).parent / store if store else None
+    # Identify the firmware and the fresh store's template, so a stall names its inputs.
+    event.update(machine=machine, cpu=cpu, firmware_sha256=hashlib.sha256(Path(firmware).read_bytes()).hexdigest(),
+                 vars_template_sha256=hashlib.sha256(template.read_bytes()).hexdigest()
+                 if template and template.is_file() else None)
     root = Path(tempfile.mkdtemp(prefix=f"{attempt}-", dir=frame.safe_scratch_base()))
-    event.update(root=str(root), efi_sha256=hashlib.sha256(efi).hexdigest(), stack_depth=depth)
+    event.update(root=str(root), efi_sha256=hashlib.sha256(efi).hexdigest())
     esp = prepare_esp(root, arch, efi, attempt, bad_mac=refuse)
     pin = hashlib.sha256(esp).hexdigest()
     volume = root / "stage.fat"
@@ -189,6 +252,16 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     first, length, _, _ = frame.boot_volume(guest)
     if before[first * 512:(first + length) * 512] != esp or frame.data_volume(before) is None:
         raise ValueError("missing DATA or different ESP in generated disk")
+    # The loader firmware will run is the file on the generated disk's ESP. It must be the checked
+    # EFI byte for byte, and the static stack bound holds for those bytes, not for the input.
+    loader = esp_file(before[first * 512:(first + length) * 512], LOADER_PATH[arch])
+    event["loader_sha256"] = hashlib.sha256(loader).hexdigest()
+    if loader != efi:
+        raise ValueError("generated disk's ESP loader differs from the checked EFI")
+    depth, _ = bound(loader)
+    event["stack_depth"] = depth
+    if depth > frame.frame_evidence.STACK_BUDGET:
+        raise ValueError(f"ESP loader stack depth {depth} exceeds the Frame budget")
     # Damage a byte outside the FAT header. A valid GPT alone must not pass.
     altered = bytearray(before)
     altered[(first + length) * 512 - 1] ^= 1
@@ -239,12 +312,18 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     required = (("FOS_BOOT:loader", "reason=journal_mac", "fail") if refuse else
                 ("elf=1", "bootfs=1", "file=1", "calls=8", "table=1", "retired=1", "reclaimed=64"))
     after = guest.read_bytes()
-    event.update(markers=result["marker_lines"], slot_lines=result["slot_lines"],
-                 stages=result["judged"]["stages_passed"],
+    lines = result["marker_lines"]
+    event.update(markers=lines, slot_lines=result["slot_lines"],
+                 stages=result["judged"]["stages_passed"], returncode=result["returncode"],
+                 stop=stop_kind(result), first_stage=lines[0][9:].split(" ", 1)[0] if lines else None,
                  after_sha256=hashlib.sha256(after).hexdigest(), replay_argv=result["argv"])
-    if result["timed_out"]:
-        event["detail"] = "QEMU did not shut down before the deadline"
+    # A signal this harness did not send means the host stopped QEMU early: the guest was never
+    # judged. Running past the deadline is the guest's own failure, kept as observed (fos-h47gg.1).
+    if event["stop"] == "host":
+        event["detail"] = f"host stopped QEMU with signal {-result['returncode']}"
         return
+    if event["stop"] == "deadline":
+        raise ValueError(f"guest deadline: no shutdown within the cap, first stage {event['first_stage']}")
     expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 ok"]
                      if event["mode"] == "pass" else [])
     if case in RAW_REFUSALS:
@@ -267,9 +346,9 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     event["status"] = "passed"
 
 
-def guest_verdict(events: list[dict[str, Any]]) -> dict[str, Any]:
-    expected = Counter((arch, case) for arch in ("x86_64", "aarch64")
-                       for case in GUEST_CASES)
+def guest_verdict(events: list[dict[str, Any]],
+                  arches: tuple[str, ...] = ("x86_64", "aarch64")) -> dict[str, Any]:
+    expected = Counter((arch, case) for arch in arches for case in GUEST_CASES)
     observed = Counter((row["arch"], row["case"]) for row in events)
     missing = sorted((expected - observed).elements())
     unexpected = sorted((observed - expected).elements())
@@ -285,7 +364,8 @@ def guest_verdict(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str) -> dict[str, Any]:
     events = []
-    for arch in ("x86_64", "aarch64"):
+    arches = tuple(arch for arch in ("x86_64", "aarch64") if arch in images)
+    for arch in arches:
         for case in GUEST_CASES:
             started = time.monotonic()
             event = {"run": run, "arch": arch, "case": case, "step": len(events) + 1,
@@ -301,7 +381,24 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str) -
             event["elapsed_ms"] = int((time.monotonic() - started) * 1000)
     return {"evidence_class": "Native", "scope": "fixed QEMU validation guests",
             "builder_sha256": hashlib.sha256(bin_path.read_bytes()).hexdigest(),
-            **guest_verdict(events), "events": events}
+            **guest_verdict(events, arches), "events": events}
+
+
+# The landing gate judges these fields of each guest case (frame_evidence.rel_observation).
+ROW_KEYS = ("run", "tree", "arch", "case", "step", "attempt", "status", "machine", "cpu",
+            "efi_sha256", "loader_sha256", "stack_depth", "firmware_sha256", "vars_template_sha256",
+            "image_sha256", "first_stage", "stop", "returncode", "slot_lines")
+
+
+def gate_rows(native: dict[str, Any], tree: str) -> list[str]:
+    """One row per planned case, in order, failed or unrun ones included, bound to this run."""
+    rows = []
+    for event in native["events"]:
+        row = {key: event.get(key) for key in ROW_KEYS}
+        row.update(tree=tree, embedding="Native", builder_sha256=native["builder_sha256"],
+                   marker_lines=event.get("markers"))
+        rows.append("row=rel01 " + json.dumps(row, sort_keys=True))
+    return rows
 
 
 def run_cli_disposable_suite(
@@ -562,16 +659,35 @@ def main() -> int:
     parser.add_argument("--bin", required=True, help="Path to compiled fos-image binary")
     parser.add_argument("--efi-x86_64", type=Path)
     parser.add_argument("--efi-aarch64", type=Path)
+    # The landing gate's per-ISA lane: only the Native generated-disk cases, one row each.
+    parser.add_argument("--arch", choices=("x86_64", "aarch64"))
+    parser.add_argument("--efi", type=Path)
     args = parser.parse_args()
     if bool(args.efi_x86_64) != bool(args.efi_aarch64):
         parser.error("provide both --efi-x86_64 and --efi-aarch64")
+    if bool(args.arch) != bool(args.efi) or (args.arch and args.efi_x86_64):
+        parser.error("use --arch with --efi, or --efi-x86_64 with --efi-aarch64")
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
         return 2
 
-    run_id = f"rel01-{uuid.uuid4().hex[:10]}"
+    landing = os.environ.get("FOS_FRAME_RUN")
+    run_id = f"rel01-{uuid.UUID(landing).hex if landing else uuid.uuid4().hex[:10]}"
     canary = f"CANARY_REL01_{uuid.uuid4().hex[:10]}"
+    if args.arch:
+        import test_frm02_e2e as frame
+
+        tree = frame.current_git_tree()
+        if tree == "unbound" or not args.efi.is_file():
+            print(json.dumps({"run": run_id, "tree": tree, "arch": args.arch, "status": "did-not-run",
+                              "reason": "unbound tree" if tree == "unbound" else f"missing {args.efi}"}))
+            return 2
+        native = run_guests(bin_path, {args.arch: args.efi}, run_id, canary)
+        print(json.dumps({"status": native["status"], "tree": tree, "native": native}, indent=2, sort_keys=True))
+        if landing:
+            print("\n".join(gate_rows(native, tree)))
+        return {"passed": 0, "failed": 1, "did-not-run": 2}[native["status"]]
     events: list[dict[str, Any]] = []
     step = 0
     failed = False

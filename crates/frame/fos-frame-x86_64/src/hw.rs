@@ -12,7 +12,7 @@ use crate::HandoffConfig;
 use crate::cpuid::{RawCpuid, X86Features};
 use crate::entropy::condition_boot_entropy;
 use crate::idt::{Idt, VECTOR_BP, VECTOR_MSIX, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TIMER};
-use crate::markers::{MarkerBuf, marker_line};
+use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
 use crate::paging::{ADDR_MASK_4K, EarlyPageTables, PagingError, USER_DATA_PAGES};
 use crate::smp;
 use crate::user::{self, Tss, UserImage, UserStep, UserTrap};
@@ -1583,14 +1583,14 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     let (claimed, nic, console) = scan_pci(&cfg);
 
     // Exercise the live pool with the new root active and IRQs masked.
-    let mut ready = MarkerBuf::new();
+    let mut ready = MarkerBuf::<READY_CAPACITY>::sized();
     let result = cfg
         .frames
         .check_bootstrap(&mut ready)
         .and_then(|()| run_workers(&cfg, enter, claimed, nic, console, &mut ready));
     match result {
-        Ok(()) => emit_marker("ready", cfg.attempt, ready.as_str(), true),
-        Err(reason) => emit_marker("ready", cfg.attempt, reason, false),
+        Ok(()) => emit_ready(cfg.attempt, ready.as_str(), true),
+        Err(reason) => emit_ready(cfg.attempt, reason, false),
     }
     poweroff_qemu();
 }
@@ -1843,7 +1843,7 @@ fn run_workers(
     claimed: Claimed,
     nic: Claimed,
     console: Claimed,
-    out: &mut MarkerBuf,
+    out: &mut MarkerBuf<READY_CAPACITY>,
 ) -> Result<(), &'static str> {
     // The first guard and all protected stores ran in the trap stage.
     if !probe_page::<false>(1)
@@ -2517,4 +2517,13 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed, Claimed) {
         com1_write_str(line.as_str());
     }
     (claimed, nic, console)
+}
+
+/// The `ready` record, in its own larger buffer (fos-a5cnf), as are its
+/// details (about 337 bytes with the lab TCP and HTTP results). Kept last in
+/// the file so the unsafe ledger's line numbers stay put.
+fn emit_ready(attempt: &str, details: &str, ok: bool) {
+    if let Ok(line) = ready_line(attempt, details, ok) {
+        com1_write_str(line.as_str());
+    }
 }

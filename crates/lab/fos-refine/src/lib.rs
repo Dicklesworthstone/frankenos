@@ -12,6 +12,9 @@ use std::sync::OnceLock;
 use fos_frame_sync::AllocBudget;
 use fos_lab::oracle::{self, Fault};
 use fos_nucleus_object::{HandleValue, RegionPhase, Rights as NucRights, SlotState};
+use fos_nucleus_region::ring::{
+    CompletionRing, RegBufSlot, RegBufState, RingError, RingPageLayout,
+};
 use fos_nucleus_region::{
     Budget as NucBudget, CancelKind as NucCancel, CleanupState as NucCleanup,
     GuestId as NucGuestId, ObligationDecision as NucDecision, ObligationHolder as NucHolder,
@@ -590,6 +593,14 @@ pub fn run_objects_v1_differential(
     seed_count: u64,
     page_size: u32,
 ) -> Result<CampaignStats, Box<Divergence>> {
+    if seed_count == 0 || seed_count.checked_mul(OBJECTS_V1_STEPS as u64).is_none() {
+        return Err(Box::new(Divergence {
+            seed: 0,
+            step: 0,
+            op: RefOp::AdvanceTo(0),
+            detail: "expected a nonempty campaign with a representable step count".into(),
+        }));
+    }
     let mut stats = CampaignStats {
         seeds: seed_count,
         total_steps: 0,
@@ -637,11 +648,91 @@ pub fn run_objects_v1_differential(
     Ok(stats)
 }
 
-/// Run the two-granule (4 KiB & 16 KiB) hand-worked 12-unit cost trace differential +
-/// seeded fault sensitivity checks on real Nucleus state!
-pub fn run_hand_worked_and_seeded_faults() -> Result<(), String> {
-    for page_size in SUPPORTED_PAGE_SIZES {
+type Registration = Result<(usize, u64), RingError>;
+
+// The implementation gets the selected Nucleus geometry. The lab model
+// independently gets the requested profile, including in the fault control.
+fn register_buffers(runtime: &RegionRuntime) -> Result<Vec<Registration>, String> {
+    let mut alloc = AllocBudget::unlimited();
+    let layout = RingPageLayout {
+        page_size: runtime.page_size(),
+        kernel_header_pfn: 11,
+        cqe_ring_pfn: 21,
+        user_index_pfn: 31,
+        sqe_ring_pfn: 41,
+    };
+    let mut ring = CompletionRing::try_new(layout, 8, 8, 1, 1, 1, 0, &mut alloc)
+        .map_err(|e| format!("ring layout {layout:?}: {e:?}"))?;
+    let mut slots = Vec::new();
+    let mut replies = Vec::new();
+    for (pfn, len, writable) in fos_lab::BUFFER_REQUESTS {
+        let reply = ring.register_buffer(pfn, len, writable, &mut alloc);
+        replies.push(reply);
+        if reply.is_ok() {
+            slots.push(RegBufSlot {
+                generation: 1,
+                pfn,
+                len,
+                state: RegBufState::Free,
+            });
+        }
+        // Inspect every previous registration and the first unused slot
+        // after refusals too. A refusal must not allocate or damage a slot.
+        if slots
+            .iter()
+            .enumerate()
+            .any(|(i, expected)| ring.buffer_slot(i) != Ok(*expected))
+            || ring.buffer_slot(slots.len()) != Err(RingError::InvalidBufferSlot)
+        {
+            return Err(format!(
+                "page={} corrupt buffer table after step {}: {replies:?}",
+                layout.page_size,
+                replies.len()
+            ));
+        }
+    }
+    Ok(replies)
+}
+
+fn first_registration_difference(
+    page: u32,
+    actual: &[Registration],
+) -> Option<(usize, Registration, Registration)> {
+    fos_lab::buffer_slots(page)
+        .into_iter()
+        .zip(actual)
+        .enumerate()
+        .find_map(|(i, (slot, &got))| {
+            let expected = slot
+                .map(|index| (index, 1))
+                .ok_or(RingError::WritableAliasToAuthoritativePage);
+            (got != expected).then_some((i + 1, expected, got))
+        })
+}
+
+/// Return measured registration counts separately from the page-independent
+/// hand-worked cost trace. Both use the same runtime profile.
+pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
+    let mut admitted = [0; 2];
+    for (cell, page_size) in SUPPORTED_PAGE_SIZES.into_iter().enumerate() {
         let mut pair = DifferentialPair::new_cost(12, page_size)?;
+        let registrations = register_buffers(&pair.nucleus)?;
+        if registrations.len() != fos_lab::BUFFER_REQUESTS.len()
+            || registrations != register_buffers(&pair.nucleus)?
+        {
+            return Err(format!(
+                "page={page_size}: incomplete or unstable registration trace"
+            ));
+        }
+        if let Some((step, expected, got)) =
+            first_registration_difference(page_size, &registrations)
+        {
+            return Err(format!(
+                "page={page_size} step={step} prefix={:?} expected={expected:?} got={got:?}",
+                &fos_lab::BUFFER_REQUESTS[..step],
+            ));
+        }
+        admitted[cell] = registrations.iter().filter(|reply| reply.is_ok()).count();
         let ops = [
             RefOp::Carve(ROOT, 5),
             RefOp::Carve(ROOT, 8),
@@ -1012,7 +1103,23 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    // Inject a real small-page ring in the large-page scenario. Require
+    // the first unexpected refusal, not just any unrelated test failure.
+    let wrong = DifferentialPair::new_cost(12, 4 << 10)?;
+    let mismatch = first_registration_difference(16 << 10, &register_buffers(&wrong.nucleus)?);
+    if mismatch
+        != Some((
+            2,
+            Ok((1, 1)),
+            Err(RingError::WritableAliasToAuthoritativePage),
+        ))
+    {
+        return Err(format!("wrong-granule control missed step 2: {mismatch:?}"));
+    }
+    if admitted != [3, 5] {
+        return Err(format!("unexpected registered slot counts: {admitted:?}"));
+    }
+    Ok(admitted)
 }
 
 /// Differential verification of funded-close, guest scopes, metered grace, deadlines,

@@ -51,6 +51,10 @@ LAB02_BUILD = "fos-lab-host-build"
 LAB02_LANE = "LAB.02 fresh seeds"
 LAB02_DIR = "target-lab02"
 LAB02_BINARIES = ("fos-lab", "spark-replay")
+# fos-h47gg.1: the REL.01 lanes boot disks that this run's host fos-image builds around the EFI
+# this run verified. A Mac host cross-builds it on a darwin-capable worker, as G2 does.
+REL01_BUILD = "fos-image-host-build"
+REL01_DIR = "target-rel01"
 # Target -> (source, minimum tests, embedding). Empty bin harnesses earn no credit.
 TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
@@ -781,6 +785,7 @@ ISOLATED = {
                 "fos_o8t7_fos_pio9_operator_unlock_broker_custody_and_simulated_seal",
                 "fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction",
                 "fos_dq7u_python_e2e_harness_passes",
+                "fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed",
             ],
             "sec06": [
                 "fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer",
@@ -836,6 +841,7 @@ ISOLATED = {
                 "fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error",
                 "fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery",
                 "fos_mhng_fos_3gdx_hosted_ext4_remount_and_python_e2e_harness",
+                "fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal",
             ],
             "sto07": [
                 "fos_926s_fos_du26_publication_rename_overflow_rescan_and_pl_build",
@@ -930,7 +936,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 75),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 78),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 10),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -2557,6 +2563,113 @@ def frame_verdict(log, rc, manifest, arch, efi):
     return PASS if efi and images and len(images) == len(frame.CASES[arch]) else MISSING
 
 
+def invariant_executions(expected, results):
+    """fos-z4qz1.1: the Appendix C rows show each bound check exists in the tree. The obligation
+    passes only if this run also executed and passed the one frozen harness that lists each check.
+    A harness PASS already requires every frozen case reported ok, none ignored and none missing."""
+    listed = {}
+    for fixture, row in expected.get("fixtures", {}).items():
+        if fixture in TARGETS:
+            for case in row["cases"]:
+                listed.setdefault(case, []).append((fixture, "crates/" + TARGETS[fixture][0]))
+    for crate, row in expected.get("isolated", {}).items():
+        sources = {fixture: banner.split(" ", 1)[0] for banner, fixture in row["harnesses"].items() if fixture}
+        for fixture, frozen in row["fixtures"].items():
+            for case in frozen["cases"]:
+                listed.setdefault(case, []).append((fixture, f"/{crate}/{sources.get(fixture)}"))
+    verdicts = []
+    for meta in g0_inv.G0_INVARIANTS.values():
+        for source, test in meta["checks"]:
+            owners = listed.get(test, [])
+            # Absent from every reviewed inventory, listed twice, or under another file: a bad binding.
+            if len(owners) != 1 or not source.endswith(owners[0][1]):
+                return FAIL
+            verdicts.append(results.get(owners[0][0], MISSING))
+    return FAIL if FAIL in verdicts else MISSING if MISSING in verdicts else PASS
+
+
+def rel_row(line, manifest, arch, step):
+    if not line.startswith("row=rel01 "):
+        raise ValueError("row prefix")
+    try:
+        row = decode(line.removeprefix("row=rel01 "))
+    except (ValueError, RecursionError):
+        raise ValueError("row encoding") from None
+    frame.rel_observation(row, manifest, arch, step)
+    return row
+
+
+def rel_diagnostic(line):
+    """Bounded public coordinates of a refused REL.01 row, so a stall names its inputs: how QEMU
+    stopped, the first stage the guest reached, and the firmware and store it ran under."""
+    try:
+        row = decode(line.removeprefix("row=rel01 "))
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(row, dict):
+        return ""
+    found = []
+    if row.get("stop") in ("deadline", "host", "exit"):
+        found.append(f"stop={row['stop']}")
+    if "first_stage" in row and row["first_stage"] in (None, "loader", "handoff", "mmu", "trap", "timer", "ready"):
+        found.append(f"first_stage={row['first_stage'] or 'none'}")
+    if type(row.get("returncode")) is int and -255 <= row["returncode"] <= 255:
+        found.append(f"returncode={row['returncode']}")
+    for key in ("firmware_sha256", "vars_template_sha256"):
+        if isinstance(row.get(key), str) and re.fullmatch("[0-9a-f]{64}", row[key]):
+            found.append(f"{key}={row[key]}")
+    return "".join(" " + item for item in found)
+
+
+def rel_verdict(log, rc, manifest, arch, efi, builder, frame_result):
+    """Every planned disk in order, from this run's verified EFI and fos-image. A disk boot does not
+    stand in for the loader's own positive and refusal sets: the FRM lane on that EFI must pass too."""
+    if rc is None or rc in (2, 102, 103, 120, 124) or rc < 0:
+        return MISSING
+    if rc != 0:
+        return FAIL
+    rows = []
+    for line in log.splitlines():
+        try:
+            rows.append(rel_row(line, manifest, arch, len(rows) + 1))
+        except ValueError:
+            return FAIL
+    if not efi or not builder:
+        return MISSING
+    if len(rows) != len(frame.REL_CASES) or any(
+            row["efi_sha256"] != efi or row["builder_sha256"] != builder for row in rows):
+        return FAIL
+    return frame_result if frame_result in (PASS, FAIL) else MISSING
+
+
+def nic_row(line, manifest, arch):
+    if not line.startswith("row=nic "):
+        raise ValueError("row prefix")
+    try:
+        row = decode(line.removeprefix("row=nic "))
+    except (ValueError, RecursionError):
+        raise ValueError("row encoding") from None
+    frame.nic_observation(row, manifest, arch)
+    return row
+
+
+def nic_verdict(log, rc, manifest, arch, efi):
+    """One closing row from the verified EFI. Without that EFI or the row, the lane did not run."""
+    if rc is None or rc in (2, 102, 103, 120, 124) or rc < 0:
+        return MISSING
+    if rc != 0:
+        return FAIL
+    rows = []
+    for line in log.splitlines():
+        try:
+            rows.append(nic_row(line, manifest, arch))
+        except ValueError:
+            return FAIL
+    if len(rows) > 1 or (efi and rows and rows[0]["efi_sha256"] != efi):
+        return FAIL
+    return PASS if efi and rows else MISSING
+
+
 def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     require(isinstance(report, dict) and set(report) == {"manifest", "receipts"}
             and isinstance(report["manifest"], dict) and isinstance(report["receipts"], list),
@@ -2601,7 +2714,8 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         for name, v in active_verifiers.items()
     }
     lab02_result, lab02_binaries = ("", None), None
-    frame_logs, efi = {}, {}
+    frame_logs, nic_logs, rel_logs, efi = {}, {}, {}, {}
+    rel01_builder = None
     seen = set()
     for receipt in report["receipts"]:
         require(isinstance(receipt, dict) and set(receipt) == {"target", "binding", "log", "exit"},
@@ -2615,8 +2729,10 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         if target in verifier_by_producer:
             needs_source = bool(verifier_by_producer[target][1].get("require_source_receipt", False))
         else:
+            # A local QEMU lane runs exported files and is bound to the verified EFI instead.
             needs_source = (
-                target not in ("fmt", mir.G2_LANE)
+                target not in ("fmt", mir.G2_LANE) and target not in frame.NIC_LANES
+                and target not in frame.REL_LANES
                 and (target not in lanes or target in (mir.LANE, gov02.LANE, agt01.LANE))
             )
         if (needs_source
@@ -2625,6 +2741,10 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
             rc = None
         if target in frame.LANES:
             frame_logs[target] = (log, rc)
+        elif target in frame.NIC_LANES:
+            nic_logs[target] = (log, rc)
+        elif target in frame.REL_LANES:
+            rel_logs[target] = (log, rc)
         elif target in frame.BUILDS:
             hashes = [line for line in log.splitlines() if line.startswith("row=")]
             if rc is None or rc in (102, 103, 120, 124) or rc < 0:
@@ -2652,6 +2772,17 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
                 results[target] = MISSING
             else:
                 lab02_binaries = dict(zip(LAB02_BINARIES, hashes[0], strict=True))
+                results[target] = PASS
+        elif target == REL01_BUILD:
+            hashes = re.findall(r"(?m)^row=rel01-build ([a-f0-9]{64})$", log)
+            if rc is None or rc in (102, 103, 120, 124) or rc < 0:
+                results[target] = MISSING
+            elif rc != 0 or len(hashes) > 1:
+                results[target] = FAIL
+            elif not hashes or "Finished " not in log or "profile" not in log:
+                results[target] = MISSING
+            else:
+                rel01_builder = hashes[0]
                 results[target] = PASS
         elif target == mir.LANE:
             if "mir_fixtures" in expected:
@@ -2708,6 +2839,17 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     for name, (log, rc) in frame_logs.items():
         arch = frame.LANES[name]
         results[name] = frame_verdict(log, rc, expected, arch, efi.get(arch))
+    for name, (log, rc) in nic_logs.items():
+        arch = frame.NIC_LANES[name]
+        results[name] = nic_verdict(log, rc, expected, arch, efi.get(arch))
+    for name, (log, rc) in rel_logs.items():
+        arch = frame.REL_LANES[name]
+        suite = {isa: lane for lane, isa in frame.LANES.items()}[arch]
+        results[name] = rel_verdict(log, rc, expected, arch, efi.get(arch), rel01_builder,
+                                    results.get(suite, MISSING))
+    if (results.get(g0_inv.OBLIGATION) == PASS
+            and lanes.get(g0_inv.OBLIGATION, {}).get("checker") == g0_inv.CHECKER):
+        results[g0_inv.OBLIGATION] = invariant_executions(expected, results)
     extra = ([*expected["mir_fixtures"], "fos-mir-gate-test"]
              if "mir_fixtures" in expected else [])
     for target, crate in isolated_tests.items():
@@ -2747,6 +2889,23 @@ def record(manifest, target, rc, log):
                 lines.append("row=frame " + json.dumps(row, sort_keys=True))
             except ValueError as exc:
                 lines.append(f"row=invalid-frame step={step} mismatch={exc}")
+        elif target in frame.NIC_LANES:
+            if not line.startswith("row="):
+                continue
+            try:
+                row = nic_row(line, manifest, frame.NIC_LANES[target])
+                lines.append("row=nic " + json.dumps(row, sort_keys=True))
+            except ValueError as exc:
+                lines.append(f"row=invalid-nic mismatch={exc}")
+        elif target in frame.REL_LANES:
+            if not line.startswith("row="):
+                continue
+            step = len(lines) + 1
+            try:
+                row = rel_row(line, manifest, frame.REL_LANES[target], step)
+                lines.append("row=rel01 " + json.dumps(row, sort_keys=True))
+            except ValueError as exc:
+                lines.append(f"row=invalid-rel01 step={step} mismatch={exc}{rel_diagnostic(line)}")
         elif target == LAB10_LANE:
             if rc is None and (line == "runner timeout" or not line.startswith("row=lab10 ")):
                 continue
@@ -2834,15 +2993,27 @@ def efi_product(arch):
     return sha(path) if path.is_file() and path.resolve() == path and path.stat().st_size else None
 
 
+def rel01_bin(target):
+    return f"{REL01_DIR}/{target}/debug/fos-image"
+
+
+def rel01_product(target):
+    path = ROOT / rel01_bin(target)
+    return sha(path) if path.is_file() and path.resolve() == path and path.stat().st_size else None
+
+
 def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False, agt01_only=False):
     records = []
     verified_lab02 = None
     verified_efi = {}
+    verified_rel01 = None
+    # Every QEMU lane boots the EFI this run built and verified, from the export.
+    guests = frame.LANES | frame.NIC_LANES | frame.REL_LANES
     for name, command in manifest["commands"].items():
         if agt01_only and name != agt01.LANE:
             records.append(record(manifest, name, None, "not executed in --agt01-only mode"))
             continue
-        if frame_only and name not in frame.BUILDS and name not in frame.LANES:
+        if frame_only and name not in frame.BUILDS and name not in guests and name != REL01_BUILD:
             records.append(record(manifest, name, None, "not executed in --frame-only mode"))
             continue
         if (static_only and name not in ("fmt", LAB10_LANE)
@@ -2852,7 +3023,7 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
         print(f"running {name}", flush=True)
         try:
             local = (name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE)
-                     or name in PYTHON_SUITES or name in frame.LANES
+                     or name in PYTHON_SUITES or name in guests
                      or name in LOCAL_STATIC_G0_LANES)
             if not local and not matching_overlay(paths):
                 raise OSError("working overlay differs from staged tree")
@@ -2867,8 +3038,8 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
                 if directory.exists() or directory.is_symlink():
                     raise OSError("Frame requires a fresh export")
                 env = {**os.environ, "CARGO_TARGET_DIR": str(directory)}
-            if name in frame.LANES:
-                arch = frame.LANES[name]
+            if name in guests:
+                arch = guests[name]
                 if arch not in verified_efi or efi_product(arch) != verified_efi[arch]:
                     raise OSError("EFI unavailable or changed")
                 env = {**os.environ, "FOS_FRAME_RUN": manifest["run"], "FOS_SOURCE_TREE": manifest["tree"]}
@@ -2888,6 +3059,16 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
                 # from whichever darwin-capable worker is free.
                 env = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / G2_TARGET_DIR),
                        "RCH_WORKER": G2_WORKERS}
+            if name == REL01_BUILD:
+                rel_dir = ROOT / REL01_DIR
+                if rel_dir.exists() or rel_dir.is_symlink():
+                    raise OSError("REL.01 requires a fresh export")
+                env = {**os.environ, "CARGO_TARGET_DIR": str(rel_dir)}
+                if manifest["lab02_target"].endswith("-darwin"):
+                    env["RCH_WORKER"] = G2_WORKERS
+            if name in frame.REL_LANES and (
+                    not verified_rel01 or rel01_product(manifest["lab02_target"]) != verified_rel01):
+                raise OSError("fos-image unavailable or changed")
             if name == mir.G2_LANE:
                 env = {**os.environ, "FOS_GENMC_RUN": manifest["run"],
                        "RCH_BUILD_SOURCE": manifest["tree"]}
@@ -2918,8 +3099,17 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
                 else:
                     verified_efi[arch] = digest
                     log += "\nrow=efi " + digest
-            if name in frame.LANES and efi_product(arch) != verified_efi[arch]:
+            if name in guests and efi_product(arch) != verified_efi[arch]:
                 rc = 1
+            if name in frame.REL_LANES and rel01_product(manifest["lab02_target"]) != verified_rel01:
+                rc = 1
+            if name == REL01_BUILD and rc == 0:
+                digest = rel01_product(manifest["lab02_target"])
+                if not digest or not verify_source(log, command, manifest["files"]):
+                    rc = None
+                else:
+                    verified_rel01 = digest
+                    log += "\nrow=rel01-build " + digest
             if name == LAB02_BUILD and rc == 0:
                 # The export starts without build products. Bind the names in
                 # order and compare them to both attempts, including offline.
@@ -2954,6 +3144,18 @@ def lab02_commands(remote, tree, run, target):
     lane = ["python3", "-IB", "../../../scripts/test_lab02_e2e.py",
             "--tree", tree, "--target", target, "--fresh-run", run]
     return build, lane
+
+
+def rel01_build_command(remote, target):
+    """The host fos-image that builds and verifies the REL.01 disks, from the selected tree."""
+    require(remote[-2:] == ["--", "cargo"], "unexpected remote command")
+    require(re.fullmatch(r"(x86_64|aarch64)-(unknown-linux-gnu|apple-darwin)", target),
+            "unsupported REL.01 host")
+    return remote + [
+        "zigbuild" if target.endswith("-darwin") else "build", "--bin", "fos-image", "-j", "2",
+        "--target", target, "--manifest-path", "crates/tools/fos-image/Cargo.toml",
+        "--locked", "--offline", "--config", "unstable.build-dir-new-layout=false",
+    ]
 
 
 def g2_commands(remote):
@@ -3011,6 +3213,12 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
             "--target", isa + "-unknown-uefi", "--release", "-Zbuild-std=core,alloc,compiler_builtins",
             "-Zbuild-std-features=compiler-builtins-mem", "--config", "unstable.build-dir-new-layout=false"]
         commands[name] = ["python3", "-IB", frame.script(isa), "--efi", frame.product(isa)]
+    for name, isa in frame.NIC_LANES.items():
+        commands[name] = ["python3", "-IB", frame.NIC_SCRIPT, "--arch", isa, "--efi", frame.product(isa)]
+    commands[REL01_BUILD] = rel01_build_command(remote, lab02_target)
+    for name, isa in frame.REL_LANES.items():
+        commands[name] = ["python3", "-IB", frame.REL_SCRIPT, "--bin", rel01_bin(lab02_target),
+                          "--arch", isa, "--efi", frame.product(isa)]
     # This isolated package has its own workspace and lock. Gate every target
     # and clippy, leaving only the kit-dependent live GenMC test ignored.
     commands["fos-mir-gate-clippy"] = remote + [

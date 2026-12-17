@@ -14,7 +14,7 @@ use fos_frame_x86_64::idt::{
     FaultFixup, Idt, IdtEntry, VECTOR_BP, VECTOR_DF, VECTOR_MC, VECTOR_NMI, VECTOR_PF,
     lookup_fixup, validate_return_rip,
 };
-use fos_frame_x86_64::markers::{format_marker, is_valid_attempt, marker_line};
+use fos_frame_x86_64::markers::{format_marker, is_valid_attempt, marker_line, ready_line};
 use fos_frame_x86_64::paging::{
     EarlyPageTables, PAGE_SIZE_4K, PTE_ACCESSED, PTE_CACHE_DISABLE, PTE_DIRTY, PTE_GLOBAL,
     PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_WRITE_THROUGH, PageTable,
@@ -420,6 +420,19 @@ fn fos_721_idt_descriptors_fixup_lookup_and_markers() {
         format!("FOS_BOOT:ready arch=x86_64 attempt={attempt} {details} ok\n")
     );
     assert!(format_marker("ready", &attempt, &details.repeat(2), true).is_err());
+    // fos-a5cnf: the widest ready record a verifier can provoke still leaves 64 bytes free.
+    // NET.01 adds the lab TCP and HTTP results (`fos-boot` main.rs); the widest pair is a
+    // failed echo with the longest probe reason next to a served page.
+    let widest = format!(
+        "{details} tcp=err:probe_no_interrupt http=ok:200:65535:0123456789abcdef {}",
+        "h".repeat(63)
+    );
+    assert_eq!(
+        ready_line(&attempt, &widest, true).unwrap().as_str(),
+        format!("FOS_BOOT:ready arch=x86_64 attempt={attempt} {widest} ok\n")
+    );
+    // Only the ready record has that room; every other line keeps the smaller buffer.
+    assert!(format_marker("ready", &attempt, &widest, true).is_err());
     // fos-lbmwn: a line that cannot fit still prints, as the stage's short failure.
     assert_eq!(
         marker_line("ready", &attempt, details, true)

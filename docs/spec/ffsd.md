@@ -39,8 +39,9 @@
 
 ## Nerve interface
 
-* **Callers:** VFS / `STO.04` filesystem-server protocol, `ffsd` CLI (`ffsd sto05`), and `scripts/test_sto05_e2e.py`.
+* **Callers:** VFS / `STO.04` filesystem-server protocol, `ffsd` CLI (`ffsd sto05`, `ffsd ext4-*`, `ffsd serve`, `ffsd client`), and `scripts/test_sto05_e2e.py`.
 * **Operations:** `mount.open`, `fs.prepare`, `fs.publish`, `fs.abort`, `fs.write_page`, `fs.fsync`, `fs.drain_dirty`, `fs.remount_recover`. Every response records `op_id`, `mount_gen`, `visible_lsn`, `durable_lsn`, `bytes`, and `debt`.
+* **Live Unix-socket ext4 daemon (`ffsd serve` / `ffsd client`):** Serves a real Linux-interoperable 4 KiB extent-based ext4 volume (`crates/services/ffsd/src/ext4_fs.rs`, validated by Linux `e2fsck -fn` when available) over a local Unix socket with fail-closed startup `fsck_validate()`, per-client activation accounting and cancellation (`ACTIVATION_CANCELLED`), strict `mount_gen` fencing (`STALE_MOUNT_GEN`), per-mount-generation `op_id` deduplication (`replayed: true` / `IDEMPOTENCY_CONFLICT`), and `File::sync_all()` durability across daemon restarts.
 
 ## Lab scenarios
 

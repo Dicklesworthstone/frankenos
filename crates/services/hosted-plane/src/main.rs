@@ -38,11 +38,26 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-edit-status|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve> --profile <dir> ..."
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-edit-status|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve|mcp-stdio> --profile <dir> ..."
         );
         return ExitCode::from(2);
     };
     match cmd.as_str() {
+        "mcp-stdio" => {
+            if rest.len() != 2 || rest[0] != "--profile" {
+                eprintln!("usage: hosted-plane mcp-stdio --profile <running workspace profile>");
+                return ExitCode::from(2);
+            }
+            match hosted_plane::bus::serve_stdio(std::path::Path::new(&rest[1])) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => {
+                    eprintln!(
+                        "MCP channel interrupted. Check the workspace-serve profile and request framing."
+                    );
+                    ExitCode::from(7)
+                }
+            }
+        }
         "hst02" | "hst03" | "hst04" | "sta07" | "sta10-sta11" | "agt08-agt09" | "sec05"
         | "sec06" | "rel05" | "sec08" | "rel06" | "sec11" | "sta09" => {
             let mut profile: Option<PathBuf> = None;

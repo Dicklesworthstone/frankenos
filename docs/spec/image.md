@@ -2,7 +2,7 @@
 
 ## Scope
 
-* **Work item:** `REL.01` (`fos-h47gg` G1: `fos-p3h`, `fos-4877`, `fos-y6wn`; `fos-d7m2e` G2: `fos-01nn`, `fos-m521`, `fos-lax0`)
+* **Work item:** `REL.01` (`fos-h47gg` G1: `fos-p3h`, `fos-4877`, `fos-y6wn`, `fos-h47gg.1`; `fos-d7m2e` G2: `fos-01nn`, `fos-m521`, `fos-lax0`)
 * **Decision:** `DEC-26`, `DEC-29` (immutable system image with A/B slots, trial boots, `constellation.lock` pinning, §21.3 raw disk layout, detached Ed25519-signed slot sidecar under `§32.9`, and fail-closed candidate verification in `crates/tools/fos-image`)
 * **First gate:** `G1`
 * **Plan references:** [§21.3 System image, slots and updates (STA.08)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#213-system-image-slots-and-updates-sta08), [§21.5 The lock file and the image builder](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#215-the-lock-file-and-the-image-builder), [§32.9 Images and releases](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#329-images-and-releases)
@@ -49,6 +49,18 @@ verification before guest launch. After provisioning the selector, separately
 corrupt the active journal and the selected payload. Require a precise
 guest refusal before DATA or user entry in each case. No QEMU result
 qualifies hardware.
+
+The landing gate boots these disks in its `REL.01 QEMU disks <isa>` lanes
+(`fos-h47gg.1`) with `--arch ISA --efi PATH`. The EFI is the one that run's
+`efi-<isa>` lane built and verified, and a host `fos-image` built from the same
+tree in that run makes the disks. Before each boot the harness reads the loader
+back out of the generated disk's ESP. It must equal the checked EFI byte for
+byte, and the static stack bound is recomputed on those bytes. Each case prints
+one row with the run, tree, EFI, builder, firmware, variable-store template,
+CPU profile and first observed stage. A guest that runs past its deadline fails
+and is kept as observed. QEMU stopped by a signal the harness did not send did
+not run. The lane passes only when every planned disk boots or refuses as
+planned and the FRM.02 or FRM.03 suite passed on the same EFI.
 
 ## Objects and transitions
 

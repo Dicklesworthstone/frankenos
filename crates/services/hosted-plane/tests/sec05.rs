@@ -120,3 +120,317 @@ fn fos_dq7u_python_e2e_harness_passes() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// A `workspace-serve` server process, stopped with SIGKILL (a cold stop).
+struct Served {
+    child: std::process::Child,
+    _stdout: std::io::BufReader<std::process::ChildStdout>,
+    client: hosted_plane::bus::FosUnixClient,
+    tag: &'static str,
+    seq: u32,
+}
+
+impl Served {
+    fn start(profile: &std::path::Path, ws: &std::path::Path, tag: &'static str) -> Self {
+        use std::io::BufRead;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hosted-plane"))
+            .arg("workspace-serve")
+            .arg("--profile")
+            .arg(profile)
+            .arg("--workspace")
+            .arg(ws)
+            .args(["--timeout-secs", "300"])
+            .env_remove("FOS_VAULT_PASSPHRASE")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn workspace-serve");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let mut ready = String::new();
+        stdout.read_line(&mut ready).expect("ready line");
+        let ready = hosted_plane::json::parse_json(&ready).expect("ready json");
+        let sock = ready
+            .get("nerve_sock")
+            .and_then(hosted_plane::json::JsonValue::as_str)
+            .expect("nerve_sock");
+        let client = hosted_plane::bus::FosUnixClient::new(PathBuf::from(sock));
+        Self {
+            child,
+            _stdout: stdout,
+            client,
+            tag,
+            seq: 0,
+        }
+    }
+
+    fn call(
+        &mut self,
+        actor: &str,
+        method: &str,
+        args: &[(&str, &str)],
+    ) -> hosted_plane::json::JsonValue {
+        use hosted_plane::json::JsonValue;
+        self.seq += 1;
+        let args = JsonValue::obj(
+            args.iter()
+                .map(|&(k, v)| (k, JsonValue::str_val(v)))
+                .collect(),
+        );
+        let op = format!("k378y-{}-{}", self.tag, self.seq);
+        self.client
+            .call(actor, true, &op, method, args)
+            .expect("call")
+    }
+
+    fn edit(&mut self, content: &str, key: &str) -> hosted_plane::json::JsonValue {
+        let args = [
+            ("path", "config"),
+            ("content", content),
+            ("idempotency_key", key),
+        ];
+        self.call("alice", "workspace.edit", &args)
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `fos-k378y`: a second server process on the same profile restores sealed
+/// custody, full history and revocations included, only through an authorized
+/// unlock. It stays unavailable before that and after every bad recovery:
+/// wrong passphrase, stale (lost-history), tampered, damaged or missing state.
+/// Old references do not survive. The seal is simulated, not hardware evidence.
+#[test]
+fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
+    use hosted_plane::json::{JsonValue, parse_json};
+    use std::io::Read;
+
+    const PASS: &str = "frankenos-operator-unlock";
+    let code = |reply: &JsonValue| -> Option<String> {
+        let error = reply.get("error")?.get("code")?.as_str()?;
+        Some(error.to_string())
+    };
+    let data = |reply: &JsonValue, key: &str| reply.get("data").and_then(|d| d.get(key)).cloned();
+
+    // Short path: Unix socket names stay under 104 bytes.
+    let root = PathBuf::from(format!("/tmp/fos-k378y-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (profile, ws) = (root.join("prof"), root.join("ws"));
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("config"), "initial").unwrap();
+    hosted_plane::workflow::workspace_init(&profile, &ws, 200, 20, 20).unwrap();
+
+    let mut random = [0u8; 64];
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut random)
+        .unwrap();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let [old, new, aux, third] = [0, 1, 2, 3].map(|i| hex(&random[i * 16..(i + 1) * 16]));
+    let new_hex = hex(new.as_bytes()).to_uppercase();
+    let materials = [&old, &new, &aux, &third];
+    let leaks = |text: &[u8]| {
+        materials.iter().any(|m| {
+            [m.to_string(), hex(m.as_bytes())].iter().any(|needle| {
+                text.windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+            })
+        })
+    };
+    let ok = |reply: &JsonValue| {
+        assert!(
+            !leaks(reply.to_canonical_string().as_bytes()),
+            "raw material in a reply"
+        );
+        reply.get("ok").and_then(JsonValue::as_bool) == Some(true)
+    };
+
+    // First server: register, rotate, revoke, issue a reference.
+    let sealed = profile.join("secrets-custody.sealed");
+    let sign = [
+        ("ref_id", "ref"),
+        ("destination", "https://api.example"),
+        ("session_binding", "session"),
+        ("payload_digest", "digest"),
+    ];
+    let stale = {
+        let mut a = Served::start(&profile, &ws, "a");
+        assert!(ok(&a.call(
+            "alice",
+            "workspace.lease.acquire",
+            &[("path", "config")]
+        )));
+        assert!(ok(&a.call(
+            "operator",
+            "secret.unlock",
+            &[("passphrase", PASS)]
+        )));
+        assert!(ok(&a.call(
+            "operator",
+            "secret.add",
+            &[("secret_id", "key"), ("value", &old)]
+        )));
+        let stale = fs::read(&sealed).expect("sealed after the first add");
+        assert!(ok(&a.call(
+            "operator",
+            "secret.rotate",
+            &[("secret_id", "key"), ("value", &new)]
+        )));
+        assert!(ok(&a.call(
+            "operator",
+            "secret.add",
+            &[("secret_id", "aux"), ("value", &aux)]
+        )));
+        assert!(ok(&a.call(
+            "operator",
+            "secret.revoke",
+            &[("secret_id", "aux")]
+        )));
+        let issue = [
+            ("secret_id", "key"),
+            ("ref_id", "ref"),
+            ("client_id", "alice"),
+            ("allowed_destination", "https://api.example"),
+            ("bound_session_id", "session"),
+        ];
+        assert!(ok(&a.call("operator", "secret.issue-ref", &issue)));
+        assert!(ok(&a.call("alice", "secret.sign", &sign)));
+        stale
+    };
+
+    // Second process, same profile: unavailable before an authorized recovery.
+    let mut b = Served::start(&profile, &ws, "b");
+    let unavailable = |b: &mut Served| {
+        assert_eq!(
+            code(&b.edit("entry=cold", "cold")).as_deref(),
+            Some("CUSTODY_UNAVAILABLE")
+        );
+    };
+    unavailable(&mut b);
+    let reply = b.call(
+        "operator",
+        "secret.unlock",
+        &[("passphrase", "not-the-passphrase")],
+    );
+    assert_eq!(code(&reply).as_deref(), Some("INVALID_OPERATOR_PASSPHRASE"));
+    unavailable(&mut b);
+
+    // Bad recoveries leave it unavailable: lost history, tampering, damage, absence.
+    let good = fs::read(&sealed).unwrap();
+    let tampered = {
+        let mut doc = parse_json(std::str::from_utf8(&good).unwrap()).unwrap();
+        let JsonValue::Object(map) = &mut doc else {
+            panic!("sealed state is an object")
+        };
+        let ct = map.get("ciphertext").and_then(JsonValue::as_str).unwrap();
+        let flipped = if ct.starts_with('0') { "1" } else { "0" };
+        let ct = format!("{flipped}{}", &ct[1..]);
+        map.insert("ciphertext".into(), JsonValue::str_val(ct));
+        doc.to_canonical_string().into_bytes()
+    };
+    let aside = profile.join("custody-aside");
+    for (bad, reason) in [
+        (Some(stale.clone()), "stale"),
+        (Some(tampered), "mismatched"),
+        (Some(good[..good.len() / 2].to_vec()), "partial"),
+        (None, "missing"),
+    ] {
+        fs::write(&sealed, &good).unwrap();
+        match bad {
+            Some(bytes) => fs::write(&sealed, bytes).unwrap(),
+            None => fs::rename(&sealed, &aside).unwrap(),
+        }
+        let reply = b.call("operator", "secret.unlock", &[("passphrase", PASS)]);
+        assert_eq!(code(&reply).as_deref(), Some("WITNESS_ERROR"), "{reason}");
+        assert!(
+            reply
+                .to_canonical_string()
+                .contains(&format!("custody_unavailable:{reason}"))
+        );
+        unavailable(&mut b);
+    }
+    fs::rename(&aside, &sealed).unwrap();
+    assert!(fs::read(&sealed).unwrap() == good);
+
+    // Authorized recovery restores versions, revocation and the full history.
+    assert!(ok(&b.call(
+        "operator",
+        "secret.unlock",
+        &[("passphrase", PASS)]
+    )));
+    let list = b.call("operator", "secret.list", &[]);
+    assert!(ok(&list));
+    let rows = data(&list, "secrets").unwrap();
+    let row = |id: &str| {
+        let row = rows
+            .as_array()?
+            .iter()
+            .find(|r| r.get("secret_id").and_then(JsonValue::as_str) == Some(id))?;
+        Some((
+            row.get("version")?.as_u64()?,
+            row.get("revoked")?.as_bool()?,
+        ))
+    };
+    assert_eq!(
+        (row("key"), row("aux")),
+        (Some((2, false)), Some((1, true)))
+    );
+    for (i, protected) in [&old, &new, &new_hex, &aux].into_iter().enumerate() {
+        let reply = b.edit(&format!("entry={protected}"), &format!("protected-{i}"));
+        assert_eq!(
+            code(&reply).as_deref(),
+            Some("EXFIL_REFUSED"),
+            "protected {i}"
+        );
+    }
+    assert_eq!(
+        code(&b.call("alice", "secret.sign", &sign)).as_deref(),
+        Some("UNKNOWN_CREDENTIAL_REF")
+    );
+    let reply = b.call(
+        "operator",
+        "secret.rotate",
+        &[("secret_id", "aux"), ("value", &third)],
+    );
+    assert_eq!(code(&reply).as_deref(), Some("SECRET_REVOKED"));
+    let reply = b.call(
+        "operator",
+        "secret.rotate",
+        &[("secret_id", "key"), ("value", &third)],
+    );
+    assert!(ok(&reply));
+    assert_eq!(data(&reply, "version").and_then(|v| v.as_u64()), Some(3));
+
+    // An unrelated leased edit is accepted, and charged, exactly once.
+    let first = b.edit("entry=cold", "after");
+    let again = b.edit("entry=cold", "after");
+    assert!(ok(&first) && ok(&again));
+    assert_eq!(data(&first, "charged"), Some(JsonValue::Int(1)));
+    assert_eq!(data(&again, "replayed"), Some(JsonValue::Bool(true)));
+    assert_eq!(data(&again, "charged"), Some(JsonValue::Int(0)));
+    assert_eq!(fs::read_to_string(ws.join("config")).unwrap(), "entry=cold");
+    drop(b);
+
+    // No raw or hex material anywhere in the profile or workspace.
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = fs::symlink_metadata(&path).unwrap().file_type();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() {
+                assert!(
+                    !leaks(&fs::read(&path).unwrap()),
+                    "raw material in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}

@@ -176,6 +176,30 @@ struct LeaseRead {
     min_anchor: Option<String>,
     catch_up_to: Option<u64>,
     socket: Option<String>,
+    session: Option<String>,
+    epoch: Option<u64>,
+    session_mac: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct AuthOverlay<'a> {
+    session: Option<&'a str>,
+    epoch: Option<u64>,
+    session_mac: Option<&'a str>,
+}
+
+impl AuthOverlay<'_> {
+    fn attach(&self, pairs: &mut Vec<(&str, JsonValue)>) {
+        if let Some(s) = self.session {
+            pairs.push(("session", jstr(s)));
+        }
+        if let Some(ep) = self.epoch {
+            pairs.push(("epoch", jstr(&ep.to_string())));
+        }
+        if let Some(mac) = self.session_mac {
+            pairs.push(("session_mac", jstr(mac)));
+        }
+    }
 }
 
 fn valid_identifier(value: &str) -> bool {
@@ -298,6 +322,8 @@ pub fn option_takes_value(flag: &str) -> bool {
             | "--lease"
             | "--dir"
             | "--ttl"
+            | "--key-ttl"
+            | "--challenge-ttl"
             | "--reason"
             | "--cursor"
             | "--fields"
@@ -305,6 +331,12 @@ pub fn option_takes_value(flag: &str) -> bool {
             | "--catch-up-to"
             | "--expected-token"
             | "--idempotency-key"
+            | "--operation"
+            | "--approval-id"
+            | "--approval-token"
+            | "--session"
+            | "--epoch"
+            | "--session-mac"
             | "--socket"
             | "--embedding"
             | "--limit"
@@ -470,6 +502,9 @@ fn build_command_tree(
                 .collect::<Result<Vec<_>, _>>()?;
             flags.push("--socket".into());
             flags.push("--stale-authority".into());
+            flags.push("--session".into());
+            flags.push("--epoch".into());
+            flags.push("--session-mac".into());
             let extra: &[&str] = match m.name.as_str() {
                 "list" => &[
                     "--limit",
@@ -480,7 +515,20 @@ fn build_command_tree(
                     "--sample-leases",
                 ],
                 "show" => &["--sample-leases"],
-                "acquire" => &["--simulate-lost-reply"],
+                "acquire" => &[
+                    "--simulate-lost-reply",
+                    "--drop-reply-on-commit",
+                    "--key-ttl",
+                ],
+                "revoke" => &[
+                    "--request-approval",
+                    "--approval-id",
+                    "--approval-token",
+                    "--challenge-ttl",
+                    "--key-ttl",
+                    "--simulate-lost-reply",
+                    "--drop-reply-on-commit",
+                ],
                 _ => &[],
             };
             flags.extend(extra.iter().map(|s| s.to_string()));
@@ -542,8 +590,12 @@ fn build_command_tree(
             path: vec!["lease".into(), "status".into()],
             flags: vec![
                 "--idempotency-key".into(),
+                "--operation".into(),
                 "--socket".into(),
                 "--stale-authority".into(),
+                "--session".into(),
+                "--epoch".into(),
+                "--session-mac".into(),
             ],
             method: "status".into(),
             summary: "Look up the original acquire by saved key without dispatch".into(),
@@ -613,6 +665,16 @@ impl FosRuntime {
         let mut expected_token: Option<u64> = None;
         let mut stale_authority = false;
         let mut simulate_lost_reply = false;
+        let mut drop_reply_on_commit = false;
+        let mut request_approval = false;
+        let mut operation_arg: Option<String> = None;
+        let mut approval_id: Option<String> = None;
+        let mut approval_token: Option<String> = None;
+        let mut session_arg: Option<String> = None;
+        let mut epoch_arg: Option<u64> = None;
+        let mut session_mac: Option<String> = None;
+        let mut key_ttl: Option<String> = None;
+        let mut challenge_ttl: Option<String> = None;
         let mut socket_path: Option<String> = None;
         let mut lease_id = None;
         let mut holder = None;
@@ -716,6 +778,8 @@ impl FosRuntime {
                 "--sample-leases" => sample = true,
                 "--stale-authority" => stale_authority = true,
                 "--simulate-lost-reply" => simulate_lost_reply = true,
+                "--drop-reply-on-commit" => drop_reply_on_commit = true,
+                "--request-approval" => request_approval = true,
                 "--limit" => {
                     i += 1;
                     let Some(v) = args
@@ -776,6 +840,44 @@ impl FosRuntime {
                 "--ttl" => {
                     i += 1;
                     ttl = &args[i];
+                }
+                "--key-ttl" => {
+                    i += 1;
+                    key_ttl = args.get(i).cloned();
+                }
+                "--challenge-ttl" => {
+                    i += 1;
+                    challenge_ttl = args.get(i).cloned();
+                }
+                "--operation" => {
+                    i += 1;
+                    operation_arg = args.get(i).cloned();
+                }
+                "--approval-id" => {
+                    i += 1;
+                    approval_id = args.get(i).cloned();
+                }
+                "--approval-token" => {
+                    i += 1;
+                    approval_token = args.get(i).cloned();
+                }
+                "--session" => {
+                    i += 1;
+                    session_arg = args.get(i).cloned();
+                }
+                "--epoch" => {
+                    i += 1;
+                    let Ok(ep) = crate::json::parse_canonical_u64_str(&args[i]) else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    if ep == 0 {
+                        return self.invalid_options(format, meta_full);
+                    }
+                    epoch_arg = Some(ep);
+                }
+                "--session-mac" => {
+                    i += 1;
+                    session_mac = args.get(i).cloned();
                 }
                 "--holder" => {
                     i += 1;
@@ -949,6 +1051,15 @@ impl FosRuntime {
                 .as_deref()
                 .is_some_and(|path| !valid_lease_path(path))
             || !is_valid_duration_str(ttl)
+            || key_ttl
+                .as_deref()
+                .is_some_and(|d| !is_valid_duration_str(d))
+            || challenge_ttl
+                .as_deref()
+                .is_some_and(|d| !is_valid_duration_str(d))
+            || operation_arg
+                .as_deref()
+                .is_some_and(|op| !matches!(op, "acquire" | "revoke"))
             || lease_id.as_deref().is_some_and(|id| !valid_identifier(id))
         {
             return self.invalid_options(format, meta_full);
@@ -1018,6 +1129,9 @@ impl FosRuntime {
                         min_anchor,
                         catch_up_to,
                         socket: socket_path,
+                        session: session_arg,
+                        epoch: epoch_arg,
+                        session_mac,
                     },
                 )
             }
@@ -1026,6 +1140,7 @@ impl FosRuntime {
             }
             Some(("fos.lease@1", "acquire" | "status")) => self.handle_lease_acquire(
                 cmd_key == "lease status",
+                operation_arg.as_deref().unwrap_or("acquire"),
                 format,
                 meta_full,
                 dry_run,
@@ -1033,8 +1148,15 @@ impl FosRuntime {
                 reason_arg.as_deref().unwrap_or_default(),
                 idempotency_key.as_deref(),
                 ttl,
+                key_ttl.as_deref(),
                 simulate_lost_reply,
+                drop_reply_on_commit,
                 socket_path.as_deref(),
+                AuthOverlay {
+                    session: session_arg.as_deref(),
+                    epoch: epoch_arg,
+                    session_mac: session_mac.as_deref(),
+                },
             ),
             Some(("fos.lease@1", "revoke")) => match (lease_id, expected_token, reason_arg) {
                 (Some(id), Some(token), Some(reason)) => self.handle_lease_revoke(
@@ -1042,7 +1164,20 @@ impl FosRuntime {
                     meta_full,
                     dry_run,
                     (&id, token, &reason),
+                    idempotency_key.as_deref(),
+                    request_approval,
+                    approval_id.as_deref(),
+                    approval_token.as_deref(),
+                    key_ttl.as_deref(),
+                    challenge_ttl.as_deref(),
+                    simulate_lost_reply,
+                    drop_reply_on_commit,
                     socket_path.as_deref(),
+                    AuthOverlay {
+                        session: session_arg.as_deref(),
+                        epoch: epoch_arg,
+                        session_mac: session_mac.as_deref(),
+                    },
                 ),
                 _ => self.invalid_options(format, meta_full),
             },
@@ -1546,12 +1681,14 @@ impl FosRuntime {
 
     // Only pure reads and service previews use this path. A lost mutation
     // completion has a different disposition and is handled by acquire/status.
+    #[allow(clippy::too_many_arguments)]
     fn query_lease(
         &mut self,
         method: &str,
         args: JsonValue,
         socket: Option<&str>,
         sample: bool,
+        auth: &AuthOverlay<'_>,
         format: OutputFormat,
         meta_full: bool,
     ) -> Result<(JsonValue, String), FosReply> {
@@ -1560,13 +1697,15 @@ impl FosRuntime {
             _ if sample && !self.narrow_clearance => vec![jstr("lease(foreign_text)")],
             _ => vec![],
         };
-        let request = jobj(vec![
+        let mut req_fields = vec![
             ("surface", jstr("cli")),
             ("method", jstr(method)),
             ("principal", jstr(&self.principal)),
             ("grants", JsonValue::Array(grants)),
             ("args", args),
-        ]);
+        ];
+        auth.attach(&mut req_fields);
+        let request = jobj(req_fields);
         let reply = if let Some(path) = socket {
             let Ok(stream) = UnixStream::connect(path) else {
                 return Err(self.err_reply(
@@ -1624,6 +1763,11 @@ impl FosRuntime {
                 (Some(5), Some("PERMISSION_DENIED")) => {
                     (5, "PERMISSION_DENIED", "lease operation denied")
                 }
+                (Some(5), Some("STALE_SESSION_OR_EPOCH")) => (
+                    5,
+                    "STALE_SESSION_OR_EPOCH",
+                    "session or epoch authentication failed",
+                ),
                 _ => return Err(lost()),
             };
             if reply.get("data") != Some(&JsonValue::Null)
@@ -1740,11 +1884,17 @@ impl FosRuntime {
             args.push(("withhold_holder", JsonValue::Bool(true)));
         }
         let args = jobj(args);
+        let auth = AuthOverlay {
+            session: query.session.as_deref(),
+            epoch: query.epoch,
+            session_mac: query.session_mac.as_deref(),
+        };
         let (data, digest) = match self.query_lease(
             method,
             args.clone(),
             query.socket.as_deref(),
             query.sample,
+            &auth,
             format,
             meta_full,
         ) {
@@ -1912,6 +2062,7 @@ impl FosRuntime {
     fn handle_lease_acquire(
         &mut self,
         status: bool,
+        status_op: &str,
         format: OutputFormat,
         meta_full: bool,
         dry_run: bool,
@@ -1919,8 +2070,11 @@ impl FosRuntime {
         reason: &str,
         idempotency_key: Option<&str>,
         ttl: &str,
+        key_ttl: Option<&str>,
         simulate_lost_reply: bool,
+        drop_reply_on_commit: bool,
         socket_path: Option<&str>,
+        auth: AuthOverlay<'_>,
     ) -> FosReply {
         let method = if status { "status" } else { "acquire" };
         let schema = format!("fos.lease.{method}.v1");
@@ -1938,28 +2092,61 @@ impl FosRuntime {
                 meta_full,
             );
         }
+        if status && status_op == "revoke" && self.narrow_clearance {
+            return self.err_reply(
+                5,
+                "PERMISSION_DENIED",
+                "denied",
+                "caller lacks lease(revoke) authority for status lookup",
+                method,
+                "none",
+                false,
+                "fos capabilities",
+                format,
+                meta_full,
+            );
+        }
         let mut args = if status {
-            vec![("operation", jstr("acquire"))]
+            let mut a = vec![("operation", jstr(status_op))];
+            if self.narrow_clearance {
+                a.push(("withhold_holder", JsonValue::Bool(true)));
+                a.push(("clearance", JsonValue::Bool(false)));
+            }
+            a
         } else {
-            vec![
+            let mut a = vec![
                 ("rel_path", jstr(rel_path)),
                 ("dir", jstr("workspace")),
                 ("ttl", jstr(ttl)),
                 ("reason", jstr(reason)),
                 ("dry_run", JsonValue::Bool(dry_run)),
-            ]
+            ];
+            if let Some(kt) = key_ttl {
+                a.push(("key_ttl", jstr(kt)));
+            }
+            a
         };
         if let Some(key) = idempotency_key {
             args.push(("idempotency_key", jstr(key)));
         }
-        let request = jobj(vec![
+        let grant = if status && status_op == "revoke" {
+            "lease(revoke)"
+        } else {
+            "dir(lease)"
+        };
+        let mut req_fields = vec![
             ("method", jstr(method)),
             ("surface", jstr("cli")),
             ("principal", jstr(&self.principal)),
-            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            ("grants", JsonValue::Array(vec![jstr(grant)])),
             ("args", jobj(args)),
             ("drop_reply", JsonValue::Bool(simulate_lost_reply)),
-        ]);
+        ];
+        if drop_reply_on_commit {
+            req_fields.push(("drop_reply_on_commit", JsonValue::Bool(true)));
+        }
+        auth.attach(&mut req_fields);
+        let request = jobj(req_fields);
         let reply = if let Some(socket) = socket_path {
             let Ok(stream) = UnixStream::connect(socket) else {
                 return self.err_reply(
@@ -2060,9 +2247,17 @@ impl FosRuntime {
                     "PERMISSION_DENIED",
                     "current grant does not permit this operation",
                 ),
+                (5, Some("STALE_SESSION_OR_EPOCH")) => (
+                    "STALE_SESSION_OR_EPOCH",
+                    "session or epoch authentication failed",
+                ),
                 (7, Some("DISPOSITION_UNAVAILABLE")) if status => (
                     "DISPOSITION_UNAVAILABLE",
                     "no verified disposition. Do not resend the mutation",
+                ),
+                (7, Some("KEY_EXPIRED")) => (
+                    "KEY_EXPIRED",
+                    "saved key retention window expired after lease handoff completed",
                 ),
                 (12, Some("HANDOFF_SYNC_PENDING")) => (
                     "HANDOFF_SYNC_PENDING",
@@ -2101,21 +2296,65 @@ impl FosRuntime {
         let Some(replayed) = meta.get("replayed").and_then(JsonValue::as_bool) else {
             return lost(self);
         };
+        if field("data_hash") != Some(&digest) || (status && !replayed) {
+            return lost(self);
+        }
+        // Status lookup for a revoke returns RevokeReceipt (no live_binding field).
+        if status && status_op == "revoke" {
+            let text = |key| data.get(key).and_then(JsonValue::as_str);
+            let (Some(lease), Some(prev), Some(adv), Some(handoff)) = (
+                text("lease"),
+                text("previous"),
+                text("advanced"),
+                text("handoff"),
+            ) else {
+                return lost(self);
+            };
+            let (Ok(p_u64), Ok(a_u64)) = (
+                crate::json::decode_strict_u64(&jstr(prev), "previous"),
+                crate::json::decode_strict_u64(&jstr(adv), "advanced"),
+            ) else {
+                return lost(self);
+            };
+            if !valid_identifier(lease)
+                || a_u64 <= p_u64
+                || !matches!(handoff, "SyncPending" | "Ready" | "Failed")
+            {
+                return lost(self);
+            }
+            let result = jobj(vec![
+                ("lease", jstr(lease)),
+                ("previous", jstr(prev)),
+                ("advanced", jstr(adv)),
+                ("handoff", jstr(handoff)),
+                ("replayed", JsonValue::Bool(replayed)),
+            ]);
+            return self.ok_reply(
+                &schema,
+                field("anchor").unwrap_or_default(),
+                result,
+                None,
+                None,
+                vec![],
+                vec![],
+                format,
+                meta_full,
+                true,
+            );
+        }
+
         let Some(live) = meta.get("live_binding").and_then(JsonValue::as_bool) else {
             return lost(self);
         };
-        if field("data_hash") != Some(&digest)
-            || (status && !replayed)
-            || (dry_run && live)
-            || (!dry_run && !replayed && !live)
-        {
+        if (dry_run && live) || (!dry_run && !replayed && !live) {
             return lost(self);
         }
         let selection = LeaseRead {
             fields: BTreeSet::from(["path".into(), "reason".into()]),
             ..LeaseRead::default()
         };
-        let Some(id) = selection.checked_id(data, false, &self.principal, dry_run) else {
+        let narrow_replay = status && self.narrow_clearance;
+        let Some(id) = selection.checked_id(data, narrow_replay, &self.principal, dry_run) else {
             return lost(self);
         };
         let Some(token) = data.get("token").and_then(JsonValue::as_str) else {
@@ -2125,13 +2364,43 @@ impl FosRuntime {
             return lost(self);
         };
         let text = |key| data.get(key).and_then(JsonValue::as_str);
+        let Some(expires) = text("expires") else {
+            return lost(self);
+        };
+        if narrow_replay {
+            let result = jobj(vec![
+                ("id", jstr(id)),
+                ("token", jstr(token)),
+                ("replayed", JsonValue::Bool(replayed)),
+                ("live_binding", JsonValue::Bool(live)),
+                ("expires", jstr(expires)),
+                (
+                    "holder",
+                    data.get("holder").cloned().unwrap_or(JsonValue::Null),
+                ),
+                ("path", data.get("path").cloned().unwrap_or(JsonValue::Null)),
+                (
+                    "reason",
+                    data.get("reason").cloned().unwrap_or(JsonValue::Null),
+                ),
+            ]);
+            return self.ok_reply(
+                &schema,
+                field("anchor").unwrap_or_default(),
+                result,
+                None,
+                None,
+                vec![],
+                vec![],
+                format,
+                meta_full,
+                true,
+            );
+        }
         let foreign = |key| data.get(key)?.get("value")?.get("untrusted")?.as_str();
-        let (Some(target), Some(expires), Some(path), Some(saved_reason)) = (
-            text("target"),
-            text("expires"),
-            foreign("path"),
-            foreign("reason"),
-        ) else {
+        let (Some(target), Some(path), Some(saved_reason)) =
+            (text("target"), foreign("path"), foreign("reason"))
+        else {
             return lost(self);
         };
         if data
@@ -2202,13 +2471,23 @@ impl FosRuntime {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_lease_revoke(
         &mut self,
         format: OutputFormat,
         meta_full: bool,
         dry_run: bool,
         target: (&str, u64, &str),
+        idempotency_key: Option<&str>,
+        request_approval: bool,
+        approval_id: Option<&str>,
+        approval_token: Option<&str>,
+        key_ttl: Option<&str>,
+        challenge_ttl: Option<&str>,
+        simulate_lost_reply: bool,
+        drop_reply_on_commit: bool,
         socket: Option<&str>,
+        auth: AuthOverlay<'_>,
     ) -> FosReply {
         let (id, token, reason) = target;
         if self.narrow_clearance {
@@ -2225,9 +2504,7 @@ impl FosRuntime {
                 meta_full,
             );
         }
-        // The CLI has no Warden approval transport yet. A preview is not a
-        // challenge, a grant, or evidence that the old writer was fenced.
-        if !dry_run {
+        if !dry_run && !request_approval && approval_id.is_none() && approval_token.is_none() {
             return self.err_reply(
                 15,
                 "APPROVAL_UNAVAILABLE",
@@ -2241,37 +2518,269 @@ impl FosRuntime {
                 meta_full,
             );
         }
-        let args = jobj(vec![
+        if dry_run {
+            let args = jobj(vec![
+                ("lease", jstr(id)),
+                ("expected_token", jstr(&token.to_string())),
+                ("reason", jstr(reason)),
+                ("dry_run", JsonValue::Bool(true)),
+            ]);
+            let (data, _) =
+                match self.query_lease("revoke", args, socket, false, &auth, format, meta_full) {
+                    Ok(response) => response,
+                    Err(err) => return err,
+                };
+            let text = |k| data.get(k).and_then(JsonValue::as_str);
+            if data.as_object().is_none_or(|obj| obj.len() != 5)
+                || text("lease") != Some(id)
+                || text("previous") != Some(&token.to_string())
+                || text("handoff") != Some("SyncPending")
+                || data.get("dry_run").and_then(JsonValue::as_bool) != Some(true)
+                || text("advanced")
+                    .and_then(|s| crate::json::parse_canonical_u64_str(s).ok())
+                    .is_none_or(|a| a <= token)
+            {
+                return self.unverified_read("revoke", format, meta_full);
+            }
+            let anchor = if socket.is_some() {
+                "hosted-live-cut-1".into()
+            } else {
+                format_anchor(self.projection_gen, self.projection_seq)
+            };
+            return self.ok_reply(
+                "fos.lease.revoke.dry_run.v1",
+                &anchor,
+                data,
+                None,
+                None,
+                vec![],
+                vec![],
+                format,
+                meta_full,
+                true,
+            );
+        }
+
+        // Live approval-gated R2 revoke path (challenge -> approve -> continuation).
+        let Some(key) = idempotency_key else {
+            return self.err_reply(
+                2,
+                "MISSING_KEY",
+                "usage",
+                "save an idempotency key before submitting a live lease revoke",
+                "lease.revoke",
+                "none",
+                false,
+                "fos robot-docs guide",
+                format,
+                meta_full,
+            );
+        };
+        let mut args_pairs = vec![
             ("lease", jstr(id)),
             ("expected_token", jstr(&token.to_string())),
             ("reason", jstr(reason)),
-            ("dry_run", JsonValue::Bool(true)),
-        ]);
-        let (data, _) = match self.query_lease("revoke", args, socket, false, format, meta_full) {
-            Ok(response) => response,
-            Err(err) => return err,
+            ("idempotency_key", jstr(key)),
+            ("dry_run", JsonValue::Bool(false)),
+        ];
+        if let Some(aid) = approval_id {
+            args_pairs.push(("approval_id", jstr(aid)));
+        }
+        if let Some(atok) = approval_token {
+            args_pairs.push(("approval_token", jstr(atok)));
+        }
+        if let Some(kt) = key_ttl {
+            args_pairs.push(("key_ttl", jstr(kt)));
+        }
+        if let Some(ct) = challenge_ttl {
+            args_pairs.push(("challenge_ttl", jstr(ct)));
+        }
+        let mut req_fields = vec![
+            ("surface", jstr("cli")),
+            ("wire_protocol", jstr("fos-cli-v1")),
+            ("method", jstr("revoke")),
+            ("principal", jstr(&self.principal)),
+            ("grants", JsonValue::Array(vec![jstr("lease(revoke)")])),
+            ("args", jobj(args_pairs)),
+            ("require_approval", JsonValue::Bool(true)),
+        ];
+        if simulate_lost_reply {
+            req_fields.push(("drop_reply", JsonValue::Bool(true)));
+        }
+        if drop_reply_on_commit {
+            req_fields.push(("drop_reply_on_commit", JsonValue::Bool(true)));
+        }
+        auth.attach(&mut req_fields);
+        let request = jobj(req_fields);
+        let reply = if let Some(sock) = socket {
+            let Ok(stream) = UnixStream::connect(sock) else {
+                return self.err_reply(
+                    7,
+                    "HOSTED_TRANSPORT_ERROR",
+                    "unavailable",
+                    "could not connect before sending the revoke request",
+                    "lease.revoke",
+                    "none",
+                    true,
+                    "fos capabilities",
+                    format,
+                    meta_full,
+                );
+            };
+            self.embedding = "Hosted";
+            exchange_lease(stream, &request)
+        } else {
+            if simulate_lost_reply {
+                self.lab.inject_fault(LabFault::PeerCrashMidCall);
+            }
+            self.lab.call(&request)
+        };
+        let lost = |rt: &Self| {
+            let mut response = rt.err_reply(
+                11,
+                "REPLY_LOST_UNKNOWN",
+                "unknown_outcome",
+                "revoke dispatch may have occurred. Do not resend. Query status by saved key",
+                "lease.revoke",
+                "unknown",
+                false,
+                "fos lease status --operation revoke --idempotency-key <saved-key>",
+                format,
+                meta_full,
+            );
+            response.dispatched = true;
+            response
+        };
+        let Ok(reply) = reply else { return lost(self) };
+        let Some(meta) = reply.get("meta") else {
+            return lost(self);
+        };
+        let field = |k| meta.get(k).and_then(JsonValue::as_str);
+        if validate_agent_envelope(&reply, &[]).is_err()
+            || field("embedding") != Some(self.embedding)
+            || field("request_digest") != Some(&request_digest(&request))
+            || field("principal") != Some(&self.principal)
+            || field("schema") != Some("fos.lease.revoke.v1")
+            || field("surface") != Some("cli")
+            || !field("request_id").is_some_and(valid_identifier)
+        {
+            return lost(self);
+        }
+        if let Some(error) = reply.get("error") {
+            let Some(code) = reply
+                .get("exit_code")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u8::try_from(v).ok())
+            else {
+                return lost(self);
+            };
+            if reply.get("data") != Some(&JsonValue::Null)
+                || error.get("wrote").and_then(JsonValue::as_str) != Some("none")
+                || error.get("retryable").and_then(JsonValue::as_bool) != Some(false)
+            {
+                return lost(self);
+            }
+            let (name, message) = match (code, error.get("code").and_then(JsonValue::as_str)) {
+                (2, Some("INVALID_ARGUMENT" | "INVALID_REQUEST" | "MISSING_KEY")) => {
+                    ("INVALID_ARGUMENT", "invalid revoke request")
+                }
+                (3, Some("NOT_FOUND")) => ("NOT_FOUND", "lease not found"),
+                (4, Some("STALE_FENCE")) => ("STALE_FENCE", "lease fence has changed"),
+                (4, Some("IDEMPOTENCY_CONFLICT")) => (
+                    "IDEMPOTENCY_CONFLICT",
+                    "saved key is bound to a different revoke request",
+                ),
+                (4, Some("APPROVAL_ALREADY_CONSUMED")) => (
+                    "APPROVAL_ALREADY_CONSUMED",
+                    "approval was already consumed by an earlier continuation",
+                ),
+                (5, Some("PERMISSION_DENIED")) => ("PERMISSION_DENIED", "lease revoke denied"),
+                (5, Some("STALE_SESSION_OR_EPOCH")) => (
+                    "STALE_SESSION_OR_EPOCH",
+                    "session or epoch authentication failed",
+                ),
+                (5, Some("APPROVAL_DENIED")) => {
+                    ("APPROVAL_DENIED", "approval challenge was denied")
+                }
+                (5, Some("APPROVAL_EXPIRED")) => {
+                    ("APPROVAL_EXPIRED", "approval challenge has expired")
+                }
+                (5, Some("APPROVAL_MISMATCH")) => (
+                    "APPROVAL_MISMATCH",
+                    "approval does not match request target, payload, session or mode",
+                ),
+                (5, Some("APPROVAL_INVALID")) => ("APPROVAL_INVALID", "invalid approval token"),
+                (7, Some("KEY_EXPIRED")) => ("KEY_EXPIRED", "saved key retention window expired"),
+                (91, Some("APPROVAL_REQUIRED")) => (
+                    "APPROVAL_REQUIRED",
+                    "R2 lease revoke requires explicit warden approval",
+                ),
+                _ => return lost(self),
+            };
+            let mut result = self.err_reply(
+                code,
+                name,
+                error
+                    .get("class")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("internal"),
+                message,
+                "lease.revoke",
+                "none",
+                false,
+                if code == 91 {
+                    "Approve challenge via warden and retry continuation with --approval-id and --approval-token"
+                } else {
+                    "fos capabilities"
+                },
+                format,
+                meta_full,
+            );
+            // Attach non-secret challenge metadata on real exit 91 challenge.
+            if code == 91
+                && let JsonValue::Object(ref mut root) = result.envelope
+                && let Some(JsonValue::Object(rmeta)) = root.get_mut("meta")
+            {
+                if let Some(cid) = field("challenge_id") {
+                    rmeta.insert("challenge_id".into(), jstr(cid));
+                }
+                if let Some(exp) = field("challenge_expires_ms") {
+                    rmeta.insert("challenge_expires_ms".into(), jstr(exp));
+                }
+                result.rendered = render_envelope(&result.envelope, format);
+            }
+            result.dispatched = true;
+            return result;
+        }
+        let Some(data) = reply.get("data") else {
+            return lost(self);
+        };
+        let digest = sha256_hex(data.to_canonical_string().as_bytes());
+        let Some(replayed) = meta.get("replayed").and_then(JsonValue::as_bool) else {
+            return lost(self);
         };
         let text = |k| data.get(k).and_then(JsonValue::as_str);
-        if data.as_object().is_none_or(|obj| obj.len() != 5)
+        if field("data_hash") != Some(&digest)
             || text("lease") != Some(id)
             || text("previous") != Some(&token.to_string())
             || text("handoff") != Some("SyncPending")
-            || data.get("dry_run").and_then(JsonValue::as_bool) != Some(true)
             || text("advanced")
                 .and_then(|s| crate::json::parse_canonical_u64_str(s).ok())
                 .is_none_or(|a| a <= token)
         {
-            return self.unverified_read("revoke", format, meta_full);
+            return lost(self);
         }
-        let anchor = if socket.is_some() {
-            "hosted-live-cut-1".into()
-        } else {
-            format_anchor(self.projection_gen, self.projection_seq)
-        };
+        let result = jobj(vec![
+            ("lease", jstr(id)),
+            ("previous", jstr(&token.to_string())),
+            ("advanced", jstr(text("advanced").unwrap_or_default())),
+            ("handoff", jstr("SyncPending")),
+            ("replayed", JsonValue::Bool(replayed)),
+        ]);
         self.ok_reply(
-            "fos.lease.revoke.dry_run.v1",
-            &anchor,
-            data,
+            "fos.lease.revoke.v1",
+            field("anchor").unwrap_or_default(),
+            result,
             None,
             None,
             vec![],
@@ -2484,6 +2993,28 @@ pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
 /// rejects forged/double envelopes, raw stream interleaving, ANSI codes in robot mode,
 /// and child statuses incorrectly used as Appendix D.2 outcomes.
 pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> Result<(), String> {
+    verify_cli_stream_with_options(format, exit_code, stdout, None, None)
+}
+
+fn advises_mutator_resend(fix_text: &str) -> bool {
+    let lower = fix_text.to_ascii_lowercase();
+    let mentions_mutator = lower.contains("lease acquire")
+        || lower.contains("lease revoke")
+        || lower.contains("fos_lease_acquire")
+        || lower.contains("fos_lease_revoke")
+        || lower.contains("resend");
+    let mentions_status = lower.contains("status") && !lower.contains("do not status");
+    mentions_mutator && !mentions_status
+}
+
+/// Independent output verifier with optional embedding provenance and replay checks (`fos-g4bbx`).
+pub fn verify_cli_stream_with_options(
+    format: OutputFormat,
+    exit_code: u8,
+    stdout: &str,
+    expected_embedding: Option<&str>,
+    expect_replayed: Option<bool>,
+) -> Result<(), String> {
     let code = i64::from(exit_code);
     if exit_class(code).is_none() {
         return Err(format!(
@@ -2528,8 +3059,35 @@ pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> R
             {
                 return Err("FOREIGN_EXIT_CODE: envelope and process exit disagree".into());
             }
-            if let Some(error) = parsed.get("error")
-                && (["code", "message"].iter().any(|key| {
+            if let Some(expected_emb) = expected_embedding {
+                let observed_emb = parsed
+                    .get("meta")
+                    .and_then(|m| m.get("embedding"))
+                    .and_then(JsonValue::as_str);
+                if observed_emb != Some(expected_emb) {
+                    return Err(format!(
+                        "EMBEDDING_PROVENANCE_MISMATCH: expected {expected_emb:?}, observed {observed_emb:?}"
+                    ));
+                }
+            }
+            if expect_replayed == Some(true) {
+                let data_replayed = parsed
+                    .get("data")
+                    .and_then(|d| d.get("replayed"))
+                    .and_then(JsonValue::as_bool);
+                let meta_replayed = parsed
+                    .get("meta")
+                    .and_then(|m| m.get("replayed"))
+                    .and_then(JsonValue::as_bool);
+                if data_replayed != Some(true) && meta_replayed != Some(true) {
+                    return Err(
+                        "HIDDEN_REPLAY_DEFECT: replay response omitted or cleared replayed=true"
+                            .into(),
+                    );
+                }
+            }
+            if let Some(error) = parsed.get("error") {
+                if ["code", "message"].iter().any(|key| {
                     error
                         .get(key)
                         .and_then(JsonValue::as_str)
@@ -2539,9 +3097,34 @@ pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> R
                     error.get("class").and_then(JsonValue::as_str).unwrap_or(""),
                     error.get("wrote").and_then(JsonValue::as_str).unwrap_or(""),
                     error.get("retryable").and_then(JsonValue::as_bool),
-                ))
-            {
-                return Err("INVALID_DISPOSITION: error conflicts with Appendix D.2".into());
+                ) {
+                    return Err("INVALID_DISPOSITION: error conflicts with Appendix D.2".into());
+                }
+                if code == 11 {
+                    let fix_str = error
+                        .get("fix")
+                        .map(JsonValue::to_canonical_string)
+                        .unwrap_or_default();
+                    if advises_mutator_resend(&fix_str) {
+                        return Err(
+                            "RESEND_ADVICE_FORBIDDEN: unknown outcome (exit 11) must advise status/probe, never resend"
+                                .into(),
+                        );
+                    }
+                }
+                if code == 6 {
+                    let err_code = error
+                        .get("code")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    if err_code.contains("LOST") || err_code.contains("UNKNOWN") {
+                        return Err(
+                            "MISCLASSIFIED_BUDGET_EXIT: lost/unknown dispatch must use exit 11, not budget exit 6"
+                                .into(),
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -2605,6 +3188,20 @@ pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> R
             {
                 return Err("INVALID_ENVELOPE: malformed TOON metadata or data".into());
             }
+            if let Some(expected_emb) = expected_embedding {
+                let emb_line = format!("  embedding: {expected_emb}");
+                if !children(3).iter().any(|l| *l == emb_line) {
+                    return Err(format!(
+                        "EMBEDDING_PROVENANCE_MISMATCH: expected TOON meta embedding `{expected_emb}`"
+                    ));
+                }
+            }
+            if expect_replayed == Some(true)
+                && !children(2).contains(&"  replayed: true")
+                && !children(3).contains(&"  replayed: true")
+            {
+                return Err("HIDDEN_REPLAY_DEFECT: TOON replay omitted replayed: true".into());
+            }
             for (i, key) in [(4, "warnings"), (5, "commands")] {
                 let rows = children(i);
                 let columns = if key == "commands" && !rows.is_empty() {
@@ -2656,6 +3253,12 @@ pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> R
                     )
                 {
                     return Err("INVALID_DISPOSITION: error conflicts with Appendix D.2".into());
+                }
+                if code == 11 && advises_mutator_resend(value("fix")) {
+                    return Err(
+                        "RESEND_ADVICE_FORBIDDEN: TOON unknown outcome (exit 11) must advise status/probe, never resend"
+                            .into(),
+                    );
                 }
             }
             Ok(())

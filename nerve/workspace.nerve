@@ -60,12 +60,18 @@ record UndoReceipt {
 }
 
 record SwarmRunReceipt {
-  run_id: Epistemic<Untrusted<Text>>,
+  swarm_run_id: Epistemic<Untrusted<Text>>,
+  actor: Epistemic<PrincipalRef>,
+  op_id: Text,
+  replayed: bool,
   agent_count: u32,
+  per_agent_budget: u64,
   lease_conflict_verified: bool,
   fence_token_1: u64,
   fence_token_2: u64,
+  files_written: [Epistemic<Untrusted<Text>>],
   undone: bool,
+  before_witness_seq: u64,
   witness_head_seq: u64,
 }
 
@@ -383,7 +389,14 @@ service Workspace {
     requires workspace: dir(write);
     idempotency key;
     dry_run;
-    errors BudgetExhausted, LeaseConflict, InvalidArgument, IdempotencyConflict;
+    errors BudgetExhausted, LeaseConflict, InvalidArgument, IdempotencyConflict, OutcomeUnknown;
+    tier core;
+  }
+
+  /// Recover the caller's durable live swarm receipt without dispatching any work.
+  method swarm_status(workspace: DirHandle, run_id: Text) -> SwarmRunReceipt {
+    effect R0;
+    errors InvalidArgument, OutcomeUnknown;
     tier core;
   }
 

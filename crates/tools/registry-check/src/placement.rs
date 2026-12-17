@@ -151,6 +151,11 @@ pub struct PlacementBoundaryManifest {
     pub lab_module_owners: BTreeMap<String, String>,
     /// Packages permitted to be imported directly by `fos-graft-*` crates (besides `core` & `fos-graft-*`).
     pub authorized_graft_crates: BTreeSet<String>,
+    /// Target-specific or bootstrap modules in kernel packages whose architectural owner
+    /// has been independently reviewed (`(package, module) -> owner`) and which remain
+    /// prohibited in the kernel crate (`ModuleClass::Unauthorized` -> fail closed) until
+    /// relocated to their reviewed owner (e.g., `("fos-boot", "init_program") -> "init"`).
+    pub reviewed_target_module_owners: BTreeMap<(String, String), String>,
 }
 
 impl PlacementBoundaryManifest {
@@ -191,6 +196,7 @@ impl PlacementBoundaryManifest {
             [
                 "boot_info",
                 "cfg",
+                "cold",
                 "esp",
                 "host_entry",
                 "kernel",
@@ -207,7 +213,8 @@ impl PlacementBoundaryManifest {
         authorized_kernel_modules.insert(
             "fos-frame-x86_64".to_owned(),
             [
-                "cpuid", "ecam", "entropy", "hw", "idt", "markers", "paging", "user",
+                "acpi", "cpuid", "ecam", "entropy", "hw", "idt", "markers", "paging", "smp",
+                "topology", "user",
             ]
             .into_iter()
             .map(str::to_owned)
@@ -223,6 +230,8 @@ impl PlacementBoundaryManifest {
                 "hw",
                 "markers",
                 "mmu",
+                "smp",
+                "topology",
                 "vectors",
             ]
             .into_iter()
@@ -231,7 +240,7 @@ impl PlacementBoundaryManifest {
         );
         authorized_kernel_modules.insert(
             "fos-frame-api".to_owned(),
-            ["mm", "time", "trap"]
+            ["acpi", "mm", "smp", "time", "trap"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -293,12 +302,23 @@ impl PlacementBoundaryManifest {
             .map(str::to_owned)
             .collect();
 
+        // Independently reviewed target-specific embedded user ELF fixtures (`SITE-BOOT-021`/`022`).
+        // Both x86_64 and aarch64 `fos-boot::init_program` modules remain prohibited in the kernel
+        // loader until sealed userspace `init` is booted independently; never exempted by `#[cfg]`.
+        let reviewed_target_module_owners: BTreeMap<(String, String), String> = [(
+            ("fos-boot".to_owned(), "init_program".to_owned()),
+            "init".to_owned(),
+        )]
+        .into_iter()
+        .collect();
+
         Self {
             authorized_kernel_modules,
             service_module_owners,
             graft_module_owners,
             lab_module_owners,
             authorized_graft_crates,
+            reviewed_target_module_owners,
         }
     }
 
@@ -311,6 +331,7 @@ impl PlacementBoundaryManifest {
         let mut graft_module_owners = BTreeMap::new();
         let mut lab_module_owners = BTreeMap::new();
         let mut authorized_graft_crates = BTreeSet::new();
+        let mut reviewed_target_module_owners = BTreeMap::new();
 
         if let Some(rows) = doc.arrays.get("kernel_package") {
             for row in rows {
@@ -393,9 +414,54 @@ impl PlacementBoundaryManifest {
             authorized_graft_crates.insert("fos_nucleus_cap_api".to_owned());
         }
 
+        if let Some(rows) = doc.arrays.get("reviewed_target_module") {
+            for row in rows {
+                let pkg = row
+                    .get_str("package")
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "missing reviewed_target_module.package at line {}",
+                            row.line
+                        )
+                    })?;
+                let module = row
+                    .get_str("module")
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        format!("missing reviewed_target_module.module at line {}", row.line)
+                    })?;
+                let owner = row
+                    .get_str("owner")
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        format!("missing reviewed_target_module.owner at line {}", row.line)
+                    })?;
+                if authorized_kernel_modules
+                    .get(pkg)
+                    .is_some_and(|set| set.contains(module))
+                {
+                    return Err(format!(
+                        "contradictory manifest: '{pkg}::{module}' in both kernel_package and reviewed_target_module at line {}",
+                        row.line
+                    ));
+                }
+                if reviewed_target_module_owners
+                    .insert((pkg.to_owned(), module.to_owned()), owner.to_owned())
+                    .is_some()
+                {
+                    return Err(format!(
+                        "duplicate reviewed_target_module '{pkg}::{module}' at line {}",
+                        row.line
+                    ));
+                }
+            }
+        }
+
         if authorized_kernel_modules.is_empty()
             && service_module_owners.is_empty()
             && graft_module_owners.is_empty()
+            && reviewed_target_module_owners.is_empty()
         {
             return Err("empty placement boundary manifest".to_owned());
         }
@@ -406,6 +472,7 @@ impl PlacementBoundaryManifest {
             graft_module_owners,
             lab_module_owners,
             authorized_graft_crates,
+            reviewed_target_module_owners,
         })
     }
 
@@ -419,6 +486,12 @@ impl PlacementBoundaryManifest {
         }
         if let Some(owner) = self.lab_module_owners.get(module) {
             return (ModuleClass::LabHarness, owner.clone());
+        }
+        if let Some(owner) = self
+            .reviewed_target_module_owners
+            .get(&(package.to_owned(), module.to_owned()))
+        {
+            return (ModuleClass::Unauthorized, owner.clone());
         }
         if let Some(allowed) = self.authorized_kernel_modules.get(package) {
             if allowed.contains(module) {

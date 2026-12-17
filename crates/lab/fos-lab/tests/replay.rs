@@ -1111,6 +1111,23 @@ fn replay_object_schedule_by_seed_in_a_fresh_process() {
 
 #[test]
 fn both_profiles_exercise_all_orders_and_replay_identically() {
+    assert_eq!(
+        fos_lab::buffer_slots(4 << 10),
+        [Some(0), None, None, None, Some(1), None, None, Some(2)]
+    );
+    assert_eq!(
+        fos_lab::buffer_slots(16 << 10),
+        [
+            Some(0),
+            Some(1),
+            Some(2),
+            None,
+            Some(3),
+            None,
+            None,
+            Some(4)
+        ]
+    );
     let a = fos_lab::campaign("unbound").unwrap();
     let b = fos_lab::campaign("unbound").unwrap();
     assert_eq!(a.value(), b.value());
@@ -1128,6 +1145,10 @@ fn both_profiles_exercise_all_orders_and_replay_identically() {
                 .unwrap()
                 .1;
             orders.push(order);
+            let slot = if size == "4096 " { "None" } else { "Some(1)" };
+            assert!(part.contains(&format!(
+                "register pfn=10 len=4097 writable=true slot={slot}\n"
+            )));
             assert!(part.contains("Err(Exhausted)"));
             assert!(part.contains("Err(Denied)"));
             assert!(part.contains("Err(Stale)"));
@@ -1150,6 +1171,12 @@ fn both_profiles_exercise_all_orders_and_replay_identically() {
     }
     assert!(sections.next().is_none());
     fos_lab::replay(a.value(), "unbound").unwrap();
+    let wrong_granule = a.value().replacen(
+        "len=4097 writable=true slot=Some(1)",
+        "len=4097 writable=true slot=None",
+        1,
+    );
+    assert!(fos_lab::replay(&wrong_granule, "unbound").is_err());
 }
 
 #[test]

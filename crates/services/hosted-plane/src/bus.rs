@@ -35,10 +35,11 @@ use crate::secrets::{
 };
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use crate::workflow::{
-    WorkflowError, WorkspaceJail, WorkspaceProfile, workspace_atlas_query, workspace_budget_carve, workspace_compare,
-    workspace_discard, workspace_edit, workspace_edit_status, workspace_fork, workspace_fork_edit,
-    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_promote,
-    workspace_situation, workspace_undo,
+    WorkflowError, WorkspaceJail, WorkspaceProfile, live_swarm, query_workspace_records,
+    swarm_receipt, workspace_budget_carve, workspace_compare, workspace_discard, workspace_edit,
+    workspace_edit_status, workspace_fork, workspace_fork_edit, workspace_lease_acquire,
+    workspace_lease_list, workspace_lease_release, workspace_promote, workspace_situation,
+    workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -53,6 +54,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod mcp;
+pub use mcp::serve_stdio;
 
 const MAX_FRAME_BYTES: usize = 65_536;
 const DEFAULT_OCI_DOMAIN: &str = "oci";
@@ -159,6 +163,7 @@ pub struct HostedState {
     retention_floor_seq: u64,
     exposure_ledger: BudgetLedger,
     live_capture_seq: u64,
+    mcp_channels: mcp::Channels,
 }
 
 impl Drop for HostedState {
@@ -256,6 +261,7 @@ impl HostedState {
             retention_floor_seq: 1,
             exposure_ledger,
             live_capture_seq: 1,
+            mcp_channels: mcp::Channels::default(),
         })
     }
 
@@ -984,12 +990,33 @@ impl HostedState {
                         ));
                     }
                 };
-                match self.atlas.operations.get(target_op) {
-                    Some(op) => DispatchOutcome::Reply(Self::ok_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        JsonValue::obj(vec![
+                match self.atlas.operations.get(target_op).filter(|op| {
+                    op.method != "workspace.swarm.run" || op.principal == principal
+                }) {
+                    Some(op) => {
+                        let receipt = if op.method == "workspace.swarm.run"
+                            && op.state == OpLifecycle::Committed
+                        {
+                            let saved = op.receipt.as_ref()
+                                .and_then(|r| r.get("swarm_run_id"))
+                                .and_then(JsonValue::as_str)
+                                .and_then(|id| swarm_receipt(&self.witness, principal, id, None).ok().flatten())
+                                .filter(|r| r.get("op_id").and_then(JsonValue::as_str) == Some(target_op));
+                            let Some(receipt) = saved else {
+                                return DispatchOutcome::Reply(Self::err_envelope(
+                                    request_id, posture, surface, "OUTCOME_UNKNOWN",
+                                    "could not confirm swarm receipt against Witness",
+                                    JsonValue::obj(vec![
+                                        ("wrote", JsonValue::str_val("unknown")),
+                                        ("retryable", JsonValue::Bool(false)),
+                                    ]),
+                                ));
+                            };
+                            receipt
+                        } else {
+                            op.receipt.clone().unwrap_or(JsonValue::Null)
+                        };
+                        let data = JsonValue::obj(vec![
                             ("op_id", JsonValue::str_val(&op.op_id)),
                             ("principal", JsonValue::str_val(&op.principal)),
                             ("method", JsonValue::str_val(&op.method)),
@@ -1002,9 +1029,10 @@ impl HostedState {
                             ),
                             ("execution_count", JsonValue::Int(op.execution_count as i64)),
                             ("effect_repeated", JsonValue::Bool(false)),
-                            ("receipt", op.receipt.clone().unwrap_or(JsonValue::Null)),
-                        ]),
-                    )),
+                            ("receipt", receipt),
+                        ]);
+                        DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, data))
+                    }
                     None => DispatchOutcome::Reply(Self::ok_envelope(
                         request_id,
                         posture,
@@ -1154,6 +1182,7 @@ impl HostedState {
             | "workspace.edit.status"
             | "workspace.undo"
             | "workspace.swarm.run"
+            | "workspace.swarm.status"
             | "workspace.fork"
             | "workspace.fork.edit"
             | "workspace.compare"
@@ -1184,7 +1213,7 @@ impl HostedState {
                             .get("reset_view")
                             .and_then(JsonValue::as_bool)
                             .unwrap_or(false);
-                        workspace_atlas_query(&prof_root, kind, agent, path, reset_view)
+                        query_workspace_records(&prof_root, Some(principal), kind, agent, path, reset_view)
                     }
                     "workspace.budget.carve" => {
                         let agent = args
@@ -1261,31 +1290,9 @@ impl HostedState {
                             .unwrap_or(false);
                         workspace_undo(&prof_root, &ws_root, principal, filter_agent, to_seq, force)
                     }
-                    "workspace.swarm.run" => {
-                        let agents =
-                            args.get("agents").and_then(JsonValue::as_u64).unwrap_or(4) as usize;
-                        let per_agent = args
-                            .get("per_agent_budget")
-                            .and_then(JsonValue::as_u64)
-                            .unwrap_or(10);
-                        let run_tag = args
-                            .get("run_id")
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or("swarm");
-                        let undo_at_end = args
-                            .get("undo")
-                            .and_then(JsonValue::as_bool)
-                            .unwrap_or(false);
-                        run_live_workspace_swarm(
-                            profile,
-                            &ws_root,
-                            principal,
-                            run_tag,
-                            agents,
-                            per_agent,
-                            undo_at_end,
-                        )
-                    }
+                    "workspace.swarm.run" | "workspace.swarm.status" => live_swarm(
+                        profile, &ws_root, principal, args, method == "workspace.swarm.status",
+                    ),
                     "workspace.fork" => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
                         workspace_fork(&prof_root, &ws_root, branch, principal)
@@ -1357,7 +1364,22 @@ impl HostedState {
                     _ => unreachable!(),
                 };
                 // Reload persists Atlas. A status lookup must stay read-only.
-                if method != "workspace.edit.status" && let Err(e) = self.reload_from_disk() {
+                // A refused lock means another writer may be mid-append.
+                // Never rebuild or publish its partial Atlas projection.
+                if !matches!(method, "workspace.edit.status" | "workspace.swarm.status")
+                    && !matches!(&res, Err(e) if e.code == "WORKSPACE_BUSY")
+                    && let Err(e) = self.reload_from_disk()
+                {
+                    if method == "workspace.swarm.run" {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id, posture, surface, "OUTCOME_UNKNOWN",
+                            "could not refresh swarm state. Query workspace.swarm.status with the saved run ID",
+                            JsonValue::obj(vec![
+                                ("wrote", JsonValue::str_val("unknown")),
+                                ("retryable", JsonValue::Bool(false)),
+                            ]),
+                        ));
+                    }
                     if method == "workspace.edit" {
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id, posture, surface, "OUTCOME_UNKNOWN",
@@ -7276,221 +7298,113 @@ impl HostedState {
         )
     }
 
-    fn handle_mcp_frame(&mut self, line: &str) -> DispatchOutcome {
-        let req = match parse_json(line) {
-            Ok(v) => v,
-            Err(e) => {
-                return DispatchOutcome::Reply(JsonValue::obj(vec![
-                    ("jsonrpc", JsonValue::str_val("2.0")),
-                    ("id", JsonValue::Null),
+    // Existing HST.02 operator surface. Only the in-process server owner
+    // can grant this view. Ordinary socket peers use the Nerve catalogue.
+    fn operator_tools(&self) -> Vec<JsonValue> {
+        let mut tool_names: Vec<&str> = vec![
+            "session.register",
+            "depot.publish",
+            "oci.import",
+            "oci.list",
+            "service.list",
+            "service.status",
+            "service.token",
+            "service.start",
+            "service.stop",
+            "service.fault",
+            "service.restart",
+            "service.ping",
+            "service.check-auth",
+            "approval.challenge",
+            "approval.vote",
+            "approval.status",
+            "secret.unlock",
+            "secret.add",
+            "secret.list",
+            "secret.issue-ref",
+            "secret.sign",
+            "secret.rotate",
+            "secret.revoke",
+            "secret.export-raw",
+            "plane.doctor",
+            "plane.confinement",
+            "config.get",
+            "config.commit",
+            "config.rollback",
+            "config.trial.start",
+            "config.trial.eval",
+            "config.views",
+            "config.import-view",
+            "audit.record",
+            "audit.checkpoint",
+            "audit.cert.use",
+            "audit.cert.non-use",
+            "crash.list",
+            "crash.view",
+            "crash.seal-core",
+            "crash.harvest",
+            "crash.unlock-vault",
+            "crash.open-harvest",
+            "graph.add-node",
+            "graph.add-edge",
+            "graph.query",
+            "identity.enroll",
+            "identity.password-login",
+            "identity.grant-approval",
+            "identity.delegate",
+            "identity.revoke",
+            "identity.auth",
+            "identity.bind-agent",
+            "anchor.as-of",
+            "anchor.capture",
+            "anchor.verify",
+            "anchor.export-verify",
+            "exposure.status",
+            "exposure.reserve",
+            "exposure.cancel",
+            "exposure.reconcile",
+            "capsule.assemble",
+            "lease.acquire",
+            "mail.send",
+            "atlas.query",
+            "atlas.rebuild",
+            "session.replay",
+            "op.reconcile",
+        ];
+        if self.workspace_root.is_some() {
+            tool_names.extend_from_slice(&[
+                "oci.materialize",
+                "workspace.situation",
+                "workspace.atlas",
+                "workspace.budget.carve",
+                "workspace.lease.acquire",
+                "workspace.lease.release",
+                "workspace.lease.list",
+                "workspace.edit",
+                "workspace.edit.status",
+                "workspace.undo",
+                "workspace.swarm.run",
+                "workspace.swarm.status",
+                "workspace.fork",
+                "workspace.fork.edit",
+                "workspace.compare",
+                "workspace.promote",
+                "workspace.discard",
+            ]);
+        }
+        tool_names
+            .iter()
+            .map(|name| {
+                JsonValue::obj(vec![
+                    ("name", JsonValue::str_val(*name)),
+                    ("surface", JsonValue::str_val("mcp")),
                     (
-                        "error",
-                        JsonValue::obj(vec![
-                            ("code", JsonValue::Int(-32700)),
-                            ("message", JsonValue::str_val(&e)),
-                        ]),
+                        "inputSchema",
+                        JsonValue::obj(vec![("type", JsonValue::str_val("object"))]),
                     ),
-                ]));
-            }
-        };
-        let req_id = req
-            .get("id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("missing")
-            .to_string();
-        let rpc_method = req.get("method").and_then(JsonValue::as_str).unwrap_or("");
-        let params = req
-            .get("params")
-            .cloned()
-            .unwrap_or_else(|| JsonValue::obj(vec![]));
-        let orig_op_id = params
-            .get("op_id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or(&req_id)
-            .to_string();
-        let reply_id = if let Some(spoofed) = self.faults.mismatch_next_mcp_req_id.take() {
-            spoofed
-        } else {
-            req_id
-        };
-
-        if rpc_method == "tools/list" {
-            let mut tool_names: Vec<&str> = vec![
-                "session.register",
-                "depot.publish",
-                "oci.import",
-                "oci.list",
-                "service.list",
-                "service.status",
-                "service.token",
-                "service.start",
-                "service.stop",
-                "service.fault",
-                "service.restart",
-                "service.ping",
-                "service.check-auth",
-                "approval.challenge",
-                "approval.vote",
-                "approval.status",
-                "secret.unlock",
-                "secret.add",
-                "secret.list",
-                "secret.issue-ref",
-                "secret.sign",
-                "secret.rotate",
-                "secret.revoke",
-                "secret.export-raw",
-                "plane.doctor",
-                "plane.confinement",
-                "config.get",
-                "config.commit",
-                "config.rollback",
-                "config.trial.start",
-                "config.trial.eval",
-                "config.views",
-                "config.import-view",
-                "audit.record",
-                "audit.checkpoint",
-                "audit.cert.use",
-                "audit.cert.non-use",
-                "crash.list",
-                "crash.view",
-                "crash.seal-core",
-                "crash.harvest",
-                "crash.unlock-vault",
-                "crash.open-harvest",
-                "graph.add-node",
-                "graph.add-edge",
-                "graph.query",
-                "identity.enroll",
-                "identity.password-login",
-                "identity.grant-approval",
-                "identity.delegate",
-                "identity.revoke",
-                "identity.auth",
-                "identity.bind-agent",
-                "anchor.as-of",
-                "anchor.capture",
-                "anchor.verify",
-                "anchor.export-verify",
-                "exposure.status",
-                "exposure.reserve",
-                "exposure.cancel",
-                "exposure.reconcile",
-                "capsule.assemble",
-                "lease.acquire",
-                "mail.send",
-                "atlas.query",
-                "atlas.rebuild",
-                "session.replay",
-                "op.reconcile",
-            ];
-            if self.workspace_root.is_some() {
-                tool_names.extend_from_slice(&[
-                    "oci.materialize",
-                    "workspace.situation",
-                    "workspace.atlas",
-                    "workspace.budget.carve",
-                    "workspace.lease.acquire",
-                    "workspace.lease.release",
-                    "workspace.lease.list",
-                    "workspace.edit",
-                    "workspace.edit.status",
-                    "workspace.undo",
-                    "workspace.swarm.run",
-                    "workspace.fork",
-                    "workspace.fork.edit",
-                    "workspace.compare",
-                    "workspace.promote",
-                    "workspace.discard",
-                ]);
-            }
-            let tools: Vec<JsonValue> = tool_names
-                .iter()
-                .map(|name| {
-                    JsonValue::obj(vec![
-                        ("name", JsonValue::str_val(*name)),
-                        ("surface", JsonValue::str_val("mcp")),
-                    ])
-                })
-                .collect();
-            let participating = params
-                .get("tool_participating")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(true);
-            let posture = MediationPosture::from_participating(participating);
-            return DispatchOutcome::Reply(JsonValue::obj(vec![
-                ("jsonrpc", JsonValue::str_val("2.0")),
-                ("id", JsonValue::str_val(&reply_id)),
-                (
-                    "result",
-                    JsonValue::obj(vec![
-                        ("tools", JsonValue::Array(tools)),
-                        ("meta", Self::meta_json(&reply_id, posture, "mcp")),
-                    ]),
-                ),
-            ]));
-        }
-
-        if rpc_method != "tools/call" {
-            return DispatchOutcome::Reply(JsonValue::obj(vec![
-                ("jsonrpc", JsonValue::str_val("2.0")),
-                ("id", JsonValue::str_val(&reply_id)),
-                (
-                    "error",
-                    JsonValue::obj(vec![
-                        ("code", JsonValue::Int(-32601)),
-                        ("message", JsonValue::str_val("unsupported mcp rpc method")),
-                    ]),
-                ),
-            ]));
-        }
-
-        let tool_name = params
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_string();
-        let principal = params
-            .get("principal")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("anonymous")
-            .to_string();
-        let participating = params
-            .get("tool_participating")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let op_id = orig_op_id;
-        let args = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| JsonValue::obj(vec![]));
-
-        match self.dispatch_method(
-            "mcp",
-            &reply_id,
-            &principal,
-            participating,
-            &op_id,
-            &tool_name,
-            &args,
-        ) {
-            DispatchOutcome::DropConnection => DispatchOutcome::DropConnection,
-            DispatchOutcome::Reply(env) => {
-                let is_err = env.get("ok").and_then(JsonValue::as_bool) == Some(false);
-                DispatchOutcome::Reply(JsonValue::obj(vec![
-                    ("jsonrpc", JsonValue::str_val("2.0")),
-                    ("id", JsonValue::str_val(&reply_id)),
-                    (
-                        "result",
-                        JsonValue::obj(vec![
-                            ("isError", JsonValue::Bool(is_err)),
-                            ("envelope", env),
-                        ]),
-                    ),
-                ]))
-            }
-        }
+                ])
+            })
+            .collect()
     }
 }
 
@@ -7522,6 +7436,7 @@ impl HostedServer {
         jail: ProfileJail,
         workspace_root: Option<PathBuf>,
     ) -> Result<Self, PlaneError> {
+        let tool = mcp::situation_tool()?;
         let nerve_sock = jail.resolve_rel(NERVE_SOCK)?;
         let mcp_sock = jail.resolve_rel(MCP_SOCK)?;
         if nerve_sock.exists() {
@@ -7553,14 +7468,13 @@ impl HostedServer {
             Arc::clone(&state),
             Arc::clone(&stop),
             Arc::clone(&handled),
-            false,
         );
-        let mcp_thread = spawn_listener(
+        let mcp_thread = mcp::listen(
             mcp_listener,
             Arc::clone(&state),
             Arc::clone(&stop),
             Arc::clone(&handled),
-            true,
+            tool,
         );
 
         Ok(Self {
@@ -7619,7 +7533,6 @@ fn spawn_listener(
     state: Arc<Mutex<HostedState>>,
     stop: Arc<AtomicBool>,
     handled: Arc<AtomicU64>,
-    is_mcp: bool,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         for incoming in listener.incoming() {
@@ -7654,11 +7567,7 @@ fn spawn_listener(
                 let Ok(mut guard) = state.lock() else {
                     continue;
                 };
-                if is_mcp {
-                    guard.handle_mcp_frame(trimmed)
-                } else {
-                    guard.handle_fos_frame(trimmed)
-                }
+                guard.handle_fos_frame(trimmed)
             };
             if let DispatchOutcome::Reply(reply) = outcome {
                 let mut wire = reply.to_canonical_string();
@@ -7833,16 +7742,18 @@ impl FosUnixClient {
 }
 
 /// Real MCP JSON-RPC 2.0 Unix-socket client speaking over `mcp.sock`.
-pub struct McpUnixClient {
-    sock_path: PathBuf,
+pub struct McpUnixClient<'a> {
+    server: &'a HostedServer,
     next_id: u64,
     pending: PendingCallTable,
 }
 
-impl McpUnixClient {
-    pub fn new(sock_path: PathBuf) -> Self {
+impl<'a> McpUnixClient<'a> {
+    /// The profile owner can bind HST.02 calls locally. Knowing the socket
+    /// pathname alone does not confer this authority.
+    pub fn new(server: &'a HostedServer) -> Self {
         Self {
-            sock_path,
+            server,
             next_id: 1,
             pending: PendingCallTable::new(),
         }
@@ -7864,12 +7775,8 @@ impl McpUnixClient {
             ("jsonrpc", JsonValue::str_val("2.0")),
             ("id", JsonValue::str_val(&req_id)),
             ("method", JsonValue::str_val("tools/list")),
-            (
-                "params",
-                JsonValue::obj(vec![("tool_participating", JsonValue::Bool(participating))]),
-            ),
         ]);
-        let reply = match roundtrip_unix(&self.sock_path, &req) {
+        let reply = match mcp::operator_request(self.server, &req, "profile", participating, "") {
             Ok(r) => r,
             Err(e) => {
                 self.pending.abort(&req_id);
@@ -7902,14 +7809,12 @@ impl McpUnixClient {
                 "params",
                 JsonValue::obj(vec![
                     ("name", JsonValue::str_val(tool_name)),
-                    ("principal", JsonValue::str_val(principal)),
-                    ("tool_participating", JsonValue::Bool(participating)),
-                    ("op_id", JsonValue::str_val(op_id)),
                     ("arguments", arguments),
                 ]),
             ),
         ]);
-        let reply = match roundtrip_unix(&self.sock_path, &req) {
+        let reply = match mcp::operator_request(self.server, &req, principal, participating, op_id)
+        {
             Ok(r) => r,
             Err(e) => {
                 self.pending.abort(request_id);
@@ -7943,182 +7848,6 @@ impl McpUnixClient {
             arguments,
         )
     }
-}
-
-/// Execute an isolated multi-agent swarm (2..=12 agents) directly inside an active,
-/// already-initialized hosted workspace: carves bounded per-agent budgets, verifies
-/// real lease contention and monotonic fence-token handoff, writes each agent's leased
-/// file under `swarm/<run_tag>/`, and optionally rolls back all edits to the pre-swarm
-/// Witness sequence.
-fn run_live_workspace_swarm(
-    profile: WorkspaceProfile<'_>,
-    ws_root: &Path,
-    actor: &str,
-    run_tag: &str,
-    agent_count: usize,
-    per_agent: u64,
-    undo_at_end: bool,
-) -> Result<JsonValue, WorkflowError> {
-    let prof_root = profile.root;
-    if !(2..=12).contains(&agent_count) {
-        return Err(WorkflowError::new(
-            "INVALID_INPUT",
-            format!("agents must be between 2 and 12 (got {agent_count})"),
-            JsonValue::Null,
-        ));
-    }
-    if per_agent < 4 {
-        return Err(WorkflowError::new(
-            "INVALID_BUDGET_RESERVES",
-            format!("per_agent_budget must be >= 4 (got {per_agent})"),
-            JsonValue::Null,
-        ));
-    }
-    if run_tag.is_empty()
-        || run_tag.len() > 32
-        || !run_tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(WorkflowError::new(
-            "INVALID_INPUT",
-            format!("invalid swarm run_id `{run_tag}`"),
-            JsonValue::Null,
-        ));
-    }
-
-    let before = workspace_situation(prof_root, ws_root)?;
-    let before_seq = before
-        .get("data")
-        .and_then(|d| d.get("witness_head_seq"))
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(0);
-
-    let mut agents = Vec::with_capacity(agent_count);
-    for idx in 1..=agent_count {
-        let name = format!("{run_tag}-agent-{idx}");
-        workspace_budget_carve(prof_root, ws_root, &name, per_agent, 1, 1)?;
-        agents.push(name);
-    }
-
-    // Real lease contention + monotonic fence-token handoff between agent 1 and agent 2.
-    let shared_path = format!("swarm/{run_tag}/shared.txt");
-    let l1 = workspace_lease_acquire(
-        prof_root,
-        ws_root,
-        &agents[0],
-        &shared_path,
-        "swarm-handoff-1",
-    )?;
-    let fence_1 = l1
-        .get("data")
-        .and_then(|d| d.get("fence_token"))
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(0);
-    let conflict_verified = matches!(
-        workspace_lease_acquire(prof_root, ws_root, &agents[1], &shared_path, "swarm-contend"),
-        Err(ref e) if e.code == "LEASE_CONFLICT"
-    );
-    if !conflict_verified {
-        return Err(WorkflowError::new(
-            "INVARIANT_VIOLATION",
-            "expected LEASE_CONFLICT when second swarm agent contended active lease",
-            JsonValue::Null,
-        ));
-    }
-    workspace_edit(
-        profile,
-        ws_root,
-        &agents[0],
-        &shared_path,
-        format!("swarm={run_tag} step=1 holder={}\n", agents[0]).as_bytes(),
-        1,
-        None,
-    )?;
-    workspace_lease_release(prof_root, ws_root, &agents[0], &shared_path)?;
-
-    let l2 = workspace_lease_acquire(
-        prof_root,
-        ws_root,
-        &agents[1],
-        &shared_path,
-        "swarm-handoff-2",
-    )?;
-    let fence_2 = l2
-        .get("data")
-        .and_then(|d| d.get("fence_token"))
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(0);
-    if fence_2 <= fence_1 {
-        return Err(WorkflowError::new(
-            "INVARIANT_VIOLATION",
-            format!("fence token did not advance monotonically ({fence_1} -> {fence_2})"),
-            JsonValue::Null,
-        ));
-    }
-    workspace_edit(
-        profile,
-        ws_root,
-        &agents[1],
-        &shared_path,
-        format!("swarm={run_tag} step=2 holder={}\n", agents[1]).as_bytes(),
-        1,
-        None,
-    )?;
-    workspace_lease_release(prof_root, ws_root, &agents[1], &shared_path)?;
-
-    // Each agent executes its own isolated leased file edit.
-    let mut files_written: Vec<JsonValue> = vec![JsonValue::str_val(&shared_path)];
-    for (i, agent) in agents.iter().enumerate() {
-        let rel = format!("swarm/{run_tag}/agent-{}.txt", i + 1);
-        workspace_lease_acquire(prof_root, ws_root, agent, &rel, "swarm-worker")?;
-        workspace_edit(
-            profile,
-            ws_root,
-            agent,
-            &rel,
-            format!("swarm={run_tag} agent={agent} status=ok\n").as_bytes(),
-            1,
-            None,
-        )?;
-        workspace_lease_release(prof_root, ws_root, agent, &rel)?;
-        files_written.push(JsonValue::str_val(&rel));
-    }
-
-    let mut undone = false;
-    if undo_at_end {
-        workspace_undo(prof_root, ws_root, actor, None, Some(before_seq), false)?;
-        undone = true;
-    }
-
-    let after = workspace_situation(prof_root, ws_root)?;
-    let after_seq = after
-        .get("data")
-        .and_then(|d| d.get("witness_head_seq"))
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(before_seq);
-
-    Ok(JsonValue::obj(vec![
-        ("ok", JsonValue::Bool(true)),
-        (
-            "data",
-            JsonValue::obj(vec![
-                ("swarm_run_id", JsonValue::str_val(run_tag)),
-                ("agent_count", JsonValue::Int(agent_count as i64)),
-                ("per_agent_budget", JsonValue::Int(per_agent as i64)),
-                (
-                    "lease_conflict_verified",
-                    JsonValue::Bool(conflict_verified),
-                ),
-                ("fence_token_1", JsonValue::Int(fence_1 as i64)),
-                ("fence_token_2", JsonValue::Int(fence_2 as i64)),
-                ("files_written", JsonValue::Array(files_written)),
-                ("undone", JsonValue::Bool(undone)),
-                ("before_witness_seq", JsonValue::Int(before_seq as i64)),
-                ("witness_head_seq", JsonValue::Int(after_seq as i64)),
-            ]),
-        ),
-    ]))
 }
 
 fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {

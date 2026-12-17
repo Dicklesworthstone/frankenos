@@ -4,15 +4,37 @@
 //! rollbacks, operation- and session-bound broker signing/minting/injection,
 //! live rotation/revocation without zone restart, and `NO_DUMP` crash/operator
 //! redaction (`§22.7`, `§31.5`, `FOS-INV-13`, `FOS-INV-23`).
+//!
+//! Credential state survives a cold restart only as ciphertext beside the
+//! vault's Witness log, and only an authorized operator unlock restores it
+//! (`fos-k378y`). The key comes from the operator passphrase and a per-profile
+//! salt. That is a simulated seal, never hardware evidence.
 
 #![forbid(unsafe_code)]
 
-use crate::json::JsonValue;
-use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
+use crate::json::{JsonValue, parse_json};
+use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
+use fos_kernel_crypto::{blake3 as kdf, chacha20poly1305 as aead};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// The sealed credential state, beside the vault's Witness log (`fos-k378y`).
+const CUSTODY_FILE: &str = "secrets-custody.sealed";
+const CUSTODY_KDF_CONTEXT: &str = "FrankenOS hosted-plane SEC.05 sealed custody v1";
+/// Witness method that commits the profile's custody salt before the first seal.
+const CUSTODY_BIND: &str = "secret.custody_bind";
+
+/// Key for the sealed state. Exists only while some unlock in this process
+/// either restored the state or found a profile that never held a credential.
+struct CustodyKey {
+    salt: [u8; 32],
+    key: [u8; aead::KEY_LEN],
+    bound: bool,
+}
 
 /// Opaque credential byte wrapper that NEVER exposes plaintext through `Debug`
 /// or `Display` (`FOS-INV-13`, `FOS-INV-23`).
@@ -193,6 +215,7 @@ pub struct SecretsVault {
     tightened_egress_zones: BTreeSet<String>,
     witness: HostedWitness,
     next_audit_seq: u64,
+    custody: Option<CustodyKey>,
 }
 
 impl SecretsVault {
@@ -214,6 +237,7 @@ impl SecretsVault {
             tightened_egress_zones: BTreeSet::new(),
             witness,
             next_audit_seq: 1,
+            custody: None,
         }
     }
 
@@ -288,6 +312,18 @@ impl SecretsVault {
         self.unlocked_by = Some(operator_id.clone());
         match self.evaluate_seal() {
             Ok(()) => {
+                if let Err(reason) = self.restore_custody(passphrase) {
+                    self.unlocked_by = None;
+                    self.sealed_available = false;
+                    self.record_audit(
+                        operator_id,
+                        "secret.unlock_denied",
+                        &format!("custody_unavailable:{reason}"),
+                    )?;
+                    return Err(SecretError::Witness(format!(
+                        "custody_unavailable:{reason}"
+                    )));
+                }
                 self.sealed_available = true;
                 self.seal_denial_reason = None;
                 self.record_audit(operator_id, "secret.unlock", "vault_unlocked_composite_seal_ok")?;
@@ -352,6 +388,7 @@ impl SecretsVault {
             1
         };
         self.record_audit(operator_id, "secret.add", &format!("added:{secret_id}:v{new_ver}"))?;
+        self.seal_custody(operator_id)?;
         Ok(new_ver)
     }
 
@@ -379,6 +416,7 @@ impl SecretsVault {
         entry.all_historical_materials.push(sb);
         let v = entry.version;
         self.record_audit(operator_id, "secret.rotate", &format!("rotated:{secret_id}:v{v}"))?;
+        self.seal_custody(operator_id)?;
         Ok(v)
     }
 
@@ -394,6 +432,7 @@ impl SecretsVault {
             .ok_or_else(|| SecretError::UnknownSecret(secret_id.to_string()))?;
         entry.revoked = true;
         self.record_audit(operator_id, "secret.revoke", &format!("revoked:{secret_id}"))?;
+        self.seal_custody(operator_id)?;
         Ok(())
     }
 
@@ -768,6 +807,292 @@ impl SecretsVault {
         }
         Ok(buf)
     }
+
+    fn custody_path(&self) -> PathBuf {
+        self.witness.log_path().with_file_name(CUSTODY_FILE)
+    }
+
+    /// Additional data for the sealed state: the seal policy and the Witness
+    /// record the state was sealed after.
+    fn custody_aad(&self, seq: u64, head: &str) -> Vec<u8> {
+        let p = &self.seal_policy;
+        format!(
+            "FOS-SEC05-CUSTODY-V1\0{}\0{}\0{}\0{seq}\0{head}",
+            p.expected_release_profile, p.min_rollback_floor, p.host_config_digest
+        )
+        .into_bytes()
+    }
+
+    /// Restore the sealed credential state on an authorized unlock (`fos-k378y`).
+    /// Refuses, leaving the vault locked, unless the state agrees with the
+    /// Witness: no state for recorded credentials is `missing`, a change
+    /// recorded after the seal is `stale`, another profile, release or
+    /// passphrase is `mismatched`, a damaged file is `partial`, and versions or
+    /// revocations that disagree with the Witness are `lost_history`. Credential
+    /// references and grants are never restored.
+    fn restore_custody(&mut self, passphrase: &str) -> Result<(), &'static str> {
+        if self.custody.is_some() {
+            return Ok(());
+        }
+        let records = self.witness.records();
+        let (expected, salt_digest) = witness_custody(records)?;
+        let raw = match fs::read(self.custody_path()) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if !expected.is_empty() || salt_digest.is_some() {
+                    return Err("missing");
+                }
+                self.custody = Some(CustodyKey::derive(passphrase, os_random()?, false));
+                return Ok(());
+            }
+            Err(_) => return Err("unreadable"),
+        };
+        let sealed = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|text| parse_json(text).ok())
+            .ok_or("partial")?;
+        let bytes = |name: &str| sealed.get(name).and_then(JsonValue::as_str).and_then(unhex);
+        let (Some(salt), Some(nonce), Some(mut buf), Some(tag)) = (
+            bytes("salt").and_then(|v| <[u8; 32]>::try_from(v).ok()),
+            bytes("nonce").and_then(|v| <[u8; aead::NONCE_LEN]>::try_from(v).ok()),
+            bytes("ciphertext"),
+            bytes("tag").and_then(|v| <[u8; aead::TAG_LEN]>::try_from(v).ok()),
+        ) else {
+            return Err("partial");
+        };
+        let seq = sealed
+            .get("witness_seq")
+            .and_then(JsonValue::as_u64)
+            .ok_or("partial")?;
+        let head = sealed
+            .get("witness_head")
+            .and_then(JsonValue::as_str)
+            .ok_or("partial")?;
+        if salt_digest.as_deref() != Some(blake3_hex(&salt).as_str())
+            || !records
+                .iter()
+                .any(|r| r.seq == seq && r.record_hash == head)
+        {
+            return Err("mismatched");
+        }
+        if records.iter().any(|r| r.seq > seq && custody_change(r)) {
+            return Err("stale");
+        }
+        let custody = CustodyKey::derive(passphrase, salt, true);
+        let aad = self.custody_aad(seq, head);
+        aead::open_in_place(&custody.key, &nonce, &[&aad], &mut buf, &tag)
+            .map_err(|_| "mismatched")?;
+        let restored = decode_custody(&buf);
+        buf.fill(0);
+        let restored = restored.ok_or("partial")?;
+        let agrees = restored.len() == expected.len()
+            && restored.values().all(|e| {
+                expected.get(&e.secret_id)
+                    == Some(&(e.version, e.all_historical_materials.len(), e.revoked))
+            });
+        if !agrees {
+            return Err("lost_history");
+        }
+        self.secrets = restored;
+        self.custody = Some(custody);
+        Ok(())
+    }
+
+    /// Seal the credential state after a change the Witness has recorded. The
+    /// profile's first seal first commits the salt's digest to the Witness.
+    fn seal_custody(&mut self, actor: &str) -> Result<(), SecretError> {
+        let fail = |why: &str| SecretError::Witness(format!("custody_seal_failed:{why}"));
+        let Some(&CustodyKey { salt, key, bound }) = self.custody.as_ref() else {
+            return Err(fail("no_custody_key"));
+        };
+        if !bound {
+            self.record_audit(actor, CUSTODY_BIND, &format!("salt:{}", blake3_hex(&salt)))?;
+            self.custody = Some(CustodyKey {
+                salt,
+                key,
+                bound: true,
+            });
+        }
+        let nonce: [u8; aead::NONCE_LEN] = os_random().map_err(fail)?;
+        let seq = self.witness.head_seq();
+        let head = self.witness.head_hash().to_string();
+        let aad = self.custody_aad(seq, &head);
+        let mut buf = encode_custody(&self.secrets).into_bytes();
+        let Ok(tag) = aead::seal_in_place(&key, &nonce, &[&aad], &mut buf) else {
+            buf.fill(0);
+            return Err(fail("aead"));
+        };
+        let sealed = JsonValue::obj(vec![
+            ("schema", JsonValue::Int(1)),
+            ("salt", JsonValue::str_val(hex_bytes(&salt))),
+            ("nonce", JsonValue::str_val(hex_bytes(&nonce))),
+            (
+                "witness_seq",
+                JsonValue::Int(i64::try_from(seq).map_err(|_| fail("seq"))?),
+            ),
+            ("witness_head", JsonValue::str_val(head)),
+            ("ciphertext", JsonValue::str_val(hex_bytes(&buf))),
+            ("tag", JsonValue::str_val(hex_bytes(&tag))),
+        ]);
+        write_durably(
+            &self.custody_path(),
+            sealed.to_canonical_string().as_bytes(),
+        )
+        .map_err(fail)
+    }
+}
+
+impl CustodyKey {
+    fn derive(passphrase: &str, salt: [u8; 32], bound: bool) -> Self {
+        let mut material = Vec::with_capacity(salt.len() + passphrase.len());
+        material.extend_from_slice(&salt);
+        material.extend_from_slice(passphrase.as_bytes());
+        let key = kdf::derive_key(CUSTODY_KDF_CONTEXT, &material);
+        material.fill(0);
+        Self { salt, key, bound }
+    }
+}
+
+/// Per secret, as the Witness records it: version, number of materials held,
+/// and whether it is revoked.
+type CustodyView = BTreeMap<String, (u64, usize, bool)>;
+
+/// The credential state the Witness records, and the custody salt's digest.
+fn witness_custody(
+    records: &[WitnessRecord],
+) -> Result<(CustodyView, Option<String>), &'static str> {
+    let mut view = CustodyView::new();
+    let mut salt = None;
+    for record in records {
+        let field = |name: &str| record.payload.get(name).and_then(JsonValue::as_str);
+        let (Some(method), Some(summary)) = (field("method"), field("summary")) else {
+            continue;
+        };
+        let change = match method {
+            "secret.add" => summary.strip_prefix("added:"),
+            "secret.rotate" => summary.strip_prefix("rotated:"),
+            "secret.revoke" => {
+                let id = summary
+                    .strip_prefix("revoked:")
+                    .ok_or("witness_unreadable")?;
+                view.get_mut(id).ok_or("witness_unreadable")?.2 = true;
+                continue;
+            }
+            CUSTODY_BIND if salt.is_none() => {
+                salt = summary.strip_prefix("salt:").map(str::to_string);
+                continue;
+            }
+            CUSTODY_BIND => return Err("rebound"),
+            _ => continue,
+        };
+        let (id, version) = change
+            .and_then(|rest| rest.rsplit_once(":v"))
+            .ok_or("witness_unreadable")?;
+        let version: u64 = version.parse().map_err(|_| "witness_unreadable")?;
+        let slot = view.entry(id.to_string()).or_insert((0, 0, false));
+        if Some(version) != slot.0.checked_add(1) {
+            return Err("witness_unreadable");
+        }
+        slot.0 = version;
+        slot.1 += 1;
+    }
+    Ok((view, salt))
+}
+
+fn custody_change(record: &WitnessRecord) -> bool {
+    matches!(
+        record.payload.get("method").and_then(JsonValue::as_str),
+        Some("secret.add" | "secret.rotate" | "secret.revoke")
+    )
+}
+
+fn encode_custody(secrets: &BTreeMap<String, SecretEntry>) -> String {
+    let entries = secrets
+        .values()
+        .map(|e| {
+            let history = e
+                .all_historical_materials
+                .iter()
+                .map(|m| JsonValue::str_val(hex_bytes(m.as_slice())))
+                .collect();
+            JsonValue::obj(vec![
+                ("id", JsonValue::str_val(e.secret_id.as_str())),
+                (
+                    "version",
+                    JsonValue::Int(i64::try_from(e.version).unwrap_or(i64::MAX)),
+                ),
+                ("revoked", JsonValue::Bool(e.revoked)),
+                ("history", JsonValue::Array(history)),
+            ])
+        })
+        .collect();
+    JsonValue::obj(vec![("secrets", JsonValue::Array(entries))]).to_canonical_string()
+}
+
+fn decode_custody(plain: &[u8]) -> Option<BTreeMap<String, SecretEntry>> {
+    let doc = parse_json(std::str::from_utf8(plain).ok()?).ok()?;
+    let mut out = BTreeMap::new();
+    for e in doc.get("secrets")?.as_array()? {
+        let secret_id = e.get("id")?.as_str()?.to_string();
+        let history = e
+            .get("history")?
+            .as_array()?
+            .iter()
+            .map(|h| h.as_str().and_then(unhex).map(SecretBytes::new))
+            .collect::<Option<Vec<_>>>()?;
+        let entry = SecretEntry {
+            secret_id: secret_id.clone(),
+            version: e.get("version")?.as_u64()?,
+            revoked: e.get("revoked")?.as_bool()?,
+            material: history.last()?.clone(),
+            all_historical_materials: history,
+        };
+        if out.insert(secret_id, entry).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn os_random<const N: usize>() -> Result<[u8; N], &'static str> {
+    let mut out = [0u8; N];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut out))
+        .map_err(|_| "no_randomness")?;
+    Ok(out)
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let nibble = |c: u8| (c as char).to_digit(16).and_then(|d| u8::try_from(d).ok());
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|&[hi, lo]| Some((nibble(hi)? << 4) | nibble(lo)?))
+        .collect()
+}
+
+/// Replace `path` so that a crash leaves either the old or the new sealed state.
+fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    let tmp = path.with_file_name(format!("{CUSTODY_FILE}.tmp"));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|_| "write")?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| "write")?;
+    fs::rename(&tmp, path).map_err(|_| "rename")?;
+    if let Some(dir) = path.parent() {
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| "sync_dir")?;
+    }
+    Ok(())
 }
 
 fn ct_eq_str(a: &str, b: &str) -> bool {

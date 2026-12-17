@@ -26,6 +26,23 @@ fn refine_e2e_harness_passes_controls() {
     {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let bin = env!("CARGO_BIN_EXE_fos-refine");
+        // Defaults apply only to omitted arguments. A typo must never run
+        // another profile, and an empty campaign cannot count as a pass.
+        for args in [
+            &["objects-v1", "0", "16384"][..],
+            &["objects-v1", "18446744073709551615", "4096"],
+            &["objects-v1", "invalid"],
+            &["objects-v1", "1", "invalid"],
+            &["objects-v1", "1", "8192"],
+            &["objects-v1", "1", "4096", "extra"],
+            &["hand-worked", "extra"],
+            &["funded-guests-grace", "extra"],
+        ] {
+            let bad = Command::new(bin).args(args).output().unwrap();
+            assert_eq!(bad.status.code(), Some(1), "{args:?}");
+            assert!(bad.stdout.is_empty(), "{args:?}");
+            assert!(String::from_utf8_lossy(&bad.stderr).contains("\"status\":\"failed\""));
+        }
         let output = Command::new("python3")
             .args(["-IB", "scripts/nuc_diff_evidence.py", "--bin", bin])
             .current_dir(&root)

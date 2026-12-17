@@ -2217,4 +2217,150 @@ authorized_crates = ["core", "fos-nucleus-cap-api"]
             PlacementReason::GraftPrivateKernelImport
         );
     }
+
+    #[test]
+    fn gov02_g1_reviewed_frame_modules_and_target_specific_init_program_ownership() {
+        use crate::placement::{
+            PlacementBoundaryManifest, PlacementReason, SourceFileUnit, TargetPlacementUnit,
+            check_workspace_placement,
+        };
+        use std::collections::BTreeSet;
+
+        let manifest = PlacementBoundaryManifest::canonical_g1();
+        let deps = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|s| (*s).to_owned()).collect()
+        };
+
+        // 1. Permitted Frame/Boot endpoints (`cold`, `acpi`, `smp`, `topology`) pass with zero findings.
+        let frame_units = vec![
+            TargetPlacementUnit {
+                package: "fos-boot".to_owned(),
+                target_kind: "lib".to_owned(),
+                target_name: "fos_boot".to_owned(),
+                embedding: "Native".to_owned(),
+                target_triple: "x86_64-unknown-uefi".to_owned(),
+                expanded: false,
+                declared_deps: deps(&["fos_frame_api", "fos_nucleus_region"]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/frame/fos-boot/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: "pub mod boot_info;\npub mod cold;\npub mod nucleus;\nuse fos_nucleus_region::gateway::GatewayDispatcher;\n".to_owned(),
+                }],
+            },
+            TargetPlacementUnit {
+                package: "fos-frame-api".to_owned(),
+                target_kind: "lib".to_owned(),
+                target_name: "fos_frame_api".to_owned(),
+                embedding: "Native".to_owned(),
+                target_triple: "x86_64-unknown-uefi".to_owned(),
+                expanded: false,
+                declared_deps: deps(&[]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/frame/fos-frame-api/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: "pub mod acpi;\npub mod mm;\npub mod smp;\npub mod time;\npub mod trap;\n".to_owned(),
+                }],
+            },
+            TargetPlacementUnit {
+                package: "fos-frame-x86_64".to_owned(),
+                target_kind: "lib".to_owned(),
+                target_name: "fos_frame_x86_64".to_owned(),
+                embedding: "Native".to_owned(),
+                target_triple: "x86_64-unknown-uefi".to_owned(),
+                expanded: false,
+                declared_deps: deps(&["fos_frame_api"]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/frame/fos-frame-x86_64/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: "pub mod acpi;\npub mod smp;\npub mod topology;\n".to_owned(),
+                }],
+            },
+            TargetPlacementUnit {
+                package: "fos-frame-aarch64".to_owned(),
+                target_kind: "lib".to_owned(),
+                target_name: "fos_frame_aarch64".to_owned(),
+                embedding: "Native".to_owned(),
+                target_triple: "aarch64-unknown-uefi".to_owned(),
+                expanded: false,
+                declared_deps: deps(&["fos_frame_api"]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/frame/fos-frame-aarch64/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: "pub mod smp;\npub mod topology;\n".to_owned(),
+                }],
+            },
+        ];
+        let clean_rep = check_workspace_placement(&manifest, &frame_units);
+        assert!(
+            clean_rep.passed(),
+            "reviewed Frame/Boot modules failed: {:?}",
+            clean_rep.findings
+        );
+
+        // 2. Both target-specific `fos-boot::init_program` modules remain REJECTED under canonical_g1()
+        //    with independently reviewed owner `init` (never silently exempted by architecture #[cfg]).
+        let init_prog_src = r#"
+            #[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
+            mod init_program { pub fn x86_blob() {} }
+            #[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
+            mod init_program { pub fn arm_blob() {} }
+        "#;
+        for triple in ["x86_64-unknown-uefi", "aarch64-unknown-uefi"] {
+            let boot_bin = TargetPlacementUnit {
+                package: "fos-boot".to_owned(),
+                target_kind: "bin".to_owned(),
+                target_name: "fos-boot".to_owned(),
+                embedding: "Native".to_owned(),
+                target_triple: triple.to_owned(),
+                expanded: false,
+                declared_deps: deps(&["fos_frame_api", "fos_nucleus_region"]),
+                files: vec![SourceFileUnit {
+                    rel_path: "crates/frame/fos-boot/src/main.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: init_prog_src.to_owned(),
+                }],
+            };
+            let rep = check_workspace_placement(&manifest, &[boot_bin]);
+            assert!(!rep.passed(), "init_program must fail on {triple}");
+            assert_eq!(rep.misplaced_service_modules, 0);
+            assert_eq!(rep.findings.len(), 2);
+            assert!(rep.findings.iter().all(|f| {
+                f.reason == PlacementReason::TargetOnlyHelperBypass
+                    && f.edge == "fos-boot::init_program"
+                    && f.owner == "init"
+            }));
+        }
+
+        // 3. TOML manifest parser supports `[[reviewed_target_module]]` and rejects contradictory entries.
+        let valid_toml = r#"
+[[kernel_package]]
+package = "fos-boot"
+authorized_modules = ["boot_info", "cold"]
+
+[[reviewed_target_module]]
+package = "fos-boot"
+module = "init_program"
+owner = "init"
+"#;
+        let parsed = PlacementBoundaryManifest::parse_toml(valid_toml).unwrap();
+        assert_eq!(
+            parsed
+                .reviewed_target_module_owners
+                .get(&("fos-boot".to_owned(), "init_program".to_owned()))
+                .map(String::as_str),
+            Some("init")
+        );
+
+        let contradictory_toml = r#"
+[[kernel_package]]
+package = "fos-boot"
+authorized_modules = ["init_program"]
+
+[[reviewed_target_module]]
+package = "fos-boot"
+module = "init_program"
+owner = "init"
+"#;
+        assert!(PlacementBoundaryManifest::parse_toml(contradictory_toml).is_err());
+    }
 }

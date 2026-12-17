@@ -34,7 +34,10 @@ fn run01_nested_substitutions_and_quoted_delimiters_match_posix() {
     "#;
     let ext = sh.eval_script(ext_script).expect("extensions should parse");
     assert_eq!(ext.stdout, "inner\nouter\n");
-    assert_eq!(ext.exit_code, 1, "pipefail must propagate left-stage failure");
+    assert_eq!(
+        ext.exit_code, 1,
+        "pipefail must propagate left-stage failure"
+    );
     assert!(ext.last_region_quiescent);
 
     // Negative controls: malformed quotes/substitutions fail closed
@@ -104,9 +107,7 @@ fn run01_nested_substitutions_and_quoted_delimiters_match_posix() {
     assert_eq!(scoped.stdout, "orig\n");
 
     // 8. `[` without closing `]` MUST fail closed with exit 2 (never silently succeed).
-    let missing_bracket = sh2
-        .eval_script("[ a = a")
-        .expect("missing bracket eval");
+    let missing_bracket = sh2.eval_script("[ a = a").expect("missing bracket eval");
     assert_eq!(missing_bracket.exit_code, 2);
 
     // 9. `for` with invalid identifier and overly nested `$(...)` fail closed cleanly.
@@ -212,7 +213,9 @@ fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
     let nerve_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nerve");
     let specs = load_nerve_dir(&nerve_dir).expect("nerve/ schemas must load");
     assert!(
-        specs.iter().any(|m| m.service == "Lease" && m.method == "acquire"),
+        specs
+            .iter()
+            .any(|m| m.service == "Lease" && m.method == "acquire"),
         "expected Lease.acquire in nerve/ schemas"
     );
 
@@ -254,7 +257,10 @@ fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
     let stored_glued = glued.commit_history(&[]);
     assert!(!stored_glued.contains("leak_one"));
     assert!(!stored_glued.contains("two"));
-    assert_eq!(stored_glued, "FOO=1;API_KEY=[REDACTED]&&TOKEN=[REDACTED] echo ok");
+    assert_eq!(
+        stored_glued,
+        "FOO=1;API_KEY=[REDACTED]&&TOKEN=[REDACTED] echo ok"
+    );
     let mut ordered = LineEditor::new("echo TOK_LONG_TAIL_99");
     let stored_ordered = ordered.commit_history(&["TOK", "TOK_LONG_TAIL_99"]);
     assert_eq!(stored_ordered, "echo [REDACTED]");
@@ -319,8 +325,8 @@ fn run01_interrupt_blocked_reader_drains_job_region_with_sigint_status() {
 
 #[test]
 fn fos_x1v6_python_e2e_harness_passes() {
-    let bin = std::env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-sh").to_string());
+    let bin =
+        std::env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-sh").to_string());
     let repo_root = std::env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -357,10 +363,7 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    let img_path = PathBuf::from(format!(
-        "/tmp/fos-sh-demo-{}.ext4",
-        std::process::id()
-    ));
+    let img_path = PathBuf::from(format!("/tmp/fos-sh-demo-{}.ext4", std::process::id()));
     let _ = std::fs::remove_file(&img_path);
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -373,7 +376,12 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
     // Boot #1: interactive REPL with --root-image --init-root --prompt
     // Exercises ALL SIX LINES of Reality Check §8 + confined zones + real ELF64 exec!
     let mut boot1 = Command::new(fos_sh_bin)
-        .args(["--root-image", img_path.to_str().unwrap(), "--init-root", "--prompt"])
+        .args([
+            "--root-image",
+            img_path.to_str().unwrap(),
+            "--init-root",
+            "--prompt",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -414,11 +422,26 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
         out1.status.success(),
         "boot1 REPL failed:\nstdout:\n{stdout1}\nstderr:\n{stderr1}"
     );
-    assert!(stdout1.contains("FrankenOS:/$ "), "missing REPL prompt: {stdout1}");
-    assert!(stdout1.contains("NAME=\"FrankenOS\""), "missing /etc/os-release: {stdout1}");
-    assert!(stdout1.contains("/home/agent\n"), "cd/pwd failed: {stdout1}");
-    assert!(stdout1.contains("hello\n"), "cat test.txt failed: {stdout1}");
-    assert!(stdout1.contains("fsck=valid"), "fos situation missing ext4 fsck=valid: {stdout1}");
+    assert!(
+        stdout1.contains("FrankenOS:/$ "),
+        "missing REPL prompt: {stdout1}"
+    );
+    assert!(
+        stdout1.contains("NAME=\"FrankenOS\""),
+        "missing /etc/os-release: {stdout1}"
+    );
+    assert!(
+        stdout1.contains("/home/agent\n"),
+        "cd/pwd failed: {stdout1}"
+    );
+    assert!(
+        stdout1.contains("hello\n"),
+        "cat test.txt failed: {stdout1}"
+    );
+    assert!(
+        stdout1.contains("fsck=valid"),
+        "fos situation missing ext4 fsck=valid: {stdout1}"
+    );
     assert!(
         stdout1.contains("restarted=example old_region=3 new_region=4 gen=2 retired_token=svc:example:r3:g1:live active_token=svc:example:r4:g2:live"),
         "fos service restart output mismatch: {stdout1}"
@@ -432,12 +455,30 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
         stdout1.contains("created=dev image=debian:stable root=/zones/dev rights=rw region=100 gen=1 token=zone:dev:r100:g1:live"),
         "fos zone create dev mismatch: {stdout1}"
     );
-    assert!(stdout1.contains("in_zone.txt\n"), "fos zone exec dev -- /bin/busybox ls failed: {stdout1}");
-    assert!(stdout1.contains("ZONE=\"dev\""), "zone /etc/os-release mismatch: {stdout1}");
-    assert!(stdout1.contains("ZONE_ESCAPE_REFUSED"), "zone escape must fail closed: {stdout1}\n{stderr1}");
-    assert!(stdout1.contains("ZONE_HOST_CTRL_REFUSED"), "zone host control plane must fail closed: {stdout1}\n{stderr1}");
-    assert!(stdout1.contains("RO_ZONE_WRITE_REFUSED"), "ro zone write must fail closed: {stdout1}\n{stderr1}");
-    assert!(stdout1.contains("zones_open=2/2"), "fos situation missing zones_open=2/2: {stdout1}");
+    assert!(
+        stdout1.contains("in_zone.txt\n"),
+        "fos zone exec dev -- /bin/busybox ls failed: {stdout1}"
+    );
+    assert!(
+        stdout1.contains("ZONE=\"dev\""),
+        "zone /etc/os-release mismatch: {stdout1}"
+    );
+    assert!(
+        stdout1.contains("ZONE_ESCAPE_REFUSED"),
+        "zone escape must fail closed: {stdout1}\n{stderr1}"
+    );
+    assert!(
+        stdout1.contains("ZONE_HOST_CTRL_REFUSED"),
+        "zone host control plane must fail closed: {stdout1}\n{stderr1}"
+    );
+    assert!(
+        stdout1.contains("RO_ZONE_WRITE_REFUSED"),
+        "ro zone write must fail closed: {stdout1}\n{stderr1}"
+    );
+    assert!(
+        stdout1.contains("zones_open=2/2"),
+        "fos situation missing zones_open=2/2: {stdout1}"
+    );
 
     // On Linux x86_64 hosts, also install and execute a REAL unmodified static x86_64 ELF64 binary
     // directly from `/zones/dev/bin/elf_cat` inside the persistent ext4 root image!
@@ -473,9 +514,18 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
             elf_out.status.success(),
             "real ELF64 exec inside zone failed:\nstdout:\n{elf_stdout}\nstderr:\n{elf_stderr}"
         );
-        assert!(elf_stdout.contains("NAME=\"FrankenOS Zone\""), "ELF cat output missing: {elf_stdout}");
-        assert!(elf_stdout.contains("ZONE=\"dev\""), "ELF cat did not read zone os-release: {elf_stdout}");
-        assert!(elf_stdout.contains("last_exec_mode=elf_binary"), "expected elf_binary exec mode: {elf_stdout}");
+        assert!(
+            elf_stdout.contains("NAME=\"FrankenOS Zone\""),
+            "ELF cat output missing: {elf_stdout}"
+        );
+        assert!(
+            elf_stdout.contains("ZONE=\"dev\""),
+            "ELF cat did not read zone os-release: {elf_stdout}"
+        );
+        assert!(
+            elf_stdout.contains("last_exec_mode=elf_binary"),
+            "expected elf_binary exec mode: {elf_stdout}"
+        );
     }
 
     // Boot #2 (simulated reboot — brand-new fos-sh process opening the SAME ext4 disk image!):
@@ -519,17 +569,50 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
         out2.status.success(),
         "boot2 REPL failed:\nstdout:\n{stdout2}\nstderr:\n{stderr2}"
     );
-    assert!(stdout2.contains("hello\n"), "test.txt did not survive reboot: {stdout2}");
-    assert!(stdout2.contains("FILE_SURVIVED_REBOOT"), "test -f failed: {stdout2}");
-    assert!(stdout2.contains("zone_hello\n"), "zone file did not survive reboot: {stdout2}");
-    assert!(stdout2.contains("ZONE_AUTH_LIVE"), "zone token must survive reboot: {stdout2}");
-    assert!(stdout2.contains("ZONE_AUTH_DEAD"), "destroyed zone token must be permanently revoked: {stdout2}");
-    assert!(stdout2.contains("CLOSED_ZONE_EXEC_REFUSED"), "destroyed zone must refuse exec: {stdout2}");
-    assert!(stdout2.contains("GEN1_STILL_DEAD"), "gen1 authority must stay dead across reboot: {stdout2}");
-    assert!(stdout2.contains("GEN2_LIVE"), "gen2 authority must survive reboot: {stdout2}");
-    assert!(stdout2.contains("GEN2_DEAD_AFTER_FAULT"), "gen2 authority must die on fault: {stdout2}");
-    assert!(stdout2.contains("GEN3_RECOVERED"), "gen3 recovery failed: {stdout2}");
-    assert!(stdout2.contains("ext4_fsck=valid"), "post-demo fos fsck failed: {stdout2}");
+    assert!(
+        stdout2.contains("hello\n"),
+        "test.txt did not survive reboot: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("FILE_SURVIVED_REBOOT"),
+        "test -f failed: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("zone_hello\n"),
+        "zone file did not survive reboot: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("ZONE_AUTH_LIVE"),
+        "zone token must survive reboot: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("ZONE_AUTH_DEAD"),
+        "destroyed zone token must be permanently revoked: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("CLOSED_ZONE_EXEC_REFUSED"),
+        "destroyed zone must refuse exec: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("GEN1_STILL_DEAD"),
+        "gen1 authority must stay dead across reboot: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("GEN2_LIVE"),
+        "gen2 authority must survive reboot: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("GEN2_DEAD_AFTER_FAULT"),
+        "gen2 authority must die on fault: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("GEN3_RECOVERED"),
+        "gen3 recovery failed: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("ext4_fsck=valid"),
+        "post-demo fos fsck failed: {stdout2}"
+    );
 
     // Verify real Linux `e2fsck -fn` accepts the ext4 image mutated by the interactive REPL!
     for e2fsck_path in ["/sbin/e2fsck", "/usr/sbin/e2fsck", "e2fsck"] {
@@ -547,6 +630,512 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
             break;
         }
     }
+
+    verify_ffsd_unix_socket_backend();
+}
+
+/// Exercise `ShellState::with_ffsd_root` (`FfsdClient` + `Ext4Backend::FfsdSocket`) against a
+/// real Unix-domain-socket `ffsd serve` protocol server across mount-gen 1 -> restart -> gen 2,
+/// proving file/service/zone persistence, `STALE_MOUNT_GEN` fencing, `ACTIVATION_CANCELLED`
+/// client isolation, and Linux `e2fsck -fn` cleanliness (`STO.05` + `RUN.01`).
+fn verify_ffsd_unix_socket_backend() {
+    use fos_sh::ext4_volume::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
+    use fos_sh::ffsd_client::{FfsdClient, decode_hex, encode_hex};
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir =
+        PathBuf::from("/tmp").join(format!("fos-sh-ffsd-unit-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let img = dir.join("root.ext4");
+    {
+        let mut vol =
+            Ext4Volume::create_file(&img, DEFAULT_VOLUME_BLOCKS, "FrankenOS").expect("create ext4");
+        vol.mkdir_p("/etc").expect("mkdir /etc");
+        vol.mkdir_p("/home/agent").expect("mkdir /home/agent");
+        vol.write_file("/etc/os-release", b"NAME=\"FrankenOS\"\nID=frankenos\n")
+            .expect("write os-release");
+    }
+
+    fn start_socket_server(
+        img: PathBuf,
+        sock: PathBuf,
+        mount_gen: u64,
+    ) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind ffsd test sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut vol = Ext4Volume::open_file(&img).expect("open ext4");
+            let mut durable_seq = 0u64;
+            let mut cancelled: BTreeSet<String> = BTreeSet::new();
+            let mut seen_ops: BTreeMap<String, (String, String)> = BTreeMap::new();
+            for conn in listener.incoming() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = conn else {
+                    break;
+                };
+                let Ok(clone) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(clone);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let Ok(req) = parse_json(line.trim()) else {
+                    continue;
+                };
+                let op = req.get("op").and_then(JsonVal::as_str).unwrap_or("");
+                let client_id = req.get("client_id").and_then(JsonVal::as_str).unwrap_or("");
+                let req_gen = req
+                    .get("mount_gen")
+                    .and_then(JsonVal::as_i64)
+                    .map(|g| g as u64);
+                let reply = if let Some(g) = req_gen
+                    && g != mount_gen
+                {
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("code", JsonVal::s("STALE_MOUNT_GEN")),
+                        ("message", JsonVal::s("stale mount generation")),
+                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                    ])
+                    .to_json_string()
+                } else if cancelled.contains(client_id) {
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("code", JsonVal::s("ACTIVATION_CANCELLED")),
+                        ("message", JsonVal::s("client activation cancelled")),
+                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                    ])
+                    .to_json_string()
+                } else {
+                    let op_id = req.get("op_id").and_then(JsonVal::as_str);
+                    let path = req.get("path").and_then(JsonVal::as_str).unwrap_or("/");
+                    let dst = req.get("dst").and_then(JsonVal::as_str).unwrap_or("");
+                    let parents = req
+                        .get("parents")
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false);
+                    let data_hex = req.get("data_hex").and_then(JsonVal::as_str).unwrap_or("");
+                    let fp = format!("{op}|{path}|{dst}|{parents}|{data_hex}");
+                    let mutating =
+                        matches!(op, "mkdir" | "write" | "append" | "rm" | "rmdir" | "mv");
+                    let dedup_key = op_id.map(|oid| format!("{client_id}:{oid}"));
+                    if mutating
+                        && let Some(ref dk) = dedup_key
+                        && let Some((saved_fp, cached)) = seen_ops.get(dk)
+                    {
+                        if saved_fp == &fp {
+                            cached.clone()
+                        } else {
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s("IDEMPOTENCY_CONFLICT")),
+                                ("message", JsonVal::s("conflicting op_id")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ])
+                            .to_json_string()
+                        }
+                    } else {
+                        let resp = match op {
+                            "ping" => JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("ping")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ("blocks", JsonVal::Int(i64::from(DEFAULT_VOLUME_BLOCKS))),
+                            ]),
+                            "mkdir" => {
+                                let res = if parents {
+                                    vol.mkdir_p(path)
+                                } else {
+                                    vol.mkdir(path)
+                                };
+                                match res {
+                                    Ok(ino) => {
+                                        durable_seq += 1;
+                                        JsonVal::obj(vec![
+                                            ("ok", JsonVal::Bool(true)),
+                                            ("op", JsonVal::s("mkdir")),
+                                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                            ("ino", JsonVal::Int(ino as i64)),
+                                        ])
+                                    }
+                                    Err(e) => JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(false)),
+                                        ("code", JsonVal::s("FS_ERROR")),
+                                        ("message", JsonVal::s(&e)),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ]),
+                                }
+                            }
+                            "write" | "append" => {
+                                let bytes = decode_hex(data_hex).unwrap_or_default();
+                                let res = if op == "append" {
+                                    vol.append_file(path, &bytes)
+                                } else {
+                                    vol.write_file(path, &bytes)
+                                };
+                                match res {
+                                    Ok(ino) => {
+                                        durable_seq += 1;
+                                        JsonVal::obj(vec![
+                                            ("ok", JsonVal::Bool(true)),
+                                            ("op", JsonVal::s(op)),
+                                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                            ("ino", JsonVal::Int(ino as i64)),
+                                            ("bytes", JsonVal::Int(bytes.len() as i64)),
+                                        ])
+                                    }
+                                    Err(e) => JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(false)),
+                                        ("code", JsonVal::s("FS_ERROR")),
+                                        ("message", JsonVal::s(&e)),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ]),
+                                }
+                            }
+                            "cat" => match vol.read_file(path) {
+                                Ok(bytes) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("cat")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("bytes", JsonVal::Int(bytes.len() as i64)),
+                                    ("data_hex", JsonVal::s(&encode_hex(&bytes))),
+                                ]),
+                                Err(e) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("code", JsonVal::s("FS_ERROR")),
+                                    ("message", JsonVal::s(&e)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ]),
+                            },
+                            "ls" => match vol.list_dir(path) {
+                                Ok(entries) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("ls")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    (
+                                        "entries",
+                                        JsonVal::Arr(
+                                            entries
+                                                .into_iter()
+                                                .map(|e| {
+                                                    JsonVal::obj(vec![
+                                                        ("ino", JsonVal::Int(e.ino as i64)),
+                                                        (
+                                                            "kind",
+                                                            JsonVal::s(match e.kind {
+                                                                EntryKind::Directory => "dir",
+                                                                EntryKind::File => "file",
+                                                            }),
+                                                        ),
+                                                        ("name", JsonVal::s(&e.name)),
+                                                    ])
+                                                })
+                                                .collect(),
+                                        ),
+                                    ),
+                                ]),
+                                Err(e) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("code", JsonVal::s("FS_ERROR")),
+                                    ("message", JsonVal::s(&e)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ]),
+                            },
+                            "stat" => match vol.stat(path) {
+                                Ok(st) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("stat")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("ino", JsonVal::Int(st.ino as i64)),
+                                    (
+                                        "kind",
+                                        JsonVal::s(match st.kind {
+                                            EntryKind::Directory => "dir",
+                                            EntryKind::File => "file",
+                                        }),
+                                    ),
+                                    ("mode", JsonVal::Int(i64::from(st.mode))),
+                                    ("size", JsonVal::Int(st.size as i64)),
+                                    ("links", JsonVal::Int(i64::from(st.links))),
+                                    ("blocks_512", JsonVal::Int(st.blocks_512 as i64)),
+                                    ("extents", JsonVal::Int(i64::from(st.extent_count))),
+                                ]),
+                                Err(e) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("code", JsonVal::s("FS_ERROR")),
+                                    ("message", JsonVal::s(&e)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ]),
+                            },
+                            "rm" => match vol.unlink(path) {
+                                Ok(()) => {
+                                    durable_seq += 1;
+                                    JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(true)),
+                                        ("op", JsonVal::s("rm")),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ])
+                                }
+                                Err(e) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("code", JsonVal::s("FS_ERROR")),
+                                    ("message", JsonVal::s(&e)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ]),
+                            },
+                            "rmdir" => match vol.rmdir(path) {
+                                Ok(()) => {
+                                    durable_seq += 1;
+                                    JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(true)),
+                                        ("op", JsonVal::s("rmdir")),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ])
+                                }
+                                Err(e) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("code", JsonVal::s("FS_ERROR")),
+                                    ("message", JsonVal::s(&e)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ]),
+                            },
+                            "mv" => match vol.rename(path, dst) {
+                                Ok(()) => {
+                                    durable_seq += 1;
+                                    JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(true)),
+                                        ("op", JsonVal::s("mv")),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ])
+                                }
+                                Err(e) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("code", JsonVal::s("FS_ERROR")),
+                                    ("message", JsonVal::s(&e)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ]),
+                            },
+                            "check" => match vol.fsck_validate() {
+                                Ok(rep) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("check")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("valid", JsonVal::Bool(rep.valid)),
+                                    ("label", JsonVal::s(&rep.volume_name)),
+                                    ("blocks", JsonVal::Int(rep.block_count as i64)),
+                                    ("inodes", JsonVal::Int(rep.inode_count as i64)),
+                                    ("free_blocks", JsonVal::Int(rep.free_blocks as i64)),
+                                    ("free_inodes", JsonVal::Int(rep.free_inodes as i64)),
+                                    ("used_dirs", JsonVal::Int(i64::from(rep.used_dirs))),
+                                    ("files", JsonVal::Int(rep.reachable_files as i64)),
+                                    ("dirs", JsonVal::Int(rep.reachable_dirs as i64)),
+                                ]),
+                                Err(e) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("code", JsonVal::s("FS_ERROR")),
+                                    ("message", JsonVal::s(&e)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ]),
+                            },
+                            "fsync" => match vol.fsck_validate() {
+                                Ok(rep) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("fsync")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("valid", JsonVal::Bool(rep.valid)),
+                                    ("free_blocks", JsonVal::Int(rep.free_blocks as i64)),
+                                    ("free_inodes", JsonVal::Int(rep.free_inodes as i64)),
+                                    ("files", JsonVal::Int(rep.reachable_files as i64)),
+                                    ("dirs", JsonVal::Int(rep.reachable_dirs as i64)),
+                                ]),
+                                Err(e) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("code", JsonVal::s("FS_ERROR")),
+                                    ("message", JsonVal::s(&e)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ]),
+                            },
+                            "cancel_client" => {
+                                let tgt = req
+                                    .get("target_client")
+                                    .and_then(JsonVal::as_str)
+                                    .unwrap_or(client_id);
+                                cancelled.insert(tgt.to_string());
+                                JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("cancel_client")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("cancelled_client", JsonVal::s(tgt)),
+                                ])
+                            }
+                            "shutdown" => {
+                                stop_bg.store(true, Ordering::Relaxed);
+                                JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("shutdown")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ])
+                            }
+                            _ => JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s("UNKNOWN_OP")),
+                                ("message", JsonVal::s("unknown op")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ]),
+                        };
+                        let encoded = resp.to_json_string();
+                        if mutating
+                            && resp.get("ok").and_then(JsonVal::as_bool) == Some(true)
+                            && let Some(dk) = dedup_key
+                        {
+                            seen_ops.insert(dk, (fp, encoded.clone()));
+                        }
+                        encoded
+                    }
+                };
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.write_all(b"\n");
+                let _ = stream.flush();
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            let _ = std::fs::remove_file(&sock);
+        });
+        (stop, handle)
+    }
+
+    // Gen 1 session
+    let sock1 = dir.join("g1.sock");
+    let (_, h1) = start_socket_server(img.clone(), sock1.clone(), 1);
+    let mut sh1 = ShellState::with_ffsd_root(sock1.clone(), "agent-a".into(), Some(1))
+        .expect("connect gen 1");
+    let r = sh1
+        .eval_script("cat /etc/os-release && echo hello > /home/agent/test.txt && echo world >> /home/agent/test.txt && mkdir -p /home/agent/d && cp /home/agent/test.txt /home/agent/d/c && mv /home/agent/d/c /home/agent/d/m && ls -l /home/agent/d && find /home/agent -type f | sort && rm /home/agent/d/m && rmdir /home/agent/d && fos situation && fos fsck && fos sync && fos service restart example && fos zone create dev --image debian:stable && fos zone exec dev -- cat /etc/os-release")
+        .expect("eval gen 1");
+    assert_eq!(r.exit_code, 0, "gen-1 script stderr: {}", r.stderr);
+    assert!(r.stdout.contains("NAME=\"FrankenOS\""));
+    assert!(r.stdout.contains("root_fs=ffsd(unix:"));
+    assert!(
+        r.stdout
+            .contains("ext4_fsck=valid backend=ffsd mount_gen=1")
+    );
+    assert!(r.stdout.contains("ext4_sync=ok backend=ffsd mount_gen=1"));
+    assert!(r.stdout.contains("ZONE=\"dev\""));
+
+    // Escape refusal inside confined zone over ffsd
+    let esc = sh1
+        .eval_script("fos zone exec dev -- cat /../../etc/os-release")
+        .expect("escape test");
+    assert_ne!(esc.exit_code, 0);
+    assert!(esc.stderr.contains("PERMISSION_DENIED"));
+
+    // Activation cancellation isolates agent-a without disrupting agent-b
+    let mut sh_b = ShellState::with_ffsd_root(sock1.clone(), "agent-b".into(), Some(1))
+        .expect("connect agent-b");
+    sh_b.ffsd_client()
+        .expect("client")
+        .cancel_client("agent-a")
+        .expect("cancel agent-a");
+    let blocked = sh1
+        .eval_script("echo bad > /home/agent/blocked.txt")
+        .expect("blocked eval");
+    assert_ne!(blocked.exit_code, 0);
+    assert!(blocked.stderr.contains("ACTIVATION_CANCELLED"));
+    let peer_ok = sh_b
+        .eval_script("echo ok > /home/agent/peer.txt")
+        .expect("peer write");
+    assert_eq!(peer_ok.exit_code, 0);
+
+    sh_b.ffsd_client()
+        .expect("client")
+        .shutdown()
+        .expect("stop g1");
+    h1.join().expect("join g1");
+
+    // Gen 2 restart: stale mount_gen=1 refused; fresh gen=2 preserves files, services, and zones!
+    let sock2 = dir.join("g2.sock");
+    let (_, h2) = start_socket_server(img.clone(), sock2.clone(), 2);
+    let stale_err = ShellState::with_ffsd_root(sock2.clone(), "stale".into(), Some(1))
+        .expect_err("stale mount_gen=1 must fail closed");
+    assert!(stale_err.contains("STALE_MOUNT_GEN"));
+
+    let mut sh2 = ShellState::with_ffsd_root(sock2.clone(), "agent-reboot".into(), Some(2))
+        .expect("connect gen 2");
+    let post = sh2
+        .eval_script("cat /home/agent/test.txt && cat /home/agent/peer.txt && ! [ -e /home/agent/blocked.txt ] && fos zone exec dev -- cat /etc/os-release && fos fsck")
+        .expect("post reboot");
+    assert_eq!(post.exit_code, 0, "post-reboot stderr: {}", post.stderr);
+    assert!(post.stdout.contains("hello\nworld\nok\n"));
+    assert!(post.stdout.contains("ZONE=\"dev\""));
+    assert!(post.stdout.contains("mount_gen=2"));
+
+    FfsdClient::connect(sock2, "stop".into(), Some(2))
+        .expect("connect stop")
+        .0
+        .shutdown()
+        .expect("shutdown g2");
+    h2.join().expect("join g2");
+
+    for e2fsck_path in ["/sbin/e2fsck", "/usr/sbin/e2fsck", "e2fsck"] {
+        if let Ok(check) = std::process::Command::new(e2fsck_path)
+            .arg("-fn")
+            .arg(&img)
+            .output()
+        {
+            assert!(
+                check.status.success(),
+                "{e2fsck_path} -fn rejected ffsd-socket ext4 image:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&check.stdout),
+                String::from_utf8_lossy(&check.stderr)
+            );
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -604,7 +1193,16 @@ fn build_minimal_x86_64_cat_elf() -> Vec<u8> {
         img[o + 48..o + 56].copy_from_slice(&al.to_le_bytes());
     };
     ph(0, 1, 4, 0x0000, 0x40_0000, 0x1000, 0x1000, 0x1000);
-    ph(1, 1, 5, 0x1000, 0x40_1000, code.len() as u64, code.len() as u64, 0x1000);
+    ph(
+        1,
+        1,
+        5,
+        0x1000,
+        0x40_1000,
+        code.len() as u64,
+        code.len() as u64,
+        0x1000,
+    );
     ph(2, 1, 6, 0x2000, 0x40_2000, 1, 0x1000, 0x1000);
     ph(3, 0x6474_E551, 6, 0, 0, 0, 0, 16);
     img[0x1000..0x1000 + code.len()].copy_from_slice(code);

@@ -43,7 +43,7 @@ pub fn run_hst02_integrated(
     let jail = ProfileJail::open(profile_root)?;
     let server = HostedServer::start(jail.clone())?;
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
-    let mut mcp = McpUnixClient::new(server.mcp_socket().to_path_buf());
+    let mut mcp = McpUnixClient::new(&server);
 
     let mut steps: Vec<JsonValue> = Vec::new();
     let mut step_idx: i64 = 0;

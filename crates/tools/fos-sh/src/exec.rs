@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::ext4_volume::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
+use crate::ffsd_client::{Ext4Backend, FfsdClient};
 use crate::job_region::{JobBudget, JobRegion, ReversibilityClass, SIGINT_EXIT_CODE, StageSpec};
 use crate::parser::{AndOrOp, Command, RedirectKind, Word, WordPart, parse_script};
 use crate::plane_client::{JsonVal, PlaneClient, PlaneError, PlaneReply};
@@ -266,6 +267,7 @@ pub struct ShellState {
     pub job_regions_closed: usize,
     pub last_region_quiescent: bool,
     ext4_root_path: Option<PathBuf>,
+    ffsd_client: Option<FfsdClient>,
     cwd: String,
     zone_jail_root: Option<String>,
     zone_host_root: Option<PathBuf>,
@@ -301,6 +303,7 @@ impl ShellState {
             job_regions_closed: 0,
             last_region_quiescent: true,
             ext4_root_path: None,
+            ffsd_client: None,
             cwd: "/".to_string(),
             zone_jail_root: None,
             zone_host_root: None,
@@ -363,9 +366,56 @@ impl ShellState {
             self.zones = decoded;
         }
         self.ext4_root_path = Some(path);
+        self.ffsd_client = None;
         self.cwd = "/".to_string();
         self.set_var("PWD", "/".to_string());
         Ok(())
+    }
+
+    /// Connect this shell session to a live process-isolated `ffsd serve` ext4 daemon over
+    /// a Unix domain socket (`STO.05` + `RUN.01`, plan §18.6). Pins `mount_gen` for the session.
+    pub fn with_ffsd_root(
+        sock_path: PathBuf,
+        client_id: String,
+        expected_mount_gen: Option<u64>,
+    ) -> Result<Self, String> {
+        let mut sh = Self::new();
+        sh.mount_ffsd_root(sock_path, client_id, expected_mount_gen)?;
+        Ok(sh)
+    }
+
+    pub fn mount_ffsd_root(
+        &mut self,
+        sock_path: PathBuf,
+        client_id: String,
+        expected_mount_gen: Option<u64>,
+    ) -> Result<(), String> {
+        let (client, _) = FfsdClient::connect(sock_path, client_id, expected_mount_gen)?;
+        if let Ok(raw) = client.read_file(SERVICES_STATE_PATH)
+            && let Ok(text) = std::str::from_utf8(&raw)
+            && let Ok(decoded) = ServiceSupervisionState::decode(text)
+        {
+            self.services = decoded;
+        }
+        if let Ok(raw) = client.read_file(ZONES_STATE_PATH)
+            && let Ok(text) = std::str::from_utf8(&raw)
+            && let Ok(decoded) = ZoneRegistryState::decode(text)
+        {
+            self.zones = decoded;
+        }
+        self.ffsd_client = Some(client);
+        self.ext4_root_path = None;
+        self.cwd = "/".to_string();
+        self.set_var("PWD", "/".to_string());
+        Ok(())
+    }
+
+    pub fn ffsd_client(&self) -> Option<&FfsdClient> {
+        self.ffsd_client.as_ref()
+    }
+
+    pub fn has_ext4_root(&self) -> bool {
+        self.ffsd_client.is_some() || self.ext4_root_path.is_some()
     }
 
     pub fn ext4_root_path(&self) -> Option<&Path> {
@@ -461,19 +511,24 @@ impl ShellState {
         Ok(joined)
     }
 
-    fn open_ext4(&self) -> Result<Ext4Volume, String> {
+    fn open_ext4(&self) -> Result<Ext4Backend, String> {
+        if let Some(client) = &self.ffsd_client {
+            return Ok(Ext4Backend::FfsdSocket(client.clone()));
+        }
         let path = self
             .ext4_root_path
             .as_deref()
             .ok_or_else(|| "no ext4 root mounted".to_string())?;
-        Ext4Volume::open_file(path).map_err(|e| e.to_string())
+        Ext4Volume::open_file(path)
+            .map(Ext4Backend::ImageFile)
+            .map_err(|e| e.to_string())
     }
 
     fn fs_read_bytes(&self, target: &str) -> Result<Vec<u8>, String> {
-        if self.ext4_root_path.is_some() {
+        if self.has_ext4_root() {
             let p = self.resolve_ext4_path_checked(target)?;
             let vol = self.open_ext4()?;
-            vol.read_file(&p).map_err(|e| e.to_string())
+            vol.read_file(&p)
         } else if self.zone_host_root.is_some() {
             let p = self.resolve_host_zone_path(target)?;
             fs::read(&p).map_err(|e| e.to_string())
@@ -489,10 +544,10 @@ impl ShellState {
 
     fn fs_write_bytes(&self, target: &str, data: &[u8]) -> Result<(), String> {
         self.check_zone_writable()?;
-        if self.ext4_root_path.is_some() {
+        if self.has_ext4_root() {
             let p = self.resolve_ext4_path_checked(target)?;
             let mut vol = self.open_ext4()?;
-            vol.write_file(&p, data).map_err(|e| e.to_string())?;
+            vol.write_file(&p, data)?;
             Ok(())
         } else if self.zone_host_root.is_some() {
             let p = self.resolve_host_zone_path(target)?;
@@ -504,10 +559,10 @@ impl ShellState {
 
     fn fs_append_bytes(&self, target: &str, data: &[u8]) -> Result<(), String> {
         self.check_zone_writable()?;
-        if self.ext4_root_path.is_some() {
+        if self.has_ext4_root() {
             let p = self.resolve_ext4_path_checked(target)?;
             let mut vol = self.open_ext4()?;
-            vol.append_file(&p, data).map_err(|e| e.to_string())?;
+            vol.append_file(&p, data)?;
             Ok(())
         } else if self.zone_host_root.is_some() {
             let p = self.resolve_host_zone_path(target)?;
@@ -528,7 +583,7 @@ impl ShellState {
     }
 
     fn reload_services_if_mounted(&mut self) {
-        if self.ext4_root_path.is_some()
+        if self.has_ext4_root()
             && let Ok(vol) = self.open_ext4()
         {
             if let Ok(raw) = vol.read_file(SERVICES_STATE_PATH)
@@ -547,21 +602,19 @@ impl ShellState {
     }
 
     fn persist_services_if_mounted(&self) -> Result<(), String> {
-        if self.ext4_root_path.is_some() {
+        if self.has_ext4_root() {
             let mut vol = self.open_ext4()?;
-            vol.mkdir_p("/var/lib/fos").map_err(|e| e.to_string())?;
-            vol.write_file(SERVICES_STATE_PATH, self.services.encode().as_bytes())
-                .map_err(|e| e.to_string())?;
+            vol.mkdir_p("/var/lib/fos")?;
+            vol.write_file(SERVICES_STATE_PATH, self.services.encode().as_bytes())?;
         }
         Ok(())
     }
 
     fn persist_zones_if_mounted(&self) -> Result<(), String> {
-        if self.ext4_root_path.is_some() {
+        if self.has_ext4_root() {
             let mut vol = self.open_ext4()?;
-            vol.mkdir_p("/var/lib/fos").map_err(|e| e.to_string())?;
-            vol.write_file(ZONES_STATE_PATH, self.zones.encode().as_bytes())
-                .map_err(|e| e.to_string())?;
+            vol.mkdir_p("/var/lib/fos")?;
+            vol.write_file(ZONES_STATE_PATH, self.zones.encode().as_bytes())?;
         }
         Ok(())
     }
@@ -1003,7 +1056,7 @@ impl ShellState {
                 if self.eval_cond_expr(slice) { 0 } else { 1 }
             }
             "pwd" => {
-                if self.ext4_root_path.is_some() {
+                if self.has_ext4_root() {
                     stdout.push_str(&self.cwd);
                     stdout.push('\n');
                     0
@@ -1208,7 +1261,7 @@ impl ShellState {
             [op, a] if op == "-n" => !a.is_empty(),
             [op, a] if op == "-z" => a.is_empty(),
             [op, p] if matches!(op.as_str(), "-e" | "-f" | "-d" | "-s") => {
-                if self.ext4_root_path.is_some() {
+                if self.has_ext4_root() {
                     let Ok(resolved) = self.resolve_ext4_path_checked(p) else {
                         return false;
                     };
@@ -1258,7 +1311,7 @@ impl ShellState {
             let h = self.get_var("HOME");
             if h.is_empty() { "/".to_string() } else { h }
         });
-        if self.ext4_root_path.is_some() {
+        if self.has_ext4_root() {
             let (logical, resolved) = match self.resolve_logical_and_physical(&target) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -1331,7 +1384,7 @@ impl ShellState {
             targets
         };
         for p in paths {
-            if self.ext4_root_path.is_some() {
+            if self.has_ext4_root() {
                 let resolved = match self.resolve_ext4_path_checked(p) {
                     Ok(r) => r,
                     Err(e) => {
@@ -1458,7 +1511,7 @@ impl ShellState {
         }
         for d in dirs {
             let res = self.check_zone_writable().and_then(|()| {
-                if self.ext4_root_path.is_some() {
+                if self.has_ext4_root() {
                     let resolved = self.resolve_ext4_path_checked(d)?;
                     self.open_ext4().and_then(|mut vol| {
                         let r = if parents {
@@ -1466,7 +1519,7 @@ impl ShellState {
                         } else {
                             vol.mkdir(&resolved)
                         };
-                        r.map(|_| ()).map_err(|e| e.to_string())
+                        r.map(|_| ())
                     })
                 } else if self.zone_host_root.is_some() {
                     let hp = self.resolve_host_zone_path(d)?;
@@ -1505,10 +1558,9 @@ impl ShellState {
         }
         for f in files {
             let res = self.check_zone_writable().and_then(|()| {
-                if self.ext4_root_path.is_some() {
+                if self.has_ext4_root() {
                     let resolved = self.resolve_ext4_path_checked(f)?;
-                    self.open_ext4()
-                        .and_then(|mut vol| vol.unlink(&resolved).map_err(|e| e.to_string()))
+                    self.open_ext4().and_then(|mut vol| vol.unlink(&resolved))
                 } else if self.zone_host_root.is_some() {
                     let hp = self.resolve_host_zone_path(f)?;
                     fs::remove_file(&hp).map_err(|e| e.to_string())
@@ -1533,10 +1585,9 @@ impl ShellState {
         }
         for d in args {
             let res = self.check_zone_writable().and_then(|()| {
-                if self.ext4_root_path.is_some() {
+                if self.has_ext4_root() {
                     let resolved = self.resolve_ext4_path_checked(d)?;
-                    self.open_ext4()
-                        .and_then(|mut vol| vol.rmdir(&resolved).map_err(|e| e.to_string()))
+                    self.open_ext4().and_then(|mut vol| vol.rmdir(&resolved))
                 } else if self.zone_host_root.is_some() {
                     let hp = self.resolve_host_zone_path(d)?;
                     fs::remove_dir(&hp).map_err(|e| e.to_string())
@@ -1581,7 +1632,7 @@ impl ShellState {
             }
         };
         let mut dst = args[1].clone();
-        if self.ext4_root_path.is_some() {
+        if self.has_ext4_root() {
             let (src_log, _) = match self.resolve_logical_and_physical(&args[0]) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -1626,7 +1677,7 @@ impl ShellState {
             return 1;
         }
         let res = self.check_zone_writable().and_then(|()| {
-            if self.ext4_root_path.is_some() {
+            if self.has_ext4_root() {
                 let src = self.resolve_ext4_path_checked(&args[0])?;
                 let mut dst = self.resolve_ext4_path_checked(&args[1])?;
                 self.open_ext4().and_then(|mut vol| {
@@ -1719,7 +1770,7 @@ impl ShellState {
             return 1;
         }
         for p in args {
-            if self.ext4_root_path.is_some() {
+            if self.has_ext4_root() {
                 let (logical, resolved) = match self.resolve_logical_and_physical(p) {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -1783,7 +1834,7 @@ impl ShellState {
         self.reload_services_if_mounted();
         let Some((sub, rest)) = args.split_first() else {
             stderr.push_str(
-                "usage: fos <situation|doctor|confinement|config|fsck|service|zone|image|approval|secret|atlas|budget|lease|edit|edit-status|undo|swarm|fork|fork-edit|compare|promote|discard> ...\n",
+                "usage: fos <situation|doctor|confinement|config|fsck|sync|service|zone|image|approval|secret|atlas|budget|lease|edit|edit-status|undo|swarm|fork|fork-edit|compare|promote|discard> ...\n",
             );
             return 2;
         };
@@ -1818,7 +1869,30 @@ impl ShellState {
                     .count();
                 let zones_total = self.zones.zones.len();
                 stdout.push_str("embedding=Hosted\n");
-                if let Some(p) = self.ext4_root_path.as_deref() {
+                if let Some(client) = &self.ffsd_client {
+                    match client.fsck_validate() {
+                        Ok((rep, durable_seq)) => stdout.push_str(&format!(
+                            "root_fs=ffsd(unix:{},gen={},client={}) fsck=valid label={} durable_seq={} free_blocks={}/{} free_inodes={}/{} files={} dirs={}\n",
+                            client.sock_path().display(),
+                            client.mount_gen(),
+                            client.client_id(),
+                            rep.volume_name,
+                            durable_seq,
+                            rep.free_blocks,
+                            rep.block_count,
+                            rep.free_inodes,
+                            rep.inode_count,
+                            rep.reachable_files,
+                            rep.reachable_dirs
+                        )),
+                        Err(e) => stdout.push_str(&format!(
+                            "root_fs=ffsd(unix:{},gen={},client={}) fsck=ERROR({e})\n",
+                            client.sock_path().display(),
+                            client.mount_gen(),
+                            client.client_id()
+                        )),
+                    }
+                } else if let Some(p) = self.ext4_root_path.as_deref() {
                     match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
                         Ok(rep) => stdout.push_str(&format!(
                             "root_fs=ext4({}) fsck=valid label={} free_blocks={}/{} free_inodes={}/{} files={} dirs={}\n",
@@ -1903,28 +1977,95 @@ impl ShellState {
                 }
             }
             "fsck" => {
-                let Some(p) = self.ext4_root_path.as_deref() else {
-                    stderr.push_str("fos fsck: no --root-image ext4 mounted\n");
-                    return 1;
-                };
-                match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
-                    Ok(rep) => {
-                        stdout.push_str(&format!(
-                            "ext4_fsck=valid label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
-                            rep.volume_name,
-                            rep.block_count,
-                            rep.free_blocks,
-                            rep.inode_count,
-                            rep.free_inodes,
-                            rep.reachable_files,
-                            rep.reachable_dirs
-                        ));
-                        0
+                if let Some(client) = &self.ffsd_client {
+                    match client.fsck_validate() {
+                        Ok((rep, durable_seq)) => {
+                            stdout.push_str(&format!(
+                                "ext4_fsck=valid backend=ffsd mount_gen={} durable_seq={} label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
+                                client.mount_gen(),
+                                durable_seq,
+                                rep.volume_name,
+                                rep.block_count,
+                                rep.free_blocks,
+                                rep.inode_count,
+                                rep.free_inodes,
+                                rep.reachable_files,
+                                rep.reachable_dirs
+                            ));
+                            0
+                        }
+                        Err(e) => {
+                            stderr.push_str(&format!("fos fsck: failed: {e}\n"));
+                            1
+                        }
                     }
-                    Err(e) => {
-                        stderr.push_str(&format!("fos fsck: failed: {e}\n"));
-                        1
+                } else if let Some(p) = self.ext4_root_path.as_deref() {
+                    match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
+                        Ok(rep) => {
+                            stdout.push_str(&format!(
+                                "ext4_fsck=valid label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
+                                rep.volume_name,
+                                rep.block_count,
+                                rep.free_blocks,
+                                rep.inode_count,
+                                rep.free_inodes,
+                                rep.reachable_files,
+                                rep.reachable_dirs
+                            ));
+                            0
+                        }
+                        Err(e) => {
+                            stderr.push_str(&format!("fos fsck: failed: {e}\n"));
+                            1
+                        }
                     }
+                } else {
+                    stderr.push_str("fos fsck: no --root-image or --ffsd-sock ext4 mounted\n");
+                    1
+                }
+            }
+            "sync" => {
+                if let Some(client) = &self.ffsd_client {
+                    match client.sync() {
+                        Ok(info) => {
+                            stdout.push_str(&format!(
+                                "ext4_sync=ok backend=ffsd mount_gen={} durable_seq={} valid={} free_blocks={} free_inodes={} files={} dirs={}\n",
+                                info.mount_gen,
+                                info.durable_seq,
+                                info.valid,
+                                info.free_blocks,
+                                info.free_inodes,
+                                info.files,
+                                info.dirs
+                            ));
+                            0
+                        }
+                        Err(e) => {
+                            stderr.push_str(&format!("fos sync: failed: {e}\n"));
+                            1
+                        }
+                    }
+                } else if let Some(p) = self.ext4_root_path.as_deref() {
+                    match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
+                        Ok(rep) => {
+                            stdout.push_str(&format!(
+                                "ext4_sync=ok backend=image valid={} free_blocks={} free_inodes={} files={} dirs={}\n",
+                                rep.valid,
+                                rep.free_blocks,
+                                rep.free_inodes,
+                                rep.reachable_files,
+                                rep.reachable_dirs
+                            ));
+                            0
+                        }
+                        Err(e) => {
+                            stderr.push_str(&format!("fos sync: failed: {e}\n"));
+                            1
+                        }
+                    }
+                } else {
+                    stderr.push_str("fos sync: no --root-image or --ffsd-sock ext4 mounted\n");
+                    1
                 }
             }
             "service" => {
@@ -2128,8 +2269,10 @@ impl ShellState {
             "zone" => self.builtin_fos_zone(rest, stdout, stderr),
             "doctor" | "confinement" | "config" | "audit" | "crash" | "graph" | "identity"
             | "anchor" | "exposure" | "capsule" | "approval" | "secret" | "image" | "atlas"
-            | "budget" | "lease" | "edit" | "edit-status" | "undo" | "swarm" | "fork" | "fork-edit" | "compare"
-            | "promote" | "discard" => self.builtin_fos_plane(sub.as_str(), rest, stdout, stderr),
+            | "budget" | "lease" | "edit" | "edit-status" | "undo" | "swarm" | "fork"
+            | "fork-edit" | "compare" | "promote" | "discard" => {
+                self.builtin_fos_plane(sub.as_str(), rest, stdout, stderr)
+            }
             other => {
                 stderr.push_str(&format!("fos: unknown subcommand `{other}`\n"));
                 2
@@ -2523,13 +2666,18 @@ impl ShellState {
         stdout: &mut String,
         stderr: &mut String,
     ) -> Result<PlaneReply, i32> {
-        let Some(client) = self.plane_client.as_mut() else {
-            stderr.push_str(
-                "PLANE_UNAVAILABLE: connect via `fos-sh --nerve-sock <path>` or FOS_NERVE_SOCK\n",
-            );
-            return Err(1);
+        let swarm = matches!(method, "workspace.swarm.run" | "workspace.swarm.status");
+        let reply = match self.plane_client.as_mut() {
+            Some(client) => client.call(principal, method, args),
+            None if swarm => Err(PlaneError::BeforeDispatch("no hosted connection".into())),
+            None => {
+                stderr.push_str(
+                    "PLANE_UNAVAILABLE: connect via `fos-sh --nerve-sock <path>` or FOS_NERVE_SOCK\n",
+                );
+                return Err(1);
+            }
         };
-        match client.call(principal, method, args) {
+        match reply {
             Ok(rep) => {
                 if emit_raw_json {
                     stdout.push_str(&rep.raw_envelope);
@@ -2551,30 +2699,65 @@ impl ShellState {
                 Err(match (method, code.as_str()) {
                     ("workspace.edit", "IDEMPOTENCY_CONFLICT") => 4,
                     ("workspace.edit" | "workspace.edit.status", "OUTCOME_UNKNOWN") => 11,
+                    (_, "OUTCOME_UNKNOWN") if swarm => 11,
+                    (_, "INVALID_ARGUMENT" | "INVALID_INPUT") if swarm => 2,
+                    (_, "IDEMPOTENCY_CONFLICT" | "LEASE_CONFLICT") if swarm => 4,
+                    (_, "BUDGET_EXCEEDED") if swarm => 6,
+                    (_, "WORKSPACE_BUSY" | "CUSTODY_UNAVAILABLE" | "WORKSPACE_NOT_BOUND")
+                        if swarm =>
+                    {
+                        7
+                    }
+                    (_, "WITNESS_CHAIN_TAMPERED" | "DEPOT_INTEGRITY_ERROR") if swarm => 14,
+                    _ if swarm => 16,
                     _ => 1,
                 })
             }
-            Err(e) if matches!(method, "workspace.edit" | "workspace.edit.status") => {
-                let uncertain = method == "workspace.edit" && !matches!(e, PlaneError::BeforeDispatch(_));
-                let (code, message, wrote, exit) = if uncertain {
-                    ("OUTCOME_UNKNOWN", "Edit reply lost or invalid. Use fos edit-status with the original agent and saved key. Do not repeat the edit blindly.", "unknown", 11)
+            Err(e) if swarm || matches!(method, "workspace.edit" | "workspace.edit.status") => {
+                let uncertain = matches!(method, "workspace.edit" | "workspace.swarm.run")
+                    && !matches!(e, PlaneError::BeforeDispatch(_));
+                let (code, message, wrote, exit) = if uncertain && swarm {
+                    (
+                        "OUTCOME_UNKNOWN",
+                        "Swarm reply lost or invalid. Use fos swarm status --run-id ID with the original actor. Do not resubmit.",
+                        "unknown",
+                        11,
+                    )
+                } else if uncertain {
+                    (
+                        "OUTCOME_UNKNOWN",
+                        "Edit reply lost or invalid. Use fos edit-status with the original agent and saved key. Do not repeat the edit blindly.",
+                        "unknown",
+                        11,
+                    )
                 } else {
-                    ("TRANSPORT_INTERRUPTED", "Could not complete the request. Check the hosted connection.", "none", 7)
+                    (
+                        "TRANSPORT_INTERRUPTED",
+                        "Could not complete the request. Check the hosted connection.",
+                        "none",
+                        7,
+                    )
                 };
                 if emit_raw_json {
                     let error = JsonVal::obj(vec![
                         ("code", JsonVal::s(code)),
                         ("message", JsonVal::s(message)),
-                        ("details", JsonVal::obj(vec![
-                            ("wrote", JsonVal::s(wrote)),
-                            ("retryable", JsonVal::Bool(!uncertain)),
-                        ])),
+                        (
+                            "details",
+                            JsonVal::obj(vec![
+                                ("wrote", JsonVal::s(wrote)),
+                                ("retryable", JsonVal::Bool(!uncertain)),
+                            ]),
+                        ),
                     ]);
-                    stdout.push_str(&JsonVal::obj(vec![
-                        ("ok", JsonVal::Bool(false)),
-                        ("error", error),
-                        ("meta", JsonVal::obj(vec![("source", JsonVal::s("fos-sh"))])),
-                    ]).to_json_string());
+                    stdout.push_str(
+                        &JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("error", error),
+                            ("meta", JsonVal::obj(vec![("source", JsonVal::s("fos-sh"))])),
+                        ])
+                        .to_json_string(),
+                    );
                     stdout.push('\n');
                 } else {
                     stderr.push_str(&format!("{code}: {message}\n"));
@@ -3070,13 +3253,25 @@ impl ShellState {
                     agent,
                     "workspace.edit.status",
                     JsonVal::obj(vec![("idempotency_key", JsonVal::s(key))]),
-                    want_json, stdout, stderr,
+                    want_json,
+                    stdout,
+                    stderr,
                 ) {
                     Ok(rep) => {
                         if !want_json {
-                            let op = rep.data.get("op_id").and_then(JsonVal::as_str).unwrap_or_default();
-                            let seq = rep.data.get("witness_seq").and_then(JsonVal::as_i64).unwrap_or_default();
-                            stdout.push_str(&format!("edit replayed op_id={op} charged=0 witness_seq={seq}\n"));
+                            let op = rep
+                                .data
+                                .get("op_id")
+                                .and_then(JsonVal::as_str)
+                                .unwrap_or_default();
+                            let seq = rep
+                                .data
+                                .get("witness_seq")
+                                .and_then(JsonVal::as_i64)
+                                .unwrap_or_default();
+                            stdout.push_str(&format!(
+                                "edit replayed op_id={op} charged=0 witness_seq={seq}\n"
+                            ));
                         }
                         0
                     }
@@ -3119,7 +3314,9 @@ impl ShellState {
                             idem = Some(k.clone());
                         }
                         other => {
-                            stderr.push_str(&format!("fos edit: unexpected or repeated option `{other}`\n"));
+                            stderr.push_str(&format!(
+                                "fos edit: unexpected or repeated option `{other}`\n"
+                            ));
                             return 2;
                         }
                     }
@@ -3148,13 +3345,23 @@ impl ShellState {
                                 .get("witness_seq")
                                 .and_then(JsonVal::as_i64)
                                 .unwrap_or(0);
-                            let disposition = if rep.data.get("replayed").and_then(JsonVal::as_bool) == Some(true) {
+                            let disposition = if rep.data.get("replayed").and_then(JsonVal::as_bool)
+                                == Some(true)
+                            {
                                 "replayed"
                             } else {
                                 "committed"
                             };
-                            let op = rep.data.get("op_id").and_then(JsonVal::as_str).unwrap_or_default();
-                            let charged = rep.data.get("charged").and_then(JsonVal::as_i64).unwrap_or_default();
+                            let op = rep
+                                .data
+                                .get("op_id")
+                                .and_then(JsonVal::as_str)
+                                .unwrap_or_default();
+                            let charged = rep
+                                .data
+                                .get("charged")
+                                .and_then(JsonVal::as_i64)
+                                .unwrap_or_default();
                             stdout.push_str(&format!(
                                 "edit {disposition} agent={agent} path={path} op_id={op} charged={charged} witness_seq={seq}\n"
                             ));
@@ -3227,74 +3434,30 @@ impl ShellState {
                 }
             }
             "swarm" => {
-                if filtered.first().map(String::as_str) != Some("start") {
-                    stderr.push_str(
-                        "usage: fos swarm start [--agents <2..=12>] [--per-agent <n>] [--run-id <tag>] [--actor <name>] [--undo] [--json]\n",
-                    );
-                    return 2;
-                }
-                let mut actor = String::from("operator");
-                let mut agents = 4i64;
-                let mut per_agent = 10i64;
-                let mut run_id = String::from("swarm");
-                let mut undo = false;
-                let mut i = 1;
-                while i < filtered.len() {
-                    match filtered[i].as_str() {
-                        "--agents" => {
-                            i += 1;
-                            let Some(Ok(v)) = filtered.get(i).map(|s| s.parse::<i64>()) else {
-                                stderr.push_str("fos swarm start: invalid --agents\n");
-                                return 2;
-                            };
-                            agents = v;
-                        }
-                        "--per-agent" => {
-                            i += 1;
-                            let Some(Ok(v)) = filtered.get(i).map(|s| s.parse::<i64>()) else {
-                                stderr.push_str("fos swarm start: invalid --per-agent\n");
-                                return 2;
-                            };
-                            per_agent = v;
-                        }
-                        "--run-id" => {
-                            i += 1;
-                            let Some(v) = filtered.get(i) else {
-                                stderr.push_str("fos swarm start: --run-id requires a tag\n");
-                                return 2;
-                            };
-                            run_id = v.clone();
-                        }
-                        "--actor" => {
-                            i += 1;
-                            let Some(v) = filtered.get(i) else {
-                                stderr.push_str("fos swarm start: --actor requires a name\n");
-                                return 2;
-                            };
-                            actor = v.clone();
-                        }
-                        "--undo" => undo = true,
-                        other => {
-                            stderr
-                                .push_str(&format!("fos swarm start: unknown option `{other}`\n"));
-                            return 2;
-                        }
+                let Some((actor, run_id, method, request)) = swarm_request(&filtered) else {
+                    let usage = "Use each option once and save the run ID for recovery. The minimum per-agent budget is 4.\n\
+                                 fos swarm start --run-id <tag> [--agents <2..=12>] [--per-agent <n>] [--actor <name>] [--undo] [--json]\n\
+                                 fos swarm status --run-id <tag> [--actor <name>] [--json]";
+                    if want_json {
+                        let error = JsonVal::obj(vec![
+                            ("code", JsonVal::s("INVALID_ARGUMENT")),
+                            ("message", JsonVal::s(usage)),
+                            ("details", JsonVal::obj(vec![("wrote", JsonVal::s("none"))])),
+                        ]);
+                        let envelope = JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("error", error),
+                            ("meta", JsonVal::obj(vec![("source", JsonVal::s("fos-sh"))])),
+                        ]);
+                        stdout.push_str(&envelope.to_json_string());
+                        stdout.push('\n');
+                    } else {
+                        stderr.push_str(usage);
+                        stderr.push('\n');
                     }
-                    i += 1;
-                }
-                match self.call_hosted_plane(
-                    &actor,
-                    "workspace.swarm.run",
-                    JsonVal::obj(vec![
-                        ("agents", JsonVal::Int(agents)),
-                        ("per_agent_budget", JsonVal::Int(per_agent)),
-                        ("run_id", JsonVal::s(&run_id)),
-                        ("undo", JsonVal::Bool(undo)),
-                    ]),
-                    want_json,
-                    stdout,
-                    stderr,
-                ) {
+                    return 2;
+                };
+                match self.call_hosted_plane(actor, method, request, want_json, stdout, stderr) {
                     Ok(rep) => {
                         if !want_json {
                             let files = rep
@@ -3309,7 +3472,10 @@ impl ShellState {
                                 .and_then(JsonVal::as_bool)
                                 .unwrap_or(false);
                             stdout.push_str(&format!(
-                                "swarm completed run_id={run_id} agents={agents} files_written={files} lease_conflict_verified={conflict} undone={undo}\n"
+                                "swarm completed run_id={run_id} agents={} files_written={files} lease_conflict_verified={conflict} undone={} replayed={}\n",
+                                rep.data.get("agent_count").and_then(JsonVal::as_i64).unwrap_or_default(),
+                                rep.data.get("undone").and_then(JsonVal::as_bool).unwrap_or_default(),
+                                rep.data.get("replayed").and_then(JsonVal::as_bool).unwrap_or_default(),
                             ));
                         }
                         0
@@ -5200,7 +5366,10 @@ impl ShellState {
                                             .data
                                             .get("symbolized_frames")
                                             .and_then(JsonVal::as_array)
-                                            .map_or_else(|| "-".to_string(), |a| a.len().to_string()),
+                                            .map_or_else(
+                                                || "-".to_string(),
+                                                |a| a.len().to_string(),
+                                            ),
                                     };
                                     stdout.push_str(&format!(
                                         "crash {crash_id} clearance={clearance} component={comp} trap={trap} region={rid} frames={fcnt}\n"
@@ -6655,7 +6824,7 @@ impl ShellState {
                         return 1;
                     };
                     host_root = Some(zroot.to_string());
-                    if self.ext4_root_path.is_some() {
+                    if self.has_ext4_root() {
                         let copy_res = self.open_ext4().and_then(|mut vol| {
                             import_host_dir_into_ext4(Path::new(zroot), &mut vol, &root_path)
                         });
@@ -6666,17 +6835,15 @@ impl ShellState {
                             return 1;
                         }
                     }
-                } else if self.ext4_root_path.is_some() {
+                } else if self.has_ext4_root() {
                     let seed_res = self.open_ext4().and_then(|mut vol| {
                         for sub in ["etc", "home/agent", "bin", "tmp"] {
-                            vol.mkdir_p(&format!("{root_path}/{sub}"))
-                                .map_err(|e| e.to_string())?;
+                            vol.mkdir_p(&format!("{root_path}/{sub}"))?;
                         }
                         let os_rel = format!(
                             "NAME=\"FrankenOS Zone\"\nZONE=\"{name}\"\nIMAGE=\"{image}\"\nRIGHTS=\"{rights}\"\n"
                         );
-                        vol.write_file(&format!("{root_path}/etc/os-release"), os_rel.as_bytes())
-                            .map_err(|e| e.to_string())?;
+                        vol.write_file(&format!("{root_path}/etc/os-release"), os_rel.as_bytes())?;
                         Ok(())
                     });
                     if let Err(e) = seed_res {
@@ -6843,14 +7010,14 @@ impl ShellState {
                         return 1;
                     }
                 };
-                if self.ext4_root_path.is_some() {
+                if self.has_ext4_root() {
                     let res = self.open_ext4().and_then(|mut vol| {
                         if let Some((parent, _)) = phys_dst.rsplit_once('/')
                             && !parent.is_empty()
                         {
-                            vol.mkdir_p(parent).map_err(|e| e.to_string())?;
+                            vol.mkdir_p(parent)?;
                         }
-                        vol.write_file(&phys_dst, &bytes).map_err(|e| e.to_string())
+                        vol.write_file(&phys_dst, &bytes)
                     });
                     if let Err(e) = res {
                         stderr.push_str(&format!("fos zone install-elf: ext4 write failed: {e}\n"));
@@ -6890,19 +7057,18 @@ impl ShellState {
 
                 // 1. Check if `cmd` points to a real ELF binary stored inside the zone's ext4 root
                 //    OR materialized directly from `depotd` OCI layers in `rec.host_root`!
-                let maybe_ext4_elf = if self.ext4_root_path.is_some()
-                    && (cmd.starts_with('/') || cmd.starts_with("./"))
-                {
-                    child
-                        .resolve_ext4_path_checked(cmd)
-                        .ok()
-                        .and_then(|phys| {
-                            self.open_ext4().ok().and_then(|v| v.read_file(&phys).ok())
-                        })
-                        .filter(|bytes| bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF")
-                } else {
-                    None
-                };
+                let maybe_ext4_elf =
+                    if self.has_ext4_root() && (cmd.starts_with('/') || cmd.starts_with("./")) {
+                        child
+                            .resolve_ext4_path_checked(cmd)
+                            .ok()
+                            .and_then(|phys| {
+                                self.open_ext4().ok().and_then(|v| v.read_file(&phys).ok())
+                            })
+                            .filter(|bytes| bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF")
+                    } else {
+                        None
+                    };
                 let maybe_host_elf = if maybe_ext4_elf.is_none()
                     && rec.host_root.is_some()
                     && (cmd.starts_with('/') || cmd.starts_with("./"))
@@ -7006,6 +7172,7 @@ impl ShellState {
     fn make_confined_zone_shell(&self, rec: &ZoneRecord) -> Self {
         let mut child = Self::new();
         child.ext4_root_path = self.ext4_root_path.clone();
+        child.ffsd_client = self.ffsd_client.clone();
         child.zone_jail_root = Some(rec.root_path.clone());
         child.zone_host_root = rec.host_root.as_ref().map(PathBuf::from);
         child.zone_read_only = rec.rights == "ro";
@@ -7167,9 +7334,9 @@ impl ShellState {
     }
 }
 
-fn extract_ext4_subtree(vol: &Ext4Volume, ext4_dir: &str, host_dir: &Path) -> Result<(), String> {
+fn extract_ext4_subtree(vol: &Ext4Backend, ext4_dir: &str, host_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(host_dir).map_err(|e| e.to_string())?;
-    let entries = vol.list_dir(ext4_dir).map_err(|e| e.to_string())?;
+    let entries = vol.list_dir(ext4_dir)?;
     for entry in entries {
         let child_ext4 = if ext4_dir == "/" {
             format!("/{}", entry.name)
@@ -7180,7 +7347,7 @@ fn extract_ext4_subtree(vol: &Ext4Volume, ext4_dir: &str, host_dir: &Path) -> Re
         match entry.kind {
             EntryKind::Directory => extract_ext4_subtree(vol, &child_ext4, &child_host)?,
             EntryKind::File => {
-                let bytes = vol.read_file(&child_ext4).map_err(|e| e.to_string())?;
+                let bytes = vol.read_file(&child_ext4)?;
                 fs::write(&child_host, &bytes).map_err(|e| e.to_string())?;
             }
         }
@@ -7201,6 +7368,56 @@ fn restore_vars(vars: &mut BTreeMap<String, String>, saved: Vec<(String, Option<
             }
         }
     }
+}
+
+// Run identity survives a lost response. Never invent a shared key or let
+// another option (especially --undo) become the value of a missing argument.
+fn swarm_request(args: &[String]) -> Option<(&str, &str, &'static str, JsonVal)> {
+    let mut tokens = args.iter().map(String::as_str);
+    let start = match tokens.next()? {
+        "start" => true,
+        "status" => false,
+        _ => return None,
+    };
+    let (mut actor, mut id, mut agents, mut budget) = (None, None, None, None);
+    let mut undo = false;
+    while let Some(flag) = tokens.next() {
+        match flag {
+            "--run-id" if id.is_none() => id = Some(tokens.next()?),
+            "--actor" if actor.is_none() => actor = Some(tokens.next()?),
+            "--agents" if start && agents.is_none() => agents = Some(tokens.next()?.parse().ok()?),
+            "--per-agent" if start && budget.is_none() => {
+                budget = Some(tokens.next()?.parse().ok()?)
+            }
+            "--undo" if start && !undo => undo = true,
+            _ => return None,
+        }
+    }
+    let actor = actor.unwrap_or("operator");
+    let id = id?;
+    if [actor, id]
+        .iter()
+        .any(|s| s.is_empty() || s.starts_with("--"))
+    {
+        return None;
+    }
+    let mut fields = vec![("run_id", JsonVal::s(id))];
+    let method = if start {
+        let agents = agents.unwrap_or(4);
+        let budget = budget.unwrap_or(10);
+        if !(2..=12).contains(&agents) || budget < 4 {
+            return None;
+        }
+        fields.extend([
+            ("agents", JsonVal::Int(agents)),
+            ("per_agent_budget", JsonVal::Int(budget)),
+            ("undo", JsonVal::Bool(undo)),
+        ]);
+        "workspace.swarm.run"
+    } else {
+        "workspace.swarm.status"
+    };
+    Some((actor, id, method, JsonVal::obj(fields)))
 }
 
 fn parse_int_pair(a: &str, b: &str) -> Option<(i64, i64)> {
@@ -7619,7 +7836,7 @@ impl ShellState {
             true
         };
 
-        if self.ext4_root_path.is_some() {
+        if self.has_ext4_root() {
             let resolved = match self.resolve_ext4_path_checked(&root_arg) {
                 Ok(p) => p,
                 Err(e) => {
@@ -7719,10 +7936,10 @@ impl ShellState {
 
 fn import_host_dir_into_ext4(
     src_dir: &Path,
-    vol: &mut Ext4Volume,
+    vol: &mut Ext4Backend,
     dst_root: &str,
 ) -> Result<(), String> {
-    vol.mkdir_p(dst_root).map_err(|e| e.to_string())?;
+    vol.mkdir_p(dst_root)?;
     let mut entries: Vec<PathBuf> = fs::read_dir(src_dir)
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
@@ -7743,7 +7960,7 @@ fn import_host_dir_into_ext4(
             import_host_dir_into_ext4(&path, vol, &dst)?;
         } else if meta.is_file() {
             let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-            vol.write_file(&dst, &bytes).map_err(|e| e.to_string())?;
+            vol.write_file(&dst, &bytes)?;
         }
     }
     Ok(())

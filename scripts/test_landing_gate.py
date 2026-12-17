@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1923,6 +1924,253 @@ class Landing(unittest.TestCase):
         safe = gate.record(manifest, "FRM.03 QEMU aarch64", 0, line + "\nprivate path")
         self.assertEqual(safe["log"], "row=invalid-frame step=1 mismatch=trap identity")
 
+    def test_nic_lane_binds_the_verified_efi_run_and_both_cases(self):
+        manifest = dict(self.expected, run=str(uuid.uuid4()))
+        stale = dict(manifest, run=str(uuid.uuid4()))
+        run = "nic-" + uuid.UUID(manifest["run"]).hex
+        digest = "c" * 64
+        self.assertEqual(set(gate.frame.NIC_LANES.values()), {"x86_64", "aarch64"})
+        def passing(arch):
+            http = f"ok:200:{gate.frame.NIC_BODY_BYTES[arch]}:7bed0ec3f006dde7"
+            return dict(arch=arch, run=run, tree="a", embedding="Native", efi_sha256=digest, status="passed",
+                        tcp="ok:21:6/5", http=http, expected_http=http, host_echo_hits=1, host_http_hits=1,
+                        rst_tcp="err:net_tcp")
+
+        for name, arch in gate.frame.NIC_LANES.items():
+            row = passing(arch)
+            line = "row=nic " + json.dumps(row)
+            self.assertEqual(gate.nic_row(line, manifest, arch), row)
+            # Only the validated row reaches the report: no report body, paths or guest bytes.
+            safe = gate.record(manifest, name, 0, '{\n  "status": "passed"\n}\n/private/path\n' + line)["log"]
+            self.assertEqual(safe, "row=nic " + json.dumps(row, sort_keys=True))
+            self.assertEqual(gate.nic_verdict(safe, 0, manifest, arch, digest), gate.PASS)
+            for log, rc, efi in ((safe, None, digest), (safe, 2, digest), (safe, 120, digest),
+                                 (safe, -9, digest), (safe, 0, None), ("", 0, digest)):
+                self.assertEqual(gate.nic_verdict(log, rc, manifest, arch, efi), gate.MISSING)
+            for log, rc, efi in ((safe, 1, digest), (safe, 0, "d" * 64), (safe + "\n" + safe, 0, digest)):
+                self.assertEqual(gate.nic_verdict(log, rc, manifest, arch, efi), gate.FAIL)
+            other = "aarch64" if arch == "x86_64" else "x86_64"
+            refused = "ok:404:0:0000000000000000"
+            for damaged, judged_as, context in (
+                (row | dict(tree="old"), arch, manifest), (row | dict(status="failed"), arch, manifest),
+                (row | dict(embedding="Simulated"), arch, manifest),
+                (row | dict(rst_tcp="ok:21:6/5"), arch, manifest), (row | dict(tcp="err:net_tcp"), arch, manifest),
+                (row | dict(tcp="ok:21:2/5"), arch, manifest), (row | dict(tcp="ok:21:6/1"), arch, manifest),
+                (row | dict(tcp="ok:20:6/5"), arch, manifest),
+                (row | dict(http="ok:200:109:0000000000000000"), arch, manifest),
+                (row | dict(http=refused, expected_http=refused), arch, manifest),
+                (row | dict(host_echo_hits=0), arch, manifest), (row | dict(host_http_hits=True), arch, manifest),
+                (row | dict(efi_sha256="0" * 64), arch, manifest), (row | dict(extra=1), arch, manifest),
+                ({k: v for k, v in row.items() if k != "rst_tcp"}, arch, manifest),
+                (row | dict(run="nic-" + uuid.UUID(stale["run"]).hex), arch, manifest),
+                (row, other, manifest), (row, arch, stale),
+            ):
+                with self.assertRaises(ValueError):
+                    gate.frame.nic_observation(damaged, context, judged_as)
+                log = "row=nic " + json.dumps(damaged)
+                self.assertEqual(gate.nic_verdict(log, 0, context, judged_as, digest), gate.FAIL)
+                lane = {isa: lane for lane, isa in gate.frame.NIC_LANES.items()}[judged_as]
+                self.assertTrue(gate.record(context, lane, 0, log)["log"].startswith("row=invalid-nic"))
+
+        # Judged with its build: the lane passes only on the EFI this run built and verified.
+        name, arch = next(iter(gate.frame.NIC_LANES.items()))
+        build = ["rch", "exec", "--require-remote", "--", "cargo", "build", "--target", arch + "-unknown-uefi"]
+        expected = dict(manifest, fixtures={}, subjects={},
+                        commands={"efi-" + arch: build, name: ["python3", "-IB", gate.frame.NIC_SCRIPT]})
+        built = gate.record(expected, "efi-" + arch, 0, signed(
+            build, "    Finished `release` profile [optimized] target(s) in 1.0s\n") + "row=efi " + digest)
+        row = passing(arch)
+        booted = gate.record(expected, name, 0, "row=nic " + json.dumps(row))
+        refused_build = gate.record(expected, "efi-" + arch, 120, "RCH-E330")
+        other_efi = gate.record(expected, name, 0, "row=nic " + json.dumps(row | dict(efi_sha256="d" * 64)))
+        for receipts, build_verdict, lane_verdict in (
+            ([built, booted], gate.PASS, gate.PASS), ([booted], gate.MISSING, gate.MISSING),
+            ([refused_build, booted], gate.MISSING, gate.MISSING), ([built], gate.PASS, gate.MISSING),
+            ([built, other_efi], gate.PASS, gate.FAIL),
+        ):
+            results = gate.judge(expected, dict(manifest=expected, receipts=receipts))
+            self.assertEqual((results["efi-" + arch], results[name]), (build_verdict, lane_verdict))
+
+    def test_rel01_lanes_bind_the_esp_loader_builder_and_frame_suite(self):
+        import test_frm02_e2e
+        import test_rel01_e2e
+
+        # The harness's plan and the judge's are separate copies; they must name the same disks.
+        cases = (("clean-1", None), ("clean-2", None), ("journal-mac", ("loader", "reason=journal_mac")),
+                 ("raw-missing", ("ready", "reason=raw_missing")), ("raw-selector", ("ready", "reason=raw_selector")),
+                 ("raw-journal", ("ready", "reason=raw_mac")), ("raw-payload", ("ready", "reason=raw_digest")))
+        self.assertEqual(gate.frame.REL_CASES, cases)
+        self.assertEqual(test_rel01_e2e.GUEST_CASES, tuple(case for case, _ in cases))
+        self.assertEqual({case: "reason=" + reason for case, reason in test_rel01_e2e.RAW_REFUSALS.items()},
+                         {case: end[1] for case, end in cases if end and end[0] == "ready"})
+        self.assertEqual(set(gate.frame.REL_LANES.values()), {"x86_64", "aarch64"})
+
+        # The loader is read back from the generated disk's FAT16 ESP, not taken from the input.
+        with tempfile.TemporaryDirectory() as tmp:
+            efi = os.urandom(70000)
+            disk = test_frm02_e2e.build_fat16_esp_image(
+                Path(tmp) / "esp.img", efi, b"BOOTX64 EFI", b"attempt=x\n", disk_signature=7).read_bytes()
+        first, last = struct.unpack_from("<QQ", disk, 1024 + 32)
+        esp = disk[first * 512:(last + 1) * 512]
+        self.assertEqual(test_rel01_e2e.esp_file(esp, test_rel01_e2e.LOADER_PATH["x86_64"]), efi)
+        at = esp.index(efi[:4096])
+        altered = esp[:at + 100] + bytes([esp[at + 100] ^ 1]) + esp[at + 101:]
+        self.assertNotEqual(test_rel01_e2e.esp_file(altered, test_rel01_e2e.LOADER_PATH["x86_64"]), efi)
+        for path in (test_rel01_e2e.LOADER_PATH["aarch64"], test_rel01_e2e.LOADER_PATH["x86_64"][:2]):
+            with self.assertRaises(ValueError):
+                test_rel01_e2e.esp_file(esp, path)
+        # Past the deadline is the guest's failure; a signal the harness did not send is the host's.
+        self.assertEqual(test_rel01_e2e.stop_kind(dict(timed_out=True, returncode=None)), "deadline")
+        self.assertEqual(test_rel01_e2e.stop_kind(dict(timed_out=False, returncode=-9)), "host")
+        self.assertEqual(test_rel01_e2e.stop_kind(dict(timed_out=False, returncode=0)), "exit")
+
+        manifest = dict(self.expected, run=str(uuid.uuid4()))
+        stale = dict(manifest, run=str(uuid.uuid4()))
+        run = "rel01-" + uuid.UUID(manifest["run"]).hex
+        efi_sha, builder = "c" * 64, "e" * 64
+        loader = ("loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 "
+                  "probe_signature=1 probe_chain=1 probe_journal=1")
+        ready = ("ready granule=4096 status=brought_up frames=7153 restored=7153 passes=2 "
+                 "elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 "
+                 "user=1 isolated=1 table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 "
+                 "heap=64 slab=1 reclaimed=64 ticks=4 guards=2")
+        stages = {
+            "x86_64": ("q35", "qemu64,+smep,+smap,+x2apic,+rdrand", [
+                loader, "handoff granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline=0 invtsc=0 "
+                "entropy_sources=2 acpi=1 transfer_wiped=1",
+                "mmu granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 "
+                "handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1",
+                "trap bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 pf_err=0 cr2_matched=1 "
+                "info_write_fault=1 info_err=3 info_unchanged=1 protected=4",
+                "timer source=x2apic_oneshot irqs=1 deferred_while_masked=1 tsc_monotonic=1", ready]),
+            "aarch64": ("virt,gic-version=3", "max", [
+                loader, "handoff el=1 granule=4096 desc=acpi pan=1 lse=1 gic=3 entropy_sources=2 transfer_wiped=1",
+                "mmu granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011=9000000 "
+                "gicd=8000000 gicr=80a0000 hvc=1 stack_mapped=1 handoff_mapped=1 bootinfo_bytes=296 bootinfo_ro=1",
+                "trap vectors_mapped=1 brk_ec=0x3c brk_count=1 abort_ec=0x25 abort_count=1 dfsc=7 far_matched=1 "
+                "info_write_fault=1 info_dfsc=15 info_unchanged=1 protected=4",
+                "timer source=gicv3_generic_timer ppi=30 irqs=1 deferred_while_masked=1", ready]),
+        }
+
+        def rows_for(arch):
+            machine, cpu, lines = stages[arch]
+            rows = []
+            for step, (case, end) in enumerate(cases, 1):
+                attempt = f"{run}-{arch}-{case}"
+                markers = []
+                for line in lines:
+                    stage, fields = line.split(" ", 1)
+                    prefix = f"FOS_BOOT:{stage} arch={arch} attempt={attempt} "
+                    if end and stage == end[0]:
+                        markers.append(prefix + end[1] + " fail")
+                        break
+                    markers.append(prefix + fields + " ok")
+                slot = [] if end else [f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 "
+                                       "bootfs=1 file=1 ok"]
+                rows.append(dict(
+                    run=run, tree="a", arch=arch, case=case, step=step, attempt=attempt, embedding="Native",
+                    status="passed", machine=machine, cpu=cpu, first_stage="loader", stop="exit", returncode=0,
+                    efi_sha256=efi_sha, loader_sha256=efi_sha, image_sha256="b" * 64, builder_sha256=builder,
+                    firmware_sha256="f" * 64, stack_depth=91232, marker_lines=markers, slot_lines=slot,
+                    vars_template_sha256=None if (arch, case) == ("aarch64", "raw-missing") else "d" * 64))
+            return rows
+
+        def log_of(rows):
+            return "\n".join("row=rel01 " + json.dumps(row) for row in rows)
+
+        for name, arch in gate.frame.REL_LANES.items():
+            rows = rows_for(arch)
+            for step, row in enumerate(rows, 1):
+                self.assertEqual(gate.rel_row("row=rel01 " + json.dumps(row), manifest, arch, step), row)
+            # Only validated rows reach the report: no summary body, paths or guest bytes.
+            safe = gate.record(manifest, name, 0, '{\n  "status": "passed"\n}\n/private/path\n' + log_of(rows))["log"]
+            self.assertEqual(safe, "\n".join("row=rel01 " + json.dumps(row, sort_keys=True) for row in rows))
+            self.assertEqual(gate.rel_verdict(safe, 0, manifest, arch, efi_sha, builder, gate.PASS), gate.PASS)
+            for log, rc, efi_d, built, suite in (
+                    (safe, None, efi_sha, builder, gate.PASS), (safe, 2, efi_sha, builder, gate.PASS),
+                    (safe, 120, efi_sha, builder, gate.PASS), (safe, -9, efi_sha, builder, gate.PASS),
+                    (safe, 0, None, builder, gate.PASS), (safe, 0, efi_sha, None, gate.PASS),
+                    (safe, 0, efi_sha, builder, gate.MISSING)):
+                self.assertEqual(gate.rel_verdict(log, rc, manifest, arch, efi_d, built, suite), gate.MISSING)
+            for log, rc, efi_d, built, suite in (
+                    (safe, 1, efi_sha, builder, gate.PASS), (safe, 0, "9" * 64, builder, gate.PASS),
+                    (safe, 0, efi_sha, "9" * 64, gate.PASS), (safe, 0, efi_sha, builder, gate.FAIL),
+                    (log_of(rows[:-1]), 0, efi_sha, builder, gate.PASS),
+                    (log_of(rows + rows[-1:]), 0, efi_sha, builder, gate.PASS),
+                    (log_of([rows[1], rows[0], *rows[2:]]), 0, efi_sha, builder, gate.PASS)):
+                self.assertEqual(gate.rel_verdict(log, rc, manifest, arch, efi_d, built, suite), gate.FAIL)
+            clean, mac, missing = rows[0], rows[2], rows[3]
+            other = "aarch64" if arch == "x86_64" else "x86_64"
+            truncated = clean["marker_lines"][:-1]
+            refused = [*truncated, clean["marker_lines"][-1].split(" granule=")[0] + " reason=raw_missing fail"]
+            for step, damaged, judged_as, context in (
+                (1, clean | dict(tree="old"), arch, manifest), (1, clean | dict(status="failed"), arch, manifest),
+                (1, clean | dict(embedding="Hosted"), arch, manifest), (1, clean | dict(step=True), arch, manifest),
+                (1, clean | dict(loader_sha256="a" * 64), arch, manifest),
+                (1, clean | dict(efi_sha256="0" * 64, loader_sha256="0" * 64), arch, manifest),
+                (1, clean | dict(builder_sha256="z" * 64), arch, manifest),
+                (1, clean | dict(firmware_sha256=None), arch, manifest),
+                (1, clean | dict(vars_template_sha256=None), arch, manifest),
+                (4, missing | dict(vars_template_sha256="d" * 64 if arch == "aarch64" else None), arch, manifest),
+                (1, clean | dict(stack_depth=96 * 1024 + 1), arch, manifest),
+                (1, clean | dict(stack_depth=True), arch, manifest), (1, clean | dict(stack_depth=0), arch, manifest),
+                (1, clean | dict(stop="deadline"), arch, manifest), (1, clean | dict(stop="host"), arch, manifest),
+                (1, clean | dict(first_stage=None), arch, manifest), (1, clean | dict(returncode=1), arch, manifest),
+                (1, clean | dict(machine="pc"), arch, manifest), (1, clean | dict(cpu="host"), arch, manifest),
+                (1, clean | dict(marker_lines=truncated), arch, manifest),
+                (1, clean | dict(marker_lines=refused), arch, manifest),
+                (1, clean | dict(slot_lines=[]), arch, manifest),
+                (3, mac | dict(slot_lines=clean["slot_lines"]), arch, manifest),
+                (3, mac | dict(marker_lines=[]), arch, manifest),
+                (4, missing | dict(marker_lines=missing["marker_lines"][:-1]), arch, manifest),
+                (1, clean | dict(extra=1), arch, manifest),
+                (1, {k: v for k, v in clean.items() if k != "stop"}, arch, manifest),
+                (2, clean, arch, manifest), (1, clean, other, manifest), (1, clean, arch, stale),
+            ):
+                with self.assertRaises(ValueError):
+                    gate.frame.rel_observation(damaged, context, judged_as, step)
+                lane = {isa: lane for lane, isa in gate.frame.REL_LANES.items()}[judged_as]
+                bad = list(rows_for(judged_as))
+                bad[step - 1] = damaged
+                log = log_of(bad)
+                self.assertEqual(gate.rel_verdict(log, 0, context, judged_as, efi_sha, builder, gate.PASS), gate.FAIL)
+                self.assertIn(f"row=invalid-rel01 step={step} ", gate.record(context, lane, 0, log)["log"])
+            # A firmware-only stall keeps its bounded coordinates in the report (fos-zzfwd, fos-xpv88);
+            # a row's other text, such as a path in a stage name, never reaches it.
+            stalled = clean | dict(status="failed", stop="deadline", first_stage=None, returncode=None,
+                                   marker_lines=[], slot_lines=[])
+            noted = gate.record(manifest, name, 1, log_of([stalled]))["log"]
+            self.assertEqual(noted, "row=invalid-rel01 step=1 mismatch=status stop=deadline first_stage=none "
+                                    f"firmware_sha256={'f' * 64} vars_template_sha256={clean['vars_template_sha256']}")
+            hostile = clean | dict(status="/private/secret", stop="/private/secret", first_stage="/private/secret",
+                                   returncode=10 ** 6, firmware_sha256="/private/secret")
+            noted = gate.record(manifest, name, 1, log_of([hostile]))["log"]
+            self.assertNotIn("secret", noted)
+            self.assertTrue(noted.startswith("row=invalid-rel01 step=1 mismatch=status"))
+
+        # Judged with its builds: the lane needs this run's EFI and fos-image, and the FRM suite on it.
+        name, arch = next(iter(gate.frame.REL_LANES.items()))
+        efi_cmd = ["rch", "exec", "--require-remote", "--", "cargo", "build", "--target", arch + "-unknown-uefi"]
+        rel_cmd = ["rch", "exec", "--require-remote", "--", "cargo", "build", "--bin", "fos-image"]
+        expected = dict(manifest, fixtures={}, subjects={}, commands={
+            "efi-" + arch: efi_cmd, gate.REL01_BUILD: rel_cmd, name: ["python3", "-IB", gate.frame.REL_SCRIPT]})
+        finished = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.0s\n"
+        efi_ok = gate.record(expected, "efi-" + arch, 0, signed(efi_cmd, finished) + "row=efi " + efi_sha)
+        built = gate.record(expected, gate.REL01_BUILD, 0, signed(rel_cmd, finished) + "row=rel01-build " + builder)
+        unsigned = gate.record(expected, gate.REL01_BUILD, 0, finished + "row=rel01-build " + builder)
+        refused = gate.record(expected, gate.REL01_BUILD, 120, "RCH-E330")
+        booted = gate.record(expected, name, 0, log_of(rows_for(arch)))
+        foreign = gate.record(expected, name, 0, log_of([r | dict(builder_sha256="9" * 64) for r in rows_for(arch)]))
+        for receipts, build_verdict, lane_verdict in (
+            ([efi_ok, built, booted], gate.PASS, gate.MISSING),  # FRM.02/FRM.03 did not run on this EFI
+            ([efi_ok, refused, booted], gate.MISSING, gate.MISSING),
+            ([efi_ok, unsigned, booted], gate.MISSING, gate.MISSING),
+            ([built, booted], gate.PASS, gate.MISSING), ([efi_ok, built], gate.PASS, gate.MISSING),
+            ([efi_ok, built, foreign], gate.PASS, gate.FAIL),
+        ):
+            results = gate.judge(expected, dict(manifest=expected, receipts=receipts))
+            self.assertEqual((results[gate.REL01_BUILD], results[name]), (build_verdict, lane_verdict))
+
     def test_native_probe_order_and_reasons_match_independent_verifier(self):
         import frame_evidence
         import test_frm02_e2e
@@ -2756,7 +3004,9 @@ class Landing(unittest.TestCase):
         )
         good_rec = gate.record(manifest, ob, 0, proc.stdout)
         verdicts = gate.judge(manifest, dict(manifest=manifest, receipts=[good_rec]))
-        self.assertEqual(verdicts[ob], gate.PASS)
+        # fos-z4qz1.1: the static rows alone never pass. This inventory lists none of the
+        # bound harnesses, so the binding cannot hold (executions: see the z4qz1 test).
+        self.assertEqual(verdicts[ob], gate.FAIL)
         self.assertEqual(verdicts[gate.g0_spec.OBLIGATION], gate.MISSING)
 
         # Notes control: leaving registered FOS-INV-05 with zero executed checks withholds gate verdict!
@@ -2787,6 +3037,68 @@ class Landing(unittest.TestCase):
         scrubbed = gate.record(manifest, ob, 0, proc.stdout + "\n" + canary)
         self.assertNotIn(canary, scrubbed["log"])
         self.assertEqual(gate.judge(manifest, dict(manifest=manifest, receipts=[scrubbed]))[ob], gate.FAIL)
+
+    def test_fos_z4qz1_appendix_c_passes_only_on_executed_bound_harnesses(self):
+        run = "00000000-0000-0000-0000-0000000a4101"
+        tree = "c" * 40
+        ob = gate.g0_inv.OBLIGATION
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(gate.ROOT / "scripts/g0_invariants_evidence.py"),
+             "--tree", tree, "--run", run],
+            cwd=gate.ROOT, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # The real reviewed inventories of every harness an Appendix C check is bound to.
+        checks = [check for meta in gate.g0_inv.G0_INVARIANTS.values() for check in meta["checks"]]
+        root = gate.freeze()
+        fixtures = {name: root[name] for name in ("replay", "gov02_e2e")}
+        isolated = {crate: dict(fixtures=gate.freeze_isolated(crate),
+                                harnesses=gate.expected_isolated_harnesses(crate, gate.ISOLATED[crate]))
+                    for crate in ("fos-oracle-readiness", "fos-refine")}
+        inventories = {**fixtures, **{name: frozen for crate in isolated.values()
+                                      for name, frozen in crate["fixtures"].items()}}
+        bound = ("replay", "gov02_e2e", "lab04_lab11", "refine")
+        for _, test in checks:
+            self.assertEqual(sum(test in inventories[name]["cases"] for name in bound), 1, test)
+        manifest = dict(self.expected, mode="fixture", tree=tree, base=tree, run=run, files={},
+                        fixtures=fixtures, isolated=isolated, subjects=gate.subjects(False),
+                        commands={ob: ["python3", "-IB", "scripts/g0_invariants_evidence.py"]})
+        static = gate.record(manifest, ob, 0, proc.stdout)
+        # Present in the tree but not executed in this run: did not run, never a pass.
+        verdicts = gate.judge(manifest, dict(manifest=manifest, receipts=[static]))
+        self.assertEqual(verdicts[ob], gate.MISSING)
+
+        executed = {name: gate.PASS for name in bound}
+        self.assertEqual(gate.invariant_executions(manifest, executed), gate.PASS)
+        for name in bound:
+            for state in (gate.MISSING, gate.FAIL):
+                self.assertEqual(gate.invariant_executions(manifest, executed | {name: state}), state)
+        # A failure outranks a harness that did not run.
+        self.assertEqual(gate.invariant_executions(
+            manifest, executed | {"replay": gate.MISSING, "refine": gate.FAIL}), gate.FAIL)
+        source, test = checks[1]
+        for change in ("unlisted", "duplicate", "other-file"):
+            changed = copy.deepcopy(manifest)
+            if change == "unlisted":
+                # The function exists (the static row passed) but no reviewed harness lists it:
+                # an ignored or unreviewed test can never stand in for the bound check.
+                for crate in changed["isolated"].values():
+                    for frozen in crate["fixtures"].values():
+                        frozen["cases"] = [c for c in frozen["cases"] if c != test]
+            elif change == "duplicate":
+                # A second reviewed harness also names the test: the result is ambiguous even
+                # though the first listing is under the bound file.
+                refine = changed["isolated"]["fos-refine"]["fixtures"]["refine"]
+                refine["cases"] = [*refine["cases"], test]
+            else:
+                harnesses = changed["isolated"]["fos-oracle-readiness"]["harnesses"]
+                banner = next(b for b, f in harnesses.items() if f == "lab04_lab11")
+                harnesses["tests/other.rs lab04_lab11"] = harnesses.pop(banner)
+            self.assertEqual(gate.invariant_executions(changed, executed), gate.FAIL, change)
+        # The join binds only the product checker; a static failure is never upgraded.
+        withheld = proc.stdout.replace('"status": "passed"', '"status": "failed"', 1)
+        self.assertNotEqual(gate.judge(manifest, dict(manifest=manifest, receipts=[
+            gate.record(manifest, ob, 0, withheld)]))[ob], gate.PASS)
 
     def test_fos_60ssf_nuc_diff_verifier_through_gate(self):
         ob = gate.nuc_diff.OBLIGATION

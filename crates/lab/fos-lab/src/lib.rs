@@ -233,7 +233,42 @@ fn schedule(seed: u64) -> [Op; 3] {
     })
 }
 
-fn execute(order: [Op; 3]) -> Run<String> {
+/// Frozen Appendix A.5 requests (frame number, byte length, writable).
+/// Frames 11 and 21 hold the kernel header and completion entries.
+pub const BUFFER_REQUESTS: [(u64, u32, bool); 8] = [
+    (10, 4 << 10, true),
+    (10, (4 << 10) + 1, true),
+    (20, 16 << 10, true),
+    (20, (16 << 10) + 1, true),
+    (20, (16 << 10) + 1, false),
+    (11, 1, true),
+    (21, 1, true),
+    (22, 1, true),
+];
+
+/// Independent interval model. Only successful registrations allocate a slot.
+/// Compare half-open byte spans directly, without production PFN rounding.
+pub fn buffer_slots(page_size: u32) -> [Option<usize>; BUFFER_REQUESTS.len()] {
+    let bytes = u64::from(page_size);
+    let mut next = 0;
+    BUFFER_REQUESTS.map(|(frame, len, writable)| {
+        let start = frame * bytes;
+        let end = start + u64::from(len);
+        if writable
+            && [11_u64, 21]
+                .into_iter()
+                .any(|p| start < (p + 1) * bytes && p * bytes < end)
+        {
+            None
+        } else {
+            let slot = next;
+            next += 1;
+            Some(slot)
+        }
+    })
+}
+
+fn execute(order: [Op; 3], page_size: u32) -> Run<String> {
     use Op::*;
     let mut d = Driver {
         model: Model::new(12),
@@ -326,6 +361,14 @@ fn execute(order: [Op; 3]) -> Run<String> {
         parent.free, parent.spent
     )
     .expect("string write");
+    // Separate from the closed child's abstract 12-unit cost ledger.
+    for ((pfn, len, writable), slot) in BUFFER_REQUESTS.into_iter().zip(buffer_slots(page_size)) {
+        writeln!(
+            d.trace,
+            "register pfn={pfn} len={len} writable={writable} slot={slot:?}"
+        )
+        .expect("string write");
+    }
     Ok(d.trace)
 }
 
@@ -1094,8 +1137,9 @@ pub fn campaign(tree: &str) -> Result<Evidence<Simulated, String>, String> {
         let mut seen = BTreeSet::new();
         for seed in 0..64 {
             let order = schedule(seed);
-            let run =
-                || execute(order).map_err(|f| format!("page={page} seed={seed} {order:?} {f:?}"));
+            let run = || {
+                execute(order, page).map_err(|f| format!("page={page} seed={seed} {order:?} {f:?}"))
+            };
             let trace = run()?;
             if trace != run()? {
                 return Err(format!("unstable replay at page={page} seed={seed}"));
@@ -1144,7 +1188,8 @@ pub fn replay(record: &str, expected_tree: &str) -> Result<(), String> {
             if order.map(|op| usize::from(op == Commit(0))) != turns {
                 return Err(format!("schedule disagrees with seed at line {}", line + 1));
             }
-            let trace = execute(*order).map_err(|e| format!("page={page} seed={seed} {e:?}"))?;
+            let trace =
+                execute(*order, page).map_err(|e| format!("page={page} seed={seed} {e:?}"))?;
             for expected in trace.split_inclusive('\n') {
                 let (line, observed) = lines.next().ok_or("truncated trace")?;
                 if observed != expected {

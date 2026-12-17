@@ -4,6 +4,10 @@
 use ffsd::change_notify::run_sto07_integrated;
 use ffsd::ext4_fs::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
 use ffsd::formats::run_sto15_integrated;
+use ffsd::server::{
+    SocketRequest, decode_hex, encode_hex, extract_json_string_field, send_client_request,
+    serve_unix_socket,
+};
 use ffsd::workspace::run_agt07_integrated;
 use ffsd::{
     run_sto05_integrated, run_sto08_integrated, run_sto10_integrated, run_sto14_integrated,
@@ -50,7 +54,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: ffsd <sto05 --image <path>|sto07|sto10|sto14|sto08|sto15|agt07|ext4-format|ext4-mkdir|ext4-write|ext4-cat|ext4-ls|ext4-stat|ext4-rm|ext4-rmdir|ext4-mv|ext4-check>"
+            "usage: ffsd <sto05 --image <path>|sto07|sto10|sto14|sto08|sto15|agt07|serve|client|ext4-format|ext4-mkdir|ext4-write|ext4-cat|ext4-ls|ext4-stat|ext4-rm|ext4-rmdir|ext4-mv|ext4-check>"
         );
         return ExitCode::from(2);
     };
@@ -68,6 +72,49 @@ fn main() -> ExitCode {
         "sto08" => run_json_cmd("sto08", run_sto08_integrated()),
         "sto15" => run_json_cmd("sto15", run_sto15_integrated()),
         "agt07" => run_json_cmd("agt07", run_agt07_integrated()),
+        "serve" => {
+            let mut image: Option<PathBuf> = None;
+            let mut sock: Option<PathBuf> = None;
+            let mut mount_gen: u64 = 1;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--image" => {
+                        i += 1;
+                        image = rest.get(i).map(PathBuf::from);
+                    }
+                    "--sock" => {
+                        i += 1;
+                        sock = rest.get(i).map(PathBuf::from);
+                    }
+                    "--mount-gen" => {
+                        i += 1;
+                        let Some(g) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) else {
+                            eprintln!("invalid --mount-gen value");
+                            return ExitCode::from(2);
+                        };
+                        mount_gen = g;
+                    }
+                    other => {
+                        eprintln!("unknown serve flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(img_path), Some(sock_path)) = (image, sock) else {
+                eprintln!("usage: ffsd serve --image <path> --sock <path> [--mount-gen <N>]");
+                return ExitCode::from(2);
+            };
+            match serve_unix_socket(&img_path, &sock_path, mount_gen) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("ffsd serve failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "client" => run_client_cmd(rest),
         "ext4-format" => {
             let Some((path, pos)) = parse_image_flag(rest) else {
                 eprintln!("usage: ffsd ext4-format --image <path> [--blocks <N>] [--label <name>]");
@@ -97,7 +144,11 @@ fn main() -> ExitCode {
                     Ok(rep) => {
                         println!(
                             "{{\"ok\":true,\"blocks\":{},\"inodes\":{},\"free_blocks\":{},\"free_inodes\":{},\"label\":\"{}\"}}",
-                            rep.block_count, rep.inode_count, rep.free_blocks, rep.free_inodes, rep.volume_name
+                            rep.block_count,
+                            rep.inode_count,
+                            rep.free_blocks,
+                            rep.free_inodes,
+                            rep.volume_name
                         );
                         ExitCode::SUCCESS
                     }
@@ -171,7 +222,8 @@ fn main() -> ExitCode {
             } else {
                 data.unwrap_or_default()
             };
-            match Ext4Volume::open_file(&path).and_then(|mut vol| vol.write_file(&file_path, &payload))
+            match Ext4Volume::open_file(&path)
+                .and_then(|mut vol| vol.write_file(&file_path, &payload))
             {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -213,7 +265,11 @@ fn main() -> ExitCode {
             match Ext4Volume::open_file(&path).and_then(|vol| vol.list_dir(dir)) {
                 Ok(entries) => {
                     for e in entries {
-                        let suffix = if e.kind == EntryKind::Directory { "/" } else { "" };
+                        let suffix = if e.kind == EntryKind::Directory {
+                            "/"
+                        } else {
+                            ""
+                        };
                         println!("{}{suffix}", e.name);
                     }
                     ExitCode::SUCCESS
@@ -333,5 +389,175 @@ fn main() -> ExitCode {
             eprintln!("unknown subcommand `{other}`");
             ExitCode::from(2)
         }
+    }
+}
+
+fn run_client_cmd(rest: &[String]) -> ExitCode {
+    let mut sock: Option<PathBuf> = None;
+    let mut client_id = String::from("default");
+    let mut mount_gen: Option<u64> = None;
+    let mut op_id: Option<String> = None;
+    let mut json_output = false;
+    let mut parents = false;
+    let mut data_arg: Option<Vec<u8>> = None;
+    let mut read_stdin = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--sock" => {
+                i += 1;
+                sock = rest.get(i).map(PathBuf::from);
+            }
+            "--client" => {
+                i += 1;
+                if let Some(c) = rest.get(i) {
+                    client_id = c.clone();
+                }
+            }
+            "--mount-gen" => {
+                i += 1;
+                let Some(g) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --mount-gen value");
+                    return ExitCode::from(2);
+                };
+                mount_gen = Some(g);
+            }
+            "--op-id" => {
+                i += 1;
+                op_id = rest.get(i).cloned();
+            }
+            "--json" => json_output = true,
+            "-p" => parents = true,
+            "--data" => {
+                i += 1;
+                data_arg = rest.get(i).map(|s| s.as_bytes().to_vec());
+            }
+            "--stdin" => read_stdin = true,
+            other => positional.push(other.to_owned()),
+        }
+        i += 1;
+    }
+    let Some(sock_path) = sock else {
+        eprintln!(
+            "usage: ffsd client --sock <path> [--client <id>] [--mount-gen <N>] [--op-id <key>] [--json] <ping|mkdir|write|append|cat|ls|stat|rm|rmdir|mv|fsync|check|activations|cancel-client|shutdown> ..."
+        );
+        return ExitCode::from(2);
+    };
+    let Some((op_raw, op_args)) = positional.split_first() else {
+        eprintln!("missing client operation");
+        return ExitCode::from(2);
+    };
+    let (op, path, dst, data_hex, target_client) = match op_raw.as_str() {
+        "ping" | "fsync" | "check" | "activations" | "shutdown" => {
+            (op_raw.clone(), None, None, None, None)
+        }
+        "mkdir" | "cat" | "stat" | "rm" | "rmdir" => {
+            let Some(p) = op_args.first() else {
+                eprintln!("missing path for {op_raw}");
+                return ExitCode::from(2);
+            };
+            (op_raw.clone(), Some(p.clone()), None, None, None)
+        }
+        "ls" => (
+            "ls".to_owned(),
+            Some(op_args.first().cloned().unwrap_or_else(|| "/".to_owned())),
+            None,
+            None,
+            None,
+        ),
+        "mv" => {
+            if op_args.len() < 2 {
+                eprintln!("usage: ffsd client --sock <path> mv <src> <dst>");
+                return ExitCode::from(2);
+            }
+            (
+                "mv".to_owned(),
+                Some(op_args[0].clone()),
+                Some(op_args[1].clone()),
+                None,
+                None,
+            )
+        }
+        "write" | "append" => {
+            let Some(p) = op_args.first() else {
+                eprintln!("missing path for {op_raw}");
+                return ExitCode::from(2);
+            };
+            let bytes = if read_stdin {
+                let mut buf = Vec::new();
+                if let Err(e) = io::stdin().read_to_end(&mut buf) {
+                    eprintln!("stdin read failed: {e}");
+                    return ExitCode::from(1);
+                }
+                buf
+            } else {
+                data_arg.unwrap_or_default()
+            };
+            (
+                op_raw.clone(),
+                Some(p.clone()),
+                None,
+                Some(encode_hex(&bytes)),
+                None,
+            )
+        }
+        "cancel-client" => {
+            let Some(target) = op_args.first() else {
+                eprintln!("usage: ffsd client --sock <path> cancel-client <client_id>");
+                return ExitCode::from(2);
+            };
+            (
+                "cancel_client".to_owned(),
+                None,
+                None,
+                None,
+                Some(target.clone()),
+            )
+        }
+        other => {
+            eprintln!("unknown client operation `{other}`");
+            return ExitCode::from(2);
+        }
+    };
+
+    let req = SocketRequest {
+        op: op.clone(),
+        client_id,
+        mount_gen,
+        op_id,
+        path,
+        dst,
+        parents,
+        data_hex,
+        target_client,
+    };
+    let resp = match send_client_request(&sock_path, &req) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ffsd client transport failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let ok = resp.starts_with("{\"ok\":true,");
+    if op == "cat" && ok && !json_output {
+        if let Some(hex) = extract_json_string_field(&resp, "data_hex")
+            && let Ok(bytes) = decode_hex(&hex)
+        {
+            use std::io::Write as _;
+            if let Err(e) = io::stdout().write_all(&bytes) {
+                eprintln!("stdout write failed: {e}");
+                return ExitCode::from(1);
+            }
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("malformed cat response: {resp}");
+        return ExitCode::from(1);
+    }
+    println!("{resp}");
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }

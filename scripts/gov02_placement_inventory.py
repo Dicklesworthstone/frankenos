@@ -252,26 +252,136 @@ def collect_workspace_placement_rows(
     return all_rows, closures
 
 
-def run_inventory(
+REQUIRED_EMBEDDING_TRIPLES: dict[str, tuple[tuple[str, str], ...]] = {
+    "native": (
+        ("Native", "x86_64-unknown-uefi"),
+        ("Native", "aarch64-unknown-uefi"),
+    ),
+    "hosted": (("Hosted", "host"),),
+    "lab": (("Simulated", "host"),),
+    "all": (
+        ("Native", "x86_64-unknown-uefi"),
+        ("Native", "aarch64-unknown-uefi"),
+        ("Hosted", "host"),
+        ("Simulated", "host"),
+    ),
+}
+
+
+def load_tsv_rows(tsv_path: Path) -> list[tuple[str, str, str, str, str, str, str, str, str]]:
+    rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
+    for idx, line in enumerate(tsv_path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split("\t")
+        if len(parts) != 9:
+            raise ValueError(f"malformed placement TSV row {idx}: expected 9 fields, got {len(parts)}")
+        rows.append(tuple(p.strip() for p in parts))  # type: ignore[arg-type]
+    return rows
+
+
+def check_profile_coverage(
+    root: Path,
+    rows: list[tuple[str, str, str, str, str, str, str, str, str]],
+    profile: str,
+    *,
+    require_expanded: bool = False,
+) -> tuple[bool, str | None, dict]:
+    if not rows:
+        return (
+            False,
+            "EmptyTargets",
+            {
+                "missing_profiles": [f"{e}:{t}" for e, t in REQUIRED_EMBEDDING_TRIPLES.get(profile, ())],
+                "target_triples": [],
+                "embeddings": [],
+                "expanded_targets_count": 0,
+                "expanded_input_hashes": {},
+            },
+        )
+    observed_pairs = {(r[3], r[4]) for r in rows}
+    required_pairs = REQUIRED_EMBEDDING_TRIPLES.get(profile, ())
+    missing_profiles = [
+        f"{emb}:{triple}" for emb, triple in required_pairs if (emb, triple) not in observed_pairs
+    ]
+    expanded_hashes: dict[str, str] = {}
+    expanded_pairs: set[tuple[str, str]] = set()
+    for r in rows:
+        if r[5] in ("1", "true"):
+            src = Path(r[8])
+            resolved = src if src.is_absolute() else (root / src)
+            if not resolved.is_file():
+                return (
+                    False,
+                    "MissingExpandedSource",
+                    {
+                        "missing_profiles": missing_profiles,
+                        "missing_expanded_source": r[8],
+                        "target_triples": sorted({x[4] for x in rows}),
+                        "embeddings": sorted({x[3] for x in rows}),
+                        "expanded_targets_count": len(expanded_hashes),
+                        "expanded_input_hashes": expanded_hashes,
+                    },
+                )
+            expanded_hashes[f"{r[0]}/{r[1]}:{r[4]}:{r[8]}"] = sha256_file(resolved)
+            expanded_pairs.add((r[3], r[4]))
+
+    meta = {
+        "missing_profiles": missing_profiles,
+        "target_triples": sorted({r[4] for r in rows}),
+        "embeddings": sorted({r[3] for r in rows}),
+        "expanded_targets_count": len(expanded_hashes),
+        "expanded_input_hashes": expanded_hashes,
+    }
+    if missing_profiles:
+        return False, "MissingExpectedProfile", meta
+    if require_expanded:
+        missing_expanded = [
+            f"{emb}:{triple}" for emb, triple in required_pairs if (emb, triple) not in expanded_pairs
+        ]
+        meta["missing_expanded_profiles"] = missing_expanded
+        if missing_expanded or not expanded_hashes:
+            return False, "MissingExpandedCoverage", meta
+    return True, None, meta
+
+
+def run_inventory_rows(
     root: Path,
     binary: Path,
+    rows: list[tuple[str, str, str, str, str, str, str, str, str]],
+    closures: list[dict],
     profile: str,
     manifest_path: Path | None,
     inventory_only: bool,
+    *,
+    require_expanded: bool = False,
+    source_commit_override: str | None = None,
 ) -> tuple[int, dict, str]:
     if not binary.is_file():
         return (
             2,
-            {"status": "unavailable", "error": f"registry-check binary not found: {binary}"},
+            {"status": "unavailable", "reason": "MissingBinary", "error": f"registry-check binary not found: {binary}"},
             "registry-check status=unavailable reason=MissingBinary",
         )
 
-    rows, closures = collect_workspace_placement_rows(root, profile)
-    if not rows:
+    cov_ok, cov_reason, cov_meta = check_profile_coverage(
+        root, rows, profile, require_expanded=require_expanded
+    )
+    if not cov_ok:
         return (
             2,
-            {"status": "unavailable", "error": "no workspace placement targets discovered"},
-            "registry-check status=unavailable reason=EmptyTargets",
+            {
+                "status": "unavailable",
+                "checker_verdict": "unavailable",
+                "reason": cov_reason,
+                "profile": profile,
+                "source_commit": source_commit_override or git_tree_digest(root),
+                "checker_sha256": sha256_file(binary),
+                "inventory_driver_sha256": sha256_file(Path(__file__).resolve()),
+                **cov_meta,
+            },
+            f"registry-check status=unavailable reason={cov_reason}",
         )
 
     scratch_base = Path(os.environ.get("BIG_SCRATCH", tempfile.gettempdir()))
@@ -281,7 +391,9 @@ def run_inventory(
         tsv_path = tmp / "placement_targets.tsv"
         json_out = tmp / "placement_report.json"
         tsv_lines = ["\t".join(r) for r in rows]
-        tsv_path.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+        tsv_text = "\n".join(tsv_lines) + "\n"
+        tsv_path.write_text(tsv_text, encoding="utf-8")
+        profile_tsv_sha = hashlib.sha256(tsv_text.encode("utf-8")).hexdigest()
 
         cmd = [
             str(binary),
@@ -302,7 +414,7 @@ def run_inventory(
         if not json_out.is_file():
             return (
                 2 if proc.returncode == 2 else 1,
-                {"status": "unavailable", "diagnostic": combined},
+                {"status": "unavailable", "checker_verdict": "unavailable", "diagnostic": combined},
                 combined,
             )
         report = json.loads(json_out.read_text(encoding="utf-8"))
@@ -340,9 +452,14 @@ def run_inventory(
             "status": "inventory" if inventory_only else report["status"],
             "checker_verdict": report["status"],
             "profile": profile,
-            "source_commit": git_tree_digest(root),
+            "source_commit": source_commit_override or git_tree_digest(root),
             "checker_sha256": sha256_file(binary),
             "inventory_driver_sha256": sha256_file(Path(__file__).resolve()),
+            "profile_tsv_sha256": profile_tsv_sha,
+            "target_triples": cov_meta["target_triples"],
+            "embeddings": cov_meta["embeddings"],
+            "expanded_targets_count": cov_meta["expanded_targets_count"],
+            "expanded_input_hashes": cov_meta["expanded_input_hashes"],
             "targets_scanned": report["targets_scanned"],
             "files_scanned": report["files_scanned"],
             "edges_observed": report["edges_observed"],
@@ -358,10 +475,47 @@ def run_inventory(
             "repro_cmd": (
                 f"python3 -IB scripts/gov02_placement_inventory.py --bin {binary} "
                 f"--profile {profile}"
+                + (" --require-expanded" if require_expanded else "")
                 + (" --inventory-only" if inventory_only else "")
             ),
         }
         return proc.returncode, envelope, combined
+
+
+def run_inventory(
+    root: Path,
+    binary: Path,
+    profile: str,
+    manifest_path: Path | None,
+    inventory_only: bool,
+    *,
+    expanded_tsv: Path | None = None,
+    require_expanded: bool = False,
+) -> tuple[int, dict, str]:
+    rows, closures = collect_workspace_placement_rows(root, profile)
+    if expanded_tsv is not None:
+        if not expanded_tsv.is_file():
+            return (
+                2,
+                {
+                    "status": "unavailable",
+                    "checker_verdict": "unavailable",
+                    "reason": "MissingExpandedTsv",
+                    "error": f"expanded TSV not found: {expanded_tsv}",
+                },
+                "registry-check status=unavailable reason=MissingExpandedTsv",
+            )
+        rows = sorted(set(rows) | set(load_tsv_rows(expanded_tsv)))
+    return run_inventory_rows(
+        root,
+        binary,
+        rows,
+        closures,
+        profile,
+        manifest_path,
+        inventory_only,
+        require_expanded=require_expanded,
+    )
 
 
 def main() -> int:
@@ -372,6 +526,8 @@ def main() -> int:
         "--profile", choices=("all", "native", "hosted", "lab"), default="all"
     )
     parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--expanded-tsv", type=Path, default=None)
+    parser.add_argument("--require-expanded", action="store_true")
     parser.add_argument("--inventory-only", action="store_true")
     parser.add_argument("--json", dest="json_out", type=Path, default=None)
     args = parser.parse_args()
@@ -383,6 +539,8 @@ def main() -> int:
             args.profile,
             args.manifest.resolve() if args.manifest else None,
             args.inventory_only,
+            expanded_tsv=args.expanded_tsv.resolve() if args.expanded_tsv else None,
+            require_expanded=args.require_expanded,
         )
     except Exception as exc:  # noqa: BLE001
         print(
@@ -398,9 +556,13 @@ def main() -> int:
     summary = {
         "status": envelope.get("status"),
         "checker_verdict": envelope.get("checker_verdict"),
+        "reason": envelope.get("reason"),
         "profile": envelope.get("profile"),
         "source_commit": envelope.get("source_commit"),
         "checker_sha256": envelope.get("checker_sha256"),
+        "profile_tsv_sha256": envelope.get("profile_tsv_sha256"),
+        "target_triples": envelope.get("target_triples"),
+        "expanded_targets_count": envelope.get("expanded_targets_count"),
         "targets_scanned": envelope.get("targets_scanned"),
         "files_scanned": envelope.get("files_scanned"),
         "edges_observed": envelope.get("edges_observed"),

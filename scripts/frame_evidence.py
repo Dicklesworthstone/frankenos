@@ -128,7 +128,11 @@ def observation(row, manifest, arch, step):
         digest = row[key]
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
             raise ValueError(key)
-    lines = row["marker_lines"]
+    marker_stream(row["marker_lines"], arch, machine, cpu, attempt, refusal, MEBIBYTES.get(case, 128))
+
+
+def marker_stream(lines, arch, machine, cpu, attempt, refusal, mebibytes):
+    """Every stage in order, each line exactly its fields, ending at ready or the planned refusal."""
     if not isinstance(lines, list):
         raise ValueError("marker stream")
     for i, (stage, fields) in enumerate(stages(arch, machine, cpu)):
@@ -145,8 +149,7 @@ def observation(row, manifest, arch, step):
         # Firmware and the loader occupy part of the guest's RAM, so a
         # completely free machine is impossible. Nucleus must retain free
         # pages beyond its 64-page heap loan.
-        ram = MEBIBYTES.get(case, 128) * 1024 * 1024
-        if stage == "ready" and not 64 < int(match[1]) < ram // 4096:
+        if stage == "ready" and not 64 < int(match[1]) < mebibytes * 1024 * 1024 // 4096:
             raise ValueError("impossible frame count")
     if refusal or len(lines) != 6:
         raise ValueError("terminal stage")
@@ -187,6 +190,57 @@ def nic_observation(row, manifest, arch):
     for key in ("host_echo_hits", "host_http_hits"):
         if type(row[key]) is not int or row[key] < 1:
             raise ValueError(key)
+
+
+# fos-h47gg.1: REL.01's generated validation disks, built by this run's fos-image around the EFI
+# this run verified, then booted as FRM.02/FRM.03 boot it.
+REL_SCRIPT = "scripts/test_rel01_e2e.py"
+REL_LANES = {"REL.01 QEMU disks x86_64": "x86_64", "REL.01 QEMU disks aarch64": "aarch64"}
+REL_PROFILE = {"x86_64": ("q35", Q35), "aarch64": (VIRT, "max")}
+# Case, then the stage and reason a planned refusal ends at; a clean disk reaches ready.
+REL_CASES = (
+    ("clean-1", None), ("clean-2", None), ("journal-mac", ("loader", "reason=journal_mac")),
+    ("raw-missing", ("ready", "reason=raw_missing")), ("raw-selector", ("ready", "reason=raw_selector")),
+    ("raw-journal", ("ready", "reason=raw_mac")), ("raw-payload", ("ready", "reason=raw_digest")),
+)
+REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", "firmware_sha256")
+
+
+def rel_observation(row, manifest, arch, step):
+    """One planned disk of this run: its ESP loader is the EFI byte for byte and within the stack
+    budget, it boots under the named firmware, and it reaches ready or its own refusal."""
+    if not isinstance(row, dict) or not 1 <= step <= len(REL_CASES):
+        raise ValueError("unexpected row")
+    case, refusal = REL_CASES[step - 1]
+    machine, cpu = REL_PROFILE[arch]
+    run = "rel01-" + uuid.UUID(manifest["run"]).hex
+    attempt = f"{run}-{arch}-{case}"
+    expected = dict(run=run, tree=manifest["tree"], arch=arch, case=case, step=step, attempt=attempt,
+                    embedding="Native", status="passed", machine=machine, cpu=cpu,
+                    first_stage="loader", stop="exit", returncode=0)
+    measured = {*REL_DIGESTS, "vars_template_sha256", "stack_depth", "marker_lines", "slot_lines"}
+    if set(row) != expected.keys() | measured:
+        raise ValueError("row schema")
+    for key, value in expected.items():
+        if type(row[key]) is not type(value) or row[key] != value:
+            raise ValueError(key)
+    # Arm boots without a variable store only when no REL.01 selection is provisioned in one.
+    stores = ("vars_template_sha256",) if arch == "x86_64" or case != "raw-missing" else ()
+    if not stores and row["vars_template_sha256"] is not None:
+        raise ValueError("vars_template_sha256")
+    for key in (*REL_DIGESTS, *stores):
+        digest = row[key]
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
+            raise ValueError(key)
+    if row["loader_sha256"] != row["efi_sha256"]:
+        raise ValueError("loader_sha256")
+    depth = row["stack_depth"]
+    if type(depth) is not int or not 0 < depth <= STACK_BUDGET:
+        raise ValueError("stack_depth")
+    marker_stream(row["marker_lines"], arch, machine, cpu, attempt, refusal, 128)
+    slot = [] if refusal else [f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 ok"]
+    if row["slot_lines"] != slot:
+        raise ValueError("slot_lines")
 
 
 # fos-tk1b9, fos-i12zh: each loader runs on EDK2's 128 KiB DXE stack, with a guard page below it.

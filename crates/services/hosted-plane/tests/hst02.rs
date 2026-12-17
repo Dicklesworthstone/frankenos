@@ -9,7 +9,8 @@ use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use hosted_plane::{PROTECTED_SENTINEL, run_hst02_integrated, run_hst02_negative_control};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -166,7 +167,7 @@ fn fos_m58s_mismatched_request_id_rejected_on_both_unix_clients() {
     let jail = ProfileJail::open(&dir.0).expect("jail");
     let server = HostedServer::start(jail).expect("server");
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
-    let mut mcp = McpUnixClient::new(server.mcp_socket().to_path_buf());
+    let mut mcp = McpUnixClient::new(&server);
 
     // Register sibling pending call on fos client; spoof sibling ID on active call!
     fos.pending_mut()
@@ -230,7 +231,7 @@ fn fos_p7br_lost_mail_ack_lease_conflict_honest_posture_and_redaction() {
     let jail = ProfileJail::open(&dir.0).expect("jail");
     let server = HostedServer::start(jail).expect("server");
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
-    let mut mcp = McpUnixClient::new(server.mcp_socket().to_path_buf());
+    let mut mcp = McpUnixClient::new(&server);
 
     // Participating tool -> COOPERATIVE_GATE, kernel_fencing = false.
     let reg_a = fos
@@ -406,7 +407,7 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
     let jail = ProfileJail::open(&dir.0).expect("jail");
     let server = HostedServer::start(jail.clone()).expect("server");
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
-    let mut mcp = McpUnixClient::new(server.mcp_socket().to_path_buf());
+    let mut mcp = McpUnixClient::new(&server);
 
     // Case A: interrupt AFTER durable Witness OpIntent, BEFORE commit/reply.
     server
@@ -591,6 +592,250 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
             .any(|r| r.op_id == "op-cut-intent" && r.kind == WitnessKind::OpCommit)
     );
     verify_durable_edit_retries();
+    verify_durable_swarm_retries();
+}
+
+fn verify_durable_swarm_retries() {
+    use hosted_plane::workflow::{workspace_budget_carve, workspace_init};
+
+    let root = CleanupDir(temp_profile_dir("swarm-retry"));
+    let profile = root.0.join("profile");
+    let ws = root.0.join("ws");
+    fs::create_dir_all(ws.join("swarm/demo")).unwrap();
+    fs::write(ws.join("swarm/blocked"), b"not a directory").unwrap();
+    let shared = ws.join("swarm/demo/shared.txt");
+    fs::write(&shared, b"original").unwrap();
+    workspace_init(&profile, &ws, 100, 10, 10).unwrap();
+    // A pre-receipt client could have left a child grant without a run ID record.
+    workspace_budget_carve(&profile, &ws, "old-agent-1", 10, 1, 1).unwrap();
+    let launch = |path: &Path| {
+        HostedServer::start_with_workspace(ProfileJail::open(path).unwrap(), ws.clone()).unwrap()
+    };
+    let server = launch(&profile);
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let run = "workspace.swarm.run";
+    let status = "workspace.swarm.status";
+    let key = JsonValue::obj(vec![("run_id", JsonValue::str_val("demo"))]);
+    let args = JsonValue::obj(vec![
+        ("run_id", JsonValue::str_val("demo")),
+        ("agents", JsonValue::Int(2)),
+        ("undo", JsonValue::Bool(true)),
+    ]);
+    let code = |reply: &JsonValue| reply.get("error").unwrap().get("code").unwrap().clone();
+    let journal = profile.join("witness.log");
+    let before = fs::read(&journal).unwrap();
+    let receipt = fos.call("alice", true, "first", run, args.clone()).unwrap();
+    assert_eq!(
+        receipt.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{receipt:?}"
+    );
+    assert_eq!(fs::read(&shared).unwrap(), b"original");
+    assert!(!ws.join("swarm/demo/agent-1.txt").exists());
+    let bytes = fs::read(&journal).unwrap();
+    assert!(bytes.starts_with(&before));
+    let data = receipt.get("data").unwrap();
+    let mut mcp = McpUnixClient::new(&server);
+    let lookup = mcp
+        .call_tool("alice", true, "lost", status, key.clone())
+        .unwrap();
+    let reply = lookup.get("result").unwrap().get("envelope").unwrap();
+    assert_eq!(reply.get("ok"), Some(&JsonValue::Bool(true)), "{reply:?}");
+    let saved = reply.get("data").unwrap();
+    assert_eq!(saved.get("op_id"), data.get("op_id"));
+    assert_eq!(saved.get("replayed"), Some(&JsonValue::Bool(true)));
+    assert_eq!(data.get("replayed"), Some(&JsonValue::Bool(false)));
+    let tools = mcp.tools_list(true).unwrap();
+    assert!(
+        tools
+            .get("result")
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t.get("name").and_then(JsonValue::as_str) == Some(status))
+    );
+    fs::write(&shared, b"later change").unwrap();
+    let replay = fos.call("alice", true, "retry", run, args.clone()).unwrap();
+    assert_eq!(replay.get("data"), Some(saved));
+    let denied = fos.call("bob", true, "other", status, key.clone()).unwrap();
+    assert_eq!(code(&denied), JsonValue::str_val("OUTCOME_UNKNOWN"));
+    assert!(
+        !denied
+            .to_canonical_string()
+            .contains(data.get("op_id").unwrap().as_str().unwrap())
+    );
+    let probe = fos
+        .call(
+            "bob",
+            true,
+            "probe",
+            "op.reconcile",
+            JsonValue::obj(vec![("op_id", data.get("op_id").unwrap().clone())]),
+        )
+        .unwrap();
+    assert_eq!(
+        probe.get("data").unwrap().get("status"),
+        Some(&JsonValue::str_val("NotFound"))
+    );
+    let reconcile = JsonValue::obj(vec![("op_id", data.get("op_id").unwrap().clone())]);
+    let recovered = fos
+        .call("alice", true, "mine", "op.reconcile", reconcile.clone())
+        .unwrap();
+    assert_eq!(recovered.get("data").unwrap().get("receipt"), Some(saved));
+    // Filtering Atlas for an agent does not make that agent the caller.
+    for who in ["bob", "alice"] {
+        let view = fos
+            .call(
+                who,
+                true,
+                "view",
+                "workspace.atlas",
+                JsonValue::obj(vec![("agent", JsonValue::str_val("alice"))]),
+            )
+            .unwrap();
+        let records = view
+            .get("data")
+            .unwrap()
+            .get("records")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            records.iter().any(|r| r.get("op_id") == data.get("op_id")),
+            who == "alice"
+        );
+    }
+    for (who, method, request, expected) in [
+        ("bob", run, args.clone(), "IDEMPOTENCY_CONFLICT"),
+        ("alice", run, key.clone(), "IDEMPOTENCY_CONFLICT"),
+        ("alice", status, args.clone(), "INVALID_ARGUMENT"),
+        (
+            "alice",
+            run,
+            parse_json(r#"{"run_id":"old"}"#).unwrap(),
+            "OUTCOME_UNKNOWN",
+        ),
+        (
+            "alice",
+            run,
+            parse_json(r#"{"run_id":"short","agents":8}"#).unwrap(),
+            "BUDGET_EXCEEDED",
+        ),
+        (
+            "alice",
+            run,
+            parse_json(r#"{"run_id":"bad","agents":-1}"#).unwrap(),
+            "INVALID_ARGUMENT",
+        ),
+        (
+            "alice",
+            run,
+            parse_json(r#"{"run_id":"bad","undo":1}"#).unwrap(),
+            "INVALID_ARGUMENT",
+        ),
+        (
+            "alice",
+            run,
+            parse_json(r#"{"run_id":"bad","extra":1}"#).unwrap(),
+            "INVALID_ARGUMENT",
+        ),
+        (
+            "alice",
+            run,
+            parse_json(r#"{"run_id":"blocked","agents":2}"#).unwrap(),
+            "LEASE_CONFLICT",
+        ),
+    ] {
+        let reply = fos.call(who, true, "refuse", method, request).unwrap();
+        assert_eq!(code(&reply), JsonValue::str_val(expected), "{reply:?}");
+    }
+    assert!(server.shutdown().unwrap());
+    assert_eq!(fs::read(&journal).unwrap(), bytes);
+    assert_eq!(
+        fs::read(ws.join("swarm/blocked")).unwrap(),
+        b"not a directory"
+    );
+
+    // Replay real durable prefixes, including a charged edit and a completed
+    // undo without a final receipt. No Atlas file or Depot accompanies them.
+    let records =
+        HostedWitness::verify_and_read_all(&ProfileJail::open(&profile).unwrap(), "witness.log")
+            .unwrap();
+    let first = data.get("before_witness_seq").unwrap().as_u64().unwrap() as usize;
+    let edit = records
+        .iter()
+        .find(|r| {
+            r.kind == WitnessKind::OpCommit
+                && r.payload.get("method").and_then(JsonValue::as_str) == Some("workspace.edit")
+        })
+        .unwrap();
+    assert_eq!(records[first].kind, WitnessKind::OpIntent);
+    assert_eq!(records[first].op_id, records.last().unwrap().op_id);
+    for count in [
+        first + 1,
+        edit.seq as usize,
+        records.len() - 1,
+        records.len(),
+    ] {
+        let cold = root.0.join(format!("cold-{count}"));
+        fs::create_dir(&cold).unwrap();
+        let prefix: Vec<u8> = bytes
+            .split_inclusive(|b| *b == b'\n')
+            .take(count)
+            .flatten()
+            .copied()
+            .collect();
+        fs::write(cold.join("witness.log"), &prefix).unwrap();
+        let server = launch(&cold);
+        let mut client = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        for (method, request) in [(status, key.clone()), (run, args.clone())] {
+            let reply = client
+                .call("alice", true, "recover", method, request)
+                .unwrap();
+            if count == records.len() {
+                assert_eq!(reply.get("data"), Some(saved));
+            } else {
+                assert_eq!(code(&reply), JsonValue::str_val("OUTCOME_UNKNOWN"));
+                let details = reply.get("error").unwrap().get("details").unwrap();
+                assert_eq!(
+                    details.get("intent_seq"),
+                    Some(&JsonValue::Int(first as i64 + 1))
+                );
+                assert_eq!(
+                    details.get("witness_head_seq"),
+                    Some(&JsonValue::Int(count as i64))
+                );
+                assert_eq!(details.get("retryable"), Some(&JsonValue::Bool(false)));
+            }
+        }
+        assert!(server.shutdown().unwrap());
+        assert_eq!(fs::read(cold.join("witness.log")).unwrap(), prefix);
+        assert_eq!(fs::read(&shared).unwrap(), b"later change");
+        if count == records.len() - 1 {
+            // A valid hash chain with the wrong handoff is still not proof.
+            let mut log = HostedWitness::open(&ProfileJail::open(&cold).unwrap(), "witness.log")
+                .unwrap();
+            let mut payload = records.last().unwrap().payload.clone();
+            let JsonValue::Object(fields) = &mut payload else { panic!() };
+            let Some(JsonValue::Object(receipt)) = fields.get_mut("receipt") else { panic!() };
+            receipt.insert("fence_token_2".into(), JsonValue::Int(999));
+            log.append(&records[first].op_id, "alice", WitnessKind::OpCommit, payload)
+                .unwrap();
+            let altered = fs::read(cold.join("witness.log")).unwrap();
+            let server = launch(&cold);
+            let mut client = FosUnixClient::new(server.nerve_socket().to_path_buf());
+            for (method, request) in [(status, &key), (run, &args), ("op.reconcile", &reconcile)] {
+                let reply = client.call("alice", true, "bad", method, request.clone()).unwrap();
+                assert_eq!(code(&reply), JsonValue::str_val("OUTCOME_UNKNOWN"));
+            }
+            assert!(server.shutdown().unwrap());
+            assert_eq!(fs::read(cold.join("witness.log")).unwrap(), altered);
+            assert_eq!(fs::read(&shared).unwrap(), b"later change");
+        }
+    }
 }
 
 // Use a new process on each call. Neither an in-memory dedup table nor the
@@ -2196,6 +2441,161 @@ fn workspace_checks_live_broker_material_before_publication() {
     assert!(restarted.shutdown().unwrap());
 }
 
+// Exercise the same public stream a stock MCP client sees, without the
+// profile owner's in-process authority or client-side request builder.
+fn verify_scoped_mcp(server: &HostedServer) {
+    fn connect(server: &HostedServer) -> BufReader<UnixStream> {
+        let stream = UnixStream::connect(server.mcp_socket()).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        BufReader::new(stream)
+    }
+    fn rpc(peer: &mut BufReader<UnixStream>, line: &str) -> JsonValue {
+        writeln!(peer.get_mut(), "{line}").unwrap();
+        let mut response = String::new();
+        assert_ne!(peer.read_line(&mut response).unwrap(), 0, "{line}");
+        parse_json(response.trim_end()).unwrap()
+    }
+    fn error(reply: &JsonValue) -> i64 {
+        reply
+            .get("error")
+            .unwrap()
+            .get("code")
+            .unwrap()
+            .as_i64()
+            .unwrap()
+    }
+    const INIT: &str = r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"owner","version":"1"},"capabilities":{}}}"#;
+    const READY: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    const LIST: &str = r#"{"jsonrpc":"2.0","id":"7","method":"tools/list"}"#;
+    const CALL: &str = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fos_workspace_situation","arguments":{"workspace":"bound"}}}"#;
+    let mut first = connect(server);
+    let init = rpc(&mut first, INIT);
+    assert_eq!(init.get("id"), Some(&JsonValue::Int(7)), "{init:?}");
+    let result = init.get("result").unwrap();
+    assert_eq!(
+        result.get("protocolVersion").unwrap().as_str(),
+        Some("2024-11-05")
+    );
+    assert!(result.get("capabilities").unwrap().get("tools").is_some());
+    assert_eq!(error(&rpc(&mut first, LIST)), -32600);
+    writeln!(first.get_mut(), "{READY}").unwrap();
+    let list = rpc(&mut first, LIST);
+    assert_eq!(list.get("id").unwrap().as_str(), Some("7"));
+    let tools = list
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        tools[0].get("name").unwrap().as_str(),
+        Some("fos_workspace_situation")
+    );
+    let schema = tools[0].get("inputSchema").unwrap();
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        schema.get("required").unwrap().as_array().unwrap(),
+        &[JsonValue::str_val("workspace")]
+    );
+    let mut second = connect(server);
+    assert_eq!(error(&rpc(&mut second, CALL)), -32600);
+    assert_eq!(error(&rpc(&mut first, INIT)), -32600);
+    for invalid in ["null", "true", "{}", "[]"] {
+        let reply = rpc(&mut first, &CALL.replace(":9,", &format!(":{invalid},")));
+        assert_eq!(error(&reply), -32600);
+        assert_eq!(reply.get("id"), Some(&JsonValue::Null));
+    }
+    let duplicate = CALL.replace("\"id\":9", "\"id\":9,\"id\":10");
+    assert_eq!(error(&rpc(&mut first, &duplicate)), -32700);
+    let ping = r#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#;
+    assert_eq!(rpc(&mut first, ping).get("id"), Some(&JsonValue::Int(11)));
+    let mixed = r#"{"jsonrpc":"2.0","id":12,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+    assert_eq!(error(&rpc(&mut first, mixed)), -32600);
+    assert_eq!(
+        error(&rpc(&mut first, &mixed.replace("\"2026-07-28\"", "7"))),
+        -32602
+    );
+    assert_eq!(
+        error(&rpc(
+            &mut first,
+            &CALL.replace("\"name\":", "\"principal\":\"admin\",\"name\":")
+        )),
+        -32602
+    );
+    assert_eq!(
+        error(&rpc(&mut first, &CALL.replace("\"bound\"", "\"/etc\""))),
+        -32602
+    );
+    for hidden in ["workspace.edit", "fos_workspace_edit", "identity.enroll"] {
+        let denied = rpc(&mut first, &CALL.replace("fos_workspace_situation", hidden));
+        let result = denied.get("result").unwrap();
+        assert_eq!(result.get("isError"), Some(&JsonValue::Bool(true)));
+        let env = result.get("structuredContent").unwrap();
+        assert_eq!(
+            env.get("error").unwrap().get("code").unwrap().as_str(),
+            Some("PERMISSION_DENIED")
+        );
+    }
+    let reply = rpc(&mut first, CALL);
+    let result = reply.get("result").unwrap();
+    assert_eq!(
+        result.get("isError"),
+        Some(&JsonValue::Bool(false)),
+        "{reply:?}"
+    );
+    let env = result.get("structuredContent").unwrap();
+    assert_eq!(
+        env.get("meta").unwrap().get("posture").unwrap().as_str(),
+        Some("OBSERVE_ONLY")
+    );
+    let data = env.get("data").unwrap();
+    assert_eq!(data.get("budget_total").unwrap().as_str(), Some("200"));
+    assert_eq!(data.get("active_lease_count").unwrap().as_str(), Some("0"));
+    assert!(!reply.to_canonical_string().contains("workspace_root"));
+    assert!(!reply.to_canonical_string().contains("child_budgets"));
+    drop(first);
+    drop(second);
+
+    let empty = CleanupDir(temp_profile_dir("no-grant"));
+    let restricted = HostedServer::start(ProfileJail::open(&empty.0).unwrap()).unwrap();
+    let mut peer = connect(&restricted);
+    rpc(&mut peer, INIT);
+    writeln!(peer.get_mut(), "{READY}").unwrap();
+    let list = rpc(&mut peer, LIST);
+    assert!(
+        list.get("result")
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let denied = rpc(&mut peer, CALL);
+    assert_eq!(
+        denied.get("result").unwrap().get("isError"),
+        Some(&JsonValue::Bool(true))
+    );
+    // Shutdown must revoke the session and wake the reader even when its
+    // next frame never completes. No partial request can earn a reply.
+    write!(peer.get_mut(), "{{\"jsonrpc\":").unwrap();
+    assert!(restricted.shutdown().unwrap());
+    let mut trailing = String::new();
+    match peer.read_line(&mut trailing) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected closed MCP session, got {other:?}"),
+    }
+    assert!(trailing.is_empty());
+}
+
 /// Verify real workspace operations (lease, edit, fork, compare, promote, undo, Atlas sync)
 /// over live `nerve.sock` (`FosUnixClient`) and `mcp.sock` (`McpUnixClient` JSON-RPC 2.0).
 fn verify_live_unix_socket_workspace_mcp_and_fos() {
@@ -2211,17 +2611,32 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
     let jail = ProfileJail::open(&profile).expect("open jail");
     let server = HostedServer::start_with_workspace(jail, workspace.clone())
         .expect("start workspace-bound HostedServer");
+    verify_scoped_mcp(&server);
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
-    let mut mcp = McpUnixClient::new(server.mcp_socket().to_path_buf());
+    let mut mcp = McpUnixClient::new(&server);
 
     // MCP tools/list advertises both core + all 10 workspace tools (>= 18).
     let list = mcp.tools_list(true).expect("tools/list");
+    assert_eq!(
+        list.get("result")
+            .unwrap()
+            .get("meta")
+            .unwrap()
+            .get("posture")
+            .unwrap()
+            .as_str(),
+        Some("COOPERATIVE_GATE")
+    );
     let tools = list
         .get("result")
         .and_then(|r| r.get("tools"))
         .and_then(JsonValue::as_array)
         .expect("tools array");
-    assert!(tools.len() >= 18, "expected >=18 tools, got {}", tools.len());
+    assert!(
+        tools.len() >= 18,
+        "expected >=18 tools, got {}",
+        tools.len()
+    );
 
     // Acquire lease over nerve.sock, contend over mcp.sock -> LEASE_CONFLICT!
     let acq = fos

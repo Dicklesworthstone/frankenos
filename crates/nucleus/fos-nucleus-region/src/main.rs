@@ -181,13 +181,15 @@ fn cmd_hand_worked() -> Result<(), String> {
     if trace_4k != trace_16k {
         return Err("4 KiB and 16 KiB replay traces diverged!".into());
     }
-    // Byte-for-byte deterministic repeat check.
+    // This fixture has no page charges. fos-refine compares actual buffer
+    // registrations separately against the lab's per-granule intervals.
     let repeat_4k = run_hand_worked_12_unit(SUPPORTED_PAGE_SIZES[0])?;
-    if repeat_4k != trace_4k {
+    let repeat_16k = run_hand_worked_12_unit(SUPPORTED_PAGE_SIZES[1])?;
+    if repeat_4k != trace_4k || repeat_16k != trace_16k {
         return Err("replay was non-deterministic!".into());
     }
     println!(
-        "{{\"check\":\"hand-worked\",\"status\":\"passed\",\"page_sizes\":[4096,16384],\"root_free\":10,\"root_spent\":2,\"tombstones\":1,\"byte_identical_across_granules\":true}}"
+        "{{\"check\":\"hand-worked\",\"status\":\"passed\",\"page_sizes\":[4096,16384],\"root_free\":10,\"root_spent\":2,\"tombstones\":1,\"cost_trace_equal\":true,\"replayed_profiles\":2}}"
     );
     Ok(())
 }

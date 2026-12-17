@@ -411,6 +411,42 @@ pub fn validate_agent_envelope(
                 detail: "error class, write disposition or retry advice conflicts with D.2".into(),
             });
         }
+        if exit_code == 11 {
+            let fix_lower = err
+                .get("fix")
+                .map(JsonValue::to_canonical_string)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let mentions_mutator = fix_lower.contains("lease acquire")
+                || fix_lower.contains("lease revoke")
+                || fix_lower.contains("fos_lease_acquire")
+                || fix_lower.contains("fos_lease_revoke")
+                || fix_lower.contains("resend");
+            let mentions_status = fix_lower.contains("status");
+            if mentions_mutator && !mentions_status {
+                return Err(ContractViolation {
+                    row: "ExitCodes",
+                    code: "RESEND_ADVICE_FORBIDDEN",
+                    detail: "unknown outcome (exit 11) must advise status/probe, never resend"
+                        .into(),
+                });
+            }
+        }
+        if exit_code == 6 {
+            let err_code = err
+                .get("code")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if err_code.contains("LOST") || err_code.contains("UNKNOWN") {
+                return Err(ContractViolation {
+                    row: "ExitCodes",
+                    code: "MISCLASSIFIED_BUDGET_EXIT",
+                    detail: "lost/unknown dispatch outcome must use exit 11, not budget exit 6"
+                        .into(),
+                });
+            }
+        }
         // Reject bypass hints in `fix` or `safe_alternative`.
         for hint_key in ["fix", "safe_alternative"] {
             if let Some(v) = err.get(hint_key) {
@@ -515,6 +551,49 @@ pub fn validate_agent_envelope(
         }
     }
 
+    Ok(())
+}
+
+/// Strict Appendix D envelope validation additionally checking backend embedding provenance
+/// and replay honesty (`fos-g4bbx`).
+pub fn validate_agent_envelope_strict(
+    env: &JsonValue,
+    foreign_canaries: &[&str],
+    expected_embedding: Option<&str>,
+    require_replayed: Option<bool>,
+) -> Result<(), ContractViolation> {
+    validate_agent_envelope(env, foreign_canaries)?;
+    let meta = env.get("meta").and_then(JsonValue::as_object);
+    if let Some(expected_emb) = expected_embedding {
+        let observed = meta
+            .and_then(|m| m.get("embedding"))
+            .and_then(JsonValue::as_str);
+        if observed != Some(expected_emb) {
+            return Err(ContractViolation {
+                row: "Provenance",
+                code: "UPWARD_EMBEDDING_RELABEL",
+                detail: format!(
+                    "expected producing embedding `{expected_emb}`, observed {observed:?}"
+                ),
+            });
+        }
+    }
+    if require_replayed == Some(true) {
+        let meta_replayed = meta
+            .and_then(|m| m.get("replayed"))
+            .and_then(JsonValue::as_bool);
+        let data_replayed = env
+            .get("data")
+            .and_then(|d| d.get("replayed"))
+            .and_then(JsonValue::as_bool);
+        if meta_replayed != Some(true) && data_replayed != Some(true) {
+            return Err(ContractViolation {
+                row: "Idempotency",
+                code: "HIDDEN_REPLAY_DEFECT",
+                detail: "replayed response failed to report replayed=true".into(),
+            });
+        }
+    }
     Ok(())
 }
 

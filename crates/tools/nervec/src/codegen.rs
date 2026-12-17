@@ -1,7 +1,7 @@
 //! Deterministic 8-artifact generator (`fos-ixi`, §23.2, Appendix D.10) and
 //! generated-binding wire verifier across IPC, MCP, and CLI surfaces.
 
-use crate::ast::{InterfaceDef, MethodDef, TypeExpr};
+use crate::ast::{EffectClass, InterfaceDef, MethodDef, TypeExpr};
 use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::sha256::sha256_hex;
 use std::collections::BTreeMap;
@@ -149,6 +149,236 @@ fn type_contains_untrusted(
     }
 }
 
+fn to_pascal_case(name: &str) -> String {
+    let mut out = String::new();
+    for part in name.split('_') {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    out
+}
+
+fn ipc_field_serializer(expr: &str, ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named(n) => match n.as_str() {
+            "u64" | "i64" | "u128" | "i128" => format!("format!(\"\\\"{{}}\\\"\", {expr})"),
+            "u8" | "u16" | "u32" | "i32" => format!("format!(\"{{}}\", {expr})"),
+            "bool" => {
+                format!("if *{expr} {{ \"true\".to_string() }} else {{ \"false\".to_string() }}")
+            }
+            _ => format!("escape_json_str({expr}.as_str())"),
+        },
+        TypeExpr::Option(inner) => ipc_field_serializer(expr, inner),
+        _ => format!("escape_json_str(&format!(\"{{:?}}\", {expr}))"),
+    }
+}
+
+fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
+    let mut out = String::new();
+    out.push_str("\n#[allow(dead_code)]\npub mod generated_ipc_client {\n");
+    out.push_str("    use std::io::{BufRead, BufReader, Read, Write};\n");
+    out.push_str("    use std::os::unix::net::UnixStream;\n");
+    out.push_str("    use std::path::Path;\n");
+    out.push_str("    use std::time::Duration;\n\n");
+    out.push_str("    pub const WIRE_PROTOCOL: &str = \"nerve-ipc-v1\";\n\n");
+    out.push_str("    #[derive(Clone, Debug, Default)]\n");
+    out.push_str("    pub struct IpcCallContext {\n");
+    out.push_str("        pub principal: String,\n");
+    out.push_str("        pub grants: Vec<String>,\n");
+    out.push_str("        pub session: Option<String>,\n");
+    out.push_str("        pub epoch: Option<u64>,\n");
+    out.push_str("        pub session_mac: Option<String>,\n");
+    out.push_str("        pub mode: Option<String>,\n");
+    out.push_str("        pub drop_reply: bool,\n");
+    out.push_str("        pub drop_reply_on_commit: bool,\n");
+    out.push_str("        pub require_approval: bool,\n");
+    out.push_str("    }\n\n");
+    out.push_str("    #[derive(Clone, Debug, PartialEq, Eq)]\n");
+    out.push_str("    pub enum IpcTransportOutcome {\n");
+    out.push_str("        Reply(String),\n");
+    out.push_str("        UnavailableBeforeAdmission(String),\n");
+    out.push_str("        ReplyLostUnknown(String),\n");
+    out.push_str("    }\n\n");
+    out.push_str("    pub fn escape_json_str(s: &str) -> String {\n");
+    out.push_str("        let mut out = String::with_capacity(s.len() + 2);\n");
+    out.push_str("        out.push('\"');\n");
+    out.push_str("        for ch in s.chars() {\n");
+    out.push_str("            match ch {\n");
+    out.push_str("                '\"' => out.push_str(\"\\\\\\\"\"),\n");
+    out.push_str("                '\\\\' => out.push_str(\"\\\\\\\\\"),\n");
+    out.push_str("                '\\n' => out.push_str(\"\\\\n\"),\n");
+    out.push_str("                '\\r' => out.push_str(\"\\\\r\"),\n");
+    out.push_str("                '\\t' => out.push_str(\"\\\\t\"),\n");
+    out.push_str("                c if (c as u32) < 0x20 => out.push_str(&format!(\"\\\\u{:04x}\", c as u32)),\n");
+    out.push_str("                c => out.push(c),\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("        out.push('\"');\n");
+    out.push_str("        out\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fn encode_frame(ctx: &IpcCallContext, method: &str, args_pairs: &[(String, String)]) -> String {\n");
+    out.push_str("        let mut fields: Vec<(String, String)> = vec![\n");
+    out.push_str("            (\"surface\".to_string(), escape_json_str(\"ipc\")),\n");
+    out.push_str("            (\"wire_protocol\".to_string(), escape_json_str(WIRE_PROTOCOL)),\n");
+    out.push_str("            (\"method\".to_string(), escape_json_str(method)),\n");
+    out.push_str("            (\"principal\".to_string(), escape_json_str(&ctx.principal)),\n");
+    out.push_str("        ];\n");
+    out.push_str("        let grants_json: Vec<String> = ctx.grants.iter().map(|g| escape_json_str(g)).collect();\n");
+    out.push_str("        fields.push((\"grants\".to_string(), format!(\"[{}]\", grants_json.join(\",\"))));\n");
+    out.push_str("        if let Some(ref s) = ctx.session {\n");
+    out.push_str("            fields.push((\"session\".to_string(), escape_json_str(s)));\n");
+    out.push_str("        }\n");
+    out.push_str("        if let Some(ep) = ctx.epoch {\n");
+    out.push_str("            fields.push((\"epoch\".to_string(), format!(\"\\\"{ep}\\\"\")));\n");
+    out.push_str("        }\n");
+    out.push_str("        if let Some(ref mac) = ctx.session_mac {\n");
+    out.push_str("            fields.push((\"session_mac\".to_string(), escape_json_str(mac)));\n");
+    out.push_str("        }\n");
+    out.push_str("        if let Some(ref mode) = ctx.mode {\n");
+    out.push_str("            fields.push((\"mode\".to_string(), escape_json_str(mode)));\n");
+    out.push_str("        }\n");
+    out.push_str("        if ctx.drop_reply {\n");
+    out.push_str("            fields.push((\"drop_reply\".to_string(), \"true\".to_string()));\n");
+    out.push_str("        }\n");
+    out.push_str("        if ctx.drop_reply_on_commit {\n");
+    out.push_str(
+        "            fields.push((\"drop_reply_on_commit\".to_string(), \"true\".to_string()));\n",
+    );
+    out.push_str("        }\n");
+    out.push_str("        if ctx.require_approval {\n");
+    out.push_str(
+        "            fields.push((\"require_approval\".to_string(), \"true\".to_string()));\n",
+    );
+    out.push_str("        }\n");
+    out.push_str("        let args_str: Vec<String> = args_pairs.iter().map(|(k, v)| format!(\"{}:{v}\", escape_json_str(k))).collect();\n");
+    out.push_str(
+        "        fields.push((\"args\".to_string(), format!(\"{{{}}}\", args_str.join(\",\"))));\n",
+    );
+    out.push_str("        let body: Vec<String> = fields.iter().map(|(k, v)| format!(\"{}:{v}\", escape_json_str(k))).collect();\n");
+    out.push_str("        format!(\"{{{}}}\", body.join(\",\"))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    pub fn encode_status_ipc_frame(\n");
+    out.push_str("        ctx: &IpcCallContext,\n");
+    out.push_str("        operation: &str,\n");
+    out.push_str("        idempotency_key: &str,\n");
+    out.push_str("        withhold_holder: Option<bool>,\n");
+    out.push_str("        clearance: Option<bool>,\n");
+    out.push_str("    ) -> String {\n");
+    out.push_str("        let mut args = vec![\n");
+    out.push_str("            (\"operation\".to_string(), escape_json_str(operation)),\n");
+    out.push_str(
+        "            (\"idempotency_key\".to_string(), escape_json_str(idempotency_key)),\n",
+    );
+    out.push_str("        ];\n");
+    out.push_str("        if let Some(wh) = withhold_holder {\n");
+    out.push_str("            args.push((\"withhold_holder\".to_string(), if wh { \"true\" } else { \"false\" }.to_string()));\n");
+    out.push_str("        }\n");
+    out.push_str("        if let Some(cl) = clearance {\n");
+    out.push_str("            args.push((\"clearance\".to_string(), if cl { \"true\" } else { \"false\" }.to_string()));\n");
+    out.push_str("        }\n");
+    out.push_str("        encode_frame(ctx, \"status\", &args)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    pub fn invoke_ipc_unix(sock_path: &Path, frame_json: &str, is_mutation: bool) -> IpcTransportOutcome {\n");
+    out.push_str("        let mut stream = match UnixStream::connect(sock_path) {\n");
+    out.push_str("            Ok(s) => s,\n");
+    out.push_str("            Err(e) => return IpcTransportOutcome::UnavailableBeforeAdmission(format!(\"connect failed: {e}\")),\n");
+    out.push_str("        };\n");
+    out.push_str("        let timeout = Some(Duration::from_secs(5));\n");
+    out.push_str("        let _ = stream.set_read_timeout(timeout);\n");
+    out.push_str("        let _ = stream.set_write_timeout(timeout);\n");
+    out.push_str("        if let Err(e) = stream.write_all(format!(\"{frame_json}\\n\").as_bytes()).and_then(|()| stream.flush()) {\n");
+    out.push_str("            return if is_mutation {\n");
+    out.push_str("                IpcTransportOutcome::ReplyLostUnknown(format!(\"write interrupted: {e}\"))\n");
+    out.push_str("            } else {\n");
+    out.push_str("                IpcTransportOutcome::UnavailableBeforeAdmission(format!(\"read write failed: {e}\"))\n");
+    out.push_str("            };\n");
+    out.push_str("        }\n");
+    out.push_str("        let mut reader = BufReader::new(stream).take(1 << 20);\n");
+    out.push_str("        let mut line = String::new();\n");
+    out.push_str("        match reader.read_line(&mut line) {\n");
+    out.push_str("            Ok(n) if n > 0 && line.ends_with('\\n') => IpcTransportOutcome::Reply(line.trim().to_string()),\n");
+    out.push_str("            _ => {\n");
+    out.push_str("                if is_mutation {\n");
+    out.push_str("                    IpcTransportOutcome::ReplyLostUnknown(\"lost reply after possible mutation dispatch\".to_string())\n");
+    out.push_str("                } else {\n");
+    out.push_str("                    IpcTransportOutcome::UnavailableBeforeAdmission(\"lost reply on read-only query\".to_string())\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+
+    for svc in &iface.services {
+        for m in &svc.methods {
+            let struct_name = format!("{}WireArgs", to_pascal_case(&m.name));
+            out.push_str("    #[derive(Clone, Debug)]\n");
+            out.push_str(&format!("    pub struct {struct_name} {{\n"));
+            for p in &m.params {
+                out.push_str(&format!(
+                    "        pub {}: {},\n",
+                    p.name,
+                    rust_type_for(&p.ty)
+                ));
+            }
+            if m.dry_run {
+                out.push_str("        pub dry_run: Option<bool>,\n");
+            }
+            if m.idempotency_key {
+                out.push_str("        pub idempotency_key: Option<String>,\n");
+            }
+            if matches!(m.effect, Some(EffectClass::R2 | EffectClass::R3)) {
+                out.push_str("        pub approval_id: Option<String>,\n");
+                out.push_str("        pub approval_token: Option<String>,\n");
+            }
+            out.push_str("        pub withhold_holder: Option<bool>,\n");
+            out.push_str("        pub clearance: Option<bool>,\n");
+            out.push_str("    }\n\n");
+
+            out.push_str(&format!(
+                "    pub fn encode_{}_ipc_frame(ctx: &IpcCallContext, args: &{struct_name}) -> String {{\n",
+                m.name
+            ));
+            out.push_str("        let mut pairs: Vec<(String, String)> = Vec::new();\n");
+            for p in &m.params {
+                if let TypeExpr::Option(inner) = &p.ty {
+                    let ser = ipc_field_serializer("v", inner);
+                    out.push_str(&format!(
+                        "        if let Some(ref v) = args.{} {{\n            pairs.push((\"{}\".to_string(), {ser}));\n        }}\n",
+                        p.name, p.name
+                    ));
+                } else {
+                    let ser = ipc_field_serializer(&format!("(&args.{})", p.name), &p.ty);
+                    out.push_str(&format!(
+                        "        pairs.push((\"{}\".to_string(), {ser}));\n",
+                        p.name
+                    ));
+                }
+            }
+            if m.dry_run {
+                out.push_str("        if let Some(dr) = args.dry_run {\n            pairs.push((\"dry_run\".to_string(), if dr { \"true\" } else { \"false\" }.to_string()));\n        }\n");
+            }
+            if m.idempotency_key {
+                out.push_str("        if let Some(ref k) = args.idempotency_key {\n            pairs.push((\"idempotency_key\".to_string(), escape_json_str(k)));\n        }\n");
+            }
+            if matches!(m.effect, Some(EffectClass::R2 | EffectClass::R3)) {
+                out.push_str("        if let Some(ref aid) = args.approval_id {\n            pairs.push((\"approval_id\".to_string(), escape_json_str(aid)));\n        }\n");
+                out.push_str("        if let Some(ref atok) = args.approval_token {\n            pairs.push((\"approval_token\".to_string(), escape_json_str(atok)));\n        }\n");
+            }
+            out.push_str("        if let Some(wh) = args.withhold_holder {\n            pairs.push((\"withhold_holder\".to_string(), if wh { \"true\" } else { \"false\" }.to_string()));\n        }\n");
+            out.push_str("        if let Some(cl) = args.clearance {\n            pairs.push((\"clearance\".to_string(), if cl { \"true\" } else { \"false\" }.to_string()));\n        }\n");
+            out.push_str(&format!(
+                "        encode_frame(ctx, \"{}\", &pairs)\n",
+                m.name
+            ));
+            out.push_str("    }\n\n");
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
 fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     let mut out = String::new();
     out.push_str("// GENERATED BY nervec 0.1.0 — DO NOT EDIT BY HAND.\n");
@@ -229,6 +459,7 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
         }
         out.push_str("}\n");
     }
+    out.push_str(&generate_ipc_client_module(iface));
     out
 }
 

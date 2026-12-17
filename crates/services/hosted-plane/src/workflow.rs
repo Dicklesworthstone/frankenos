@@ -1031,6 +1031,53 @@ fn rebuild_and_persist_atlas(jail: &ProfileJail) -> Result<HostedAtlas, Workflow
         .map_err(WorkflowError::from_plane)
 }
 
+// A swarm is one writer. Reopening the stores between steps would release the
+// profile lock, let another edit into the undo interval and repeatedly scan the
+// whole journal. Single commands still open only after validating their input.
+struct WorkspaceWriter<'a> {
+    profile: WorkspaceProfile<'a>,
+    workspace_root: &'a Path,
+    stores: Option<(ProfileJail, HostedWitness, Depot, File)>,
+    batch_atlas: Option<HostedAtlas>,
+}
+
+impl<'a> WorkspaceWriter<'a> {
+    fn new(profile: WorkspaceProfile<'a>, workspace_root: &'a Path) -> Self {
+        Self {
+            profile,
+            workspace_root,
+            stores: None,
+            batch_atlas: None,
+        }
+    }
+
+    fn stores(&mut self) -> Result<&mut (ProfileJail, HostedWitness, Depot, File), WorkflowError> {
+        Ok(match &mut self.stores {
+            Some(stores) => stores,
+            slot @ None => slot.insert(open_profile_stores(self.profile.root)?),
+        })
+    }
+
+    fn cut_digest(&mut self) -> Result<String, WorkflowError> {
+        let Some((jail, witness, ..)) = &self.stores else {
+            return Err(WorkflowError::new(
+                "INVARIANT_VIOLATION",
+                "missing writer",
+                JsonValue::Null,
+            ));
+        };
+        // The bus publishes the final view on reload. Intermediate swarm
+        // replies are private, but must still describe the exact Witness cut.
+        if let Some(atlas) = &mut self.batch_atlas {
+            for event in &witness.records()[atlas.applied_seq as usize..] {
+                atlas.apply(event).map_err(WorkflowError::from_plane)?;
+            }
+            return Ok(atlas.cut_digest.clone());
+        }
+        Ok(rebuild_and_persist_atlas(jail)?.cut_digest)
+    }
+}
+
 fn seal_snapshot_in_depot(
     depot: &mut Depot,
     witness: &mut HostedWitness,
@@ -1225,9 +1272,25 @@ pub fn workspace_budget_carve(
     cleanup_reserve: u64,
     final_turn_reserve: u64,
 ) -> Result<JsonValue, WorkflowError> {
+    carve_in(
+        &mut WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root),
+        agent,
+        amount,
+        cleanup_reserve,
+        final_turn_reserve,
+    )
+}
+
+fn carve_in(
+    writer: &mut WorkspaceWriter<'_>,
+    agent: &str,
+    amount: u64,
+    cleanup_reserve: u64,
+    final_turn_reserve: u64,
+) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
-    let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
+    let ws = WorkspaceJail::open(writer.workspace_root)?;
+    let (_, witness, ..) = writer.stores()?;
     let mut proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
@@ -1292,7 +1355,6 @@ pub fn workspace_budget_carve(
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
-    let atlas = rebuild_and_persist_atlas(&jail)?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -1300,7 +1362,7 @@ pub fn workspace_budget_carve(
             ("child_budget", budget_to_json(&child_ledger)),
             ("root_available_after", JsonValue::Int(remaining_root as i64)),
             ("witness_seq", JsonValue::Int(rec.seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(writer.cut_digest()?)),
         ]),
     ))
 }
@@ -1314,11 +1376,25 @@ pub fn workspace_lease_acquire(
     rel_path: &str,
     reason: &str,
 ) -> Result<JsonValue, WorkflowError> {
+    acquire_in(
+        &mut WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root),
+        agent,
+        rel_path,
+        reason,
+    )
+}
+
+fn acquire_in(
+    writer: &mut WorkspaceWriter<'_>,
+    agent: &str,
+    rel_path: &str,
+    reason: &str,
+) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
-    let ws = WorkspaceJail::open(workspace_root)?;
+    let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
-    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
-    ensure_disjoint_roots(&jail, &ws)?;
+    let (jail, witness, ..) = writer.stores()?;
+    ensure_disjoint_roots(jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
@@ -1341,7 +1417,7 @@ pub fn workspace_lease_acquire(
 
     if let Some(existing) = proj.active_leases.get(&norm_path) {
         if existing.holder == agent {
-            let atlas = rebuild_and_persist_atlas(&jail)?;
+            let digest = writer.cut_digest()?;
             return Ok(ok_envelope(
                 "COOPERATIVE_GATE",
                 JsonValue::obj(vec![
@@ -1351,7 +1427,7 @@ pub fn workspace_lease_acquire(
                     ("fence_token", JsonValue::Int(existing.fence_token as i64)),
                     ("reentrant", JsonValue::Bool(true)),
                     ("advisory_only", JsonValue::Bool(true)),
-                    ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+                    ("atlas_cut_digest", JsonValue::str_val(digest)),
                 ]),
             ));
         }
@@ -1369,7 +1445,7 @@ pub fn workspace_lease_acquire(
                 ]),
             )
             .map_err(WorkflowError::from_plane)?;
-        let _ = rebuild_and_persist_atlas(&jail)?;
+        writer.cut_digest()?;
         return Err(WorkflowError::new(
             "LEASE_CONFLICT",
             format!(
@@ -1433,7 +1509,7 @@ pub fn workspace_lease_acquire(
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
-    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let digest = writer.cut_digest()?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -1444,7 +1520,7 @@ pub fn workspace_lease_acquire(
             ("reentrant", JsonValue::Bool(false)),
             ("advisory_only", JsonValue::Bool(true)),
             ("witness_seq", JsonValue::Int(rec.seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(digest)),
         ]),
     ))
 }
@@ -1456,11 +1532,23 @@ pub fn workspace_lease_release(
     agent: &str,
     rel_path: &str,
 ) -> Result<JsonValue, WorkflowError> {
+    release_in(
+        &mut WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root),
+        agent,
+        rel_path,
+    )
+}
+
+fn release_in(
+    writer: &mut WorkspaceWriter<'_>,
+    agent: &str,
+    rel_path: &str,
+) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
-    let ws = WorkspaceJail::open(workspace_root)?;
+    let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
-    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
-    ensure_disjoint_roots(&jail, &ws)?;
+    let (jail, witness, ..) = writer.stores()?;
+    ensure_disjoint_roots(jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
@@ -1500,7 +1588,7 @@ pub fn workspace_lease_release(
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
-    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let digest = writer.cut_digest()?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -1508,7 +1596,7 @@ pub fn workspace_lease_release(
             ("path", JsonValue::str_val(&norm_path)),
             ("lease_id", JsonValue::str_val(&existing.lease_id)),
             ("witness_seq", JsonValue::Int(rec.seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(digest)),
         ]),
     ))
 }
@@ -1619,6 +1707,24 @@ pub fn workspace_edit(
     cost: u64,
     idempotency_key: Option<&str>,
 ) -> Result<JsonValue, WorkflowError> {
+    edit_in(
+        &mut WorkspaceWriter::new(profile, workspace_root),
+        agent,
+        rel_path,
+        new_bytes,
+        cost,
+        idempotency_key,
+    )
+}
+
+fn edit_in(
+    writer: &mut WorkspaceWriter<'_>,
+    agent: &str,
+    rel_path: &str,
+    new_bytes: &[u8],
+    cost: u64,
+    idempotency_key: Option<&str>,
+) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
     if let Some(key) = idempotency_key {
         validate_edit_key(key)?;
@@ -1637,9 +1743,10 @@ pub fn workspace_edit(
             JsonValue::Null,
         ));
     }
-    let ws = WorkspaceJail::open(workspace_root)?;
+    let profile = writer.profile;
+    let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, phys_path) = ws.resolve_rel(rel_path)?;
-    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile.root)?;
+    let (jail, witness, depot, _) = writer.stores()?;
     let mut proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
@@ -1682,7 +1789,7 @@ pub fn workspace_edit(
     };
 
     // 3. Refuse before spending, snapshotting or publishing the supplied bytes.
-    profile.require_custody(&jail)?;
+    profile.require_custody(jail)?;
     if profile.protected(new_bytes) {
         let ref_op = format!("op-edit-refused-{}", witness.head_seq() + 1);
         witness
@@ -1698,7 +1805,7 @@ pub fn workspace_edit(
                 ]),
             )
             .map_err(WorkflowError::from_plane)?;
-        let _ = rebuild_and_persist_atlas(&jail)?;
+        writer.cut_digest()?;
         return Err(WorkflowError::new(
             "EXFIL_REFUSED",
             format!("refused writing protected material into `{norm_path}`"),
@@ -1747,8 +1854,8 @@ pub fn workspace_edit(
         })?;
         let pre_root = format!("snap-s{op_seq}-pre");
         let (digest, _gen) = seal_snapshot_in_depot(
-            &mut depot,
-            &mut witness,
+            depot,
+            witness,
             agent,
             &format!("{op_id}-pre"),
             &pre_root,
@@ -1761,8 +1868,8 @@ pub fn workspace_edit(
 
     let post_root = format!("snap-s{op_seq}-post");
     let (sealed_post_digest, _post_gen) = seal_snapshot_in_depot(
-        &mut depot,
-        &mut witness,
+        depot,
+        witness,
         agent,
         &format!("{op_id}-post"),
         &post_root,
@@ -1829,7 +1936,7 @@ pub fn workspace_edit(
             ]),
         )
         .map_err(|_| edit_unknown(Some(&op_id)))?;
-    let atlas = rebuild_and_persist_atlas(&jail).map_err(|_| edit_unknown(Some(&op_id)))?;
+    let digest = writer.cut_digest().map_err(|_| edit_unknown(Some(&op_id)))?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -1850,7 +1957,7 @@ pub fn workspace_edit(
             ("post_digest", JsonValue::str_val(&sealed_post_digest)),
             ("bytes_written", JsonValue::Int(new_bytes.len() as i64)),
             ("witness_seq", JsonValue::Int(commit_rec.seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(digest)),
         ]),
     ))
 }
@@ -1865,12 +1972,28 @@ pub fn workspace_undo(
     to_seq: Option<u64>,
     force: bool,
 ) -> Result<JsonValue, WorkflowError> {
+    undo_in(
+        &mut WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root),
+        actor,
+        filter_agent,
+        to_seq,
+        force,
+    )
+}
+
+fn undo_in(
+    writer: &mut WorkspaceWriter<'_>,
+    actor: &str,
+    filter_agent: Option<&str>,
+    to_seq: Option<u64>,
+    force: bool,
+) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(actor)?;
     if let Some(a) = filter_agent {
         validate_agent_name(a)?;
     }
-    let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile_root)?;
+    let ws = WorkspaceJail::open(writer.workspace_root)?;
+    let (_, witness, depot, _) = writer.stores()?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
@@ -2061,7 +2184,8 @@ pub fn workspace_undo(
         ]));
     }
 
-    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let head = witness.head_seq();
+    let digest = writer.cut_digest()?;
     let (tree_digest, file_count) = ws.tree_digest()?;
     let matches_initial = proj.initial_tree_digest.as_deref() == Some(tree_digest.as_str());
     Ok(ok_envelope(
@@ -2072,10 +2196,406 @@ pub fn workspace_undo(
             ("workspace_tree_digest", JsonValue::str_val(&tree_digest)),
             ("workspace_file_count", JsonValue::Int(file_count as i64)),
             ("matches_initial_tree", JsonValue::Bool(matches_initial)),
-            ("witness_head_seq", JsonValue::Int(witness.head_seq() as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("witness_head_seq", JsonValue::Int(head as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(digest)),
         ]),
     ))
+}
+
+const SWARM_RUN: &str = "workspace.swarm.run";
+
+fn swarm_files(run_id: &str, agents: i64) -> Vec<String> {
+    let mut files = vec![format!("swarm/{run_id}/shared.txt")];
+    files.extend((1..=agents).map(|i| format!("swarm/{run_id}/agent-{i}.txt")));
+    files
+}
+
+fn swarm_unknown(intent: Option<&WitnessRecord>, head: u64) -> WorkflowError {
+    let mut fields = vec![
+        ("wrote", JsonValue::str_val("unknown")),
+        ("retryable", JsonValue::Bool(false)),
+        (
+            "status_method",
+            JsonValue::str_val("workspace.swarm.status"),
+        ),
+    ];
+    if let Some(record) = intent {
+        fields.extend([
+            ("op_id", JsonValue::str_val(&record.op_id)),
+            ("intent_seq", JsonValue::Int(record.seq as i64)),
+            ("witness_head_seq", JsonValue::Int(head as i64)),
+        ]);
+    }
+    WorkflowError::new(
+        "OUTCOME_UNKNOWN",
+        "No confirmed swarm result. Check fos swarm status with the original actor and run ID. Do not resubmit.",
+        JsonValue::obj(fields),
+    )
+}
+
+// Derive the same bounded receipt on both sides of a restart. A hash-valid
+// commit alone does not establish the claimed file set, handoff or undo.
+fn swarm_decision(intent: &WitnessRecord, steps: &[WitnessRecord]) -> Option<JsonValue> {
+    let id = intent.payload.get("run_id")?.as_str()?;
+    let request = intent.payload.get("request")?;
+    let agents = request.get("agents")?.as_i64()?;
+    let budget = request.get("per_agent_budget")?.as_i64()?;
+    let undo = request.get("undo")?.as_bool()?;
+    if !(2..=12).contains(&agents)
+        || budget < 4
+        || intent.seq <= 1
+        || intent.op_id != format!("op-swarm-{id}-{}", intent.seq)
+    {
+        return None;
+    }
+    let files = swarm_files(id, agents);
+    let shared = files[0].as_str();
+    let mut handoff = steps.iter().filter(|r| {
+        matches!(
+            r.kind,
+            WitnessKind::LeaseAcquire | WitnessKind::LeaseConflict
+        ) && r.payload.get("path").and_then(JsonValue::as_str) == Some(shared)
+    });
+    let first = handoff.next()?;
+    let conflict = handoff.next()?;
+    let second = handoff.next()?;
+    let token = |r: &WitnessRecord| r.payload.get("fence_token")?.as_u64();
+    if first.kind != WitnessKind::LeaseAcquire
+        || conflict.kind != WitnessKind::LeaseConflict
+        || second.kind != WitnessKind::LeaseAcquire
+        || handoff.next().is_some()
+        || first.principal != format!("{id}-agent-1")
+        || second.principal != format!("{id}-agent-2")
+        || conflict.principal != second.principal
+        || token(first)? == 0
+        || token(first)? != token(conflict)?
+        || token(second)? <= token(first)?
+    {
+        return None;
+    }
+    let commits = |method: &'static str| {
+        steps.iter().filter(move |r| {
+            r.kind == WitnessKind::OpCommit
+                && r.payload.get("method").and_then(JsonValue::as_str) == Some(method)
+        })
+    };
+    let paths = commits("workspace.edit").map(|r| r.payload.get("receipt")?.get("path")?.as_str());
+    if paths.ne(std::iter::once(Some(shared)).chain(files.iter().map(|s| Some(s.as_str()))))
+        || commits("budget.carve").count() != agents as usize
+        || commits("workspace.undo").count() != if undo { files.len() + 1 } else { 0 }
+    {
+        return None;
+    }
+    Some(JsonValue::obj(vec![
+        ("swarm_run_id", JsonValue::str_val(id)),
+        ("actor", JsonValue::str_val(&intent.principal)),
+        ("op_id", JsonValue::str_val(&intent.op_id)),
+        ("replayed", JsonValue::Bool(false)),
+        ("agent_count", JsonValue::Int(agents)),
+        ("per_agent_budget", JsonValue::Int(budget)),
+        ("lease_conflict_verified", JsonValue::Bool(true)),
+        ("fence_token_1", JsonValue::Int(token(first)? as i64)),
+        ("fence_token_2", JsonValue::Int(token(second)? as i64)),
+        (
+            "files_written",
+            JsonValue::Array(files.into_iter().map(JsonValue::str_val).collect()),
+        ),
+        ("undone", JsonValue::Bool(undo)),
+        (
+            "before_witness_seq",
+            JsonValue::Int((intent.seq - 1) as i64),
+        ),
+        (
+            "witness_head_seq",
+            JsonValue::Int((steps.last()?.seq + 1) as i64),
+        ),
+    ]))
+}
+
+pub(crate) fn swarm_receipt(
+    witness: &HostedWitness,
+    actor: &str,
+    run_id: &str,
+    expected: Option<&JsonValue>,
+) -> Result<Option<JsonValue>, WorkflowError> {
+    let mut events = witness.records().iter().filter(|r| {
+        r.payload.get("method").and_then(JsonValue::as_str) == Some(SWARM_RUN)
+            && r.payload.get("run_id").and_then(JsonValue::as_str) == Some(run_id)
+    });
+    let Some(intent) = events.next() else {
+        return Ok(None);
+    };
+    if intent.kind != WitnessKind::OpIntent || intent.payload.get("request").is_none() {
+        return Err(swarm_unknown(None, 0));
+    }
+    if expected.is_some_and(|args| {
+        intent.payload.get("request") != Some(args) || intent.principal != actor
+    }) {
+        return Err(WorkflowError::new(
+            "IDEMPOTENCY_CONFLICT",
+            "run ID already bound to a different request",
+            JsonValue::Null,
+        ));
+    }
+    if intent.principal != actor {
+        return Err(swarm_unknown(None, 0));
+    }
+    let unknown = || swarm_unknown(Some(intent), witness.head_seq());
+    let commit = events.next().ok_or_else(unknown)?;
+    let steps = &witness.records()[intent.seq as usize..commit.seq as usize - 1];
+    let receipt = swarm_decision(intent, steps).ok_or_else(unknown)?;
+    if events.next().is_some()
+        || commit.kind != WitnessKind::OpCommit
+        || commit.op_id != intent.op_id
+        || commit.principal != actor
+        || commit.payload.get("receipt") != Some(&receipt)
+    {
+        return Err(unknown());
+    }
+    let JsonValue::Object(mut data) = receipt else {
+        return Err(unknown());
+    };
+    data.insert("replayed".into(), JsonValue::Bool(true));
+    Ok(Some(JsonValue::Object(data)))
+}
+
+/// The caller saves run_id before submission. Transport op_id changes across
+/// connections and cannot be used to tell a retry from an independent run.
+pub(crate) fn live_swarm(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    actor: &str,
+    args: &JsonValue,
+    status: bool,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(actor)?;
+    let invalid = || {
+        WorkflowError::new(
+            "INVALID_ARGUMENT",
+            "expected run_id (1..32 letters, digits, _ or -). Only start accepts agents (2..12), per_agent_budget (>=4) and undo",
+            JsonValue::Null,
+        )
+    };
+    let fields = args.as_object().ok_or_else(invalid)?;
+    let run_id = args
+        .get("run_id")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(invalid)?;
+    if run_id.is_empty()
+        || run_id.len() > 32
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || (status && fields.len() != 1)
+        || fields.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "run_id" | "agents" | "per_agent_budget" | "undo"
+            )
+        })
+    {
+        return Err(invalid());
+    }
+    let agents = match args.get("agents") {
+        None => 4,
+        Some(JsonValue::Int(n @ 2..=12)) => *n,
+        _ => return Err(invalid()),
+    };
+    let budget = match args.get("per_agent_budget") {
+        None => 10,
+        Some(JsonValue::Int(n)) if *n >= 4 => *n,
+        _ => return Err(invalid()),
+    };
+    let undo = match args.get("undo") {
+        None => false,
+        Some(JsonValue::Bool(flag)) => *flag,
+        _ => return Err(invalid()),
+    };
+    let request = JsonValue::obj(vec![
+        ("agents", JsonValue::Int(agents)),
+        ("per_agent_budget", JsonValue::Int(budget)),
+        ("undo", JsonValue::Bool(undo)),
+    ]);
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let jail = ProfileJail::open_existing(profile.root).map_err(WorkflowError::from_plane)?;
+    let guard = workspace_guard(&jail)?;
+    ensure_disjoint_roots(&jail, &ws)?;
+    let mut witness =
+        HostedWitness::open(&jail, WITNESS_FILE).map_err(WorkflowError::from_plane)?;
+    let mut proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+    proj.verify_all_budgets_conserved()?;
+    if let Some(receipt) = swarm_receipt(&witness, actor, run_id, (!status).then_some(&request))? {
+        return Ok(ok_envelope("COOPERATIVE_GATE", receipt));
+    }
+    if status {
+        return Err(swarm_unknown(None, 0));
+    }
+
+    // Older live runs registered agents before the first carve. Without a
+    // keyed receipt this namespace is ambiguous even if all files are gone.
+    if (1..=12).any(|i| {
+        let agent = format!("{run_id}-agent-{i}");
+        proj.registered_agents.contains(&agent) || proj.child_budgets.contains_key(&agent)
+    }) {
+        return Err(swarm_unknown(None, 0));
+    }
+    profile.require_custody(&jail)?;
+    ws.tree_digest()?;
+    let root = proj.root_budget.as_mut().ok_or_else(invalid)?;
+    let mut names = Vec::new();
+    for idx in 1..=agents {
+        let name = format!("{run_id}-agent-{idx}");
+        root.carve_child(&name, budget as u64).map_err(budget_err)?;
+        names.push(name);
+    }
+    // A non-directory parent makes Path::exists on a child look like an
+    // absent output. Refuse before binding the run or funding any agent.
+    let files = swarm_files(run_id, agents);
+    let run_dir = format!("swarm/{run_id}");
+    let dirs = [("swarm", true), (run_dir.as_str(), true)];
+    for (path, dir) in dirs
+        .into_iter()
+        .chain(files.iter().map(|s| (s.as_str(), false)))
+    {
+        let (_, target) = ws.resolve_rel(path)?;
+        let available = match fs::symlink_metadata(&target) {
+            Ok(meta) if dir => meta.is_dir(),
+            Ok(meta) => meta.is_file(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                return Err(WorkflowError::new(
+                    "IO_ERROR",
+                    e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        if !available || proj.active_leases.contains_key(path) {
+            return Err(WorkflowError::new(
+                "LEASE_CONFLICT",
+                "swarm path unavailable",
+                JsonValue::str_val(path),
+            ));
+        }
+    }
+    let depot_dir = jail
+        .resolve_rel("depot")
+        .map_err(WorkflowError::from_plane)?;
+    let depot = Depot::open_hosted(&depot_dir)
+        .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+    let before = witness.head_seq();
+    let op_id = format!("op-swarm-{run_id}-{}", before + 1);
+    let intent = witness
+        .append(
+            &op_id,
+            actor,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SWARM_RUN)),
+                ("run_id", JsonValue::str_val(run_id)),
+                ("request", request),
+            ]),
+        )
+        .map_err(|_| swarm_unknown(None, 0))?;
+    let mut writer = WorkspaceWriter {
+        profile,
+        workspace_root,
+        stores: Some((jail, witness, depot, guard)),
+        batch_atlas: Some(HostedAtlas::empty()),
+    };
+    let result = swarm_steps(&mut writer, run_id, &names, &files, budget as u64).and_then(|()| {
+        if undo {
+            undo_in(&mut writer, actor, None, Some(before), false)?;
+        }
+        WorkspaceProjection::replay(writer.stores()?.1.records())?
+            .verify_all_budgets_conserved()?;
+        ws.tree_digest()?;
+        Ok(())
+    });
+    let (_, witness, ..) = writer.stores()?;
+    result.map_err(|_| swarm_unknown(Some(&intent), witness.head_seq()))?;
+    let receipt = swarm_decision(&intent, &witness.records()[intent.seq as usize..])
+        .ok_or_else(|| swarm_unknown(Some(&intent), witness.head_seq()))?;
+    witness
+        .append(
+            &op_id,
+            actor,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SWARM_RUN)),
+                ("run_id", JsonValue::str_val(run_id)),
+                ("receipt", receipt.clone()),
+            ]),
+        )
+        .map_err(|_| swarm_unknown(Some(&intent), witness.head_seq()))?;
+    Ok(ok_envelope("COOPERATIVE_GATE", receipt))
+}
+
+fn swarm_steps(
+    writer: &mut WorkspaceWriter<'_>,
+    run_id: &str,
+    agents: &[String],
+    files: &[String],
+    budget: u64,
+) -> Result<(), WorkflowError> {
+    for name in agents {
+        carve_in(writer, name, budget, 1, 1)?;
+    }
+    let shared = &files[0];
+    let token = |reply: JsonValue| {
+        reply
+            .get("data")
+            .and_then(|data| data.get("fence_token"))
+            .and_then(JsonValue::as_u64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                WorkflowError::new("INVARIANT_VIOLATION", "missing fence", JsonValue::Null)
+            })
+    };
+    let first = token(acquire_in(writer, &agents[0], shared, "swarm-handoff-1")?)?;
+    if !matches!(acquire_in(writer, &agents[1], shared, "swarm-contend"), Err(e) if e.code == "LEASE_CONFLICT")
+    {
+        return Err(WorkflowError::new(
+            "INVARIANT_VIOLATION",
+            "expected lease conflict",
+            JsonValue::Null,
+        ));
+    }
+    let edit = |writer: &mut WorkspaceWriter<'_>, name: &str, path: &str, content: String| {
+        edit_in(writer, name, path, content.as_bytes(), 1, None)?;
+        release_in(writer, name, path)
+    };
+    edit(
+        writer,
+        &agents[0],
+        shared,
+        format!("swarm={run_id} step=1 holder={}\n", agents[0]),
+    )?;
+    let second = token(acquire_in(writer, &agents[1], shared, "swarm-handoff-2")?)?;
+    if second <= first {
+        return Err(WorkflowError::new(
+            "INVARIANT_VIOLATION",
+            "fence did not advance",
+            JsonValue::Null,
+        ));
+    }
+    edit(
+        writer,
+        &agents[1],
+        shared,
+        format!("swarm={run_id} step=2 holder={}\n", agents[1]),
+    )?;
+    for (name, path) in agents.iter().zip(&files[1..]) {
+        acquire_in(writer, name, path, "swarm-worker")?;
+        edit(
+            writer,
+            name,
+            path,
+            format!("swarm={run_id} agent={name} status=ok\n"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Live situation report verified strictly from `HostedWitness`, rebuilt `HostedAtlas`,
@@ -2183,6 +2703,26 @@ pub fn workspace_atlas_query(
     path_substr: Option<&str>,
     reset_view: bool,
 ) -> Result<JsonValue, WorkflowError> {
+    query_workspace_records(
+        profile_root,
+        None,
+        kind_filter,
+        agent_filter,
+        path_substr,
+        reset_view,
+    )
+}
+
+// The local profile owner can inspect the full log. On either socket the
+// caller is independent of the optional agent filter supplied in the query.
+pub(crate) fn query_workspace_records(
+    profile_root: &Path,
+    viewer: Option<&str>,
+    kind_filter: Option<&str>,
+    agent_filter: Option<&str>,
+    path_substr: Option<&str>,
+    reset_view: bool,
+) -> Result<JsonValue, WorkflowError> {
     let (jail, witness, _depot, _guard) = open_profile_stores(profile_root)?;
     if reset_view {
         HostedAtlas::reset_view_file(&jail, ATLAS_FILE).map_err(WorkflowError::from_plane)?;
@@ -2191,6 +2731,10 @@ pub fn workspace_atlas_query(
     let matches: Vec<JsonValue> = witness
         .records()
         .iter()
+        .filter(|rec| {
+            viewer.is_none_or(|actor| actor == rec.principal)
+                || rec.payload.get("method").and_then(JsonValue::as_str) != Some(SWARM_RUN)
+        })
         .filter(|rec| kind_filter.is_none_or(|k| rec.kind.as_str() == k))
         .filter(|rec| agent_filter.is_none_or(|a| rec.principal == a))
         .filter(|rec| {

@@ -320,9 +320,13 @@ impl<'a> Parser<'a> {
             self.depth -= 1;
             return Ok(JsonVal::Obj(fields));
         }
+        let mut seen = std::collections::BTreeSet::new();
         loop {
             self.skip_ws();
             let k = self.parse_str()?;
+            if !seen.insert(k.clone()) {
+                return Err("duplicate JSON field".into());
+            }
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err("expected ':' in object".into());
@@ -392,6 +396,61 @@ impl fmt::Display for PlaneError {
             Self::Remote { code, message, .. } => write!(f, "{code}: {message}"),
         }
     }
+}
+
+// Request IDs are transport-local. A receipt must also describe this actor,
+// run, exact request and the full bounded output set, including on cold reads.
+fn valid_swarm_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: bool) -> bool {
+    let Some(args) = request.get("args") else {
+        return false;
+    };
+    let Some(id) = args.get("run_id").and_then(JsonVal::as_str) else {
+        return false;
+    };
+    let number = |field| data.get(field).and_then(JsonVal::as_i64);
+    let flag = |field| data.get(field).and_then(JsonVal::as_bool);
+    let (Some(agents @ 2..=12), Some(budget @ 4..), Some(undo), Some(replayed)) = (
+        number("agent_count"),
+        number("per_agent_budget"),
+        flag("undone"),
+        flag("replayed"),
+    ) else {
+        return false;
+    };
+    let (Some(first), Some(second), Some(before), Some(head)) = (
+        number("fence_token_1"),
+        number("fence_token_2"),
+        number("before_witness_seq"),
+        number("witness_head_seq"),
+    ) else {
+        return false;
+    };
+    let Some(files) = data.get("files_written").and_then(JsonVal::as_array) else {
+        return false;
+    };
+    let Some(intent) = before.checked_add(1) else {
+        return false;
+    };
+    let bound = if status {
+        replayed
+    } else {
+        args.get("agents") == Some(&JsonVal::Int(agents))
+            && args.get("per_agent_budget") == Some(&JsonVal::Int(budget))
+            && args.get("undo") == Some(&JsonVal::Bool(undo))
+    };
+    bound
+        && data.get("swarm_run_id").and_then(JsonVal::as_str) == Some(id)
+        && data.get("actor").and_then(JsonVal::as_str) == Some(actor)
+        && data.get("op_id") == Some(&JsonVal::s(&format!("op-swarm-{id}-{intent}")))
+        && before > 0
+        && head > intent
+        && first > 0
+        && second > first
+        && flag("lease_conflict_verified") == Some(true)
+        && files.len() == agents as usize + 1
+        && files[0] == JsonVal::s(&format!("swarm/{id}/shared.txt"))
+        && (1..=agents)
+            .all(|i| files[i as usize] == JsonVal::s(&format!("swarm/{id}/agent-{i}.txt")))
 }
 
 /// Strict `request_id`-correlating Unix socket client for `hosted-plane` `nerve.sock`.
@@ -497,6 +556,27 @@ impl PlaneClient {
             .to_string();
 
         let ok = parsed.get("ok").and_then(JsonVal::as_bool);
+        let swarm = matches!(method, "workspace.swarm.run" | "workspace.swarm.status");
+        if swarm {
+            let metadata = |key| parsed.get("meta").and_then(|m| m.get(key));
+            if !line.ends_with('\n')
+                || metadata("embedding").and_then(JsonVal::as_str) != Some("Hosted")
+                || metadata("adapter").and_then(JsonVal::as_str) != Some("unix-domain-socket")
+                || metadata("surface").and_then(JsonVal::as_str) != Some("fos")
+                || metadata("kernel_fencing").and_then(JsonVal::as_bool) != Some(false)
+                || metadata("posture").and_then(JsonVal::as_str) != Some("COOPERATIVE_GATE")
+                || (ok == Some(true) && parsed.get("error").is_some())
+                || (ok == Some(false)
+                    && (parsed.get("data").is_some()
+                        || parsed
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(JsonVal::as_str)
+                            .is_none()))
+            {
+                return Err(PlaneError::MalformedReply("invalid swarm envelope".into()));
+            }
+        }
         if ok.is_none() {
             return Err(PlaneError::MalformedReply(
                 "missing result disposition".into(),
@@ -523,6 +603,12 @@ impl PlaneClient {
         }
 
         let data = parsed.get("data").cloned().unwrap_or(JsonVal::Null);
+        if swarm && !valid_swarm_receipt(&data, &req, principal, method == "workspace.swarm.status")
+        {
+            return Err(PlaneError::MalformedReply(
+                "inconsistent swarm receipt".into(),
+            ));
+        }
         if matches!(method, "workspace.edit" | "workspace.edit.status") {
             let valid = matches!(
                 (

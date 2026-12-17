@@ -10,6 +10,10 @@
 use core::fmt::{self, Write};
 
 use crate::markers::{MarkerBuf, is_valid_attempt};
+pub use fos_frame_api::acpi::{
+    CpuAffinity, LISTED_NODES, MAX_DOMAINS, MAX_MEMORY_RANGES, MemoryAffinity, Nodes, Slit, Srat,
+    TableError, nodes_line, parse_slit, parse_slit_into, parse_srat, parse_srat_into,
+};
 
 /// Logical processors listed at most: more than the 256 threads of the
 /// reference class (§11.2), with room for sparse x2APIC numbering.
@@ -39,29 +43,6 @@ pub enum AcpiError {
     /// partial entry.
     Length,
     Checksum,
-}
-
-/// One table refused: its facility is disabled, the others stand.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TableError {
-    Unreadable(u64),
-    /// Shorter than its fixed fields, or longer than 1 MiB.
-    Length,
-    Checksum,
-    /// The XSDT names a second table with this signature: no single authority.
-    Repeated,
-    /// An entry at this offset is cut short, runs past the table, or has the
-    /// wrong length for its type.
-    Entry(usize),
-    /// A field at this offset holds a reserved or impossible value.
-    Value(usize),
-    /// An APIC ID, processor UID, I/O APIC ID, GSI base, ISA source or
-    /// address override at this offset was already given.
-    Duplicate(usize),
-    /// More entries of this kind than the table bound, at this offset.
-    Full(usize),
-    /// No enabled processor.
-    NoProcessor,
 }
 
 /// One usable logical processor: enabled now, or online-capable (absent at
@@ -234,31 +215,6 @@ impl AcpiError {
     }
 }
 
-impl TableError {
-    /// The `reason=` word of the boot log's `FOS_ACPI:` lines.
-    pub const fn reason(self) -> &'static str {
-        match self {
-            Self::Unreadable(_) => "unreadable",
-            Self::Length => "length",
-            Self::Checksum => "checksum",
-            Self::Repeated => "repeated",
-            Self::Entry(_) => "entry",
-            Self::Value(_) => "value",
-            Self::Duplicate(_) => "duplicate",
-            Self::Full(_) => "full",
-            Self::NoProcessor => "no_processor",
-        }
-    }
-
-    /// The table offset a refusal names, if any.
-    pub const fn offset(self) -> Option<usize> {
-        match self {
-            Self::Entry(at) | Self::Value(at) | Self::Duplicate(at) | Self::Full(at) => Some(at),
-            _ => None,
-        }
-    }
-}
-
 /// Each facility's table: `None` when the XSDT names none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Platform {
@@ -392,9 +348,29 @@ pub fn discover_topology<'a>(
         srat: None,
         slit: None,
     };
+    // Each table is parsed in its slot: a parse returning it by value
+    // would stack a copy per frame on the firmware's stack (`fos-i12zh`).
     walk(rsdp, read, |signature, body| match signature {
-        b"SRAT" => fill(&mut topology.srat, || body().and_then(parse_srat)),
-        b"SLIT" => fill(&mut topology.slit, || body().and_then(parse_slit)),
+        b"SRAT" => match &mut topology.srat {
+            Some(slot) => *slot = Err(TableError::Repeated),
+            None => {
+                if let Ok(srat) = topology.srat.insert(Ok(Srat::EMPTY))
+                    && let Err(e) = body().and_then(|t| parse_srat_into(t, srat))
+                {
+                    topology.srat = Some(Err(e));
+                }
+            }
+        },
+        b"SLIT" => match &mut topology.slit {
+            Some(slot) => *slot = Err(TableError::Repeated),
+            None => {
+                if let Ok(slit) = topology.slit.insert(Ok(Slit::EMPTY))
+                    && let Err(e) = body().and_then(|t| parse_slit_into(t, slit))
+                {
+                    topology.slit = Some(Err(e));
+                }
+            }
+        },
         _ => {}
     })?;
     Ok(topology)
@@ -751,232 +727,11 @@ pub fn parse_hpet(t: &[u8]) -> Result<Hpet, TableError> {
     })
 }
 
-/// Proximity domains, and SLIT localities, at most: the reference class has
-/// far fewer, and a domain number is an index into the SLIT.
-pub const MAX_DOMAINS: usize = 64;
-/// SRAT memory ranges listed at most.
-pub const MAX_MEMORY_RANGES: usize = 64;
-const SRAT_ENTRIES: usize = 48;
-const SLIT_ENTRIES: usize = 44;
-
-/// An enabled processor's proximity domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CpuAffinity {
-    pub apic_id: u32,
-    pub domain: u32,
-}
-
-/// An enabled memory range's proximity domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemoryAffinity {
-    pub base: u64,
-    pub length: u64,
-    pub domain: u32,
-    pub hot_pluggable: bool,
-    pub non_volatile: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Srat {
-    cpus: [CpuAffinity; MAX_CPUS],
-    cpu_count: usize,
-    memory: [MemoryAffinity; MAX_MEMORY_RANGES],
-    memory_count: usize,
-}
-
-impl Srat {
-    /// Enabled processors in table order; disabled entries are left out.
-    pub fn cpus(&self) -> &[CpuAffinity] {
-        &self.cpus[..self.cpu_count]
-    }
-
-    /// Enabled memory ranges in table order.
-    pub fn memory(&self) -> &[MemoryAffinity] {
-        &self.memory[..self.memory_count]
-    }
-
-    pub fn domain_of(&self, apic_id: u32) -> Option<u32> {
-        self.cpus()
-            .iter()
-            .find(|c| c.apic_id == apic_id)
-            .map(|c| c.domain)
-    }
-}
-
-/// Relative distances between localities: 10 to itself, 255 unreachable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Slit {
-    localities: usize,
-    distances: [u8; MAX_DOMAINS * MAX_DOMAINS],
-}
-
-impl Slit {
-    pub const fn localities(&self) -> usize {
-        self.localities
-    }
-
-    pub fn distance(&self, from: usize, to: usize) -> Option<u8> {
-        (from < self.localities && to < self.localities)
-            .then(|| self.distances[from * self.localities + to])
-    }
-}
-
 /// The topology tables: `None` when the XSDT names none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Topology {
     pub srat: Option<Result<Srat, TableError>>,
     pub slit: Option<Result<Slit, TableError>>,
-}
-
-/// Parse a checksummed SRAT. Affinity types Frame does not use (GICC, ITS,
-/// generic initiators and ports) are skipped once their length is checked;
-/// disabled entries are skipped whatever they say.
-pub fn parse_srat(t: &[u8]) -> Result<Srat, TableError> {
-    if t.len() < SRAT_ENTRIES || t.get(..4) != Some(b"SRAT".as_slice()) {
-        return Err(TableError::Length);
-    }
-    // Before revision 2 (ACPI 3.0) a processor's domain is its low byte only.
-    let wide = t[8] >= 2;
-    let mut srat = Srat {
-        cpus: [CpuAffinity {
-            apic_id: 0,
-            domain: 0,
-        }; MAX_CPUS],
-        cpu_count: 0,
-        memory: [MemoryAffinity {
-            base: 0,
-            length: 0,
-            domain: 0,
-            hot_pluggable: false,
-            non_volatile: false,
-        }; MAX_MEMORY_RANGES],
-        memory_count: 0,
-    };
-    let mut off = SRAT_ENTRIES;
-    while off < t.len() {
-        let (Some(&kind), Some(&len)) = (t.get(off), t.get(off + 1)) else {
-            return Err(TableError::Entry(off));
-        };
-        let len = usize::from(len);
-        let fixed = match kind {
-            0 => Some(16),
-            1 => Some(40),
-            2 => Some(24),
-            3 => Some(18),
-            4 => Some(12),
-            5 | 6 => Some(32),
-            _ => None,
-        };
-        if len < 2 || off + len > t.len() || fixed.is_some_and(|want| want != len) {
-            return Err(TableError::Entry(off));
-        }
-        let e = &t[off..off + len];
-        let field = |at: usize| off + at;
-        let flags = |at: usize| u32_at(e, at).unwrap_or(0);
-        match kind {
-            // Processor local APIC and local x2APIC affinity.
-            0 | 2 if flags(if kind == 0 { 4 } else { 12 }) & 1 != 0 => {
-                let (apic_id, domain, broadcast, id_at, domain_at) = if kind == 0 {
-                    let high = if wide {
-                        u32::from(e[9]) | u32::from(e[10]) << 8 | u32::from(e[11]) << 16
-                    } else {
-                        0
-                    };
-                    (u32::from(e[3]), u32::from(e[2]) | high << 8, 0xFF, 3, 2)
-                } else {
-                    (
-                        u32_at(e, 8).unwrap_or(0),
-                        u32_at(e, 4).unwrap_or(0),
-                        u32::MAX,
-                        8,
-                        4,
-                    )
-                };
-                if apic_id == broadcast {
-                    return Err(TableError::Value(field(id_at)));
-                }
-                if domain as usize >= MAX_DOMAINS {
-                    return Err(TableError::Full(field(domain_at)));
-                }
-                if srat.cpus().iter().any(|c| c.apic_id == apic_id) {
-                    return Err(TableError::Duplicate(field(id_at)));
-                }
-                let slot = srat
-                    .cpus
-                    .get_mut(srat.cpu_count)
-                    .ok_or(TableError::Full(off))?;
-                *slot = CpuAffinity { apic_id, domain };
-                srat.cpu_count += 1;
-            }
-            // Memory affinity.
-            1 if flags(28) & 1 != 0 => {
-                let range = MemoryAffinity {
-                    base: u64_at(e, 8).unwrap_or(0),
-                    length: u64_at(e, 16).unwrap_or(0),
-                    domain: u32_at(e, 2).unwrap_or(0),
-                    hot_pluggable: flags(28) & 2 != 0,
-                    non_volatile: flags(28) & 4 != 0,
-                };
-                let Some(end) = range
-                    .base
-                    .checked_add(range.length)
-                    .filter(|_| range.length != 0)
-                else {
-                    return Err(TableError::Value(field(16)));
-                };
-                if range.domain as usize >= MAX_DOMAINS {
-                    return Err(TableError::Full(field(2)));
-                }
-                if srat
-                    .memory()
-                    .iter()
-                    .any(|m| range.base < m.base + m.length && m.base < end)
-                {
-                    return Err(TableError::Duplicate(field(8)));
-                }
-                let slot = srat
-                    .memory
-                    .get_mut(srat.memory_count)
-                    .ok_or(TableError::Full(off))?;
-                *slot = range;
-                srat.memory_count += 1;
-            }
-            _ => {}
-        }
-        off += len;
-    }
-    Ok(srat)
-}
-
-/// Parse a checksummed SLIT: a square matrix of one byte per pair, 10 on
-/// the diagonal, no reserved value (0 to 9) anywhere.
-pub fn parse_slit(t: &[u8]) -> Result<Slit, TableError> {
-    if t.len() < SLIT_ENTRIES || t.get(..4) != Some(b"SLIT".as_slice()) {
-        return Err(TableError::Length);
-    }
-    let n = u64_at(t, 36).unwrap_or(0);
-    if n == 0 {
-        return Err(TableError::Value(36));
-    }
-    if n > MAX_DOMAINS as u64 {
-        return Err(TableError::Full(36));
-    }
-    let n = n as usize;
-    if t.len() != SLIT_ENTRIES + n * n {
-        return Err(TableError::Length);
-    }
-    let mut slit = Slit {
-        localities: n,
-        distances: [0; MAX_DOMAINS * MAX_DOMAINS],
-    };
-    for (i, &d) in t[SLIT_ENTRIES..].iter().enumerate() {
-        let diagonal = i / n == i % n;
-        if d < 10 || (diagonal && d != 10) {
-            return Err(TableError::Value(SLIT_ENTRIES + i));
-        }
-        slit.distances[i] = d;
-    }
-    Ok(slit)
 }
 
 /// The boot log's `FOS_ACPI:madt`, `fadt` and `hpet` lines, in that order:

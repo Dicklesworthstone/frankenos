@@ -9,27 +9,31 @@ use fos_refine::{
     run_objects_v1_differential,
 };
 
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
-    let res: Result<(), String> = match args.get(1).map(String::as_str) {
-        Some("hand-worked") => run_hand_worked_and_seeded_faults().map(|()| {
+fn run(args: &[String]) -> Result<(), String> {
+    match args.get(1).map(String::as_str) {
+        Some("hand-worked") if args.len() == 2 => run_hand_worked_and_seeded_faults().map(|slots| {
             println!(
-                "{{\"check\":\"hand-worked-diff\",\"status\":\"passed\",\"page_sizes\":[4096,16384],\"empty_rights_intersection_verified\":true,\"seeded_faults_caught\":[\"RefusalMutated\",\"Rights\",\"Settlement\",\"Budget\",\"Quiescence\",\"Ownership\",\"Authority\"]}}"
+                "{{\"check\":\"hand-worked-diff\",\"status\":\"passed\",\"page_sizes\":[4096,16384],\"buffer_requests_per_profile\":{},\"registered_slots\":{slots:?},\"empty_rights_intersection_verified\":true,\"seeded_faults_caught\":[\"RefusalMutated\",\"Rights\",\"Settlement\",\"Budget\",\"Quiescence\",\"Ownership\",\"Authority\",\"WrongGranule\"]}}",
+                fos_lab::BUFFER_REQUESTS.len()
             );
         }),
-        Some("funded-guests-grace") => run_funded_guests_grace_differential().map(|()| {
+        Some("funded-guests-grace") if args.len() == 2 => run_funded_guests_grace_differential().map(|()| {
             println!(
                 "{{\"check\":\"funded-guests-grace-diff\",\"status\":\"passed\",\"oracle_obligation_leaked_verified\":true}}"
             );
         }),
-        Some("objects-v1") => {
+        Some("objects-v1") if args.len() <= 4 => {
             let seeds = args
                 .get(2)
-                .and_then(|s| s.parse::<u64>().ok())
+                .map(|s| s.parse::<u64>())
+                .transpose()
+                .map_err(|_| "expected an unsigned integer seed count")?
                 .unwrap_or(OBJECTS_V1_SEEDS);
             let page_size = args
                 .get(3)
-                .and_then(|s| s.parse::<u32>().ok())
+                .map(|s| s.parse::<u32>())
+                .transpose()
+                .map_err(|_| "expected page size 4096 or 16384")?
                 .unwrap_or(4096);
             run_objects_v1_differential(seeds, page_size)
                 .map(|stats| {
@@ -49,8 +53,11 @@ fn main() -> ExitCode {
             "usage: fos-refine <hand-worked|funded-guests-grace|objects-v1 [seeds] [page_size]>"
                 .into(),
         ),
-    };
-    match res {
+    }
+}
+
+fn main() -> ExitCode {
+    match run(&env::args().collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("{{\"status\":\"failed\",\"error\":{msg:?}}}");

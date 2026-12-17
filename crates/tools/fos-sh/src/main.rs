@@ -1,10 +1,12 @@
 //! `fos-sh` binary entrypoint (`RUN.01 G3`, `plan §26.4`):
-//! supports `-c <script>`, interactive REPL (`fos-sh [--root-image <path>] [--init-root] [--prompt]`),
-//! `--run01-self-test [--nerve-dir <dir>]`, and `--plane-self-test [--hosted-plane <path>]`.
+//! supports `-c <script>`, interactive REPL (`fos-sh [--root-image <path> | --ffsd-sock <path>] [--init-root] [--prompt]`),
+//! `--run01-self-test [--nerve-dir <dir>]`, `--plane-self-test [--hosted-plane <path>]`,
+//! and `--ffsd-self-test [--ffsd <path>]`.
 #![forbid(unsafe_code)]
 
 use fos_sh::completion::LineEditor;
 use fos_sh::exec::{ShellState, sha256_hex};
+use fos_sh::ffsd_client::FfsdClient;
 use fos_sh::plane_client::{JsonVal, parse_json};
 use fos_sh::run_run01_self_test;
 use std::env;
@@ -75,12 +77,17 @@ fn run_repl(sh: &mut ShellState, show_prompt: bool) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut root_image: Option<PathBuf> = None;
+    let mut ffsd_sock: Option<PathBuf> = None;
+    let mut ffsd_client_id: Option<String> = None;
+    let mut ffsd_mount_gen: Option<u64> = None;
     let mut init_root = false;
     let mut force_prompt = false;
     let mut script_arg: Option<String> = None;
     let mut self_test = false;
     let mut plane_self_test = false;
+    let mut ffsd_self_test = false;
     let mut hosted_plane_bin: Option<PathBuf> = None;
+    let mut ffsd_bin: Option<PathBuf> = None;
     let mut nerve_dir: Option<PathBuf> = None;
     let mut nerve_sock: Option<PathBuf> = None;
 
@@ -94,6 +101,45 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 root_image = Some(PathBuf::from(p));
+            }
+            "--ffsd-sock" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("fos-sh: --ffsd-sock requires a socket path");
+                    return ExitCode::from(2);
+                };
+                ffsd_sock = Some(PathBuf::from(p));
+            }
+            "--ffsd-client-id" => {
+                i += 1;
+                let Some(id) = args.get(i) else {
+                    eprintln!("fos-sh: --ffsd-client-id requires a client identifier");
+                    return ExitCode::from(2);
+                };
+                ffsd_client_id = Some(id.clone());
+            }
+            "--ffsd-mount-gen" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("fos-sh: --ffsd-mount-gen requires a positive integer");
+                    return ExitCode::from(2);
+                };
+                let Some(gen_val) = raw.parse::<u64>().ok().filter(|g| *g > 0) else {
+                    eprintln!("fos-sh: invalid --ffsd-mount-gen `{raw}`");
+                    return ExitCode::from(2);
+                };
+                ffsd_mount_gen = Some(gen_val);
+            }
+            "--ffsd-self-test" => {
+                ffsd_self_test = true;
+            }
+            "--ffsd" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("fos-sh: --ffsd requires a binary path");
+                    return ExitCode::from(2);
+                };
+                ffsd_bin = Some(PathBuf::from(p));
             }
             "--init-root" => {
                 init_root = true;
@@ -137,7 +183,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: fos-sh [--root-image <path>] [--init-root] [--nerve-sock <path>] [--prompt] [-c <script>] | fos-sh --run01-self-test [--nerve-dir <dir>] | fos-sh --plane-self-test [--hosted-plane <path>]"
+                    "usage: fos-sh [--root-image <path> [--init-root] | --ffsd-sock <path> [--ffsd-client-id <id>] [--ffsd-mount-gen <gen>]] [--nerve-sock <path>] [--prompt] [-c <script>] | fos-sh --run01-self-test [--nerve-dir <dir>] | fos-sh --plane-self-test [--hosted-plane <path>] | fos-sh --ffsd-self-test [--ffsd <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -165,22 +211,40 @@ fn main() -> ExitCode {
         return run_plane_self_test(hosted_plane_bin.as_deref());
     }
 
-    let mut sh = match root_image {
-        Some(path) => {
-            let res = if init_root {
-                ShellState::init_or_open_ext4_root(path)
-            } else {
-                ShellState::with_ext4_root(path)
-            };
-            match res {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("fos-sh: {e}");
-                    return ExitCode::from(1);
-                }
+    if ffsd_self_test {
+        return run_ffsd_self_test(ffsd_bin.as_deref());
+    }
+
+    let effective_ffsd_sock = ffsd_sock.or_else(|| env::var_os("FOS_FFSD_SOCK").map(PathBuf::from));
+    if root_image.is_some() && effective_ffsd_sock.is_some() {
+        eprintln!("fos-sh: cannot specify both --root-image and --ffsd-sock/FOS_FFSD_SOCK");
+        return ExitCode::from(2);
+    }
+
+    let mut sh = if let Some(sock) = effective_ffsd_sock {
+        let client_id = ffsd_client_id.unwrap_or_else(|| format!("fos-sh-{}", std::process::id()));
+        match ShellState::with_ffsd_root(sock, client_id, ffsd_mount_gen) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("fos-sh: {e}");
+                return ExitCode::from(1);
             }
         }
-        None => ShellState::new(),
+    } else if let Some(path) = root_image {
+        let res = if init_root {
+            ShellState::init_or_open_ext4_root(path)
+        } else {
+            ShellState::with_ext4_root(path)
+        };
+        match res {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("fos-sh: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        ShellState::new()
     };
     let effective_sock = nerve_sock.or_else(|| env::var_os("FOS_NERVE_SOCK").map(PathBuf::from));
     if let Some(sock) = effective_sock {
@@ -2479,4 +2543,365 @@ fn build_static_linux_probe_elf() -> Vec<u8> {
     elf[code_start..code_start + code.len()].copy_from_slice(&code);
     elf[code_start + code.len()..].copy_from_slice(MSG);
     elf
+}
+
+fn run_ffsd_self_test(explicit_bin: Option<&Path>) -> ExitCode {
+    match run_ffsd_self_test_inner(explicit_bin) {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("fos-sh --ffsd-self-test FAILED: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn spawn_ffsd_daemon(
+    ffsd_bin: &Path,
+    img_path: &Path,
+    sock_path: &Path,
+    mount_gen: u64,
+) -> Result<ChildGuard, String> {
+    let mut child = Command::new(ffsd_bin)
+        .args(["serve", "--image"])
+        .arg(img_path)
+        .arg("--sock")
+        .arg(sock_path)
+        .args(["--mount-gen", &mount_gen.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn ffsd serve (gen={mount_gen}): {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffsd serve missing piped stdout".to_string())?;
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    let n = reader
+        .read_line(&mut ready_line)
+        .map_err(|e| format!("read ffsd readiness line: {e}"))?;
+    if n == 0 || !ready_line.contains("\"status\":\"ready\"") {
+        let _ = child.kill();
+        let out = child.wait_with_output().ok();
+        let stderr = out
+            .as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stderr).to_string())
+            .unwrap_or_default();
+        return Err(format!(
+            "ffsd serve failed readiness (gen={mount_gen}): line={ready_line:?} stderr={stderr:?}"
+        ));
+    }
+    Ok(ChildGuard(child))
+}
+
+fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, String> {
+    let ffsd_bin = if let Some(p) = explicit_bin {
+        p.to_path_buf()
+    } else {
+        let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| "current_exe has no parent dir".to_string())?;
+        let sibling = dir.join("ffsd");
+        if sibling.is_file() {
+            sibling
+        } else {
+            let manifest = Path::new("crates/services/ffsd/Cargo.toml");
+            if manifest.is_file() {
+                let ffsd_target = PathBuf::from("/tmp").join("fos-sh-ffsd-target");
+                let built = ffsd_target.join("debug").join("ffsd");
+                let build = Command::new("cargo")
+                    .args([
+                        "build",
+                        "-j",
+                        "1",
+                        "--manifest-path",
+                        "crates/services/ffsd/Cargo.toml",
+                        "--bin",
+                        "ffsd",
+                        "--target-dir",
+                    ])
+                    .arg(&ffsd_target)
+                    .output()
+                    .map_err(|e| format!("build ffsd binary: {e}"))?;
+                if !build.status.success() {
+                    return Err(format!(
+                        "cargo build ffsd failed: {}",
+                        String::from_utf8_lossy(&build.stderr)
+                    ));
+                }
+                if built.is_file() {
+                    built
+                } else {
+                    return Err(format!("ffsd binary not produced at {}", built.display()));
+                }
+            } else {
+                return Err("missing --ffsd <path> binary".into());
+            }
+        }
+    };
+    if !ffsd_bin.is_file() {
+        return Err(format!("ffsd binary not found: {}", ffsd_bin.display()));
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let scratch = PathBuf::from("/tmp").join(format!("fos-sh-ffsd-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&scratch).map_err(|e| format!("mkdir scratch: {e}"))?;
+    let img_path = scratch.join("root.ext4");
+    let sock1 = scratch.join("ffsd.sock");
+
+    // 1. Format a standard Linux-interoperable ext4 root via `ffsd ext4-format`.
+    let fmt = Command::new(&ffsd_bin)
+        .args(["ext4-format", "--image"])
+        .arg(&img_path)
+        .args(["--blocks", "256", "--label", "FrankenOS"])
+        .output()
+        .map_err(|e| format!("ffsd ext4-format: {e}"))?;
+    if !fmt.status.success() {
+        return Err(format!(
+            "ffsd ext4-format failed: {}",
+            String::from_utf8_lossy(&fmt.stderr)
+        ));
+    }
+
+    // 2. Start live `ffsd serve --mount-gen 1` and drive full Reality Check §8 commands from `fos-sh`!
+    let mut old_shell_gen1;
+    let svc_token_before;
+    let svc_token_after;
+    {
+        let mut srv1 = spawn_ffsd_daemon(&ffsd_bin, &img_path, &sock1, 1)?;
+        let mut sh = ShellState::with_ffsd_root(sock1.clone(), "shell-a".into(), Some(1))?;
+
+        // Seed /etc/os-release and /home/agent through live `ffsd` RPCs.
+        let (rc, _, err) = eval_cmd(
+            &mut sh,
+            r#"mkdir -p /etc /home/agent && printf 'NAME="FrankenOS"\nVERSION="0.1-g1"\nID=frankenos\n' > /etc/os-release"#,
+        )?;
+        if rc != 0 {
+            return Err(format!("T01 seed failed: rc={rc} err={err}"));
+        }
+
+        // Reality Check §8: cat /etc/os-release, echo hello > /home/agent/test.txt, append, cat.
+        let (rc, out, err) = eval_cmd(
+            &mut sh,
+            "cat /etc/os-release && echo hello > /home/agent/test.txt && echo world >> /home/agent/test.txt && cat /home/agent/test.txt",
+        )?;
+        if rc != 0 || !out.contains("NAME=\"FrankenOS\"") || !out.ends_with("hello\nworld\n") {
+            return Err(format!(
+                "T02 file ops failed: rc={rc} out={out:?} err={err}"
+            ));
+        }
+
+        // Coreutils + fs builtins through live `ffsd`: cp, mv, ls -l, stat, find, grep, sort, uniq, sha256sum, rm, rmdir.
+        let (rc, out, err) = eval_cmd(
+            &mut sh,
+            "mkdir -p /home/agent/work && cp /home/agent/test.txt /home/agent/work/copy.txt && mv /home/agent/work/copy.txt /home/agent/work/moved.txt && stat /home/agent/work/moved.txt && find /home/agent -type f | sort && cat /home/agent/work/moved.txt | grep world && rm /home/agent/work/moved.txt && rmdir /home/agent/work",
+        )?;
+        if rc != 0
+            || !out.contains("path=/home/agent/work/moved.txt")
+            || !out.contains("/home/agent/test.txt")
+            || !out.contains("world\n")
+        {
+            return Err(format!(
+                "T03 coreutils over ffsd failed: rc={rc} out={out:?} err={err}"
+            ));
+        }
+
+        // fos situation, fos fsck, fos sync over live `ffsd`.
+        let (rc, out, err) = eval_cmd(&mut sh, "fos situation && fos fsck && fos sync")?;
+        if rc != 0
+            || !out.contains("root_fs=ffsd(unix:")
+            || !out.contains("ext4_fsck=valid backend=ffsd mount_gen=1")
+            || !out.contains("ext4_sync=ok backend=ffsd mount_gen=1")
+        {
+            return Err(format!(
+                "T04 fos situation/fsck/sync failed: rc={rc} out={out:?} err={err}"
+            ));
+        }
+
+        // Service supervision persisted through `ffsd` + old authority revoked on restart.
+        let (rc, tok_before, _) = eval_cmd(&mut sh, "fos service token example")?;
+        if rc != 0 || tok_before.trim().is_empty() {
+            return Err("T05 missing initial example token".into());
+        }
+        svc_token_before = tok_before.trim().to_string();
+        let (rc, out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos service restart example && fos service check-auth example {svc_token_before}"
+            ),
+        )?;
+        if rc == 0 || !out.contains("REVOKED_AUTHORITY") {
+            return Err(format!(
+                "T05 old service authority not revoked: rc={rc} out={out:?} err={err}"
+            ));
+        }
+        let (rc, tok_after, _) = eval_cmd(&mut sh, "fos service token example")?;
+        if rc != 0 || tok_after.trim() == svc_token_before {
+            return Err("T05 service restart did not rotate token".into());
+        }
+        svc_token_after = tok_after.trim().to_string();
+
+        // Confined zone creation + execution + `..` escape refusal through live `ffsd`.
+        let (rc, out, err) = eval_cmd(
+            &mut sh,
+            "fos zone create dev --image debian:stable && fos zone exec dev -- cat /etc/os-release",
+        )?;
+        if rc != 0 || !out.contains("ZONE=\"dev\"") {
+            return Err(format!(
+                "T06 zone create/exec over ffsd failed: rc={rc} out={out:?} err={err}"
+            ));
+        }
+        let (rc_esc, _, err_esc) =
+            eval_cmd(&mut sh, "fos zone exec dev -- cat /../../etc/os-release")?;
+        if rc_esc == 0 || !err_esc.contains("PERMISSION_DENIED") {
+            return Err(format!(
+                "T07 zone escape was not refused: rc={rc_esc} err={err_esc}"
+            ));
+        }
+
+        // Per-client activation cancellation isolation (`FOS-INV-50`): cancel shell-a, keep shell-b working!
+        let mut sh_b = ShellState::with_ffsd_root(sock1.clone(), "shell-b".into(), Some(1))?;
+        let (rc_b1, out_b1, err_b1) = eval_cmd(&mut sh_b, "cat /home/agent/test.txt")?;
+        if rc_b1 != 0 || out_b1 != "hello\nworld\n" {
+            return Err(format!("T08 shell-b read failed: rc={rc_b1} err={err_b1}"));
+        }
+        sh_b.ffsd_client()
+            .ok_or("missing ffsd_client")?
+            .cancel_client("shell-a")?;
+        let (rc_a_after, _, err_a_after) =
+            eval_cmd(&mut sh, "echo blocked > /home/agent/blocked.txt")?;
+        if rc_a_after == 0 || !err_a_after.contains("ACTIVATION_CANCELLED") {
+            return Err(format!(
+                "T09 cancelled client shell-a was not refused: rc={rc_a_after} err={err_a_after}"
+            ));
+        }
+        let (rc_b2, _, err_b2) = eval_cmd(&mut sh_b, "echo peer-ok > /home/agent/peer.txt")?;
+        if rc_b2 != 0 {
+            return Err(format!(
+                "T09 uncancelled shell-b was affected: rc={rc_b2} err={err_b2}"
+            ));
+        }
+
+        // Keep a gen-1 handle pointing to sock2's future path to verify STALE_MOUNT_GEN after reboot.
+        old_shell_gen1 = sh_b;
+        old_shell_gen1
+            .ffsd_client()
+            .ok_or("missing ffsd_client")?
+            .shutdown()?;
+        let _ = srv1.0.wait();
+    }
+
+    // 3. Reboot / restart `ffsd serve --mount-gen 2` on the EXACT SAME socket & ext4 image!
+    let _ = fs::remove_file(&sock1);
+    let srv2 = spawn_ffsd_daemon(&ffsd_bin, &img_path, &sock1, 2)?;
+    // Verify BOTH:
+    // (a) existing live gen-1 shell handle pinned to mount_gen=1 fails closed with STALE_MOUNT_GEN!
+    let (rc_stale_live, _, err_stale_live) =
+        eval_cmd(&mut old_shell_gen1, "echo stale > /home/agent/stale.txt")?;
+    if rc_stale_live == 0 || !err_stale_live.contains("STALE_MOUNT_GEN") {
+        return Err(format!(
+            "T10a existing gen-1 shell handle was not fenced on gen-2 restart: rc={rc_stale_live} err={err_stale_live}"
+        ));
+    }
+    // (b) fresh connect requesting stale mount_gen=1 fails closed immediately!
+    match ShellState::with_ffsd_root(sock1.clone(), "stale-client".into(), Some(1)) {
+        Ok(_) => return Err("T10b stale mount_gen=1 was accepted by gen-2 server".into()),
+        Err(msg) if msg.contains("STALE_MOUNT_GEN") => {}
+        Err(other) => return Err(format!("T10b unexpected stale mount_gen error: {other}")),
+    }
+
+    // Fresh shell on gen=2 sees every persisted file, service restart count, revoked token, and zone!
+    let mut sh2 = ShellState::with_ffsd_root(sock1.clone(), "shell-rebooted".into(), Some(2))?;
+    let (rc, out, err) = eval_cmd(
+        &mut sh2,
+        &format!(
+            "cat /home/agent/test.txt && cat /home/agent/peer.txt && fos service check-auth example {svc_token_after} && fos zone exec dev -- cat /etc/os-release && fos fsck"
+        ),
+    )?;
+    if rc != 0
+        || !out.contains("hello\nworld\npeer-ok\n")
+        || !out.contains("AUTHORIZED example")
+        || !out.contains("ZONE=\"dev\"")
+        || !out.contains("mount_gen=2")
+    {
+        return Err(format!(
+            "T11 post-reboot gen-2 verification failed: rc={rc} out={out:?} err={err}"
+        ));
+    }
+    let (rc_old_tok, out_old_tok, _) = eval_cmd(
+        &mut sh2,
+        &format!("fos service check-auth example {svc_token_before}"),
+    )?;
+    if rc_old_tok == 0 || !out_old_tok.contains("REVOKED_AUTHORITY") {
+        return Err("T11 revoked service token resurrected after reboot".into());
+    }
+    // Verify neither blocked.txt (cancelled shell-a) nor stale.txt (fenced gen-1 shell) persisted!
+    let (rc_blk, _, _) = eval_cmd(
+        &mut sh2,
+        "[ -e /home/agent/blocked.txt ] || [ -e /home/agent/stale.txt ]",
+    )?;
+    if rc_blk == 0 {
+        return Err("T11 cancelled or stale-gen write unexpectedly persisted".into());
+    }
+
+    // Also verify invoking the actual `fos-sh` CLI binary with `--ffsd-sock` works end-to-end!
+    let self_exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let cli_out = Command::new(&self_exe)
+        .arg("--ffsd-sock")
+        .arg(&sock1)
+        .args([
+            "--ffsd-client-id",
+            "cli-subproc",
+            "--ffsd-mount-gen",
+            "2",
+            "-c",
+            "cat /home/agent/test.txt && fos sync",
+        ])
+        .output()
+        .map_err(|e| format!("spawn fos-sh --ffsd-sock: {e}"))?;
+    let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
+    if !cli_out.status.success()
+        || !cli_stdout.contains("hello\nworld\n")
+        || !cli_stdout.contains("ext4_sync=ok backend=ffsd mount_gen=2")
+    {
+        return Err(format!(
+            "T12 fos-sh CLI --ffsd-sock failed: status={:?} out={cli_stdout:?} err={:?}",
+            cli_out.status.code(),
+            String::from_utf8_lossy(&cli_out.stderr)
+        ));
+    }
+
+    // Cleanly stop gen-2 ffsd daemon before running external Linux `e2fsck -fn`.
+    FfsdClient::connect(sock1.clone(), "shutdown-op".into(), Some(2))?
+        .0
+        .shutdown()?;
+    drop(srv2);
+
+    let mut e2fsck_status = "did_not_run";
+    for cand in ["/sbin/e2fsck", "/usr/sbin/e2fsck", "e2fsck"] {
+        if let Ok(chk) = Command::new(cand).arg("-fn").arg(&img_path).output() {
+            if !chk.status.success() {
+                return Err(format!(
+                    "T13 {cand} -fn failed (rc={:?}):\nstdout:\n{}\nstderr:\n{}",
+                    chk.status.code(),
+                    String::from_utf8_lossy(&chk.stdout),
+                    String::from_utf8_lossy(&chk.stderr)
+                ));
+            }
+            e2fsck_status = "passed";
+            break;
+        }
+    }
+
+    let _ = fs::remove_dir_all(&scratch);
+    Ok(format!(
+        "{{\"all_passed\":true,\"cases_passed\":13,\"cases_total\":13,\"e2fsck_status\":\"{e2fsck_status}\",\"embedding\":\"Hosted\",\"mount_gens_verified\":[1,2],\"reboot_persistence\":true,\"stale_mount_gen_fenced\":true,\"client_cancellation_isolated\":true}}"
+    ))
 }

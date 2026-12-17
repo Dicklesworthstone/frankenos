@@ -18,4 +18,5 @@ name = "hosted-plane"
 version = "0.1.0"
 dependencies = [
  "depotd",
+ "fos-kernel-crypto",
 ]

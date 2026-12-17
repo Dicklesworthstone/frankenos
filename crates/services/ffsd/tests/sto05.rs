@@ -14,7 +14,10 @@ static NEXT_IMG: AtomicU64 = AtomicU64::new(1);
 
 fn temp_img(tag: &str) -> PathBuf {
     let n = NEXT_IMG.fetch_add(1, Ordering::SeqCst);
-    PathBuf::from(format!("/tmp/fos-ffsd-{}-{n}-{tag}.img", std::process::id()))
+    PathBuf::from(format!(
+        "/tmp/fos-ffsd-{}-{n}-{tag}.img",
+        std::process::id()
+    ))
 }
 
 struct CleanupFile(PathBuf);
@@ -26,7 +29,8 @@ impl Drop for CleanupFile {
 
 #[test]
 fn fos_by1f_interleaved_mount_activations_and_isolated_cancel() {
-    let mut srv = FfsdServer::format_and_mount(SimByteDevice::new("sim-by1f"), 1, 4).expect("mount");
+    let mut srv =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-by1f"), 1, 4).expect("mount");
     srv.open_activation("c-alpha");
     srv.open_activation("c-beta");
     srv.poll_activation("c-alpha", 100).expect("a1");
@@ -45,11 +49,14 @@ fn fos_by1f_interleaved_mount_activations_and_isolated_cancel() {
 
 #[test]
 fn fos_cn1w_redirty_before_old_completion_preserves_newer_dirty_version() {
-    let mut srv = FfsdServer::format_and_mount(SimByteDevice::new("sim-cn1w"), 1, 4).expect("mount");
+    let mut srv =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-cn1w"), 1, 4).expect("mount");
     assert_eq!(srv.dirty_page("f.dat", 0, b"v1"), 1);
     let t1 = srv.submit_page_writeback("f.dat", 0).expect("submit v1");
     assert_eq!(srv.dirty_page("f.dat", 0, b"v2-newer"), 2);
-    let fully_clean = srv.complete_writeback_ticket(t1.ticket_id).expect("complete t1");
+    let fully_clean = srv
+        .complete_writeback_ticket(t1.ticket_id)
+        .expect("complete t1");
     assert!(!fully_clean, "newer dirty version v2 must remain dirty");
     let pg = srv.page("f.dat", 0).expect("page");
     assert!(pg.dirty);
@@ -60,7 +67,8 @@ fn fos_cn1w_redirty_before_old_completion_preserves_newer_dirty_version() {
 
 #[test]
 fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error() {
-    let mut srv = FfsdServer::format_and_mount(SimByteDevice::new("sim-gknz"), 1, 4).expect("mount");
+    let mut srv =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-gknz"), 1, 4).expect("mount");
     for p in 0..8u64 {
         srv.dirty_page("bulk.bin", p, &[p as u8; 128]);
     }
@@ -78,7 +86,9 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
         Err(FfsdError::InjectedWriteError { .. })
     ));
     srv.dirty_page("good.bin", 13, b"succeed-later");
-    let _ = srv.submit_page_writeback("good.bin", 13).expect("later write ok");
+    let _ = srv
+        .submit_page_writeback("good.bin", 13)
+        .expect("later write ok");
     assert!(matches!(
         srv.fsync_root(),
         Err(FfsdError::UncoveredWriteError { lba, .. }) if lba == bad_lba
@@ -86,12 +96,16 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
 
     // Regression: distinct files at the same page_idx get distinct LBAs, and failed
     // zero-alloc drain MUST leave dirty pages marked dirty + latch uncovered errors!
-    let mut srv_col = FfsdServer::format_and_mount(SimByteDevice::new("sim-col"), 1, 4).expect("mount");
+    let mut srv_col =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-col"), 1, 4).expect("mount");
     srv_col.dirty_page("alpha.bin", 0, b"ALPHA");
     srv_col.dirty_page("beta.bin", 0, b"BETA");
     let lba_a = srv_col.page("alpha.bin", 0).expect("a").lba;
     let lba_b = srv_col.page("beta.bin", 0).expect("b").lba;
-    assert_ne!(lba_a, lba_b, "distinct files at same page_idx must not collide on LBA");
+    assert_ne!(
+        lba_a, lba_b,
+        "distinct files at same page_idx must not collide on LBA"
+    );
     srv_col.device_mut().inject_write_error_on(lba_b);
     assert!(matches!(
         srv_col.drain_dirty_zero_alloc(),
@@ -109,7 +123,8 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
 
 #[test]
 fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() {
-    let mut srv = FfsdServer::format_and_mount(SimByteDevice::new("sim-ucr37"), 3, 4).expect("mount");
+    let mut srv =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-ucr37"), 3, 4).expect("mount");
     srv.open_activation("c1");
     for (oid, name, body) in [("op1", "left", b"LEFT"), ("op2", "right", b"RGHT")] {
         srv.prepare_private(
@@ -128,8 +143,18 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
 
     // Stale mount generation refused (`FOS-INV-50`).
     assert!(matches!(
-        srv.prepare_private("c1", 2, "op-stale", JournalOp::Unlink { name: "left".into() }),
-        Err(FfsdError::StaleMountGeneration { expected: 3, observed: 2 })
+        srv.prepare_private(
+            "c1",
+            2,
+            "op-stale",
+            JournalOp::Unlink {
+                name: "left".into()
+            }
+        ),
+        Err(FfsdError::StaleMountGeneration {
+            expected: 3,
+            observed: 2
+        })
     ));
 
     // `fos-x7yw`: Abort privately prepared rename, then resume preparer -> preserves both old names!
@@ -150,8 +175,14 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
         srv.publish_private("op-ren", true),
         Err(FfsdError::TxAborted(_))
     ));
-    assert_eq!(srv.files().get("left").map(Vec::as_slice), Some(b"LEFT".as_slice()));
-    assert_eq!(srv.files().get("right").map(Vec::as_slice), Some(b"RGHT".as_slice()));
+    assert_eq!(
+        srv.files().get("left").map(Vec::as_slice),
+        Some(b"LEFT".as_slice())
+    );
+    assert_eq!(
+        srv.files().get("right").map(Vec::as_slice),
+        Some(b"RGHT".as_slice())
+    );
 
     // `fos-ea7s`: Power cut between journal writes recovers exact contiguous committed prefix!
     let rec = cut_and_recover_sim(srv.device(), srv.device().history().len()).expect("recover");
@@ -170,7 +201,8 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
         },
     )
     .expect("prep before pub");
-    let before = recover_ext4_image(&srv.device().snapshot_durable_bytes().expect("snap")).expect("rec");
+    let before =
+        recover_ext4_image(&srv.device().snapshot_durable_bytes().expect("snap")).expect("rec");
     assert!(!before.files.contains_key("unpub"));
     srv.prepare_private(
         "c1",
@@ -184,8 +216,12 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
     )
     .expect("prep after commit");
     let _lsn = srv.publish_private("op-after-commit", true).expect("pub");
-    let after = recover_ext4_image(&srv.device().snapshot_durable_bytes().expect("snap")).expect("rec");
-    assert_eq!(after.files.get("committed").map(Vec::as_slice), Some(b"OK".as_slice()));
+    let after =
+        recover_ext4_image(&srv.device().snapshot_durable_bytes().expect("snap")).expect("rec");
+    assert_eq!(
+        after.files.get("committed").map(Vec::as_slice),
+        Some(b"OK".as_slice())
+    );
 
     // Regression: oversized journal payload (> 4 KiB slot) and delimiter-injected op_id/path
     // MUST fail closed instead of silently truncating or corrupting the journal record!
@@ -235,7 +271,8 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
     let mut dup_img = srv.device().snapshot_durable_bytes().expect("snap");
     // Copy committed slot 1 (LSN 1) with a forged second op at slot 10 carrying the same LSN 1
     // by creating a second valid committed LSN-1 block from another server.
-    let mut srv_alt = FfsdServer::format_and_mount(SimByteDevice::new("sim-alt"), 3, 4).expect("mount");
+    let mut srv_alt =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-alt"), 3, 4).expect("mount");
     srv_alt.open_activation("c1");
     srv_alt
         .prepare_private(
@@ -249,7 +286,9 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
             },
         )
         .expect("prep alt");
-    srv_alt.publish_private("op-conflict", true).expect("pub alt");
+    srv_alt
+        .publish_private("op-conflict", true)
+        .expect("pub alt");
     let alt_img = srv_alt.device().snapshot_durable_bytes().expect("alt snap");
     let blk_sz = ffsd::device::BLOCK_SIZE;
     let src_off = (ffsd::ext4::JOURNAL_START_LBA as usize) * blk_sz;
@@ -268,11 +307,13 @@ fn fos_mhng_fos_3gdx_hosted_ext4_remount_and_python_e2e_harness() {
     assert!(report.contains("\"all_passed\":true"), "report: {report}");
 
     let hdev = HostedImageDevice::open_existing("hosted-ext4-root", &img.0).expect("reopen");
-    let offline = recover_ext4_image(&hdev.snapshot_durable_bytes().expect("snap")).expect("offline");
+    let offline =
+        recover_ext4_image(&hdev.snapshot_durable_bytes().expect("snap")).expect("offline");
     let remounted = FfsdServer::remount_from_device(hdev, 4).expect("remount");
     assert_eq!(offline.files, *remounted.files());
 
-    let bin = std::env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ffsd").to_string());
+    let bin =
+        std::env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ffsd").to_string());
     let repo_root = std::env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -314,13 +355,18 @@ fn verify_standard_ext4_volume_and_reboot_persistence(ffsd_bin: &str) {
 
     vol.mkdir_p("/etc").expect("mkdir /etc");
     vol.mkdir_p("/home/agent").expect("mkdir /home/agent");
-    vol.write_file("/etc/os-release", b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\n")
-        .expect("write /etc/os-release");
+    vol.write_file(
+        "/etc/os-release",
+        b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\n",
+    )
+    .expect("write /etc/os-release");
     vol.write_file("/home/agent/test.txt", b"hello\n")
         .expect("write /home/agent/test.txt");
 
     // Multi-block file spanning 3 × 4 KiB blocks (10,240 bytes) to exercise extent runs!
-    let big_payload: Vec<u8> = (0..10_240u32).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let big_payload: Vec<u8> = (0..10_240u32)
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
     vol.write_file("/home/agent/big.bin", &big_payload)
         .expect("write multi-block big.bin");
     let pre_reboot = vol.fsck_validate().expect("pre-reboot fsck");
@@ -333,15 +379,21 @@ fn verify_standard_ext4_volume_and_reboot_persistence(ffsd_bin: &str) {
     let post_reboot = rebooted.fsck_validate().expect("post-reboot fsck");
     assert_eq!(post_reboot, pre_reboot);
     assert_eq!(
-        rebooted.read_file("/etc/os-release").expect("read os-release"),
+        rebooted
+            .read_file("/etc/os-release")
+            .expect("read os-release"),
         b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\n"
     );
     assert_eq!(
-        rebooted.read_file("/home/agent/test.txt").expect("read test.txt"),
+        rebooted
+            .read_file("/home/agent/test.txt")
+            .expect("read test.txt"),
         b"hello\n"
     );
     assert_eq!(
-        rebooted.read_file("/home/agent/big.bin").expect("read big.bin"),
+        rebooted
+            .read_file("/home/agent/big.bin")
+            .expect("read big.bin"),
         big_payload
     );
 
@@ -391,8 +443,12 @@ fn verify_standard_ext4_volume_and_reboot_persistence(ffsd_bin: &str) {
         ]
     );
     rebooted.unlink("/etc/moved.txt").expect("unlink moved.txt");
-    rebooted.unlink("/etc/os-release").expect("unlink os-release");
-    rebooted.unlink("/home/agent/big.bin").expect("unlink big.bin");
+    rebooted
+        .unlink("/etc/os-release")
+        .expect("unlink os-release");
+    rebooted
+        .unlink("/home/agent/big.bin")
+        .expect("unlink big.bin");
     rebooted.rmdir("/etc").expect("rmdir /etc");
     rebooted.rmdir("/home/agent").expect("rmdir /home/agent");
     rebooted.rmdir("/home").expect("rmdir /home");
@@ -418,7 +474,10 @@ fn verify_standard_ext4_volume_and_reboot_persistence(ffsd_bin: &str) {
         ],
         vec!["ext4-check", "--image", img_arg],
     ] {
-        let res = Command::new(ffsd_bin).args(&argv).output().expect("ffsd cli");
+        let res = Command::new(ffsd_bin)
+            .args(&argv)
+            .output()
+            .expect("ffsd cli");
         assert!(
             res.status.success(),
             "ffsd {:?} failed: {}",
@@ -432,4 +491,70 @@ fn verify_standard_ext4_volume_and_reboot_persistence(ffsd_bin: &str) {
         .expect("ffsd ext4-cat");
     assert!(cat_out.status.success());
     assert_eq!(cat_out.stdout, b"hello\n");
+}
+
+#[test]
+fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
+    use ffsd::ext4_fs::{DEFAULT_VOLUME_BLOCKS, Ext4Volume};
+    use ffsd::server::{Ext4SocketServer, encode_hex};
+
+    let img = CleanupFile(temp_img("sock-srv"));
+    let vol =
+        Ext4Volume::create_file(&img.0, DEFAULT_VOLUME_BLOCKS, "FOSOCK").expect("format ext4");
+    drop(vol);
+
+    let mut srv = Ext4SocketServer::open(&img.0, 3).expect("open valid ext4");
+    let r1 = srv.handle_line(
+        "{\"op\":\"mkdir\",\"client_id\":\"c1\",\"mount_gen\":3,\"op_id\":\"m1\",\"path\":\"/home/agent\",\"parents\":true}",
+    );
+    assert!(
+        r1.contains("\"ok\":true") && r1.contains("\"replayed\":false"),
+        "{r1}"
+    );
+
+    // Identical op_id replays without bumping durable_seq.
+    let seq_after_m1 = srv.durable_seq();
+    let r1_dup = srv.handle_line(
+        "{\"op\":\"mkdir\",\"client_id\":\"c1\",\"mount_gen\":3,\"op_id\":\"m1\",\"path\":\"/home/agent\",\"parents\":true}",
+    );
+    assert!(r1_dup.contains("\"replayed\":true"), "{r1_dup}");
+    assert_eq!(srv.durable_seq(), seq_after_m1);
+
+    // Same op_id with a different path fails closed with IDEMPOTENCY_CONFLICT.
+    let r1_conflict = srv.handle_line(
+        "{\"op\":\"mkdir\",\"client_id\":\"c1\",\"mount_gen\":3,\"op_id\":\"m1\",\"path\":\"/other\",\"parents\":true}",
+    );
+    assert!(
+        r1_conflict.contains("IDEMPOTENCY_CONFLICT"),
+        "{r1_conflict}"
+    );
+
+    // Stale mount generation fails closed with STALE_MOUNT_GEN.
+    let stale = srv.handle_line("{\"op\":\"ping\",\"client_id\":\"c1\",\"mount_gen\":2}");
+    assert!(stale.contains("STALE_MOUNT_GEN"), "{stale}");
+
+    // Duplicate JSON key fails closed.
+    let dup_key = srv.handle_line("{\"op\":\"ping\",\"op\":\"shutdown\"}");
+    assert!(dup_key.contains("BAD_REQUEST"), "{dup_key}");
+
+    // Write + cancel isolation (`FOS-INV-50`).
+    let hex = encode_hex(b"hello\n");
+    let wr = srv.handle_line(&format!(
+        "{{\"op\":\"write\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/a.txt\",\"data_hex\":\"{hex}\"}}"
+    ));
+    assert!(wr.contains("\"ok\":true"), "{wr}");
+    let can = srv.handle_line(
+        "{\"op\":\"cancel_client\",\"client_id\":\"admin\",\"mount_gen\":3,\"target_client\":\"c2\"}",
+    );
+    assert!(can.contains("\"ok\":true"), "{can}");
+    let refused = srv.handle_line("{\"op\":\"ping\",\"client_id\":\"c2\",\"mount_gen\":3}");
+    assert!(refused.contains("ACTIVATION_CANCELLED"), "{refused}");
+    drop(srv);
+
+    // Corrupt superblock magic fails closed on open.
+    let mut raw = std::fs::read(&img.0).expect("read img");
+    raw[1024 + 0x38] = 0;
+    raw[1024 + 0x39] = 0;
+    std::fs::write(&img.0, &raw).expect("write corrupt");
+    assert!(Ext4SocketServer::open(&img.0, 4).is_err());
 }

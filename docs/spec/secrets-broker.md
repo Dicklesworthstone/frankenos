@@ -2,7 +2,7 @@
 
 ## Scope
 
-* **Work item:** `SEC.05` (`fos-phl4l`: `fos-o8t7`, `fos-pio9`, `fos-86nr`, `fos-p148`, `fos-dq7u`)
+* **Work item:** `SEC.05` (`fos-phl4l`: `fos-o8t7`, `fos-pio9`, `fos-86nr`, `fos-p148`, `fos-dq7u`; `fos-k378y`)
 * **Decision:** `DEC-19` (Credentials used on behalf of a zone never enter that zone's address space; operator unlock and broker credential custody are strictly separate roles; simulated composite sealing enforces release profile and rollback floor; all diagnostics and crash records scrub secret material)
 * **First gate:** `G2`
 * **Plan references:** [§22.7 Secrets](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#227-secrets), [§31.5 Crashes](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#315-crashes)
@@ -12,12 +12,14 @@
   2. Simulated composite sealing and release denial (`fos-pio9`): binds sealed vault release to both a reproducible release measurement profile and a host config digest plus minimum rollback floor. Allows vault unlock across signed updates and permitted rollbacks at or above the floor without re-sealing; keeps sealed credentials locked and reports `ReleaseProfileMismatch` or `RollbackBelowFloor` when the simulated release profile is altered or below floor even under a valid operator unlock.
   3. Operation- and session-bound broker signing (`fos-86nr`): checks destination, operation, remaining uses, active (non-revoked) secret version, and exact `session_binding` on every custody request. A changed session binding fails closed (`SessionBindingMismatch`) with zero credential exposure and a Witness denial record; rotation and revocation take effect immediately without restarting zones.
   4. Crash and operator redaction (`fos-p148`): wraps secret bytes in redacted `SecretBytes` (`<REDACTED:len=N>`), scrubs raw secrets and derived hex forms from crash records, diagnostics, error text, and operator listings (`NO_DUMP`), verifying a synthetic credential canary never escapes.
-* **Exclusions:** Physical TPM 2.0 sealing (`DRV.09`), hardware `SEC.07` attestation, and bare-metal `STA.08` PCR integration (qualified at G3).
+  5. Cold-restart custody (`fos-k378y`): after each add, rotation or revocation the vault seals its credential state (every secret's version, revocation and complete material history) into `secrets-custody.sealed` beside its Witness log. The state is encrypted with ChaCha20-Poly1305 from `fos-kernel-crypto`. Its key is derived with BLAKE3 from the operator passphrase and a per-profile random salt, whose digest the first seal commits to the Witness (`secret.custody_bind`). The additional data binds the state to the seal policy (release profile, rollback floor and host config digest) and to the Witness record it was sealed after. A new server process restores the state only during an authorized operator unlock, and only when it agrees exactly with the Witness. Credential references and grants are never restored: the operator issues new ones.
+* **Exclusions:** Physical TPM 2.0 sealing (`DRV.09`), hardware `SEC.07` attestation, and bare-metal `STA.08` PCR integration (qualified at G3). The sealed custody state is a simulated seal. Its strength is the operator passphrase's: there is no key stretching and no hardware binding, and it is never hardware evidence.
 
 ## Objects and transitions
 
 * **`SecretBytes`:** Opaque wrapper around raw credential bytes whose `Debug`/`Display` never expose plaintext.
 * **`SimulatedSealPolicy` & `ObservedBootProfile`:** Composite seal requirement `(expected_release_profile, min_rollback_floor, host_config_digest)` checked against the live observed boot profile before releasing any sealed credential.
+* **Sealed custody state (`fos-k378y`):** `secrets-custody.sealed`, a JSON envelope `(schema, salt, nonce, witness_seq, witness_head, ciphertext, tag)`. Each seal replaces it atomically (write, `sync_all`, rename, directory sync). No raw or hex credential material appears outside the ciphertext.
 * **`CredentialRef`:** Capability handle scoped to `(client_id, secret_id, adapter, destination, allowed_ops, bound_session_id, remaining_uses)`.
 * **`SecretsVault`:** Enforces `Locked -> Unlocked` via `OperatorUnlock`, immediate `rotate`/`revoke` without zone restart, brokered custody operations (`SignRequest`, `MintShortLivedToken`, `InjectUpstreamHeader`), explicit R3 `UnbrokeredDisclosure` accounting, and scrubbed `CrashRecord` emission.
 
@@ -32,6 +34,14 @@
 * **Altered simulated release profile or below-floor boot (`fos-pio9`):** Sealed credentials stay locked (`ReleaseProfileMismatch` / `RollbackBelowFloor`) even under a valid operator unlock.
 * **Changed session binding on signature request (`fos-86nr`):** Refused (`SessionBindingMismatch`), emitting zero credential bytes and recording a Witness denial.
 * **Crash during secret handling (`fos-p148`):** Emits a sanitized crash record scrubbed of all secret canaries and derivatives.
+* **Restore that does not match the Witness (`fos-k378y`):** The unlock is refused, the vault stays locked and a `secret.unlock_denied` record is written. The refusal is `WITNESS_ERROR` with one of these reasons:
+  * `custody_unavailable:missing`: recorded credentials have no state.
+  * `custody_unavailable:stale`: an add, rotation or revocation was recorded after the seal, so history was lost.
+  * `custody_unavailable:mismatched`: another profile, release policy or passphrase, or tampered ciphertext.
+  * `custody_unavailable:partial`: a damaged file.
+  * `custody_unavailable:lost_history`: versions, materials or revocations disagree with the Witness.
+
+  Workspace writes stay `CUSTODY_UNAVAILABLE` until a restore succeeds. A crash between the Witness record of a change and its seal is stale and fails closed.
 
 ## Nerve interface
 
@@ -44,6 +54,13 @@
 2. `fos_pio9_simulated_seal_update_rollback_and_profile_mismatch`: Opens vault across a signed update and permitted rollback without re-sealing; alters simulated release profile and drops below floor under valid operator unlock, proving sealed credentials stay unavailable with explicit mismatch diagnosis.
 3. `fos_86nr_session_bound_signing_rotation_and_revocation`: Executes an authorized bound signature, refuses an otherwise identical request with a changed session binding, and verifies live rotation and revocation take effect without restarting zones.
 4. `fos_p148_crash_and_operator_redaction_zero_canary_leak`: Triggers a crash while handling a synthetic credential canary and proves zero canary occurrences across crash records, diagnostics, Witness log, and operator output.
+5. `fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed` (`tests/sec05.rs`): A first `hosted-plane workspace-serve` process registers random material, rotates it, revokes a second secret and issues a reference, then is killed. A second process on the same profile behaves as follows:
+   * It refuses workspace edits as `CUSTODY_UNAVAILABLE` before an authorized unlock, after a wrong passphrase, and after each bad recovery (a stale lost-history snapshot, tampered ciphertext, a truncated file, a missing file).
+   * After the authorized unlock, it restores versions 2 and 1 and the revocation.
+   * It refuses old, current and hex-encoded protected content, refuses the old reference, keeps the revoked secret revoked and rotates the live one to version 3.
+   * It accepts and charges an unrelated leased edit exactly once.
+
+   No raw or hex material appears in any profile or workspace file. Seeded defects make the test fail: no restore, lost history (with and without the Witness cross-check), no stale check, dropped revocation, and missing state treated as a fresh profile.
 
 ## Open questions
 
