@@ -197,6 +197,8 @@ This path never executes an ESP payload or grants the public G0 key authority.
 
    Refuse a map that offers any byte of the loaded PE image, live map buffer or runtime service table as free. Check these against their actual addresses independently of the descriptor types supplied by firmware.
 
+   The map buffer and the frame bitmap live in the loaded image, not on the firmware's stack. EDK2 gives the loader 128 KiB of stack with a guard page below, and crossing it hangs the boot before the loader line (`fos-tk1b9`). Discovery and the exit borrow the one map buffer in turn, and a nested borrow is refused. The bitmap's slot is filled once at the exit and then belongs to Frame.
+
    The boot CPU owns a fixed bitmap for untyped 4 KiB frames. Each allocation removes one free bit and issues one non-copyable owner. Returning the owner restores that bit. The bootstrap census after paging and timer setup must exhaust the pool twice, reject an extra allocation each time and restore the exact initial bitmap. Report the number of eligible frames and the number restored after the second pass in `ready`. This tests physical page ownership only. It grants no access to page contents, device memory or stale translations.
 
 4. **Early-Console Marker Stream (`FOS_BOOT`):** Owned by the running boot stage on the early serial console and judged externally by `LAB.06`.

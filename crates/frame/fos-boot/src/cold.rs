@@ -104,18 +104,40 @@ pub fn recover<'a>(
         return Err("reason=journal_framing");
     }
 
-    let candidate_rollback = read_u64(selected, 104);
+    let trial_id = read_u64(selected, 64);
+    let excluded_id = read_u64(selected, 144);
+    let excluded_digest = &selected[152..184];
+    if excluded_id == 0 && excluded_digest != [0; 32] {
+        return Err("reason=journal_state");
+    }
     if state == 2 {
-        if !(1..=3).contains(&required_healthy_boots)
+        if trial_id == 0
+            || trial_id == excluded_id
+            || (excluded_id != 0 && &selected[72..104] == excluded_digest)
+            || !(1..=DEFAULT_TRIAL_ATTEMPTS).contains(&required_healthy_boots)
             || remaining_attempts > DEFAULT_TRIAL_ATTEMPTS
             || healthy_credits >= required_healthy_boots
             || candidate_slot == committed_slot
             || previous_slot != committed_slot
-            || candidate_rollback < anti_rollback_floor
+            || selected[112..144] != selected[32..64]
+            || read_u64(selected, 104) < anti_rollback_floor
         {
             return Err("reason=journal_state");
         }
-    } else if remaining_attempts != 0 || healthy_credits != 0 || outstanding_boot != 0 {
+        // A debit opens one outstanding boot. Only a credit closes it
+        // without ending the trial. Never count the same debit twice.
+        let spent = DEFAULT_TRIAL_ATTEMPTS - remaining_attempts;
+        if healthy_credits + outstanding_boot > spent
+            || (spent != 0 && outstanding_boot == 0 && healthy_credits == 0)
+        {
+            return Err("reason=journal_state");
+        }
+    } else if trial_id != 0
+        || required_healthy_boots != 0
+        || remaining_attempts != 0
+        || healthy_credits != 0
+        || outstanding_boot != 0
+    {
         return Err("reason=journal_state");
     }
 

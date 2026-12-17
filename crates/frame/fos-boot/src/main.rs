@@ -566,8 +566,43 @@ mod uefi_entry {
         }
     }
 
-    #[repr(align(8))]
-    struct MapBuffer([u8; 32 * 1024]);
+    const MAP_BYTES: usize = 32 * 1024;
+
+    /// The firmware memory map's buffer, in the image rather than on the
+    /// firmware's stack: 128 KiB under EDK2, with a guard page below
+    /// (`fos-tk1b9`). Discovery and the final exit borrow it in turn. The
+    /// loaded image stays live, so the buffer never reaches the frame pool.
+    #[repr(C, align(8))]
+    struct MapScratch {
+        bytes: core::cell::UnsafeCell<[u8; MAP_BYTES]>,
+        busy: core::sync::atomic::AtomicBool,
+    }
+
+    static MAP_SCRATCH: MapScratch = MapScratch {
+        bytes: core::cell::UnsafeCell::new([0; MAP_BYTES]),
+        busy: core::sync::atomic::AtomicBool::new(false),
+    };
+
+    // SAFETY: The bytes are reached only through the claim in
+    // `with_map_buffer`, which lends them to one borrower at a time.
+    #[allow(unsafe_code)]
+    unsafe impl Sync for MapScratch {}
+
+    /// Lend the map buffer, zeroed, to `op`. A nested claim is refused.
+    fn with_map_buffer<T>(op: impl FnOnce(&mut [u8; MAP_BYTES]) -> T) -> Option<T> {
+        MAP_SCRATCH
+            .busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        // SAFETY: Only the successful claimant borrows the bytes. `op` cannot
+        // keep the borrow, which ends before the release below.
+        #[allow(unsafe_code)]
+        let bytes = unsafe { &mut *MAP_SCRATCH.bytes.get() };
+        bytes.fill(0);
+        let result = op(bytes);
+        MAP_SCRATCH.busy.store(false, Ordering::Release);
+        Some(result)
+    }
 
     // EFI 2.x §7.2.3. Both discovery and the final exit use the returned
     // byte count and stride. Padding and any stale tail of an older snapshot
@@ -644,13 +679,15 @@ mod uefi_entry {
             let ecam = [None; fos_frame_pci::MAX_ECAM];
             return Some((ecam, 0, lines, false, topology, smp));
         }
-        let mut buf = MapBuffer([0; 32 * 1024]);
-        let (map, stride, _) = memory_map(bs, &mut buf.0)?;
-        let read = |addr, len| firmware_table(map, stride, addr, len, DiscoverySource::Acpi);
-        let (ecam, windows) = fos_frame_pci::discover_mcfg(rsdp, read).ok()?;
-        let (lines, msi) = x86_platform(rsdp, read, attempt);
-        let (topology, smp) = x86_topology(rsdp, read, attempt);
-        Some((ecam, windows, lines, msi, topology, smp))
+        with_map_buffer(|buf| {
+            let (map, stride, _) = memory_map(bs, buf)?;
+            let read = |addr, len| firmware_table(map, stride, addr, len, DiscoverySource::Acpi);
+            let (ecam, windows) = fos_frame_pci::discover_mcfg(rsdp, read).ok()?;
+            let (lines, msi) = x86_platform(rsdp, read, attempt);
+            let (topology, smp) = x86_topology(rsdp, read, attempt);
+            Some((ecam, windows, lines, msi, topology, smp))
+        })
+        .flatten()
     }
 
     // The platform and the topology are parsed in frames of their own, one
@@ -787,49 +824,51 @@ mod uefi_entry {
             DiscoverySource, discover_acpi, discover_dtb, read_dtb, table_memory_type,
         };
         use fos_frame_aarch64::topology::AcpiTables;
-        let mut buf = MapBuffer([0; 32 * 1024]);
-        let (map, stride, _) = memory_map(bs, &mut buf.0)?;
-        if probe {
-            use core::fmt::Write as _;
-            let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
-            let _ = writeln!(
-                line,
-                "FOS_OQ60:table_memory rsdp={:?} dtb={:?}",
-                table_memory_type(map, stride, rsdp, 36),
-                table_memory_type(map, stride, dtb, 40)
-            );
-            fos_frame_aarch64::hw::pl011_write_str(line.as_str());
-        }
-        let read = |source, addr: u64, len: usize| {
-            if source == DiscoverySource::DeviceTree && addr != dtb {
-                return None;
+        with_map_buffer(|buf| {
+            let (map, stride, _) = memory_map(bs, buf)?;
+            if probe {
+                use core::fmt::Write as _;
+                let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
+                let _ = writeln!(
+                    line,
+                    "FOS_OQ60:table_memory rsdp={:?} dtb={:?}",
+                    table_memory_type(map, stride, rsdp, 36),
+                    table_memory_type(map, stride, dtb, 40)
+                );
+                fos_frame_aarch64::hw::pl011_write_str(line.as_str());
             }
-            firmware_table(map, stride, addr, len, source)
-        };
-        let acpi = (rsdp != 0)
-            .then(|| discover_acpi(rsdp, |addr, len| read(DiscoverySource::Acpi, addr, len)))
-            .transpose()
-            .ok()?;
-        let tree = (dtb != 0)
-            .then(|| {
-                discover_dtb(dtb, |addr, len| {
+            let read = |source, addr: u64, len: usize| {
+                if source == DiscoverySource::DeviceTree && addr != dtb {
+                    return None;
+                }
+                firmware_table(map, stride, addr, len, source)
+            };
+            let acpi = (rsdp != 0)
+                .then(|| discover_acpi(rsdp, |addr, len| read(DiscoverySource::Acpi, addr, len)))
+                .transpose()
+                .ok()?;
+            let tree = (dtb != 0)
+                .then(|| {
+                    discover_dtb(dtb, |addr, len| {
+                        read(DiscoverySource::DeviceTree, addr, len)
+                    })
+                })
+                .transpose()
+                .ok()?;
+            let topology = match (&acpi, &tree) {
+                (Some(res), _) => Some(ArmTopology::Acpi(AcpiTables::read(res, |addr, len| {
+                    read(DiscoverySource::Acpi, addr, len)
+                }))),
+                (None, Some(_)) => read_dtb(dtb, |addr, len| {
                     read(DiscoverySource::DeviceTree, addr, len)
                 })
-            })
-            .transpose()
-            .ok()?;
-        let topology = match (&acpi, &tree) {
-            (Some(res), _) => Some(ArmTopology::Acpi(AcpiTables::read(res, |addr, len| {
-                read(DiscoverySource::Acpi, addr, len)
-            }))),
-            (None, Some(_)) => read_dtb(dtb, |addr, len| {
-                read(DiscoverySource::DeviceTree, addr, len)
-            })
-            .ok()
-            .map(ArmTopology::Tree),
-            (None, None) => None,
-        };
-        Some(([acpi, tree], topology))
+                .ok()
+                .map(ArmTopology::Tree),
+                (None, None) => None,
+            };
+            Some(([acpi, tree], topology))
+        })
+        .flatten()
     }
 
     /// `FRM.07`: where the processors sit and the NUMA nodes, from the
@@ -1106,7 +1145,7 @@ mod uefi_entry {
 
         // 4. The final EFI snapshot owns the allocator input. The opt-in
         // signature probe can never grant ownership over physical memory.
-        let mut frames = match exit_to_frames(image_handle, bs, rs, loaded_image) {
+        let frames = match exit_to_frames(image_handle, bs, rs, loaded_image) {
             Ok(frames) => frames,
             Err(reason) => {
                 emit_early_loader_marker(boot_cfg.attempt(), false, reason);
@@ -1153,7 +1192,7 @@ mod uefi_entry {
         {
             fos_frame_x86_64::hw::early_bringup(
                 fos_frame_x86_64::HandoffConfig {
-                    frames: &mut frames,
+                    frames,
                     attempt: boot_cfg.attempt(),
                     boot,
                     firmware_seed,
@@ -1181,7 +1220,7 @@ mod uefi_entry {
         {
             fos_frame_aarch64::hw::early_bringup(
                 fos_frame_aarch64::HandoffConfig {
-                    frames: &mut frames,
+                    frames,
                     attempt: boot_cfg.attempt(),
                     boot,
                     requested_granule: boot_cfg.requested_granule,
@@ -1207,37 +1246,69 @@ mod uefi_entry {
         }
     }
 
-    // Keep the map scratch off the stack during the earlier Arm discovery
-    // and the later paging, exception and frame allocation paths.
+    /// The boot frame pool, in the image rather than on the firmware's stack
+    /// (`fos-tk1b9`): filled once at firmware exit, then Frame's for good.
+    struct FramesSlot {
+        frames: core::cell::UnsafeCell<Option<fos_frame_mm::BootFrames>>,
+        taken: core::sync::atomic::AtomicBool,
+    }
+
+    static FRAMES: FramesSlot = FramesSlot {
+        frames: core::cell::UnsafeCell::new(None),
+        taken: core::sync::atomic::AtomicBool::new(false),
+    };
+
+    // SAFETY: The pool is reached only through the one claim in `frames_slot`.
+    #[allow(unsafe_code)]
+    unsafe impl Sync for FramesSlot {}
+
+    /// The pool's slot, to the first caller only.
+    fn frames_slot() -> Option<&'static mut Option<fos_frame_mm::BootFrames>> {
+        FRAMES
+            .taken
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        // SAFETY: The claim is never released, so this is the only reference
+        // to the slot for the rest of the boot.
+        #[allow(unsafe_code)]
+        Some(unsafe { &mut *FRAMES.frames.get() })
+    }
+
+    // A frame of its own, so the pool it builds never sits on the earlier
+    // discovery or the later paging, exception and frame allocation paths.
     #[inline(never)]
     fn exit_to_frames(
         image: EfiHandle,
         bs: &EfiBootServices,
         rs: &EfiRuntimeServices,
         loaded_image: core::ops::Range<u64>,
-    ) -> Result<fos_frame_mm::BootFrames, &'static str> {
+    ) -> Result<&'static mut fos_frame_mm::BootFrames, &'static str> {
         use fos_boot::memory_map::{BootRam, exit_with_map, free_frames};
 
-        let mut scratch = MapBuffer([0; 32 * 1024]);
-        let buffer = scratch.0.as_ptr_range();
         let runtime = core::ptr::from_ref(rs) as u64;
-        let live = [
-            loaded_image,
-            buffer.start as u64..buffer.end as u64,
-            runtime..runtime + core::mem::size_of_val(rs) as u64,
-        ];
-        let (map, stride) = exit_with_map(
-            &mut scratch.0,
-            |buf| memory_map(bs, buf).map(|(map, stride, key)| (map.len(), stride, key)),
-            |key| try_exit(image, bs, key),
-        )
-        .ok_or("reason=exit_boot_services_failed")?;
         let ram = if cfg!(target_arch = "aarch64") {
             BootRam::ArmVirt
         } else {
             BootRam::X86
         };
-        free_frames(map, stride, ram, &live).map_err(|_| "reason=invalid_boot_memory_map")
+        let frames = with_map_buffer(|scratch| {
+            let buffer = scratch.as_ptr_range();
+            let live = [
+                loaded_image,
+                buffer.start as u64..buffer.end as u64,
+                runtime..runtime + core::mem::size_of_val(rs) as u64,
+            ];
+            let (map, stride) = exit_with_map(
+                scratch,
+                |buf| memory_map(bs, buf).map(|(map, stride, key)| (map.len(), stride, key)),
+                |key| try_exit(image, bs, key),
+            )
+            .ok_or("reason=exit_boot_services_failed")?;
+            free_frames(map, stride, ram, &live).map_err(|_| "reason=invalid_boot_memory_map")
+        })
+        .ok_or("reason=map_buffer_busy")??;
+        let slot = frames_slot().ok_or("reason=frame_pool_taken")?;
+        Ok(slot.insert(frames))
     }
 
     #[panic_handler]
