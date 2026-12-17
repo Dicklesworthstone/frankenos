@@ -476,6 +476,122 @@ class Lab06UnitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 frame.stack_depth(image)
 
+    def test_frm02_bounds_the_loader_stack_from_its_entry_point(self) -> None:
+        import struct
+
+        import frame_evidence as frame
+
+        def pe(text: bytes, machine: int = 0x8664) -> bytes:
+            """One executable section at RVA 0x1000 holding `text`; the entry is its first byte."""
+            head = bytearray(0x200)
+            head[:2], head[0x40:0x44] = b"MZ", b"PE\0\0"
+            struct.pack_into("<I", head, 0x3C, 0x40)
+            struct.pack_into("<HH", head, 0x44, machine, 1)
+            struct.pack_into("<H", head, 0x54, 0xF0)
+            struct.pack_into("<HxxxxxxxxxxxxxxI", head, 0x58, 0x20B, 0x1000)
+            struct.pack_into("<8sIIII", head, 0x148, b".text", len(text), 0x1000, len(text), 0x200)
+            struct.pack_into("<I", head, 0x148 + 36, 0x60000020)
+            return bytes(head) + text
+
+        def link(*funcs: tuple[str, list]) -> bytes:
+            """The functions in order from RVA 0x1000, each followed by INT3 up to the next 16
+            bytes unless it ends in None (it then runs on into the next). An item is bytes, or
+            (opcode, name) for a branch with a 32-bit displacement to that function."""
+            def size(items: list) -> int:
+                return sum(len(i) if isinstance(i, bytes) else len(i[0]) + 4 for i in items if i is not None)
+            addr, end, at = {}, {}, 0x1000
+            for name, items in funcs:
+                addr[name] = at
+                at = end[name] = at + (size(items) if items[-1] is None else (size(items) // 16 + 1) * 16)
+            text = bytearray()
+            for name, items in funcs:
+                for item in items:
+                    if isinstance(item, bytes):
+                        text += item
+                    elif item is not None:
+                        text += item[0] + struct.pack("<i", addr[item[1]] - (0x1000 + len(text) + len(item[0]) + 4))
+                text += b"\xCC" * (end[name] - 0x1000 - len(text))
+            return pe(bytes(text))
+
+        call, jmp, jne = b"\xE8", b"\xE9", b"\x0F\x85"
+        push_rbp, push_rbx, pop_rbx, pop_rbp, ret = b"\x55", b"\x53", b"\x5B", b"\x5D", b"\xC3"
+
+        def sub_rsp(n: int) -> bytes:
+            return b"\x48\x81\xEC" + struct.pack("<i", n)
+
+        def probe(n: int) -> list:  # MOV EAX, n; CALL __chkstk; SUB RSP, RAX
+            return [b"\xB8" + struct.pack("<I", n), (call, "chkstk"), b"\x48\x29\xC4"]
+
+        def program(big: list) -> bytes:
+            """entry (16 bytes) calls `big` and `small`; `big` is the items, then RET; `small`
+            pushes 8, subtracts 64 and calls through RAX: 80 bytes."""
+            return link(
+                ("entry", [push_rbp, (call, "big"), (call, "small"), pop_rbp, ret]),
+                ("big", [*big, ret]),
+                ("chkstk", [ret]),
+                ("small", [push_rbx, b"\x48\x83\xEC\x40", b"\xFF\xD0", b"\x48\x83\xC4\x40", pop_rbx, ret]),
+            )
+
+        self.assertEqual(frame.stack_depth_x86(program(probe(0x800))), (16 + 8 + 0x800, [(0x1000, 16), (0x1010, 8 + 0x800)]))
+        # The small branch wins once the probed frame is smaller than its 80 bytes.
+        self.assertEqual(frame.stack_depth_x86(program(probe(16))), (16 + 80, [(0x1000, 16), (0x1030, 80)]))
+        # A 96 KiB frame below the entry exceeds the budget; one 24 bytes smaller fits it exactly.
+        self.assertEqual(frame.stack_depth_x86(program([sub_rsp(96 * 1024)]))[0], 24 + 96 * 1024)
+        self.assertEqual(frame.stack_depth_x86(program(probe(frame.STACK_BUDGET - 24)))[0], frame.STACK_BUDGET)
+        # Realigning RSP may cost align - 8 more; RSP restored from RBP comes back to where RBP was set.
+        realign = [push_rbp, b"\x48\x89\xE5", b"\x48\x81\xE4\x00\xF0\xFF\xFF", sub_rsp(0x40), b"\x48\x89\xEC", pop_rbp]
+        self.assertEqual(frame.stack_depth_x86(program(realign))[0], 16 + 16 + 0xFF8 + 0x40)
+        # Code after a RET is reached by a branch from the body, so it starts from the deepest
+        # point; a prologue after an early return still counts.
+        after_ret = [push_rbx, b"\x75\x02", pop_rbx, ret, sub_rsp(0x100), pop_rbx]
+        self.assertEqual(frame.stack_depth_x86(program(after_ret))[0], 16 + 16 + 0x100)
+        shrink_wrapped = [b"\x48\x85\xC9", b"\x75\x01", ret, push_rbx, sub_rsp(0x300), pop_rbx]
+        self.assertEqual(frame.stack_depth_x86(program(shrink_wrapped))[0], 16 + 16 + 0x300)
+        # A tail call, plain or conditional, counts as a call.
+        for tail in ([push_rbx, pop_rbx, (jmp, "small")], [push_rbx, (jne, "small"), pop_rbx]):
+            self.assertEqual(frame.stack_depth_x86(program(tail)), (16 + 16 + 80, [(0x1000, 16), (0x1010, 16), (0x1030, 80)]))
+        # Code that runs on into the next function calls it.
+        through = link(
+            ("entry", [push_rbp, (call, "a"), (call, "b"), pop_rbp, ret]),
+            ("a", [push_rbx, None]),
+            ("b", [sub_rsp(0x50), ret]),
+        )
+        self.assertEqual(frame.stack_depth_x86(through)[0], 16 + 16 + 8 + 0x50)
+        # What the bound cannot cover is refused, never undercounted.
+        for image, message in (
+            (program([push_rbx, b"\x48\x29\xCC"]), "unbounded"),  # SUB RSP, RCX
+            (program([push_rbx, b"\x48\x89\xCC"]), "unbounded"),  # MOV RSP, RCX
+            (program([b"\xB8\x00\x10\x00\x00", b"\x48\x29\xC4"]), "unbounded"),  # SUB RSP, RAX, no probe
+            (program([b"\x83\xEC\x10"]), "unbounded"),  # SUB ESP, 16
+            (program([b"\x48\x8D\x65\x08"]), "unbounded"),  # LEA RSP, [RBP + 8] with no frame pointer
+            (program([b"\xC5\xF8\x77"]), "unknown opcode"),  # VZEROUPPER (VEX)
+            (link(("entry", [push_rbp, (call, "entry"), pop_rbp, ret])), "recursion"),
+            (pe(b"\xE8\x00\x00\x10\x00\xC3"), "outside the image's code"),
+            (pe(b"\xE8\xFD\xFF\xFF\xFF\xC3"), "runs into"),  # a call into its own middle
+            (pe(b"\x48\x81\xEC\x00"), "cut short"),
+        ):
+            with self.assertRaisesRegex(ValueError, message, msg=image[0x200:].hex()):
+                frame.stack_depth_x86(image)
+        for image in (pe(b"\xC3", machine=0xAA64), pe(b"\xC3")[:0x100], b"MZ" + bytes(62)):
+            with self.assertRaises(ValueError):
+                frame.stack_depth_x86(image)
+        # Lengths where the encoding decides them.
+        for code, length in (
+            (b"\x48\x8B\x04\x25" + bytes(4), 8),  # MOV RAX, [disp32]: SIB without a base
+            (b"\x48\x8D\x05" + bytes(4), 7),  # LEA RAX, [RIP + disp32]
+            (b"\x44\x8B\x44\x24\x08", 5),  # MOV R8D, [RSP + 8]
+            (b"\x48\xB8" + bytes(8), 10),  # MOVABS RAX, imm64
+            (b"\x66\x81\xC1\x34\x12", 5),  # ADD CX, imm16
+            (b"\xF7\xC1" + bytes(4), 6),  # TEST ECX, imm32
+            (b"\xF7\xD1", 2),  # NOT ECX
+            (b"\x66\x0F\x3A\x0F\xC1\x08", 6),  # PALIGNR XMM0, XMM1, 8
+            (b"\xC8\x10\x00\x00", 4),  # ENTER 16, 0
+            (b"\x0F\x01\xCA", 3),  # CLAC
+            (b"\xA1" + bytes(8), 9),  # MOV EAX, [moffs64]
+            (b"\x0F\x84" + bytes(4), 6),  # JE rel32
+        ):
+            self.assertEqual(frame._x86_decode(code, 0).length, length, code.hex())
+
     def test_frame_suites_require_unique_current_results_and_precise_refusal(self) -> None:
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm

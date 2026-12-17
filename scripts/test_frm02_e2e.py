@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
+import frame_evidence  # noqa: E402
 
 DEFAULT_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
 EXPECTED = (
@@ -1240,6 +1241,22 @@ def main() -> int:
 
     efi_bytes = args.efi.read_bytes()
     efi_sha = hashlib.sha256(efi_bytes).hexdigest()
+    # fos-i12zh: an image that may overrun EDK2's 128 KiB DXE stack fails before any boot, since
+    # the overrun would hang the guest with no marker.
+    budget = frame_evidence.STACK_BUDGET
+    try:
+        depth, chain = frame_evidence.stack_depth_x86(efi_bytes)
+        stack_problem = None if depth <= budget else f"static stack depth {depth} exceeds {budget}"
+    except ValueError as err:
+        depth, chain, stack_problem = None, [], f"static stack depth not bounded: {err}"
+    stack = {"stack_depth": depth, "stack_budget": budget,
+             "stack_chain": [f"{rva:#x}:{size}" for rva, size in chain]}
+    if stack_problem:
+        print(json.dumps({"run": run_id, "tree": tree, "arch": "x86_64", "evidence_class": "Native",
+                          "efi_sha256": efi_sha, "status": "failed", "qualifies_frm02_qemu_x86_64": False,
+                          **stack, "cases_total": len(EXPECTED), "cases_passed": 0, "cases_failed": 0,
+                          "cases_unrun": len(EXPECTED), "failures": [stack_problem]}, indent=2, sort_keys=True))
+        return 1
     scratch = safe_scratch_base() / f"frm02-e2e-{uuid.uuid4().hex[:10]}"
     scratch.mkdir(parents=True, exist_ok=True)
     events_path = scratch / "events.jsonl"
@@ -1412,6 +1429,7 @@ def main() -> int:
         "status": status,
         "qualifies_frm02_qemu_x86_64": not failures,
         **counts,
+        **stack,
         "events_path": str(events_path),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))

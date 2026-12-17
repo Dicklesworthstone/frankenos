@@ -7,6 +7,9 @@
 //! even when an older sector still authenticates.
 #![forbid(unsafe_code)]
 
+use crate::boot_info::PROBE_KEY;
+use crate::kernel::{Architecture, KernelImage};
+use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::{HmacSha256, ct_eq, sha256};
 
 pub const SEGMENT_BYTES: usize = 512;
@@ -148,4 +151,127 @@ pub fn recover<'a>(
     }
 
     Ok(selected)
+}
+
+/// Inputs from the selector owner and release admission, never from the
+/// mutable GPT. Verification alone does not authorize transfer of control.
+#[derive(Clone, Copy)]
+pub struct CommittedSelection {
+    pub generation: u64,
+    pub sector_digest: [u8; 32],
+    pub min_floor: u64,
+    pub floor_pending: bool,
+    pub arch: Architecture,
+    pub layout: [u8; 32],
+    pub envelope_digest: [u8; 32],
+    pub release_key: [u8; 32],
+}
+
+#[derive(Debug)]
+pub struct CommittedSlot<'a> {
+    /// One-based REL.01 slot number.
+    pub slot: u8,
+    pub kernel: &'a [u8],
+    pub bootfs: &'a [u8],
+    pub sidecar: &'a [u8],
+}
+
+fn packed_file(bytes: &[u8]) -> Result<(&[u8], &[u8]), &'static str> {
+    let (length, rest) = bytes.split_first_chunk::<4>().ok_or("slot_payload")?;
+    let len = u32::from_le_bytes(*length) as usize;
+    if len == 0 {
+        return Err("slot_payload");
+    }
+    rest.split_at_checked(len).ok_or("slot_payload")
+}
+
+impl CommittedSelection {
+    /// Check REL.01 slot bytes against a previously admitted signed envelope
+    /// and the selected Idle publication. The caller supplies GPT-validated
+    /// partitions in A, B order. Never try the other slot on failure.
+    pub fn verify<'a>(
+        &self,
+        partition: &[u8],
+        journal_key: &[u8; 32],
+        slots: [&'a [u8]; 2],
+    ) -> Result<CommittedSlot<'a>, &'static str> {
+        if self.floor_pending {
+            return Err("floor_pending");
+        }
+        let sector = recover(
+            partition,
+            journal_key,
+            self.generation,
+            self.sector_digest,
+            self.min_floor,
+        )?;
+        if sector[25] != 0 {
+            return Err("journal_not_idle");
+        }
+        let slot = sector[24];
+        let raw = match slot {
+            1 => slots[0],
+            2 => slots[1],
+            _ => return Err("slot_number"),
+        };
+        let header = raw.first_chunk::<512>().ok_or("slot_header")?;
+        let isa = match self.arch {
+            Architecture::X86_64 => 1u16,
+            Architecture::Aarch64 => 2u16,
+        };
+        if &header[..16] != b"FOS-SLOT-ENV-V1\0"
+            || header[16..18] != isa.to_le_bytes()
+            || header[18] > 1
+            || header[19] != 1
+            || header[20..24] != [0; 4]
+            || header[296..304] != [0; 8]
+        {
+            return Err("slot_header");
+        }
+        if self.release_key == PROBE_KEY || header[264..296] != self.release_key {
+            return Err("slot_signer");
+        }
+        let signature = header[304..368].try_into().map_err(|_| "slot_signature")?;
+        ed25519::verify(&self.release_key, &header[..304], signature)
+            .map_err(|_| "slot_signature")?;
+        if !ct_eq(&sha256(&header[..368]), &self.envelope_digest)
+            || header[72..104] != self.layout
+            || header[104..136] != sector[32..64]
+            || read_u64(header, 32) < read_u64(sector, 16)
+        {
+            return Err("slot_selection");
+        }
+        let extent = |at| {
+            let offset = usize::try_from(read_u64(header, at)).map_err(|_| "slot_bounds")?;
+            let length = usize::try_from(read_u64(header, at + 8)).map_err(|_| "slot_bounds")?;
+            let end = offset.checked_add(length).ok_or("slot_bounds")?;
+            if offset < header.len() || length == 0 || end > raw.len() {
+                return Err("slot_bounds");
+            }
+            Ok(offset..end)
+        };
+        let payload = extent(40)?;
+        let sidecar = extent(56)?;
+        if payload.start < sidecar.end && sidecar.start < payload.end {
+            return Err("slot_bounds");
+        }
+        let payload = &raw[payload];
+        let sidecar = &raw[sidecar];
+        if !ct_eq(&sha256(payload), &sector[32..64]) || !ct_eq(&sha256(sidecar), &header[136..168])
+        {
+            return Err("slot_digest");
+        }
+        let (kernel, rest) = packed_file(payload)?;
+        let (bootfs, tail) = packed_file(rest)?;
+        if !tail.is_empty() || !ct_eq(&sha256(bootfs), &header[168..200]) {
+            return Err("slot_payload");
+        }
+        KernelImage::parse(kernel, self.arch)?;
+        Ok(CommittedSlot {
+            slot,
+            kernel,
+            bootfs,
+            sidecar,
+        })
+    }
 }
