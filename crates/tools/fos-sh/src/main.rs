@@ -1245,8 +1245,1108 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
 
+        // T29: Live transactional config (`STA.07` / `fos-qbvtt`): read defaults + authority_head.
+        let (code, cfg0_raw, err) = eval_cmd(&mut sh, "fos config get --json")?;
+        let cfg0 = parse_json(&cfg0_raw).map_err(|e| format!("T29 parse config get: {e}"))?;
+        let cfg_head_0 = cfg0
+            .get("data")
+            .and_then(|d| d.get("authority_head"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cfg_rev_0 = cfg0
+            .get("data")
+            .and_then(|d| d.get("revision"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(-1);
+        if code != 0 || cfg_rev_0 != 0 || cfg_head_0.is_empty() || !cfg0_raw.contains("10.0.0.53") {
+            return Err(format!(
+                "T29 config get defaults failed: code={code} out={cfg0_raw} err={err}"
+            ));
+        }
+
+        // T30: Exact-predecessor CAS, owner enforcement, and schema validation negative controls!
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos config set net.dns.nameserver 1.1.1.1 --expected-head {cfg_head_0} --actor alice"
+            ),
+        )?;
+        if code != 1 || !err.contains("OWNER_PERMISSION_DENIED") {
+            return Err(format!("T30 wrong owner must fail: code={code} err={err}"));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos config set service.ffsd.max_dirty_mb 99999 --expected-head {cfg_head_0} --actor admin:sys"
+            ),
+        )?;
+        if code != 1 || !err.contains("SCHEMA_VIOLATION") {
+            return Err(format!(
+                "T30 out-of-range uint must fail: code={code} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos config set net.dns.nameserver=1.1.1.1 zone.hostname=franken-dev --expected-head {cfg_head_0} --actor admin:net --json"
+            ),
+        )?;
+        let cfg1 = parse_json(&out).map_err(|e| format!("T30 parse commit1: {e}"))?;
+        let cfg_head_1 = cfg1
+            .get("data")
+            .and_then(|d| d.get("new_head"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cfg_rev_1 = cfg1
+            .get("data")
+            .and_then(|d| d.get("revision"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if code != 0 || cfg_rev_1 != 1 || cfg_head_1.is_empty() || cfg_head_1 == cfg_head_0 {
+            return Err(format!(
+                "T30 config commit 1 failed: code={code} out={out} err={err}"
+            ));
+        }
+        // Stale predecessor CAS race MUST fail closed with AUTHORITY_HEAD_MISMATCH!
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos config set net.dns.nameserver 8.8.8.8 --expected-head {cfg_head_0} --actor admin:net"
+            ),
+        )?;
+        if code != 1 || !err.contains("AUTHORITY_HEAD_MISMATCH") {
+            return Err(format!(
+                "T30 stale expected_head CAS must fail: code={code} err={err}"
+            ));
+        }
+
+        // T31: One-way generated Linux-zone views projected live into materialized zone `cfgzone`
+        // + reverse-import refusal (`GENERATED_VIEW_READ_ONLY`)!
+        let (code, out, err) = eval_cmd(&mut sh, "fos zone create cfgzone --image debian:stable")?;
+        if code != 0 || !out.contains("created=cfgzone") {
+            return Err(format!(
+                "T31 create cfgzone failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos config views --zone cfgzone")?;
+        if code != 0 || !out.contains("synced_zone=cfgzone") {
+            return Err(format!(
+                "T31 config views sync failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos zone exec cfgzone -- cat /etc/resolv.conf")?;
+        if code != 0 || !out.contains("nameserver 1.1.1.1") {
+            return Err(format!(
+                "T31 zone /etc/resolv.conf missing committed DNS: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos zone exec cfgzone -- cat /etc/hosts")?;
+        if code != 0 || !out.contains("franken-dev") {
+            return Err(format!(
+                "T31 zone /etc/hosts missing committed hostname: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos config import-view resolv.conf 'nameserver 8.8.8.8'",
+        )?;
+        if code != 1 || !err.contains("GENERATED_VIEW_READ_ONLY") {
+            return Err(format!(
+                "T31 reverse import of generated view must fail closed: code={code} err={err}"
+            ));
+        }
+
+        // T32: Guarded config trial with withheld health -> automatic LKG revert advancing history!
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {cfg_head_1} --deadline 100 --actor admin:net"
+            ),
+        )?;
+        if code != 0 || !out.contains("config trial started id=t1 revision=2") {
+            return Err(format!(
+                "T32 config trial-start failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos config trial-eval 101 --withhold --actor admin:net",
+        )?;
+        if code != 0 || !out.contains("config trial outcome=reverted revision=3") {
+            return Err(format!(
+                "T32 config trial auto-revert failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos config get net.dns.nameserver")?;
+        if code != 0 || !out.contains("net.dns.nameserver=1.1.1.1") {
+            return Err(format!(
+                "T32 reverted config must restore 1.1.1.1: code={code} out={out} err={err}"
+            ));
+        }
+
+        // T33: Transactional rollback to revision 0 (append-only rev 4) + live zone view re-sync!
+        let (code, out, err) = eval_cmd(&mut sh, "fos config rollback 0 --actor admin:sys")?;
+        if code != 0 || !out.contains("config rolled-back revision=4 restored_from=0") {
+            return Err(format!(
+                "T33 config rollback 0 failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos config views --zone cfgzone")?;
+        if code != 0 || !out.contains("revision=4 synced_zone=cfgzone") {
+            return Err(format!(
+                "T33 config views re-sync failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos zone exec cfgzone -- cat /etc/resolv.conf")?;
+        if code != 0 || !out.contains("nameserver 10.0.0.53") {
+            return Err(format!(
+                "T33 rolled-back zone /etc/resolv.conf must restore 10.0.0.53: code={code} out={out} err={err}"
+            ));
+        }
+
+        // T34: Live truthful host confinement probe (`HST.03` / `fos-9is0m`) + feature-hide control!
+        let (code, conf_raw, err) = eval_cmd(&mut sh, "fos confinement --json")?;
+        let conf_j = parse_json(&conf_raw).map_err(|e| format!("T34 parse confinement: {e}"))?;
+        let conf_d = conf_j.get("data").unwrap_or(&JsonVal::Null);
+        let conf_kf = conf_d
+            .get("kernel_fencing")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(true);
+        let conf_lvl = conf_d
+            .get("achieved_level")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
+        if code != 0 || conf_kf || conf_lvl.is_empty() || conf_lvl == "KERNEL_ENFORCED" {
+            return Err(format!(
+                "T34 confinement probe must be truthful Hosted: code={code} out={conf_raw} err={err}"
+            ));
+        }
+        let (code, conf_hide_raw, err) =
+            eval_cmd(&mut sh, "fos confinement --hide network --json")?;
+        let conf_hj =
+            parse_json(&conf_hide_raw).map_err(|e| format!("T34 parse hidden confinement: {e}"))?;
+        let hidden_lvl = conf_hj
+            .get("data")
+            .and_then(|d| d.get("achieved_level"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
+        if code != 0 || hidden_lvl == "BROKERED_EFFECTS" || hidden_lvl == "KERNEL_ENFORCED" {
+            return Err(format!(
+                "T34 hidden network feature must downgrade confinement: code={code} out={conf_hide_raw} err={err}"
+            ));
+        }
+
+        // T35: Live `RUN.02` coreutils pipeline inside confined zone `cfgzone`
+        // (`sort`, `uniq`, `cut`, `sha256sum`, `find`)!
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos zone exec cfgzone -- sh -c 'cat /etc/hosts | sort | uniq | cut -d \" \" -f 1'",
+        )?;
+        if code != 0 || !out.contains("127.0.0.1") {
+            return Err(format!(
+                "T35 sort|uniq|cut pipeline failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos zone exec cfgzone -- sha256sum /etc/resolv.conf",
+        )?;
+        let sha_tok = out.split_whitespace().next().unwrap_or("");
+        if code != 0 || sha_tok.len() != 64 || !sha_tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "T35 sha256sum failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos zone exec cfgzone -- sh -c 'find /etc -type f | sort'",
+        )?;
+        if code != 0
+            || !out.contains("/etc/os-release")
+            || !out.contains("/etc/resolv.conf")
+            || !out.contains("/etc/hosts")
+            || !out.contains("/etc/passwd")
+        {
+            return Err(format!(
+                "T35 find /etc -type f missing generated/OCI files: code={code} out={out} err={err}"
+            ));
+        }
+
+        // T36: Live Merkle Audit Witness (`SEC.11` / `fos-hvqp0`): verify auto-captured
+        // service delegations/retirements exist, record delegated agent chain, and verify
+        // use-certificate + unauthorized-sink + incomplete-scope negative controls!
+        let (code, ckpt_raw, err) = eval_cmd(&mut sh, "fos audit checkpoint --json")?;
+        let ckpt_j = parse_json(&ckpt_raw).map_err(|e| format!("T36 parse checkpoint: {e}"))?;
+        let auto_end_seq = ckpt_j
+            .get("data")
+            .and_then(|d| d.get("end_seq"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        let auto_retired = ckpt_j
+            .get("data")
+            .and_then(|d| d.get("retired_handles"))
+            .and_then(JsonVal::as_array)
+            .map(<[JsonVal]>::len)
+            .unwrap_or(0);
+        if code != 0 || auto_end_seq < 4 || auto_retired == 0 {
+            return Err(format!(
+                "T36 auto audit checkpoint missing live service events: code={code} out={ckpt_raw} err={err}"
+            ));
+        }
+        for audit_cmd in [
+            "fos audit record agent-audit read_subtree h-ws-1 /workspace/repo",
+            "fos audit record agent-audit send_network h-net-1 /workspace/repo --sink https://api.allowed.example",
+            "fos audit record worker-sub delegate_handle h-del-1 /workspace/repo --from agent-audit",
+            "fos audit record worker-sub send_network h-del-1 /workspace/repo --sink https://cdn.allowed.example --from agent-audit",
+            "fos audit record worker-sub retire_handle h-del-1 /workspace/repo --from agent-audit",
+            "fos audit record other-agent read_subtree h-oth-1 /vault/secrets",
+        ] {
+            let (c, o, e) = eval_cmd(&mut sh, audit_cmd)?;
+            if c != 0 || !o.contains("audit recorded seq=") {
+                return Err(format!(
+                    "T36 `{audit_cmd}` failed: code={c} out={o} err={e}"
+                ));
+            }
+        }
+        let (code, uc_ok_raw, err) = eval_cmd(
+            &mut sh,
+            "fos audit use-cert agent-audit --allow-sink https://api.allowed.example --allow-sink https://cdn.allowed.example --json",
+        )?;
+        let uc_ok = parse_json(&uc_ok_raw).map_err(|e| format!("T36 parse use-cert ok: {e}"))?;
+        let uc_verdict = uc_ok
+            .get("data")
+            .and_then(|d| d.get("verdict"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
+        let uc_count = uc_ok
+            .get("data")
+            .and_then(|d| d.get("receipt_count"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if code != 0 || uc_verdict != "Verified" || uc_count != 5 {
+            return Err(format!(
+                "T36 use-cert must be Verified(5): code={code} out={uc_ok_raw} err={err}"
+            ));
+        }
+        let (code, uc_bad_sink, err) = eval_cmd(
+            &mut sh,
+            "fos audit use-cert agent-audit --allow-sink https://api.allowed.example --json",
+        )?;
+        if code != 0
+            || !uc_bad_sink.contains("\"verdict\":\"Refuted\"")
+            || !uc_bad_sink.contains("unauthorized_sink:https://cdn.allowed.example")
+        {
+            return Err(format!(
+                "T36 unauthorized sink must refute: code={code} out={uc_bad_sink} err={err}"
+            ));
+        }
+        let (code, uc_omit, err) = eval_cmd(
+            &mut sh,
+            "fos audit use-cert agent-audit --allow-sink https://api.allowed.example --allow-sink https://cdn.allowed.example --tamper-omit-one --json",
+        )?;
+        if code != 0
+            || !uc_omit.contains("\"verdict\":\"Refuted\"")
+            || !uc_omit.contains("incomplete_scope")
+        {
+            return Err(format!(
+                "T36 omitted receipt completeness check failed: code={code} out={uc_omit} err={err}"
+            ));
+        }
+
+        // T37: Live Non-Use Certificate (`SEC.11`) + truncation/retired-handle withheld controls
+        // + delegated subtree-touch refutation!
+        let (code, nu_ok_raw, err) = eval_cmd(
+            &mut sh,
+            "fos audit non-use-cert agent-audit /vault/secrets --json",
+        )?;
+        if code != 0
+            || !nu_ok_raw.contains("\"verdict\":\"Verified\"")
+            || !nu_ok_raw.contains("\"h-del-1\"")
+        {
+            return Err(format!(
+                "T37 non-use-cert must verify with retired h-del-1: code={code} out={nu_ok_raw} err={err}"
+            ));
+        }
+        let (code, nu_trunc, err) = eval_cmd(
+            &mut sh,
+            "fos audit non-use-cert agent-audit /vault/secrets --tamper-truncate-start 99 --json",
+        )?;
+        if code != 0
+            || !nu_trunc.contains("\"verdict\":\"Withheld\"")
+            || !nu_trunc.contains("truncated_history")
+        {
+            return Err(format!(
+                "T37 truncated history must withhold: code={code} out={nu_trunc} err={err}"
+            ));
+        }
+        let (code, nu_ret, err) = eval_cmd(
+            &mut sh,
+            "fos audit non-use-cert agent-audit /vault/secrets --tamper-omit-retired --json",
+        )?;
+        if code != 0
+            || !nu_ret.contains("\"verdict\":\"Withheld\"")
+            || !nu_ret.contains("missing_retired_handle:h-del-1")
+        {
+            return Err(format!(
+                "T37 omitted retired handle must withhold: code={code} out={nu_ret} err={err}"
+            ));
+        }
+        let (code, _, err) = eval_cmd(
+            &mut sh,
+            "fos audit record worker-sub read_subtree h-del-2 /vault/secrets/key.pem --from agent-audit",
+        )?;
+        if code != 0 {
+            return Err(format!("T37 record delegated secret read failed: {err}"));
+        }
+        let (code, nu_refute, err) = eval_cmd(
+            &mut sh,
+            "fos audit non-use-cert agent-audit /vault/secrets --json",
+        )?;
+        if code != 0
+            || !nu_refute.contains("\"verdict\":\"Refuted\"")
+            || !nu_refute.contains("subtree_touched")
+        {
+            return Err(format!(
+                "T37 delegated touch of /vault/secrets must refute non-use: code={code} out={nu_refute} err={err}"
+            ));
+        }
+
+        // T38: Local Crash Store (`REL.06` / `fos-se6vq`): verify real OS service crashes from
+        // T19/T20/T23 were automatically captured and enforce public/operator/vault-locked clearance!
+        let (code, cr_list_raw, err) = eval_cmd(&mut sh, "fos crash list --json")?;
+        let cr_list = parse_json(&cr_list_raw).map_err(|e| format!("T38 parse crash list: {e}"))?;
+        let cr_count = cr_list
+            .get("data")
+            .and_then(|d| d.get("count"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        let cr_egress = cr_list
+            .get("data")
+            .and_then(|d| d.get("external_egress_bytes"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(-1);
+        let auto_crash_id = cr_list
+            .get("data")
+            .and_then(|d| d.get("crashes"))
+            .and_then(JsonVal::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("crash_id"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        if code != 0 || cr_count < 3 || cr_egress != 0 || auto_crash_id.is_empty() {
+            return Err(format!(
+                "T38 auto-captured crashes missing: code={code} out={cr_list_raw} err={err}"
+            ));
+        }
+        let first_exit = cr_list
+            .get("data")
+            .and_then(|d| d.get("crashes"))
+            .and_then(JsonVal::as_array)
+            .and_then(|a| a.first())
+            .ok_or("T38 missing worker")?;
+        if first_exit.get("signal").and_then(JsonVal::as_i64) != Some(9)
+            || first_exit.get("kind").and_then(JsonVal::as_str) != Some("component_fault")
+            || first_exit.get("boot_slot").is_some()
+            || first_exit.get("exit_code").is_some()
+        {
+            return Err("T38 fault evidence differs from observed process termination".into());
+        }
+        let worker_private = format!("worker_pid={pid_2} generation=2");
+        let (code, pub_raw, err) = eval_cmd(
+            &mut sh,
+            &format!("fos crash view {auto_crash_id} --clearance public --json"),
+        )?;
+        if code != 0
+            || pub_raw.contains("region_id")
+            || pub_raw.contains("symbolized_frames")
+            || pub_raw.contains("private_payload")
+            || pub_raw.contains(&worker_private)
+            || pub_raw.contains("INTERNAL_SVC_CRASH_PRIVATE_STATE")
+        {
+            return Err(format!(
+                "T38 public crash view leaked restricted fields: code={code} out={pub_raw} err={err}"
+            ));
+        }
+        let (code, op_raw, err) = eval_cmd(
+            &mut sh,
+            &format!("fos crash view {auto_crash_id} --clearance operator --json"),
+        )?;
+        if code != 0
+            || !op_raw.contains("region_id")
+            || op_raw.contains("symbolized_frames")
+            || !op_raw.contains("\"backtrace_state\":\"unavailable\"")
+            || op_raw.contains(&worker_private)
+            || op_raw.contains("private_payload")
+            || op_raw.contains("INTERNAL_SVC_CRASH_PRIVATE_STATE")
+        {
+            return Err(format!(
+                "T38 operator crash view invariant failed: code={code} out={op_raw} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!("fos crash view {auto_crash_id} --clearance private_secret"),
+        )?;
+        if code != 1 || !err.contains("VAULT_LOCKED") {
+            return Err(format!(
+                "T38 private_secret view before vault unlock must fail closed: code={code} err={err}"
+            ));
+        }
+
+        // T39: Only a captured record may reach the local partition.
+        let core_canary = "CANARY_CORE_FAULT_SECRET_999";
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos crash seal-core {auto_crash_id} core-vault-key-v1 --slot slot-b --trap PAGE_FAULT_KERNEL_GUARD --region 42 --private {core_canary} --json"
+            ),
+        )?;
+        if code != 2
+            || out.contains(core_canary)
+            || err.contains(core_canary)
+            || profile.join("crash_partition.sealed").exists()
+        {
+            return Err("T39 client-supplied fault was accepted or disclosed".into());
+        }
+        let (code, seal_raw, err) = eval_cmd(
+            &mut sh,
+            &format!("fos crash seal-core {auto_crash_id} core-vault-key-v1 --json"),
+        )?;
+        if code != 0
+            || !seal_raw.contains("\"plaintext_absent_in_blob\":true")
+            || !seal_raw.contains("\"external_egress_bytes\":0")
+            || seal_raw.contains(core_canary)
+            || seal_raw.contains(&worker_private)
+            || seal_raw.contains("boot_slot")
+        {
+            return Err(format!(
+                "T39 crash seal-core failed: code={code} out={seal_raw} err={err}"
+            ));
+        }
+        let sealed_disk =
+            fs::read_to_string(profile.join("crash_partition.sealed")).unwrap_or_default();
+        if sealed_disk.is_empty()
+            || sealed_disk.contains(core_canary)
+            || sealed_disk.contains(&worker_private)
+        {
+            return Err("T39 sealed crash partition file missing or leaked canary".into());
+        }
+        let (code, harv_out, err) = eval_cmd(&mut sh, "fos crash harvest --slot slot-a")?;
+        if code != 0
+            || !harv_out.contains(&format!(
+                "crash harvested id={auto_crash_id} slot=slot-a total=1"
+            ))
+        {
+            return Err(format!(
+                "T39 fallback harvest failed: code={code} out={harv_out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(&mut sh, "fos crash harvest --slot slot-a")?;
+        if code != 1 || !err.contains("CRASH_NOT_FOUND") {
+            return Err(format!(
+                "T39 second empty partition harvest must fail: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(&mut sh, "fos crash harvest --slot slot-a --replay")?;
+        if code != 1 || !err.contains("ALREADY_HARVESTED") {
+            return Err(format!(
+                "T39 duplicate blob replay harvest must fail closed: code={code} err={err}"
+            ));
+        }
+
+        // T40: Fail-closed vault lock, MAC verification on bad key, unauthorized reader, and
+        // authorized clearance-scoped open of harvested sealed core fault!
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!("fos crash open-harvest {auto_crash_id} --clearance operator"),
+        )?;
+        if code != 1 || !err.contains("VAULT_LOCKED") {
+            return Err(format!(
+                "T40 locked vault must refuse open: code={code} err={err}"
+            ));
+        }
+        let (code, _, err) = eval_cmd(&mut sh, "fos crash unlock-vault bad-vault-key")?;
+        if code != 0 {
+            return Err(format!("T40 unlock bad key command failed: {err}"));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!("fos crash open-harvest {auto_crash_id} --clearance operator"),
+        )?;
+        if code != 1 || !err.contains("TAMPERED_RECORD") {
+            return Err(format!(
+                "T40 wrong seal key must fail MAC check: code={code} err={err}"
+            ));
+        }
+        let (code, _, err) = eval_cmd(&mut sh, "fos crash unlock-vault core-vault-key-v1")?;
+        if code != 0 {
+            return Err(format!("T40 unlock valid vault key failed: {err}"));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!("fos crash open-harvest {auto_crash_id} --clearance public"),
+        )?;
+        if code != 1 || !err.contains("UNAUTHORIZED_READER") {
+            return Err(format!(
+                "T40 public reader on harvested core fault must fail: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!("fos crash open-harvest {auto_crash_id} --clearance operator --key wrong-key"),
+        )?;
+        if code != 1 || !err.contains("WRONG_VAULT_KEY") {
+            return Err(format!(
+                "T40 wrong provided key must fail: code={code} err={err}"
+            ));
+        }
+        let (code, core_op_raw, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos crash open-harvest {auto_crash_id} --clearance operator --key core-vault-key-v1 --json"
+            ),
+        )?;
+        if code != 0
+            || parse_json(&core_op_raw)
+                .map_err(|e| e.to_string())?
+                .get("data")
+                != parse_json(&op_raw).map_err(|e| e.to_string())?.get("data")
+            || core_op_raw.contains(&worker_private)
+            || core_op_raw.contains("private_payload")
+            || core_op_raw.contains(core_canary)
+        {
+            return Err(format!(
+                "T40 operator open-harvest failed or leaked canary: code={code} out={core_op_raw} err={err}"
+            ));
+        }
+        let (code, core_priv_raw, err) = eval_cmd(
+            &mut sh,
+            &format!(
+                "fos crash open-harvest {auto_crash_id} --clearance private_secret --key core-vault-key-v1 --json"
+            ),
+        )?;
+        if code != 0
+            || !core_priv_raw.contains(&worker_private)
+            || core_priv_raw.contains(core_canary)
+        {
+            return Err(format!(
+                "T40 private_secret open-harvest missing payload: code={code} out={core_priv_raw} err={err}"
+            ));
+        }
+        let (code, auto_priv_raw, err) = eval_cmd(
+            &mut sh,
+            &format!("fos crash view {auto_crash_id} --clearance private_secret --json"),
+        )?;
+        if code != 0 || !auto_priv_raw.contains(&worker_private) {
+            return Err(format!(
+                "T40 unlocked private_secret local crash view failed: code={code} out={auto_priv_raw} err={err}"
+            ));
+        }
+
+        // T41: Nested-fault metadata-only degradation + zero crash-canary leak in Witness logs!
+        // Model nested core faults in the isolated REL.06 exercise. A live
+        // worker cannot assert a guest trap or supply its own private state.
+        let model = Command::new(&hosted_bin)
+            .args(["rel06", "--profile"])
+            .arg(root.join("nested-rel06"))
+            .env("FOS_REL06_CANARY", "MUST_BE_OMITTED_NESTED")
+            .output()
+            .map_err(|e| format!("T41 rel06: {e}"))?;
+        let nest_raw = String::from_utf8_lossy(&model.stdout);
+        if !model.status.success()
+            || !nest_raw.contains("\"all_passed\":true")
+            || !nest_raw.contains("\"crash_id\":\"crash-core-nested\"")
+            || !nest_raw.contains("\"nested_fault_metadata_only\":true")
+            || !nest_raw.contains("\"symbolized_frames\":[]")
+            || nest_raw.contains("MUST_BE_OMITTED_NESTED")
+            || String::from_utf8_lossy(&model.stderr).contains("MUST_BE_OMITTED_NESTED")
+        {
+            return Err("T41 nested fault must degrade to metadata-only".into());
+        }
+        let witness_post_crash =
+            fs::read_to_string(profile.join("witness.log")).unwrap_or_default();
+        let secrets_post_crash =
+            fs::read_to_string(profile.join("secrets-witness.log")).unwrap_or_default();
+        if witness_post_crash.contains(core_canary)
+            || witness_post_crash.contains(&worker_private)
+            || secrets_post_crash.contains(&worker_private)
+            || secrets_post_crash.contains(core_canary)
+            || witness_post_crash.contains("INTERNAL_SVC_CRASH_PRIVATE_STATE")
+        {
+            return Err("T41 crash private canary leaked into Witness logs!".into());
+        }
+
+        // T42: Live Scoped SystemGraph (`STA.09` / `fos-nw1th`): verify auto-populated
+        // supervisor/service/zone nodes match reference traversal!
+        let (code, g1_raw, err) = eval_cmd(
+            &mut sh,
+            "fos graph query init.supervisor --scope public --json",
+        )?;
+        let g1 = parse_json(&g1_raw).map_err(|e| format!("T42 parse graph query 1: {e}"))?;
+        let g1_d = g1.get("data").unwrap_or(&JsonVal::Null);
+        let g1_ref_eq = g1_d
+            .get("reference_equivalent")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        let g1_digest = g1_d
+            .get("digest")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        let g1_fuel = g1_d
+            .get("fuel_units")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        let g1_nodes_scanned = g1_d
+            .get("visible_nodes_scanned")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        let g1_edges_scanned = g1_d
+            .get("visible_edges_scanned")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if code != 0
+            || !g1_ref_eq
+            || g1_digest.is_empty()
+            || !g1_raw.contains("\"svc:example\"")
+            || !g1_raw.contains("\"zone:dev\"")
+            || !g1_raw.contains("\"zone:cfgzone\"")
+        {
+            return Err(format!(
+                "T42 live auto-populated SystemGraph check failed: code={code} out={g1_raw} err={err}"
+            ));
+        }
+
+        // T43: Hidden-scope bridge refusal + 20 hidden-enclave mutations -> BIT-IDENTICAL digest
+        // AND caller charge (`fuel_units`, `visible_nodes_scanned`, `visible_edges_scanned`),
+        // proving live strict non-interference over `nerve.sock`!
+        for gcmd in [
+            "fos graph add-node node-downstream public downstream-target",
+            "fos graph add-node hidden-mid secret-enclave secret-broker",
+            "fos graph add-edge init.supervisor hidden-mid delegates secret-enclave",
+            "fos graph add-edge hidden-mid node-downstream delegates secret-enclave",
+        ] {
+            let (c, o, e) = eval_cmd(&mut sh, gcmd)?;
+            if c != 0 || !o.contains("graph ") {
+                return Err(format!("T43 `{gcmd}` failed: code={c} out={o} err={e}"));
+            }
+        }
+        for idx in 0..20 {
+            let (c, _, e) = eval_cmd(
+                &mut sh,
+                &format!("fos graph add-node enclave-{idx} secret-enclave secret-leaf"),
+            )?;
+            if c != 0 {
+                return Err(format!("T43 add enclave-{idx} failed: {e}"));
+            }
+            let (c, _, e) = eval_cmd(
+                &mut sh,
+                &format!("fos graph add-edge hidden-mid enclave-{idx} owns_region secret-enclave"),
+            )?;
+            if c != 0 {
+                return Err(format!("T43 add edge enclave-{idx} failed: {e}"));
+            }
+        }
+        let (code, g2_raw, err) = eval_cmd(
+            &mut sh,
+            "fos graph query init.supervisor --scope public --json",
+        )?;
+        let g2 = parse_json(&g2_raw).map_err(|e| format!("T43 parse graph query 2: {e}"))?;
+        let g2_d = g2.get("data").unwrap_or(&JsonVal::Null);
+        let g2_digest = g2_d.get("digest").and_then(JsonVal::as_str).unwrap_or("");
+        let g2_fuel = g2_d
+            .get("fuel_units")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(-1);
+        let g2_nodes_scanned = g2_d
+            .get("visible_nodes_scanned")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(-1);
+        let g2_edges_scanned = g2_d
+            .get("visible_edges_scanned")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(-1);
+        let g2_ref_eq = g2_d
+            .get("reference_equivalent")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        if code != 0
+            || !g2_ref_eq
+            || g2_digest != g1_digest
+            || g2_fuel != g1_fuel
+            || g2_nodes_scanned != g1_nodes_scanned
+            || g2_edges_scanned != g1_edges_scanned
+            || g2_raw.contains("hidden-mid")
+            || g2_raw.contains("node-downstream")
+            || g2_raw.contains("enclave-0")
+        {
+            return Err(format!(
+                "T43 SystemGraph non-interference failed: g1=({g1_digest},{g1_fuel},{g1_nodes_scanned},{g1_edges_scanned}) g2=({g2_digest},{g2_fuel},{g2_nodes_scanned},{g2_edges_scanned}) out={g2_raw} err={err}"
+            ));
+        }
+        let (code, g3_raw, err) = eval_cmd(
+            &mut sh,
+            "fos graph query init.supervisor --scope public --scope secret-enclave --json",
+        )?;
+        let g3 = parse_json(&g3_raw).map_err(|e| format!("T43 parse graph query 3: {e}"))?;
+        let g3_fuel = g3
+            .get("data")
+            .and_then(|d| d.get("fuel_units"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if code != 0
+            || !g3_raw.contains("\"reference_equivalent\":true")
+            || !g3_raw.contains("\"hidden-mid\"")
+            || !g3_raw.contains("\"node-downstream\"")
+            || !g3_raw.contains("\"enclave-19\"")
+            || g3_fuel <= g1_fuel
+        {
+            return Err(format!(
+                "T43 authorized multi-scope graph query failed: code={code} out={g3_raw} err={err}"
+            ));
+        }
+
+        // T44: Live Authoritative Identity (`SEC.08` / `fos-tlkc3`): single-use first-authority
+        // enrollment, distinct keys, remote password refusal, and login self-approval refusal!
+        let (code, _out, err) =
+            eval_cmd(&mut sh, "fos identity enroll enr-bad k1:fp1 k1:fp2 k3:fp3")?;
+        if code != 1 || !err.contains("DISTINCT_KEYS_REQUIRED") {
+            return Err(format!(
+                "T44 duplicate keys must fail: code={code} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos identity enroll enr-1 k-login:fp-l k-approve:fp-a k-recov:fp-r",
+        )?;
+        if code != 0 || !out.contains("identity enrolled id=enr-1 epoch=1") {
+            return Err(format!(
+                "T44 first-authority enroll failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos identity enroll enr-1 k-login:fp-l k-approve:fp-a k-recov:fp-r",
+        )?;
+        if code != 1 || !err.contains("ENROLLMENT_ALREADY_CONSUMED") {
+            return Err(format!(
+                "T44 replay enroll must fail: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(&mut sh, "fos identity password-login admin")?;
+        if code != 1 || !err.contains("REMOTE_PASSWORD_AUTH_FORBIDDEN") {
+            return Err(format!(
+                "T44 remote password must fail: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(&mut sh, "fos identity grant-approval k-login")?;
+        if code != 1 || !err.contains("SELF_APPROVAL_FORBIDDEN") {
+            return Err(format!(
+                "T44 self-approval with login key must fail: code={code} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos identity grant-approval k-approve")?;
+        if code != 0 || !out.contains("identity approval granted key=k-approve") {
+            return Err(format!(
+                "T44 distinct approval key grant failed: code={code} out={out} err={err}"
+            ));
+        }
+
+        // T45: Delegated agent binding with mandatory epistemic tagging + authoritative Witness
+        // revocation beating stale Atlas cache!
+        for dcmd in [
+            "fos identity delegate k-login k-agent-1 agent/coder fp-ag1",
+            "fos identity delegate k-login k-agent-2 agent/coder2 fp-ag2",
+        ] {
+            let (c, o, e) = eval_cmd(&mut sh, dcmd)?;
+            if c != 0 || !o.contains("identity delegated") {
+                return Err(format!("T45 `{dcmd}` failed: code={c} out={o} err={e}"));
+            }
+        }
+        let (code, bind_raw, err) = eval_cmd(
+            &mut sh,
+            "fos identity bind-agent k-agent-1 manifest-sha-1 claude-opus-4-6 --broker-model claude-opus-4-6 --json",
+        )?;
+        if code != 0
+            || !bind_raw.contains("\"epistemic_tag\":\"declared\"")
+            || !bind_raw.contains("\"verified_fact\":false")
+            || !bind_raw.contains("\"epistemic_tag\":\"requested-at-broker\"")
+            || !bind_raw.contains("\"principal_id\":\"agent/coder\"")
+        {
+            return Err(format!(
+                "T45 agent bind epistemic tagging failed: code={code} out={bind_raw} err={err}"
+            ));
+        }
+        let (code, rev2_raw, err) = eval_cmd(&mut sh, "fos identity revoke k-agent-2 --json")?;
+        if code != 0
+            || !rev2_raw.contains("\"stale_atlas_still_active\":true")
+            || !rev2_raw.contains("\"auth_epoch\":2")
+        {
+            return Err(format!(
+                "T45 revoke k-agent-2 failed: code={code} out={rev2_raw} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos identity bind-agent k-agent-2 manifest-sha-2 claude-opus-4-6",
+        )?;
+        if code != 1 || !err.contains("DELEGATED_KEY_REVOKED_BEFORE_BIND") {
+            return Err(format!(
+                "T45 revoked delegated bind must fail: code={code} err={err}"
+            ));
+        }
+        let (code, rev1_raw, err) = eval_cmd(&mut sh, "fos identity revoke k-login --json")?;
+        if code != 0
+            || !rev1_raw.contains("\"stale_atlas_still_active\":true")
+            || !rev1_raw.contains("\"auth_epoch\":3")
+        {
+            return Err(format!(
+                "T45 revoke k-login failed: code={code} out={rev1_raw} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(&mut sh, "fos identity auth k-login")?;
+        if code != 1 || !err.contains("KEY_REVOKED_AUTHORITATIVELY") {
+            return Err(format!(
+                "T45 revoked login key must fail authoritatively despite stale Atlas: code={code} err={err}"
+            ));
+        }
+
+        // T46: Local-console-only recovery key + exact auth_epoch fencing!
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos identity auth k-recov --transport remote --epoch 3",
+        )?;
+        if code != 1 || !err.contains("CONSOLE_RECOVERY_KEY_FORBIDDEN_REMOTELY") {
+            return Err(format!(
+                "T46 remote recovery key must fail: code={code} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos identity auth k-recov --transport local-console --epoch 1",
+        )?;
+        if code != 1 || !err.contains("RECOVERY_EPOCH_MISMATCH") {
+            return Err(format!(
+                "T46 stale recovery epoch must fail: code={code} err={err}"
+            ));
+        }
+        let (code, recov_raw, err) = eval_cmd(
+            &mut sh,
+            "fos identity auth k-recov --transport local-console --epoch 3 --json",
+        )?;
+        if code != 0
+            || !recov_raw.contains("\"principal_id\":\"human/recovery-console\"")
+            || !recov_raw.contains("\"auth_epoch\":3")
+        {
+            return Err(format!(
+                "T46 valid local-console recovery auth failed: code={code} out={recov_raw} err={err}"
+            ));
+        }
+
+        // T47: Live As-Of Historical Queries + Typed Unknown Controls + Authenticated Evidence Anchor (`STA.10` / `fos-63ctu`)!
+        let (code, asof1_raw, err) = eval_cmd(&mut sh, "fos anchor as-of 1 --json")?;
+        if code != 0
+            || !asof1_raw.contains("\"outcome\":\"Verified\"")
+            || !asof1_raw.contains("\"cut_seq\":1")
+        {
+            return Err(format!(
+                "T47 as-of cut 1 failed: code={code} out={asof1_raw} err={err}"
+            ));
+        }
+        let (code, asof_live, err) =
+            eval_cmd(&mut sh, "fos anchor as-of 1 --table live_sockets --json")?;
+        if code != 0
+            || !asof_live.contains("\"outcome\":\"Unknown\"")
+            || !asof_live.contains("\"reason_kind\":\"UncapturedLiveTable\"")
+        {
+            return Err(format!(
+                "T47 uncaptured live_* table must yield Unknown: code={code} out={asof_live} err={err}"
+            ));
+        }
+        let (code, asof_trunc, err) = eval_cmd(&mut sh, "fos anchor as-of 0 --json")?;
+        if code != 0
+            || !asof_trunc.contains("\"outcome\":\"Unknown\"")
+            || !asof_trunc.contains("\"reason_kind\":\"HistoryTruncated\"")
+        {
+            return Err(format!(
+                "T47 truncated cut 0 must yield HistoryTruncated: code={code} out={asof_trunc} err={err}"
+            ));
+        }
+        let (code, asof_fut, err) = eval_cmd(&mut sh, "fos anchor as-of 999999 --json")?;
+        if code != 0
+            || !asof_fut.contains("\"outcome\":\"Unknown\"")
+            || !asof_fut.contains("\"reason_kind\":\"FutureCut\"")
+        {
+            return Err(format!(
+                "T47 future cut must yield FutureCut: code={code} out={asof_fut} err={err}"
+            ));
+        }
+        let (code, cap_raw, err) = eval_cmd(&mut sh, "fos anchor capture anc-1 1 --json")?;
+        if code != 0 || !cap_raw.contains("\"anchor_id\":\"anc-1\"") {
+            return Err(format!(
+                "T47 capture anchor failed: code={code} out={cap_raw} err={err}"
+            ));
+        }
+        let (code, ver_raw, err) = eval_cmd(&mut sh, "fos anchor verify anc-1 --json")?;
+        if code != 0 || !ver_raw.contains("\"verified\":true") {
+            return Err(format!(
+                "T47 verify anchor failed: code={code} out={ver_raw} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos anchor verify anc-1 --tamper-cut-hash blake3:0000000000000000",
+        )?;
+        if code != 1 || !err.contains("CHAIN_TAMPERED") {
+            return Err(format!(
+                "T47 divergent chain anchor must fail closed: code={code} err={err}"
+            ));
+        }
+
+        // T48: Deterministic Checkpoint Export Closure + Tamper Refusal + Fresh Restore Drill (`STA.11` / `fos-c2qsh`)!
+        let (code, exp_raw, err) = eval_cmd(&mut sh, "fos anchor export-verify --json")?;
+        if code != 0
+            || !exp_raw.contains("\"deterministic_bytes\":true")
+            || !exp_raw.contains("\"offline_verified\":true")
+            || !exp_raw.contains("\"fresh_restore_matches\":true")
+        {
+            return Err(format!(
+                "T48 deterministic export + fresh restore drill failed: code={code} out={exp_raw} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(&mut sh, "fos anchor export-verify --tamper")?;
+        if code != 1 || (!err.contains("CHAIN_TAMPERED") && !err.contains("EXPORT_TAMPERED")) {
+            return Err(format!(
+                "T48 tampered export bundle must fail closed: code={code} err={err}"
+            ));
+        }
+
+        // T49: Conserved External Exposure Ledger (`AGT.08` / `fos-isw9w`): reserve-protection,
+        // unknown-usage cancel conservative charge, refund on known usage, anti-double-release!
+        let (code, _out, err) = eval_cmd(&mut sh, "fos exposure reserve exp-over 900")?;
+        if code != 1 || !err.contains("INSUFFICIENT_AVAILABLE_BUDGET") {
+            return Err(format!(
+                "T49 encroaching protected cleanup/final reserves must fail: code={code} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos exposure reserve exp-1 200")?;
+        if code != 0 || !out.contains("available=650") {
+            return Err(format!(
+                "T49 reserve exp-1 failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos exposure cancel exp-1")?;
+        if code != 0 || !out.contains("available=650") {
+            return Err(format!(
+                "T49 cancel exp-1 must conservatively hold exposure: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, rec1_raw, err) = eval_cmd(&mut sh, "fos exposure reconcile exp-1 --json")?;
+        if code != 0
+            || !rec1_raw.contains("\"actual_spent\":200")
+            || !rec1_raw.contains("\"refunded\":0")
+            || !rec1_raw.contains("\"conserved\":true")
+        {
+            return Err(format!(
+                "T49 unknown-usage reconcile must charge full 200: code={code} out={rec1_raw} err={err}"
+            ));
+        }
+        let (code, _out, err) = eval_cmd(&mut sh, "fos exposure reconcile exp-1 --actual 0")?;
+        if code != 1 || !err.contains("RESERVATION_ALREADY_SETTLED") {
+            return Err(format!(
+                "T49 double-release reconcile must fail closed: code={code} err={err}"
+            ));
+        }
+        let (code, _, err) = eval_cmd(&mut sh, "fos exposure reserve exp-2 100")?;
+        if code != 0 {
+            return Err(format!("T49 reserve exp-2 failed: {err}"));
+        }
+        let (code, rec2_raw, err) =
+            eval_cmd(&mut sh, "fos exposure reconcile exp-2 --actual 35 --json")?;
+        if code != 0
+            || !rec2_raw.contains("\"actual_spent\":35")
+            || !rec2_raw.contains("\"refunded\":65")
+            || !rec2_raw.contains("\"available\":615")
+            || !rec2_raw.contains("\"spent\":235")
+            || !rec2_raw.contains("\"conserved\":true")
+        {
+            return Err(format!(
+                "T49 known-usage reconcile failed: code={code} out={rec2_raw} err={err}"
+            ));
+        }
+
+        // T50: Clearance-Scoped Situation Capsule (`AGT.09` / `fos-86dfk`): stale capture refusal
+        // + all 5 epistemic states (`Known`, `Stale`, `Missing`, `Unknown`, `Withheld`)!
+        let (code, _out, err) =
+            eval_cmd(&mut sh, "fos capsule --clearance public --expected-seq 1")?;
+        if code != 1 || !err.contains("FRESH_LIVE_CAPTURE_REQUIRED") {
+            return Err(format!(
+                "T50 stale live_capture_seq must be refused: code={code} err={err}"
+            ));
+        }
+        let (code, cap_pub_raw, err) = eval_cmd(&mut sh, "fos capsule --clearance public --json")?;
+        if code != 0
+            || !cap_pub_raw.contains("\"receipt_verified\":true")
+            || !cap_pub_raw.contains("\"epistemic\":\"Known\"")
+            || !cap_pub_raw.contains("\"epistemic\":\"Stale\"")
+            || !cap_pub_raw.contains("\"epistemic\":\"Missing\"")
+            || !cap_pub_raw.contains("\"epistemic\":\"Unknown\"")
+            || !cap_pub_raw.contains("\"epistemic\":\"Withheld\"")
+            || cap_pub_raw.contains("CAPSULE_SECRET_CANARY_777")
+        {
+            return Err(format!(
+                "T50 public situation capsule epistemic/withheld check failed: code={code} out={cap_pub_raw} err={err}"
+            ));
+        }
+        let (code, cap_sec_raw, err) = eval_cmd(&mut sh, "fos capsule --clearance secret --json")?;
+        if code != 0
+            || !cap_sec_raw.contains("\"receipt_verified\":true")
+            || !cap_sec_raw.contains("CAPSULE_SECRET_CANARY_777")
+        {
+            return Err(format!(
+                "T50 secret situation capsule missing authorized field: code={code} out={cap_sec_raw} err={err}"
+            ));
+        }
+
+        // T51: Zero capsule/identity/secret canary leakage across all Witness logs on disk!
+        let id_witness_disk =
+            fs::read_to_string(profile.join("identity-witness.log")).unwrap_or_default();
+        let main_witness_disk = fs::read_to_string(profile.join("witness.log")).unwrap_or_default();
+        if id_witness_disk.is_empty()
+            || id_witness_disk.contains("CAPSULE_SECRET_CANARY_777")
+            || main_witness_disk.contains("CAPSULE_SECRET_CANARY_777")
+        {
+            return Err("T51 identity-witness missing or capsule canary leaked to Witness!".into());
+        }
+
+        // T52: Final post-mutation pure-R0 `fos doctor` verifying Witness+Atlas+Depot still agree
+        // with ZERO writes after all 51 live operations!
+        let (code, doc2_raw, err) = eval_cmd(&mut sh, "fos doctor --json")?;
+        let doc2_j = parse_json(&doc2_raw).map_err(|e| format!("T52 parse doctor2: {e}"))?;
+        let doc2_d = doc2_j.get("data").unwrap_or(&JsonVal::Null);
+        let doc2_status = doc2_d
+            .get("overall_status")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
+        let doc2_writes = doc2_d
+            .get("observed_writes")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(-1);
+        let doc2_unchanged = doc2_d
+            .get("tree_unchanged")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        if code != 0 || doc2_status != "passed" || doc2_writes != 0 || !doc2_unchanged {
+            return Err(format!(
+                "T52 final fos doctor failed: code={code} out={doc2_raw} err={err}"
+            ));
+        }
+
         Ok(format!(
-            "{{\"all_passed\":true,\"embedding\":\"Hosted\",\"cases\":28,\"swarm_agents\":12,\"fence_1\":{f1},\"fence_2\":{f2},\"atlas_matches\":{matches},\"undo_restored_exact\":true,\"oci_whiteout_verified\":true,\"oci_elf_executed\":{elf_executed},\"service_pids\":[{pid_1},{pid_2},{pid_3},{pid_4},{pid_5}],\"approval_gated\":true,\"secrets_rotated_and_revoked\":true,\"canary_leaks\":0,\"doctor_reads\":{doc_reads},\"doctor_writes\":{doc_writes}}}"
+            "{{\"all_passed\":true,\"embedding\":\"Hosted\",\"cases\":52,\"swarm_agents\":12,\"fence_1\":{f1},\"fence_2\":{f2},\"atlas_matches\":{matches},\"undo_restored_exact\":true,\"oci_whiteout_verified\":true,\"oci_elf_executed\":{elf_executed},\"service_pids\":[{pid_1},{pid_2},{pid_3},{pid_4},{pid_5}],\"approval_gated\":true,\"secrets_rotated_and_revoked\":true,\"canary_leaks\":0,\"config_revisions\":4,\"confinement_level\":\"{conf_lvl}\",\"coreutils_verified\":true,\"audit_certs_verified\":true,\"crashes_captured\":{cr_count},\"crash_egress_bytes\":0,\"graph_non_interference\":true,\"graph_public_fuel\":{g1_fuel},\"identity_witness_enforced\":true,\"anchors_and_restore_verified\":true,\"exposure_conserved\":true,\"capsule_epistemic_verified\":true,\"doctor_reads\":{doc_reads},\"doctor_writes\":{doc2_writes}}}"
         ))
     })();
 

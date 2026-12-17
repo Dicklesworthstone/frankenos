@@ -364,6 +364,7 @@ pub struct PlaneReply {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaneError {
+    BeforeDispatch(String),
     Transport(String),
     MismatchedRequestId {
         expected: String,
@@ -380,7 +381,9 @@ pub enum PlaneError {
 impl fmt::Display for PlaneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Transport(msg) => write!(f, "TRANSPORT_INTERRUPTED: {msg}"),
+            Self::BeforeDispatch(msg) | Self::Transport(msg) => {
+                write!(f, "TRANSPORT_INTERRUPTED: {msg}")
+            }
             Self::MismatchedRequestId { expected, observed } => write!(
                 f,
                 "MISMATCHED_REQUEST_ID: expected `{expected}`, observed `{observed}`"
@@ -434,7 +437,7 @@ impl PlaneClient {
         ]);
 
         let mut stream = UnixStream::connect(&self.sock_path).map_err(|e| {
-            PlaneError::Transport(format!("connect {}: {e}", self.sock_path.display()))
+            PlaneError::BeforeDispatch(format!("connect {}: {e}", self.sock_path.display()))
         })?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -442,7 +445,7 @@ impl PlaneClient {
         let mut wire = req.to_json_string();
         wire.push('\n');
         if wire.len() > MAX_FRAME_BYTES {
-            return Err(PlaneError::Transport(
+            return Err(PlaneError::BeforeDispatch(
                 "nerve.sock request exceeded MAX_FRAME_BYTES".into(),
             ));
         }
@@ -493,12 +496,18 @@ impl PlaneClient {
             .unwrap_or("UNKNOWN")
             .to_string();
 
-        if parsed.get("ok").and_then(JsonVal::as_bool) != Some(true) {
+        let ok = parsed.get("ok").and_then(JsonVal::as_bool);
+        if ok.is_none() {
+            return Err(PlaneError::MalformedReply(
+                "missing result disposition".into(),
+            ));
+        }
+        if ok == Some(false) {
             let code = parsed
                 .get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(JsonVal::as_str)
-                .unwrap_or("REMOTE_ERROR")
+                .ok_or_else(|| PlaneError::MalformedReply("missing error code".into()))?
                 .to_string();
             let message = parsed
                 .get("error")
@@ -514,6 +523,26 @@ impl PlaneClient {
         }
 
         let data = parsed.get("data").cloned().unwrap_or(JsonVal::Null);
+        if matches!(method, "workspace.edit" | "workspace.edit.status") {
+            let valid = matches!(
+                (
+                    data.get("op_id").and_then(JsonVal::as_str),
+                    data.get("witness_seq").and_then(JsonVal::as_i64),
+                    data.get("cost").and_then(JsonVal::as_i64),
+                    data.get("charged").and_then(JsonVal::as_i64),
+                    data.get("replayed").and_then(JsonVal::as_bool),
+                ),
+                (Some(id), Some(seq), Some(cost), Some(charged), Some(replayed))
+                    if !id.is_empty() && seq > 0 && cost >= 0
+                       && (method == "workspace.edit" || replayed)
+                       && charged == if replayed { 0 } else { cost }
+            );
+            if !valid {
+                return Err(PlaneError::MalformedReply(
+                    "inconsistent edit receipt".into(),
+                ));
+            }
+        }
         Ok(PlaneReply {
             raw_envelope: trimmed,
             request_id: observed,
@@ -526,12 +555,15 @@ impl PlaneClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::UnixListener;
     use std::thread;
 
     #[test]
     fn plane_client_enforces_request_id_correlation_and_error_envelopes() {
-        let dir = std::env::temp_dir().join(format!(
+        // An exported build's TMPDIR can be longer than sockaddr_un.sun_path.
+        // Create an exclusive private directory even on a shared worker.
+        let dir = Path::new("/tmp").join(format!(
             "fos-sh-plane-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -539,7 +571,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let sock = dir.join("nerve.sock");
         let listener = UnixListener::bind(&sock).unwrap();
 

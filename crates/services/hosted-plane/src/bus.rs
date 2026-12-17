@@ -3,27 +3,59 @@
 //! honest `COOPERATIVE_GATE`/`OBSERVE_ONLY` mediation posture, and strict `request_id` clients
 //! (`HST.02` G1: `fos-b327`, `fos-m58s`, `fos-p7br`, `fos-go0s`).
 
+use crate::agent_plane::{
+    BudgetError, BudgetLedger, CapsuleFieldSpec, Clearance, LiveBudgetCapture,
+    assemble_situation_capsule, verify_capsule_receipt,
+};
+use crate::anchors::{
+    AsOfOutcome, EvidenceAnchor, UnknownReason, capture_anchor, export_checkpoint_closure,
+    query_as_of, restore_into_fresh_profile, verify_anchor, verify_export_closure,
+};
+use crate::approvals::{ApprovalBroker, ApprovalError, ApprovalVote, ReviewerIdentity};
 use crate::atlas::{HostedAtlas, OpLifecycle};
+use crate::audit::{
+    AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict, WitnessAuditVerifier,
+};
+use crate::config::{ConfigError, ConfigTransactor, ConfigValue, TrialOutcome};
+use crate::confinement::{ProbeOverrides, probe_host_confinement};
+use crate::crash::{
+    BootSlot, ClearanceLevel, CrashError, CrashKind, CrashOrigin, CrashRecord, LocalCrashStore,
+    SealedCrashBlob,
+};
+use crate::doctor::diagnose_profile_readonly;
+use crate::graph::{EdgeKind, SystemGraph};
+use crate::identity::{
+    FirstAuthorityManifest, IdentityAuthority, IdentityError, LoginTransport, ModelIdentity,
+    StaleAtlasIdentityCache, assert_no_untagged_declared_model,
+};
 use crate::json::{JsonValue, parse_json};
+use crate::secrets::{
+    BrokerSignRequest, CredentialRef, CustodyOp, ObservedBootProfile, SecretError, SecretsVault,
+    SimulatedSealPolicy, VaultRole,
+};
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use crate::workflow::{
-    WorkflowError, workspace_compare, workspace_discard, workspace_edit, workspace_fork,
-    workspace_fork_edit, workspace_lease_acquire, workspace_lease_release, workspace_promote,
+    WorkflowError, WorkspaceJail, WorkspaceProfile, workspace_atlas_query, workspace_budget_carve, workspace_compare,
+    workspace_discard, workspace_edit, workspace_edit_status, workspace_fork, workspace_fork_edit,
+    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_promote,
     workspace_situation, workspace_undo,
 };
-use depotd::{Depot, ObjectKind, blake3_hex};
-use std::collections::BTreeMap;
+use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
+use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_FRAME_BYTES: usize = 65_536;
+const DEFAULT_OCI_DOMAIN: &str = "oci";
 const WITNESS_FILE: &str = "witness.log";
 const ATLAS_FILE: &str = "atlas.view";
 const NERVE_SOCK: &str = "nerve.sock";
@@ -74,6 +106,26 @@ pub struct FaultHooks {
     pub interrupt_after_commit_op: Option<String>,
 }
 
+/// Live supervised OS service process tracked by `HostedState` (`RTM.07` hosted slice,
+/// `FOS-INV-04` non-overlapping kill/reap/revoke/restart).
+struct LiveService {
+    name: String,
+    state: String,
+    region_id: u64,
+    generation: u32,
+    restarts: u32,
+    pid: Option<u32>,
+    svc_sock: Option<PathBuf>,
+    active_token: Option<String>,
+    child: Option<Child>,
+}
+
+struct RetiredService {
+    pid: Option<u32>,
+    region: u64,
+    token: Option<String>,
+}
+
 /// Shared state behind both `nerve.sock` (`fos`) and `mcp.sock` (MCP gateway).
 pub struct HostedState {
     jail: ProfileJail,
@@ -89,6 +141,30 @@ pub struct HostedState {
     /// never exposes protected prompt/body strings.
     protected_bodies: BTreeMap<String, String>,
     faults: FaultHooks,
+    services: BTreeMap<String, LiveService>,
+    revoked_service_tokens: BTreeSet<String>,
+    next_service_region_id: u64,
+    approvals: ApprovalBroker,
+    consumed_approvals: BTreeSet<String>,
+    vault: SecretsVault,
+    config: ConfigTransactor,
+    audit: AuditWitness,
+    crashes: LocalCrashStore,
+    last_sealed_blob: Option<SealedCrashBlob>,
+    next_crash_seq: u64,
+    graph: SystemGraph,
+    identity: IdentityAuthority,
+    stale_identity_cache: StaleAtlasIdentityCache,
+    anchors: BTreeMap<String, EvidenceAnchor>,
+    retention_floor_seq: u64,
+    exposure_ledger: BudgetLedger,
+    live_capture_seq: u64,
+}
+
+impl Drop for HostedState {
+    fn drop(&mut self) {
+        self.reap_all_services();
+    }
 }
 
 enum DispatchOutcome {
@@ -101,11 +177,17 @@ impl HostedState {
         Self::open_internal(jail, None)
     }
 
-    pub fn open_with_workspace(jail: ProfileJail, workspace_root: PathBuf) -> Result<Self, PlaneError> {
+    pub fn open_with_workspace(
+        jail: ProfileJail,
+        workspace_root: PathBuf,
+    ) -> Result<Self, PlaneError> {
         Self::open_internal(jail, Some(workspace_root))
     }
 
-    fn open_internal(jail: ProfileJail, workspace_root: Option<PathBuf>) -> Result<Self, PlaneError> {
+    fn open_internal(
+        jail: ProfileJail,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Self, PlaneError> {
         let witness = HostedWitness::open(&jail, WITNESS_FILE)?;
         let depot_dir = jail.resolve_rel("depot")?;
         let depot = Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
@@ -120,6 +202,30 @@ impl HostedState {
             .unwrap_or(0)
             .saturating_add(1);
         let next_mail_seq = (atlas.mail.len() as u64).saturating_add(1);
+        let mut approvals = ApprovalBroker::new();
+        approvals.register_neutral_spawner("init.supervisor");
+        let vault_witness = HostedWitness::open(&jail, "secrets-witness.log")?;
+        let passphrase = std::env::var("FOS_VAULT_PASSPHRASE")
+            .unwrap_or_else(|_| "frankenos-operator-unlock".to_string());
+        let seal_policy = SimulatedSealPolicy {
+            expected_release_profile: "frankenos-hosted-v1".to_string(),
+            min_rollback_floor: 1,
+            host_config_digest: blake3_hex(b"frankenos-hosted-config-v1"),
+        };
+        let boot_profile = ObservedBootProfile {
+            release_profile: seal_policy.expected_release_profile.clone(),
+            rollback_counter: 1,
+            host_config_digest: seal_policy.host_config_digest.clone(),
+            release_signed: true,
+        };
+        let vault = SecretsVault::open(vault_witness, &passphrase, seal_policy, boot_profile);
+        let config = ConfigTransactor::new(ConfigTransactor::default_system_schema());
+        let mut graph = SystemGraph::new();
+        graph.add_node("init.supervisor", "public", "hosted-plane-supervisor");
+        let id_witness = HostedWitness::open(&jail, "identity-witness.log")?;
+        let identity = IdentityAuthority::open("frankenos-hosted", "host-chal-v1", id_witness);
+        let exposure_ledger = BudgetLedger::new(1000, 100, 50)
+            .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
         Ok(Self {
             jail,
             workspace_root,
@@ -132,13 +238,32 @@ impl HostedState {
             next_mail_seq,
             protected_bodies: BTreeMap::new(),
             faults: FaultHooks::default(),
+            services: BTreeMap::new(),
+            revoked_service_tokens: BTreeSet::new(),
+            next_service_region_id: 10,
+            approvals,
+            consumed_approvals: BTreeSet::new(),
+            vault,
+            config,
+            audit: AuditWitness::new(),
+            crashes: LocalCrashStore::new(),
+            last_sealed_blob: None,
+            next_crash_seq: 1,
+            graph,
+            identity,
+            stale_identity_cache: StaleAtlasIdentityCache::default(),
+            anchors: BTreeMap::new(),
+            retention_floor_seq: 1,
+            exposure_ledger,
+            live_capture_seq: 1,
         })
     }
 
     fn reload_from_disk(&mut self) -> Result<(), PlaneError> {
         self.witness = HostedWitness::open(&self.jail, WITNESS_FILE)?;
         let depot_dir = self.jail.resolve_rel("depot")?;
-        self.depot = Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
+        self.depot =
+            Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
         self.atlas = HostedAtlas::rebuild_from_witness(&self.jail, WITNESS_FILE, ATLAS_FILE)?;
         Ok(())
     }
@@ -520,9 +645,12 @@ impl HostedState {
                     ("lease_id", JsonValue::str_val(&lease_id)),
                     ("fence_token", JsonValue::Int(fence_token as i64)),
                 ]);
-                if let Err(e) =
-                    self.record_and_apply(op_id, principal, WitnessKind::LeaseAcquire, lease_payload)
-                {
+                if let Err(e) = self.record_and_apply(
+                    op_id,
+                    principal,
+                    WitnessKind::LeaseAcquire,
+                    lease_payload,
+                ) {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
@@ -614,7 +742,10 @@ impl HostedState {
                             ("recipient", JsonValue::str_val(&msg.recipient)),
                             ("idempotency_key", JsonValue::str_val(&msg.idempotency_key)),
                             ("body_digest", JsonValue::str_val(&msg.body_digest)),
-                            ("delivered_count", JsonValue::Int(msg.delivered_count as i64)),
+                            (
+                                "delivered_count",
+                                JsonValue::Int(msg.delivered_count as i64),
+                            ),
                             ("replayed", JsonValue::Bool(true)),
                             ("acked", JsonValue::Bool(true)),
                         ]),
@@ -803,7 +934,8 @@ impl HostedState {
                     .map(|r| {
                         let protected_payload = if cleared
                             && r.kind == WitnessKind::MailDeliver
-                            && let Some(mid) = r.payload.get("message_id").and_then(JsonValue::as_str)
+                            && let Some(mid) =
+                                r.payload.get("message_id").and_then(JsonValue::as_str)
                             && let Some(raw_body) = self.protected_bodies.get(mid)
                         {
                             JsonValue::obj(vec![
@@ -870,10 +1002,7 @@ impl HostedState {
                             ),
                             ("execution_count", JsonValue::Int(op.execution_count as i64)),
                             ("effect_repeated", JsonValue::Bool(false)),
-                            (
-                                "receipt",
-                                op.receipt.clone().unwrap_or(JsonValue::Null),
-                            ),
+                            ("receipt", op.receipt.clone().unwrap_or(JsonValue::Null)),
                         ]),
                     )),
                     None => DispatchOutcome::Reply(Self::ok_envelope(
@@ -889,11 +1018,142 @@ impl HostedState {
                     )),
                 }
             }
+            "oci.import" => {
+                self.handle_oci_import(request_id, posture, surface, op_id, principal, args)
+            }
+            "oci.list" => self.handle_oci_list(request_id, posture, surface, args),
+            "oci.materialize" => {
+                self.handle_oci_materialize(request_id, posture, surface, op_id, principal, args)
+            }
+            "service.list" => self.handle_service_list(request_id, posture, surface),
+            "service.status" => self.handle_service_status(request_id, posture, surface, args),
+            "service.token" => self.handle_service_token(request_id, posture, surface, args),
+            "service.start" => {
+                self.handle_service_start(request_id, posture, surface, op_id, principal, args)
+            }
+            "service.stop" | "service.fault" => self.handle_service_retire(
+                request_id,
+                posture,
+                surface,
+                op_id,
+                principal,
+                method == "service.fault",
+                args,
+            ),
+            "service.restart" => {
+                self.handle_service_restart(request_id, posture, surface, op_id, principal, args)
+            }
+            "service.ping" => self.handle_service_ping(request_id, posture, surface, args),
+            "service.check-auth" => {
+                self.handle_service_check_auth(request_id, posture, surface, args)
+            }
+            "approval.challenge" => {
+                self.handle_approval_challenge(request_id, posture, surface, op_id, principal, args)
+            }
+            "approval.vote" => {
+                self.handle_approval_vote(request_id, posture, surface, op_id, principal, args)
+            }
+            "approval.status" => self.handle_approval_status(request_id, posture, surface, args),
+            "secret.unlock" => {
+                self.handle_secret_unlock(request_id, posture, surface, principal, args)
+            }
+            "secret.add" => self.handle_secret_add(request_id, posture, surface, principal, args),
+            "secret.list" => self.handle_secret_list(request_id, posture, surface, principal),
+            "secret.issue-ref" => {
+                self.handle_secret_issue_ref(request_id, posture, surface, principal, args)
+            }
+            "secret.sign" => self.handle_secret_sign(request_id, posture, surface, principal, args),
+            "secret.rotate" => {
+                self.handle_secret_rotate(request_id, posture, surface, principal, args)
+            }
+            "secret.revoke" => {
+                self.handle_secret_revoke(request_id, posture, surface, principal, args)
+            }
+            "secret.export-raw" => {
+                self.handle_secret_export_raw(request_id, posture, surface, principal, args)
+            }
+            "plane.doctor" => self.handle_plane_doctor(request_id, posture, surface),
+            "plane.confinement" => {
+                self.handle_plane_confinement(request_id, posture, surface, args)
+            }
+            "config.get" => self.handle_config_get(request_id, posture, surface, args),
+            "config.commit" => {
+                self.handle_config_commit(request_id, posture, surface, op_id, principal, args)
+            }
+            "config.rollback" => {
+                self.handle_config_rollback(request_id, posture, surface, op_id, principal, args)
+            }
+            "config.trial.start" => {
+                self.handle_config_trial_start(request_id, posture, surface, principal, args)
+            }
+            "config.trial.eval" => {
+                self.handle_config_trial_eval(request_id, posture, surface, op_id, principal, args)
+            }
+            "config.views" => self.handle_config_views(request_id, posture, surface, args),
+            "config.import-view" => {
+                self.handle_config_import_view(request_id, posture, surface, args)
+            }
+            "audit.record" => {
+                self.handle_audit_record(request_id, posture, surface, principal, args)
+            }
+            "audit.checkpoint" => self.handle_audit_checkpoint(request_id, posture, surface),
+            "audit.cert.use" => self.handle_audit_cert_use(request_id, posture, surface, args),
+            "audit.cert.non-use" => {
+                self.handle_audit_cert_non_use(request_id, posture, surface, args)
+            }
+            "crash.list" => self.handle_crash_list(request_id, posture, surface),
+            "crash.view" => self.handle_crash_view(request_id, posture, surface, args),
+            "crash.seal-core" => self.handle_crash_seal_core(request_id, posture, surface, args),
+            "crash.harvest" => self.handle_crash_harvest(request_id, posture, surface, args),
+            "crash.unlock-vault" => {
+                self.handle_crash_unlock_vault(request_id, posture, surface, args)
+            }
+            "crash.open-harvest" => {
+                self.handle_crash_open_harvest(request_id, posture, surface, args)
+            }
+            "graph.add-node" => self.handle_graph_add_node(request_id, posture, surface, args),
+            "graph.add-edge" => self.handle_graph_add_edge(request_id, posture, surface, args),
+            "graph.query" => self.handle_graph_query(request_id, posture, surface, args),
+            "identity.enroll" => self.handle_identity_enroll(request_id, posture, surface, args),
+            "identity.password-login" => {
+                self.handle_identity_password_login(request_id, posture, surface, args)
+            }
+            "identity.grant-approval" => {
+                self.handle_identity_grant_approval(request_id, posture, surface, args)
+            }
+            "identity.delegate" => {
+                self.handle_identity_delegate(request_id, posture, surface, args)
+            }
+            "identity.revoke" => {
+                self.handle_identity_revoke(request_id, posture, surface, principal, args)
+            }
+            "identity.auth" => self.handle_identity_auth(request_id, posture, surface, args),
+            "identity.bind-agent" => {
+                self.handle_identity_bind_agent(request_id, posture, surface, args)
+            }
+            "anchor.as-of" => self.handle_anchor_as_of(request_id, posture, surface, args),
+            "anchor.capture" => self.handle_anchor_capture(request_id, posture, surface, args),
+            "anchor.verify" => self.handle_anchor_verify(request_id, posture, surface, args),
+            "anchor.export-verify" => {
+                self.handle_anchor_export_verify(request_id, posture, surface, args)
+            }
+            "exposure.status" => self.handle_exposure_status(request_id, posture, surface),
+            "exposure.reserve" => self.handle_exposure_reserve(request_id, posture, surface, args),
+            "exposure.cancel" => self.handle_exposure_cancel(request_id, posture, surface, args),
+            "exposure.reconcile" => {
+                self.handle_exposure_reconcile(request_id, posture, surface, args)
+            }
+            "capsule.assemble" => self.handle_capsule_assemble(request_id, posture, surface, args),
             "workspace.situation"
+            | "workspace.atlas"
+            | "workspace.budget.carve"
             | "workspace.lease.acquire"
             | "workspace.lease.release"
+            | "workspace.lease.list"
             | "workspace.edit"
+            | "workspace.edit.status"
             | "workspace.undo"
+            | "workspace.swarm.run"
             | "workspace.fork"
             | "workspace.fork.edit"
             | "workspace.compare"
@@ -910,8 +1170,40 @@ impl HostedState {
                     ));
                 };
                 let prof_root = self.jail.root().to_path_buf();
+                let profile = WorkspaceProfile {
+                    root: &prof_root,
+                    vault: Some(&self.vault),
+                };
                 let res: Result<JsonValue, WorkflowError> = match method {
                     "workspace.situation" => workspace_situation(&prof_root, &ws_root),
+                    "workspace.atlas" => {
+                        let kind = args.get("kind").and_then(JsonValue::as_str);
+                        let agent = args.get("agent").and_then(JsonValue::as_str);
+                        let path = args.get("path").and_then(JsonValue::as_str);
+                        let reset_view = args
+                            .get("reset_view")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        workspace_atlas_query(&prof_root, kind, agent, path, reset_view)
+                    }
+                    "workspace.budget.carve" => {
+                        let agent = args
+                            .get("agent")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or(principal);
+                        let amount = args.get("amount").and_then(JsonValue::as_u64).unwrap_or(0);
+                        let cleanup = args
+                            .get("cleanup_reserve")
+                            .and_then(JsonValue::as_u64)
+                            .unwrap_or(2);
+                        let final_turn = args
+                            .get("final_turn_reserve")
+                            .and_then(JsonValue::as_u64)
+                            .unwrap_or(1);
+                        workspace_budget_carve(
+                            &prof_root, &ws_root, agent, amount, cleanup, final_turn,
+                        )
+                    }
                     "workspace.lease.acquire" => {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
                         let reason = args.get("reason").and_then(JsonValue::as_str).unwrap_or("");
@@ -921,26 +1213,78 @@ impl HostedState {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
                         workspace_lease_release(&prof_root, &ws_root, principal, path)
                     }
-                    "workspace.edit" => {
-                        let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
-                        let content = args.get("content").and_then(JsonValue::as_str).unwrap_or("");
-                        let cost = args.get("cost").and_then(JsonValue::as_u64).unwrap_or(1);
-                        let idem = args.get("idempotency_key").and_then(JsonValue::as_str);
-                        workspace_edit(
-                            &prof_root,
-                            &ws_root,
-                            principal,
-                            path,
-                            content.as_bytes(),
-                            cost,
-                            idem,
-                        )
+                    "workspace.lease.list" => workspace_lease_list(&prof_root),
+                    "workspace.edit" | "workspace.edit.status" => {
+                        let invalid = || DispatchOutcome::Reply(Self::err_envelope(
+                            request_id, posture, surface, "INVALID_ARGUMENT",
+                            "edit requires a path and text, optional nonnegative cost and nonempty key. Status accepts only the saved key",
+                            JsonValue::Null,
+                        ));
+                        let Some(fields) = args.as_object() else {
+                            return invalid();
+                        };
+                        let key = match fields.get("idempotency_key") {
+                            None => None,
+                            Some(JsonValue::Str(k)) if !k.is_empty() => Some(k.as_str()),
+                            _ => return invalid(),
+                        };
+                        if method == "workspace.edit.status" {
+                            let Some(key) = key.filter(|_| fields.len() == 1) else {
+                                return invalid();
+                            };
+                            workspace_edit_status(&prof_root, &ws_root, principal, key)
+                        } else {
+                            if fields.keys().any(|k| !matches!(k.as_str(),
+                                "path" | "content" | "cost" | "idempotency_key" | "claim_posture"))
+                            {
+                                return invalid();
+                            }
+                            let (Some(JsonValue::Str(path)), Some(JsonValue::Str(content))) =
+                                (fields.get("path"), fields.get("content"))
+                            else {
+                                return invalid();
+                            };
+                            let cost = match fields.get("cost") {
+                                None => 1,
+                                Some(JsonValue::Int(n)) if *n >= 0 => *n as u64,
+                                _ => return invalid(),
+                            };
+                            workspace_edit(profile, &ws_root, principal, path, content.as_bytes(), cost, key)
+                        }
                     }
                     "workspace.undo" => {
                         let filter_agent = args.get("agent").and_then(JsonValue::as_str);
                         let to_seq = args.get("to_seq").and_then(JsonValue::as_u64);
-                        let force = args.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
+                        let force = args
+                            .get("force")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
                         workspace_undo(&prof_root, &ws_root, principal, filter_agent, to_seq, force)
+                    }
+                    "workspace.swarm.run" => {
+                        let agents =
+                            args.get("agents").and_then(JsonValue::as_u64).unwrap_or(4) as usize;
+                        let per_agent = args
+                            .get("per_agent_budget")
+                            .and_then(JsonValue::as_u64)
+                            .unwrap_or(10);
+                        let run_tag = args
+                            .get("run_id")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("swarm");
+                        let undo_at_end = args
+                            .get("undo")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        run_live_workspace_swarm(
+                            profile,
+                            &ws_root,
+                            principal,
+                            run_tag,
+                            agents,
+                            per_agent,
+                            undo_at_end,
+                        )
                     }
                     "workspace.fork" => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
@@ -949,10 +1293,13 @@ impl HostedState {
                     "workspace.fork.edit" => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
-                        let content = args.get("content").and_then(JsonValue::as_str).unwrap_or("");
+                        let content = args
+                            .get("content")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("");
                         let cost = args.get("cost").and_then(JsonValue::as_u64).unwrap_or(1);
                         workspace_fork_edit(
-                            &prof_root,
+                            profile,
                             &ws_root,
                             branch,
                             principal,
@@ -974,8 +1321,34 @@ impl HostedState {
                     }
                     "workspace.promote" => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
-                        let force = args.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
-                        workspace_promote(&prof_root, &ws_root, branch, principal, force)
+                        let force = args
+                            .get("force")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        let approval_op = args
+                            .get("approval_op_id")
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.is_empty());
+                        if let Some(aid) = approval_op
+                            && let Err((code, msg)) = self.check_approval_ready(aid)
+                        {
+                            return DispatchOutcome::Reply(Self::err_envelope(
+                                request_id,
+                                posture,
+                                surface,
+                                code,
+                                &msg,
+                                JsonValue::obj(vec![("approval_op_id", JsonValue::str_val(aid))]),
+                            ));
+                        }
+                        let promo =
+                            workspace_promote(profile, &ws_root, branch, principal, force);
+                        if promo.is_ok()
+                            && let Some(aid) = approval_op
+                        {
+                            self.consumed_approvals.insert(aid.to_string());
+                        }
+                        promo
                     }
                     "workspace.discard" => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
@@ -983,7 +1356,18 @@ impl HostedState {
                     }
                     _ => unreachable!(),
                 };
-                if let Err(e) = self.reload_from_disk() {
+                // Reload persists Atlas. A status lookup must stay read-only.
+                if method != "workspace.edit.status" && let Err(e) = self.reload_from_disk() {
+                    if method == "workspace.edit" {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id, posture, surface, "OUTCOME_UNKNOWN",
+                            "could not refresh the edit result. Query workspace.edit.status with the saved key",
+                            JsonValue::obj(vec![
+                                ("wrote", JsonValue::str_val("unknown")),
+                                ("retryable", JsonValue::Bool(false)),
+                            ]),
+                        ));
+                    }
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
@@ -996,7 +1380,9 @@ impl HostedState {
                 match res {
                     Ok(env) => {
                         let data = env.get("data").cloned().unwrap_or(JsonValue::Null);
-                        DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, data))
+                        DispatchOutcome::Reply(Self::ok_envelope(
+                            request_id, posture, surface, data,
+                        ))
                     }
                     Err(err) => DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
@@ -1014,6 +1400,5818 @@ impl HostedState {
                 surface,
                 "UNKNOWN_METHOD",
                 &format!("unknown hosted method `{other}`"),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    fn handle_oci_import(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(image) = args
+            .get("image")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `image` name for oci.import",
+                JsonValue::Null,
+            ));
+        };
+        let domain = args
+            .get("domain")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_OCI_DOMAIN);
+        let Some(layer_specs) = args
+            .get("layers")
+            .and_then(JsonValue::as_array)
+            .filter(|a| !a.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `layers` array for oci.import",
+                JsonValue::Null,
+            ));
+        };
+
+        let profile_canon =
+            fs::canonicalize(self.jail.root()).unwrap_or_else(|_| self.jail.root().to_path_buf());
+        let mut owned_layers: Vec<([u8; 32], Vec<u8>)> = Vec::with_capacity(layer_specs.len());
+        for spec in layer_specs {
+            let Some(raw_path) = spec
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    "each OCI layer requires a non-empty `path`",
+                    JsonValue::Null,
+                ));
+            };
+            let Some(raw_sha) = spec.get("sha256").and_then(JsonValue::as_str) else {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    "each OCI layer requires a pinned 64-hex `sha256` digest",
+                    JsonValue::Null,
+                ));
+            };
+            let sha = match parse_sha256_hex(raw_sha) {
+                Ok(h) => h,
+                Err(msg) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        &msg,
+                        JsonValue::Null,
+                    ));
+                }
+            };
+            let phys_path = if Path::new(raw_path).is_absolute() {
+                match fs::canonicalize(raw_path) {
+                    Ok(p) => {
+                        if p.starts_with(&profile_canon) {
+                            return DispatchOutcome::Reply(Self::err_envelope(
+                                request_id,
+                                posture,
+                                surface,
+                                "PERMISSION_DENIED",
+                                "OCI layer path cannot read inside hosted profile jail",
+                                JsonValue::Null,
+                            ));
+                        }
+                        p
+                    }
+                    Err(e) => {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "IO_ERROR",
+                            &format!("cannot open layer `{raw_path}`: {e}"),
+                            JsonValue::Null,
+                        ));
+                    }
+                }
+            } else {
+                let Some(ref ws_root) = self.workspace_root else {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "WORKSPACE_NOT_BOUND",
+                        "relative OCI layer paths require a bound workspace_root",
+                        JsonValue::Null,
+                    ));
+                };
+                match WorkspaceJail::open(ws_root).and_then(|j| j.resolve_rel(raw_path)) {
+                    Ok((_, p)) => p,
+                    Err(err) => {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            err.code,
+                            &err.message,
+                            err.details,
+                        ));
+                    }
+                }
+            };
+            let file = match fs::File::open(&phys_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "IO_ERROR",
+                        &format!("open layer `{}`: {e}", phys_path.display()),
+                        JsonValue::Null,
+                    ));
+                }
+            };
+            let mut bytes = Vec::new();
+            if let Err(e) = file
+                .take((MAX_ARCHIVE_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+            {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "IO_ERROR",
+                    &format!("read layer `{}`: {e}", phys_path.display()),
+                    JsonValue::Null,
+                ));
+            }
+            if bytes.len() > MAX_ARCHIVE_BYTES {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_LAYER",
+                    "OCI layer exceeds MAX_ARCHIVE_BYTES",
+                    JsonValue::Null,
+                ));
+            }
+            owned_layers.push((sha, bytes));
+        }
+
+        let layer_refs: Vec<OciLayer<'_>> = owned_layers
+            .iter()
+            .map(|(sha, data)| OciLayer {
+                sha256: *sha,
+                archive: data.as_slice(),
+            })
+            .collect();
+
+        let offer = match self
+            .depot
+            .import_oci_layers(domain, &layer_refs, op_id, principal)
+        {
+            Ok(o) => o,
+            Err(DepotError::InvalidLayer(reason)) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_LAYER",
+                    &format!("OCI layer validation refused: {reason}"),
+                    JsonValue::Null,
+                ));
+            }
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "DEPOT_IMPORT_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+
+        let root = match self.depot.publish_root(
+            image,
+            &offer.pub_id,
+            &offer.digest,
+            offer.generation,
+            false,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "DEPOT_PUBLISH_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+
+        let verified = match self.depot.open_oci(domain, image) {
+            Ok(img) => img,
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "OCI_VERIFY_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+
+        let mut file_count = 0usize;
+        let mut dir_count = 0usize;
+        let mut elf_entries: Vec<JsonValue> = Vec::new();
+        for (path, entry) in &verified.entries {
+            match &entry.content {
+                OciContent::Directory => dir_count += 1,
+                OciContent::File(data) => {
+                    file_count += 1;
+                    if data.len() >= 64 && &data[0..4] == b"\x7fELF" {
+                        elf_entries.push(JsonValue::str_val(format!("/{path}")));
+                    }
+                }
+                OciContent::Symlink(_) => {}
+            }
+        }
+
+        let payload = JsonValue::obj(vec![
+            ("domain", JsonValue::str_val(&root.domain)),
+            ("root_name", JsonValue::str_val(&root.root_name)),
+            ("kind", JsonValue::str_val("oci_image")),
+            ("digest", JsonValue::str_val(&root.digest)),
+            ("generation", JsonValue::Int(root.generation as i64)),
+            ("layer_count", JsonValue::Int(layer_refs.len() as i64)),
+            ("entry_count", JsonValue::Int(verified.entries.len() as i64)),
+        ]);
+        match self.record_and_apply(op_id, principal, WitnessKind::DepotPublish, payload) {
+            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("image", JsonValue::str_val(&root.root_name)),
+                    ("domain", JsonValue::str_val(&root.domain)),
+                    ("digest", JsonValue::str_val(&root.digest)),
+                    ("generation", JsonValue::Int(root.generation as i64)),
+                    ("layer_count", JsonValue::Int(layer_refs.len() as i64)),
+                    ("entry_count", JsonValue::Int(verified.entries.len() as i64)),
+                    ("file_count", JsonValue::Int(file_count as i64)),
+                    ("dir_count", JsonValue::Int(dir_count as i64)),
+                    ("elf_entries", JsonValue::Array(elf_entries)),
+                    ("witness_seq", JsonValue::Int(seq as i64)),
+                ]),
+            )),
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    fn handle_oci_list(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let domain = args
+            .get("domain")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_OCI_DOMAIN);
+        let mut images = Vec::new();
+        for root in self.depot.list_roots(domain) {
+            if let Some(meta) = self.depot.object_meta(domain, &root.digest)
+                && meta.kind == ObjectKind::OciImage
+            {
+                images.push(JsonValue::obj(vec![
+                    ("image", JsonValue::str_val(&root.root_name)),
+                    ("domain", JsonValue::str_val(&root.domain)),
+                    ("digest", JsonValue::str_val(&root.digest)),
+                    ("generation", JsonValue::Int(root.generation as i64)),
+                    ("layer_count", JsonValue::Int(meta.children.len() as i64)),
+                    ("owner", JsonValue::str_val(&root.owner)),
+                ]));
+            }
+        }
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("domain", JsonValue::str_val(domain)),
+                ("count", JsonValue::Int(images.len() as i64)),
+                ("images", JsonValue::Array(images)),
+            ]),
+        ))
+    }
+
+    fn handle_oci_materialize(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(ws_root) = self.workspace_root.clone() else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WORKSPACE_NOT_BOUND",
+                "oci.materialize requires a bound workspace_root",
+                JsonValue::Null,
+            ));
+        };
+        let Some(image_name) = args
+            .get("image")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `image` name for oci.materialize",
+                JsonValue::Null,
+            ));
+        };
+        let Some(zone_name) = args.get("zone").and_then(JsonValue::as_str).filter(|z| {
+            !z.is_empty()
+                && z.len() <= 32
+                && z.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "invalid or missing `zone` name for oci.materialize",
+                JsonValue::Null,
+            ));
+        };
+        let domain = args
+            .get("domain")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_OCI_DOMAIN);
+        let overwrite = args
+            .get("overwrite")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let image = match self.depot.open_oci(domain, image_name) {
+            Ok(img) => img,
+            Err(DepotError::NotFound(_)) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "OCI_IMAGE_NOT_FOUND",
+                    &format!(
+                        "OCI image `{image_name}` is not published in depot domain `{domain}`"
+                    ),
+                    JsonValue::Null,
+                ));
+            }
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "OCI_INTEGRITY_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+
+        let zone_rel = format!("zones/{zone_name}");
+        let zone_dir = match WorkspaceJail::open(&ws_root).and_then(|j| j.resolve_rel(&zone_rel)) {
+            Ok((_, p)) => p,
+            Err(err) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    err.code,
+                    &err.message,
+                    err.details,
+                ));
+            }
+        };
+        if zone_dir.exists() {
+            let non_empty = fs::read_dir(&zone_dir)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(true);
+            if non_empty && !overwrite {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "ZONE_DIR_EXISTS",
+                    &format!("zone directory `{zone_rel}` already exists and is non-empty"),
+                    JsonValue::Null,
+                ));
+            }
+            if overwrite && let Err(e) = fs::remove_dir_all(&zone_dir) {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "IO_ERROR",
+                    &format!("clear existing zone dir: {e}"),
+                    JsonValue::Null,
+                ));
+            }
+        }
+
+        if let Err(e) = self.record_and_apply(
+            op_id,
+            principal,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("oci.materialize")),
+                ("image", JsonValue::str_val(image_name)),
+                ("zone", JsonValue::str_val(zone_name)),
+                ("zone_rel", JsonValue::str_val(&zone_rel)),
+            ]),
+        ) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            ));
+        }
+
+        if let Err(e) = fs::create_dir_all(&zone_dir) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "IO_ERROR",
+                &format!("create zone dir `{}`: {e}", zone_dir.display()),
+                JsonValue::Null,
+            ));
+        }
+
+        let mut dir_count = 0usize;
+        let mut file_count = 0usize;
+        let mut elf_paths: Vec<JsonValue> = Vec::new();
+        let mut digest_transcript = String::new();
+        for (rel, entry) in &image.entries {
+            if rel.is_empty()
+                || rel.starts_with('/')
+                || rel.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+            {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_LAYER",
+                    &format!("unsafe materialized path `{rel}`"),
+                    JsonValue::Null,
+                ));
+            }
+            let target = zone_dir.join(rel);
+            match &entry.content {
+                OciContent::Directory => {
+                    if let Err(e) = fs::create_dir_all(&target) {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "IO_ERROR",
+                            &format!("mkdir `{rel}`: {e}"),
+                            JsonValue::Null,
+                        ));
+                    }
+                    dir_count += 1;
+                    digest_transcript.push_str(&format!("D\t{rel}\t{:o}\n", entry.mode));
+                }
+                OciContent::File(bytes) => {
+                    if let Some(parent) = target.parent()
+                        && let Err(e) = fs::create_dir_all(parent)
+                    {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "IO_ERROR",
+                            &format!("mkdir parent for `{rel}`: {e}"),
+                            JsonValue::Null,
+                        ));
+                    }
+                    if let Err(e) = fs::write(&target, bytes) {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "IO_ERROR",
+                            &format!("write `{rel}`: {e}"),
+                            JsonValue::Null,
+                        ));
+                    }
+                    let mode = if (entry.mode & 0o111) != 0 {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    if let Err(e) = fs::set_permissions(&target, fs::Permissions::from_mode(mode)) {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "IO_ERROR",
+                            &format!("chmod `{rel}`: {e}"),
+                            JsonValue::Null,
+                        ));
+                    }
+                    file_count += 1;
+                    if bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF" {
+                        elf_paths.push(JsonValue::str_val(format!("/{rel}")));
+                    }
+                    digest_transcript.push_str(&format!(
+                        "F\t{rel}\t{:o}\t{}\n",
+                        mode,
+                        blake3_hex(bytes)
+                    ));
+                }
+                OciContent::Symlink(link_target) => {
+                    if link_target.starts_with('/')
+                        || link_target
+                            .split('/')
+                            .any(|seg| matches!(seg, "" | "." | ".."))
+                    {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "INVALID_LAYER",
+                            &format!("unsafe symlink target `{link_target}` for `{rel}`"),
+                            JsonValue::Null,
+                        ));
+                    }
+                    if let Some(parent) = target.parent()
+                        && let Err(e) = fs::create_dir_all(parent)
+                    {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "IO_ERROR",
+                            &format!("mkdir symlink parent for `{rel}`: {e}"),
+                            JsonValue::Null,
+                        ));
+                    }
+                    if let Err(e) = std::os::unix::fs::symlink(link_target, &target) {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "IO_ERROR",
+                            &format!("symlink `{rel}` -> `{link_target}`: {e}"),
+                            JsonValue::Null,
+                        ));
+                    }
+                    digest_transcript.push_str(&format!("L\t{rel}\t{link_target}\n"));
+                }
+            }
+        }
+
+        let tree_digest = blake3_hex(digest_transcript.as_bytes());
+        let zone_root_str = zone_dir.to_string_lossy().to_string();
+        let receipt = JsonValue::obj(vec![
+            ("image", JsonValue::str_val(image_name)),
+            ("domain", JsonValue::str_val(domain)),
+            ("zone", JsonValue::str_val(zone_name)),
+            ("zone_rel", JsonValue::str_val(&zone_rel)),
+            ("zone_root", JsonValue::str_val(&zone_root_str)),
+            ("entry_count", JsonValue::Int(image.entries.len() as i64)),
+            ("file_count", JsonValue::Int(file_count as i64)),
+            ("dir_count", JsonValue::Int(dir_count as i64)),
+            ("elf_paths", JsonValue::Array(elf_paths)),
+            ("tree_digest", JsonValue::str_val(&tree_digest)),
+        ]);
+        match self.record_and_apply(
+            op_id,
+            principal,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("oci.materialize")),
+                ("receipt", receipt.clone()),
+            ]),
+        ) {
+            Ok(seq) => {
+                let zone_node = format!("zone:{zone_name}");
+                self.graph
+                    .add_node(&zone_node, "public", &format!("oci-zone:{image_name}"));
+                self.graph.add_edge(
+                    "init.supervisor",
+                    &zone_node,
+                    EdgeKind::MemberOfZone,
+                    "public",
+                );
+                self.audit.append(
+                    principal,
+                    None,
+                    &zone_node,
+                    &format!("/zones/{zone_name}"),
+                    None,
+                    AuditEffectKind::WriteSubtree,
+                );
+                let mut fields = match receipt {
+                    JsonValue::Object(f) => f,
+                    _ => BTreeMap::new(),
+                };
+                fields.insert("witness_seq".to_string(), JsonValue::Int(seq as i64));
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::Object(fields),
+                ))
+            }
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    fn validate_service_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    fn reap_all_services(&mut self) {
+        for svc in self.services.values_mut() {
+            if let Some(mut child) = svc.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(sock) = svc.svc_sock.take() {
+                let _ = fs::remove_file(&sock);
+            }
+            if let Some(tok) = svc.active_token.take() {
+                self.revoked_service_tokens.insert(tok);
+            }
+            svc.pid = None;
+            if svc.state == "ready" {
+                svc.state = "stopped".into();
+            }
+        }
+    }
+
+    fn record_worker_exit(&mut self, name: &str, kind: CrashKind, pid: u32, status: ExitStatus) {
+        let svc = &self.services[name];
+        let prefix = if kind == CrashKind::ServiceCrash {
+            "svc"
+        } else {
+            "fault"
+        };
+        let id = format!("crash-{prefix}-{:04}", self.next_crash_seq);
+        self.next_crash_seq = self.next_crash_seq.saturating_add(1);
+        let diagnostic = format!("worker_pid={pid} generation={}", svc.generation);
+        self.crashes.store_local_crash(CrashRecord::worker(
+            &id,
+            kind,
+            &format!("service.{name}"),
+            status,
+            svc.region_id,
+            self.witness.head_seq(),
+            &diagnostic,
+        ));
+    }
+
+    // A wait error revokes authority, but is not evidence of a terminal status.
+    // Retain the child handle so no replacement can overlap it.
+    fn wait_unconfirmed(&mut self, name: &str) {
+        if let Some(svc) = self.services.get_mut(name) {
+            svc.state = "wait_unconfirmed".into();
+            if let Some(tok) = svc.active_token.take() {
+                self.revoked_service_tokens.insert(tok.clone());
+                self.audit.append(
+                    &format!("svc:{name}"),
+                    Some("init.supervisor"),
+                    &tok,
+                    &format!("/services/{name}"),
+                    None,
+                    AuditEffectKind::RetireHandle,
+                );
+            }
+        }
+    }
+
+    fn reap_if_exited(&mut self, name: &str) {
+        let Some(svc) = self.services.get_mut(name) else {
+            return;
+        };
+        let Some(child) = svc.child.as_mut() else {
+            return;
+        };
+        let pid = child.id();
+        let status = match child.try_wait() {
+            Ok(None) => return,
+            Ok(Some(status)) => status,
+            Err(_) => return self.wait_unconfirmed(name),
+        };
+        let old_region = svc.region_id;
+        svc.child = None;
+        svc.pid = None;
+        svc.state = "crashed".into();
+        if let Some(sock) = svc.svc_sock.take() {
+            let _ = fs::remove_file(&sock);
+        }
+        let svc_node = format!("svc:{name}");
+        if let Some(tok) = svc.active_token.take() {
+            self.revoked_service_tokens.insert(tok.clone());
+            self.audit.append(
+                &svc_node,
+                Some("init.supervisor"),
+                &tok,
+                &format!("/services/{name}"),
+                None,
+                AuditEffectKind::RetireHandle,
+            );
+        }
+        self.record_worker_exit(name, CrashKind::ServiceCrash, pid, status);
+        self.graph.remove_edge(
+            &svc_node,
+            &format!("region:{old_region}"),
+            EdgeKind::OwnsRegion,
+            "public",
+        );
+    }
+
+    fn reap_all_exited(&mut self) {
+        let names: Vec<String> = self.services.keys().cloned().collect();
+        for n in names {
+            self.reap_if_exited(&n);
+        }
+    }
+
+    /// Kill & reap an active service child process (zero zombies) and permanently revoke
+    /// its authority token BEFORE any replacement can start (`FOS-INV-04`).
+    fn retire_service_process(
+        &mut self,
+        name: &str,
+        next_state: &str,
+        fault: bool,
+    ) -> std::io::Result<RetiredService> {
+        self.reap_if_exited(name);
+        if let Some(child) = self
+            .services
+            .get_mut(name)
+            .and_then(|svc| svc.child.as_mut())
+        {
+            let pid = child.id();
+            let status = match child.kill().and_then(|()| child.wait()) {
+                Ok(status) => status,
+                Err(err) => {
+                    self.wait_unconfirmed(name);
+                    return Err(err);
+                }
+            };
+            if fault {
+                self.record_worker_exit(name, CrashKind::ComponentFault, pid, status);
+            }
+        }
+        let Some(svc) = self.services.get_mut(name) else {
+            return Ok(RetiredService {
+                pid: None,
+                region: 0,
+                token: None,
+            });
+        };
+        svc.child = None;
+        let old_region = svc.region_id;
+        let old_pid = svc.pid.take();
+        if let Some(sock) = svc.svc_sock.take() {
+            let _ = fs::remove_file(&sock);
+        }
+        let retired_tok = svc.active_token.take();
+        if let Some(ref tok) = retired_tok {
+            self.revoked_service_tokens.insert(tok.clone());
+        }
+        svc.region_id = 0;
+        svc.state = next_state.to_string();
+        Ok(RetiredService {
+            pid: old_pid,
+            region: old_region,
+            token: retired_tok,
+        })
+    }
+
+    fn ping_service_sock(sock: &Path, expected_pid: u32) -> Result<String, String> {
+        let mut stream =
+            UnixStream::connect(sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        stream
+            .write_all(b"{\"op\":\"ping\"}\n")
+            .map_err(|e| format!("write ping: {e}"))?;
+        stream.flush().map_err(|e| format!("flush ping: {e}"))?;
+        let mut line = String::new();
+        BufReader::new(stream)
+            .read_line(&mut line)
+            .map_err(|e| format!("read pong: {e}"))?;
+        let reply = parse_json(line.trim()).map_err(|e| format!("parse pong: {e}"))?;
+        if reply.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+            return Err(format!("unhealthy pong: {line}"));
+        }
+        let observed_pid = reply
+            .get("pid")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        if observed_pid != Some(expected_pid) {
+            return Err(format!(
+                "pong pid mismatch: expected {expected_pid}, got {observed_pid:?}"
+            ));
+        }
+        let digest = reply
+            .get("token_digest")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok(digest)
+    }
+
+    fn spawn_service_worker(
+        &self,
+        name: &str,
+        region_id: u64,
+        generation: u32,
+        token: &str,
+    ) -> Result<(Child, u32, PathBuf, String), String> {
+        let exe = std::env::var_os("FOS_HOSTED_PLANE_BIN")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .ok_or_else(|| "cannot resolve hosted-plane binary path".to_string())?;
+        // Keep socket filename shorter than `nerve.sock` (10 bytes) so if the
+        // profile bus bound cleanly, per-service sockets never exceed `SUN_LEN`.
+        let svc_sock = self
+            .jail
+            .resolve_rel(&format!("s{region_id}.sock"))
+            .map_err(|e| e.to_string())?;
+        if svc_sock.exists() {
+            let _ = fs::remove_file(&svc_sock);
+        }
+        let mut child = Command::new(&exe)
+            .args(["service-worker", "--name", name, "--sock"])
+            .arg(&svc_sock)
+            .args([
+                "--region",
+                &region_id.to_string(),
+                "--gen",
+                &generation.to_string(),
+            ])
+            .env("FOS_SERVICE_TOKEN", token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn service-worker `{name}`: {e}"))?;
+        let child_pid = child.id();
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("service-worker missing stdout pipe".into());
+        };
+        let mut child_stderr = child.stderr.take();
+        let mut ready_line = String::new();
+        if let Err(e) = BufReader::new(stdout).read_line(&mut ready_line) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&svc_sock);
+            return Err(format!("read service-worker ready line: {e}"));
+        }
+        let ready = match parse_json(ready_line.trim()) {
+            Ok(v) if v.get("ready").and_then(JsonValue::as_bool) == Some(true) => v,
+            other => {
+                let _ = child.kill();
+                let status = child.wait().ok();
+                let mut err_buf = String::new();
+                if let Some(ref mut se) = child_stderr {
+                    let _ = se.read_to_string(&mut err_buf);
+                }
+                let _ = fs::remove_file(&svc_sock);
+                return Err(format!(
+                    "invalid service-worker ready payload: {other:?} (status={status:?}, stderr={})",
+                    err_buf.trim()
+                ));
+            }
+        };
+        let reported_pid = ready
+            .get("pid")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        if reported_pid != Some(child_pid) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&svc_sock);
+            return Err(format!(
+                "service-worker ready pid mismatch ({reported_pid:?} != {child_pid})"
+            ));
+        }
+        let token_digest = match Self::ping_service_sock(&svc_sock, child_pid) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&svc_sock);
+                return Err(format!("service-worker initial ping failed: {e}"));
+            }
+        };
+        Ok((child, child_pid, svc_sock, token_digest))
+    }
+
+    fn handle_service_list(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+    ) -> DispatchOutcome {
+        self.reap_all_exited();
+        let mut items = Vec::with_capacity(self.services.len());
+        for svc in self.services.values() {
+            items.push(JsonValue::obj(vec![
+                ("name", JsonValue::str_val(&svc.name)),
+                ("state", JsonValue::str_val(&svc.state)),
+                ("region_id", JsonValue::Int(svc.region_id as i64)),
+                ("generation", JsonValue::Int(i64::from(svc.generation))),
+                ("restarts", JsonValue::Int(i64::from(svc.restarts))),
+                (
+                    "pid",
+                    svc.pid
+                        .map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+                ),
+                ("alive", JsonValue::Bool(svc.pid.is_some())),
+                ("token_active", JsonValue::Bool(svc.active_token.is_some())),
+            ]));
+        }
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("count", JsonValue::Int(items.len() as i64)),
+                (
+                    "revoked_total",
+                    JsonValue::Int(self.revoked_service_tokens.len() as i64),
+                ),
+                ("services", JsonValue::Array(items)),
+            ]),
+        ))
+    }
+
+    fn handle_service_status(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(name) = args
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|n| Self::validate_service_name(n))
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing or invalid service `name`",
+                JsonValue::Null,
+            ));
+        };
+        self.reap_if_exited(name);
+        let Some(svc) = self.services.get(name) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "SERVICE_NOT_FOUND",
+                &format!("unknown supervised service `{name}`"),
+                JsonValue::Null,
+            ));
+        };
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("name", JsonValue::str_val(&svc.name)),
+                ("state", JsonValue::str_val(&svc.state)),
+                ("region_id", JsonValue::Int(svc.region_id as i64)),
+                ("generation", JsonValue::Int(i64::from(svc.generation))),
+                ("restarts", JsonValue::Int(i64::from(svc.restarts))),
+                (
+                    "pid",
+                    svc.pid
+                        .map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+                ),
+                ("alive", JsonValue::Bool(svc.pid.is_some())),
+                (
+                    "revoked_total",
+                    JsonValue::Int(self.revoked_service_tokens.len() as i64),
+                ),
+            ]),
+        ))
+    }
+
+    fn handle_service_token(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(name) = args
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|n| Self::validate_service_name(n))
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing or invalid service `name`",
+                JsonValue::Null,
+            ));
+        };
+        self.reap_if_exited(name);
+        let Some(svc) = self.services.get(name) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "SERVICE_NOT_FOUND",
+                &format!("unknown supervised service `{name}`"),
+                JsonValue::Null,
+            ));
+        };
+        let Some(ref tok) = svc.active_token else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "NO_ACTIVE_TOKEN",
+                &format!(
+                    "service `{name}` has no live authority token (state={})",
+                    svc.state
+                ),
+                JsonValue::Null,
+            ));
+        };
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("name", JsonValue::str_val(&svc.name)),
+                (
+                    "pid",
+                    svc.pid
+                        .map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+                ),
+                ("token", JsonValue::str_val(tok)),
+            ]),
+        ))
+    }
+
+    fn handle_service_start(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(name) = args
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|n| Self::validate_service_name(n))
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing or invalid service `name`",
+                JsonValue::Null,
+            ));
+        };
+        self.reap_if_exited(name);
+        if self.services.get(name).is_some_and(|s| s.child.is_some()) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "SERVICE_ALREADY_RUNNING",
+                &format!("service `{name}` is already running"),
+                JsonValue::Null,
+            ));
+        }
+        let prev_gen = self.services.get(name).map_or(0, |s| s.generation);
+        let prev_restarts = self.services.get(name).map_or(0, |s| s.restarts);
+        let region_id = self.next_service_region_id;
+        self.next_service_region_id = self.next_service_region_id.saturating_add(1);
+        let generation = prev_gen.saturating_add(1);
+        let token = format!("svc:{name}:r{region_id}:g{generation}:live");
+
+        if let Err(e) = self.record_and_apply(
+            op_id,
+            principal,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("service.start")),
+                ("service", JsonValue::str_val(name)),
+                ("region_id", JsonValue::Int(region_id as i64)),
+                ("generation", JsonValue::Int(i64::from(generation))),
+            ]),
+        ) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            ));
+        }
+
+        let (child, pid, svc_sock, token_digest) =
+            match self.spawn_service_worker(name, region_id, generation, &token) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "SERVICE_SPAWN_ERROR",
+                        &msg,
+                        JsonValue::Null,
+                    ));
+                }
+            };
+        let sock_str = svc_sock.to_string_lossy().to_string();
+        self.services.insert(
+            name.to_string(),
+            LiveService {
+                name: name.to_string(),
+                state: "ready".into(),
+                region_id,
+                generation,
+                restarts: prev_restarts,
+                pid: Some(pid),
+                svc_sock: Some(svc_sock),
+                active_token: Some(token.clone()),
+                child: Some(child),
+            },
+        );
+        let svc_node = format!("svc:{name}");
+        let reg_node = format!("region:{region_id}");
+        self.graph.add_node(
+            &svc_node,
+            "public",
+            &format!("service:{name}:g{generation}"),
+        );
+        self.graph
+            .add_node(&reg_node, "public", &format!("region:{region_id}"));
+        self.graph
+            .add_edge("init.supervisor", &svc_node, EdgeKind::Delegates, "public");
+        self.graph
+            .add_edge(&svc_node, &reg_node, EdgeKind::OwnsRegion, "public");
+        self.audit.append(
+            &svc_node,
+            Some("init.supervisor"),
+            &token,
+            &format!("/services/{name}"),
+            None,
+            AuditEffectKind::DelegateHandle,
+        );
+        let receipt = JsonValue::obj(vec![
+            ("name", JsonValue::str_val(name)),
+            ("state", JsonValue::str_val("ready")),
+            ("region_id", JsonValue::Int(region_id as i64)),
+            ("generation", JsonValue::Int(i64::from(generation))),
+            ("restarts", JsonValue::Int(i64::from(prev_restarts))),
+            ("pid", JsonValue::Int(i64::from(pid))),
+            ("svc_sock", JsonValue::str_val(&sock_str)),
+            ("token_digest", JsonValue::str_val(&token_digest)),
+            ("ping_ok", JsonValue::Bool(true)),
+        ]);
+        match self.record_and_apply(
+            op_id,
+            principal,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("service.start")),
+                ("receipt", receipt),
+            ]),
+        ) {
+            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("name", JsonValue::str_val(name)),
+                    ("state", JsonValue::str_val("ready")),
+                    ("region_id", JsonValue::Int(region_id as i64)),
+                    ("generation", JsonValue::Int(i64::from(generation))),
+                    ("restarts", JsonValue::Int(i64::from(prev_restarts))),
+                    ("pid", JsonValue::Int(i64::from(pid))),
+                    ("active_token", JsonValue::str_val(&token)),
+                    ("ping_ok", JsonValue::Bool(true)),
+                    ("witness_seq", JsonValue::Int(seq as i64)),
+                ]),
+            )),
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_service_retire(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        is_fault: bool,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(name) = args
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|n| Self::validate_service_name(n))
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing or invalid service `name`",
+                JsonValue::Null,
+            ));
+        };
+        if !self.services.contains_key(name) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "SERVICE_NOT_FOUND",
+                &format!("unknown supervised service `{name}`"),
+                JsonValue::Null,
+            ));
+        }
+        let approval_op = args
+            .get("approval_op_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(aid) = approval_op
+            && let Err((code, msg)) = self.check_approval_ready(aid)
+        {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                code,
+                &msg,
+                JsonValue::obj(vec![("approval_op_id", JsonValue::str_val(aid))]),
+            ));
+        }
+        let action = if is_fault { "fault" } else { "stop" };
+        let next_state = if is_fault { "closed" } else { "stopped" };
+        let RetiredService {
+            pid: old_pid,
+            region: old_region,
+            token: retired_tok,
+        } = match self.retire_service_process(name, next_state, is_fault) {
+            Ok(retired) => retired,
+            Err(err) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "WAIT_UNCONFIRMED",
+                    &err.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let svc_node = format!("svc:{name}");
+        if old_region > 0 {
+            self.graph.remove_edge(
+                &svc_node,
+                &format!("region:{old_region}"),
+                EdgeKind::OwnsRegion,
+                "public",
+            );
+        }
+        if let Some(ref tok) = retired_tok {
+            self.audit.append(
+                &svc_node,
+                Some("init.supervisor"),
+                tok,
+                &format!("/services/{name}"),
+                None,
+                AuditEffectKind::RetireHandle,
+            );
+        }
+        if let Some(aid) = approval_op {
+            self.consumed_approvals.insert(aid.to_string());
+        }
+        let receipt = JsonValue::obj(vec![
+            ("name", JsonValue::str_val(name)),
+            ("action", JsonValue::str_val(action)),
+            ("state", JsonValue::str_val(next_state)),
+            (
+                "old_pid",
+                old_pid.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+            ),
+            ("reaped", JsonValue::Bool(true)),
+            ("retired_region", JsonValue::Int(old_region as i64)),
+            (
+                "retired_token_revoked",
+                JsonValue::Bool(retired_tok.is_some()),
+            ),
+        ]);
+        match self.record_and_apply(
+            op_id,
+            principal,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(format!("service.{action}"))),
+                ("receipt", receipt),
+            ]),
+        ) {
+            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("name", JsonValue::str_val(name)),
+                    ("action", JsonValue::str_val(action)),
+                    (
+                        "old_pid",
+                        old_pid.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+                    ),
+                    ("reaped", JsonValue::Bool(true)),
+                    ("retired_region", JsonValue::Int(old_region as i64)),
+                    (
+                        "retired_token",
+                        retired_tok
+                            .as_deref()
+                            .map_or(JsonValue::Null, JsonValue::str_val),
+                    ),
+                    ("witness_seq", JsonValue::Int(seq as i64)),
+                ]),
+            )),
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    fn handle_service_restart(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(name) = args
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|n| Self::validate_service_name(n))
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing or invalid service `name`",
+                JsonValue::Null,
+            ));
+        };
+        if let Err(e) = self.record_and_apply(
+            op_id,
+            principal,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("service.restart")),
+                ("service", JsonValue::str_val(name)),
+            ]),
+        ) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            ));
+        }
+
+        // Non-overlapping restart (`FOS-INV-04`): kill & reap old OS process AND revoke
+        // old authority token completely BEFORE spawning replacement!
+        let RetiredService {
+            pid: old_pid,
+            region: old_region,
+            token: retired_tok,
+        } = match self.retire_service_process(name, "restarting", false) {
+            Ok(retired) => retired,
+            Err(err) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "WAIT_UNCONFIRMED",
+                    &err.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let prev_gen = self.services.get(name).map_or(0, |s| s.generation);
+        let prev_restarts = self.services.get(name).map_or(0, |s| s.restarts);
+        let new_region = self.next_service_region_id;
+        self.next_service_region_id = self.next_service_region_id.saturating_add(1);
+        let generation = prev_gen.saturating_add(1);
+        let restarts = prev_restarts.saturating_add(1);
+        let new_token = format!("svc:{name}:r{new_region}:g{generation}:live");
+
+        let (child, new_pid, svc_sock, token_digest) =
+            match self.spawn_service_worker(name, new_region, generation, &new_token) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "SERVICE_SPAWN_ERROR",
+                        &msg,
+                        JsonValue::Null,
+                    ));
+                }
+            };
+        self.services.insert(
+            name.to_string(),
+            LiveService {
+                name: name.to_string(),
+                state: "ready".into(),
+                region_id: new_region,
+                generation,
+                restarts,
+                pid: Some(new_pid),
+                svc_sock: Some(svc_sock),
+                active_token: Some(new_token.clone()),
+                child: Some(child),
+            },
+        );
+        let svc_node = format!("svc:{name}");
+        if old_region > 0 {
+            self.graph.remove_edge(
+                &svc_node,
+                &format!("region:{old_region}"),
+                EdgeKind::OwnsRegion,
+                "public",
+            );
+        }
+        if let Some(ref tok) = retired_tok {
+            self.audit.append(
+                &svc_node,
+                Some("init.supervisor"),
+                tok,
+                &format!("/services/{name}"),
+                None,
+                AuditEffectKind::RetireHandle,
+            );
+        }
+        let new_reg_node = format!("region:{new_region}");
+        self.graph.add_node(
+            &svc_node,
+            "public",
+            &format!("service:{name}:g{generation}"),
+        );
+        self.graph
+            .add_node(&new_reg_node, "public", &format!("region:{new_region}"));
+        self.graph
+            .add_edge("init.supervisor", &svc_node, EdgeKind::Delegates, "public");
+        self.graph
+            .add_edge(&svc_node, &new_reg_node, EdgeKind::OwnsRegion, "public");
+        self.audit.append(
+            &svc_node,
+            Some("init.supervisor"),
+            &new_token,
+            &format!("/services/{name}"),
+            None,
+            AuditEffectKind::DelegateHandle,
+        );
+        let receipt = JsonValue::obj(vec![
+            ("name", JsonValue::str_val(name)),
+            (
+                "old_pid",
+                old_pid.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+            ),
+            ("new_pid", JsonValue::Int(i64::from(new_pid))),
+            ("reaped_old", JsonValue::Bool(true)),
+            ("old_region", JsonValue::Int(old_region as i64)),
+            ("new_region", JsonValue::Int(new_region as i64)),
+            ("generation", JsonValue::Int(i64::from(generation))),
+            ("restarts", JsonValue::Int(i64::from(restarts))),
+            ("token_digest", JsonValue::str_val(&token_digest)),
+            ("ping_ok", JsonValue::Bool(true)),
+        ]);
+        match self.record_and_apply(
+            op_id,
+            principal,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("service.restart")),
+                ("receipt", receipt),
+            ]),
+        ) {
+            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("name", JsonValue::str_val(name)),
+                    (
+                        "old_pid",
+                        old_pid.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+                    ),
+                    ("new_pid", JsonValue::Int(i64::from(new_pid))),
+                    ("reaped_old", JsonValue::Bool(true)),
+                    ("old_region", JsonValue::Int(old_region as i64)),
+                    ("new_region", JsonValue::Int(new_region as i64)),
+                    ("generation", JsonValue::Int(i64::from(generation))),
+                    ("restarts", JsonValue::Int(i64::from(restarts))),
+                    (
+                        "retired_token",
+                        retired_tok
+                            .as_deref()
+                            .map_or(JsonValue::Null, JsonValue::str_val),
+                    ),
+                    ("active_token", JsonValue::str_val(&new_token)),
+                    ("ping_ok", JsonValue::Bool(true)),
+                    ("witness_seq", JsonValue::Int(seq as i64)),
+                ]),
+            )),
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    fn handle_service_ping(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(name) = args
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|n| Self::validate_service_name(n))
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing or invalid service `name`",
+                JsonValue::Null,
+            ));
+        };
+        self.reap_if_exited(name);
+        let Some(svc) = self.services.get(name) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "SERVICE_NOT_FOUND",
+                &format!("unknown supervised service `{name}`"),
+                JsonValue::Null,
+            ));
+        };
+        let (Some(pid), Some(sock)) = (svc.pid, svc.svc_sock.as_deref()) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "SERVICE_NOT_RUNNING",
+                &format!("service `{name}` is not running (state={})", svc.state),
+                JsonValue::Null,
+            ));
+        };
+        match Self::ping_service_sock(sock, pid) {
+            Ok(token_digest) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("name", JsonValue::str_val(&svc.name)),
+                    ("pid", JsonValue::Int(i64::from(pid))),
+                    ("region_id", JsonValue::Int(svc.region_id as i64)),
+                    ("generation", JsonValue::Int(i64::from(svc.generation))),
+                    ("token_digest", JsonValue::str_val(&token_digest)),
+                    ("pong", JsonValue::Bool(true)),
+                ]),
+            )),
+            Err(msg) => {
+                self.reap_if_exited(name);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "SERVICE_DEAD",
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_service_check_auth(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(name) = args
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|n| Self::validate_service_name(n))
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing or invalid service `name`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(token) = args
+            .get("token")
+            .and_then(JsonValue::as_str)
+            .filter(|t| !t.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `token`",
+                JsonValue::Null,
+            ));
+        };
+        // Check real OS process liveness BEFORE authorizing! If externally killed, auto-revoke!
+        self.reap_if_exited(name);
+        if self.revoked_service_tokens.contains(token) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "REVOKED_AUTHORITY",
+                &format!("authority token for `{name}` was revoked"),
+                JsonValue::obj(vec![("name", JsonValue::str_val(name))]),
+            ));
+        }
+        match self.services.get(name) {
+            Some(svc)
+                if svc.state == "ready"
+                    && svc.pid.is_some()
+                    && svc.active_token.as_deref() == Some(token) =>
+            {
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("authorized", JsonValue::Bool(true)),
+                        ("name", JsonValue::str_val(&svc.name)),
+                        (
+                            "pid",
+                            svc.pid
+                                .map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+                        ),
+                        ("region_id", JsonValue::Int(svc.region_id as i64)),
+                        ("generation", JsonValue::Int(i64::from(svc.generation))),
+                    ]),
+                ))
+            }
+            _ => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "DENIED",
+                &format!("token not authorized for live service `{name}`"),
+                JsonValue::obj(vec![("name", JsonValue::str_val(name))]),
+            )),
+        }
+    }
+
+    fn now_epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn check_approval_ready(&self, approval_op_id: &str) -> Result<(), (&'static str, String)> {
+        if self.consumed_approvals.contains(approval_op_id) {
+            return Err((
+                "APPROVAL_ALREADY_CONSUMED",
+                format!("approval operation `{approval_op_id}` was already consumed"),
+            ));
+        }
+        if self.approvals.admitted_count(approval_op_id) == 0 {
+            return Err((
+                "APPROVAL_REQUIRED",
+                format!(
+                    "R2/R3 operation requires an admitted independent approval vote for `{approval_op_id}`"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn map_approval_err(err: ApprovalError) -> (&'static str, String) {
+        let code = match &err {
+            ApprovalError::UnknownChallenge(_) => "UNKNOWN_CHALLENGE",
+            ApprovalError::ChallengeExpired { .. } => "CHALLENGE_EXPIRED",
+            ApprovalError::ChallengeSummaryMismatch { .. } => "CHALLENGE_SUMMARY_MISMATCH",
+            ApprovalError::StalePresenceReplay { .. } => "STALE_PRESENCE_REPLAY",
+            ApprovalError::DependentReviewerRefused { .. } => "DEPENDENT_REVIEWER_REFUSED",
+        };
+        (code, err.to_string())
+    }
+
+    fn map_secret_err(err: SecretError) -> (&'static str, String) {
+        let code = match &err {
+            SecretError::VaultLocked => "VAULT_LOCKED",
+            SecretError::OperatorRoleRequired => "OPERATOR_ROLE_REQUIRED",
+            SecretError::BrokerRoleRequired => "BROKER_ROLE_REQUIRED",
+            SecretError::InvalidOperatorPassphrase => "INVALID_OPERATOR_PASSPHRASE",
+            SecretError::ReleaseProfileMismatch { .. } => "RELEASE_PROFILE_MISMATCH",
+            SecretError::HostConfigDigestMismatch { .. } => "HOST_CONFIG_DIGEST_MISMATCH",
+            SecretError::UnsignedReleaseRefused => "UNSIGNED_RELEASE_REFUSED",
+            SecretError::RollbackBelowFloor { .. } => "ROLLBACK_BELOW_FLOOR",
+            SecretError::RawBytesForbiddenOutsideCustody => "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY",
+            SecretError::UnknownSecret(_) => "UNKNOWN_SECRET",
+            SecretError::SecretRevoked(_) => "SECRET_REVOKED",
+            SecretError::UnknownCredentialRef(_) => "UNKNOWN_CREDENTIAL_REF",
+            SecretError::ClientIdentityMismatch => "CLIENT_IDENTITY_MISMATCH",
+            SecretError::OperationNotAuthorized(_) => "OPERATION_NOT_AUTHORIZED",
+            SecretError::DestinationNotAuthorized { .. } => "DESTINATION_NOT_AUTHORIZED",
+            SecretError::SessionBindingMismatch { .. } => "SESSION_BINDING_MISMATCH",
+            SecretError::CredentialRefExhausted(_) => "CREDENTIAL_REF_EXHAUSTED",
+            SecretError::UpstreamRedirectOrEchoForbidden => "UPSTREAM_REDIRECT_OR_ECHO_FORBIDDEN",
+            SecretError::Witness(_) => "WITNESS_ERROR",
+        };
+        (code, err.to_string())
+    }
+
+    fn parse_vault_role(args: &JsonValue, principal: &str, default_operator: bool) -> VaultRole {
+        let role = args
+            .get("role")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(if default_operator {
+                "operator"
+            } else {
+                "broker"
+            });
+        match role {
+            "broker" => VaultRole::BrokerClient {
+                client_id: args
+                    .get("client_id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(principal)
+                    .to_string(),
+            },
+            _ => VaultRole::OperatorUnlock {
+                operator_id: principal.to_string(),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_approval_challenge(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(operation_id) = args
+            .get("operation_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `operation_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(effect_identity) = args
+            .get("effect_identity")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `effect_identity`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(target_summary) = args
+            .get("target_summary")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `target_summary`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(compensation_summary) = args
+            .get("compensation_summary")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `compensation_summary`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(presence_nonce) = args
+            .get("presence_nonce")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `presence_nonce`",
+                JsonValue::Null,
+            ));
+        };
+        let proposer_id = args
+            .get("proposer_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(principal);
+        let ttl_ms = args
+            .get("ttl_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(60_000);
+        let issued_at_ms = args
+            .get("issued_at_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or_else(Self::now_epoch_ms);
+        let ch = self.approvals.issue_challenge(
+            operation_id,
+            proposer_id,
+            effect_identity,
+            target_summary,
+            compensation_summary,
+            presence_nonce,
+            issued_at_ms,
+            ttl_ms,
+        );
+        match self.record_and_apply(
+            op_id,
+            proposer_id,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("approval.challenge")),
+                ("operation_id", JsonValue::str_val(&ch.operation_id)),
+                ("proposer_id", JsonValue::str_val(&ch.proposer_id)),
+                ("target_summary", JsonValue::str_val(&ch.target_summary)),
+                ("canonical_digest", JsonValue::str_val(&ch.canonical_digest)),
+                ("expires_at_ms", JsonValue::Int(ch.expires_at_ms as i64)),
+            ]),
+        ) {
+            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val(&ch.operation_id)),
+                    ("proposer_id", JsonValue::str_val(&ch.proposer_id)),
+                    ("effect_identity", JsonValue::str_val(&ch.effect_identity)),
+                    ("target_summary", JsonValue::str_val(&ch.target_summary)),
+                    (
+                        "compensation_summary",
+                        JsonValue::str_val(&ch.compensation_summary),
+                    ),
+                    ("presence_nonce", JsonValue::str_val(&ch.presence_nonce)),
+                    ("issued_at_ms", JsonValue::Int(ch.issued_at_ms as i64)),
+                    ("expires_at_ms", JsonValue::Int(ch.expires_at_ms as i64)),
+                    ("canonical_digest", JsonValue::str_val(&ch.canonical_digest)),
+                    ("witness_seq", JsonValue::Int(seq as i64)),
+                ]),
+            )),
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_approval_vote(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(operation_id) = args
+            .get("operation_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `operation_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(signed_challenge_digest) = args
+            .get("signed_challenge_digest")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `signed_challenge_digest`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(presented_compensation_summary) = args
+            .get("presented_compensation_summary")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `presented_compensation_summary`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(presence_nonce) = args
+            .get("presence_nonce")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `presence_nonce`",
+                JsonValue::Null,
+            ));
+        };
+        let reviewer_id = args
+            .get("reviewer_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(principal);
+        let controller_chain: Vec<String> = args
+            .get("controller_chain")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let spawner_id = args
+            .get("spawner_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("init.supervisor");
+        let approved = args
+            .get("approved")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let cast_at_ms = args
+            .get("cast_at_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or_else(Self::now_epoch_ms);
+        let vote = ApprovalVote {
+            operation_id: operation_id.to_string(),
+            presented_compensation_summary: presented_compensation_summary.to_string(),
+            signed_challenge_digest: signed_challenge_digest.to_string(),
+            presence_nonce: presence_nonce.to_string(),
+            reviewer: ReviewerIdentity {
+                principal_id: reviewer_id.to_string(),
+                controller_chain,
+                spawner_id: spawner_id.to_string(),
+            },
+            approved,
+            cast_at_ms,
+        };
+        let admitted_count = match self.approvals.submit_vote(&vote) {
+            Ok(n) => n,
+            Err(err) => {
+                let (code, msg) = Self::map_approval_err(err);
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::obj(vec![
+                        ("operation_id", JsonValue::str_val(operation_id)),
+                        ("reviewer_id", JsonValue::str_val(reviewer_id)),
+                    ]),
+                ));
+            }
+        };
+        let consumed = self.consumed_approvals.contains(operation_id);
+        let ready = admitted_count > 0 && !consumed;
+        match self.record_and_apply(
+            op_id,
+            reviewer_id,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("approval.vote")),
+                ("operation_id", JsonValue::str_val(operation_id)),
+                ("reviewer_id", JsonValue::str_val(reviewer_id)),
+                ("approved", JsonValue::Bool(approved)),
+                ("admitted_count", JsonValue::Int(admitted_count as i64)),
+            ]),
+        ) {
+            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val(operation_id)),
+                    ("reviewer_id", JsonValue::str_val(reviewer_id)),
+                    ("approved", JsonValue::Bool(approved)),
+                    ("admitted_count", JsonValue::Int(admitted_count as i64)),
+                    ("consumed", JsonValue::Bool(consumed)),
+                    ("ready_for_execution", JsonValue::Bool(ready)),
+                    ("witness_seq", JsonValue::Int(seq as i64)),
+                ]),
+            )),
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    fn handle_approval_status(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(operation_id) = args
+            .get("operation_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `operation_id`",
+                JsonValue::Null,
+            ));
+        };
+        let admitted_count = self.approvals.admitted_count(operation_id);
+        let consumed = self.consumed_approvals.contains(operation_id);
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val(operation_id)),
+                ("admitted_count", JsonValue::Int(admitted_count as i64)),
+                ("consumed", JsonValue::Bool(consumed)),
+                (
+                    "ready_for_execution",
+                    JsonValue::Bool(admitted_count > 0 && !consumed),
+                ),
+            ]),
+        ))
+    }
+
+    fn handle_secret_unlock(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(passphrase) = args
+            .get("passphrase")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `passphrase`",
+                JsonValue::Null,
+            ));
+        };
+        let role = Self::parse_vault_role(args, principal, true);
+        match self.vault.unlock_vault(&role, passphrase) {
+            Ok(()) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("unlocked", JsonValue::Bool(true)),
+                    ("operator_id", JsonValue::str_val(principal)),
+                    ("seal_status", JsonValue::str_val("verified")),
+                ]),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_secret_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_secret_add(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(secret_id) = args
+            .get("secret_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `secret_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(value) = args
+            .get("value")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `value`",
+                JsonValue::Null,
+            ));
+        };
+        let role = Self::parse_vault_role(args, principal, true);
+        match self
+            .vault
+            .add_secret(&role, secret_id, value.as_bytes().to_vec())
+        {
+            Ok(version) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("secret_id", JsonValue::str_val(secret_id)),
+                    ("version", JsonValue::Int(version as i64)),
+                    ("revoked", JsonValue::Bool(false)),
+                ]),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_secret_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_secret_list(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+    ) -> DispatchOutcome {
+        let role = VaultRole::OperatorUnlock {
+            operator_id: principal.to_string(),
+        };
+        match self.vault.list_metadata(&role) {
+            Ok(items) => {
+                let rows: Vec<JsonValue> = items
+                    .into_iter()
+                    .map(|m| {
+                        JsonValue::obj(vec![
+                            ("secret_id", JsonValue::str_val(&m.secret_id)),
+                            ("version", JsonValue::Int(m.version as i64)),
+                            ("revoked", JsonValue::Bool(m.revoked)),
+                            (
+                                "fingerprint_prefix",
+                                JsonValue::str_val(&m.fingerprint_prefix),
+                            ),
+                        ])
+                    })
+                    .collect();
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("count", JsonValue::Int(rows.len() as i64)),
+                        ("secrets", JsonValue::Array(rows)),
+                    ]),
+                ))
+            }
+            Err(err) => {
+                let (code, msg) = Self::map_secret_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_secret_issue_ref(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(ref_id) = args
+            .get("ref_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `ref_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(client_id) = args
+            .get("client_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `client_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(secret_id) = args
+            .get("secret_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `secret_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(allowed_destination) = args
+            .get("allowed_destination")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `allowed_destination`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(bound_session_id) = args
+            .get("bound_session_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `bound_session_id`",
+                JsonValue::Null,
+            ));
+        };
+        let adapter = args
+            .get("adapter")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https");
+        let remaining_uses = args
+            .get("remaining_uses")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(8);
+        let mut allowed_ops = BTreeSet::new();
+        if let Some(ops) = args.get("ops").and_then(JsonValue::as_array) {
+            for op in ops.iter().filter_map(JsonValue::as_str) {
+                match op {
+                    "sign_request" => {
+                        allowed_ops.insert(CustodyOp::SignRequest);
+                    }
+                    "mint_token" => {
+                        allowed_ops.insert(CustodyOp::MintShortLivedToken);
+                    }
+                    "inject_upstream_header" => {
+                        allowed_ops.insert(CustodyOp::InjectUpstreamHeader);
+                    }
+                    other => {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "INVALID_ARGUMENT",
+                            &format!("unknown custody op `{other}`"),
+                            JsonValue::Null,
+                        ));
+                    }
+                }
+            }
+        } else {
+            allowed_ops.insert(CustodyOp::SignRequest);
+            allowed_ops.insert(CustodyOp::InjectUpstreamHeader);
+        }
+        let role = Self::parse_vault_role(args, principal, true);
+        let cred = CredentialRef {
+            ref_id: ref_id.to_string(),
+            client_id: client_id.to_string(),
+            secret_id: secret_id.to_string(),
+            adapter: adapter.to_string(),
+            allowed_destination: allowed_destination.to_string(),
+            allowed_ops,
+            bound_session_id: bound_session_id.to_string(),
+            remaining_uses,
+        };
+        match self.vault.issue_credential_ref(&role, cred) {
+            Ok(()) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("ref_id", JsonValue::str_val(ref_id)),
+                    ("client_id", JsonValue::str_val(client_id)),
+                    ("secret_id", JsonValue::str_val(secret_id)),
+                    (
+                        "allowed_destination",
+                        JsonValue::str_val(allowed_destination),
+                    ),
+                    ("bound_session_id", JsonValue::str_val(bound_session_id)),
+                    ("remaining_uses", JsonValue::Int(i64::from(remaining_uses))),
+                ]),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_secret_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_secret_sign(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(ref_id) = args
+            .get("ref_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `ref_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(destination) = args
+            .get("destination")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `destination`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(session_binding) = args
+            .get("session_binding")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `session_binding`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(payload_digest) = args
+            .get("payload_digest")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `payload_digest`",
+                JsonValue::Null,
+            ));
+        };
+        let client_id = args
+            .get("client_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(principal);
+        let role = Self::parse_vault_role(args, client_id, false);
+        let req = BrokerSignRequest {
+            ref_id: ref_id.to_string(),
+            client_id: client_id.to_string(),
+            session_binding: session_binding.to_string(),
+            destination: destination.to_string(),
+            payload_digest: payload_digest.to_string(),
+        };
+        match self.vault.broker_sign(&role, &req) {
+            Ok(rcpt) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("secret_id", JsonValue::str_val(&rcpt.secret_id)),
+                    ("secret_version", JsonValue::Int(rcpt.secret_version as i64)),
+                    ("destination", JsonValue::str_val(&rcpt.destination)),
+                    ("session_binding", JsonValue::str_val(&rcpt.session_binding)),
+                    ("signature_hex", JsonValue::str_val(&rcpt.signature_hex)),
+                    ("posture", JsonValue::str_val(&rcpt.posture)),
+                ]),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_secret_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_secret_rotate(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(secret_id) = args
+            .get("secret_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `secret_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(value) = args
+            .get("value")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `value`",
+                JsonValue::Null,
+            ));
+        };
+        let role = Self::parse_vault_role(args, principal, true);
+        match self
+            .vault
+            .rotate_secret(&role, secret_id, value.as_bytes().to_vec())
+        {
+            Ok(version) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("secret_id", JsonValue::str_val(secret_id)),
+                    ("version", JsonValue::Int(version as i64)),
+                    ("rotated", JsonValue::Bool(true)),
+                ]),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_secret_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_secret_revoke(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(secret_id) = args
+            .get("secret_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `secret_id`",
+                JsonValue::Null,
+            ));
+        };
+        let role = Self::parse_vault_role(args, principal, true);
+        match self.vault.revoke_secret(&role, secret_id) {
+            Ok(()) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("secret_id", JsonValue::str_val(secret_id)),
+                    ("revoked", JsonValue::Bool(true)),
+                ]),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_secret_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_secret_export_raw(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let secret_id = args
+            .get("secret_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let role = Self::parse_vault_role(args, principal, false);
+        match self.vault.request_raw_bytes(&role, secret_id) {
+            Ok(_) => unreachable!("SecretsVault::request_raw_bytes always fails closed"),
+            Err(err) => {
+                let (code, msg) = Self::map_secret_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::obj(vec![("secret_id", JsonValue::str_val(secret_id))]),
+                ))
+            }
+        }
+    }
+
+    /// Pure-R0 demonstrably read-only health check (`REL.05` / `fos-v8ia7`).
+    /// Never writes to Witness, Atlas, Depot, or any service socket!
+    fn handle_plane_doctor(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+    ) -> DispatchOutcome {
+        let report = match diagnose_profile_readonly(self.jail.root(), false) {
+            Ok(r) => r,
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "DOCTOR_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let services_total = self.services.len();
+        let services_ready = self
+            .services
+            .values()
+            .filter(|s| s.state == "ready" && s.pid.is_some())
+            .count();
+        let findings: Vec<JsonValue> = report
+            .findings
+            .into_iter()
+            .map(|f| {
+                JsonValue::obj(vec![
+                    ("check_id", JsonValue::str_val(&f.check_id)),
+                    ("invariant", JsonValue::str_val(&f.invariant)),
+                    ("status", JsonValue::str_val(f.status.as_str())),
+                    ("severity", JsonValue::str_val(&f.severity)),
+                    ("detail", JsonValue::str_val(&f.detail)),
+                    (
+                        "repair_action",
+                        f.repair_action
+                            .as_deref()
+                            .map_or(JsonValue::Null, JsonValue::str_val),
+                    ),
+                    (
+                        "missing_prerequisites",
+                        JsonValue::Array(
+                            f.missing_prerequisites
+                                .into_iter()
+                                .map(|s| JsonValue::str_val(&s))
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                (
+                    "overall_status",
+                    JsonValue::str_val(report.overall_status.as_str()),
+                ),
+                (
+                    "observed_reads",
+                    JsonValue::Int(report.observed_reads as i64),
+                ),
+                (
+                    "observed_writes",
+                    JsonValue::Int(report.observed_writes as i64),
+                ),
+                (
+                    "pre_tree_digest",
+                    JsonValue::str_val(&report.pre_tree_digest),
+                ),
+                (
+                    "post_tree_digest",
+                    JsonValue::str_val(&report.post_tree_digest),
+                ),
+                ("tree_unchanged", JsonValue::Bool(report.tree_unchanged)),
+                ("services_total", JsonValue::Int(services_total as i64)),
+                ("services_ready", JsonValue::Int(services_ready as i64)),
+                (
+                    "revoked_service_tokens",
+                    JsonValue::Int(self.revoked_service_tokens.len() as i64),
+                ),
+                ("findings", JsonValue::Array(findings)),
+            ]),
+        ))
+    }
+
+    fn map_config_err(err: ConfigError) -> (&'static str, String, JsonValue) {
+        match err {
+            ConfigError::UnknownKey(k) => (
+                "UNKNOWN_KEY",
+                format!("unknown config key `{k}`"),
+                JsonValue::obj(vec![("key", JsonValue::str_val(&k))]),
+            ),
+            ConfigError::SchemaViolation(msg) => ("SCHEMA_VIOLATION", msg, JsonValue::Null),
+            ConfigError::OwnerPermissionDenied { key, caller, owner } => (
+                "OWNER_PERMISSION_DENIED",
+                format!("key `{key}` owned by `{owner}`, caller `{caller}` refused"),
+                JsonValue::obj(vec![
+                    ("key", JsonValue::str_val(&key)),
+                    ("caller", JsonValue::str_val(&caller)),
+                    ("owner", JsonValue::str_val(&owner)),
+                ]),
+            ),
+            ConfigError::AuthorityHeadMismatch {
+                expected,
+                current,
+                intervening,
+            } => (
+                "AUTHORITY_HEAD_MISMATCH",
+                format!("expected authority_head `{expected}` does not match current `{current}`"),
+                JsonValue::obj(vec![
+                    ("expected_head", JsonValue::str_val(&expected)),
+                    ("current_head", JsonValue::str_val(&current)),
+                    (
+                        "intervening_revisions",
+                        JsonValue::Int(intervening.len() as i64),
+                    ),
+                ]),
+            ),
+            ConfigError::SharedEarlyConfigFrozenDuringImageTrial(k) => (
+                "EARLY_BOOT_CONFIG_FROZEN",
+                format!("early-boot key `{k}` frozen during image trial"),
+                JsonValue::obj(vec![("key", JsonValue::str_val(&k))]),
+            ),
+            ConfigError::TrialAlreadyActive(tid) => (
+                "TRIAL_ALREADY_ACTIVE",
+                format!("guarded config trial `{tid}` is already active"),
+                JsonValue::obj(vec![("trial_id", JsonValue::str_val(&tid))]),
+            ),
+            ConfigError::NoActiveTrial => (
+                "NO_ACTIVE_TRIAL",
+                "no active guarded config trial".into(),
+                JsonValue::Null,
+            ),
+            ConfigError::GeneratedViewReadOnly(msg) => {
+                ("GENERATED_VIEW_READ_ONLY", msg, JsonValue::Null)
+            }
+            ConfigError::UnknownRevision(r) => (
+                "UNKNOWN_REVISION",
+                format!("unknown config revision {r}"),
+                JsonValue::obj(vec![("revision", JsonValue::Int(r as i64))]),
+            ),
+            ConfigError::Plane(e) => ("WITNESS_ERROR", e.to_string(), JsonValue::Null),
+        }
+    }
+
+    fn config_value_json(v: &ConfigValue) -> JsonValue {
+        match v {
+            ConfigValue::Text(s) => JsonValue::str_val(s),
+            ConfigValue::Uint(n) => JsonValue::Int(*n as i64),
+            ConfigValue::Bool(b) => JsonValue::Bool(*b),
+        }
+    }
+
+    fn parse_config_changes(
+        &self,
+        args: &JsonValue,
+    ) -> Result<BTreeMap<String, ConfigValue>, (&'static str, String)> {
+        let Some(JsonValue::Object(map)) = args.get("changes") else {
+            return Err(("INVALID_ARGUMENT", "missing `changes` object".into()));
+        };
+        let coerce = args
+            .get("coerce_strings")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let mut out = BTreeMap::new();
+        for (k, v) in map {
+            let parsed = match v {
+                JsonValue::Int(n) if *n >= 0 => ConfigValue::Uint(*n as u64),
+                JsonValue::Int(n) => {
+                    return Err((
+                        "SCHEMA_VIOLATION",
+                        format!("key `{k}` negative integer {n} not allowed"),
+                    ));
+                }
+                JsonValue::Bool(b) => ConfigValue::Bool(*b),
+                JsonValue::Str(s) => {
+                    if coerce && let Some(spec) = self.config.schema().get(k) {
+                        match spec.default {
+                            ConfigValue::Uint(_) => match s.parse::<u64>() {
+                                Ok(n) => ConfigValue::Uint(n),
+                                Err(_) => ConfigValue::Text(s.clone()),
+                            },
+                            ConfigValue::Bool(_) => match s.as_str() {
+                                "true" => ConfigValue::Bool(true),
+                                "false" => ConfigValue::Bool(false),
+                                _ => ConfigValue::Text(s.clone()),
+                            },
+                            ConfigValue::Text(_) => ConfigValue::Text(s.clone()),
+                        }
+                    } else {
+                        ConfigValue::Text(s.clone())
+                    }
+                }
+                _ => {
+                    return Err((
+                        "SCHEMA_VIOLATION",
+                        format!("key `{k}` unsupported JSON value type"),
+                    ));
+                }
+            };
+            out.insert(k.clone(), parsed);
+        }
+        Ok(out)
+    }
+
+    fn handle_config_get(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let filter_key = args
+            .get("key")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(k) = filter_key
+            && !self.config.schema().contains_key(k)
+        {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "UNKNOWN_KEY",
+                &format!("unknown config key `{k}`"),
+                JsonValue::obj(vec![("key", JsonValue::str_val(k))]),
+            ));
+        }
+        let mut entries = Vec::new();
+        for (k, spec) in self.config.schema() {
+            if let Some(fk) = filter_key
+                && fk != k
+            {
+                continue;
+            }
+            let val = self.config.effective(k).unwrap_or(&spec.default);
+            entries.push(JsonValue::obj(vec![
+                ("key", JsonValue::str_val(k)),
+                ("kind", JsonValue::str_val(val.kind_name())),
+                ("value", Self::config_value_json(val)),
+                ("owner", JsonValue::str_val(&spec.owner_principal)),
+                ("guarded", JsonValue::Bool(spec.guarded)),
+                ("requires_restart", JsonValue::Bool(spec.requires_restart)),
+                ("early_boot_shared", JsonValue::Bool(spec.early_boot_shared)),
+            ]));
+        }
+        let active_trial = self.config.active_trial().map_or(JsonValue::Null, |t| {
+            let outcome = match t.outcome {
+                TrialOutcome::Pending => "pending",
+                TrialOutcome::Confirmed => "confirmed",
+                TrialOutcome::Reverted => "reverted",
+            };
+            JsonValue::obj(vec![
+                ("trial_id", JsonValue::str_val(&t.trial_id)),
+                ("trial_revision", JsonValue::Int(t.trial_revision as i64)),
+                ("lkg_revision", JsonValue::Int(t.lkg_revision as i64)),
+                ("deadline_tick", JsonValue::Int(t.deadline_tick as i64)),
+                ("outcome", JsonValue::str_val(outcome)),
+            ])
+        });
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("revision", JsonValue::Int(self.config.revision() as i64)),
+                (
+                    "authority_head",
+                    JsonValue::str_val(self.config.authority_head()),
+                ),
+                (
+                    "history_len",
+                    JsonValue::Int(self.config.history().len() as i64),
+                ),
+                (
+                    "spent_authority_units",
+                    JsonValue::Int(self.config.spent_authority_units() as i64),
+                ),
+                (
+                    "views_digest",
+                    JsonValue::str_val(&self.config.generated_views().views_digest),
+                ),
+                ("active_trial", active_trial),
+                ("entries", JsonValue::Array(entries)),
+            ]),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_config_commit(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(expected_head) = args
+            .get("expected_head")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `expected_head`",
+                JsonValue::Null,
+            ));
+        };
+        let changes = match self.parse_config_changes(args) {
+            Ok(c) => c,
+            Err((code, msg)) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let approval_op = args
+            .get("approval_op_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(aid) = approval_op
+            && let Err((code, msg)) = self.check_approval_ready(aid)
+        {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                code,
+                &msg,
+                JsonValue::obj(vec![("approval_op_id", JsonValue::str_val(aid))]),
+            ));
+        }
+        let rev = match self.config.commit_batch(
+            &mut self.witness,
+            op_id,
+            principal,
+            expected_head,
+            changes,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let (code, msg, det) = Self::map_config_err(err);
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id, posture, surface, code, &msg, det,
+                ));
+            }
+        };
+        if let Some(aid) = approval_op {
+            self.consumed_approvals.insert(aid.to_string());
+        }
+        if let Err(e) = self.reload_from_disk() {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_RELOAD_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            ));
+        }
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("revision", JsonValue::Int(rev.revision as i64)),
+                ("prev_head", JsonValue::str_val(&rev.prev_head)),
+                ("new_head", JsonValue::str_val(&rev.new_head)),
+                ("principal", JsonValue::str_val(&rev.principal)),
+                ("kind", JsonValue::str_val(rev.kind.as_str())),
+                (
+                    "views_digest",
+                    JsonValue::str_val(&self.config.generated_views().views_digest),
+                ),
+            ]),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_config_rollback(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(target_rev) = args.get("target_revision").and_then(JsonValue::as_u64) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing unsigned integer `target_revision`",
+                JsonValue::Null,
+            ));
+        };
+        let approval_op = args
+            .get("approval_op_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(aid) = approval_op
+            && let Err((code, msg)) = self.check_approval_ready(aid)
+        {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                code,
+                &msg,
+                JsonValue::obj(vec![("approval_op_id", JsonValue::str_val(aid))]),
+            ));
+        }
+        let rev =
+            match self
+                .config
+                .rollback_to_revision(&mut self.witness, op_id, principal, target_rev)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let (code, msg, det) = Self::map_config_err(err);
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id, posture, surface, code, &msg, det,
+                    ));
+                }
+            };
+        if let Some(aid) = approval_op {
+            self.consumed_approvals.insert(aid.to_string());
+        }
+        if let Err(e) = self.reload_from_disk() {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_RELOAD_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            ));
+        }
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("revision", JsonValue::Int(rev.revision as i64)),
+                ("restored_from", JsonValue::Int(target_rev as i64)),
+                ("prev_head", JsonValue::str_val(&rev.prev_head)),
+                ("new_head", JsonValue::str_val(&rev.new_head)),
+                (
+                    "history_len",
+                    JsonValue::Int(self.config.history().len() as i64),
+                ),
+                (
+                    "views_digest",
+                    JsonValue::str_val(&self.config.generated_views().views_digest),
+                ),
+            ]),
+        ))
+    }
+
+    fn handle_config_trial_start(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(trial_id) = args
+            .get("trial_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `trial_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(expected_head) = args
+            .get("expected_head")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing non-empty `expected_head`",
+                JsonValue::Null,
+            ));
+        };
+        let deadline_tick = args
+            .get("deadline_tick")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(100);
+        let changes = match self.parse_config_changes(args) {
+            Ok(c) => c,
+            Err((code, msg)) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let trial = match self.config.start_config_trial(
+            &mut self.witness,
+            trial_id,
+            principal,
+            expected_head,
+            changes,
+            deadline_tick,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                let (code, msg, det) = Self::map_config_err(err);
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id, posture, surface, code, &msg, det,
+                ));
+            }
+        };
+        if let Err(e) = self.reload_from_disk() {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_RELOAD_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            ));
+        }
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("trial_id", JsonValue::str_val(&trial.trial_id)),
+                (
+                    "trial_revision",
+                    JsonValue::Int(trial.trial_revision as i64),
+                ),
+                ("trial_head", JsonValue::str_val(&trial.trial_head)),
+                ("lkg_revision", JsonValue::Int(trial.lkg_revision as i64)),
+                ("lkg_head", JsonValue::str_val(&trial.lkg_head)),
+                ("deadline_tick", JsonValue::Int(trial.deadline_tick as i64)),
+                ("outcome", JsonValue::str_val("pending")),
+            ]),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_config_trial_eval(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(now_tick) = args.get("now_tick").and_then(JsonValue::as_u64) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing unsigned integer `now_tick`",
+                JsonValue::Null,
+            ));
+        };
+        let health_credited = args
+            .get("health_credited")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let outcome = match self.config.evaluate_trial_cut(
+            &mut self.witness,
+            op_id,
+            principal,
+            now_tick,
+            health_credited,
+        ) {
+            Ok(o) => o,
+            Err(err) => {
+                let (code, msg, det) = Self::map_config_err(err);
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id, posture, surface, code, &msg, det,
+                ));
+            }
+        };
+        if let Err(e) = self.reload_from_disk() {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_RELOAD_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            ));
+        }
+        let outcome_str = match outcome {
+            TrialOutcome::Pending => "pending",
+            TrialOutcome::Confirmed => "confirmed",
+            TrialOutcome::Reverted => "reverted",
+        };
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("outcome", JsonValue::str_val(outcome_str)),
+                ("revision", JsonValue::Int(self.config.revision() as i64)),
+                (
+                    "authority_head",
+                    JsonValue::str_val(self.config.authority_head()),
+                ),
+                (
+                    "history_len",
+                    JsonValue::Int(self.config.history().len() as i64),
+                ),
+                (
+                    "views_digest",
+                    JsonValue::str_val(&self.config.generated_views().views_digest),
+                ),
+            ]),
+        ))
+    }
+
+    fn write_readonly_view_file(dir: &Path, name: &str, contents: &str) -> Result<(), String> {
+        let tmp = dir.join(format!(".{name}.tmp"));
+        let dest = dir.join(name);
+        fs::write(&tmp, contents.as_bytes()).map_err(|e| format!("write {name}: {e}"))?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444));
+        fs::rename(&tmp, &dest).map_err(|e| format!("rename {name}: {e}"))?;
+        Ok(())
+    }
+
+    fn handle_config_views(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let views = self.config.generated_views();
+        let mut synced_zone: Option<String> = None;
+        if let Some(zone) = args
+            .get("zone")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if !zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &format!("invalid zone name `{zone}`"),
+                    JsonValue::Null,
+                ));
+            }
+            let Some(ws_root) = self.workspace_root.as_deref() else {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "WORKSPACE_NOT_BOUND",
+                    "hosted server has no bound workspace_root",
+                    JsonValue::Null,
+                ));
+            };
+            let zone_rel = format!("zones/{zone}");
+            let zone_dir = match WorkspaceJail::open(ws_root).and_then(|j| j.resolve_rel(&zone_rel))
+            {
+                Ok((_, p)) => p,
+                Err(err) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        err.code,
+                        &err.message,
+                        err.details,
+                    ));
+                }
+            };
+            if !zone_dir.is_dir() {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "ZONE_NOT_FOUND",
+                    &format!("materialized zone directory `{zone_rel}` does not exist"),
+                    JsonValue::Null,
+                ));
+            }
+            let etc_dir = zone_dir.join("etc");
+            if let Err(e) = fs::create_dir_all(&etc_dir) {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "IO_ERROR",
+                    &format!("create zone etc dir: {e}"),
+                    JsonValue::Null,
+                ));
+            }
+            for (fname, body) in [
+                ("resolv.conf", views.resolv_conf.as_str()),
+                ("hosts", views.hosts.as_str()),
+                ("passwd", views.passwd.as_str()),
+            ] {
+                if let Err(e) = Self::write_readonly_view_file(&etc_dir, fname, body) {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "IO_ERROR",
+                        &e,
+                        JsonValue::Null,
+                    ));
+                }
+            }
+            synced_zone = Some(zone.to_string());
+        }
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("revision", JsonValue::Int(self.config.revision() as i64)),
+                ("authority_head", JsonValue::str_val(&views.authority_head)),
+                ("views_digest", JsonValue::str_val(&views.views_digest)),
+                ("resolv_conf", JsonValue::str_val(&views.resolv_conf)),
+                ("hosts", JsonValue::str_val(&views.hosts)),
+                ("passwd", JsonValue::str_val(&views.passwd)),
+                (
+                    "synced_zone",
+                    synced_zone
+                        .as_deref()
+                        .map_or(JsonValue::Null, JsonValue::str_val),
+                ),
+            ]),
+        ))
+    }
+
+    fn handle_config_import_view(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let view_name = args
+            .get("view")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("resolv.conf");
+        let contents = args
+            .get("contents")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        match self
+            .config
+            .attempt_reverse_import_generated_view(view_name, contents)
+        {
+            Ok(()) => unreachable!("generated views are strictly one-way read-only"),
+            Err(err) => {
+                let (code, msg, det) = Self::map_config_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id, posture, surface, code, &msg, det,
+                ))
+            }
+        }
+    }
+
+    /// Pure-R0 truthful host confinement probe (`HST.03` / `fos-9is0m`).
+    fn handle_plane_confinement(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let mut overrides = ProbeOverrides::active_broker();
+        if let Some(hidden) = args.get("hidden_features").and_then(JsonValue::as_array) {
+            for feat in hidden.iter().filter_map(JsonValue::as_str) {
+                overrides.hidden_features.insert(feat.to_string());
+            }
+        }
+        let report = probe_host_confinement(&overrides);
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            report.to_json(),
+        ))
+    }
+
+    fn parse_audit_kind(s: &str) -> Option<AuditEffectKind> {
+        match s {
+            "read_subtree" => Some(AuditEffectKind::ReadSubtree),
+            "write_subtree" => Some(AuditEffectKind::WriteSubtree),
+            "send_network" => Some(AuditEffectKind::SendNetwork),
+            "delegate_handle" => Some(AuditEffectKind::DelegateHandle),
+            "retire_handle" => Some(AuditEffectKind::RetireHandle),
+            _ => None,
+        }
+    }
+
+    fn handle_audit_record(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        caller: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let target_principal = args
+            .get("principal")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(caller);
+        let delegated_from = args
+            .get("delegated_from")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty());
+        let Some(handle_id) = args
+            .get("handle_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `handle_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(subtree) = args
+            .get("subtree")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `subtree`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(kind) = args
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .and_then(Self::parse_audit_kind)
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "invalid or missing `kind` (read_subtree|write_subtree|send_network|delegate_handle|retire_handle)",
+                JsonValue::Null,
+            ));
+        };
+        let sink = args
+            .get("sink")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty());
+        let rec = self.audit.append(
+            target_principal,
+            delegated_from,
+            handle_id,
+            subtree,
+            sink,
+            kind,
+        );
+        let leaf_digest = rec.leaf_digest();
+        let merkle_root = self.audit.merkle_root();
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("seq", JsonValue::Int(rec.seq as i64)),
+                ("principal", JsonValue::str_val(&rec.principal)),
+                (
+                    "delegated_from",
+                    rec.delegated_from
+                        .as_deref()
+                        .map_or(JsonValue::Null, JsonValue::str_val),
+                ),
+                ("handle_id", JsonValue::str_val(&rec.handle_id)),
+                ("subtree", JsonValue::str_val(&rec.subtree)),
+                (
+                    "sink",
+                    rec.sink
+                        .as_deref()
+                        .map_or(JsonValue::Null, JsonValue::str_val),
+                ),
+                ("kind", JsonValue::str_val(rec.kind.as_str())),
+                ("leaf_digest", JsonValue::str_val(&leaf_digest)),
+                ("merkle_root", JsonValue::str_val(&merkle_root)),
+            ]),
+        ))
+    }
+
+    fn handle_audit_checkpoint(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+    ) -> DispatchOutcome {
+        let ckpt = self.audit.create_checkpoint();
+        let scope_counts: BTreeMap<String, JsonValue> = ckpt
+            .scope_counts
+            .iter()
+            .map(|(k, &v)| (k.clone(), JsonValue::Int(v as i64)))
+            .collect();
+        let retired: Vec<JsonValue> = ckpt
+            .known_retired_handles
+            .iter()
+            .map(JsonValue::str_val)
+            .collect();
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("start_seq", JsonValue::Int(ckpt.start_seq as i64)),
+                ("end_seq", JsonValue::Int(ckpt.end_seq as i64)),
+                ("merkle_root", JsonValue::str_val(&ckpt.merkle_root)),
+                (
+                    "checkpoint_digest",
+                    JsonValue::str_val(&ckpt.checkpoint_digest),
+                ),
+                ("scope_counts", JsonValue::Object(scope_counts)),
+                ("retired_handles", JsonValue::Array(retired)),
+            ]),
+        ))
+    }
+
+    fn handle_audit_cert_use(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(root_principal) = args
+            .get("root_principal")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `root_principal`",
+                JsonValue::Null,
+            ));
+        };
+        let mut allowed_sinks = BTreeSet::new();
+        if let Some(arr) = args.get("allowed_sinks").and_then(JsonValue::as_array) {
+            for s in arr.iter().filter_map(JsonValue::as_str) {
+                allowed_sinks.insert(s.to_string());
+            }
+        }
+        let tamper_omit_one = args
+            .get("tamper_omit_one")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let ckpt = self.audit.create_checkpoint();
+        let mut cert = self
+            .audit
+            .build_use_certificate(root_principal, allowed_sinks);
+        if tamper_omit_one && !cert.receipts.is_empty() {
+            cert.receipts.pop();
+        }
+        let verdict = WitnessAuditVerifier.verify_use(&cert, &ckpt);
+        let (v_str, reason) = match verdict {
+            CertificateVerdict::Verified => ("Verified", JsonValue::Null),
+            CertificateVerdict::Refuted(r) => ("Refuted", JsonValue::str_val(&r)),
+            CertificateVerdict::Withheld(r) => ("Withheld", JsonValue::str_val(&r)),
+        };
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("root_principal", JsonValue::str_val(root_principal)),
+                ("start_seq", JsonValue::Int(cert.start_seq as i64)),
+                ("end_seq", JsonValue::Int(cert.end_seq as i64)),
+                ("merkle_root", JsonValue::str_val(&cert.merkle_root)),
+                ("receipt_count", JsonValue::Int(cert.receipts.len() as i64)),
+                ("verdict", JsonValue::str_val(v_str)),
+                ("reason", reason),
+            ]),
+        ))
+    }
+
+    fn handle_audit_cert_non_use(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(root_principal) = args
+            .get("root_principal")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `root_principal`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(protected_subtree) = args
+            .get("protected_subtree")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `protected_subtree`",
+                JsonValue::Null,
+            ));
+        };
+        let tamper_truncate_start = args
+            .get("tamper_truncate_start")
+            .and_then(JsonValue::as_u64);
+        let tamper_omit_retired = args
+            .get("tamper_omit_retired")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let ckpt = self.audit.create_checkpoint();
+        let mut cert = self
+            .audit
+            .build_non_use_certificate(root_principal, protected_subtree);
+        if let Some(t) = tamper_truncate_start {
+            cert.observed_history_start = t;
+        }
+        if tamper_omit_retired {
+            cert.retired_handles_included.clear();
+        }
+        let verdict = WitnessAuditVerifier.verify_non_use(&cert, &ckpt);
+        let (v_str, reason) = match verdict {
+            CertificateVerdict::Verified => ("Verified", JsonValue::Null),
+            CertificateVerdict::Refuted(r) => ("Refuted", JsonValue::str_val(&r)),
+            CertificateVerdict::Withheld(r) => ("Withheld", JsonValue::str_val(&r)),
+        };
+        let retired: Vec<JsonValue> = cert
+            .retired_handles_included
+            .iter()
+            .map(JsonValue::str_val)
+            .collect();
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("root_principal", JsonValue::str_val(root_principal)),
+                ("protected_subtree", JsonValue::str_val(protected_subtree)),
+                ("start_seq", JsonValue::Int(cert.start_seq as i64)),
+                ("end_seq", JsonValue::Int(cert.end_seq as i64)),
+                ("merkle_root", JsonValue::str_val(&cert.merkle_root)),
+                (
+                    "receipt_count",
+                    JsonValue::Int(cert.receipts_in_scope.len() as i64),
+                ),
+                ("retired_handles_included", JsonValue::Array(retired)),
+                ("verdict", JsonValue::str_val(v_str)),
+                ("reason", reason),
+            ]),
+        ))
+    }
+
+    fn parse_clearance(s: &str) -> Option<ClearanceLevel> {
+        match s {
+            "public" => Some(ClearanceLevel::Public),
+            "operator" => Some(ClearanceLevel::Operator),
+            "private_secret" => Some(ClearanceLevel::PrivateSecret),
+            _ => None,
+        }
+    }
+
+    fn parse_boot_slot(s: &str) -> Option<BootSlot> {
+        match s {
+            "slot-a" => Some(BootSlot::SlotA),
+            "slot-b" => Some(BootSlot::SlotB),
+            _ => None,
+        }
+    }
+
+    fn map_crash_err(err: CrashError) -> (&'static str, String) {
+        let code = match &err {
+            CrashError::UnauthorizedReader { .. } => "UNAUTHORIZED_READER",
+            CrashError::VaultLocked => "VAULT_LOCKED",
+            CrashError::WrongVaultKey => "WRONG_VAULT_KEY",
+            CrashError::TamperedRecord => "TAMPERED_RECORD",
+            CrashError::AlreadyHarvested(_) => "ALREADY_HARVESTED",
+            CrashError::NotFound(_) => "CRASH_NOT_FOUND",
+            CrashError::Io(_) => "IO_ERROR",
+        };
+        (code, err.to_string())
+    }
+
+    fn handle_crash_list(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+    ) -> DispatchOutcome {
+        self.reap_all_exited();
+        let items: Vec<JsonValue> = self
+            .crashes
+            .local_records()
+            .values()
+            .map(|r| CrashRecord::view_to_json(&r.view_for(ClearanceLevel::Public)))
+            .collect();
+        let harvested: Vec<JsonValue> = self
+            .crashes
+            .harvested_ids()
+            .iter()
+            .map(JsonValue::str_val)
+            .collect();
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("count", JsonValue::Int(items.len() as i64)),
+                (
+                    "harvested_count",
+                    JsonValue::Int(self.crashes.harvested_count() as i64),
+                ),
+                (
+                    "pending_partition",
+                    JsonValue::Bool(self.crashes.has_pending_partition()),
+                ),
+                (
+                    "vault_unlocked",
+                    JsonValue::Bool(self.crashes.vault_is_unlocked()),
+                ),
+                (
+                    "external_egress_bytes",
+                    JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                ),
+                ("crashes", JsonValue::Array(items)),
+                ("harvested_ids", JsonValue::Array(harvested)),
+            ]),
+        ))
+    }
+
+    fn handle_crash_view(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        self.reap_all_exited();
+        let Some(crash_id) = args
+            .get("crash_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `crash_id`",
+                JsonValue::Null,
+            ));
+        };
+        let clearance_s = args
+            .get("clearance")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("public");
+        let Some(clearance) = Self::parse_clearance(clearance_s) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "invalid `clearance` (public|operator|private_secret)",
+                JsonValue::Null,
+            ));
+        };
+        if clearance == ClearanceLevel::PrivateSecret && !self.crashes.vault_is_unlocked() {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "VAULT_LOCKED",
+                "vault must be unlocked before reading private_secret crash clearance",
+                JsonValue::Null,
+            ));
+        }
+        match self.crashes.view_local_crash(crash_id, clearance) {
+            Ok(view) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                CrashRecord::view_to_json(&view),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_crash_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_crash_seal_core(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(crash_id) = args
+            .get("crash_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `crash_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(vault_key) = args
+            .get("vault_key")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `vault_key`",
+                JsonValue::Null,
+            ));
+        };
+        if !matches!(args, JsonValue::Object(fields) if fields.len() == 2) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "only crash_id and vault_key are accepted. Select a captured record from crash.list",
+                JsonValue::Null,
+            ));
+        }
+        let Some(record) = self
+            .crashes
+            .local_records()
+            .get(crash_id)
+            .filter(|r| matches!(r.origin, CrashOrigin::Worker(_)))
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "CRASH_NOT_FOUND",
+                "no observed worker exit for that ID. Use crash.list",
+                JsonValue::Null,
+            ));
+        };
+        if self.crashes.harvested_ids().contains(crash_id) || self.crashes.partition_pending() {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "CRASH_CONFLICT",
+                "record already harvested or partition awaiting harvest",
+                JsonValue::Null,
+            ));
+        }
+        // The hosted store uses a single partition. Zero is a sealing context
+        // index, not an observed guest CPU.
+        let blob = SealedCrashBlob::seal(record, 0, vault_key, &record.record_digest);
+        let part_path = match self.jail.resolve_rel("crash_partition.sealed") {
+            Ok(p) => p,
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "IO_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        if let Err(e) = fs::write(&part_path, &blob.ciphertext_hex) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "IO_ERROR",
+                &format!("write sealed crash partition: {e}"),
+                JsonValue::Null,
+            ));
+        }
+        let plaintext_absent = record.private_payload.is_empty()
+            || !blob.ciphertext_hex.contains(&record.private_payload);
+        let digest = record.record_digest.clone();
+        let mac_hex = blob.mac_hex.clone();
+        let ct_bytes = blob.ciphertext_hex.len() / 2;
+        let meta_only = blob.nested_fault_metadata_only;
+        self.last_sealed_blob = Some(blob.clone());
+        self.crashes.write_partition_blob(blob);
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("crash_id", JsonValue::str_val(crash_id)),
+                ("record_digest", JsonValue::str_val(digest)),
+                ("nested_fault_metadata_only", JsonValue::Bool(meta_only)),
+                ("mac_hex", JsonValue::str_val(&mac_hex)),
+                ("ciphertext_bytes", JsonValue::Int(ct_bytes as i64)),
+                (
+                    "plaintext_absent_in_blob",
+                    JsonValue::Bool(plaintext_absent),
+                ),
+                (
+                    "partition_path",
+                    JsonValue::str_val(part_path.to_string_lossy().as_ref()),
+                ),
+                (
+                    "external_egress_bytes",
+                    JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                ),
+            ]),
+        ))
+    }
+
+    fn handle_crash_harvest(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let slot_s = args
+            .get("active_slot")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("slot-a");
+        let Some(active_slot) = Self::parse_boot_slot(slot_s) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "invalid `active_slot` (slot-a|slot-b)",
+                JsonValue::Null,
+            ));
+        };
+        let replay_last = args
+            .get("replay_last")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let res = if replay_last {
+            match self.last_sealed_blob.clone() {
+                Some(blob) => self.crashes.harvest_explicit_blob(active_slot, blob),
+                None => Err(CrashError::NotFound("no previous sealed blob".into())),
+            }
+        } else {
+            self.crashes.harvest_on_fallback_boot(active_slot)
+        };
+        match res {
+            Ok(harvested_id) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("crash_id", JsonValue::str_val(&harvested_id)),
+                    ("active_slot", JsonValue::str_val(active_slot.as_str())),
+                    (
+                        "harvested_count",
+                        JsonValue::Int(self.crashes.harvested_count() as i64),
+                    ),
+                    (
+                        "external_egress_bytes",
+                        JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                    ),
+                ]),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_crash_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_crash_unlock_vault(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        if args.get("lock").and_then(JsonValue::as_bool) == Some(true) {
+            self.crashes.lock_vault();
+            return DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("vault_unlocked", JsonValue::Bool(false)),
+                    (
+                        "external_egress_bytes",
+                        JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                    ),
+                ]),
+            ));
+        }
+        let Some(key) = args
+            .get("vault_key")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `vault_key`",
+                JsonValue::Null,
+            ));
+        };
+        self.crashes.unlock_vault(key);
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("vault_unlocked", JsonValue::Bool(true)),
+                (
+                    "external_egress_bytes",
+                    JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                ),
+            ]),
+        ))
+    }
+
+    fn handle_crash_open_harvest(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(crash_id) = args
+            .get("crash_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `crash_id`",
+                JsonValue::Null,
+            ));
+        };
+        let clearance_s = args
+            .get("clearance")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("operator");
+        let Some(clearance) = Self::parse_clearance(clearance_s) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "invalid `clearance` (public|operator|private_secret)",
+                JsonValue::Null,
+            ));
+        };
+        let provided_key = args
+            .get("key")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty());
+        match self
+            .crashes
+            .read_harvested_core_fault(crash_id, clearance, provided_key)
+        {
+            Ok(view) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                CrashRecord::view_to_json(&view),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_crash_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn parse_edge_kind(s: &str) -> Option<EdgeKind> {
+        match s {
+            "delegates" => Some(EdgeKind::Delegates),
+            "owns_region" => Some(EdgeKind::OwnsRegion),
+            "holds_capability" => Some(EdgeKind::HoldsCapability),
+            "member_of_zone" => Some(EdgeKind::MemberOfZone),
+            _ => None,
+        }
+    }
+
+    fn handle_graph_add_node(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(id) = args
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing node `id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(scope) = args
+            .get("scope")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing node `scope`",
+                JsonValue::Null,
+            ));
+        };
+        let label = args.get("label").and_then(JsonValue::as_str).unwrap_or("");
+        self.graph.add_node(id, scope, label);
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("id", JsonValue::str_val(id)),
+                ("scope", JsonValue::str_val(scope)),
+                ("label", JsonValue::str_val(label)),
+                (
+                    "cut_generation",
+                    JsonValue::Int(self.graph.cut_generation as i64),
+                ),
+            ]),
+        ))
+    }
+
+    fn handle_graph_add_edge(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(from) = args
+            .get("from")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing edge `from`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(to) = args
+            .get("to")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing edge `to`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(kind) = args
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .and_then(Self::parse_edge_kind)
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "invalid edge `kind` (delegates|owns_region|holds_capability|member_of_zone)",
+                JsonValue::Null,
+            ));
+        };
+        let Some(scope) = args
+            .get("scope")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing edge `scope`",
+                JsonValue::Null,
+            ));
+        };
+        self.graph.add_edge(from, to, kind, scope);
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("from", JsonValue::str_val(from)),
+                ("to", JsonValue::str_val(to)),
+                ("kind", JsonValue::str_val(kind.as_str())),
+                ("scope", JsonValue::str_val(scope)),
+                (
+                    "cut_generation",
+                    JsonValue::Int(self.graph.cut_generation as i64),
+                ),
+            ]),
+        ))
+    }
+
+    fn handle_graph_query(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(root) = args
+            .get("root")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `root`",
+                JsonValue::Null,
+            ));
+        };
+        let mut scopes = BTreeSet::new();
+        if let Some(arr) = args.get("scopes").and_then(JsonValue::as_array) {
+            for s in arr.iter().filter_map(JsonValue::as_str) {
+                if !s.is_empty() {
+                    scopes.insert(s.to_string());
+                }
+            }
+        }
+        if scopes.is_empty() {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "at least one authorized scope is required in `scopes`",
+                JsonValue::Null,
+            ));
+        }
+        let view = self.graph.query_reachable(&scopes, root);
+        let (ref_nodes, ref_edges) = self.graph.reference_authorized_traversal(&scopes, root);
+        let reference_equivalent =
+            view.reachable_nodes == ref_nodes && view.reachable_edges == ref_edges;
+        let nodes_json: Vec<JsonValue> = view
+            .reachable_nodes
+            .iter()
+            .map(JsonValue::str_val)
+            .collect();
+        let edges_json: Vec<JsonValue> = view
+            .reachable_edges
+            .iter()
+            .map(|(f, t, k)| {
+                JsonValue::obj(vec![
+                    ("from", JsonValue::str_val(f)),
+                    ("to", JsonValue::str_val(t)),
+                    ("kind", JsonValue::str_val(k.as_str())),
+                ])
+            })
+            .collect();
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("root", JsonValue::str_val(root)),
+                ("cut_generation", JsonValue::Int(view.cut_generation as i64)),
+                ("reachable_nodes", JsonValue::Array(nodes_json)),
+                ("reachable_edges", JsonValue::Array(edges_json)),
+                (
+                    "visible_nodes_scanned",
+                    JsonValue::Int(view.charge.visible_nodes_scanned as i64),
+                ),
+                (
+                    "visible_edges_scanned",
+                    JsonValue::Int(view.charge.visible_edges_scanned as i64),
+                ),
+                ("fuel_units", JsonValue::Int(view.charge.fuel_units as i64)),
+                ("digest", JsonValue::str_val(&view.digest)),
+                (
+                    "reference_equivalent",
+                    JsonValue::Bool(reference_equivalent),
+                ),
+            ]),
+        ))
+    }
+
+    fn map_identity_err(err: IdentityError) -> (&'static str, String) {
+        let code = match &err {
+            IdentityError::EnrollmentAlreadyConsumed(_) => "ENROLLMENT_ALREADY_CONSUMED",
+            IdentityError::EnrollmentHostMismatch => "ENROLLMENT_HOST_MISMATCH",
+            IdentityError::DistinctKeysRequired => "DISTINCT_KEYS_REQUIRED",
+            IdentityError::RemotePasswordAuthForbidden => "REMOTE_PASSWORD_AUTH_FORBIDDEN",
+            IdentityError::UnknownKey(_) => "UNKNOWN_KEY",
+            IdentityError::KeyRevokedAuthoritatively(_) => "KEY_REVOKED_AUTHORITATIVELY",
+            IdentityError::DelegatedKeyRevokedBeforeBind(_) => "DELEGATED_KEY_REVOKED_BEFORE_BIND",
+            IdentityError::ConsoleRecoveryKeyForbiddenRemotely => {
+                "CONSOLE_RECOVERY_KEY_FORBIDDEN_REMOTELY"
+            }
+            IdentityError::RecoveryEpochMismatch { .. } => "RECOVERY_EPOCH_MISMATCH",
+            IdentityError::SelfApprovalForbidden => "SELF_APPROVAL_FORBIDDEN",
+            IdentityError::MissingModelIdentityField => "MISSING_MODEL_IDENTITY_FIELD",
+            IdentityError::UntaggedDeclaredModel(_) => "UNTAGGED_DECLARED_MODEL",
+            IdentityError::IncompleteAttribution(_) => "INCOMPLETE_ATTRIBUTION",
+            IdentityError::Witness(_) => "WITNESS_ERROR",
+        };
+        (code, err.to_string())
+    }
+
+    fn handle_identity_enroll(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let req_str = |k: &str| {
+            args.get(k)
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let (
+            Some(enrollment_id),
+            Some(login_key_id),
+            Some(login_pubkey_fp),
+            Some(approval_key_id),
+            Some(approval_pubkey_fp),
+            Some(recovery_key_id),
+            Some(recovery_pubkey_fp),
+        ) = (
+            req_str("enrollment_id"),
+            req_str("login_key_id"),
+            req_str("login_fp"),
+            req_str("approval_key_id"),
+            req_str("approval_fp"),
+            req_str("recovery_key_id"),
+            req_str("recovery_fp"),
+        )
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing enrollment_id or distinct login/approval/recovery key IDs and fingerprints",
+                JsonValue::Null,
+            ));
+        };
+        let host_id = req_str("host_id").unwrap_or_else(|| "frankenos-hosted".to_string());
+        let host_challenge =
+            req_str("host_challenge").unwrap_or_else(|| "host-chal-v1".to_string());
+        let measured_image_digest =
+            req_str("measured_image_digest").unwrap_or_else(|| blake3_hex(b"hosted-image-v1"));
+        let manifest = FirstAuthorityManifest {
+            enrollment_id: enrollment_id.clone(),
+            host_id,
+            host_challenge,
+            measured_image_digest,
+            login_key_id: login_key_id.clone(),
+            login_pubkey_fp,
+            approval_key_id: approval_key_id.clone(),
+            approval_pubkey_fp,
+            recovery_key_id: recovery_key_id.clone(),
+            recovery_pubkey_fp,
+        };
+        match self.identity.enroll_first_authority(&manifest) {
+            Ok(anchor) => {
+                self.stale_identity_cache.mark_active(&login_key_id);
+                self.stale_identity_cache.mark_active(&approval_key_id);
+                self.stale_identity_cache.mark_active(&recovery_key_id);
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("enrollment_id", JsonValue::str_val(&enrollment_id)),
+                        (
+                            "auth_epoch",
+                            JsonValue::Int(self.identity.auth_epoch() as i64),
+                        ),
+                        ("witness_anchor", JsonValue::str_val(&anchor)),
+                    ]),
+                ))
+            }
+            Err(err) => {
+                let (code, msg) = Self::map_identity_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_identity_password_login(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let username = args
+            .get("username")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("admin");
+        match self.identity.authenticate_password_remote(username) {
+            Ok(()) => unreachable!("remote password auth is categorically forbidden"),
+            Err(err) => {
+                let (code, msg) = Self::map_identity_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_identity_grant_approval(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(key_id) = args
+            .get("key_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `key_id`",
+                JsonValue::Null,
+            ));
+        };
+        match self.identity.attempt_grant_approval_with_key(key_id) {
+            Ok(()) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("key_id", JsonValue::str_val(key_id)),
+                    ("approval_permitted", JsonValue::Bool(true)),
+                    (
+                        "auth_epoch",
+                        JsonValue::Int(self.identity.auth_epoch() as i64),
+                    ),
+                ]),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_identity_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_identity_delegate(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let (Some(delegator_key_id), Some(new_key_id), Some(agent_principal), Some(pubkey_fp)) = (
+            args.get("delegator_key_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty()),
+            args.get("new_key_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty()),
+            args.get("agent_principal")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty()),
+            args.get("pubkey_fp")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty()),
+        ) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing delegator_key_id, new_key_id, agent_principal, or pubkey_fp",
+                JsonValue::Null,
+            ));
+        };
+        match self.identity.register_delegated_key(
+            delegator_key_id,
+            new_key_id,
+            agent_principal,
+            pubkey_fp,
+        ) {
+            Ok(anchor) => {
+                self.stale_identity_cache.mark_active(new_key_id);
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("key_id", JsonValue::str_val(new_key_id)),
+                        ("agent_principal", JsonValue::str_val(agent_principal)),
+                        (
+                            "auth_epoch",
+                            JsonValue::Int(self.identity.auth_epoch() as i64),
+                        ),
+                        ("witness_anchor", JsonValue::str_val(&anchor)),
+                    ]),
+                ))
+            }
+            Err(err) => {
+                let (code, msg) = Self::map_identity_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_identity_revoke(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(key_id) = args
+            .get("key_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `key_id`",
+                JsonValue::Null,
+            ));
+        };
+        match self.identity.revoke_key(principal, key_id) {
+            Ok(anchor) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("key_id", JsonValue::str_val(key_id)),
+                    ("revoked", JsonValue::Bool(true)),
+                    (
+                        "auth_epoch",
+                        JsonValue::Int(self.identity.auth_epoch() as i64),
+                    ),
+                    (
+                        "stale_atlas_still_active",
+                        JsonValue::Bool(self.stale_identity_cache.appears_active(key_id)),
+                    ),
+                    ("witness_anchor", JsonValue::str_val(&anchor)),
+                ]),
+            )),
+            Err(err) => {
+                let (code, msg) = Self::map_identity_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_identity_auth(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(key_id) = args
+            .get("key_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `key_id`",
+                JsonValue::Null,
+            ));
+        };
+        let transport = match args
+            .get("transport")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("remote")
+        {
+            "remote" => LoginTransport::RemoteNetwork,
+            "local-console" => LoginTransport::LocalConsole,
+            other => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &format!("invalid transport `{other}` (remote|local-console)"),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let presented_epoch = args.get("epoch").and_then(JsonValue::as_u64);
+        match self.identity.authenticate_key(
+            key_id,
+            transport,
+            presented_epoch,
+            &self.stale_identity_cache,
+        ) {
+            Ok(rec) => match self.identity.describe_session_json(&rec.session_id) {
+                Ok(doc) => {
+                    DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, doc))
+                }
+                Err(err) => {
+                    let (code, msg) = Self::map_identity_err(err);
+                    DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        code,
+                        &msg,
+                        JsonValue::Null,
+                    ))
+                }
+            },
+            Err(err) => {
+                let (code, msg) = Self::map_identity_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_identity_bind_agent(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(delegated_key_id) = args
+            .get("delegated_key_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `delegated_key_id`",
+                JsonValue::Null,
+            ));
+        };
+        let manifest_digest = args
+            .get("manifest_digest")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let declared_model = args
+            .get("declared_model")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let model_identity = ModelIdentity {
+            declared_model: declared_model.to_string(),
+            requested_at_broker: args
+                .get("broker_model")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            local_verified_artifact_digest: args
+                .get("local_sha256")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        match self.identity.bind_delegated_session(
+            delegated_key_id,
+            manifest_digest,
+            model_identity,
+        ) {
+            Ok(rec) => match self.identity.describe_session_json(&rec.session_id) {
+                Ok(doc) => {
+                    if let Err(err) = assert_no_untagged_declared_model(&doc) {
+                        let (code, msg) = Self::map_identity_err(err);
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            code,
+                            &msg,
+                            JsonValue::Null,
+                        ));
+                    }
+                    DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, doc))
+                }
+                Err(err) => {
+                    let (code, msg) = Self::map_identity_err(err);
+                    DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        code,
+                        &msg,
+                        JsonValue::Null,
+                    ))
+                }
+            },
+            Err(err) => {
+                let (code, msg) = Self::map_identity_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_anchor_as_of(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(cut_seq) = args.get("cut_seq").and_then(JsonValue::as_u64) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing integer `cut_seq`",
+                JsonValue::Null,
+            ));
+        };
+        let table = args
+            .get("table")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("atlas");
+        match query_as_of(&self.witness, self.retention_floor_seq, cut_seq, table) {
+            Ok(AsOfOutcome::Verified {
+                cut_seq,
+                cut_hash,
+                result_hash,
+                ..
+            }) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("outcome", JsonValue::str_val("Verified")),
+                    ("cut_seq", JsonValue::Int(cut_seq as i64)),
+                    ("head_seq", JsonValue::Int(self.witness.head_seq() as i64)),
+                    ("table", JsonValue::str_val(table)),
+                    ("cut_hash", JsonValue::str_val(&cut_hash)),
+                    ("result_hash", JsonValue::str_val(&result_hash)),
+                ]),
+            )),
+            Ok(AsOfOutcome::Unknown { reason }) => {
+                let (rkind, detail) = match reason {
+                    UnknownReason::HistoryTruncated {
+                        requested_seq,
+                        retention_floor_seq,
+                    } => (
+                        "HistoryTruncated",
+                        format!(
+                            "requested_seq={requested_seq} < retention_floor={retention_floor_seq}"
+                        ),
+                    ),
+                    UnknownReason::UncapturedLiveTable { table } => (
+                        "UncapturedLiveTable",
+                        format!("live table `{table}` uncaptured"),
+                    ),
+                    UnknownReason::FutureCut {
+                        requested_seq,
+                        head_seq,
+                    } => (
+                        "FutureCut",
+                        format!("requested_seq={requested_seq} > head_seq={head_seq}"),
+                    ),
+                };
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("outcome", JsonValue::str_val("Unknown")),
+                        ("reason_kind", JsonValue::str_val(rkind)),
+                        ("detail", JsonValue::str_val(&detail)),
+                        ("head_seq", JsonValue::Int(self.witness.head_seq() as i64)),
+                    ]),
+                ))
+            }
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "ANCHOR_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    fn handle_anchor_capture(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(anchor_id) = args
+            .get("anchor_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `anchor_id`",
+                JsonValue::Null,
+            ));
+        };
+        let cut_seq = args
+            .get("cut_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or_else(|| self.witness.head_seq());
+        let table = args
+            .get("table")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("atlas");
+        match capture_anchor(&self.witness, self.retention_floor_seq, cut_seq, table) {
+            Ok(anchor) => {
+                let reply = JsonValue::obj(vec![
+                    ("anchor_id", JsonValue::str_val(anchor_id)),
+                    ("cut_seq", JsonValue::Int(anchor.cut_seq as i64)),
+                    ("table", JsonValue::str_val(&anchor.table)),
+                    ("cut_hash", JsonValue::str_val(&anchor.cut_hash)),
+                    ("result_hash", JsonValue::str_val(&anchor.result_hash)),
+                    ("anchor_digest", JsonValue::str_val(&anchor.anchor_digest)),
+                ]);
+                self.anchors.insert(anchor_id.to_string(), anchor);
+                DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, reply))
+            }
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "ANCHOR_REFUSED",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    fn handle_anchor_verify(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(anchor_id) = args
+            .get("anchor_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `anchor_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(mut anchor) = self.anchors.get(anchor_id).cloned() else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "ANCHOR_NOT_FOUND",
+                &format!("unknown anchor `{anchor_id}`"),
+                JsonValue::Null,
+            ));
+        };
+        if let Some(bad_hash) = args
+            .get("tamper_cut_hash")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            anchor.cut_hash = bad_hash.to_string();
+            anchor.anchor_digest = blake3_hex(
+                format!(
+                    "FOS-ANCHOR-V1\0{}\0{}\0{}\0{}",
+                    anchor.cut_seq, anchor.cut_hash, anchor.table, anchor.result_hash
+                )
+                .as_bytes(),
+            );
+        }
+        match verify_anchor(&self.witness, self.retention_floor_seq, &anchor) {
+            Ok(AsOfOutcome::Verified {
+                cut_seq,
+                cut_hash,
+                result_hash,
+                ..
+            }) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("anchor_id", JsonValue::str_val(anchor_id)),
+                    ("verified", JsonValue::Bool(true)),
+                    ("cut_seq", JsonValue::Int(cut_seq as i64)),
+                    ("cut_hash", JsonValue::str_val(&cut_hash)),
+                    ("result_hash", JsonValue::str_val(&result_hash)),
+                ]),
+            )),
+            Ok(AsOfOutcome::Unknown { reason }) => DispatchOutcome::Reply(Self::ok_envelope(
+                request_id,
+                posture,
+                surface,
+                JsonValue::obj(vec![
+                    ("anchor_id", JsonValue::str_val(anchor_id)),
+                    ("verified", JsonValue::Bool(false)),
+                    ("outcome", JsonValue::str_val("Unknown")),
+                    ("detail", JsonValue::str_val(format!("{reason:?}"))),
+                ]),
+            )),
+            Err(PlaneError::ChainTampered(msg)) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "CHAIN_TAMPERED",
+                &msg,
+                JsonValue::Null,
+            )),
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "ANCHOR_ERROR",
+                &e.to_string(),
+                JsonValue::Null,
+            )),
+        }
+    }
+
+    fn handle_anchor_export_verify(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let prefix_seq = args
+            .get("prefix_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or_else(|| self.witness.head_seq());
+        let granted_units = args
+            .get("granted_units")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(500);
+        let tamper_bundle = args
+            .get("tamper_bundle")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let exp1 = match export_checkpoint_closure(&self.witness, prefix_seq, granted_units) {
+            Ok(e) => e,
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "EXPORT_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let exp2 = match export_checkpoint_closure(&self.witness, prefix_seq, granted_units) {
+            Ok(e) => e,
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "EXPORT_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let deterministic_bytes = exp1.canonical_bytes == exp2.canonical_bytes;
+        let mut raw = exp1.canonical_bytes.clone();
+        if tamper_bundle {
+            if let Some(pos) = raw.windows(8).position(|w| w == b"\"schema\"") {
+                raw[pos + 1] = b'X';
+            } else if let Some(first) = raw.first_mut() {
+                *first ^= 0xFF;
+            }
+        }
+        let verified = match verify_export_closure(&raw) {
+            Ok(v) => v,
+            Err(PlaneError::ChainTampered(msg)) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "CHAIN_TAMPERED",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "EXPORT_TAMPERED",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let restore_dir = match self.jail.resolve_rel("restore-drill-tmp") {
+            Ok(p) => p,
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "IO_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        if restore_dir.exists() {
+            let _ = fs::remove_dir_all(&restore_dir);
+        }
+        let restore_res = restore_into_fresh_profile(&raw, &restore_dir);
+        let _ = fs::remove_dir_all(&restore_dir);
+        let restored = match restore_res {
+            Ok(r) => r,
+            Err(e) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "RESTORE_ERROR",
+                    &e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let fresh_restore_matches = restored.atlas_digest == verified.atlas_digest
+            && restored.witness.head_seq() == prefix_seq;
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("prefix_seq", JsonValue::Int(prefix_seq as i64)),
+                ("head_hash", JsonValue::str_val(&verified.head_hash)),
+                ("atlas_digest", JsonValue::str_val(&verified.atlas_digest)),
+                (
+                    "closure_digest",
+                    JsonValue::str_val(&verified.closure_digest),
+                ),
+                ("bundle_bytes", JsonValue::Int(raw.len() as i64)),
+                ("deterministic_bytes", JsonValue::Bool(deterministic_bytes)),
+                ("offline_verified", JsonValue::Bool(true)),
+                (
+                    "fresh_restore_matches",
+                    JsonValue::Bool(fresh_restore_matches),
+                ),
+            ]),
+        ))
+    }
+
+    fn map_budget_err(err: BudgetError) -> (&'static str, String) {
+        let code = match &err {
+            BudgetError::InsufficientAvailableBudget { .. } => "INSUFFICIENT_AVAILABLE_BUDGET",
+            BudgetError::InvalidReserveConfiguration => "INVALID_RESERVE_CONFIGURATION",
+            BudgetError::DuplicateChildId(_) => "DUPLICATE_CHILD_ID",
+            BudgetError::DuplicateReservationId(_) => "DUPLICATE_RESERVATION_ID",
+            BudgetError::ReservationNotFound(_) => "RESERVATION_NOT_FOUND",
+            BudgetError::ReservationAlreadySettled(_) => "RESERVATION_ALREADY_SETTLED",
+            BudgetError::UsageExceedsMaxExposure { .. } => "USAGE_EXCEEDS_MAX_EXPOSURE",
+            BudgetError::ConservationViolation(_) => "CONSERVATION_VIOLATION",
+        };
+        (code, err.to_string())
+    }
+
+    fn handle_exposure_status(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+    ) -> DispatchOutcome {
+        let conserved = self.exposure_ledger.verify_conservation().is_ok();
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                (
+                    "total_grant",
+                    JsonValue::Int(self.exposure_ledger.total_grant() as i64),
+                ),
+                (
+                    "cleanup_reserve",
+                    JsonValue::Int(self.exposure_ledger.cleanup_reserve() as i64),
+                ),
+                (
+                    "final_turn_reserve",
+                    JsonValue::Int(self.exposure_ledger.final_turn_reserve() as i64),
+                ),
+                ("spent", JsonValue::Int(self.exposure_ledger.spent() as i64)),
+                (
+                    "carved_total",
+                    JsonValue::Int(self.exposure_ledger.carved_total() as i64),
+                ),
+                (
+                    "unsettled_exposure_total",
+                    JsonValue::Int(self.exposure_ledger.unsettled_exposure_total() as i64),
+                ),
+                (
+                    "available",
+                    JsonValue::Int(self.exposure_ledger.available() as i64),
+                ),
+                ("conserved", JsonValue::Bool(conserved)),
+                (
+                    "live_capture_seq",
+                    JsonValue::Int(self.live_capture_seq as i64),
+                ),
+            ]),
+        ))
+    }
+
+    fn handle_exposure_reserve(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(res_id) = args
+            .get("res_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `res_id`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(max_exposure) = args.get("max_exposure").and_then(JsonValue::as_u64) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing integer `max_exposure`",
+                JsonValue::Null,
+            ));
+        };
+        match self
+            .exposure_ledger
+            .reserve_max_exposure(res_id, max_exposure)
+        {
+            Ok(available) => {
+                self.live_capture_seq = self.live_capture_seq.saturating_add(1);
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("res_id", JsonValue::str_val(res_id)),
+                        ("max_exposure", JsonValue::Int(max_exposure as i64)),
+                        ("available", JsonValue::Int(available as i64)),
+                        (
+                            "unsettled_exposure_total",
+                            JsonValue::Int(self.exposure_ledger.unsettled_exposure_total() as i64),
+                        ),
+                        (
+                            "live_capture_seq",
+                            JsonValue::Int(self.live_capture_seq as i64),
+                        ),
+                    ]),
+                ))
+            }
+            Err(err) => {
+                let (code, msg) = Self::map_budget_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_exposure_cancel(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(res_id) = args
+            .get("res_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `res_id`",
+                JsonValue::Null,
+            ));
+        };
+        match self.exposure_ledger.cancel_reservation(res_id) {
+            Ok(()) => {
+                self.live_capture_seq = self.live_capture_seq.saturating_add(1);
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("res_id", JsonValue::str_val(res_id)),
+                        ("state", JsonValue::str_val("CancelledPendingReconcile")),
+                        (
+                            "available",
+                            JsonValue::Int(self.exposure_ledger.available() as i64),
+                        ),
+                        (
+                            "unsettled_exposure_total",
+                            JsonValue::Int(self.exposure_ledger.unsettled_exposure_total() as i64),
+                        ),
+                        (
+                            "live_capture_seq",
+                            JsonValue::Int(self.live_capture_seq as i64),
+                        ),
+                    ]),
+                ))
+            }
+            Err(err) => {
+                let (code, msg) = Self::map_budget_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_exposure_reconcile(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(res_id) = args
+            .get("res_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `res_id`",
+                JsonValue::Null,
+            ));
+        };
+        let actual_usage = args.get("actual_usage").and_then(JsonValue::as_u64);
+        match self
+            .exposure_ledger
+            .reconcile_exposure(res_id, actual_usage)
+        {
+            Ok((actual_spent, refunded)) => {
+                self.live_capture_seq = self.live_capture_seq.saturating_add(1);
+                let conserved = self.exposure_ledger.verify_conservation().is_ok();
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("res_id", JsonValue::str_val(res_id)),
+                        ("actual_spent", JsonValue::Int(actual_spent as i64)),
+                        ("refunded", JsonValue::Int(refunded as i64)),
+                        ("spent", JsonValue::Int(self.exposure_ledger.spent() as i64)),
+                        (
+                            "available",
+                            JsonValue::Int(self.exposure_ledger.available() as i64),
+                        ),
+                        ("conserved", JsonValue::Bool(conserved)),
+                        (
+                            "live_capture_seq",
+                            JsonValue::Int(self.live_capture_seq as i64),
+                        ),
+                    ]),
+                ))
+            }
+            Err(err) => {
+                let (code, msg) = Self::map_budget_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    fn handle_capsule_assemble(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let clearance = match args
+            .get("clearance")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("public")
+        {
+            "public" => Clearance::Public,
+            "internal" => Clearance::Internal,
+            "secret" => Clearance::Secret,
+            other => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &format!("invalid clearance `{other}` (public|internal|secret)"),
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let expected_seq = args
+            .get("expected_capture_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(self.live_capture_seq);
+        let live = LiveBudgetCapture {
+            capture_seq: self.live_capture_seq,
+            budget_spent: self.exposure_ledger.spent(),
+            budget_available: self.exposure_ledger.available(),
+        };
+        let head = self.witness.head_seq();
+        let specs = vec![
+            CapsuleFieldSpec {
+                key: "witness_head".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: self.witness.head_hash().to_string(),
+                observed_cut: head,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "stale_metric".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: "prior-cut-value".into(),
+                observed_cut: head.saturating_sub(1),
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "missing_zone".into(),
+                required_clearance: Clearance::Public,
+                present: false,
+                value: String::new(),
+                observed_cut: head,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "lost_telemetry".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: "unobserved".into(),
+                observed_cut: head,
+                capture_lost: true,
+            },
+            CapsuleFieldSpec {
+                key: "secret_custody_note".into(),
+                required_clearance: Clearance::Secret,
+                present: true,
+                value: "CAPSULE_SECRET_CANARY_777".into(),
+                observed_cut: head,
+                capture_lost: false,
+            },
+        ];
+        match assemble_situation_capsule(&self.witness, clearance, &live, expected_seq, &specs) {
+            Ok(receipt) => {
+                let verified = verify_capsule_receipt(&receipt);
+                let fields_map: BTreeMap<String, JsonValue> = receipt
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_json()))
+                    .collect();
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("witness_seq", JsonValue::Int(receipt.witness_seq as i64)),
+                        ("witness_hash", JsonValue::str_val(&receipt.witness_hash)),
+                        (
+                            "live_capture_seq",
+                            JsonValue::Int(receipt.live_capture_seq as i64),
+                        ),
+                        (
+                            "live_budget_spent",
+                            JsonValue::Int(receipt.live_budget_spent as i64),
+                        ),
+                        (
+                            "receipt_digest",
+                            JsonValue::str_val(&receipt.receipt_digest),
+                        ),
+                        ("receipt_verified", JsonValue::Bool(verified)),
+                        ("fields", JsonValue::Object(fields_map)),
+                    ]),
+                ))
+            }
+            Err(PlaneError::InvalidInput(msg)) if msg.contains("FreshLiveCaptureRequired") => {
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "FRESH_LIVE_CAPTURE_REQUIRED",
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "CAPSULE_ERROR",
+                &e.to_string(),
                 JsonValue::Null,
             )),
         }
@@ -1067,7 +7265,15 @@ impl HostedState {
         } else {
             req_id
         };
-        self.dispatch_method("fos", &reply_id, &principal, participating, &op_id, &method, &args)
+        self.dispatch_method(
+            "fos",
+            &reply_id,
+            &principal,
+            participating,
+            &op_id,
+            &method,
+            &args,
+        )
     }
 
     fn handle_mcp_frame(&mut self, line: &str) -> DispatchOutcome {
@@ -1092,10 +7298,7 @@ impl HostedState {
             .and_then(JsonValue::as_str)
             .unwrap_or("missing")
             .to_string();
-        let rpc_method = req
-            .get("method")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
+        let rpc_method = req.get("method").and_then(JsonValue::as_str).unwrap_or("");
         let params = req
             .get("params")
             .cloned()
@@ -1115,6 +7318,66 @@ impl HostedState {
             let mut tool_names: Vec<&str> = vec![
                 "session.register",
                 "depot.publish",
+                "oci.import",
+                "oci.list",
+                "service.list",
+                "service.status",
+                "service.token",
+                "service.start",
+                "service.stop",
+                "service.fault",
+                "service.restart",
+                "service.ping",
+                "service.check-auth",
+                "approval.challenge",
+                "approval.vote",
+                "approval.status",
+                "secret.unlock",
+                "secret.add",
+                "secret.list",
+                "secret.issue-ref",
+                "secret.sign",
+                "secret.rotate",
+                "secret.revoke",
+                "secret.export-raw",
+                "plane.doctor",
+                "plane.confinement",
+                "config.get",
+                "config.commit",
+                "config.rollback",
+                "config.trial.start",
+                "config.trial.eval",
+                "config.views",
+                "config.import-view",
+                "audit.record",
+                "audit.checkpoint",
+                "audit.cert.use",
+                "audit.cert.non-use",
+                "crash.list",
+                "crash.view",
+                "crash.seal-core",
+                "crash.harvest",
+                "crash.unlock-vault",
+                "crash.open-harvest",
+                "graph.add-node",
+                "graph.add-edge",
+                "graph.query",
+                "identity.enroll",
+                "identity.password-login",
+                "identity.grant-approval",
+                "identity.delegate",
+                "identity.revoke",
+                "identity.auth",
+                "identity.bind-agent",
+                "anchor.as-of",
+                "anchor.capture",
+                "anchor.verify",
+                "anchor.export-verify",
+                "exposure.status",
+                "exposure.reserve",
+                "exposure.cancel",
+                "exposure.reconcile",
+                "capsule.assemble",
                 "lease.acquire",
                 "mail.send",
                 "atlas.query",
@@ -1124,11 +7387,17 @@ impl HostedState {
             ];
             if self.workspace_root.is_some() {
                 tool_names.extend_from_slice(&[
+                    "oci.materialize",
                     "workspace.situation",
+                    "workspace.atlas",
+                    "workspace.budget.carve",
                     "workspace.lease.acquire",
                     "workspace.lease.release",
+                    "workspace.lease.list",
                     "workspace.edit",
+                    "workspace.edit.status",
                     "workspace.undo",
+                    "workspace.swarm.run",
                     "workspace.fork",
                     "workspace.fork.edit",
                     "workspace.compare",
@@ -1269,9 +7538,8 @@ impl HostedServer {
         let stop = Arc::new(AtomicBool::new(false));
         let handled = Arc::new(AtomicU64::new(0));
 
-        let nerve_listener = UnixListener::bind(&nerve_sock).map_err(|e| {
-            PlaneError::Io(format!("bind {} failed: {e}", nerve_sock.display()))
-        })?;
+        let nerve_listener = UnixListener::bind(&nerve_sock)
+            .map_err(|e| PlaneError::Io(format!("bind {} failed: {e}", nerve_sock.display())))?;
         fs::set_permissions(&nerve_sock, fs::Permissions::from_mode(0o600))
             .map_err(|e| PlaneError::Io(e.to_string()))?;
 
@@ -1332,6 +7600,9 @@ impl HostedServer {
         }
         if let Some(h) = self.mcp_thread.take() {
             let _ = h.join();
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.reap_all_services();
         }
         if self.nerve_sock.exists() {
             fs::remove_file(&self.nerve_sock).map_err(|e| PlaneError::Io(e.to_string()))?;
@@ -1671,5 +7942,300 @@ impl McpUnixClient {
             tool_name,
             arguments,
         )
+    }
+}
+
+/// Execute an isolated multi-agent swarm (2..=12 agents) directly inside an active,
+/// already-initialized hosted workspace: carves bounded per-agent budgets, verifies
+/// real lease contention and monotonic fence-token handoff, writes each agent's leased
+/// file under `swarm/<run_tag>/`, and optionally rolls back all edits to the pre-swarm
+/// Witness sequence.
+fn run_live_workspace_swarm(
+    profile: WorkspaceProfile<'_>,
+    ws_root: &Path,
+    actor: &str,
+    run_tag: &str,
+    agent_count: usize,
+    per_agent: u64,
+    undo_at_end: bool,
+) -> Result<JsonValue, WorkflowError> {
+    let prof_root = profile.root;
+    if !(2..=12).contains(&agent_count) {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            format!("agents must be between 2 and 12 (got {agent_count})"),
+            JsonValue::Null,
+        ));
+    }
+    if per_agent < 4 {
+        return Err(WorkflowError::new(
+            "INVALID_BUDGET_RESERVES",
+            format!("per_agent_budget must be >= 4 (got {per_agent})"),
+            JsonValue::Null,
+        ));
+    }
+    if run_tag.is_empty()
+        || run_tag.len() > 32
+        || !run_tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            format!("invalid swarm run_id `{run_tag}`"),
+            JsonValue::Null,
+        ));
+    }
+
+    let before = workspace_situation(prof_root, ws_root)?;
+    let before_seq = before
+        .get("data")
+        .and_then(|d| d.get("witness_head_seq"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+
+    let mut agents = Vec::with_capacity(agent_count);
+    for idx in 1..=agent_count {
+        let name = format!("{run_tag}-agent-{idx}");
+        workspace_budget_carve(prof_root, ws_root, &name, per_agent, 1, 1)?;
+        agents.push(name);
+    }
+
+    // Real lease contention + monotonic fence-token handoff between agent 1 and agent 2.
+    let shared_path = format!("swarm/{run_tag}/shared.txt");
+    let l1 = workspace_lease_acquire(
+        prof_root,
+        ws_root,
+        &agents[0],
+        &shared_path,
+        "swarm-handoff-1",
+    )?;
+    let fence_1 = l1
+        .get("data")
+        .and_then(|d| d.get("fence_token"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let conflict_verified = matches!(
+        workspace_lease_acquire(prof_root, ws_root, &agents[1], &shared_path, "swarm-contend"),
+        Err(ref e) if e.code == "LEASE_CONFLICT"
+    );
+    if !conflict_verified {
+        return Err(WorkflowError::new(
+            "INVARIANT_VIOLATION",
+            "expected LEASE_CONFLICT when second swarm agent contended active lease",
+            JsonValue::Null,
+        ));
+    }
+    workspace_edit(
+        profile,
+        ws_root,
+        &agents[0],
+        &shared_path,
+        format!("swarm={run_tag} step=1 holder={}\n", agents[0]).as_bytes(),
+        1,
+        None,
+    )?;
+    workspace_lease_release(prof_root, ws_root, &agents[0], &shared_path)?;
+
+    let l2 = workspace_lease_acquire(
+        prof_root,
+        ws_root,
+        &agents[1],
+        &shared_path,
+        "swarm-handoff-2",
+    )?;
+    let fence_2 = l2
+        .get("data")
+        .and_then(|d| d.get("fence_token"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    if fence_2 <= fence_1 {
+        return Err(WorkflowError::new(
+            "INVARIANT_VIOLATION",
+            format!("fence token did not advance monotonically ({fence_1} -> {fence_2})"),
+            JsonValue::Null,
+        ));
+    }
+    workspace_edit(
+        profile,
+        ws_root,
+        &agents[1],
+        &shared_path,
+        format!("swarm={run_tag} step=2 holder={}\n", agents[1]).as_bytes(),
+        1,
+        None,
+    )?;
+    workspace_lease_release(prof_root, ws_root, &agents[1], &shared_path)?;
+
+    // Each agent executes its own isolated leased file edit.
+    let mut files_written: Vec<JsonValue> = vec![JsonValue::str_val(&shared_path)];
+    for (i, agent) in agents.iter().enumerate() {
+        let rel = format!("swarm/{run_tag}/agent-{}.txt", i + 1);
+        workspace_lease_acquire(prof_root, ws_root, agent, &rel, "swarm-worker")?;
+        workspace_edit(
+            profile,
+            ws_root,
+            agent,
+            &rel,
+            format!("swarm={run_tag} agent={agent} status=ok\n").as_bytes(),
+            1,
+            None,
+        )?;
+        workspace_lease_release(prof_root, ws_root, agent, &rel)?;
+        files_written.push(JsonValue::str_val(&rel));
+    }
+
+    let mut undone = false;
+    if undo_at_end {
+        workspace_undo(prof_root, ws_root, actor, None, Some(before_seq), false)?;
+        undone = true;
+    }
+
+    let after = workspace_situation(prof_root, ws_root)?;
+    let after_seq = after
+        .get("data")
+        .and_then(|d| d.get("witness_head_seq"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(before_seq);
+
+    Ok(JsonValue::obj(vec![
+        ("ok", JsonValue::Bool(true)),
+        (
+            "data",
+            JsonValue::obj(vec![
+                ("swarm_run_id", JsonValue::str_val(run_tag)),
+                ("agent_count", JsonValue::Int(agent_count as i64)),
+                ("per_agent_budget", JsonValue::Int(per_agent as i64)),
+                (
+                    "lease_conflict_verified",
+                    JsonValue::Bool(conflict_verified),
+                ),
+                ("fence_token_1", JsonValue::Int(fence_1 as i64)),
+                ("fence_token_2", JsonValue::Int(fence_2 as i64)),
+                ("files_written", JsonValue::Array(files_written)),
+                ("undone", JsonValue::Bool(undone)),
+                ("before_witness_seq", JsonValue::Int(before_seq as i64)),
+                ("witness_head_seq", JsonValue::Int(after_seq as i64)),
+            ]),
+        ),
+    ]))
+}
+
+fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    if hex.len() != 64 {
+        return Err(format!(
+            "sha256 digest must be 64 hex chars (got {})",
+            hex.len()
+        ));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let pair = std::str::from_utf8(&bytes[idx * 2..idx * 2 + 2])
+            .map_err(|_| "non-utf8 sha256 hex".to_string())?;
+        *slot = u8::from_str_radix(pair, 16)
+            .map_err(|_| format!("invalid hex byte `{pair}` in sha256"))?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod supervised_exit_tests {
+    use super::*;
+
+    #[test]
+    fn observe_real_worker_terminations() {
+        let root = std::env::temp_dir().join(format!(
+            "worker-exit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut state = HostedState::open(ProfileJail::open(&root).unwrap()).unwrap();
+        for (index, (field, expected, absent)) in [
+            ("signal", 15, "exit_code"),
+            ("exit_code", 3, "signal"),
+            ("signal", 9, "exit_code"),
+            ("exit_code", 0, "signal"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Only signal the direct child whose handle the supervisor owns.
+            let child = if field == "signal" {
+                Command::new("sleep").arg("30").spawn().unwrap()
+            } else {
+                Command::new("python3")
+                    .args(["-IB", "-c", "import sys; sys.exit(int(sys.argv[1]))"])
+                    .arg(expected.to_string())
+                    .spawn()
+                    .unwrap()
+            };
+            let pid = child.id();
+            let name = format!("worker-{index}");
+            state.services.insert(
+                name.clone(),
+                LiveService {
+                    name: name.clone(),
+                    state: "ready".into(),
+                    region_id: 10 + index as u64,
+                    generation: 2,
+                    restarts: 1,
+                    pid: Some(pid),
+                    svc_sock: None,
+                    active_token: Some(name.clone()),
+                    child: Some(child),
+                },
+            );
+            if field == "signal" {
+                assert!(
+                    Command::new("kill")
+                        .arg(if expected == 15 { "-TERM" } else { "-KILL" })
+                        .arg(pid.to_string())
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            let start = std::time::Instant::now();
+            while state.services[&name].child.is_some() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "{name} not reaped"
+                );
+                state.reap_if_exited(&name);
+                thread::yield_now();
+            }
+            state.reap_if_exited(&name);
+            assert!(state.revoked_service_tokens.contains(&name));
+            let records = state.crashes.local_records();
+            assert_eq!(records.len(), index + 1);
+            let record = records
+                .values()
+                .find(|r| r.component == format!("service.{name}"))
+                .unwrap();
+            let view = CrashRecord::view_to_json(&record.view_for(ClearanceLevel::Operator));
+            assert_eq!(
+                view.get(field).and_then(JsonValue::as_i64),
+                Some(expected),
+                "{name}: {view:?}"
+            );
+            assert!(view.get(absent).is_none());
+            assert!(view.get("boot_slot").is_none());
+            assert!(view.get("symbolized_frames").is_none());
+            assert_eq!(
+                view.get("backtrace_state").and_then(JsonValue::as_str),
+                Some("unavailable")
+            );
+            assert_eq!(
+                view.get("region_id").and_then(JsonValue::as_u64),
+                Some(10 + index as u64)
+            );
+            assert!(view.get("private_payload").is_none());
+        }
     }
 }
