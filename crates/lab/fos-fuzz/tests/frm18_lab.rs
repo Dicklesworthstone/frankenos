@@ -362,6 +362,31 @@ fn fos_xvq_mpsc_inbox_histories_meet_claim_order_fifo_under_lab_schedules() {
         })?;
         let ops = history.take();
         claim_order_fifo(seed, &ops);
+        // The sequential model the inbox meets: a bounded FIFO that a post
+        // enters at its claim, whose pop may report empty. The claim-order
+        // check above bounds when such an empty pop is allowed.
+        let weak = linearizes(&VecDeque::new(), &ops, |queue, call, ret| {
+            match (call, ret) {
+                (InboxCall::Post(ticket), InboxRet::Posted(Ok(_)))
+                    if queue.len() < INBOX_CAPACITY =>
+                {
+                    queue.push_back(ticket);
+                    true
+                }
+                (InboxCall::Post(_), InboxRet::Posted(Err(SyncError::InboxFull))) => {
+                    queue.len() == INBOX_CAPACITY
+                }
+                (InboxCall::Pop, InboxRet::Popped(Some(ticket))) => {
+                    queue.pop_front() == Some(ticket)
+                }
+                (InboxCall::Pop, InboxRet::Popped(None)) => true,
+                _ => false,
+            }
+        });
+        assert!(
+            weak,
+            "seed {seed}: not linearizable to a FIFO with a may-be-empty pop: {ops:?}"
+        );
         let strict = linearizes(&VecDeque::new(), &ops, |queue, call, ret| {
             match (call, ret) {
                 (InboxCall::Post(ticket), InboxRet::Posted(Ok(_)))
@@ -390,7 +415,8 @@ fn fos_xvq_mpsc_inbox_histories_meet_claim_order_fifo_under_lab_schedules() {
     );
     eprintln!(
         "fos-xvq MpscInbox: {SEEDS} seeds, {explored} distinct schedules, \
-         claim-order FIFO in all, strict FIFO missed in {strict_misses}"
+         claim-order FIFO and may-be-empty FIFO linearizable in all, \
+         strict FIFO missed in {strict_misses}"
     );
 }
 
