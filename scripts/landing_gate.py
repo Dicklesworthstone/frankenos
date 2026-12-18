@@ -404,6 +404,8 @@ ISOLATED = {
                 "fos_7t7q_close_reserve_precedes_publication_and_children_count_until_closed",
                 "fos_u2qg_terms_stay_separate_and_each_ticket_settles_once",
                 "fos_5f7m_leaks_are_reported_and_a_closed_region_stays_closed",
+                "fos_we21_closing_refuses_new_guests_and_keeps_each_way_out",
+                "fos_r8g6_first_settlement_wins_and_an_exit_leak_names_its_custodian",
             ],
             "nuc14": [
                 "fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit",
@@ -562,6 +564,7 @@ ISOLATED = {
                 "nuc01_nuc02_objects_v1_differential_campaign_matches_reference_and_passes_lab04",
                 "fos_93u_minimizer_returns_a_one_minimal_failing_input",
                 "fos_8s40_close_with_held_guest_agrees_with_reference_at_both_granules",
+                "fos_we21_guest_transitions_agree_with_reference_and_forged_zeros_are_caught",
             ],
             "refine_e2e": ["refine_e2e_harness_passes_controls"],
         },
