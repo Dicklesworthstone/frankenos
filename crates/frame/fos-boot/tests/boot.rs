@@ -136,6 +136,24 @@ fn only_successful_exit_can_supply_frames() {
     let mut pool = free_frames(&map, 48, BootRam::X86, &[end..end + 1, end + 2..end + 3]).unwrap();
     assert_eq!(pool.census_twice(), Ok(1));
     assert_eq!(pool.allocate().unwrap().address(), 1 << 20);
+
+    // OQ-60 memory map summary accurately counts usable vs attr-flagged conventional RAM and RSDP type.
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(&row(0, 257, 8));
+    mixed.extend_from_slice(&row(2 << 20, 64, 0x400f)); // EfiConventionalMemory with EFI_MEMORY_XP
+    let mut acpi_row = row(0x9_0000, 4, 8);
+    acpi_row[0..4].copy_from_slice(&9u32.to_le_bytes()); // EfiACPIReclaimMemory
+    mixed.extend_from_slice(&acpi_row);
+    let summary = fos_boot::memory_map::summarize_map(&mixed, 48, 0x9_0020).unwrap();
+    assert_eq!(summary.descs, 3);
+    assert_eq!(summary.stride, 48);
+    assert_eq!(summary.conv, 2);
+    assert_eq!(summary.usable, 1);
+    assert_eq!(summary.conv_attr_or, 0x400f);
+    assert_eq!(summary.low_usable_pages, 1);
+    assert_eq!(summary.max_conv_end, (2 << 20) + 64 * 4096);
+    assert_eq!(summary.rsdp_type, Some(9));
+    assert!(fos_boot::memory_map::summarize_map(&mixed[..47], 48, 0).is_none());
 }
 
 /// What a loan recorded of the boot volume: first block, blocks, first block's bytes.

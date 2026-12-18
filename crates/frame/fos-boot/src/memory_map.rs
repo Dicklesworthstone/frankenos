@@ -107,3 +107,62 @@ pub fn free_frames(
     });
     BootFrames::from_ranges(base, usable)
 }
+
+/// Pre-`ExitBootServices` UEFI memory-map summary for OQ-60 bare-metal readiness probes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemMapSummary {
+    pub descs: usize,
+    pub stride: usize,
+    pub conv: usize,
+    pub usable: usize,
+    pub conv_attr_or: u64,
+    pub low_usable_pages: u64,
+    pub max_conv_end: u64,
+    pub rsdp_type: Option<u32>,
+}
+
+/// Summarize a live UEFI memory map for OQ-60 diagnostics without mutating admission rules.
+#[inline(never)]
+pub fn summarize_map(map: &[u8], stride: usize, rsdp: u64) -> Option<MemMapSummary> {
+    if stride < 40
+        || !stride.is_multiple_of(8)
+        || map.is_empty()
+        || !map.len().is_multiple_of(stride)
+    {
+        return None;
+    }
+    const X86_FLOOR: u64 = 1 << 20;
+    const X86_WINDOW_END: u64 = 512 << 20;
+    let mut out = MemMapSummary {
+        descs: map.len() / stride,
+        stride,
+        ..MemMapSummary::default()
+    };
+    for row in map.chunks_exact(stride) {
+        let kind = u32::from_le_bytes(row.get(..4)?.try_into().ok()?);
+        let start = u64::from_le_bytes(row.get(8..16)?.try_into().ok()?);
+        let pages = u64::from_le_bytes(row.get(24..32)?.try_into().ok()?);
+        let attr = u64::from_le_bytes(row.get(32..40)?.try_into().ok()?);
+        let end = pages
+            .checked_mul(PAGE)
+            .and_then(|bytes| start.checked_add(bytes))
+            .unwrap_or(u64::MAX);
+        if rsdp != 0 && start <= rsdp && rsdp < end {
+            out.rsdp_type = Some(kind);
+        }
+        if kind == 7 {
+            out.conv = out.conv.saturating_add(1);
+            out.conv_attr_or |= attr;
+            out.max_conv_end = out.max_conv_end.max(end);
+            if pages > 0 && start.is_multiple_of(PAGE) && attr & 8 != 0 && attr & !0xf == 0 {
+                out.usable = out.usable.saturating_add(1);
+                let lo = start.max(X86_FLOOR);
+                let hi = end.min(X86_WINDOW_END);
+                if hi > lo {
+                    out.low_usable_pages = out.low_usable_pages.saturating_add((hi - lo) / PAGE);
+                }
+            }
+        }
+    }
+    Some(out)
+}

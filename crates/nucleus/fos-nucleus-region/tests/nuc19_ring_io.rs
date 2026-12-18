@@ -20,8 +20,8 @@ use fos_nucleus_region::virtio_pci::{Bar, NO_VECTOR, PciError, Regs, Width, pars
 use fos_nucleus_region::virtio_ring_io::{
     AVAIL_F_NO_INTERRUPT, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, Reaped, RingIoError,
     RingMemory, SECTOR, VirtioBlkBackend, exchange_frame, harvest_entropy, init_rings,
-    init_rings_with, net_mac, publish, read_sector, read_sectors, read_sectors_by_interrupt, reap,
-    write_console, write_sectors,
+    init_rings_with, net_mac, publish, read_console, read_sector, read_sectors,
+    read_sectors_by_interrupt, reap, write_console, write_sectors,
 };
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1,
@@ -80,6 +80,8 @@ struct Device {
     disk: Option<Vec<u8>>,
     /// A virtio console: bytes the device read from transmit buffers.
     console: Option<Vec<u8>>,
+    /// A virtio console receive stream: bytes the host pushes to receiveq (queue 0).
+    console_rx: Option<Vec<u8>>,
     /// The sector of each read or write request served, in order.
     asked: Vec<u64>,
     /// Each block request's type and sector, in order.
@@ -116,6 +118,7 @@ impl Machine {
                 last_id: None,
                 disk: None,
                 console: None,
+                console_rx: None,
                 asked: Vec::new(),
                 ops: Vec::new(),
                 cache: BTreeMap::new(),
@@ -190,12 +193,19 @@ impl Machine {
                     out.extend(self.mem.range(addr..addr + u64::from(len)).map(|(_, b)| *b));
                 }
                 if write && self.dev.disk.is_none() {
-                    let n = len.min(self.dev.want - written);
-                    let fill: Vec<u8> = (0..n)
-                        .map(|i| (head as u32 * 7 + written + i) as u8)
-                        .collect();
-                    self.put(addr, &fill);
-                    written += n;
+                    if let Some(rx) = self.dev.console_rx.as_mut() {
+                        let n = (len as usize).min(rx.len());
+                        let chunk: Vec<u8> = rx.drain(..n).collect();
+                        self.put(addr, &chunk);
+                        written += n as u32;
+                    } else {
+                        let n = len.min(self.dev.want - written);
+                        let fill: Vec<u8> = (0..n)
+                            .map(|i| (head as u32 * 7 + written + i) as u8)
+                            .collect();
+                        self.put(addr, &fill);
+                        written += n;
+                    }
                 }
                 if flags & 1 == 0 {
                     break;
@@ -1474,8 +1484,18 @@ fn console(fault: Fault, queues: u32) -> Machine {
     let mut m = Machine::new(false, fault);
     m.dev.console = Some(Vec::new());
     m.bus.queues = queues;
+    // Offer F_MULTIPORT (bit 1) and F_EMERG_WRITE (bit 2) like QEMU virtio-serial-pci.
+    m.bus.extra = (1 << 1) | (1 << 2);
     // The probe's buffer frame is read by the device here.
     m.dma.push((DATA, 4096, false));
+    m
+}
+
+fn console_rx(fault: Fault, queues: u32, rx_bytes: &[u8]) -> Machine {
+    let mut m = Machine::new(false, fault);
+    m.dev.console_rx = Some(rx_bytes.to_vec());
+    m.bus.queues = queues;
+    m.bus.extra = (1 << 1) | (1 << 2);
     m
 }
 
@@ -1484,6 +1504,15 @@ fn write(machine: Machine, device: u16, bytes: &[u8]) -> (Result<(), ProbeError>
     let hw = Rc::new(RefCell::new(machine));
     let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
     let got = write_console(&layout, &mut regs, &mut mem, FRAMES, bytes, 4);
+    drop((regs, mem));
+    (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
+}
+
+fn read_con(machine: Machine, device: u16, out: &mut [u8]) -> (Result<usize, ProbeError>, Machine) {
+    let layout = parse(&rng_config(device, true), &rng_bars()).unwrap();
+    let hw = Rc::new(RefCell::new(machine));
+    let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
+    let got = read_console(&layout, &mut regs, &mut mem, FRAMES, out, 4);
     drop((regs, mem));
     (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
 }
@@ -1499,6 +1528,11 @@ fn nuc19_console_probe_writes_port0() {
             "{device:#x}"
         );
         assert_eq!(
+            m.bus.driver_features & ((1 << 1) | (1 << 2)),
+            0,
+            "{device:#x}: single-port mode must mask F_MULTIPORT and F_EMERG_WRITE"
+        );
+        assert_eq!(
             m.dev.chains,
             vec![vec![(DATA, 11, 0, 0)]],
             "{device:#x}: one readable buffer"
@@ -1511,6 +1545,65 @@ fn nuc19_console_probe_writes_port0() {
         );
         assert_eq!(b.unexpected, Vec::<String>::new(), "{device:#x}");
         assert_eq!(m.dev.violations, Vec::<String>::new());
+    }
+    // Bidirectional RX on port 0 receiveq (queue 0) for both modern and transitional IDs.
+    for device in [0x1043, 0x1003] {
+        let mut out = [0xAAu8; 32];
+        let (got, m) = read_con(console_rx(Fault::None, 2, b"uname\n"), device, &mut out);
+        assert_eq!(got, Ok(6), "{device:#x}");
+        assert_eq!(&out[..6], b"uname\n", "{device:#x}");
+        assert!(out[6..].iter().all(|&b| b == 0xAA), "{device:#x}");
+        assert_eq!(
+            m.bus.driver_features & ((1 << 1) | (1 << 2)),
+            0,
+            "{device:#x}: single-port RX masks F_MULTIPORT and F_EMERG_WRITE"
+        );
+        assert_eq!(
+            m.dev.chains,
+            vec![vec![(DATA, 32, 2, 0)]],
+            "{device:#x}: one device-writable receive buffer"
+        );
+        assert_eq!(
+            (m.bus.selected, m.bus.notifies, m.bus.resets, m.bus.status),
+            (0, 1, 2, 0),
+            "{device:#x}: receive queue 0, then reset"
+        );
+        assert_eq!(m.bus.unexpected, Vec::<String>::new(), "{device:#x}");
+        assert_eq!(m.dev.violations, Vec::<String>::new(), "{device:#x}");
+    }
+    // RX timeout (no bytes delivered within polls) resets the device cleanly.
+    let mut idle_m = console_rx(Fault::None, 2, b"");
+    idle_m.dev.hold = true;
+    let mut out = [0xBBu8; 16];
+    let (got, m) = read_con(idle_m, 0x1043, &mut out);
+    assert_eq!(got, Err(ProbeError::Timeout));
+    assert_eq!(m.bus.status, 0);
+    assert!(out.iter().all(|&b| b == 0xBB));
+    // RX overlong claim is refused and resets the device.
+    let mut out = [0xCCu8; 16];
+    let (got, m) = read_con(console_rx(Fault::Overlong, 2, b"hi"), 0x1043, &mut out);
+    assert_eq!(
+        got,
+        Err(ProbeError::Ring(RingIoError::Guard(
+            GuardError::UsedOverlong
+        )))
+    );
+    assert_eq!(m.bus.status, 0);
+    assert!(out.iter().all(|&b| b == 0xCC));
+    // RX refusals before start touch no register.
+    for (device, len, want) in [
+        (0x1043, 0, ProbeError::Request(0)),
+        (0x1043, 4097, ProbeError::Request(4097)),
+        (
+            0x1044,
+            8,
+            ProbeError::WrongDevice(VirtioDeviceClass::Entropy),
+        ),
+    ] {
+        let mut buf = vec![0xDDu8; len];
+        let (got, m) = read_con(console_rx(Fault::None, 2, b"x"), device, &mut buf);
+        assert_eq!(got, Err(want));
+        assert_eq!(m.bus.resets, 0, "{want:?}");
     }
     // A device that claims to have written into a transmit buffer is refused,
     // and a function without a transmit queue fails start.

@@ -187,7 +187,7 @@ mod uefi_entry {
 
     #[repr(C)]
     #[allow(dead_code)]
-    struct EfiRuntimeServices {
+    pub(super) struct EfiRuntimeServices {
         hdr: EfiTableHeader,
         get_time: *const c_void,
         set_time: *const c_void,
@@ -497,7 +497,7 @@ mod uefi_entry {
     ];
     const EFI_VAR_NV_BS_RT: u32 = 0x0000_0007;
 
-    fn write_oq60_nvram(rs: &EfiRuntimeServices, payload: &[u8]) {
+    pub(super) fn write_oq60_nvram(rs: &EfiRuntimeServices, payload: &[u8]) {
         let _ = (rs.set_variable)(
             FOS_OQ60_VAR_NAME.as_ptr(),
             &FOS_OQ60_VENDOR_GUID,
@@ -517,7 +517,7 @@ mod uefi_entry {
     /// stack with.
     #[inline(never)]
     fn firmware_probe(st: &EfiSystemTable, rs: &EfiRuntimeServices, lines: &mut ProbeLines) -> ! {
-        let mut nvram_buf = [0u8; 512];
+        let mut nvram_buf = [0u8; 2048];
         let mut nvram_len = 0usize;
         lines(&mut |s: &str| {
             con_out_write_ascii(st, s);
@@ -667,7 +667,7 @@ mod uefi_entry {
 
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
-    fn x86_ecam(bs: &EfiBootServices, rsdp: u64, attempt: &str) -> Option<X86Tables> {
+    fn x86_ecam(bs: &EfiBootServices, rsdp: u64, attempt: &str, probe: bool) -> Option<X86Tables> {
         use fos_frame_aarch64::discovery::DiscoverySource;
         use fos_frame_x86_64::acpi;
         if rsdp == 0 {
@@ -682,7 +682,7 @@ mod uefi_entry {
         with_map_buffer(|buf| {
             let (map, stride, _) = memory_map(bs, buf)?;
             let read = |addr, len| firmware_table(map, stride, addr, len, DiscoverySource::Acpi);
-            let (ecam, windows) = fos_frame_pci::discover_mcfg(rsdp, read).ok()?;
+            let (ecam, windows) = super::gop_uefi::mcfg_or_probe(rsdp, read, probe)?;
             let (lines, msi) = x86_platform(rsdp, read, attempt);
             let (topology, smp) = x86_topology(rsdp, read, attempt);
             Some((ecam, windows, lines, msi, topology, smp))
@@ -1033,7 +1033,7 @@ mod uefi_entry {
         let acpi_rsdp = firmware_tables.0;
         #[cfg(target_arch = "x86_64")]
         let Some((ecam, ecam_windows, acpi_lines, msi, topology_lines, smp)) =
-            x86_ecam(bs, acpi_rsdp, boot_cfg.attempt())
+            x86_ecam(bs, acpi_rsdp, boot_cfg.attempt(), boot_cfg.probe_firmware)
         else {
             emit_early_loader_marker(boot_cfg.attempt(), false, "reason=invalid_firmware_tables");
             (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
@@ -1069,9 +1069,9 @@ mod uefi_entry {
         // Optional OQ-60 firmware presentation probe (`probe_firmware=1`).
         if boot_cfg.probe_firmware {
             firmware_probe(st, rs, &mut |record_line: &mut dyn FnMut(&str)| {
-                use core::fmt::Write as _;
                 #[cfg(target_arch = "aarch64")]
                 {
+                    use core::fmt::Write as _;
                     let ids = fos_frame_aarch64::hw::probe_arm_ids();
                     let feats = fos_frame_aarch64::features::ArmFeatures::from_raw(ids);
                     let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
@@ -1134,13 +1134,13 @@ mod uefi_entry {
                 #[cfg(target_arch = "x86_64")]
                 super::gop_uefi::record_x86_oq60(
                     boot_cfg.attempt(),
-                    text_start,
-                    text_end,
-                    acpi_rsdp,
-                    firmware_seed.is_some(),
-                    ecam_windows,
-                    ecam[0].map_or(0, |e| e.base),
-                    gop_fb,
+                    (text_start, text_end, acpi_rsdp, firmware_seed.is_some()),
+                    (ecam_windows, ecam[0].map_or(0, |e| e.base), gop_fb),
+                    with_map_buffer(|b| {
+                        let (m, s, _) = memory_map(bs, b)?;
+                        fos_boot::memory_map::summarize_map(m, s, acpi_rsdp)
+                    }),
+                    (acpi_lines.as_ref(), topology_lines.as_ref()),
                     record_line,
                 );
             });
@@ -1150,14 +1150,15 @@ mod uefi_entry {
         let frames = match exit_to_frames(image_handle, bs, rs, loaded_image) {
             Ok(frames) => frames,
             Err(reason) => {
+                #[cfg(target_arch = "x86_64")]
+                super::gop_uefi::on_loader_fail(boot_cfg.attempt(), reason, gop_fb, rs);
                 emit_early_loader_marker(boot_cfg.attempt(), false, reason);
                 (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
             }
         };
         #[cfg(target_arch = "x86_64")]
-        if let Some(fb) = gop_fb {
-            fos_frame_x86_64::hw::fb_attach_pre_cr3(fb);
-        }
+        super::gop_uefi::attach_gop(gop_fb);
+
         // 5. Emit `FOS_BOOT:loader ... ok` on raw early console and hand off to Frame!
         // Injected faults are compile-time feature-gated; no config file can enable them.
         if cfg!(feature = "lab-stall") {
@@ -1240,7 +1241,6 @@ mod uefi_entry {
                     text_end,
                     loader_scratch: &scratch,
                     disable_hw_rng: boot_cfg.disable_hw_rng,
-                    framebuffer: gop_fb,
                 },
                 super::heap_range(),
                 &mut |p, r, m, u, l, w, images, disk, nic, console| {
@@ -2348,18 +2348,36 @@ mod gop_uefi {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mcfg_or_probe<'a>(
+        rsdp: u64,
+        read: impl Fn(u64, usize) -> Option<&'a [u8]>,
+        probe: bool,
+    ) -> Option<(
+        [Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM],
+        usize,
+    )> {
+        match fos_frame_pci::discover_mcfg(rsdp, read) {
+            Ok(found) => Some(found),
+            Err(_) if probe => Some(([None; fos_frame_pci::MAX_ECAM], 0)),
+            Err(_) => None,
+        }
+    }
+
+    #[inline(never)]
     pub(super) fn record_x86_oq60(
         attempt: &str,
-        text_start: u64,
-        text_end: u64,
-        acpi_rsdp: u64,
-        efi_rng: bool,
-        ecam_windows: usize,
-        ecam_base: u64,
-        gop_fb: Option<FramebufferInfo>,
+        core_info: (u64, u64, u64, bool),
+        hw_info: (usize, u64, Option<FramebufferInfo>),
+        mem_summary: Option<Option<fos_boot::memory_map::MemMapSummary>>,
+        tables: (
+            Option<&[fos_frame_x86_64::markers::MarkerBuf; 3]>,
+            Option<&[fos_frame_x86_64::markers::MarkerBuf; 2]>,
+        ),
         record_line: &mut dyn FnMut(&str),
     ) {
+        let (text_start, text_end, acpi_rsdp, efi_rng) = core_info;
+        let (ecam_windows, ecam_base, gop_fb) = hw_info;
+        let (acpi_lines, topology_lines) = tables;
         let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
         let _ = writeln!(
             line,
@@ -2373,9 +2391,75 @@ mod gop_uefi {
             ecam_base,
         );
         record_line(line.as_str());
-        let mut gop_line = fos_frame_x86_64::markers::MarkerBuf::new();
-        if format_gop_oq60(gop_fb, &mut gop_line).is_ok() {
-            record_line(gop_line.as_str());
+
+        let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
+        if format_gop_oq60(gop_fb, &mut line).is_ok() {
+            record_line(line.as_str());
+        }
+
+        let (features, phys_bits) = fos_frame_x86_64::hw::probe_cpuid_and_phys_bits();
+        let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
+        if fos_frame_x86_64::fb::format_cpu_oq60(features, phys_bits, &mut line).is_ok() {
+            record_line(line.as_str());
+        }
+
+        let text_below_3g = u8::from(text_end <= (3u64 << 30));
+        let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
+        match mem_summary.flatten() {
+            Some(m) => {
+                let rsdp_t = m.rsdp_type.map_or(-1i64, i64::from);
+                let _ = writeln!(
+                    line,
+                    "FOS_OQ60:mem present=1 descs={} stride={} conv={} usable={} conv_attr=0x{:x} low_pages={} max_conv_end=0x{:x} text_below_3g={} rsdp_type={}",
+                    m.descs,
+                    m.stride,
+                    m.conv,
+                    m.usable,
+                    m.conv_attr_or,
+                    m.low_usable_pages,
+                    m.max_conv_end,
+                    text_below_3g,
+                    rsdp_t,
+                );
+            }
+            None => {
+                let _ = writeln!(line, "FOS_OQ60:mem present=0 text_below_3g={text_below_3g}");
+            }
+        }
+        record_line(line.as_str());
+
+        if let Some(lines) = acpi_lines {
+            for entry in lines {
+                record_line(entry.as_str());
+            }
+        }
+        if let Some(lines) = topology_lines {
+            for entry in lines {
+                record_line(entry.as_str());
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn attach_gop(gop_fb: Option<FramebufferInfo>) {
+        if let Some(fb) = gop_fb {
+            fos_frame_x86_64::hw::fb_attach_pre_cr3(fb);
+        }
+    }
+
+    /// Attach GOP (if available) and persist a loader failure line into `FosOq60` NVRAM via UEFI
+    /// Runtime Services before shutdown so serial-less laptops never lose an `exit_to_frames` reason.
+    #[inline(never)]
+    pub(super) fn on_loader_fail(
+        attempt: &str,
+        reason: &str,
+        gop_fb: Option<FramebufferInfo>,
+        rs: &super::uefi_entry::EfiRuntimeServices,
+    ) {
+        attach_gop(gop_fb);
+        if let Ok(line) = fos_frame_x86_64::markers::format_marker("loader", attempt, reason, false)
+        {
+            super::uefi_entry::write_oq60_nvram(rs, line.as_bytes());
         }
     }
 }

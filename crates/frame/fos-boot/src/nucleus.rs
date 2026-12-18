@@ -1707,6 +1707,8 @@ pub fn http_fetch_on_nic(
 
 /// Polls the console line may take before the write is refused.
 pub const CONSOLE_POLLS: u32 = 50_000_000;
+/// Polls of the receive used ring before a console read returns clean EOF (0 bytes).
+pub const CONSOLE_RX_POLLS: u32 = 20_000_000;
 /// Room for the longest console line: the fixed text, an architecture name
 /// and a 64-byte attempt.
 pub const CONSOLE_LINE: usize = 128;
@@ -1799,6 +1801,49 @@ fn print_console(console: &mut dyn Console, line: &[u8], polls: u32) -> Result<(
         return Err("console_refused");
     }
     wrote.map_err(probe_reason)
+}
+
+#[inline(never)]
+fn read_console_dev(
+    console: &mut dyn Console,
+    out: &mut [u8],
+    polls: u32,
+) -> Result<usize, &'static str> {
+    let Some((layout, reached)) = claimed_layout(console.claim()) else {
+        return Err("console_layout");
+    };
+    if !reached {
+        return Err("console_unmapped");
+    }
+    let [desc, avail, used, buffer] = console.pages();
+    let frames = ProbeFrames {
+        desc,
+        avail,
+        used,
+        buffer,
+    };
+    if console.bus_master(true).is_err() {
+        return Err("console_bus_master");
+    }
+    let port = Borrowed::new(&mut *console);
+    let (mut regs, mut mem) = (&port, &port);
+    let got = virtio_ring_io::read_console(&layout, &mut regs, &mut mem, frames, out, polls);
+    let refused = port.refused.get();
+    let stopped = console.bus_master(false);
+    if got == Err(ProbeError::FramesPoisoned) || stopped.is_err() {
+        console.poison();
+    }
+    if stopped.is_err() {
+        return Err("console_bus_master");
+    }
+    if refused {
+        return Err("console_refused");
+    }
+    match got {
+        Ok(n) => Ok(n),
+        Err(ProbeError::Timeout) => Ok(0),
+        Err(e) => Err(probe_reason(e)),
+    }
 }
 
 /// What one disk loan gives the boot path: sector 0, the boot volume, and
@@ -4659,6 +4704,7 @@ pub trait LoadedIo {
     fn slot_commit(&mut self) -> Result<TrialCommitResult, &'static str>;
     fn has_console(&self) -> bool;
     fn console_write(&mut self, bytes: &[u8]) -> Result<usize, &'static str>;
+    fn console_read(&mut self, out: &mut [u8]) -> Result<usize, &'static str>;
     fn net_info(&self) -> Option<([u8; 4], [u8; 4])>;
     fn net_tcp(&mut self, port: u16, payload: &[u8], out: &mut [u8]) -> Result<usize, &'static str>;
     fn net_http(
@@ -4709,6 +4755,10 @@ impl LoadedIo for NoLoadedIo {
     }
 
     fn console_write(&mut self, _bytes: &[u8]) -> Result<usize, &'static str> {
+        Err("no_dev")
+    }
+
+    fn console_read(&mut self, _out: &mut [u8]) -> Result<usize, &'static str> {
         Err("no_dev")
     }
 
@@ -4883,6 +4933,17 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         }
         print_console(console, bytes, CONSOLE_POLLS)?;
         Ok(bytes.len())
+    }
+
+    #[inline(never)]
+    fn console_read(&mut self, out: &mut [u8]) -> Result<usize, &'static str> {
+        let Some(console) = self.console.as_deref_mut() else {
+            return Err("no_dev");
+        };
+        if out.is_empty() || out.len() > CONSOLE_LINE {
+            return Err("bad_arg");
+        }
+        read_console_dev(console, out, CONSOLE_RX_POLLS)
     }
 
     fn net_info(&self) -> Option<([u8; 4], [u8; 4])> {
@@ -5276,10 +5337,11 @@ impl LoadedDefect {
 
 /// `argv[0]` of the loaded program. It has no environment.
 pub const LOADED_NAME: &str = "init";
-/// The calls each loaded instance is funded for (enough for full ABI query,
-/// capability handle, nested region, NUC.07 channel IPC, and capability-scoped
-/// console/network/storage/slot service exercises alongside yields and exit).
-pub const LOADED_CALL_COUNT: u64 = 128;
+/// The calls each loaded instance is funded for (enough for interactive shell
+/// sessions, full ABI query, capability handle, nested region, NUC.07 channel IPC,
+/// and capability-scoped console/network/storage/slot service exercises alongside
+/// yields and exit).
+pub const LOADED_CALL_COUNT: u64 = 512;
 /// Capability bitmap returned in `RDX`/`X1` by `abi_query(0)`.
 pub const LOADED_ABI_CAPS: u64 = (1 << ABI_QUERY_ID)
     | (1 << HANDLE_CLOSE_ID)
@@ -5345,6 +5407,19 @@ pub fn compose_loaded_with_personality(
     linux_personality: bool,
     budget: &mut AllocBudget,
 ) -> Result<(LoadedImage, Vec<u8>), &'static str> {
+    let (image, bytes, _, _) =
+        compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
+    Ok((image, bytes))
+}
+
+#[inline(never)]
+fn compose_loaded_inner(
+    elf: &[u8],
+    isa: TargetIsa,
+    window: LoadedWindow,
+    linux_personality: bool,
+    budget: &mut AllocBudget,
+) -> Result<(LoadedImage, Vec<u8>, u64, u8), &'static str> {
     const SPAN: &str = "reason=loaded_span";
     const MEMORY: &str = "reason=loaded_memory";
     let mut ledger = LoaderResourceLedger::default();
@@ -5399,6 +5474,21 @@ pub fn compose_loaded_with_personality(
             *pages.get_mut(index).ok_or(SPAN)? = Some(LoadedPage { base, access });
         }
     }
+    let pool_start_idx = pages.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+    let (mmap_base, mmap_pages) = if linux_personality && pool_start_idx < LOADED_PAGES {
+        for (idx, slot) in pages.iter_mut().enumerate().skip(pool_start_idx) {
+            *slot = Some(LoadedPage {
+                base: window.base + (idx * PAGE) as u64,
+                access: PageAccess::ReadWrite,
+            });
+        }
+        (
+            window.base + (pool_start_idx * PAGE) as u64,
+            (LOADED_PAGES - pool_start_idx) as u8,
+        )
+    } else {
+        (0, 0)
+    };
     let stack = image_end;
     let initial = elf_loader::build_initial_stack(
         &staged,
@@ -5440,7 +5530,7 @@ pub fn compose_loaded_with_personality(
     window
         .accepts(&image, bytes.as_slice())
         .map_err(|_| "reason=loaded_layout")?;
-    Ok((image, bytes))
+    Ok((image, bytes, mmap_base, mmap_pages))
 }
 
 /// What the loaded program did, for the accounting after its region closed.
@@ -5471,13 +5561,15 @@ fn run_loaded<I: LoadedIo>(
         mut services,
     } = program;
     let killed = if restart {
-        let composed =
-            compose_loaded_with_personality(elf, isa, window, linux_personality, budget)?;
+        let (image, bytes, mmap_base, mmap_pages) =
+            compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
         let inst = if linux_personality {
             run_linux_instance(
                 sched,
                 enter,
-                composed,
+                (image, bytes),
+                mmap_base,
+                mmap_pages,
                 isa,
                 KILLED_THREAD,
                 None,
@@ -5488,7 +5580,7 @@ fn run_loaded<I: LoadedIo>(
             run_instance(
                 sched,
                 enter,
-                composed,
+                (image, bytes),
                 KILLED_THREAD,
                 None,
                 services.as_deref_mut(),
@@ -5499,7 +5591,8 @@ fn run_loaded<I: LoadedIo>(
     } else {
         None
     };
-    let composed = compose_loaded_with_personality(elf, isa, window, linux_personality, budget)?;
+    let (image, bytes, mmap_base, mmap_pages) =
+        compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
     let dead = killed.map(|instance| DeadInstance {
         handles: instance.handles,
         extra_handles: instance.extra_handles,
@@ -5508,7 +5601,9 @@ fn run_loaded<I: LoadedIo>(
         run_linux_instance(
             sched,
             enter,
-            composed,
+            (image, bytes),
+            mmap_base,
+            mmap_pages,
             isa,
             LOADED_THREAD,
             dead,
@@ -5519,7 +5614,7 @@ fn run_loaded<I: LoadedIo>(
         run_instance(
             sched,
             enter,
-            composed,
+            (image, bytes),
             LOADED_THREAD,
             dead,
             services,
@@ -6392,6 +6487,30 @@ fn handle_service_send<I: LoadedIo>(
                         reply.push_bytes(b"ERR:IO:");
                         reply.push_bytes(r.as_bytes());
                     }
+                }
+            } else if let Some(len_bytes) = body.strip_prefix(b"CON:READ:") {
+                if let Some(req_len) =
+                    parse_u64_ascii(len_bytes).and_then(|v| usize::try_from(v).ok())
+                    && (1..=CONSOLE_LINE).contains(&req_len)
+                {
+                    if let Some(mut scratch) = alloc_zeroed_buf(req_len, budget) {
+                        match services.console_read(scratch.as_mut_slice()) {
+                            Ok(n) => {
+                                reply.push_bytes(b"OK:");
+                                reply.push_bytes(&scratch[..n.min(req_len)]);
+                            }
+                            Err("bad_arg") => reply.push_bytes(b"ERR:BAD_ARG"),
+                            Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
+                            Err(r) => {
+                                reply.push_bytes(b"ERR:IO:");
+                                reply.push_bytes(r.as_bytes());
+                            }
+                        }
+                    } else {
+                        reply.push_bytes(b"ERR:NOMEM");
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
                 }
             } else {
                 reply.push_bytes(b"ERR:BAD_CMD");
@@ -7487,6 +7606,13 @@ const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
 const LINUX_ARCH_SET_FS: u64 = 0x1002;
 const LINUX_ARCH_GET_FS: u64 = 0x1003;
 
+const LINUX_PROT_READ: u64 = 0x1;
+const LINUX_PROT_WRITE: u64 = 0x2;
+const LINUX_PROT_EXEC: u64 = 0x4;
+const LINUX_MAP_PRIVATE: u64 = 0x02;
+const LINUX_MAP_FIXED: u64 = 0x10;
+const LINUX_MAP_ANONYMOUS: u64 = 0x20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinuxSyscall {
     Read,
@@ -7496,6 +7622,8 @@ enum LinuxSyscall {
     Fstat,
     Lstat,
     Lseek,
+    Mmap,
+    Munmap,
     Brk,
     RtSigaction,
     RtSigprocmask,
@@ -7521,6 +7649,7 @@ enum LinuxSyscall {
     Fdatasync,
     Ftruncate,
     Getcwd,
+    Chdir,
     Rename,
     Mkdir,
     Rmdir,
@@ -7556,6 +7685,8 @@ const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
         (TargetIsa::X86_64, 5) | (TargetIsa::Aarch64, 80) => Some(LinuxSyscall::Fstat),
         (TargetIsa::X86_64, 6) => Some(LinuxSyscall::Lstat),
         (TargetIsa::X86_64, 8) | (TargetIsa::Aarch64, 62) => Some(LinuxSyscall::Lseek),
+        (TargetIsa::X86_64, 9) | (TargetIsa::Aarch64, 222) => Some(LinuxSyscall::Mmap),
+        (TargetIsa::X86_64, 11) | (TargetIsa::Aarch64, 215) => Some(LinuxSyscall::Munmap),
         (TargetIsa::X86_64, 12) | (TargetIsa::Aarch64, 214) => Some(LinuxSyscall::Brk),
         (TargetIsa::X86_64, 13) | (TargetIsa::Aarch64, 134) => Some(LinuxSyscall::RtSigaction),
         (TargetIsa::X86_64, 14) | (TargetIsa::Aarch64, 135) => Some(LinuxSyscall::RtSigprocmask),
@@ -7581,6 +7712,7 @@ const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
         (TargetIsa::X86_64, 75) | (TargetIsa::Aarch64, 83) => Some(LinuxSyscall::Fdatasync),
         (TargetIsa::X86_64, 77) | (TargetIsa::Aarch64, 46) => Some(LinuxSyscall::Ftruncate),
         (TargetIsa::X86_64, 79) | (TargetIsa::Aarch64, 17) => Some(LinuxSyscall::Getcwd),
+        (TargetIsa::X86_64, 80) | (TargetIsa::Aarch64, 49) => Some(LinuxSyscall::Chdir),
         (TargetIsa::X86_64, 82) => Some(LinuxSyscall::Rename),
         (TargetIsa::X86_64, 83) => Some(LinuxSyscall::Mkdir),
         (TargetIsa::X86_64, 84) => Some(LinuxSyscall::Rmdir),
@@ -7618,6 +7750,7 @@ struct LinuxPipe {
 
 enum LinuxFd {
     DevNull,
+    ConsoleIn,
     Console,
     StaticFile {
         data: Vec<u8>,
@@ -7656,6 +7789,11 @@ struct LinuxProcState {
     brk_base: u64,
     brk_cur: u64,
     brk_limit: u64,
+    mmap_base: u64,
+    mmap_pages: u8,
+    mmap_bitmap: u8,
+    cwd: [u8; 64],
+    cwd_len: u8,
     prng_state: u64,
     clock_ticks: u64,
     sigmask: u64,
@@ -7723,6 +7861,8 @@ fn alloc_linux_proc_state(
     pid: u64,
     brk_base: u64,
     brk_limit: u64,
+    mmap_base: u64,
+    mmap_pages: u8,
     budget: &mut AllocBudget,
 ) -> Result<Vec<LinuxProcState>, &'static str> {
     budget.charge().map_err(|_| "reason=loaded_memory")?;
@@ -7730,7 +7870,7 @@ fn alloc_linux_proc_state(
     slot.try_reserve_exact(1)
         .map_err(|_| "reason=loaded_memory")?;
     let fds: [Option<LinuxFd>; LINUX_MAX_FDS] = [
-        Some(LinuxFd::DevNull),
+        Some(LinuxFd::ConsoleIn),
         Some(LinuxFd::Console),
         Some(LinuxFd::Console),
         None,
@@ -7753,6 +7893,11 @@ fn alloc_linux_proc_state(
         brk_base,
         brk_cur: brk_base,
         brk_limit,
+        mmap_base,
+        mmap_pages,
+        mmap_bitmap: 0,
+        cwd: [0u8; 64],
+        cwd_len: 0,
         prng_state: 0xF05B_007E_0000_0001u64 ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
         clock_ticks: 0,
         sigmask: 0,
@@ -7864,24 +8009,73 @@ fn linux_map_ext4_err(err: &'static str) -> i64 {
     }
 }
 
-fn linux_normalize_path(dirfd: u64, raw_path: &str) -> Result<&str, i64> {
+/// Resolve an absolute or `AT_FDCWD`-relative path against `cwd` into a
+/// normalized no-leading-slash byte buffer (`""` means `"/"`). Uses pure byte
+/// slicing (never `&str` indexing) so `aarch64` never pulls in `slice_error_fail`.
+/// Returns `Err((-LINUX_ENOENT, true))` if `..` attempts to climb above `/`.
+#[inline(never)]
+fn linux_resolve_path(
+    cwd: &[u8],
+    dirfd: u64,
+    raw_path: &[u8],
+    out: &mut [u8; 128],
+) -> Result<usize, (i64, bool)> {
     if raw_path.is_empty() {
-        return Err(-LINUX_ENOENT);
+        return Err((-LINUX_ENOENT, false));
     }
-    if raw_path.split('/').any(|c| c == "..") {
-        return Err(-LINUX_ENOENT);
+    let mut parts: [&[u8]; 16] = [b""; 16];
+    let mut depth = 0usize;
+    if raw_path[0] != b'/' {
+        if (dirfd as i32) != LINUX_AT_FDCWD {
+            return Err((-LINUX_EBADF, false));
+        }
+        for comp in cwd.split(|&b| b == b'/') {
+            if comp.is_empty() {
+                continue;
+            }
+            if depth >= parts.len() {
+                return Err((-LINUX_EINVAL, false));
+            }
+            parts[depth] = comp;
+            depth += 1;
+        }
     }
-    let mut stripped = if let Some(s) = raw_path.strip_prefix('/') {
-        s
-    } else if (dirfd as i32) == LINUX_AT_FDCWD {
-        raw_path
-    } else {
-        return Err(-LINUX_EBADF);
-    };
-    while let Some(s) = stripped.strip_suffix('/') {
-        stripped = s;
+    for comp in raw_path.split(|&b| b == b'/') {
+        if comp.is_empty() || comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            if depth == 0 {
+                return Err((-LINUX_ENOENT, true));
+            }
+            depth -= 1;
+            continue;
+        }
+        if depth >= parts.len() {
+            return Err((-LINUX_EINVAL, false));
+        }
+        parts[depth] = comp;
+        depth += 1;
     }
-    Ok(stripped)
+    let mut pos = 0usize;
+    for (idx, comp) in parts.iter().take(depth).enumerate() {
+        if idx > 0 {
+            if pos >= out.len() {
+                return Err((-LINUX_EINVAL, false));
+            }
+            out[pos] = b'/';
+            pos += 1;
+        }
+        let Some(end) = pos.checked_add(comp.len()) else {
+            return Err((-LINUX_EINVAL, false));
+        };
+        if end > out.len() {
+            return Err((-LINUX_EINVAL, false));
+        }
+        out[pos..end].copy_from_slice(comp);
+        pos = end;
+    }
+    Ok(pos)
 }
 
 fn linux_ext4_ready<I: LoadedIo>(proc: &mut LinuxProcState, svc: &mut I) -> bool {
@@ -8077,7 +8271,7 @@ fn linux_stat_of_fd(proc: &LinuxProcState, fd: u64) -> Result<Ext4Stat, i64> {
             size: 0,
             blocks_512: 0,
         },
-        LinuxFd::Console => Ext4Stat {
+        LinuxFd::ConsoleIn | LinuxFd::Console => Ext4Stat {
             ino: 2,
             mode: 0x2190,
             nlink: 1,
@@ -8228,10 +8422,12 @@ fn linux_openat<I: LoadedIo>(
     let Ok(raw_path) = core::str::from_utf8(&path_buf[..len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    let norm = match linux_normalize_path(dirfd, raw_path) {
+    let mut norm_buf = [0u8; 128];
+    let cwd_slice = &proc.cwd[..usize::from(proc.cwd_len).min(proc.cwd.len())];
+    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
-        Err(errno) => {
-            if raw_path.split('/').any(|c| c == "..")
+        Err((errno, escaped)) => {
+            if escaped
                 && let Err(e) = linux_witness_record(
                     services.as_deref_mut(),
                     WITNESS_KIND_POLICY_DENY,
@@ -8244,6 +8440,9 @@ fn linux_openat<I: LoadedIo>(
             }
             return Ok(errno);
         }
+    };
+    let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
+        return Ok(-LINUX_EINVAL);
     };
     let acc = flags & LINUX_O_ACCMODE;
     let readable = acc == 0 || acc == LINUX_O_RDWR;
@@ -8516,6 +8715,32 @@ fn linux_read_fd<I: LoadedIo>(
     };
     match entry {
         LinuxFd::DevNull | LinuxFd::Console => Ok(0),
+        LinuxFd::ConsoleIn => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if want == 0 {
+                return Ok(0);
+            }
+            let Some(svc) = services else {
+                return Ok(0);
+            };
+            let take = want.min(CONSOLE_LINE);
+            let Some(mut tmp) = alloc_zeroed_buf(take, budget) else {
+                return Ok(-LINUX_ENOMEM);
+            };
+            match svc.console_read(&mut tmp) {
+                Ok(0) | Err("no_dev") => Ok(0),
+                Ok(n) => {
+                    let got = n.min(take);
+                    if let Err(errno) = linux_write_user(enter, buf_va, &tmp[..got])? {
+                        return Ok(errno);
+                    }
+                    Ok(got as i64)
+                }
+                Err(_) => Ok(-LINUX_EIO),
+            }
+        }
         LinuxFd::Dir { .. } => Ok(-LINUX_EISDIR),
         LinuxFd::PipeWrite(_) => Ok(-LINUX_EBADF),
         LinuxFd::PipeRead(_) => Ok(-LINUX_EBADF),
@@ -8702,7 +8927,10 @@ fn linux_write_fd<I: LoadedIo>(
                 Err(_) => Ok(-LINUX_EIO),
             }
         }
-        LinuxFd::StaticFile { .. } | LinuxFd::Dir { .. } | LinuxFd::PipeRead(_) => Ok(-LINUX_EBADF),
+        LinuxFd::ConsoleIn
+        | LinuxFd::StaticFile { .. }
+        | LinuxFd::Dir { .. }
+        | LinuxFd::PipeRead(_) => Ok(-LINUX_EBADF),
         LinuxFd::PipeWrite(_) => Ok(-LINUX_EBADF),
         LinuxFd::Ext4File {
             buf,
@@ -8991,9 +9219,14 @@ fn linux_newfstatat<I: LoadedIo>(
     let Ok(raw_path) = core::str::from_utf8(&path_buf[..len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    let norm = match linux_normalize_path(dirfd, raw_path) {
+    let mut norm_buf = [0u8; 128];
+    let cwd_slice = &proc.cwd[..usize::from(proc.cwd_len).min(proc.cwd.len())];
+    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
-        Err(e) => return Ok(e),
+        Err((e, _)) => return Ok(e),
+    };
+    let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
+        return Ok(-LINUX_EINVAL);
     };
     let st = match linux_resolve_stat(proc, services, norm, budget) {
         Ok(s) => s,
@@ -9072,9 +9305,14 @@ fn linux_mkdirat<I: LoadedIo>(
     let Ok(raw_path) = core::str::from_utf8(&path_buf[..len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    let norm = match linux_normalize_path(dirfd, raw_path) {
+    let mut norm_buf = [0u8; 128];
+    let cwd_slice = &proc.cwd[..usize::from(proc.cwd_len).min(proc.cwd.len())];
+    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
-        Err(e) => return Ok(e),
+        Err((e, _)) => return Ok(e),
+    };
+    let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
+        return Ok(-LINUX_EINVAL);
     };
     let Some(rel) = norm.strip_prefix("data/") else {
         return Ok(-LINUX_EROFS);
@@ -9131,9 +9369,14 @@ fn linux_unlinkat<I: LoadedIo>(
     let Ok(raw_path) = core::str::from_utf8(&path_buf[..len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    let norm = match linux_normalize_path(dirfd, raw_path) {
+    let mut norm_buf = [0u8; 128];
+    let cwd_slice = &proc.cwd[..usize::from(proc.cwd_len).min(proc.cwd.len())];
+    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
-        Err(e) => return Ok(e),
+        Err((e, _)) => return Ok(e),
+    };
+    let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
+        return Ok(-LINUX_EINVAL);
     };
     let Some(rel) = norm.strip_prefix("data/") else {
         return Ok(-LINUX_EROFS);
@@ -9201,12 +9444,21 @@ fn linux_renameat<I: LoadedIo>(
     ) else {
         return Ok(-LINUX_EINVAL);
     };
-    let (old_norm, new_norm) = match (
-        linux_normalize_path(olddirfd, old_raw),
-        linux_normalize_path(newdirfd, new_raw),
+    let mut old_norm_buf = [0u8; 128];
+    let mut new_norm_buf = [0u8; 128];
+    let cwd_slice = &proc.cwd[..usize::from(proc.cwd_len).min(proc.cwd.len())];
+    let (old_norm_len, new_norm_len) = match (
+        linux_resolve_path(cwd_slice, olddirfd, old_raw.as_bytes(), &mut old_norm_buf),
+        linux_resolve_path(cwd_slice, newdirfd, new_raw.as_bytes(), &mut new_norm_buf),
     ) {
         (Ok(o), Ok(n)) => (o, n),
-        (Err(e), _) | (_, Err(e)) => return Ok(e),
+        (Err((e, _)), _) | (_, Err((e, _))) => return Ok(e),
+    };
+    let (Ok(old_norm), Ok(new_norm)) = (
+        core::str::from_utf8(&old_norm_buf[..old_norm_len]),
+        core::str::from_utf8(&new_norm_buf[..new_norm_len]),
+    ) else {
+        return Ok(-LINUX_EINVAL);
     };
     let (Some(old_rel), Some(new_rel)) = (
         old_norm.strip_prefix("data/"),
@@ -9269,9 +9521,14 @@ fn linux_faccessat<I: LoadedIo>(
     let Ok(raw_path) = core::str::from_utf8(&path_buf[..len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    let norm = match linux_normalize_path(dirfd, raw_path) {
+    let mut norm_buf = [0u8; 128];
+    let cwd_slice = &proc.cwd[..usize::from(proc.cwd_len).min(proc.cwd.len())];
+    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
-        Err(e) => return Ok(e),
+        Err((e, _)) => return Ok(e),
+    };
+    let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
+        return Ok(-LINUX_EINVAL);
     };
     let st = match linux_resolve_stat(proc, services, norm, budget) {
         Ok(s) => s,
@@ -9343,6 +9600,7 @@ fn linux_clone_fd(
     };
     let cloned = match existing {
         LinuxFd::DevNull => LinuxFd::DevNull,
+        LinuxFd::ConsoleIn => LinuxFd::ConsoleIn,
         LinuxFd::Console => LinuxFd::Console,
         LinuxFd::StaticFile { data, pos } => LinuxFd::StaticFile {
             data: linux_copy_vec(data, budget)?,
@@ -9516,7 +9774,10 @@ fn linux_fcntl(
             }
             LinuxFd::PipeWrite(_) | LinuxFd::Console => LINUX_O_WRONLY as i64,
             LinuxFd::TcpSocket { .. } | LinuxFd::DevNull => LINUX_O_RDWR as i64,
-            LinuxFd::StaticFile { .. } | LinuxFd::Dir { .. } | LinuxFd::PipeRead(_) => 0,
+            LinuxFd::ConsoleIn
+            | LinuxFd::StaticFile { .. }
+            | LinuxFd::Dir { .. }
+            | LinuxFd::PipeRead(_) => 0,
         },
         _ => -LINUX_EINVAL,
     }
@@ -9605,6 +9866,212 @@ fn linux_arch_prctl(
 }
 
 #[inline(never)]
+fn linux_getcwd(
+    enter: &mut LoadedEntry<'_>,
+    proc: &LinuxProcState,
+    buf_va: u64,
+    buf_len: u64,
+) -> Result<i64, &'static str> {
+    let cwd_len = usize::from(proc.cwd_len).min(proc.cwd.len());
+    let total = if cwd_len == 0 { 2 } else { cwd_len + 2 };
+    if buf_len < total as u64 {
+        return Ok(-LINUX_ERANGE);
+    }
+    let mut wire = [0u8; 66];
+    wire[0] = b'/';
+    if cwd_len > 0 {
+        wire[1..1 + cwd_len].copy_from_slice(&proc.cwd[..cwd_len]);
+        wire[1 + cwd_len] = 0;
+    } else {
+        wire[1] = 0;
+    }
+    match linux_write_user(enter, buf_va, &wire[..total])? {
+        Ok(()) => Ok(total as i64),
+        Err(errno) => Ok(errno),
+    }
+}
+
+#[inline(never)]
+fn linux_chdir<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    path_va: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+        Ok(n) => n,
+        Err(errno) => return Ok(errno),
+    };
+    let Ok(raw_path) = core::str::from_utf8(&path_buf[..len]) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    let mut norm_buf = [0u8; 128];
+    let cwd_slice = &proc.cwd[..usize::from(proc.cwd_len).min(proc.cwd.len())];
+    let norm_len = match linux_resolve_path(
+        cwd_slice,
+        LINUX_AT_FDCWD as u64,
+        raw_path.as_bytes(),
+        &mut norm_buf,
+    ) {
+        Ok(n) => n,
+        Err((errno, escaped)) => {
+            if escaped
+                && let Err(e) = linux_witness_record(
+                    services.as_deref_mut(),
+                    WITNESS_KIND_POLICY_DENY,
+                    WITNESS_DECISION_DENY,
+                    LINUX_ENOENT as u8,
+                    raw_path,
+                )
+            {
+                return Ok(e);
+            }
+            return Ok(errno);
+        }
+    };
+    if norm_len > proc.cwd.len() {
+        return Ok(-LINUX_EINVAL);
+    }
+    let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    let st = match linux_resolve_stat(proc, services, norm, budget) {
+        Ok(s) => s,
+        Err(e) => return Ok(e),
+    };
+    if (st.mode & 0xF000) != 0x4000 {
+        return Ok(-LINUX_ENOTDIR);
+    }
+    proc.cwd.fill(0);
+    proc.cwd[..norm_len].copy_from_slice(&norm_buf[..norm_len]);
+    proc.cwd_len = norm_len as u8;
+    Ok(0)
+}
+
+#[inline(never)]
+fn linux_zero_user_pages(
+    enter: &mut LoadedEntry<'_>,
+    base_va: u64,
+    pages: usize,
+) -> Result<Result<(), i64>, &'static str> {
+    static ZEROS: [u8; 512] = [0u8; 512];
+    for p in 0..pages {
+        let page_va = base_va + (p * PAGE) as u64;
+        let mut off = 0usize;
+        while off < PAGE {
+            if let Err(errno) = linux_write_user(enter, page_va + off as u64, &ZEROS)? {
+                return Ok(Err(errno));
+            }
+            off += ZEROS.len();
+        }
+    }
+    Ok(Ok(()))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_mmap<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    _addr: u64,
+    length: u64,
+    prot: u64,
+    flags: u64,
+    fd: u64,
+    offset: u64,
+) -> Result<i64, &'static str> {
+    // Structural W^X (`FOS-INV-05`): refuse RWX and anonymous executable mappings
+    // with `-EACCES` and record a durable SHA-256 Witness policy denial.
+    if (prot & LINUX_PROT_EXEC) != 0 {
+        let label = if (prot & LINUX_PROT_WRITE) != 0 {
+            "mmap_wx"
+        } else {
+            "mmap_exec"
+        };
+        if let Err(e) = linux_witness_record(
+            services,
+            WITNESS_KIND_POLICY_DENY,
+            WITNESS_DECISION_DENY,
+            LINUX_EACCES as u8,
+            label,
+        ) {
+            return Ok(e);
+        }
+        return Ok(-LINUX_EACCES);
+    }
+    if (prot & !(LINUX_PROT_READ | LINUX_PROT_WRITE)) != 0
+        || length == 0
+        || (flags & LINUX_MAP_FIXED) != 0
+        || (flags & LINUX_MAP_ANONYMOUS) == 0
+        || (flags & LINUX_MAP_PRIVATE) == 0
+        || ((fd as i32) != -1 && fd != 0)
+        || offset != 0
+    {
+        return Ok(-LINUX_EINVAL);
+    }
+    let total = usize::from(proc.mmap_pages);
+    let Ok(need) = usize::try_from(length.div_ceil(PAGE as u64)) else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    if need == 0 || need > total || proc.mmap_base == 0 {
+        return Ok(-LINUX_ENOMEM);
+    }
+    let mut start = None;
+    for cand in 0..=(total - need) {
+        let mask = (((1u16 << need) - 1) << cand) as u8;
+        if (proc.mmap_bitmap & mask) == 0 {
+            start = Some((cand, mask));
+            break;
+        }
+    }
+    let Some((first, mask)) = start else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    let va = proc.mmap_base + (first * PAGE) as u64;
+    if let Err(errno) = linux_zero_user_pages(enter, va, need)? {
+        return Ok(errno);
+    }
+    proc.mmap_bitmap |= mask;
+    Ok(va as i64)
+}
+
+#[inline(never)]
+fn linux_munmap(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    addr: u64,
+    length: u64,
+) -> Result<i64, &'static str> {
+    if length == 0 || !addr.is_multiple_of(PAGE as u64) || proc.mmap_base == 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let Some(rel) = addr.checked_sub(proc.mmap_base) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    let Ok(first) = usize::try_from(rel / PAGE as u64) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    let Ok(count) = usize::try_from(length.div_ceil(PAGE as u64)) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    let total = usize::from(proc.mmap_pages);
+    if count == 0 || first.checked_add(count).is_none_or(|end| end > total) {
+        return Ok(-LINUX_EINVAL);
+    }
+    if let Err(errno) = linux_zero_user_pages(enter, addr, count)? {
+        return Ok(errno);
+    }
+    let mask = (((1u16 << count) - 1) << first) as u8;
+    proc.mmap_bitmap &= !mask;
+    Ok(0)
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn linux_dispatch_syscall<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
@@ -9633,15 +10100,12 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             Ok(proc.brk_cur as i64)
         }
         LinuxSyscall::Uname => linux_uname(enter, isa, args[0], budget),
-        LinuxSyscall::Getcwd => {
-            if args[1] < 2 {
-                return Ok(-LINUX_ERANGE);
-            }
-            match linux_write_user(enter, args[0], b"/\0")? {
-                Ok(()) => Ok(2),
-                Err(errno) => Ok(errno),
-            }
-        }
+        LinuxSyscall::Getcwd => linux_getcwd(enter, proc, args[0], args[1]),
+        LinuxSyscall::Chdir => linux_chdir(enter, proc, services, args[0], budget),
+        LinuxSyscall::Mmap => linux_mmap(
+            enter, proc, services, args[0], args[1], args[2], args[3], args[4], args[5],
+        ),
+        LinuxSyscall::Munmap => linux_munmap(enter, proc, args[0], args[1]),
         LinuxSyscall::Getrandom => {
             let len = usize::try_from(args[1]).unwrap_or(256).min(256);
             if len == 0 {
@@ -9994,6 +10458,8 @@ fn run_linux_instance<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
     enter: &mut LoadedEntry<'_>,
     (image, bytes): (LoadedImage, Vec<u8>),
+    mmap_base: u64,
+    mmap_pages: u8,
     isa: TargetIsa,
     thread: u64,
     dead: Option<DeadInstance>,
@@ -10030,13 +10496,18 @@ fn run_linux_instance<I: LoadedIo>(
             return Err(KILL);
         }
     }
-    let brk_base = image
-        .image_pages()
-        .filter(|p| p.access == PageAccess::ReadWrite)
-        .map(|p| p.base + PAGE as u64)
-        .max()
-        .unwrap_or(0);
-    let mut proc_box = alloc_linux_proc_state(thread, brk_base, brk_base, budget)?;
+    let brk_base = if mmap_base != 0 {
+        mmap_base
+    } else {
+        image
+            .image_pages()
+            .filter(|p| p.access == PageAccess::ReadWrite)
+            .map(|p| p.base + PAGE as u64)
+            .max()
+            .unwrap_or(0)
+    };
+    let mut proc_box =
+        alloc_linux_proc_state(thread, brk_base, brk_base, mmap_base, mmap_pages, budget)?;
     sched
         .spawn_thread(
             ThreadSpec {
@@ -11336,6 +11807,7 @@ mod tests {
         trial_active: bool,
         has_console: bool,
         console_writes: Vec<Vec<u8>>,
+        console_rx: Vec<Vec<u8>>,
         has_net: bool,
         tcp_seen: Vec<(u16, Vec<u8>)>,
         http_seen: Vec<(u16, std::string::String)>,
@@ -11363,6 +11835,7 @@ mod tests {
                 trial_active: true,
                 has_console: true,
                 console_writes: Vec::new(),
+                console_rx: Vec::new(),
                 has_net: true,
                 tcp_seen: Vec::new(),
                 http_seen: Vec::new(),
@@ -11430,6 +11903,26 @@ mod tests {
             }
             self.console_writes.push(bytes.to_vec());
             Ok(bytes.len())
+        }
+
+        fn console_read(&mut self, out: &mut [u8]) -> Result<usize, &'static str> {
+            if !self.has_console {
+                return Err("no_dev");
+            }
+            if out.is_empty() || out.len() > CONSOLE_LINE {
+                return Err("bad_arg");
+            }
+            if self.console_rx.is_empty() {
+                return Ok(0);
+            }
+            let take = out.len().min(self.console_rx[0].len());
+            out[..take].copy_from_slice(&self.console_rx[0][..take]);
+            if take == self.console_rx[0].len() {
+                self.console_rx.remove(0);
+            } else {
+                self.console_rx[0].drain(..take);
+            }
+            Ok(take)
         }
 
         fn net_info(&self) -> Option<([u8; 4], [u8; 4])> {
@@ -12586,6 +13079,186 @@ mod tests {
             ]
         );
         assert_eq!(p_io.ext4_stat("tamper"), Err("enoent"), "tampered Witness must block ext4 mkdir");
+
+        // Track G (`FOS-INV-05`, `FOS-INV-10`, `FOS-INV-11`):
+        // Bidirectional console RX (`CON:READ` + Linux `read(0)`), working directory
+        // (`chdir`/`getcwd` + relative path resolution + root-escape confinement),
+        // and W^X-enforced anonymous `mmap`/`munmap` with page scrub + Witness audit!
+        let mut g_io = SimLoadedIo::new(os_rel);
+        g_io.console_rx.push(b"CON-RX-OK".to_vec());
+        // Native CON:READ test on ServiceKind::Console
+        let mut g_nat_elf = svc_elf.clone();
+        let g_r_open_con = rw_va + 0x40;
+        let g_r_read_con = rw_va + 0x60;
+        let g_r_read_eof = rw_va + 0x80;
+        let g_r_buf0 = rw_va + 0x100;
+        let g_r_buf1 = rw_va + 0x140;
+        let g_r_buf2 = rw_va + 0x180;
+        g_nat_elf[0x2000 + 0x40..0x2000 + 0x48].copy_from_slice(b"OPEN:CON");
+        g_nat_elf[0x2000 + 0x60..0x2000 + 0x6B].copy_from_slice(b"CON:READ:16");
+        g_nat_elf[0x2000 + 0x80..0x2000 + 0x8B].copy_from_slice(b"CON:READ:16");
+        let mut g_nat_ram = Vec::new();
+        let (gn_res, _, _) = boot_loaded_with_service(
+            &g_nat_elf,
+            &[
+                call_args(CHANNEL_SEND_ID, svc_h, 0, [g_r_open_con, 8, 0, 0]),
+                call_args(CHANNEL_RECEIVE_ID, svc_h, g_r_buf0, [32, 0, 0, 0]),
+                call_args(CHANNEL_SEND_ID, inst_blk_h, 0, [g_r_read_con, 11, 0, 0]),
+                call_args(CHANNEL_RECEIVE_ID, inst_blk_h, g_r_buf1, [32, 0, 0, 0]),
+                call_args(CHANNEL_SEND_ID, inst_blk_h, 0, [g_r_read_eof, 11, 0, 0]),
+                call_args(CHANNEL_RECEIVE_ID, inst_blk_h, g_r_buf2, [32, 0, 0, 0]),
+                call(THREAD_EXIT_ID, 0),
+            ],
+            None,
+            false,
+            Some(&mut g_io),
+            Some(&mut g_nat_ram),
+        );
+        assert_eq!(gn_res, Ok(()));
+        let gn_off = |va: u64, len: usize| {
+            let off = (va - WINDOW.base) as usize;
+            &g_nat_ram[off..off + len]
+        };
+        assert_eq!(gn_off(g_r_buf0, 6), b"OK:CON");
+        assert_eq!(gn_off(g_r_buf1, 12), b"OK:CON-RX-OK");
+        assert_eq!(gn_off(g_r_buf2, 3), b"OK:");
+
+        // Linux Track G: read(0), chdir/getcwd + relative mkdir/open/cd .., W^X mmap/munmap
+        let mut g_lin_elf = three_segment_elf(62, 6);
+        g_lin_elf.resize(0x2000 + 2048, 0);
+        g_lin_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&2048u64.to_le_bytes());
+        let gp = |buf: &mut [u8], off: usize, s: &[u8]| -> u64 {
+            buf[0x2000 + off..0x2000 + off + s.len()].copy_from_slice(s);
+            rw_va + off as u64
+        };
+        let gp_data = gp(&mut g_lin_elf, 0x00, b"/data\0");
+        let gp_sh = gp(&mut g_lin_elf, 0x10, b"sh\0");
+        let gp_note = gp(&mut g_lin_elf, 0x20, b"note.txt\0");
+        let gp_dotdot = gp(&mut g_lin_elf, 0x30, b"..\0");
+        let gp_escape = gp(&mut g_lin_elf, 0x40, b"../etc/os-release\0");
+        let gp_text = gp(&mut g_lin_elf, 0x60, b"REL-CWD-OK");
+        let gp_wit = gp(&mut g_lin_elf, 0x80, b"/proc/self/witness\0");
+        let gp_notdir = gp(&mut g_lin_elf, 0xA0, b"/etc/os-release\0");
+        let gb_in = rw_va + 0x100;
+        let gb_cwd1 = rw_va + 0x140;
+        let gb_cwd2 = rw_va + 0x180;
+        let gb_cwd3 = rw_va + 0x1C0;
+        let gb_wit = rw_va + 0x200;
+        // Expected anonymous mmap pool base for 3-segment ELF (pages 0,1,2 -> pool starts page 3)
+        let mmap_va = WINDOW.base + 3 * PAGE as u64;
+        let anon_rw = LINUX_PROT_READ | LINUX_PROT_WRITE;
+        let anon_rwx = LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC;
+        let anon_flags = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS;
+        let mut g_lin_io = SimLoadedIo::new(os_rel);
+        g_lin_io.console_rx.push(b"pwd\n".to_vec());
+        let mut g_lin_ram = Vec::new();
+        let (gl_res, gl_seen, _) = boot_linux(
+            &g_lin_elf,
+            TargetIsa::X86_64,
+            &[
+                // read(0) -> "pwd\n" (4), read(0) -> 0 EOF, pread64(0) -> -ESPIPE, write(0) -> -EBADF
+                lsys(0, [0, gb_in, 32, 0, 0, 0], None, false),
+                lsys(0, [0, gb_in + 16, 32, 0, 0, 0], None, false),
+                lsys(17, [0, gb_in, 8, 0, 0, 0], None, false),
+                lsys(1, [0, gp_text, 4, 0, 0, 0], None, false),
+                // chdir("/etc/os-release") -> -ENOTDIR
+                lsys(80, [gp_notdir, 0, 0, 0, 0, 0], None, false),
+                // chdir("/data") -> 0; getcwd -> "/data\0"; mkdir("sh") -> 0; chdir("sh") -> 0; getcwd -> "/data/sh\0"
+                lsys(80, [gp_data, 0, 0, 0, 0, 0], None, false),
+                lsys(79, [gb_cwd1, 32, 0, 0, 0, 0], None, false),
+                lsys(83, [gp_sh, 0o755, 0, 0, 0, 0], None, false),
+                lsys(80, [gp_sh, 0, 0, 0, 0, 0], None, false),
+                lsys(79, [gb_cwd2, 32, 0, 0, 0, 0], None, false),
+                // relative openat("note.txt", O_CREAT|O_WRONLY) -> fd 3; write; fsync; close
+                lsys(
+                    257,
+                    [at_fdcwd, gp_note, LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC, 0o644, 0, 0],
+                    None,
+                    false,
+                ),
+                lsys(1, [3, gp_text, 10, 0, 0, 0], None, false),
+                lsys(74, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // chdir("..") -> "/data"; chdir("..") -> "/"; getcwd -> "/\0"; openat("../etc/os-release") -> -ENOENT + Witness deny!
+                lsys(80, [gp_dotdot, 0, 0, 0, 0, 0], None, false),
+                lsys(80, [gp_dotdot, 0, 0, 0, 0, 0], None, false),
+                lsys(79, [gb_cwd3, 32, 0, 0, 0, 0], None, false),
+                lsys(257, [at_fdcwd, gp_escape, 0, 0, 0, 0], None, false),
+                // mmap(RWX) -> -EACCES + Witness policy_deny (FOS-INV-05)!
+                lsys(9, [0, 4096, anon_rwx, anon_flags, u64::MAX, 0], None, false),
+                // mmap(RW, 4096) -> mmap_va; read /etc/os-release or write directly? munmap -> 0; re-mmap -> mmap_va!
+                lsys(9, [0, 4096, anon_rw, anon_flags, u64::MAX, 0], None, false),
+                lsys(11, [mmap_va, 4096, 0, 0, 0, 0], None, false),
+                lsys(9, [0, 4096, anon_rw, anon_flags, u64::MAX, 0], None, false),
+                // openat("/proc/self/witness") -> read -> verify policy_deny("mmap_wx") recorded!
+                lsys(257, [at_fdcwd, gp_wit, 0, 0, 0, 0], None, false),
+                lsys(0, [3, gb_wit, 768, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(231, [0; 6], Some(0), false),
+            ],
+            false,
+            Some(&mut g_lin_io),
+            Some(&mut g_lin_ram),
+        );
+        assert_eq!(gl_res, Ok(()));
+        assert!(gl_seen.contains(&Seen::Linux(4)));
+        assert!(gl_seen.contains(&Seen::Linux((-LINUX_ESPIPE) as u64)));
+        assert!(gl_seen.contains(&Seen::Linux((-LINUX_EBADF) as u64)));
+        assert!(gl_seen.contains(&Seen::Linux((-LINUX_ENOTDIR) as u64)));
+        assert!(gl_seen.contains(&Seen::Linux((-LINUX_EACCES) as u64)));
+        assert_eq!(
+            gl_seen.iter().filter(|&&s| s == Seen::Linux(mmap_va)).count(),
+            2,
+            "munmap must allow exact page reuse on re-mmap"
+        );
+        let gl_slice = |va: u64, len: usize| {
+            let off = (va - WINDOW.base) as usize;
+            &g_lin_ram[off..off + len]
+        };
+        assert_eq!(gl_slice(gb_in, 4), b"pwd\n");
+        assert_eq!(gl_slice(gb_cwd1, 6), b"/data\0");
+        assert_eq!(gl_slice(gb_cwd2, 9), b"/data/sh\0");
+        assert_eq!(gl_slice(gb_cwd3, 2), b"/\0");
+        assert_eq!(g_lin_io.ext4_read_file("sh/note.txt", &mut ebuf), Ok(10));
+        assert_eq!(&ebuf[..10], b"REL-CWD-OK");
+        let gw_text = core::str::from_utf8(gl_slice(gb_wit, 768)).unwrap();
+        assert!(gw_text.contains("kind=policy_deny dec=DENY"), "{gw_text}");
+        assert!(gw_text.contains("target=mmap_wx"), "{gw_text}");
+
+        // Verify aarch64 Track G syscalls (chdir=49, getcwd=17, mmap=222, munmap=215)
+        let mut g_arm_elf = g_lin_elf.clone();
+        g_arm_elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        let mut g_arm_ram = Vec::new();
+        let (ga_res, ga_seen, _) = boot_linux(
+            &g_arm_elf,
+            TargetIsa::Aarch64,
+            &[
+                lsys(49, [gp_data, 0, 0, 0, 0, 0], None, false),
+                lsys(17, [gb_cwd1, 32, 0, 0, 0, 0], None, false),
+                lsys(222, [0, 4096, anon_rwx, anon_flags, u64::MAX, 0], None, false),
+                lsys(222, [0, 4096, anon_rw, anon_flags, u64::MAX, 0], None, false),
+                lsys(215, [mmap_va, 4096, 0, 0, 0, 0], None, false),
+                lsys(94, [0; 6], Some(0), false),
+            ],
+            false,
+            Some(&mut g_lin_io),
+            Some(&mut g_arm_ram),
+        );
+        assert_eq!(ga_res, Ok(()));
+        assert_eq!(
+            ga_seen,
+            [
+                Seen::Start,
+                Seen::Linux(0),
+                Seen::Linux(6),
+                Seen::Linux((-LINUX_EACCES) as u64),
+                Seen::Linux(mmap_va),
+                Seen::Linux(0),
+                Seen::Retire,
+            ]
+        );
+        let ga_off = (gb_cwd1 - WINDOW.base) as usize;
+        assert_eq!(&g_arm_ram[ga_off..ga_off + 6], b"/data\0");
     }
 
     #[test]

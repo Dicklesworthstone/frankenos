@@ -857,8 +857,15 @@ impl<R: Regs, M: RingMemory> BlockBackend<SECTOR> for VirtioBlkBackend<R, M> {
     }
 }
 
-/// Port 0's transmit queue on a virtio console (virtio 1.2 §5.3.2).
+/// Port 0's receive and transmit queues on a virtio console (virtio 1.2 §5.3.2).
+const CONSOLE_RECEIVE: u16 = 0;
 const CONSOLE_TRANSMIT: u16 = 1;
+/// Never negotiate multiport (control queues 2/3) or emergency write: Nucleus
+/// drives single-port port 0 directly on queues 0 and 1, so the host marks
+/// port 0 open as soon as `DRIVER_OK` is set (virtio 1.2 §5.3.6).
+const CONSOLE_F_MULTIPORT: u64 = 1 << 1;
+const CONSOLE_F_EMERG_WRITE: u64 = 1 << 2;
+const CONSOLE_REQUESTED: u64 = !(CONSOLE_F_MULTIPORT | CONSOLE_F_EMERG_WRITE);
 
 /// Write `bytes` (1 to 4096) to port 0 of a virtio console through the guard:
 /// one device-readable buffer on the transmit queue, a bounded number of
@@ -875,13 +882,60 @@ pub fn write_console(
     if bytes.is_empty() || bytes.len() as u64 > PAGE {
         return Err(ProbeError::Request(bytes.len()));
     }
-    let plan = single(VirtioDeviceClass::Console, CONSOLE_TRANSMIT, frames);
+    let plan = Plan {
+        class: VirtioDeviceClass::Console,
+        requested: CONSOLE_REQUESTED,
+        lanes: [(CONSOLE_TRANSMIT, frames)],
+        vector: None,
+    };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [lane] = s.lanes;
         mem.write(frames.buffer, bytes);
         let request = device_read(lane.buffer, 0, bytes.len() as u64);
         s.exchange(regs, mem, lane, &[request], polls)?;
         Ok(())
+    })
+}
+
+/// Read up to `out.len()` bytes (1 to 4096) from port 0 of a virtio console
+/// through the guard: one device-writable buffer on the receive queue, a
+/// bounded number of polls, and always a reset before returning. Negotiates
+/// single-port mode (masking `F_MULTIPORT` and `F_EMERG_WRITE`) so port 0 is
+/// open on `DRIVER_OK`. Returns the byte count the device wrote, or
+/// [`ProbeError::Timeout`] if no input arrived within `polls` (after a clean
+/// device reset). Any claimed length beyond `out.len()` is refused as overlong.
+pub fn read_console(
+    layout: &Layout,
+    regs: &mut impl Regs,
+    mem: &mut impl RingMemory,
+    frames: ProbeFrames,
+    out: &mut [u8],
+    polls: u32,
+) -> Result<usize, ProbeError> {
+    if out.is_empty() || out.len() as u64 > PAGE {
+        return Err(ProbeError::Request(out.len()));
+    }
+    let plan = Plan {
+        class: VirtioDeviceClass::Console,
+        requested: CONSOLE_REQUESTED,
+        lanes: [(CONSOLE_RECEIVE, frames)],
+        vector: None,
+    };
+    with_session(layout, plan, regs, mem, |s, regs, mem| {
+        let [lane] = s.lanes;
+        let request = device_write(lane.buffer, 0, out.len() as u64);
+        let done = s.exchange(regs, mem, lane, &[request], polls)?;
+        let written = usize::try_from(done.written)
+            .map_err(|_| ProbeError::Ring(RingIoError::Guard(GuardError::UsedOverlong)))?;
+        if written > out.len() {
+            return Err(ProbeError::Ring(RingIoError::Guard(
+                GuardError::UsedOverlong,
+            )));
+        }
+        if written > 0 {
+            mem.read(frames.buffer, &mut out[..written]);
+        }
+        Ok(written)
     })
 }
 

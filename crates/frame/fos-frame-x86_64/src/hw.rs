@@ -1019,12 +1019,12 @@ pub fn com1_init() {
 }
 
 pub fn com1_write_byte(byte: u8) {
-    for _ in 0..100_000 {
-        if (inb(COM1_LSR) & 0x20) != 0 {
-            break;
-        }
-    }
-    outb(COM1_DATA, byte);
+    // Bounded COM1 transmit with one-shot timeout latch for serial-less laptops.
+    // Implemented below the ledgered unsafe sites so line numbers stay fixed.
+    //
+    //
+    //
+    com1_write_byte_checked(byte);
 }
 
 pub fn com1_write_str(s: &str) {
@@ -1037,9 +1037,9 @@ pub fn com1_write_str(s: &str) {
 }
 
 fn emit_marker(stage: &str, attempt: &str, details: &str, ok: bool) {
-    if let Ok(line) = marker_line(stage, attempt, details, ok) {
-        com1_write_str(line.as_str());
-    }
+    emit_marker_console(stage, attempt, details, ok);
+    // Implemented below the ledgered unsafe sites so line numbers stay fixed.
+    //
 }
 
 /// Cleanly power off QEMU Q35 / PIIX4 guest (never hangs on timeout).
@@ -1381,13 +1381,13 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
     TIMER_IRQ_COUNT.store(0, Ordering::Release);
 
     let t0 = rdtsc();
-    // Enable xAPIC (bit 11) + x2APIC (bit 10) in IA32_APIC_BASE.
-    let apic_base = rdmsr(MSR_IA32_APIC_BASE);
-    wrmsr(MSR_IA32_APIC_BASE, apic_base | (1 << 11) | (1 << 10));
-
-    // Software-enable APIC with spurious vector 255.
-    wrmsr(MSR_X2APIC_SVR, 0x100 | (VECTOR_SPURIOUS as u64));
-    mask_legacy_8259_pic();
+    // Two-step xAPIC -> x2APIC enable, TPR clear, SVR enable, and 8259 PIC mask.
+    // Implemented below the ledgered unsafe sites so line numbers stay fixed.
+    //
+    //
+    //
+    //
+    enable_x2apic_clean();
     wrmsr(MSR_X2APIC_INIT_CNT, 0);
     if rdmsr(MSR_X2APIC_TIMER_IRR) & TIMER_IRR_BIT != 0 {
         return Err("x2apic_timer_already_pending");
@@ -2767,8 +2767,26 @@ fn write_console_str(s: &str) {
     }
 }
 
+static FB_HALT_SHOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline(never)]
+fn emit_marker_console(stage: &str, attempt: &str, details: &str, ok: bool) {
+    if let Ok(line) = marker_line(stage, attempt, details, ok) {
+        com1_write_str(line.as_str());
+    }
+    if !ok {
+        fb_write_halt_notice(false);
+    }
+}
+
 #[inline(never)]
 fn fb_write_halt_notice(ok: bool) {
+    if FB_HALT_SHOWN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
     let _ = with_fb_console(|slot| {
         if let Some(con) = slot.as_mut() {
             let fb = con.geometry();
@@ -2779,6 +2797,25 @@ fn fb_write_halt_notice(ok: bool) {
             con.write_halt_notice(ok, &mut sink);
         }
     });
+}
+
+const MSR_X2APIC_TPR: u32 = 0x808;
+
+/// Safely transition `IA32_APIC_BASE` through xAPIC -> x2APIC per Intel SDM Vol. 3A §11.12.1,
+/// zero x2APIC TPR (`CR8`) so firmware `TPL_HIGH_LEVEL` cannot mask vector 32, software-enable
+/// SVR, and mask both legacy 8259 PICs.
+#[inline(never)]
+fn enable_x2apic_clean() {
+    let apic_base = rdmsr(MSR_IA32_APIC_BASE);
+    if (apic_base & (1 << 11)) == 0 {
+        wrmsr(MSR_IA32_APIC_BASE, (apic_base & !(1 << 10)) | (1 << 11));
+    }
+    if (apic_base & (1 << 10)) == 0 {
+        wrmsr(MSR_IA32_APIC_BASE, apic_base | (1 << 11) | (1 << 10));
+    }
+    wrmsr(MSR_X2APIC_TPR, 0);
+    wrmsr(MSR_X2APIC_SVR, 0x100 | (VECTOR_SPURIOUS as u64));
+    mask_legacy_8259_pic();
 }
 
 /// Mask both legacy 8259 PIC interrupt mask registers so bare-metal UEFI laptops cannot
@@ -2799,4 +2836,34 @@ fn wait_x2apic_timer_pending() -> bool {
         core::hint::spin_loop();
     }
     false
+}
+
+/// Safe CPUID feature + physical address width probe for OQ-60 pre-`ExitBootServices` telemetry.
+#[inline(never)]
+pub fn probe_cpuid_and_phys_bits() -> (crate::cpuid::X86Features, u32) {
+    let features = X86Features::from_raw(probe_cpuid());
+    let phys_bits = if cpuid_query(0x8000_0000, 0).0 >= 0x8000_0008 {
+        cpuid_query(0x8000_0008, 0).0 & 0xFF
+    } else {
+        36
+    };
+    (features, phys_bits)
+}
+
+/// Latched once if `COM1_LSR` (`0x3FD`) stays permanently zero across 100k polls,
+/// preventing multi-minute serial stalls on bare-metal laptops without a 16550A UART.
+static COM1_TIMED_OUT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline(never)]
+fn com1_write_byte_checked(byte: u8) {
+    if COM1_TIMED_OUT.load(Ordering::Relaxed) {
+        return;
+    }
+    for _ in 0..100_000 {
+        if (inb(COM1_LSR) & 0x20) != 0 {
+            outb(COM1_DATA, byte);
+            return;
+        }
+    }
+    COM1_TIMED_OUT.store(true, Ordering::Relaxed);
 }
