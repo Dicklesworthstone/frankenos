@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""Read-only bare-metal preflight, NVRAM reader, dry-run staging planner, and QEMU GOP
+screendump verifier for booting FrankenOS (`x86_64-unknown-uefi`) on `omarchy` (2016 Surface Book).
+
+Safety guarantee (`AGENTS.md`):
+- This script NEVER writes to any block device, partition table, ESP, or EFI NVRAM variable on
+  `omarchy`, and NEVER reboots `omarchy`.
+- `probe` and `read-nvram` execute strictly read-only inspection commands over SSH.
+- `plan-stage` validates the compiled EFI binary locally (PE stack budget + SHA-256) and prints
+  the exact verbatim commands and affected paths for explicit owner approval.
+- `qemu-gop-verify` boots a local QEMU Q35 + EDK2 OVMF guest with `-vga std` + `-no-shutdown`,
+  captures a real PPM framebuffer screendump via QEMU HMP monitor, verifies rendered FrankenOS
+  banner + `ok` glyph pixels on the GOP display, and checks `FOS_BOOT:` COM1 serial markers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import check_lab06 as lab06  # noqa: E402
+import frame_evidence  # noqa: E402
+import test_frm02_e2e as frm02  # noqa: E402
+
+DEFAULT_HOST = "jemanuel@100.80.46.93"
+DEFAULT_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
+OQ60_GUID = "464f5330-0060-4f51-6672-616e6b656e30"
+OQ60_EFIVAR = f"/sys/firmware/efi/efivars/FosOq60-{OQ60_GUID}"
+
+# Expected FrankenOS GOP palette RGB triples (must match crates/frame/fos-frame-x86_64/src/fb.rs).
+RGB_BG = (0x0B, 0x12, 0x20)
+RGB_BANNER_BG = (0x16, 0x26, 0x3D)
+RGB_BANNER_FG = (0x79, 0xC0, 0xFF)
+RGB_OK = (0x3F, 0xB9, 0x50)
+RGB_FAIL = (0xF8, 0x51, 0x49)
+
+
+def decode_efivar_bytes(raw: bytes) -> dict[str, object]:
+    """Decode a Linux `/sys/firmware/efi/efivars/FosOq60-*` payload (4-byte attrs + UTF-8/ASCII)."""
+    if len(raw) < 4:
+        raise ValueError(f"efivar payload shorter than 4-byte attribute header ({len(raw)} bytes)")
+    attrs = int.from_bytes(raw[:4], "little")
+    body = raw[4:].rstrip(b"\x00")
+    text = body.decode("utf-8", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return {
+        "attributes": f"0x{attrs:08x}",
+        "payload_bytes": len(body),
+        "lines": lines,
+        "has_probe": any(ln.startswith("FOS_OQ60:probe ") for ln in lines),
+        "has_gop": any(ln.startswith("FOS_OQ60:gop ") for ln in lines),
+    }
+
+
+def make_boot_cfg(mode: str, attempt: str | None) -> tuple[str, bytes]:
+    """Build deterministic `\\EFI\\FOS\\BOOT.CFG` content for OQ-60 probe or full native boot."""
+    if mode == "oq60":
+        att = attempt or "omarchy-oq60-1"
+        body = f"attempt={att}\nprobe_firmware=1\n"
+    elif mode == "full":
+        att = attempt or "omarchy-native-1"
+        body = f"attempt={att}\n"
+    else:
+        raise ValueError(f"unsupported mode `{mode}` (expected `oq60` or `full`)")
+    if not all(c.isalnum() or c in "._:/-" for c in att) or not (1 <= len(att) <= 64):
+        raise ValueError(f"invalid attempt identifier `{att}`")
+    return att, body.encode("ascii")
+
+
+def parse_ppm_p6(data: bytes) -> tuple[int, int, bytes]:
+    """Parse binary P6 PPM captured from QEMU `screendump`."""
+    if not data.startswith(b"P6"):
+        raise ValueError("not a P6 PPM image")
+    idx = 2
+    tokens: list[bytes] = []
+    n = len(data)
+    while len(tokens) < 3:
+        while idx < n and data[idx] in b" \t\r\n":
+            idx += 1
+        if idx < n and data[idx] == ord("#"):
+            while idx < n and data[idx] != ord("\n"):
+                idx += 1
+            continue
+        start = idx
+        while idx < n and data[idx] not in b" \t\r\n#":
+            idx += 1
+        if start == idx:
+            raise ValueError("truncated PPM header")
+        tokens.append(data[start:idx])
+    if idx >= n or data[idx] not in b" \t\r\n":
+        raise ValueError("missing whitespace after PPM maxval")
+    idx += 1
+    width, height, maxval = (int(t) for t in tokens)
+    if maxval != 255 or width <= 0 or height <= 0:
+        raise ValueError(f"unsupported PPM geometry {width}x{height} maxval={maxval}")
+    pixels = data[idx:]
+    expected = width * height * 3
+    if len(pixels) < expected:
+        raise ValueError(f"truncated PPM pixel payload ({len(pixels)} < {expected})")
+    return width, height, pixels[:expected]
+
+
+def analyze_gop_ppm(data: bytes) -> dict[str, object]:
+    """Verify rendered FrankenOS GOP console colors and glyph pixel counts from a P6 PPM."""
+    width, height, pixels = parse_ppm_p6(data)
+    counts = {
+        "bg": 0,
+        "banner_bg": 0,
+        "banner_fg": 0,
+        "ok": 0,
+        "fail": 0,
+        "other": 0,
+    }
+    mv = memoryview(pixels)
+    # Count exact palette triples across the entire screen.
+    for off in range(0, len(mv), 3):
+        rgb = (mv[off], mv[off + 1], mv[off + 2])
+        if rgb == RGB_BG:
+            counts["bg"] += 1
+        elif rgb == RGB_BANNER_BG:
+            counts["banner_bg"] += 1
+        elif rgb == RGB_BANNER_FG:
+            counts["banner_fg"] += 1
+        elif rgb == RGB_OK:
+            counts["ok"] += 1
+        elif rgb == RGB_FAIL:
+            counts["fail"] += 1
+        else:
+            counts["other"] += 1
+    total = width * height
+    rendered_ok = (
+        counts["bg"] > total // 4
+        and (counts["banner_bg"] + counts["banner_fg"]) >= width * 8
+        and counts["banner_bg"] > 0
+        and counts["banner_fg"] >= 100
+        and counts["ok"] >= 200
+        and counts["fail"] == 0
+    )
+    return {
+        "width": width,
+        "height": height,
+        "total_pixels": total,
+        "palette_counts": counts,
+        "rendered_ok": rendered_ok,
+    }
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    ts = subprocess.run(
+        ["tailscale", "status"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    ts_line = next(
+        (ln.strip() for ln in ts.stdout.splitlines() if "omarchy" in ln.lower()),
+        None,
+    )
+    remote_script = r"""
+set -u
+echo "HOST=$(hostname)"
+echo "ARCH=$(uname -m)"
+echo "KERNEL=$(uname -r)"
+echo "UEFI=$([ -d /sys/firmware/efi ] && echo 1 || echo 0)"
+echo "DMI_VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo unknown)"
+echo "DMI_PRODUCT=$(cat /sys/class/dmi/id/product_name 2>/dev/null || echo unknown)"
+echo "DMI_BIOS=$(cat /sys/class/dmi/id/bios_version 2>/dev/null || echo unknown)"
+echo "CPU_FLAGS=$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | tr ' ' '\n' | grep -E '^(lm|nx|smep|smap|x2apic|rdrand|rdseed|tsc_deadline_timer|constant_tsc|nonstop_tsc)$' | sort -u | paste -sd, -)"
+echo "SECURE_BOOT=$(mokutil --sb-state 2>&1 || bootctl status 2>&1 | grep -i 'Secure Boot' | head -n 1 || echo unknown)"
+echo "SBCTL=$(sbctl status 2>&1 | tr '\n' ';' || true)"
+echo "---ESP_MOUNTS---"
+findmnt -rn -o TARGET,SOURCE,FSTYPE /boot /boot/efi /efi 2>/dev/null || true
+echo "---LSBLK---"
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,PARTLABEL 2>/dev/null || true
+echo "---EFIBOOTMGR---"
+efibootmgr -v 2>&1 || sudo -n efibootmgr -v 2>&1 || true
+echo "---LSPCI---"
+lspci -nn 2>/dev/null | head -n 40 || true
+echo "---FB---"
+cat /sys/class/graphics/fb0/virtual_size /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null || true
+echo "---OQ60_B64---"
+if [ -r /sys/firmware/efi/efivars/FosOq60-464f5330-0060-4f51-6672-616e6b656e30 ]; then
+  base64 -w0 /sys/firmware/efi/efivars/FosOq60-464f5330-0060-4f51-6672-616e6b656e30 2>/dev/null || true
+fi
+"""
+    ssh = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            f"ConnectTimeout={int(args.timeout)}",
+            "-o",
+            "BatchMode=yes",
+            args.host,
+            remote_script,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=max(10, int(args.timeout) + 5),
+    )
+    out: dict[str, object] = {
+        "host": args.host,
+        "tailscale": ts_line,
+        "reachable": ssh.returncode == 0,
+        "ssh_exit": ssh.returncode,
+    }
+    if ssh.returncode != 0:
+        out["ssh_stderr"] = ssh.stderr.strip()
+        print(json.dumps(out, indent=2))
+        return 2
+    out["raw_report"] = ssh.stdout
+    b64_marker = "---OQ60_B64---\n"
+    if b64_marker in ssh.stdout:
+        b64_tail = ssh.stdout.split(b64_marker, 1)[1].strip()
+        if b64_tail:
+            try:
+                out["oq60_nvram"] = decode_efivar_bytes(base64.b64decode(b64_tail))
+            except Exception as exc:  # noqa: BLE001
+                out["oq60_nvram_error"] = str(exc)
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_read_nvram(args: argparse.Namespace) -> int:
+    ssh = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            f"ConnectTimeout={int(args.timeout)}",
+            "-o",
+            "BatchMode=yes",
+            args.host,
+            f"base64 -w0 {shlex.quote(OQ60_EFIVAR)}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=max(10, int(args.timeout) + 5),
+    )
+    if ssh.returncode != 0:
+        print(
+            json.dumps(
+                {
+                    "host": args.host,
+                    "efivar": OQ60_EFIVAR,
+                    "status": "unavailable",
+                    "ssh_exit": ssh.returncode,
+                    "stderr": ssh.stderr.strip(),
+                },
+                indent=2,
+            )
+        )
+        return 2
+    decoded = decode_efivar_bytes(base64.b64decode(ssh.stdout.strip()))
+    print(json.dumps({"host": args.host, "efivar": OQ60_EFIVAR, **decoded}, indent=2))
+    return 0
+
+
+def cmd_plan_stage(args: argparse.Namespace) -> int:
+    efi_path = Path(args.efi)
+    if not efi_path.is_file():
+        print(f"error: EFI binary not found: {efi_path}", file=sys.stderr)
+        return 2
+    efi_bytes = efi_path.read_bytes()
+    efi_sha = hashlib.sha256(efi_bytes).hexdigest()
+    depth, chain = frame_evidence.stack_depth_x86(efi_bytes)
+    if depth > frame_evidence.STACK_BUDGET:
+        print(
+            f"error: static stack depth {depth} exceeds EDK2 budget {frame_evidence.STACK_BUDGET}",
+            file=sys.stderr,
+        )
+        return 1
+    attempt, cfg_bytes = make_boot_cfg(args.mode, args.attempt)
+    esp = args.esp.rstrip("/")
+    esp_disk = args.esp_disk
+    esp_part = args.esp_part
+    cfg_b64 = base64.b64encode(cfg_bytes).decode("ascii")
+    plan = {
+        "dry_run": True,
+        "mutated_remote": False,
+        "host": args.host,
+        "mode": args.mode,
+        "attempt": attempt,
+        "efi_local": str(efi_path.resolve()),
+        "efi_bytes": len(efi_bytes),
+        "efi_sha256": efi_sha,
+        "stack_depth": depth,
+        "stack_budget": frame_evidence.STACK_BUDGET,
+        "stack_chain": [f"{rva:#x}:{sz}" for rva, sz in chain[:8]],
+        "boot_cfg": cfg_bytes.decode("ascii"),
+        "affected_remote_paths": [
+            f"{esp}/EFI/FOS/fos-boot.efi",
+            f"{esp}/EFI/FOS/BOOT.CFG",
+            "UEFI NVRAM BootXXXX entry (label: FrankenOS-Test) + BootNext (one-shot only)",
+        ],
+        "verbatim_commands_requiring_owner_approval": [
+            f"scp {shlex.quote(str(efi_path.resolve()))} {args.host}:/tmp/fos-boot.efi",
+            (
+                f"ssh {args.host} "
+                + shlex.quote(
+                    f"sudo install -D -m 0644 /tmp/fos-boot.efi {esp}/EFI/FOS/fos-boot.efi"
+                    f" && echo {cfg_b64} | base64 -d | sudo tee {esp}/EFI/FOS/BOOT.CFG >/dev/null"
+                    f" && sha256sum {esp}/EFI/FOS/fos-boot.efi"
+                    f" && sync"
+                )
+            ),
+            (
+                f"ssh {args.host} "
+                + shlex.quote(
+                    f"if ! efibootmgr | grep -q 'FrankenOS-Test'; then"
+                    f" sudo efibootmgr --create-only --disk {esp_disk} --part {esp_part}"
+                    f" --label 'FrankenOS-Test' --loader '\\EFI\\FOS\\fos-boot.efi';"
+                    f" fi"
+                    f" && BOOTNUM=$(efibootmgr | awk '/FrankenOS-Test/{{sub(/^Boot/,\"\",$1); sub(/\\*$/,\"\",$1); print $1; exit}}')"
+                    f" && test -n \"$BOOTNUM\""
+                    f" && sudo efibootmgr --bootnext \"$BOOTNUM\""
+                    f" && efibootmgr -v"
+                )
+            ),
+            f"ssh {args.host} 'sudo systemctl reboot'",
+        ],
+    }
+    print(json.dumps(plan, indent=2))
+    return 0
+
+
+def send_hmp(mon_sock: Path, cmd: str) -> str:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(10.0)
+        sock.connect(str(mon_sock))
+        try:
+            sock.recv(4096)
+        except TimeoutError:
+            pass
+        sock.sendall((cmd + "\n").encode("ascii"))
+        time.sleep(0.3)
+        chunks: list[bytes] = []
+        sock.settimeout(0.5)
+        while True:
+            try:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            except TimeoutError:
+                break
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
+    qemu_bin = shutil.which("qemu-system-x86_64")
+    fw_path = lab06.find_edk2_firmware("x86_64")
+    efi_path = Path(args.efi)
+    if qemu_bin is None or fw_path is None or not efi_path.is_file():
+        print(
+            json.dumps(
+                {
+                    "status": "did-not-run",
+                    "qemu": qemu_bin,
+                    "firmware": fw_path,
+                    "efi_exists": efi_path.is_file(),
+                },
+                indent=2,
+            )
+        )
+        return 2
+    efi_bytes = efi_path.read_bytes()
+    depth, _ = frame_evidence.stack_depth_x86(efi_bytes)
+    if depth > frame_evidence.STACK_BUDGET:
+        print(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "reason": f"stack depth {depth} > {frame_evidence.STACK_BUDGET}",
+                },
+                indent=2,
+            )
+        )
+        return 1
+
+    attempt, cfg_bytes = make_boot_cfg(args.mode, args.attempt or f"qemu-gop-{args.mode}")
+    with tempfile.TemporaryDirectory(prefix="fos-gop-", dir="/tmp") as td:
+        tdir = Path(td)
+        img = frm02.build_fat16_esp_image(
+            tdir / "esp.img",
+            efi_bytes,
+            b"BOOTX64 EFI",
+            cfg_bytes,
+            disk_signature=0x464F5301,
+            data=True,
+        )
+        vars_args = frm02.firmware_vars("x86_64", fw_path, img)
+        mon_sock = tdir / "mon.sock"
+        serial_log = tdir / "serial.log"
+        ppm_path = Path(args.out_ppm).resolve() if args.out_ppm else (tdir / "screen.ppm")
+        ppm_path.parent.mkdir(parents=True, exist_ok=True)
+
+        qemu_cmd = [
+            qemu_bin,
+            "-machine",
+            "q35",
+            "-cpu",
+            "qemu64,+smep,+smap,+x2apic,+rdrand",
+            "-m",
+            "512M",
+            "-display",
+            "none",
+            "-vga",
+            "std",
+            "-no-reboot",
+            "-drive",
+            f"if=pflash,format=raw,readonly=on,file={fw_path}",
+            *vars_args,
+            "-drive",
+            f"if=virtio,format=raw,file={img}",
+            "-serial",
+            f"file:{serial_log}",
+            "-monitor",
+            f"unix:{mon_sock},server,nowait",
+        ]
+        if args.mode == "full":
+            qemu_cmd.append("-no-shutdown")
+
+        proc = subprocess.Popen(
+            qemu_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + float(args.timeout)
+        serial_text = ""
+        try:
+            if args.mode == "full":
+                # Wait for terminal `FOS_BOOT:ready` (or any ` fail`) then capture GOP screendump!
+                while time.monotonic() < deadline:
+                    if serial_log.is_file():
+                        serial_text = serial_log.read_text(encoding="utf-8", errors="replace")
+                        if any(
+                            ln.startswith("FOS_BOOT:ready ")
+                            or (ln.startswith("FOS_BOOT:") and ln.rstrip().endswith(" fail"))
+                            for ln in serial_text.splitlines()
+                        ):
+                            time.sleep(0.4)
+                            break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.2)
+                if mon_sock.exists():
+                    send_hmp(mon_sock, f"screendump {ppm_path}")
+                    time.sleep(0.3)
+                    send_hmp(mon_sock, "quit")
+                proc.wait(timeout=10)
+            else:
+                proc.wait(timeout=float(args.timeout))
+            if serial_log.is_file():
+                serial_text = serial_log.read_text(encoding="utf-8", errors="replace")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        stderr_text = proc.stderr.read() if proc.stderr else ""
+        if args.mode == "oq60":
+            vars_copy = img.with_suffix(".vars")
+            vars_bytes = vars_copy.read_bytes() if vars_copy.is_file() else b""
+            has_probe = b"FOS_OQ60:probe " in vars_bytes
+            has_gop = b"FOS_OQ60:gop present=1 " in vars_bytes
+            # Extract ASCII snippet around FOS_OQ60:probe from OVMF VARS store.
+            snippet = ""
+            pos = vars_bytes.find(b"FOS_OQ60:probe ")
+            if pos >= 0:
+                raw = vars_bytes[pos : pos + 512]
+                end = raw.find(b"\xff")
+                if end >= 0:
+                    raw = raw[:end]
+                snippet = raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+            ok = has_probe and has_gop
+            print(
+                json.dumps(
+                    {
+                        "status": "passed" if ok else "failed",
+                        "mode": "oq60",
+                        "attempt": attempt,
+                        "nvram_has_probe": has_probe,
+                        "nvram_has_gop": has_gop,
+                        "nvram_snippet": snippet,
+                        "qemu_rc": proc.returncode,
+                        "stderr": stderr_text.strip(),
+                    },
+                    indent=2,
+                )
+            )
+            return 0 if ok else 1
+
+        marker_lines = [
+            ln for ln in serial_text.splitlines() if ln.lstrip(" \t").startswith("FOS_BOOT:")
+        ]
+        required_stages = ("loader", "handoff", "mmu", "trap", "timer", "ready")
+        stages_ok = all(
+            any(
+                ln.startswith(f"FOS_BOOT:{st} arch=x86_64 attempt={attempt} ")
+                and ln.rstrip().endswith(" ok")
+                for ln in marker_lines
+            )
+            for st in required_stages
+        )
+        ppm_report: dict[str, object] = {"captured": False}
+        if ppm_path.is_file():
+            ppm_report = {"captured": True, **analyze_gop_ppm(ppm_path.read_bytes())}
+        ok = stages_ok and bool(ppm_report.get("rendered_ok"))
+        print(
+            json.dumps(
+                {
+                    "status": "passed" if ok else "failed",
+                    "mode": "full",
+                    "attempt": attempt,
+                    "stages_ok": stages_ok,
+                    "marker_lines": marker_lines,
+                    "ppm": ppm_report,
+                    "out_ppm": str(ppm_path) if args.out_ppm else None,
+                    "qemu_rc": proc.returncode,
+                    "stderr": stderr_text.strip(),
+                },
+                indent=2,
+            )
+        )
+        return 0 if ok else 1
+
+
+def cmd_unit() -> int:
+    # 1. NVRAM efivar decoder check.
+    raw = (7).to_bytes(4, "little") + (
+        b"FOS_OQ60:probe arch=x86_64 attempt=omarchy-oq60-1 acpi_rsdp=0x1234\n"
+        b"FOS_OQ60:gop present=1 valid=1 base=0xc0000000 size=0x1700000 width=3000 height=2000 stride=3008 fmt=bgrx\n\x00"
+    )
+    dec = decode_efivar_bytes(raw)
+    assert dec["attributes"] == "0x00000007" and dec["has_probe"] and dec["has_gop"], dec
+
+    # 2. BOOT.CFG generator & invalid attempt refusal.
+    att, cfg = make_boot_cfg("oq60", None)
+    assert att == "omarchy-oq60-1" and cfg == b"attempt=omarchy-oq60-1\nprobe_firmware=1\n"
+    try:
+        make_boot_cfg("full", "bad attempt with spaces")
+        raise AssertionError("invalid attempt should have failed")
+    except ValueError:
+        pass
+
+    # 3. Synthetic PPM analyzer (both passing screen and seeded failure / blank screen).
+    w, h = 64, 32
+    pixels = bytearray()
+    for y in range(h):
+        for x in range(w):
+            if y < 10:
+                rgb = RGB_BANNER_FG if (x % 2 == 0 and y < 4) else RGB_BANNER_BG
+            elif y < 22 and x < 30:
+                rgb = RGB_OK
+            else:
+                rgb = RGB_BG
+            pixels.extend(rgb)
+    good_ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + bytes(pixels)
+    rep = analyze_gop_ppm(good_ppm)
+    assert rep["rendered_ok"], rep
+
+    # Seeded defect: blank screen must fail closed.
+    blank_ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + bytes(RGB_BG) * (w * h)
+    assert not analyze_gop_ppm(blank_ppm)["rendered_ok"]
+
+    # Seeded defect: red fail pixels must fail closed.
+    fail_pixels = bytearray(pixels)
+    fail_pixels[0:3] = bytes(RGB_FAIL)
+    fail_ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + bytes(fail_pixels)
+    assert not analyze_gop_ppm(fail_ppm)["rendered_ok"]
+
+    print(json.dumps({"status": "passed", "mode": "unit", "checks": 5}, indent=2))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Read-only bare-metal preflight, dry-run staging planner, and QEMU GOP verifier for omarchy."
+    )
+    parser.add_argument("--unit", action="store_true", help="Run self-contained unit tests")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_probe = sub.add_parser("probe", help="Read-only SSH UEFI/hardware/Secure-Boot/NVRAM probe")
+    p_probe.add_argument("--host", default=DEFAULT_HOST)
+    p_probe.add_argument("--timeout", type=float, default=6.0)
+
+    p_nvram = sub.add_parser("read-nvram", help="Read and decode FosOq60 EFI variable over SSH")
+    p_nvram.add_argument("--host", default=DEFAULT_HOST)
+    p_nvram.add_argument("--timeout", type=float, default=6.0)
+
+    p_plan = sub.add_parser("plan-stage", help="Validate EFI locally and emit verbatim commands for owner approval")
+    p_plan.add_argument("--efi", type=Path, default=DEFAULT_EFI)
+    p_plan.add_argument("--mode", choices=("oq60", "full"), default="oq60")
+    p_plan.add_argument("--attempt", default=None)
+    p_plan.add_argument("--host", default=DEFAULT_HOST)
+    p_plan.add_argument("--esp", default="/boot")
+    p_plan.add_argument("--esp-disk", default="/dev/nvme0n1")
+    p_plan.add_argument("--esp-part", default="1")
+
+    p_qemu = sub.add_parser("qemu-gop-verify", help="Boot local QEMU Q35+OVMF with -vga std and verify rendered GOP pixels")
+    p_qemu.add_argument("--efi", type=Path, default=DEFAULT_EFI)
+    p_qemu.add_argument("--mode", choices=("full", "oq60"), default="full")
+    p_qemu.add_argument("--attempt", default=None)
+    p_qemu.add_argument("--out-ppm", type=Path, default=None)
+    p_qemu.add_argument("--timeout", type=float, default=45.0)
+
+    args = parser.parse_args()
+    if args.unit:
+        return cmd_unit()
+    if args.cmd == "probe":
+        return cmd_probe(args)
+    if args.cmd == "read-nvram":
+        return cmd_read_nvram(args)
+    if args.cmd == "plan-stage":
+        return cmd_plan_stage(args)
+    if args.cmd == "qemu-gop-verify":
+        return cmd_qemu_gop_verify(args)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
