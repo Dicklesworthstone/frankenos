@@ -226,7 +226,19 @@ fn nuc02_e2e_harness_passes_controls() {
         String::from_utf8_lossy(&out_12.stderr),
     );
 
-    // Invoke `SEC.02 G1` (`fos-rbpb`) integrated E2E harness against compiled `fos-nucleus-region`.
+    // Invoke `SEC.02 G1→G2` (`fos-rbpb`, `fos-qiva4`) harness unit controls & compiled binary E2E.
+    let out_sec02_unit = std::process::Command::new("python3")
+        .args(["-IB", "scripts/test_sec02_e2e.py", "--unit"])
+        .current_dir(&root_dir)
+        .output()
+        .expect("run scripts/test_sec02_e2e.py --unit");
+    assert!(
+        out_sec02_unit.status.success(),
+        "scripts/test_sec02_e2e.py --unit failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out_sec02_unit.status.code(),
+        String::from_utf8_lossy(&out_sec02_unit.stdout),
+        String::from_utf8_lossy(&out_sec02_unit.stderr),
+    );
     let out_sec02 = std::process::Command::new("python3")
         .args(["-IB", "scripts/test_sec02_e2e.py", "--bin"])
         .arg(bin)

@@ -263,11 +263,13 @@ impl ZoneTemplate {
             u64::from(self.max_clearance.confidentiality),
             u64::from(self.max_clearance.integrity),
             u64::from(self.max_clearance.taint),
-            u64::from(self.max_clearance.origin),
+            self.max_clearance.interned_id,
+            self.max_clearance.epoch,
             u64::from(self.min_initial_label.confidentiality),
             u64::from(self.min_initial_label.integrity),
             u64::from(self.min_initial_label.taint),
-            u64::from(self.min_initial_label.origin),
+            self.min_initial_label.interned_id,
+            self.min_initial_label.epoch,
             u64::from(self.allow_zone_create),
             u64::from(self.allow_standing_grants),
             u64::from(self.allow_egress),
@@ -299,7 +301,10 @@ impl ZoneTemplate {
             return Err(ZoneError::InvalidTemplate);
         }
         if self.role == ZoneRole::AgentExec
-            && !self.limits.domain_split.contains_all(DomainIsolationMask::ALL)
+            && !self
+                .limits
+                .domain_split
+                .contains_all(DomainIsolationMask::ALL)
         {
             return Err(ZoneError::InvalidTemplate);
         }
@@ -592,14 +597,7 @@ impl ZoneDescriptor {
 }
 
 /// Deterministic FNV-1a-style 64-bit hash mixer for Witness descriptor chaining (zero external deps).
-fn chain_hash(
-    prev: u64,
-    seq: u64,
-    zone_id: usize,
-    epoch: u64,
-    kind: u64,
-    detail_hash: u64,
-) -> u64 {
+fn chain_hash(prev: u64, seq: u64, zone_id: usize, epoch: u64, kind: u64, detail_hash: u64) -> u64 {
     let mut h = prev ^ 0xcbf2_9ce4_8422_2325_u64;
     for v in [seq, zone_id as u64, epoch, kind, detail_hash] {
         h ^= v;
@@ -609,10 +607,7 @@ fn chain_hash(
 }
 
 fn label_tag(label: LabelSet) -> u64 {
-    u64::from(label.confidentiality)
-        | (u64::from(label.integrity) << 16)
-        | (u64::from(label.taint) << 32)
-        | (u64::from(label.origin) << 48)
+    label.interned_id ^ label.epoch.rotate_left(17)
 }
 
 /// `SEC.02 G1→G2` Zone Hierarchy, Capability-Monotonicity, Limit Enforcement, Budget Carving,
@@ -929,8 +924,7 @@ impl ZoneManager {
             return Err(ZoneError::LimitWideningForbidden);
         }
         // §22.4 Session pair & connector rule: `AgentExec` and `Connector` MUST NOT carry standing grants!
-        if spec.role.forbids_standing_grants()
-            && spec.capabilities.iter().any(|c| c.standing_grant)
+        if spec.role.forbids_standing_grants() && spec.capabilities.iter().any(|c| c.standing_grant)
         {
             return Err(ZoneError::SessionSplitViolated);
         }
@@ -1154,8 +1148,7 @@ impl ZoneManager {
             if new_epoch <= z.policy_epoch {
                 return Err(ZoneError::InvariantViolation("policy epoch must advance"));
             }
-            if z.role.forbids_standing_grants()
-                && new_capabilities.iter().any(|c| c.standing_grant)
+            if z.role.forbids_standing_grants() && new_capabilities.iter().any(|c| c.standing_grant)
             {
                 return Err(ZoneError::SessionSplitViolated);
             }
@@ -1966,7 +1959,10 @@ impl NativeZonePlane {
             .ok_or(ZoneError::InvalidZone)
     }
 
-    pub fn transfer_record(&self, id: PendingTransferId) -> Result<PendingDescriptorTransfer, ZoneError> {
+    pub fn transfer_record(
+        &self,
+        id: PendingTransferId,
+    ) -> Result<PendingDescriptorTransfer, ZoneError> {
         self.transfers
             .as_slice()
             .get(id.0)
@@ -2106,7 +2102,9 @@ impl NativeZonePlane {
         }
         // §22.4 `net-facing` holds listen rights only, never workspace write rights.
         if template.role == ZoneRole::NetFacing
-            && capabilities.iter().any(|c| c.rights.contains(Rights::WRITE))
+            && capabilities
+                .iter()
+                .any(|c| c.rights.contains(Rights::WRITE))
         {
             return Err(ZoneError::CapabilityExceedsParent);
         }
@@ -2198,9 +2196,11 @@ impl NativeZonePlane {
             mediation_level: exec_template.mediation_level,
         };
         // Pre-validate BOTH zones AND their combined budget/child-slot carve before mutating anything!
-        let _ = self
-            .zones
-            .validate_child_zone(supervisor_id, &harness_spec, harness_template.limits)?;
+        let _ = self.zones.validate_child_zone(
+            supervisor_id,
+            &harness_spec,
+            harness_template.limits,
+        )?;
         let _ = self
             .zones
             .validate_child_zone(supervisor_id, &exec_spec, exec_template.limits)?;
@@ -2248,12 +2248,16 @@ impl NativeZonePlane {
         let mut h_caps = FallibleVec::try_with_capacity(harness_caps.len(), alloc)
             .map_err(|_| ZoneError::OutOfMemory)?;
         for c in harness_caps {
-            h_caps.try_push(*c, alloc).map_err(|_| ZoneError::OutOfMemory)?;
+            h_caps
+                .try_push(*c, alloc)
+                .map_err(|_| ZoneError::OutOfMemory)?;
         }
         let mut e_caps = FallibleVec::try_with_capacity(exec_caps.len(), alloc)
             .map_err(|_| ZoneError::OutOfMemory)?;
         for c in exec_caps {
-            e_caps.try_push(*c, alloc).map_err(|_| ZoneError::OutOfMemory)?;
+            e_caps
+                .try_push(*c, alloc)
+                .map_err(|_| ZoneError::OutOfMemory)?;
         }
         let harness_table = self
             .objects
@@ -2442,7 +2446,12 @@ impl NativeZonePlane {
             if !z.clearance.dominates(label) {
                 return Err(ZoneError::ClearanceExceedsParent);
             }
-            (self.table_id(zone_id)?, z.root_region, z.parent, z.policy_epoch)
+            (
+                self.table_id(zone_id)?,
+                z.root_region,
+                z.parent,
+                z.policy_epoch,
+            )
         };
 
         // Pre-reserve metadata & Witness slots BEFORE calling ObjectManager so OOM leaves zero drift!
@@ -2809,7 +2818,10 @@ impl NativeZonePlane {
     /// Zero-allocation atomic release of a `Pending` transfer reservation on abort or failure.
     /// Restores 100% of reserved descriptor slot, pending obligations, escrowed budget, and
     /// source handle in-flight lock.
-    fn release_pending_reservation(&mut self, id: PendingTransferId) -> Option<PendingDescriptorTransfer> {
+    fn release_pending_reservation(
+        &mut self,
+        id: PendingTransferId,
+    ) -> Option<PendingDescriptorTransfer> {
         let rec = self.transfers.as_slice().get(id.0).copied()?;
         if rec.state != ReservationState::Pending {
             return None;
@@ -2898,7 +2910,13 @@ impl NativeZonePlane {
             }
             let (entry, _obj) = self
                 .objects
-                .authorize(&self.zones, src_table, rec.src_handle, None, Rights::TRANSFER)
+                .authorize(
+                    &self.zones,
+                    src_table,
+                    rec.src_handle,
+                    None,
+                    Rights::TRANSFER,
+                )
                 .map_err(map_object_error)?;
             if !rec.requested_rights.is_subset_of(entry.rights) {
                 return Err(ZoneError::RightsAmplification);
@@ -3099,7 +3117,11 @@ impl NativeZonePlane {
     }
 
     /// Close a quiescent zone in `NativeZonePlane`, retiring its Nucleus region objects cleanly.
-    pub fn close_zone(&mut self, zone_id: ZoneId, alloc: &mut AllocBudget) -> Result<(), ZoneError> {
+    pub fn close_zone(
+        &mut self,
+        zone_id: ZoneId,
+        alloc: &mut AllocBudget,
+    ) -> Result<(), ZoneError> {
         let root_region = {
             let z = self.zones.zone(zone_id)?;
             if z.phase != RegionPhase::Open {
@@ -3292,10 +3314,7 @@ impl NativeZonePlane {
     /// Seeded negative control (`fos-qiva4`): inject a capability ceiling drop below a live
     /// committed handle without checking active handles to prove `observe_zone_sink()` and
     /// `verify_invariants()` catch rights amplification!
-    pub fn corrupt_zone_policy_for_test(
-        &mut self,
-        zone_id: ZoneId,
-    ) -> Result<(), ZoneError> {
+    pub fn corrupt_zone_policy_for_test(&mut self, zone_id: ZoneId) -> Result<(), ZoneError> {
         let z = self
             .zones
             .zones

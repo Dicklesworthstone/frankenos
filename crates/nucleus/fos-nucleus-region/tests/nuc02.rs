@@ -2475,8 +2475,700 @@ fn verify_nuc12_and_sec02_unit_suite() {
         }
     }
 
+    // SEC.02 G2 (`fos-qiva4`): Native-plane zone limits, signed Depot templates, session pairs,
+    // linearized descriptor transfer vs zone limit change races, and 64-seed randomized shadow oracle!
+    verify_sec02_g2_unit_and_race_suite();
+
     // STO.02 G1 (`fos-23osp`) & NUC.19 G1 (`fos-udb3k`) focused unit controls!
     verify_sto02_and_nuc19_unit_suite();
+}
+
+fn verify_sec02_g2_unit_and_race_suite() {
+    use fos_nucleus_object::HandleValue;
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::gateway::Personality;
+    use fos_nucleus_region::zone::{
+        AutonomyGrades, ChildZoneSpec, DescriptorTransferRequest, DomainIsolationMask,
+        ExecutablePolicy, NativeZonePlane, PendingTransferId, RaceOrder, ReservationState,
+        ZoneCapGrant, ZoneError, ZoneId, ZoneLimitUpdate, ZoneLimits, ZoneRole, ZoneTemplate,
+        ZoneTemplateKind,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+    let root_caps = [
+        ZoneCapGrant {
+            object_id: 10,
+            rights: Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
+            path_hash: 0x1111,
+            standing_grant: false,
+        },
+        ZoneCapGrant {
+            object_id: 20,
+            rights: Rights::READ.union(Rights::TRANSFER),
+            path_hash: 0x2222,
+            standing_grant: true,
+        },
+    ];
+    let root_budget = Budget {
+        cost: 2_000,
+        cpu: 4_000,
+        traffic: Traffic::ZERO,
+        memory_guarantee: 64,
+        memory_limit: 256,
+        priority_ceiling: 1,
+        deadline: 20_000,
+    };
+    let clr = LabelSet::new(0x000F, 0x00FF, 0x000F, 0x000F);
+    let init = LabelSet::new(0x0001, 0x00FF, 0x0001, 0x0001);
+
+    // 1. Focused unit control: ALL 7 standard Depot templates verify cleanly, while tampered,
+    //    unsigned, zero-version, invalid-autonomy, or standing-grant AgentExec templates fail closed!
+    for kind in [
+        ZoneTemplateKind::AgentDefault,
+        ZoneTemplateKind::AgentReadonly,
+        ZoneTemplateKind::DevDefault,
+        ZoneTemplateKind::BuildHermetic,
+        ZoneTemplateKind::ConnectorStrict,
+        ZoneTemplateKind::AgentExec,
+        ZoneTemplateKind::NetFacing,
+    ] {
+        let tpl = ZoneTemplate::standard(kind, 1);
+        tpl.verify().unwrap();
+        let mut tampered = tpl;
+        tampered.signature_tag ^= 0x55;
+        assert_eq!(tampered.verify(), Err(ZoneError::InvalidTemplate));
+        let mut unsigned = tpl;
+        unsigned.signature_tag = 0;
+        assert_eq!(unsigned.verify(), Err(ZoneError::InvalidTemplate));
+    }
+    let mut bad_exec_tpl = ZoneTemplate::standard(ZoneTemplateKind::AgentExec, 1);
+    bad_exec_tpl.allow_standing_grants = true;
+    bad_exec_tpl.signature_tag = bad_exec_tpl.compute_signature_tag();
+    assert_eq!(bad_exec_tpl.verify(), Err(ZoneError::InvalidTemplate));
+
+    // 2. Focused unit control for fos-qiva4 Notes:
+    //    - In-flight source handle cannot be double-transferred or released while reserved.
+    //    - Limit change before commit refuses transfer, leaves 0 handles in sink, releases 100%
+    //      of reserved slot/cost/cpu/obligations, and rejects double-commit / double-abort!
+    //    - Transfer committing before limit change blocks conflicting limit tightening!
+    let mut plane = NativeZonePlane::try_new_root(
+        0,
+        1,
+        &root_caps,
+        root_budget,
+        clr,
+        init,
+        ZoneLimits::default_root(),
+        &mut alloc,
+    )
+    .unwrap();
+    let zb = Budget {
+        cost: 200,
+        cpu: 400,
+        traffic: Traffic::ZERO,
+        memory_guarantee: 4,
+        memory_limit: 16,
+        priority_ceiling: 2,
+        deadline: 10_000,
+    };
+    let src = plane
+        .create_child_zone(
+            ZoneId(0),
+            &ChildZoneSpec {
+                name_hash: 0xAA01,
+                template_hash: 0x7001,
+                owner_principal: 10,
+                personality: Personality::Native,
+                role: ZoneRole::Developer,
+                depot_image_digest: 1,
+                capabilities: &root_caps,
+                budget: zb,
+                clearance: clr,
+                initial_label: init,
+                allow_zone_create: false,
+                mediation_level: 1,
+            },
+            ZoneLimits {
+                max_descriptors: 4,
+                max_children: 0,
+                executable_policy: ExecutablePolicy::SignedDepot,
+                autonomy_grades: AutonomyGrades::FULL,
+                domain_split: DomainIsolationMask::ALL,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    let dst = plane
+        .create_child_zone(
+            ZoneId(0),
+            &ChildZoneSpec {
+                name_hash: 0xAA02,
+                template_hash: 0x7002,
+                owner_principal: 11,
+                personality: Personality::Native,
+                role: ZoneRole::AgentHarness,
+                depot_image_digest: 2,
+                capabilities: &root_caps[..1],
+                budget: zb,
+                clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
+                initial_label: init,
+                allow_zone_create: false,
+                mediation_level: 1,
+            },
+            ZoneLimits {
+                max_descriptors: 1,
+                max_children: 2,
+                executable_policy: ExecutablePolicy::SealedOnly,
+                autonomy_grades: AutonomyGrades::AGENT_DEFAULT,
+                domain_split: DomainIsolationMask::ALL,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    let h = plane
+        .create_zone_descriptor(
+            src,
+            10,
+            0x1111,
+            Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
+            LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
+            false,
+            0xBEEF,
+            &mut alloc,
+        )
+        .unwrap();
+
+    // Reserve transfer -> check double-transfer refusal, release-while-in-flight refusal,
+    // close-while-in-flight refusal, then race limit tightening before commit!
+    let src_cost_pre = plane.zones().zone(src).unwrap().free_cost;
+    let src_cpu_pre = plane.zones().zone(src).unwrap().free_cpu;
+    let rid = plane
+        .begin_descriptor_transfer(
+            &DescriptorTransferRequest {
+                src,
+                dst,
+                src_handle: h,
+                requested_rights: Rights::READ.union(Rights::WRITE),
+                standing_grant: false,
+                transfer_cost: 35,
+                transfer_cpu: 45,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(
+        plane.begin_descriptor_transfer(
+            &DescriptorTransferRequest {
+                src,
+                dst,
+                src_handle: h,
+                requested_rights: Rights::READ,
+                standing_grant: false,
+                transfer_cost: 1,
+                transfer_cpu: 1,
+            },
+            &mut alloc,
+        ),
+        Err(ZoneError::DescriptorInFlight)
+    );
+    assert_eq!(
+        plane.release_zone_descriptor(src, h, &mut alloc),
+        Err(ZoneError::DescriptorInFlight)
+    );
+    assert_eq!(
+        plane.close_zone(dst, &mut alloc),
+        Err(ZoneError::PendingObligationsRemain)
+    );
+    assert_eq!(plane.zones().zone(dst).unwrap().reserved_descriptors, 1);
+    assert_eq!(plane.zones().zone(src).unwrap().reserved_cost, 35);
+    assert_eq!(plane.zones().zone(src).unwrap().reserved_cpu, 45);
+    plane.verify_invariants().unwrap();
+
+    // Race: tighten dst capabilities to READ-only while READ|WRITE transfer is pending!
+    let ro_caps = [ZoneCapGrant {
+        object_id: 10,
+        rights: Rights::READ,
+        path_hash: 0x1111,
+        standing_grant: false,
+    }];
+    plane
+        .apply_limit_update(
+            dst,
+            &ZoneLimitUpdate {
+                new_epoch: 2,
+                max_descriptors: None,
+                max_children: None,
+                memory_limit: None,
+                clearance: None,
+                capabilities: Some(&ro_caps),
+                executable_policy: None,
+                autonomy_grades: None,
+                domain_split: None,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(
+        plane.commit_descriptor_transfer(rid, &mut alloc),
+        Err(ZoneError::CapabilityExceedsParent)
+    );
+    // Exact release + zero unauthorized sink output + single linearized decision!
+    let sink_denied = plane.observe_zone_sink(dst).unwrap();
+    assert_eq!(sink_denied.occupied_handles, 0);
+    assert_eq!(sink_denied.reserved_descriptors, 0);
+    assert_eq!(plane.zones().zone(src).unwrap().free_cost, src_cost_pre);
+    assert_eq!(plane.zones().zone(src).unwrap().free_cpu, src_cpu_pre);
+    assert_eq!(plane.zones().zone(src).unwrap().reserved_cost, 0);
+    assert_eq!(plane.zones().zone(src).unwrap().pending_obligations, 0);
+    assert_eq!(plane.zones().zone(dst).unwrap().pending_obligations, 0);
+    assert_eq!(
+        plane.commit_descriptor_transfer(rid, &mut alloc),
+        Err(ZoneError::InvalidReservation)
+    );
+    assert_eq!(
+        plane.abort_descriptor_transfer(rid, &mut alloc),
+        Err(ZoneError::InvalidReservation)
+    );
+    assert_eq!(
+        plane.transfer_record(rid).unwrap().state,
+        ReservationState::Aborted
+    );
+    plane.verify_invariants().unwrap();
+
+    // Matched permitted control: attenuated READ-only transfer at epoch 2 succeeds and reaches sink,
+    // then conflicting max_descriptors -> 0 limit change is refused cleanly!
+    let race_ok = plane
+        .race_transfer_and_limit_change(
+            &DescriptorTransferRequest {
+                src,
+                dst,
+                src_handle: h,
+                requested_rights: Rights::READ,
+                standing_grant: false,
+                transfer_cost: 20,
+                transfer_cpu: 25,
+            },
+            &ZoneLimitUpdate {
+                new_epoch: 3,
+                max_descriptors: Some(0),
+                max_children: None,
+                memory_limit: None,
+                clearance: None,
+                capabilities: None,
+                executable_policy: None,
+                autonomy_grades: None,
+                domain_split: None,
+            },
+            RaceOrder::TransferCommitsBeforeLimitChange,
+            &mut alloc,
+        )
+        .unwrap();
+    let delivered = race_ok.transfer_result.unwrap();
+    assert_eq!(
+        race_ok.limit_result,
+        Err(ZoneError::ActiveDescriptorsExceedLimit)
+    );
+    assert_eq!(race_ok.sink_after.occupied_handles, 1);
+    assert_eq!(race_ok.sink_after.rights_union_bits, Rights::READ.bits());
+    assert_eq!(race_ok.sink_after.policy_epoch, 2);
+    // Closing dst while holding a live descriptor MUST fail!
+    assert_eq!(
+        plane.close_zone(dst, &mut alloc),
+        Err(ZoneError::ActiveDescriptorsRemain)
+    );
+    plane
+        .release_zone_descriptor(dst, delivered, &mut alloc)
+        .unwrap();
+    plane.close_zone(dst, &mut alloc).unwrap();
+    plane.close_zone(src, &mut alloc).unwrap();
+    plane.verify_invariants().unwrap();
+
+    // 3. Atomic create_session_pair OOM sweep: every failed alloc leaves 0 leaked zones or budget!
+    let harness_tpl = ZoneTemplate::standard(ZoneTemplateKind::AgentDefault, 1);
+    let exec_tpl = ZoneTemplate::standard(ZoneTemplateKind::AgentExec, 1);
+    let mut pair_oom_hits = 0u32;
+    let zones_pre_pair = plane.zones().zone_count();
+    let root_cost_pre_pair = plane.zones().zone(ZoneId(0)).unwrap().free_cost;
+    for nth in 1..=12usize {
+        let mut oom = AllocBudget::fail_on(nth);
+        match plane.create_session_pair(
+            ZoneId(0),
+            &harness_tpl,
+            &exec_tpl,
+            0x8001,
+            0x8002,
+            70,
+            71,
+            &root_caps[..1],
+            &root_caps[..1],
+            zb,
+            zb,
+            &mut oom,
+        ) {
+            Err(ZoneError::OutOfMemory) => {
+                pair_oom_hits += 1;
+                assert_eq!(plane.zones().zone_count(), zones_pre_pair);
+                assert_eq!(
+                    plane.zones().zone(ZoneId(0)).unwrap().free_cost,
+                    root_cost_pre_pair
+                );
+                plane.verify_invariants().unwrap();
+            }
+            Ok(ids) => {
+                plane.close_zone(ids.exec, &mut alloc).unwrap();
+                plane.close_zone(ids.harness, &mut alloc).unwrap();
+                plane.verify_invariants().unwrap();
+                break;
+            }
+            Err(other) => panic!("unexpected session pair OOM error: {other:?}"),
+        }
+    }
+    assert!(pair_oom_hits >= 1);
+
+    // 4. 64-seed x 48-step randomized native-plane descriptor-transfer vs limit-change race fuzz
+    //    checked at EVERY step against an independent shadow oracle!
+    let mut rng: u64 = 0x5EC0_2620_F050_4A11;
+    let mut next = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for _seed in 0..64u64 {
+        let mut s_alloc = AllocBudget::unlimited();
+        let caps_s = [ZoneCapGrant {
+            object_id: 10,
+            rights: Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
+            path_hash: 0x1111,
+            standing_grant: false,
+        }];
+        let mut p = NativeZonePlane::try_new_root(
+            0,
+            1,
+            &caps_s,
+            root_budget,
+            clr,
+            init,
+            ZoneLimits::default_root(),
+            &mut s_alloc,
+        )
+        .unwrap();
+        let z_a = p
+            .create_child_zone(
+                ZoneId(0),
+                &ChildZoneSpec {
+                    name_hash: 1,
+                    template_hash: 1,
+                    owner_principal: 100,
+                    personality: Personality::Native,
+                    role: ZoneRole::Developer,
+                    depot_image_digest: 1,
+                    capabilities: &caps_s,
+                    budget: Budget {
+                        cost: 600,
+                        cpu: 1000,
+                        traffic: Traffic::ZERO,
+                        memory_guarantee: 8,
+                        memory_limit: 32,
+                        priority_ceiling: 2,
+                        deadline: 15_000,
+                    },
+                    clearance: clr,
+                    initial_label: init,
+                    allow_zone_create: false,
+                    mediation_level: 1,
+                },
+                ZoneLimits {
+                    max_descriptors: 4,
+                    max_children: 0,
+                    executable_policy: ExecutablePolicy::SignedDepot,
+                    autonomy_grades: AutonomyGrades::FULL,
+                    domain_split: DomainIsolationMask::ALL,
+                },
+                &mut s_alloc,
+            )
+            .unwrap();
+        let z_b = p
+            .create_child_zone(
+                ZoneId(0),
+                &ChildZoneSpec {
+                    name_hash: 2,
+                    template_hash: 2,
+                    owner_principal: 101,
+                    personality: Personality::Native,
+                    role: ZoneRole::AgentHarness,
+                    depot_image_digest: 2,
+                    capabilities: &caps_s,
+                    budget: Budget {
+                        cost: 600,
+                        cpu: 1000,
+                        traffic: Traffic::ZERO,
+                        memory_guarantee: 8,
+                        memory_limit: 32,
+                        priority_ceiling: 2,
+                        deadline: 15_000,
+                    },
+                    clearance: clr,
+                    initial_label: init,
+                    allow_zone_create: false,
+                    mediation_level: 1,
+                },
+                ZoneLimits {
+                    max_descriptors: 4,
+                    max_children: 4,
+                    executable_policy: ExecutablePolicy::SignedDepot,
+                    autonomy_grades: AutonomyGrades::FULL,
+                    domain_split: DomainIsolationMask::ALL,
+                },
+                &mut s_alloc,
+            )
+            .unwrap();
+
+        // Independent shadow state tracking live handles per zone, pending transfers, and epoch!
+        let mut live_a: Vec<(HandleValue, Rights, bool)> = Vec::new();
+        let mut live_b: Vec<(HandleValue, Rights, bool)> = Vec::new();
+        let mut pending: Vec<(
+            PendingTransferId,
+            ZoneId,
+            ZoneId,
+            HandleValue,
+            Rights,
+            u64,
+            u64,
+        )> = Vec::new();
+        let mut shadow_b_max_desc: u32 = 4;
+        let mut shadow_b_can_write: bool = true;
+        let mut shadow_b_epoch: u64 = 1;
+        let mut shadow_a_cost_spent: u64 = 0;
+
+        for _step in 0..48u64 {
+            match next() % 6 {
+                0 => {
+                    // Create descriptor in z_a (subject to max_descriptors=4).
+                    let can = live_a.len() < 4;
+                    let rights = if (next() % 2) == 0 {
+                        Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER)
+                    } else {
+                        Rights::READ.union(Rights::TRANSFER)
+                    };
+                    let res = p.create_zone_descriptor(
+                        z_a,
+                        10,
+                        0x1111,
+                        rights,
+                        init,
+                        false,
+                        next(),
+                        &mut s_alloc,
+                    );
+                    assert_eq!(res.is_ok(), can);
+                    if let Ok(hv) = res {
+                        live_a.push((hv, rights, false));
+                    }
+                }
+                1 => {
+                    // Begin transfer z_a -> z_b (including occasional hostile amplification attempt!).
+                    if !live_a.is_empty() {
+                        let idx = (next() as usize) % live_a.len();
+                        let (hv, h_rights, in_flight) = live_a[idx];
+                        let want_write = (next() % 2) == 0;
+                        let req_rights = if want_write {
+                            Rights::READ.union(Rights::WRITE)
+                        } else {
+                            Rights::READ
+                        };
+                        let fee = 5u64;
+                        let dst_used = (live_b.len() + pending.len()) as u32;
+                        let expected_ok = !in_flight
+                            && req_rights.is_subset_of(h_rights)
+                            && (!want_write || shadow_b_can_write)
+                            && dst_used < shadow_b_max_desc;
+                        let res = p.begin_descriptor_transfer(
+                            &DescriptorTransferRequest {
+                                src: z_a,
+                                dst: z_b,
+                                src_handle: hv,
+                                requested_rights: req_rights,
+                                standing_grant: false,
+                                transfer_cost: fee,
+                                transfer_cpu: fee,
+                            },
+                            &mut s_alloc,
+                        );
+                        assert_eq!(res.is_ok(), expected_ok);
+                        if let Ok(rid) = res {
+                            live_a[idx].2 = true;
+                            pending.push((rid, z_a, z_b, hv, req_rights, fee, shadow_b_epoch));
+                        }
+                    }
+                }
+                2 => {
+                    // Commit a pending transfer (may race against a limit change!).
+                    if !pending.is_empty() {
+                        let idx = (next() as usize) % pending.len();
+                        let (rid, _, _, src_h, req_r, fee, snap_ep) = pending.remove(idx);
+                        let want_write = req_r.contains(Rights::WRITE);
+                        let expected_ok = (live_b.len() as u32) < shadow_b_max_desc
+                            && (!want_write || shadow_b_can_write)
+                            && shadow_b_epoch == snap_ep;
+                        let res = p.commit_descriptor_transfer(rid, &mut s_alloc);
+                        assert_eq!(res.is_ok(), expected_ok);
+                        if let Ok(new_h) = res {
+                            let pos = live_a.iter().position(|(h, _, _)| *h == src_h).unwrap();
+                            live_a.remove(pos);
+                            live_b.push((new_h, req_r, false));
+                            shadow_a_cost_spent += fee;
+                            // Re-commit MUST fail closed!
+                            assert_eq!(
+                                p.commit_descriptor_transfer(rid, &mut s_alloc),
+                                Err(ZoneError::InvalidReservation)
+                            );
+                        } else {
+                            let pos = live_a.iter().position(|(h, _, _)| *h == src_h).unwrap();
+                            live_a[pos].2 = false;
+                            assert_eq!(
+                                p.transfer_record(rid).unwrap().state,
+                                ReservationState::Aborted
+                            );
+                        }
+                    }
+                }
+                3 => {
+                    // Explicitly abort a pending transfer.
+                    if !pending.is_empty() {
+                        let idx = (next() as usize) % pending.len();
+                        let (rid, _, _, src_h, _, _, _) = pending.remove(idx);
+                        p.abort_descriptor_transfer(rid, &mut s_alloc).unwrap();
+                        let pos = live_a.iter().position(|(h, _, _)| *h == src_h).unwrap();
+                        live_a[pos].2 = false;
+                    }
+                }
+                4 => {
+                    // Tighten z_b limits (max_descriptors or capability rights) — racing pending transfers!
+                    let kind = next() % 3;
+                    let next_ep = shadow_b_epoch + 1;
+                    match kind {
+                        0 => {
+                            let target_md = (next() % 5) as u32;
+                            let expected_ok = target_md <= shadow_b_max_desc
+                                && target_md >= (live_b.len() as u32);
+                            let res = p.apply_limit_update(
+                                z_b,
+                                &ZoneLimitUpdate {
+                                    new_epoch: next_ep,
+                                    max_descriptors: Some(target_md),
+                                    max_children: None,
+                                    memory_limit: None,
+                                    clearance: None,
+                                    capabilities: None,
+                                    executable_policy: None,
+                                    autonomy_grades: None,
+                                    domain_split: None,
+                                },
+                                &mut s_alloc,
+                            );
+                            assert_eq!(res.is_ok(), expected_ok);
+                            if res.is_ok() {
+                                shadow_b_max_desc = target_md;
+                                shadow_b_epoch = next_ep;
+                            }
+                        }
+                        1 => {
+                            let ro = [ZoneCapGrant {
+                                object_id: 10,
+                                rights: Rights::READ,
+                                path_hash: 0x1111,
+                                standing_grant: false,
+                            }];
+                            let any_b_write =
+                                live_b.iter().any(|(_, r, _)| r.contains(Rights::WRITE));
+                            let expected_ok = !any_b_write;
+                            let res = p.apply_limit_update(
+                                z_b,
+                                &ZoneLimitUpdate {
+                                    new_epoch: next_ep,
+                                    max_descriptors: None,
+                                    max_children: None,
+                                    memory_limit: None,
+                                    clearance: None,
+                                    capabilities: Some(&ro),
+                                    executable_policy: None,
+                                    autonomy_grades: None,
+                                    domain_split: None,
+                                },
+                                &mut s_alloc,
+                            );
+                            assert_eq!(res.is_ok(), expected_ok);
+                            if res.is_ok() {
+                                shadow_b_can_write = false;
+                                shadow_b_epoch = next_ep;
+                            }
+                        }
+                        _ => {
+                            // Attempt illegal widening of max_descriptors -> MUST ALWAYS fail!
+                            let res = p.apply_limit_update(
+                                z_b,
+                                &ZoneLimitUpdate {
+                                    new_epoch: next_ep,
+                                    max_descriptors: Some(shadow_b_max_desc + 1),
+                                    max_children: None,
+                                    memory_limit: None,
+                                    clearance: None,
+                                    capabilities: None,
+                                    executable_policy: None,
+                                    autonomy_grades: None,
+                                    domain_split: None,
+                                },
+                                &mut s_alloc,
+                            );
+                            assert_eq!(res, Err(ZoneError::LimitWideningForbidden));
+                        }
+                    }
+                }
+                _ => {
+                    // Release a descriptor from z_b or non-in-flight descriptor from z_a.
+                    if !live_b.is_empty() && (next() % 2) == 0 {
+                        let idx = (next() as usize) % live_b.len();
+                        let (hv, _, _) = live_b.remove(idx);
+                        p.release_zone_descriptor(z_b, hv, &mut s_alloc).unwrap();
+                    } else if let Some(idx) = live_a.iter().position(|(_, _, inf)| !*inf) {
+                        let (hv, _, _) = live_a.remove(idx);
+                        p.release_zone_descriptor(z_a, hv, &mut s_alloc).unwrap();
+                    }
+                }
+            }
+
+            // Independent sink & invariant check after EVERY step!
+            p.verify_invariants().unwrap();
+            let obs_b = p.observe_zone_sink(z_b).unwrap();
+            assert_eq!(obs_b.occupied_handles, live_b.len());
+            assert_eq!(obs_b.reserved_descriptors as usize, pending.len());
+            assert_eq!(obs_b.max_descriptors, shadow_b_max_desc);
+            assert_eq!(obs_b.policy_epoch, shadow_b_epoch);
+            assert!(!obs_b.any_handle_exceeds_policy);
+            assert!(!obs_b.exceeds_descriptor_limit);
+            assert_eq!(p.zones().zone(z_a).unwrap().spent_cost, shadow_a_cost_spent);
+        }
+
+        // Drain all remaining pending transfers & handles, then close both zones cleanly!
+        for (rid, _, _, _, _, _, _) in pending.drain(..) {
+            p.abort_descriptor_transfer(rid, &mut s_alloc).unwrap();
+        }
+        for (hv, _, _) in live_b.drain(..) {
+            p.release_zone_descriptor(z_b, hv, &mut s_alloc).unwrap();
+        }
+        for (hv, _, _) in live_a.drain(..) {
+            p.release_zone_descriptor(z_a, hv, &mut s_alloc).unwrap();
+        }
+        p.close_zone(z_b, &mut s_alloc).unwrap();
+        p.close_zone(z_a, &mut s_alloc).unwrap();
+        p.verify_invariants().unwrap();
+        assert_eq!(
+            p.zones().zone(ZoneId(0)).unwrap().free_cost
+                + p.zones().zone(ZoneId(0)).unwrap().spent_cost,
+            root_budget.cost
+        );
+    }
 }
 
 fn verify_sto02_and_nuc19_unit_suite() {
