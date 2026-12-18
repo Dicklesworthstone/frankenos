@@ -2068,16 +2068,12 @@ pub fn encode_udp_eth_frame(
         .map_err(|_| NetError::OutOfMemory)?;
     ip_buf.resize(ip_cap, 0);
     let ip_len = encode_ipv4(
-        Ipv4Header {
-            src: src_ip,
-            dst: dst_ip,
-            proto: PROTO_UDP,
-            ttl: 64,
-            ident,
-            frag_offset: 0,
-            more_fragments: false,
-            payload_len: udp_len as u16,
-        },
+        src_ip,
+        dst_ip,
+        PROTO_UDP,
+        ident,
+        0,
+        false,
         &udp_buf.as_slice()[..udp_len],
         ip_buf.as_mut_slice(),
     )?;
@@ -2099,7 +2095,7 @@ pub fn decode_udp_eth_frame(frame: &[u8]) -> Result<(EthHeader, Ipv4Header, u16,
         return Err(NetError::InvalidIpHeader);
     }
     let (ip, udp_bytes) = decode_ipv4(ip_bytes)?;
-    if ip.proto != PROTO_UDP {
+    if ip.protocol != PROTO_UDP {
         return Err(NetError::InvalidIpHeader);
     }
     let (src_port, dst_port, payload) = decode_udp_ipv4(ip.src, ip.dst, udp_bytes)?;
