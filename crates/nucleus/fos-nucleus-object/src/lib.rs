@@ -1453,7 +1453,10 @@ impl ObjectManager {
                 }
                 let chain = entry.revocation_chain.as_slice();
                 for (i, &cell_id) in chain.iter().enumerate() {
-                    let cell = self.cells.get(cell_id).ok_or(ObjectError::InvalidSnapshot)?;
+                    let cell = self
+                        .cells
+                        .get(cell_id)
+                        .ok_or(ObjectError::InvalidSnapshot)?;
                     if cell.object_id != entry.object_id || chain[i + 1..].contains(&cell_id) {
                         return Err(ObjectError::InvalidSnapshot);
                     }
@@ -2306,8 +2309,9 @@ impl ObjectManager {
         self.revoke_object_by_id(accounting, entry.object_id, max_teardown_steps, budget)
     }
 
-    /// Internal/home-close Tier-1 whole-object revocation by object ID.
-    pub fn revoke_object_by_id<A: RegionAccounting>(
+    /// Tier-1 whole-object revocation by object ID, for an authorized handle or
+    /// home close only. Private: a bare object ID grants no authority (`fos-vet`).
+    fn revoke_object_by_id<A: RegionAccounting>(
         &mut self,
         accounting: &mut A,
         object_id: ObjectId,

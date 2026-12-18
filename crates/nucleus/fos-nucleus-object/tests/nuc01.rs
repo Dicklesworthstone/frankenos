@@ -8,9 +8,9 @@ use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{
     AtomicRevocationObject, CellDrainState, ConsumerKind, ConsumerSpec, CreateOptions,
     DeriveOptions, EntryFlags, HandleSlot, HandleTable, HandleTableSnapshot, HandleValue,
-    LinearizationEvent, MAX_REVOCATION_CHAIN_DEPTH, ObjectError, ObjectKind, ObjectManager,
-    RegionPhase, RevokeOutcome, Rights, SimpleRegionLedger, SlotGeneration, SlotState,
-    TicketClaimant, TransferSpec,
+    LinearizationEvent, MAX_REVOCATION_CHAIN_DEPTH, ObjectError, ObjectGeneration, ObjectKind,
+    ObjectManager, RegionPhase, RevokeOutcome, Rights, SimpleRegionLedger, SlotGeneration,
+    SlotState, TicketClaimant, TransferSpec,
 };
 
 #[cfg(miri)]
@@ -1043,12 +1043,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
             &mut budget,
         )
         .unwrap();
-    let p3_oid = mgr
-        .table(t_p3)
-        .unwrap()
-        .lookup_raw(h_p3)
-        .unwrap()
-        .object_id;
+    let p3_oid = mgr.table(t_p3).unwrap().lookup_raw(h_p3).unwrap().object_id;
     let _p3_c = mgr
         .register_consumer(
             &mut ledger,
@@ -1126,7 +1121,8 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         .revocation_chain
         .as_slice()[0];
     let mut cross_cell_snap = mgr.snapshot_table(t_p3, &mut budget).unwrap();
-    if let SlotState::Occupied(ref mut entry) = cross_cell_snap.slots.get_mut(h_b.slot).unwrap().state
+    if let SlotState::Occupied(ref mut entry) =
+        cross_cell_snap.slots.get_mut(h_b.slot).unwrap().state
     {
         entry.revocation_chain = entry.revocation_chain.try_push(a_cell_id).unwrap();
     }
@@ -1141,4 +1137,655 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
     assert!(atomic_live.is_grant_live(0, 1));
     assert_eq!(atomic_live.consumer_close_range(0, 1), 1);
     assert!(!atomic_live.is_grant_live(0, 1));
+}
+
+/// `fos-vet`: two holders and one object through transfer, close and final
+/// retirement. The entry owner moves to the receiver while the home stays, and
+/// a bare object ID or another table's handle number names nothing.
+#[test]
+fn fos_vet_two_holders_trace_transfer_close_and_retirement_and_bare_ids_grant_nothing() {
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(64, 64, 64, true, &mut budget).unwrap();
+    let home = ledger.open_child(0, 1, 16, 16, 16, &mut budget).unwrap();
+    let receiver = ledger.open_child(0, 2, 16, 16, 16, &mut budget).unwrap();
+    let mut mgr = ObjectManager::new(true);
+    let table_a = mgr.create_table(1, 8, u64::MAX, &mut budget).unwrap();
+    let table_b = mgr.create_table(2, 8, u64::MAX, &mut budget).unwrap();
+    let stranger = mgr.create_table(3, 8, u64::MAX, &mut budget).unwrap();
+    let charges = |ledger: &SimpleRegionLedger| {
+        [home, receiver].map(|region| ledger.region(region).unwrap().memory_local)
+    };
+    let all = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::DUPLICATE)
+        .union(Rights::TRANSFER);
+    let send = Rights::READ.union(Rights::TRANSFER);
+
+    let mut opts = CreateOptions::value_cell(7);
+    opts.initial_rights = all;
+    let a1 = mgr
+        .create_object(&mut ledger, table_a, home, opts, None, &mut budget)
+        .unwrap();
+    let object = mgr
+        .table(table_a)
+        .unwrap()
+        .lookup_raw(a1)
+        .unwrap()
+        .object_id;
+    // One unit for the object and one for each entry, all charged to the home.
+    assert_eq!(charges(&ledger), [2, 0]);
+
+    // Holder B has no entry yet: neither the object ID nor A's handle number
+    // reaches the object through B's table.
+    for bare in [HandleValue::new(object, 1), a1] {
+        assert_eq!(
+            mgr.read_value(&ledger, table_b, bare),
+            Err(ObjectError::StaleHandle)
+        );
+    }
+
+    let a2 = mgr
+        .duplicate(&mut ledger, table_a, a1, send, &mut budget)
+        .unwrap();
+    assert_eq!(charges(&ledger), [3, 0]);
+    let b1 = mgr
+        .transfer(
+            &mut ledger,
+            TransferSpec {
+                src_table: table_a,
+                handle: a2,
+                dst_table: table_b,
+                dst_region: receiver,
+                mask: Some(Rights::READ),
+            },
+            &mut budget,
+        )
+        .unwrap();
+
+    // The entry owner changed and its charge moved; the home did not.
+    let received = mgr.table(table_b).unwrap().lookup_raw(b1).unwrap();
+    assert_eq!((received.owner, received.rights), (receiver, Rights::READ));
+    assert_eq!(mgr.objects()[object].home, home);
+    assert_eq!(charges(&ledger), [2, 1]);
+    assert_eq!(mgr.read_value(&ledger, table_b, b1), Ok(7));
+    assert_eq!(
+        mgr.write_value(&ledger, table_b, b1, 8),
+        Err(ObjectError::RightsDenied)
+    );
+    assert_eq!(
+        mgr.read_value(&ledger, table_a, a2),
+        Err(ObjectError::StaleHandle)
+    );
+
+    // A table that never received the object gets nothing from any number
+    // naming it: the object ID, either holder's handle, or a retired handle.
+    for bare in [
+        HandleValue::new(object, 0),
+        HandleValue::new(object, 1),
+        a1,
+        a2,
+        b1,
+    ] {
+        assert_eq!(
+            mgr.read_value(&ledger, stranger, bare),
+            Err(ObjectError::StaleHandle)
+        );
+        assert_eq!(
+            mgr.duplicate(&mut ledger, stranger, bare, Rights::READ, &mut budget),
+            Err(ObjectError::StaleHandle)
+        );
+        assert_eq!(
+            mgr.revoke_whole_object(&mut ledger, stranger, bare, 8, &mut budget),
+            Err(ObjectError::StaleHandle)
+        );
+    }
+    assert!(!mgr.objects()[object].revoked);
+
+    mgr.release(&mut ledger, table_a, a1, &mut budget).unwrap();
+    assert!(!mgr.objects()[object].retired, "B still holds a reference");
+    assert_eq!(mgr.read_value(&ledger, table_b, b1), Ok(7));
+    mgr.release(&mut ledger, table_b, b1, &mut budget).unwrap();
+    assert!(mgr.objects()[object].retired);
+    // Entry charges are refunded; the object charge stays with the home until it closes.
+    assert_eq!(charges(&ledger), [1, 0]);
+    assert_eq!(
+        mgr.release(&mut ledger, table_b, b1, &mut budget),
+        Err(ObjectError::StaleHandle)
+    );
+
+    let expected = [
+        LinearizationEvent::ObjectCreated {
+            object_id: object,
+            kind: ObjectKind::ValueCell,
+            home,
+            generation: ObjectGeneration(1),
+            handle: a1,
+            rights: all,
+            memory_charge: 1,
+        },
+        LinearizationEvent::HandlePublished {
+            table_id: table_a,
+            handle: a2,
+            object_id: object,
+            owner: home,
+            rights: send,
+            revocation_depth: 0,
+        },
+        LinearizationEvent::HandleTransferred {
+            src_table: table_a,
+            old_handle: a2,
+            dst_table: table_b,
+            new_handle: b1,
+            object_id: object,
+            old_owner: home,
+            new_owner: receiver,
+            home,
+        },
+        LinearizationEvent::HandleReleased {
+            table_id: table_a,
+            handle: a1,
+            object_id: object,
+            owner: home,
+        },
+        LinearizationEvent::HandleReleased {
+            table_id: table_b,
+            handle: b1,
+            object_id: object,
+            owner: receiver,
+        },
+        LinearizationEvent::FinalReferenceRetired {
+            object_id: object,
+            home,
+        },
+    ];
+    let observed = mgr.events();
+    if let Some(step) =
+        (0..expected.len().max(observed.len())).find(|&i| expected.get(i) != observed.get(i))
+    {
+        panic!(
+            "fos-vet trace first differs at step {step}: expected {:?}, observed {:?}\nobserved trace: {observed:#?}",
+            expected.get(step),
+            observed.get(step)
+        );
+    }
+}
+
+/// `fos-s4e` + `fos-umt`: an old key cannot close its slot's replacement, a send
+/// refused for missing `TRANSFER` or for a full table moves nothing, and a sent
+/// derived handle stays revocable.
+#[test]
+fn fos_s4e_umt_old_keys_refused_sends_and_sent_revocation_chains() {
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(64, 64, 64, true, &mut budget).unwrap();
+    let home = ledger.open_child(0, 1, 16, 16, 16, &mut budget).unwrap();
+    let receiver = ledger.open_child(0, 2, 16, 16, 16, &mut budget).unwrap();
+    let mut mgr = ObjectManager::new(true);
+    let table = mgr.create_table(1, 8, u64::MAX, &mut budget).unwrap();
+    let roomy = mgr.create_table(2, 4, u64::MAX, &mut budget).unwrap();
+    let full = mgr.create_table(3, 1, u64::MAX, &mut budget).unwrap();
+
+    let old = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            home,
+            CreateOptions::value_cell(1),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    mgr.release(&mut ledger, table, old, &mut budget).unwrap();
+    let new = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            home,
+            CreateOptions::value_cell(2),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(new.slot, old.slot);
+    assert_eq!(
+        mgr.release(&mut ledger, table, old, &mut budget),
+        Err(ObjectError::StaleHandle)
+    );
+    assert_eq!(mgr.read_value(&ledger, table, new), Ok(2));
+
+    let read_only = mgr
+        .duplicate(&mut ledger, table, new, Rights::READ, &mut budget)
+        .unwrap();
+    let sendable = mgr
+        .duplicate(
+            &mut ledger,
+            table,
+            new,
+            Rights::READ.union(Rights::TRANSFER),
+            &mut budget,
+        )
+        .unwrap();
+    mgr.create_object(
+        &mut ledger,
+        full,
+        receiver,
+        CreateOptions::value_cell(0),
+        None,
+        &mut budget,
+    )
+    .unwrap();
+    let state = |mgr: &ObjectManager, ledger: &SimpleRegionLedger| {
+        (
+            [home, receiver].map(|r| ledger.region(r).unwrap().clone()),
+            [table, roomy, full].map(|t| mgr.table(t).unwrap().slots().to_vec()),
+            mgr.events().len(),
+        )
+    };
+    let before = state(&mgr, &ledger);
+    for (handle, dst_table, refusal) in [
+        (read_only, roomy, ObjectError::RightsDenied),
+        (sendable, full, ObjectError::SlotsExhausted),
+    ] {
+        let spec = TransferSpec {
+            src_table: table,
+            handle,
+            dst_table,
+            dst_region: receiver,
+            mask: None,
+        };
+        assert_eq!(mgr.transfer(&mut ledger, spec, &mut budget), Err(refusal));
+        assert_eq!(state(&mgr, &ledger), before, "{refusal:?} moved something");
+        assert_eq!(mgr.read_value(&ledger, table, handle), Ok(2));
+    }
+
+    // A sent derived handle keeps its revocation chain: revoking the cell
+    // reaches the recipient, and the undelegated handle keeps working.
+    let mut opts = CreateOptions::value_cell(3);
+    opts.initial_rights = Rights::READ
+        .union(Rights::DUPLICATE)
+        .union(Rights::TRANSFER)
+        .union(Rights::DERIVE_REVOCABLE);
+    let root = mgr
+        .create_object(&mut ledger, table, home, opts, None, &mut budget)
+        .unwrap();
+    let (derived, revoker) = mgr
+        .derive_revocable(
+            &mut ledger,
+            table,
+            root,
+            Rights::READ.union(Rights::TRANSFER),
+            DeriveOptions { unmaps: false },
+            &mut budget,
+        )
+        .unwrap();
+    let sent = mgr
+        .transfer(
+            &mut ledger,
+            TransferSpec {
+                src_table: table,
+                handle: derived,
+                dst_table: roomy,
+                dst_region: receiver,
+                mask: None,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    let chain = mgr
+        .table(roomy)
+        .unwrap()
+        .lookup_raw(sent)
+        .unwrap()
+        .revocation_chain;
+    assert_eq!(chain.as_slice().len(), 1);
+    assert_eq!(
+        mgr.revoke_cell(&mut ledger, table, revoker, 8, &mut budget),
+        Ok(RevokeOutcome::Retired)
+    );
+    assert_eq!(
+        mgr.read_value(&ledger, roomy, sent),
+        Err(ObjectError::Revoked)
+    );
+    assert_eq!(mgr.read_value(&ledger, table, root), Ok(3));
+}
+
+/// `fos-58i` + `fos-574`: repeated selective revokes share one fence and the
+/// drain claims each ticket once while a sibling derivative stays usable; a
+/// rehome refused for funds or a closing destination changes neither ledger,
+/// and opposite-direction rehomes end in the same ledgers in either order.
+#[test]
+fn fos_58i_574_one_fence_sibling_survives_and_rehomes_are_atomic_and_order_free() {
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(64, 64, 64, true, &mut budget).unwrap();
+    let home = ledger.open_child(0, 1, 16, 16, 16, &mut budget).unwrap();
+    let other = ledger.open_child(0, 2, 16, 16, 16, &mut budget).unwrap();
+    let poor = ledger.open_child(0, 3, 2, 2, 2, &mut budget).unwrap();
+    let closing = ledger.open_child(0, 4, 16, 16, 16, &mut budget).unwrap();
+    ledger.set_phase(closing, RegionPhase::Draining).unwrap();
+    let mut mgr = ObjectManager::new(true);
+    let table = mgr.create_table(1, 16, u64::MAX, &mut budget).unwrap();
+    let root = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            home,
+            CreateOptions::memory_object(88, 2),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let [(derived, revoker), (sibling, _)] = [0, 1].map(|_| {
+        mgr.derive_revocable(
+            &mut ledger,
+            table,
+            root,
+            Rights::DEFAULT_REHOMEABLE,
+            DeriveOptions { unmaps: true },
+            &mut budget,
+        )
+        .unwrap()
+    });
+    let dma = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: table,
+                handle: derived,
+                consumer_region: other,
+                kind: ConsumerKind::DeviceDma,
+                dma_stalled: true,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            mgr.revoke_cell(&mut ledger, table, revoker, 16, &mut budget),
+            Ok(RevokeOutcome::Draining)
+        );
+    }
+    assert_eq!(
+        mgr.read_value(&ledger, table, derived),
+        Err(ObjectError::Revoked)
+    );
+    assert_eq!(mgr.read_value(&ledger, table, sibling), Ok(88));
+    mgr.quiesce_consumer_dma(dma).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            mgr.revoke_cell(&mut ledger, table, revoker, 16, &mut budget),
+            Ok(RevokeOutcome::Retired)
+        );
+    }
+    let count =
+        |want: fn(&LinearizationEvent) -> bool| mgr.events().iter().filter(|e| want(e)).count();
+    assert_eq!(
+        count(|e| matches!(e, LinearizationEvent::CellRevoked { .. })),
+        1
+    );
+    assert_eq!(
+        count(|e| matches!(e, LinearizationEvent::ConsumerTornDown { .. })),
+        1
+    );
+    assert_eq!(mgr.read_value(&ledger, table, sibling), Ok(88));
+
+    let regions = [home, other, poor, closing];
+    let before = regions.map(|r| ledger.region(r).unwrap().clone());
+    for (to, refusal) in [
+        (poor, ObjectError::BudgetExhausted),
+        (closing, ObjectError::RegionClosing),
+    ] {
+        assert_eq!(
+            mgr.object_rehome(&mut ledger, table, root, to, &mut budget),
+            Err(refusal)
+        );
+        assert_eq!(regions.map(|r| ledger.region(r).unwrap().clone()), before);
+        assert_eq!(mgr.objects()[0].home, home);
+    }
+    // A funded rehome moves the object's memory (record and two pages) and its
+    // teardown unit together; entries stay charged to their owners.
+    let liability = |ledger: &SimpleRegionLedger| {
+        [home, other].map(|r| {
+            let r = ledger.region(r).unwrap();
+            (r.memory_local, r.cpu_protected)
+        })
+    };
+    let [(home_mem, home_td), (other_mem, other_td)] = liability(&ledger);
+    mgr.object_rehome(&mut ledger, table, root, other, &mut budget)
+        .unwrap();
+    assert_eq!(
+        liability(&ledger),
+        [(home_mem - 3, home_td - 1), (other_mem + 3, other_td + 1)]
+    );
+
+    // Opposite-direction rehomes from identical states, in both orders.
+    let finals = [[0, 1], [1, 0]].map(|order| {
+        let mut budget = AllocBudget::unlimited();
+        let mut ledger = SimpleRegionLedger::new_root(64, 64, 64, true, &mut budget).unwrap();
+        let a = ledger.open_child(0, 1, 16, 16, 16, &mut budget).unwrap();
+        let b = ledger.open_child(0, 2, 16, 16, 16, &mut budget).unwrap();
+        let mut mgr = ObjectManager::new(true);
+        let table = mgr.create_table(1, 8, u64::MAX, &mut budget).unwrap();
+        let moves = [(a, 2, b), (b, 1, a)].map(|(from, pages, to)| {
+            let handle = mgr
+                .create_object(
+                    &mut ledger,
+                    table,
+                    from,
+                    CreateOptions::memory_object(1, pages),
+                    None,
+                    &mut budget,
+                )
+                .unwrap();
+            (handle, to)
+        });
+        let total = |l: &SimpleRegionLedger| {
+            [a, b]
+                .map(|r| l.region(r).unwrap())
+                .iter()
+                .map(|r| (r.memory_local, r.cpu_protected))
+                .fold((0, 0), |acc, x| (acc.0 + x.0, acc.1 + x.1))
+        };
+        let total_before = total(&ledger);
+        for index in order {
+            let (handle, to) = moves[index];
+            mgr.object_rehome(&mut ledger, table, handle, to, &mut budget)
+                .unwrap();
+        }
+        assert_eq!(total(&ledger), total_before);
+        (
+            [a, b].map(|r| ledger.region(r).unwrap().clone()),
+            mgr.objects().iter().map(|o| o.home).collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(finals[0], finals[1]);
+    assert_eq!(finals[0].1, vec![2, 1]);
+}
+
+/// `fos-heu`: whole-object revocation against handle and consumer publication
+/// in both orders, and the same for the atomic grant table. Published first,
+/// the grant and its mapping are revoked and torn down; fenced first,
+/// publication is refused and leaves no slot, consumer, grant or charge.
+#[test]
+fn fos_heu_publication_and_whole_object_fence_in_both_orders() {
+    for fence_first in [false, true] {
+        let mut budget = AllocBudget::unlimited();
+        let mut ledger = SimpleRegionLedger::new_root(64, 64, 64, true, &mut budget).unwrap();
+        let home = ledger.open_child(0, 1, 16, 16, 16, &mut budget).unwrap();
+        let other = ledger.open_child(0, 2, 16, 16, 16, &mut budget).unwrap();
+        let mut mgr = ObjectManager::new(true);
+        let table = mgr.create_table(1, 8, u64::MAX, &mut budget).unwrap();
+        let h = mgr
+            .create_object(
+                &mut ledger,
+                table,
+                home,
+                CreateOptions::memory_object(5, 1),
+                None,
+                &mut budget,
+            )
+            .unwrap();
+        let spec = ConsumerSpec {
+            table_id: table,
+            handle: h,
+            consumer_region: other,
+            kind: ConsumerKind::Mapping,
+            dma_stalled: false,
+        };
+        let footprint = |mgr: &ObjectManager, ledger: &SimpleRegionLedger| {
+            (
+                [home, other].map(|r| ledger.region(r).unwrap().clone()),
+                mgr.table(table).unwrap().occupied_count(),
+                mgr.consumers().len(),
+            )
+        };
+        if fence_first {
+            assert_eq!(
+                mgr.revoke_whole_object(&mut ledger, table, h, 8, &mut budget),
+                Ok(RevokeOutcome::Retired)
+            );
+            let fenced = footprint(&mgr, &ledger);
+            assert_eq!(
+                mgr.duplicate(&mut ledger, table, h, Rights::READ, &mut budget),
+                Err(ObjectError::Revoked)
+            );
+            assert_eq!(
+                mgr.register_consumer(&mut ledger, spec, &mut budget),
+                Err(ObjectError::Revoked)
+            );
+            assert_eq!(footprint(&mgr, &ledger), fenced);
+        } else {
+            let dup = mgr
+                .duplicate(&mut ledger, table, h, Rights::READ, &mut budget)
+                .unwrap();
+            let consumer = mgr
+                .register_consumer(&mut ledger, spec, &mut budget)
+                .unwrap();
+            assert_eq!(
+                mgr.revoke_whole_object(&mut ledger, table, h, 8, &mut budget),
+                Ok(RevokeOutcome::Retired)
+            );
+            assert_eq!(
+                mgr.read_value(&ledger, table, dup),
+                Err(ObjectError::Revoked)
+            );
+            assert!(!mgr.consumers()[consumer].active);
+            assert_eq!(mgr.census().active_consumers_total, 0);
+        }
+        assert_eq!(mgr.objects()[0].generation, ObjectGeneration(2));
+    }
+
+    // The atomic grant table, both orders. After the fence no grant is
+    // published at either generation, and none is left unclaimed.
+    let mut budget = AllocBudget::unlimited();
+    let grants = AtomicRevocationObject::try_new(2, &mut budget).unwrap();
+    assert_eq!(grants.publish_grant(0, 1, false), Ok(1));
+    assert_eq!(grants.revoke_whole_object(), (2, 1, 0));
+    assert_eq!(grants.totals(), (1, 1));
+    let grants = AtomicRevocationObject::try_new(2, &mut budget).unwrap();
+    assert_eq!(grants.revoke_whole_object(), (2, 0, 0));
+    for (slot, generation) in [(0, 1), (1, 2)] {
+        assert_eq!(
+            grants.publish_grant(slot, generation, false),
+            Err(ObjectError::Revoked)
+        );
+    }
+    assert_eq!(grants.totals(), (0, 0));
+    assert_eq!(grants.remaining_active_mappings(), 0);
+    assert!(grants.cell_retired());
+}
+
+/// `fos-574`: an entry promotion that the ancestor cannot fund is refused with no
+/// state change. The ancestor pays one teardown unit for the slot it accepts, and
+/// the promotion succeeds once one unit is free. Every count below follows from
+/// the charge rules: a region keeps 1 teardown unit as its close reserve, a child
+/// takes its CPU grant from the parent, and an object and its entry each charge
+/// 1 memory and 1 teardown unit.
+#[test]
+fn fos_574_unfunded_entry_promotion_is_refused_without_state_change() {
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(64, 64, 64, true, &mut budget).unwrap();
+    let parent = ledger.open_child(0, 9, 32, 32, 9, &mut budget).unwrap();
+    let child = ledger
+        .open_child(parent, 9, 12, 12, 4, &mut budget)
+        .unwrap();
+    let mut mgr = ObjectManager::new(true);
+    let table = mgr.create_table(9, 8, u64::MAX, &mut budget).unwrap();
+    let accept = CreateOptions {
+        kind: ObjectKind::Region,
+        initial_rights: Rights::ACCEPT_ENTRY,
+        initial_value: 0,
+        page_charge: 0,
+        label: 0,
+        pinned: false,
+        custody_bound: false,
+        sealed_executable: false,
+        entry_flags: EntryFlags::ordinary(),
+    };
+    let parent_h = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            parent,
+            accept,
+            Some(parent),
+            &mut budget,
+        )
+        .unwrap();
+    let filler = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            parent,
+            CreateOptions::value_cell(1),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let entry = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            child,
+            CreateOptions::value_cell(5),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let reserve = |ledger: &SimpleRegionLedger, r| {
+        let rec = ledger.region(r).unwrap();
+        (rec.memory_local, rec.cpu_free, rec.cpu_protected)
+    };
+    // Parent: 9 - 1 reserve - 4 to the child - 2 region handle - 2 filler = 0 free.
+    let parent_full = (2 + 2, 9 - 1 - 4 - 2 - 2, 1 + 2 + 2);
+    // Child: 4 - 1 reserve - 2 for the entry's object and slot = 1 free.
+    let child_before = (2, 4 - 1 - 2, 1 + 2);
+    assert_eq!(reserve(&ledger, parent), parent_full);
+    assert_eq!(reserve(&ledger, child), child_before);
+
+    let events = mgr.events().len();
+    assert_eq!(
+        mgr.handle_rehome(&mut ledger, table, entry, parent_h, &mut budget),
+        Err(ObjectError::BudgetExhausted)
+    );
+    assert_eq!(
+        mgr.table(table).unwrap().lookup_raw(entry).unwrap().owner,
+        child
+    );
+    assert_eq!(reserve(&ledger, parent), parent_full);
+    assert_eq!(reserve(&ledger, child), child_before);
+    assert_eq!(mgr.events().len(), events);
+
+    // Releasing the filler's slot frees one unit; the promotion then moves the
+    // slot's 1 + 1 from child to parent and nothing else.
+    mgr.release(&mut ledger, table, filler, &mut budget)
+        .unwrap();
+    assert_eq!(reserve(&ledger, parent), (3, 1, 4));
+    mgr.handle_rehome(&mut ledger, table, entry, parent_h, &mut budget)
+        .unwrap();
+    assert_eq!(
+        mgr.table(table).unwrap().lookup_raw(entry).unwrap().owner,
+        parent
+    );
+    assert_eq!(reserve(&ledger, parent), (4, 0, 5));
+    assert_eq!(reserve(&ledger, child), (1, 2, 2));
+    assert_eq!(mgr.read_value(&ledger, table, entry), Ok(5));
 }

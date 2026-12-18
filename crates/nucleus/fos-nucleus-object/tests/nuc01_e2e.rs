@@ -6,6 +6,10 @@ use fos_nucleus_object::{
     ConsumerKind, ConsumerSpec, CreateOptions, DeriveOptions, ObjectError, ObjectManager,
     RegionPhase, RevokeOutcome, Rights, SimpleRegionLedger, TransferSpec,
 };
+#[cfg(not(miri))]
+use std::path::Path;
+#[cfg(not(miri))]
+use std::process::Command;
 
 #[test]
 fn nuc01_e2e_harness_passes_controls() {
@@ -97,4 +101,60 @@ fn nuc01_e2e_harness_passes_controls() {
         Err(ObjectError::StaleHandle)
     );
     assert_eq!(mgr.census().active_consumers_on_revoked_objects, 0);
+}
+
+/// `fos-27m`: the scripted run judges every CLI row against the step and field
+/// tables in `scripts/test_nuc01_e2e.py`, reconciles the frozen case list and
+/// maps each case to its unit tests. A missing binary must report did-not-run.
+#[test]
+#[cfg(not(miri))]
+fn fos_27m_scripted_rows_match_independent_expectations() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let run = |bin: &str| {
+        Command::new("python3")
+            .args([
+                "-IB",
+                "scripts/test_nuc01_e2e.py",
+                "--lane",
+                "simulated",
+                "--bin",
+                bin,
+            ])
+            .current_dir(&root)
+            .output()
+            .expect("launch NUC.01 harness")
+    };
+    let output = run(env!("CARGO_BIN_EXE_fos-nucleus-object"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "NUC.01 harness failed (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    for field in [
+        "\"status\": \"passed\"",
+        "\"cases_expected\": 13",
+        "\"cases_passed\": 13",
+        "\"cases_failed\": 0",
+        "\"cases_unrun\": 0",
+        "\"gaps\": []",
+    ] {
+        assert!(
+            stdout.contains(field),
+            "NUC.01 summary lacks {field}:\n{stdout}"
+        );
+    }
+
+    let missing = run("crates/nucleus/fos-nucleus-object/no-such-binary");
+    let missing_out = String::from_utf8_lossy(&missing.stdout);
+    assert_eq!(
+        missing.status.code(),
+        Some(2),
+        "a missing binary must exit 2:\n{missing_out}"
+    );
+    assert!(
+        missing_out.contains("\"status\": \"did-not-run\""),
+        "{missing_out}"
+    );
 }
