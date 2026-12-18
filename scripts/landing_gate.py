@@ -302,6 +302,7 @@ ISOLATED = {
         cases={
             "nuc21": [
                 "fos_c6l_fallible_vec_and_map_match_std_models_and_rollback_on_alloc_failure",
+                "fos_c6l_refused_values_return_to_the_caller_and_every_value_drops_once",
                 "fos_e6n_radix_tree_concurrent_lookup_reclamation_and_linearizable_model",
                 "fos_4sup2_radix_oom_rollback_and_key_bounds_refused",
             ],

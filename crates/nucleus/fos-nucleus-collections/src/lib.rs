@@ -41,6 +41,20 @@ impl From<SyncError> for CollectionError {
     }
 }
 
+/// A refused insertion hands the offered value back with the reason, so the
+/// caller keeps ownership and can retry or release it on its own path.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Refused<T> {
+    pub error: CollectionError,
+    pub value: T,
+}
+
+impl<T> From<Refused<T>> for CollectionError {
+    fn from(refused: Refused<T>) -> Self {
+        refused.error
+    }
+}
+
 /// Fallible kernel vector (`fos-c6l`): every growth path charges `AllocBudget` and
 /// reserves via `try_reserve` before mutating, guaranteeing exact pre-op rollback.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -119,26 +133,52 @@ impl<T> FallibleVec<T> {
         Ok(())
     }
 
-    /// Push one element fallibly. Charges `budget` only when growing capacity.
-    pub fn try_push(&mut self, value: T, budget: &mut AllocBudget) -> Result<(), CollectionError> {
-        self.try_reserve(1, budget)?;
+    /// Push one element, handing it back in `Refused` if growth is refused.
+    pub fn try_push_owned(&mut self, value: T, budget: &mut AllocBudget) -> Result<(), Refused<T>> {
+        if let Err(error) = self.try_reserve(1, budget) {
+            return Err(Refused { error, value });
+        }
         self.inner.push(value);
         Ok(())
     }
 
-    /// Preserve relative order. Validate and fund the shift before moving any element.
+    /// Push one element fallibly. Charges `budget` only when growing capacity.
+    /// A refused value is dropped; `try_push_owned` returns it instead.
+    pub fn try_push(&mut self, value: T, budget: &mut AllocBudget) -> Result<(), CollectionError> {
+        self.try_push_owned(value, budget)
+            .map_err(|refused| refused.error)
+    }
+
+    /// Preserve relative order. Validate and fund the shift before moving any
+    /// element, handing the value back in `Refused` on either refusal.
+    pub fn try_insert_owned(
+        &mut self,
+        index: usize,
+        value: T,
+        budget: &mut AllocBudget,
+    ) -> Result<(), Refused<T>> {
+        let funded = if index > self.len() {
+            Err(CollectionError::IndexOutOfBounds)
+        } else {
+            self.try_reserve(1, budget)
+        };
+        if let Err(error) = funded {
+            return Err(Refused { error, value });
+        }
+        self.inner.insert(index, value);
+        Ok(())
+    }
+
+    /// Preserve relative order. A refused value is dropped; `try_insert_owned`
+    /// returns it instead.
     pub fn try_insert(
         &mut self,
         index: usize,
         value: T,
         budget: &mut AllocBudget,
     ) -> Result<(), CollectionError> {
-        if index > self.len() {
-            return Err(CollectionError::IndexOutOfBounds);
-        }
-        self.try_reserve(1, budget)?;
-        self.inner.insert(index, value);
-        Ok(())
+        self.try_insert_owned(index, value, budget)
+            .map_err(|refused| refused.error)
     }
 
     /// Extend from slice atomically: reserves exact headroom up front so partial copy never occurs.
@@ -232,28 +272,51 @@ impl<K: Ord, V> FallibleMap<K, V> {
         Some(&mut self.entries[idx].1)
     }
 
-    /// Insert or update a key-value pair.
-    /// Updating an existing key performs ZERO allocations. Inserting a new key reserves
-    /// capacity before shifting or mutating, preserving exact pre-op snapshot on failure.
+    /// Insert or update a key-value pair, handing both back in `Refused` if a new
+    /// key's growth is refused. Updating an existing key performs ZERO allocations
+    /// and returns the old value. Inserting a new key reserves capacity before
+    /// shifting or mutating, preserving the exact pre-op snapshot on failure.
+    pub fn try_insert_owned(
+        &mut self,
+        key: K,
+        value: V,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<V>, Refused<(K, V)>> {
+        match self.entries.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(idx) => Ok(Some(core::mem::replace(&mut self.entries[idx].1, value))),
+            Err(insert_idx) => {
+                if self.entries.len() == self.entries.capacity() {
+                    let funded = budget
+                        .charge()
+                        .map_err(CollectionError::from)
+                        .and_then(|()| {
+                            self.entries
+                                .try_reserve(1)
+                                .map_err(|_| CollectionError::AllocFailed)
+                        });
+                    if let Err(error) = funded {
+                        return Err(Refused {
+                            error,
+                            value: (key, value),
+                        });
+                    }
+                }
+                self.entries.insert(insert_idx, (key, value));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Insert or update a key-value pair. A refused pair is dropped;
+    /// `try_insert_owned` returns it instead.
     pub fn try_insert(
         &mut self,
         key: K,
         value: V,
         budget: &mut AllocBudget,
     ) -> Result<Option<V>, CollectionError> {
-        match self.entries.binary_search_by(|(k, _)| k.cmp(&key)) {
-            Ok(idx) => Ok(Some(core::mem::replace(&mut self.entries[idx].1, value))),
-            Err(insert_idx) => {
-                if self.entries.len() == self.entries.capacity() {
-                    budget.charge()?;
-                    self.entries
-                        .try_reserve(1)
-                        .map_err(|_| CollectionError::AllocFailed)?;
-                }
-                self.entries.insert(insert_idx, (key, value));
-                Ok(None)
-            }
-        }
+        self.try_insert_owned(key, value, budget)
+            .map_err(|refused| refused.error)
     }
 
     /// Remove a key if present. Performs ZERO allocations.

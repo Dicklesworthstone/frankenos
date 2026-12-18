@@ -2,7 +2,9 @@
 //! `fos-nucleus-collections` (`NUC.21`, `fos-4sup2`).
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -327,4 +329,185 @@ fn fos_4sup2_radix_oom_rollback_and_key_bounds_refused() {
         dir.lookup(&foreign_guard, 1, &NoopYield),
         Err(CollectionError::DirectoryMismatch)
     );
+}
+
+/// Counts its own drops, so a test can prove no value is lost or dropped twice.
+#[derive(Debug)]
+struct Counted {
+    id: u32,
+    drops: Rc<Cell<u32>>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+const OFFERED: u32 = 24;
+
+/// Offers `OFFERED` counted values through `offer`. A refusal must hand back the
+/// offered value, change no contents and drop nothing. Returns the growth
+/// charges made and the refusals seen; every value must drop exactly once.
+fn offer_all<C>(
+    fail_at: Option<usize>,
+    mut offer: impl FnMut(&mut C, Counted, &mut AllocBudget) -> Result<(), (CollectionError, Counted)>,
+    ids: impl Fn(&C) -> Vec<u32>,
+) -> (usize, usize)
+where
+    C: Default,
+{
+    let drops = Rc::new(Cell::new(0));
+    let mut container = C::default();
+    let mut budget = AllocBudget {
+        allocations: 0,
+        fail_at,
+    };
+    let mut returned = Vec::new();
+    for id in 0..OFFERED {
+        let before = ids(&container);
+        let value = Counted {
+            id,
+            drops: Rc::clone(&drops),
+        };
+        if let Err((error, value)) = offer(&mut container, value, &mut budget) {
+            assert_eq!(error, CollectionError::AllocFailed, "fail_at {fail_at:?}");
+            assert_eq!(value.id, id, "fail_at {fail_at:?}: another value came back");
+            assert_eq!(
+                ids(&container),
+                before,
+                "fail_at {fail_at:?}: contents changed"
+            );
+            assert_eq!(
+                drops.get(),
+                0,
+                "fail_at {fail_at:?}: a refusal dropped a value"
+            );
+            returned.push(value);
+        }
+    }
+    let stored = ids(&container).len();
+    assert_eq!(stored + returned.len(), OFFERED as usize);
+    assert_eq!(drops.get(), 0);
+    drop(container);
+    let refusals = returned.len();
+    drop(returned);
+    assert_eq!(
+        drops.get(),
+        OFFERED,
+        "fail_at {fail_at:?}: drops not conserved"
+    );
+    (budget.allocations, refusals)
+}
+
+/// Refusing every growth point in turn: one refusal per point, none past the last.
+fn sweep<C: Default>(
+    name: &str,
+    offer: impl Fn(&mut C, Counted, &mut AllocBudget) -> Result<(), (CollectionError, Counted)>,
+    ids: impl Fn(&C) -> Vec<u32>,
+) {
+    let (charges, refusals) = offer_all(None, &offer, &ids);
+    assert_eq!(refusals, 0);
+    assert!(charges >= 3, "{name}: only {charges} growth points");
+    for fail_at in 1..=charges + 2 {
+        let (_, refusals) = offer_all(Some(fail_at), &offer, &ids);
+        assert_eq!(
+            refusals,
+            usize::from(fail_at <= charges),
+            "{name} fail_at {fail_at}"
+        );
+    }
+}
+
+#[test]
+fn fos_c6l_refused_values_return_to_the_caller_and_every_value_drops_once() {
+    let vec_ids = |v: &FallibleVec<Counted>| v.as_slice().iter().map(|c| c.id).collect();
+    sweep(
+        "push",
+        |v: &mut FallibleVec<Counted>, c, b| v.try_push_owned(c, b).map_err(|r| (r.error, r.value)),
+        vec_ids,
+    );
+    sweep(
+        "insert at front",
+        |v: &mut FallibleVec<Counted>, c, b| {
+            v.try_insert_owned(0, c, b).map_err(|r| (r.error, r.value))
+        },
+        vec_ids,
+    );
+    // New keys in descending order, so every insertion shifts the stored pairs.
+    let map_ids = |m: &FallibleMap<u32, Counted>| m.as_slice().iter().map(|(_, c)| c.id).collect();
+    sweep(
+        "map insert",
+        |m: &mut FallibleMap<u32, Counted>, c, b| {
+            let key = u32::MAX - c.id;
+            match m.try_insert_owned(key, c, b) {
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => panic!("key {key} was already present"),
+                Err(refused) => {
+                    assert_eq!(refused.value.0, key);
+                    Err((refused.error, refused.value.1))
+                }
+            }
+        },
+        map_ids,
+    );
+
+    let drops = Rc::new(Cell::new(0));
+    let counted = |id| Counted {
+        id,
+        drops: Rc::clone(&drops),
+    };
+    // An index past the end is refused before any charge, and the value comes back.
+    let mut fv = FallibleVec::new();
+    let mut budget = AllocBudget::fail_on(1);
+    let refused = fv.try_insert_owned(1, counted(7), &mut budget).unwrap_err();
+    assert_eq!(
+        (
+            refused.error,
+            refused.value.id,
+            budget.allocations,
+            fv.len()
+        ),
+        (CollectionError::IndexOutOfBounds, 7, 0, 0)
+    );
+    drop(refused);
+    assert_eq!(drops.get(), 1);
+    // Updating a key allocates nothing and hands back the replaced value.
+    let mut map = FallibleMap::new();
+    map.try_insert_owned(5, counted(1), &mut AllocBudget::unlimited())
+        .unwrap();
+    let mut no_growth = AllocBudget::fail_on(1);
+    let old = map
+        .try_insert_owned(5, counted(2), &mut no_growth)
+        .unwrap()
+        .expect("replaced value");
+    assert_eq!((old.id, drops.get(), no_growth.allocations), (1, 1, 0));
+    drop(old);
+    assert_eq!((map.get(&5).map(|c| c.id), drops.get()), (Some(2), 2));
+    // The plain forms drop exactly the refused value and nothing else.
+    fv.try_push(counted(3), &mut AllocBudget::unlimited())
+        .unwrap();
+    let full = fv.capacity() - fv.len();
+    for id in 0..full as u32 {
+        fv.try_push(counted(10 + id), &mut AllocBudget::fail_on(1))
+            .unwrap();
+    }
+    assert_eq!(
+        fv.try_push(counted(99), &mut AllocBudget::fail_on(1)),
+        Err(CollectionError::AllocFailed)
+    );
+    assert_eq!(drops.get(), 3);
+    for key in 10..(10 + map.capacity() - map.len()) as u32 {
+        map.try_insert(key, counted(key), &mut AllocBudget::fail_on(1))
+            .unwrap();
+    }
+    let full = map.len();
+    assert!(matches!(
+        map.try_insert(6, counted(98), &mut AllocBudget::fail_on(1)),
+        Err(CollectionError::AllocFailed)
+    ));
+    assert_eq!((drops.get(), map.len()), (4, full));
+    let stored = (fv.len() + map.len()) as u32;
+    drop((fv, map));
+    assert_eq!(drops.get(), 4 + stored);
 }

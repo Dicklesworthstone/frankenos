@@ -170,6 +170,8 @@ def validate_cli(case_id: str, payload: dict[str, object]) -> str | None:
 
 
 MIRI_TIMEOUT_S = 180
+# Every test in tests/nuc21.rs; a run with fewer passing never counts.
+NUC21_TESTS = 4
 
 
 def miri_available() -> bool:
@@ -219,7 +221,7 @@ def run_miri_seed(seed: int, target_dir: Path) -> tuple[bool, int | None, str]:
     except subprocess.TimeoutExpired:
         return False, None, f"did not finish within {MIRI_TIMEOUT_S}s"
     combined = proc.stdout + "\n" + proc.stderr
-    ok = proc.returncode == 0 and "3 passed; 0 failed" in combined
+    ok = proc.returncode == 0 and f"{NUC21_TESTS} passed; 0 failed" in combined
     return ok, proc.returncode, combined[-400:]
 
 

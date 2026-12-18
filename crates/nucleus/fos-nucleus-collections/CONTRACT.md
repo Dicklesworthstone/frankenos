@@ -8,7 +8,7 @@ Fallible `#![no_std]` + `alloc` kernel collections (`FallibleVec`, `FallibleMap`
 - **Purpose:** Provide fallible, budget-checked kernel data structures (`FallibleVec`, `FallibleMap`, sparse 2-level `RadixTree`) that never panic on OOM and roll back cleanly to the exact pre-operation state when `AllocBudget` refuses growth.
 - **Layer:** nucleus
 - **Principal:** Caller-owned library (Nucleus crates and lab tests supply explicit `AllocBudget` and `EpochDomain` instances).
-- **Provided Interfaces:** `FallibleVec`, `FallibleMap`, `RadixTree`, `CollectionError` (`src/lib.rs`, `src/main.rs`).
+- **Provided Interfaces:** `FallibleVec`, `FallibleMap`, `RadixTree`, `CollectionError`, `Refused` (`src/lib.rs`, `src/main.rs`).
 - **Consumed Interfaces:** `fos-frame-sync`.
 - **Grants:** none (caller-supplied — operates strictly on caller-owned memory budgets and epoch domains; zero ambient authority).
 - **Effects:** R0 (lock-free radix lookups, sorted map/vector reads), R1 (bounded, fallible in-memory insertions, removals, and epoch-deferred node retirement).
