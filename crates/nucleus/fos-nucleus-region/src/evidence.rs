@@ -43,6 +43,11 @@ pub enum EvidenceError {
     WouldBlockAuditCapacity,
     BudgetExhausted,
     AuditDegraded,
+    /// An ordinary record offered to the teardown reserve (`§7.10` rule 1).
+    NotTeardownRecord,
+    /// A caller other than bound `init`, or a service outside the measured boot chain, offered
+    /// a record to the supervision reserve (`§7.10` rule 3).
+    NotSupervisor,
     MissingInspectRight,
     HandleNotOwnedByCaller,
     InvariantViolation(&'static str),
@@ -63,6 +68,15 @@ pub enum AuditKind {
 
 impl AuditKind {
     pub const COUNT: usize = 8;
+
+    /// Records the teardown reserve carries (`§7.10` rule 3): finalization, containment, the
+    /// leak a finalizer aborts, and revocation. No path borrows it for ordinary traffic (rule 1).
+    pub const fn is_teardown(self) -> bool {
+        matches!(
+            self,
+            Self::ForcedFinalization | Self::ComponentFault | Self::ObligationLeak | Self::Revocation
+        )
+    }
 }
 
 /// Effect class for `FOS-INV-33` Warden permit gating during `audit_degraded`.
@@ -214,6 +228,10 @@ pub struct EvidenceRuntime {
     cpu_idle_credits: [u64; MAX_EVIDENCE_CPUS],
     regions: FallibleVec<ScopedRegionNode>,
     handles: FallibleVec<SimulatedHandle>,
+    /// `init`'s region, the only caller of the supervision reserve once bound (`§7.10` rule 3).
+    supervisor: Option<RegionId>,
+    /// Service codes of the measured boot chain `init` may restart through that reserve.
+    boot_chain: FallibleVec<u64>,
 }
 
 impl EvidenceRuntime {
@@ -258,7 +276,28 @@ impl EvidenceRuntime {
             cpu_idle_credits: [0; MAX_EVIDENCE_CPUS],
             regions: FallibleVec::new(),
             handles: FallibleVec::new(),
+            supervisor: None,
+            boot_chain: FallibleVec::new(),
         })
+    }
+
+    /// Bind the supervision reserve to `init`'s region and the measured boot chain it restarts,
+    /// such as `blockd` and `witnessd` (`§7.10` rule 3). Until bound, the reserve refuses every
+    /// caller. Binding happens once; an empty chain is refused.
+    pub fn bind_supervision(
+        &mut self,
+        init_region: RegionId,
+        chain: &[u64],
+        budget: &mut AllocBudget,
+    ) -> Result<(), EvidenceError> {
+        if self.supervisor.is_some() || chain.is_empty() {
+            return Err(EvidenceError::InvalidConfig);
+        }
+        self.boot_chain
+            .try_extend_from_slice(chain, budget)
+            .map_err(|_| EvidenceError::OutOfMemory)?;
+        self.supervisor = Some(init_region);
+        Ok(())
     }
 
     pub const fn audit_degraded(&self) -> bool {
@@ -609,6 +648,7 @@ impl EvidenceRuntime {
 
     /// Rule 3 (`FOS-INV-33`): Teardown NEVER waits! Uses dedicated teardown reserve; if full,
     /// increments exact `audit_drops_by_kind[kind]`, sets sticky `audit_degraded = true`, and returns `Ok(false)`.
+    /// An ordinary record is refused with `NotTeardownRecord` and changes nothing (rule 1).
     pub fn emit_teardown_audit(
         &mut self,
         zone_id: u64,
@@ -617,6 +657,9 @@ impl EvidenceRuntime {
         detail_code: u64,
         budget: &mut AllocBudget,
     ) -> Result<bool, EvidenceError> {
+        if !kind.is_teardown() {
+            return Err(EvidenceError::NotTeardownRecord);
+        }
         if self.teardown_ring.len() < self.teardown_cap {
             let seq = self.next_seq;
             self.teardown_ring
@@ -645,12 +688,17 @@ impl EvidenceRuntime {
 
     /// Rule 3 (`fos-3c5l`): Separate non-borrowable supervision path for `init` to restart the
     /// measured boot chain (`blockd`, `witnessd`). NEVER blocks on absent consumer!
+    /// Only the bound `init` region restarting a bound chain service may use it; an ordinary
+    /// spawn is refused with `NotSupervisor` and changes nothing.
     pub fn emit_supervision_restart(
         &mut self,
         region: RegionId,
         service_code: u64,
         budget: &mut AllocBudget,
     ) -> Result<bool, EvidenceError> {
+        if self.supervisor != Some(region) || !self.boot_chain.as_slice().contains(&service_code) {
+            return Err(EvidenceError::NotSupervisor);
+        }
         if self.supervision_ring.len() < self.supervision_cap {
             let seq = self.next_seq;
             self.supervision_ring
@@ -955,6 +1003,24 @@ impl EvidenceRuntime {
         }
         if self.telemetry_ring.len() > self.telemetry_cap {
             return Err(EvidenceError::InvariantViolation("telemetry ring overflow"));
+        }
+        if self
+            .teardown_ring
+            .as_slice()
+            .iter()
+            .any(|r| !r.kind.is_teardown())
+        {
+            return Err(EvidenceError::InvariantViolation(
+                "ordinary record in the teardown reserve",
+            ));
+        }
+        if self.supervision_ring.as_slice().iter().any(|r| {
+            Some(r.region) != self.supervisor
+                || !self.boot_chain.as_slice().contains(&r.detail_code)
+        }) {
+            return Err(EvidenceError::InvariantViolation(
+                "supervision reserve record outside init's measured boot chain",
+            ));
         }
         if self.ordinary_reserved != self.active_reservations.len() {
             return Err(EvidenceError::InvariantViolation(
