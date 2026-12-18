@@ -2950,6 +2950,11 @@ fn probe_nvme_if_present(
             if let Ok(line) = crate::ecam::nvme_line(attempt, &nc.claim, outcome) {
                 com1_write_str(line.as_str());
             }
+            if let Ok(probe) = outcome
+                && let Ok(line) = crate::ecam::nvme_gpt_line(attempt, &nc.claim, probe.gpt)
+            {
+                com1_write_str(line.as_str());
+            }
         }
         Err(crate::ecam::ScanError::Claim(err))
             if !matches!(err, fos_frame_pci::ClaimError::Full(_)) =>

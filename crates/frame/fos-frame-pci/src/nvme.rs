@@ -74,8 +74,48 @@ const NVM_READ: u8 = 0x02;
 /// Maximum sanitized ASCII model bytes emitted on the `FOS_NVME:probe` marker line.
 pub const MAX_MODEL_LEN: usize = 24;
 
+/// Maximum GPT partition entries scanned in the bounded bring-up probe.
+const MAX_GPT_ENTRIES: u32 = 1024;
+
+// GPT partition type GUIDs in UEFI mixed-endian byte layout (`uuid.bytes_le`).
+/// EFI System Partition (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
+pub const GPT_TYPE_ESP: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+/// Linux Filesystem Data (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`).
+pub const GPT_TYPE_LINUX_FS: [u8; 16] = [
+    0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
+];
+/// systemd Discoverable Partition Spec Linux Root x86-64 (`4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709`).
+pub const GPT_TYPE_LINUX_ROOT_X64: [u8; 16] = [
+    0xE3, 0xBC, 0x68, 0x4F, 0xCD, 0xE8, 0xB1, 0x4D, 0x96, 0xE7, 0xFB, 0xCA, 0xF9, 0x84, 0xB7, 0x09,
+];
+/// systemd Discoverable Partition Spec Linux Root ARM64 (`B921B045-1DF0-41C3-AF44-4C6F280D3FAE`).
+pub const GPT_TYPE_LINUX_ROOT_ARM64: [u8; 16] = [
+    0x45, 0xB0, 0x21, 0xB9, 0xF0, 0x1D, 0xC3, 0x41, 0xAF, 0x44, 0x4C, 0x6F, 0x28, 0x0D, 0x3F, 0xAE,
+];
+/// FrankenOS data partition type GUID (matches `fos-image` / `test_frm02_e2e.py`).
+pub const GPT_TYPE_FOS_DATA: [u8; 16] = [
+    0x07, 0x4F, 0x53, 0x46, 0x10, 0x21, 0x40, 0x07, 0x80, 0x07, 0x46, 0x52, 0x41, 0x4E, 0x4B, 0x07,
+];
+
+/// Verified GPT partition-table and filesystem superblock summary discovered via
+/// strictly read-only multi-LBA NVMe reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmeGptSummary {
+    pub parts: u16,
+    pub esp: Option<(u64, u64)>,
+    pub esp_boot_sig: bool,
+    pub esp_digest: Option<u64>,
+    pub data: Option<(u64, u64)>,
+    pub linux: Option<(u64, u64)>,
+    pub ext4_magic: bool,
+    pub ext4_block_size: u32,
+}
+
 /// Summary returned by [`probe_readonly`] after completing Identify Controller,
-/// Identify Namespace 1, I/O queue setup, and a strictly read-only LBA 0 read.
+/// Identify Namespace 1, I/O queue setup, a strictly read-only LBA 0 read, and
+/// CRC32-verified GPT / ESP / Linux ext4 superblock inspection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NvmeProbe {
     pub ver_major: u16,
@@ -87,6 +127,7 @@ pub struct NvmeProbe {
     pub lba_bytes: u32,
     pub mbr_sig: bool,
     pub sector0_digest: u64,
+    pub gpt: Result<Option<NvmeGptSummary>, &'static str>,
 }
 
 impl NvmeProbe {
@@ -556,24 +597,16 @@ fn run_enabled_probe<P: Port>(
     )?;
 
     // 5. Strictly read-only NVM Read of LBA 0 (NSID = 1, SLBA = 0, NLB = 0 -> 1 block).
-    zero_page(loan, data_pa)?;
     let mut io = QueuePair::new(pages[2], pages[3], 1, depth);
-    io.submit_and_wait(
-        loan, bar0, stride, poll_limit, NVM_READ, 1, data_pa, 0, 0, 0,
-    )?;
+    read_lba_into_data_page(&mut io, loan, bar0, stride, poll_limit, data_pa, 0, sectors)?;
 
     // Stream LBA 0 in 64-byte chunks to keep static stack usage minimal under EDK2.
-    let mut digest = 0xCBF2_9CE4_8422_2325u64;
-    let mut mbr_sig = false;
-    let mut chunk = [0u8; 64];
-    for off in (0..u64::from(lba_bytes)).step_by(64) {
-        loan.page_read(data_pa + off, &mut chunk)
-            .ok_or("nvme_dma_read")?;
-        digest = fnv1a64_extend(digest, &chunk);
-        if off == 448 {
-            mbr_sig = chunk[62] == 0x55 && chunk[63] == 0xAA;
-        }
-    }
+    let (digest, mbr_sig) = hash_data_page(loan, data_pa, lba_bytes)?;
+
+    // 6. Strictly read-only multi-LBA GPT CRC32, ESP, and Linux ext4 superblock scan.
+    let gpt = inspect_gpt_readonly(
+        &mut io, loan, bar0, stride, poll_limit, data_pa, sectors, lba_bytes,
+    );
 
     Ok(NvmeProbe {
         ver_major,
@@ -585,7 +618,292 @@ fn run_enabled_probe<P: Port>(
         lba_bytes,
         mbr_sig,
         sector0_digest: digest,
+        gpt,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_lba_into_data_page<P: Port>(
+    io: &mut QueuePair,
+    loan: &mut LentNvme<P>,
+    bar0: u64,
+    stride: u64,
+    poll_limit: u32,
+    data_pa: u64,
+    lba: u64,
+    sectors: u64,
+) -> Result<(), &'static str> {
+    if lba >= sectors {
+        return Err("nvme_out_of_range");
+    }
+    zero_page(loan, data_pa)?;
+    io.submit_and_wait(
+        loan,
+        bar0,
+        stride,
+        poll_limit,
+        NVM_READ,
+        1,
+        data_pa,
+        lba as u32,
+        (lba >> 32) as u32,
+        0,
+    )
+}
+
+fn hash_data_page<P: Port>(
+    loan: &mut LentNvme<P>,
+    data_pa: u64,
+    lba_bytes: u32,
+) -> Result<(u64, bool), &'static str> {
+    let mut digest = 0xCBF2_9CE4_8422_2325u64;
+    let mut boot_sig = false;
+    let mut chunk = [0u8; 64];
+    for off in (0..u64::from(lba_bytes)).step_by(64) {
+        loan.page_read(data_pa + off, &mut chunk)
+            .ok_or("nvme_dma_read")?;
+        digest = fnv1a64_extend(digest, &chunk);
+        if off == 448 {
+            boot_sig = chunk[62] == 0x55 && chunk[63] == 0xAA;
+        }
+    }
+    Ok((digest, boot_sig))
+}
+
+fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    crc
+}
+
+/// Pure-safe IEEE 802.3 CRC32 (matches UEFI GPT header & partition-array CRC32).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    !crc32_ieee_update(!0u32, bytes)
+}
+
+fn is_linux_gpt_type(guid: &[u8; 16]) -> bool {
+    *guid == GPT_TYPE_LINUX_FS
+        || *guid == GPT_TYPE_LINUX_ROOT_X64
+        || *guid == GPT_TYPE_LINUX_ROOT_ARM64
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_gpt_readonly<P: Port>(
+    io: &mut QueuePair,
+    loan: &mut LentNvme<P>,
+    bar0: u64,
+    stride: u64,
+    poll_limit: u32,
+    data_pa: u64,
+    sectors: u64,
+    lba_bytes: u32,
+) -> Result<Option<NvmeGptSummary>, &'static str> {
+    if sectors < 3 {
+        return Ok(None);
+    }
+    read_lba_into_data_page(io, loan, bar0, stride, poll_limit, data_pa, 1, sectors)?;
+
+    let mut hdr = [0u8; 92];
+    loan.page_read(data_pa, &mut hdr).ok_or("nvme_dma_read")?;
+    if &hdr[0..8] != b"EFI PART" {
+        return Ok(None);
+    }
+    let revision = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let header_size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    let expected_hdr_crc = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let reserved = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    let my_lba = u64::from_le_bytes([
+        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+    ]);
+    let alt_lba = u64::from_le_bytes([
+        hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
+    ]);
+    let first_usable = u64::from_le_bytes([
+        hdr[40], hdr[41], hdr[42], hdr[43], hdr[44], hdr[45], hdr[46], hdr[47],
+    ]);
+    let last_usable = u64::from_le_bytes([
+        hdr[48], hdr[49], hdr[50], hdr[51], hdr[52], hdr[53], hdr[54], hdr[55],
+    ]);
+    let entry_lba = u64::from_le_bytes([
+        hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], hdr[79],
+    ]);
+    let num_entries = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]);
+    let entry_size = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]);
+    let expected_array_crc = u32::from_le_bytes([hdr[88], hdr[89], hdr[90], hdr[91]]);
+
+    if revision != 0x0001_0000
+        || header_size < 92
+        || header_size > lba_bytes
+        || reserved != 0
+        || my_lba != 1
+        || alt_lba <= 1
+        || alt_lba >= sectors
+    {
+        return Err("gpt_header");
+    }
+
+    // Verify IEEE 802.3 CRC32 over header_size bytes with bytes 16..20 zeroed.
+    let mut hdr_for_crc = hdr;
+    hdr_for_crc[16..20].copy_from_slice(&[0; 4]);
+    let mut crc = crc32_ieee_update(!0u32, &hdr_for_crc);
+    let mut pos = 92u64;
+    let mut extra = [0u8; 64];
+    while pos < u64::from(header_size) {
+        let take = (u64::from(header_size) - pos).min(64) as usize;
+        loan.page_read(data_pa + pos, &mut extra[..take])
+            .ok_or("nvme_dma_read")?;
+        crc = crc32_ieee_update(crc, &extra[..take]);
+        pos += take as u64;
+    }
+    if !crc != expected_hdr_crc {
+        return Err("gpt_header_crc");
+    }
+
+    if first_usable < 2
+        || first_usable > last_usable
+        || last_usable >= sectors
+        || entry_lba < 2
+        || num_entries == 0
+        || num_entries > MAX_GPT_ENTRIES
+        || entry_size < 128
+        || !entry_size.is_power_of_two()
+        || entry_size > lba_bytes
+    {
+        return Err("gpt_layout");
+    }
+    let array_bytes = u64::from(num_entries) * u64::from(entry_size);
+    let array_blocks = array_bytes.div_ceil(u64::from(lba_bytes));
+    if entry_lba
+        .checked_add(array_blocks)
+        .is_none_or(|end| end > sectors)
+    {
+        return Err("gpt_layout");
+    }
+
+    // Stream partition entry array sector-by-sector, verifying array CRC32 and bounds.
+    let mut array_crc = !0u32;
+    let mut rem_bytes = array_bytes;
+    let mut parts = 0u16;
+    let mut esp: Option<(u64, u64)> = None;
+    let mut data: Option<(u64, u64)> = None;
+    let mut linux: Option<(u64, u64)> = None;
+    let mut bounds_err: Option<&'static str> = None;
+    let entries_per_block = lba_bytes / entry_size;
+    let mut entries_left = num_entries;
+
+    for blk in 0..array_blocks {
+        read_lba_into_data_page(
+            io,
+            loan,
+            bar0,
+            stride,
+            poll_limit,
+            data_pa,
+            entry_lba + blk,
+            sectors,
+        )?;
+        let blk_bytes = rem_bytes.min(u64::from(lba_bytes));
+        let mut off = 0u64;
+        while off < blk_bytes {
+            let take = (blk_bytes - off).min(64) as usize;
+            loan.page_read(data_pa + off, &mut extra[..take])
+                .ok_or("nvme_dma_read")?;
+            array_crc = crc32_ieee_update(array_crc, &extra[..take]);
+            off += take as u64;
+        }
+        rem_bytes -= blk_bytes;
+
+        let count = entries_left.min(entries_per_block);
+        for slot in 0..count {
+            let entry_off = u64::from(slot) * u64::from(entry_size);
+            let mut ent = [0u8; 48];
+            loan.page_read(data_pa + entry_off, &mut ent)
+                .ok_or("nvme_dma_read")?;
+            let mut type_guid = [0u8; 16];
+            type_guid.copy_from_slice(&ent[0..16]);
+            if type_guid == [0; 16] {
+                continue;
+            }
+            let first = u64::from_le_bytes([
+                ent[32], ent[33], ent[34], ent[35], ent[36], ent[37], ent[38], ent[39],
+            ]);
+            let last = u64::from_le_bytes([
+                ent[40], ent[41], ent[42], ent[43], ent[44], ent[45], ent[46], ent[47],
+            ]);
+            if first < first_usable || first > last || last > last_usable {
+                bounds_err.get_or_insert("gpt_bounds");
+                continue;
+            }
+            let Some(blocks) = (last - first).checked_add(1) else {
+                bounds_err.get_or_insert("gpt_bounds");
+                continue;
+            };
+            parts = parts.saturating_add(1);
+            if type_guid == GPT_TYPE_ESP && esp.is_none() {
+                esp = Some((first, blocks));
+            } else if type_guid == GPT_TYPE_FOS_DATA && data.is_none() {
+                data = Some((first, blocks));
+            } else if is_linux_gpt_type(&type_guid) && linux.is_none() {
+                linux = Some((first, blocks));
+            }
+        }
+        entries_left -= count;
+    }
+
+    if !array_crc != expected_array_crc {
+        return Err("gpt_array_crc");
+    }
+    if let Some(err) = bounds_err {
+        return Err(err);
+    }
+
+    // Read ESP first block (FAT BPB / boot signature + FNV-1a digest) if present.
+    let mut esp_boot_sig = false;
+    let mut esp_digest = None;
+    if let Some((esp_first, _)) = esp {
+        read_lba_into_data_page(
+            io, loan, bar0, stride, poll_limit, data_pa, esp_first, sectors,
+        )?;
+        let (d, sig) = hash_data_page(loan, data_pa, lba_bytes)?;
+        esp_digest = Some(d);
+        esp_boot_sig = sig;
+    }
+
+    // Read Linux partition ext2/3/4 superblock (byte offset 1024) if present.
+    let mut ext4_magic = false;
+    let mut ext4_block_size = 0u32;
+    if let Some((lx_first, lx_blocks)) = linux
+        && lx_blocks.saturating_mul(u64::from(lba_bytes)) >= 2048
+    {
+        let sb_lba = lx_first + (1024 / u64::from(lba_bytes));
+        let sb_off = 1024 % u64::from(lba_bytes);
+        read_lba_into_data_page(io, loan, bar0, stride, poll_limit, data_pa, sb_lba, sectors)?;
+        let mut sb = [0u8; 64];
+        loan.page_read(data_pa + sb_off, &mut sb)
+            .ok_or("nvme_dma_read")?;
+        let log_bs = u32::from_le_bytes([sb[24], sb[25], sb[26], sb[27]]);
+        let magic = u16::from_le_bytes([sb[56], sb[57]]);
+        if magic == 0xEF53 && log_bs <= 6 {
+            ext4_magic = true;
+            ext4_block_size = 1024u32 << log_bs;
+        }
+    }
+
+    Ok(Some(NvmeGptSummary {
+        parts,
+        esp,
+        esp_boot_sig,
+        esp_digest,
+        data,
+        linux,
+        ext4_magic,
+        ext4_block_size,
+    }))
 }
 
 fn fnv1a64_extend(mut h: u64, bytes: &[u8]) -> u64 {
@@ -629,6 +947,74 @@ pub fn write_nvme_probe(
         ),
         Err(reason) => writeln!(out, "reason={reason} fail"),
     }
+}
+
+/// Format a dedicated `FOS_NVME:gpt` marker line reporting CRC32-verified GPT
+/// partition discovery, ESP boot signature/digest, and Linux ext4 superblock
+/// detection (separate from `FOS_PCI:` so existing positional checks stay intact).
+pub fn write_nvme_gpt(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    claim: &Claim,
+    result: Result<Option<NvmeGptSummary>, &str>,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    let f = claim.function.at;
+    write!(
+        out,
+        "FOS_NVME:gpt arch={arch} attempt={attempt} at={:04x}:{:02x}:{:02x}.{} ",
+        claim.ecam.segment, f.bus, f.device, f.function,
+    )?;
+    match result {
+        Ok(None) => writeln!(out, "gpt=none ok"),
+        Ok(Some(g)) => {
+            write!(out, "parts={} ", g.parts)?;
+            match g.esp {
+                Some((first, blocks)) => write!(out, "esp={first}+{blocks} ")?,
+                None => out.write_str("esp=none ")?,
+            }
+            write!(out, "esp_sig={} ", u8::from(g.esp_boot_sig))?;
+            match g.esp_digest {
+                Some(d) => write!(out, "esp_fnv1a64={d:016x} ")?,
+                None => out.write_str("esp_fnv1a64=none ")?,
+            }
+            match g.data {
+                Some((first, blocks)) => write!(out, "data={first}+{blocks} ")?,
+                None => out.write_str("data=none ")?,
+            }
+            match g.linux {
+                Some((first, blocks)) => write!(out, "linux={first}+{blocks} ")?,
+                None => out.write_str("linux=none ")?,
+            }
+            writeln!(
+                out,
+                "ext4={} ext4_bs={} ok",
+                u8::from(g.ext4_magic),
+                g.ext4_block_size,
+            )
+        }
+        Err(reason) => writeln!(out, "reason={reason} fail"),
+    }
+}
+
+/// Format a `FOS_NVME:probe` failure line when a matched NVMe controller could
+/// not be claimed (e.g., unmapped BAR0 or bad MSI-X placement).
+pub fn write_nvme_claim_fail(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    reason: &str,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    writeln!(
+        out,
+        "FOS_NVME:probe arch={arch} attempt={attempt} reason={reason} fail"
+    )
 }
 
 /// Helper re-exported for tests verifying streaming FNV-1a equivalence.

@@ -369,16 +369,21 @@ pub fn nvme_line(
     Ok(out)
 }
 
+/// The dedicated `FOS_NVME:gpt` line emitted after `FOS_NVME:probe` when a
+/// PCIe NVMe controller probe succeeded.
+pub fn nvme_gpt_line(
+    attempt: &str,
+    claim: &Claim,
+    result: Result<Option<fos_frame_pci::nvme::NvmeGptSummary>, &str>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::nvme::write_nvme_gpt(&mut out, "x86_64", attempt, claim, result)?;
+    Ok(out)
+}
+
 /// Failure line emitted when a matched PCIe NVMe controller could not be claimed.
 pub fn nvme_claim_fail_line(attempt: &str, reason: &str) -> Result<MarkerBuf, fmt::Error> {
-    use core::fmt::Write;
-    if !crate::markers::is_valid_attempt(attempt) {
-        return Err(fmt::Error);
-    }
     let mut out = MarkerBuf::new();
-    writeln!(
-        out,
-        "FOS_NVME:probe arch=x86_64 attempt={attempt} reason={reason} fail"
-    )?;
+    fos_frame_pci::nvme::write_nvme_claim_fail(&mut out, "x86_64", attempt, reason)?;
     Ok(out)
 }

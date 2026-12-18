@@ -2149,7 +2149,7 @@ fn scan_pci(
     // device and remap directories, so no cached translation changes and the
     // image and stacks stay as mapped; DSB ISHST and ISB make them visible to
     // the walker before anything reaches a BAR. Nothing reaches one here.
-    let (result, quiet, claimed, nic, console) = unsafe {
+    let (result, quiet, claimed, nic, console, nvme) = unsafe {
         asm!("mrs {}, ttbr0_el1", "mrs {}, mair_el1", out(reg) root, out(reg) mair, options(nomem, nostack, preserves_flags));
         let root = root & crate::mmu::ADDR_MASK_4K;
         let read = |addr: u64| core::ptr::read_volatile(addr as *const u32);
@@ -2163,8 +2163,9 @@ fn scan_pci(
         let claimed = crate::ecam::claim(quiet, windows, tables, root, mair, blk, read, write);
         let nic = crate::ecam::claim(quiet, windows, tables, root, mair, net, read, write);
         let console = crate::ecam::claim(quiet, windows, tables, root, mair, con, read, write);
+        let nvme = crate::ecam::claim_nvme(quiet, windows, tables, root, mair, read, write);
         asm!("dsb ishst", "isb", options(nostack, preserves_flags));
-        (result, quiet, claimed, nic, console)
+        (result, quiet, claimed, nic, console, nvme)
     };
     let count = windows.iter().flatten().count();
     if let Ok(line) = crate::ecam::inventory_line(cfg.attempt, count, result) {
@@ -2209,6 +2210,7 @@ fn scan_pci(
     ) {
         pl011_write_str(line.as_str());
     }
+    probe_nvme_if_present(cfg.attempt, nvme);
     (claimed, nic, console)
 }
 
@@ -2308,5 +2310,57 @@ impl LoadedRun {
             switch_loaded(&image, LoadedLeaves::Kernel, LoadedLeaves::User)?;
         }
         Ok(LoadedStop::MemoryOk(src.len()))
+    }
+}
+
+/// Five dedicated 4 KiB DMA pages for the strictly read-only PCIe NVMe bring-up probe
+/// (ASQ, ACQ, IOSQ1, IOCQ1, and 4 KiB PRP1 buffer).
+static NVME_PAGES: BootCell<[AlignedPage; fos_frame_pci::nvme::NVME_PAGES]> =
+    BootCell::new([const { AlignedPage([0; 4096]) }; fos_frame_pci::nvme::NVME_PAGES]);
+
+/// When a PCIe NVMe controller (`class == 0x010802`) is present, execute the pure-safe
+/// read-only Identify + multi-LBA GPT/ESP/ext4 probe, confirm controller shutdown/disable
+/// and `BUS_MASTER = 0` on the endpoint and any verified upstream PCIe bridges, and emit
+/// `FOS_NVME:probe` and `FOS_NVME:gpt`. Emits nothing when no NVMe controller exists.
+#[inline(never)]
+fn probe_nvme_if_present(
+    attempt: &str,
+    nvme: Result<Option<fos_frame_pci::NvmeClaim>, crate::ecam::ScanError>,
+) {
+    match nvme {
+        Ok(Some(nc)) => {
+            let pages = core::array::from_fn(|i| {
+                NVME_PAGES
+                    .get()
+                    .cast::<AlignedPage>()
+                    .wrapping_add(i)
+                    .expose_provenance() as u64
+            });
+            let outcome = match fos_frame_pci::LentNvme::with_bridges(
+                nc.claim, nc.bridges, pages, LoanPort,
+            ) {
+                Some(mut loan) => {
+                    let _ = fos_frame_pci::nvme::probe_readonly(&mut loan);
+                    loan.close()
+                }
+                None => Err("pages_refused"),
+            };
+            if let Ok(line) = crate::ecam::nvme_line(attempt, &nc.claim, outcome) {
+                pl011_write_str(line.as_str());
+            }
+            if let Ok(probe) = outcome
+                && let Ok(line) = crate::ecam::nvme_gpt_line(attempt, &nc.claim, probe.gpt)
+            {
+                pl011_write_str(line.as_str());
+            }
+        }
+        Err(crate::ecam::ScanError::Claim(err))
+            if !matches!(err, fos_frame_pci::ClaimError::Full(_)) =>
+        {
+            if let Ok(line) = crate::ecam::nvme_claim_fail_line(attempt, err.reason()) {
+                pl011_write_str(line.as_str());
+            }
+        }
+        Ok(None) | Err(_) => {}
     }
 }

@@ -23,10 +23,13 @@ import os
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +41,8 @@ import test_frm02_e2e as frm02  # noqa: E402
 
 DEFAULT_HOST = "jemanuel@100.80.46.93"
 DEFAULT_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
+DEFAULT_ARM64_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
+LINUX_ROOT_X64_TYPE = uuid.UUID("4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709").bytes_le
 OQ60_GUID = "464f5330-0060-4f51-6672-616e6b656e30"
 OQ60_EFIVAR = f"/sys/firmware/efi/efivars/FosOq60-{OQ60_GUID}"
 
@@ -71,6 +76,7 @@ def verify_nvme_probe_line(
     attempt: str,
     expected_digest: int,
     *,
+    arch: str = "x86_64",
     expect_nonzero_bus: bool = False,
 ) -> tuple[bool, dict[str, object]]:
     """Validate a `FOS_NVME:probe` serial marker line against expected host disk state."""
@@ -88,7 +94,7 @@ def verify_nvme_probe_line(
     sectors = int(kv["sectors"]) if kv.get("sectors", "").isdigit() else 0
     lba_bytes = int(kv["lba_bytes"]) if kv.get("lba_bytes", "").isdigit() else 0
     ok = (
-        kv.get("arch") == "x86_64"
+        kv.get("arch") == arch
         and kv.get("attempt") == attempt
         and bool(kv.get("model"))
         and ns >= 1
@@ -102,6 +108,126 @@ def verify_nvme_probe_line(
         "fields": kv,
         "expected_sector0_fnv1a64": expected_hex,
         "bus_ok": bus_ok,
+    }
+
+
+def verify_nvme_gpt_line(
+    line: str,
+    attempt: str,
+    *,
+    arch: str = "x86_64",
+    expected_parts: int,
+    expected_esp: str,
+    expected_esp_fnv: int,
+    expected_data: str = "none",
+    expected_linux: str = "none",
+    expected_ext4: int = 0,
+    expected_ext4_bs: int = 0,
+) -> tuple[bool, dict[str, object]]:
+    """Validate a `FOS_NVME:gpt` marker line against host-computed GPT/ESP/ext4 expectations."""
+    stripped = line.strip()
+    if not stripped.startswith("FOS_NVME:gpt ") or not stripped.endswith(" ok"):
+        return False, {"reason": "missing_ok_marker", "line": stripped}
+    kv = _parse_kv_fields(stripped)
+    expected_hex = f"{expected_esp_fnv:016x}"
+    ok = (
+        kv.get("arch") == arch
+        and kv.get("attempt") == attempt
+        and kv.get("parts") == str(expected_parts)
+        and kv.get("esp") == expected_esp
+        and kv.get("esp_sig") == "1"
+        and kv.get("esp_fnv1a64") == expected_hex
+        and kv.get("data") == expected_data
+        and kv.get("linux") == expected_linux
+        and kv.get("ext4") == str(expected_ext4)
+        and kv.get("ext4_bs") == str(expected_ext4_bs)
+    )
+    return ok, {"fields": kv, "expected_esp_fnv1a64": expected_hex}
+
+
+def append_linux_ext4_partition(img_path: Path) -> dict[str, object]:
+    """Add a 3rd GPT partition (Linux Root x86-64) with a minimal ext4 superblock (`0xEF53`,
+    4096 B blocks) and recompute valid primary + backup GPT CRC32 headers in place."""
+    raw = bytearray(img_path.read_bytes())
+    sector = 512
+    total_sectors = len(raw) // sector
+    hdr = bytearray(raw[sector : 2 * sector])
+    if hdr[0:8] != b"EFI PART":
+        raise ValueError("image missing primary GPT header")
+    first_usable, last_usable = struct.unpack_from("<QQ", hdr, 40)
+    entry_lba, num_entries, entry_size = struct.unpack_from("<QII", hdr, 72)
+    arr_off = entry_lba * sector
+    arr_len = num_entries * entry_size
+    arr = bytearray(raw[arr_off : arr_off + arr_len])
+
+    esp_span = "none"
+    esp_first = 0
+    data_span = "none"
+    max_used_last = first_usable - 1
+    free_slot = None
+    for idx in range(num_entries):
+        off = idx * entry_size
+        guid = bytes(arr[off : off + 16])
+        if guid == bytes(16):
+            if free_slot is None:
+                free_slot = idx
+            continue
+        p_first, p_last = struct.unpack_from("<QQ", arr, off + 32)
+        p_blocks = p_last - p_first + 1
+        max_used_last = max(max_used_last, p_last)
+        if guid == frm02.ESP_TYPE and esp_span == "none":
+            esp_first = p_first
+            esp_span = f"{p_first}+{p_blocks}"
+        elif guid == frm02.DATA_TYPE and data_span == "none":
+            data_span = f"{p_first}+{p_blocks}"
+
+    if free_slot is None or max_used_last + 16 > last_usable:
+        raise ValueError("no room for synthetic Linux ext4 GPT partition")
+    lx_first = max_used_last + 1
+    lx_last = last_usable
+    lx_blocks = lx_last - lx_first + 1
+    off = free_slot * entry_size
+    lx_guid = hashlib.sha256(b"fos-nvme-linux-ext4").digest()[:16]
+    struct.pack_into("<16s16sQQQ", arr, off, LINUX_ROOT_X64_TYPE, lx_guid, lx_first, lx_last, 0)
+    arr[off + 56 : off + 128] = "LINUX".encode("utf-16-le").ljust(72, b"\0")
+
+    # Write minimal valid ext4 superblock at partition byte offset 1024 (LBA lx_first + 2).
+    sb_off = lx_first * sector + 1024
+    struct.pack_into("<I", raw, sb_off + 24, 2)  # s_log_block_size = 2 -> 4096 B
+    struct.pack_into("<H", raw, sb_off + 56, 0xEF53)  # s_magic = EXT4_SUPER_MAGIC
+
+    arr_crc = zlib.crc32(arr) & 0xFFFFFFFF
+    raw[arr_off : arr_off + arr_len] = arr
+    backup_arr_lba = total_sectors - 1 - (arr_len // sector)
+    raw[backup_arr_lba * sector : backup_arr_lba * sector + arr_len] = arr
+
+    # Recompute primary GPT header CRC32.
+    struct.pack_into("<I", hdr, 88, arr_crc)
+    struct.pack_into("<I", hdr, 16, 0)
+    hdr_crc = zlib.crc32(hdr[:92]) & 0xFFFFFFFF
+    struct.pack_into("<I", hdr, 16, hdr_crc)
+    raw[sector : 2 * sector] = hdr
+
+    # Recompute backup GPT header CRC32.
+    bhdr = bytearray(hdr)
+    struct.pack_into("<QQ", bhdr, 24, total_sectors - 1, 1)
+    struct.pack_into("<Q", bhdr, 72, backup_arr_lba)
+    struct.pack_into("<I", bhdr, 16, 0)
+    bhdr_crc = zlib.crc32(bhdr[:92]) & 0xFFFFFFFF
+    struct.pack_into("<I", bhdr, 16, bhdr_crc)
+    raw[(total_sectors - 1) * sector : total_sectors * sector] = bhdr
+
+    img_path.write_bytes(raw)
+    return {
+        "sector0_fnv1a64": fnv1a64(bytes(raw[:sector])),
+        "esp_span": esp_span,
+        "esp_fnv1a64": fnv1a64(bytes(raw[esp_first * sector : (esp_first + 1) * sector])),
+        "data_span": data_span,
+        "linux_span": f"{lx_first}+{lx_blocks}",
+        "parts": 3,
+        "ext4": 1,
+        "ext4_bs": 4096,
+        "sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 
@@ -565,15 +691,12 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             else ["-drive", f"if=virtio,format=raw,file={img}"]
         )
         nvme_img: Path | None = None
-        nvme_sha_before = ""
-        nvme_expected_fnv = 0
+        nvme_meta: dict[str, object] = {}
         nvme_args: list[str] = []
         if with_nvme:
             nvme_img = tdir / "nvme.img"
             shutil.copyfile(img, nvme_img)
-            nvme_bytes = nvme_img.read_bytes()
-            nvme_sha_before = hashlib.sha256(nvme_bytes).hexdigest()
-            nvme_expected_fnv = fnv1a64(nvme_bytes[:512])
+            nvme_meta = append_linux_ext4_partition(nvme_img)
             nvme_args = [
                 "-drive",
                 f"if=none,id=nv1,format=raw,file={nvme_img}",
@@ -733,22 +856,41 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         nvme_report: dict[str, object] = {"enabled": with_nvme, "bridge": nvme_bridge, "lines": nvme_lines}
         if with_nvme:
             nvme_sha_after = hashlib.sha256(nvme_img.read_bytes()).hexdigest() if nvme_img else ""
-            readonly_unchanged = bool(nvme_sha_before) and nvme_sha_after == nvme_sha_before
-            line_ok = False
-            detail: dict[str, object] = {}
-            if len(nvme_lines) == 1:
-                line_ok, detail = verify_nvme_probe_line(
-                    nvme_lines[0],
+            readonly_unchanged = bool(nvme_meta.get("sha256")) and nvme_sha_after == nvme_meta["sha256"]
+            probe_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:probe ")]
+            gpt_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:gpt ")]
+            probe_ok = False
+            gpt_ok = False
+            probe_detail: dict[str, object] = {}
+            gpt_detail: dict[str, object] = {}
+            if len(probe_lines) == 1:
+                probe_ok, probe_detail = verify_nvme_probe_line(
+                    probe_lines[0],
                     attempt,
-                    nvme_expected_fnv,
+                    int(nvme_meta["sector0_fnv1a64"]),
                     expect_nonzero_bus=nvme_bridge,
                 )
-            nvme_ok = line_ok and readonly_unchanged
+            if len(gpt_lines) == 1:
+                gpt_ok, gpt_detail = verify_nvme_gpt_line(
+                    gpt_lines[0],
+                    attempt,
+                    expected_parts=int(nvme_meta["parts"]),
+                    expected_esp=str(nvme_meta["esp_span"]),
+                    expected_esp_fnv=int(nvme_meta["esp_fnv1a64"]),
+                    expected_data=str(nvme_meta["data_span"]),
+                    expected_linux=str(nvme_meta["linux_span"]),
+                    expected_ext4=int(nvme_meta["ext4"]),
+                    expected_ext4_bs=int(nvme_meta["ext4_bs"]),
+                )
+            nvme_ok = probe_ok and gpt_ok and readonly_unchanged
             nvme_report.update(
                 {
                     "ok": nvme_ok,
+                    "probe_ok": probe_ok,
+                    "gpt_ok": gpt_ok,
                     "readonly_sha256_unchanged": readonly_unchanged,
-                    "detail": detail,
+                    "probe_detail": probe_detail,
+                    "gpt_detail": gpt_detail,
                 }
             )
         else:
@@ -775,6 +917,151 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
                     "out_ppm": str(ppm_path) if args.out_ppm else None,
                     "qemu_rc": proc.returncode,
                     "stderr": stderr_text.strip(),
+                },
+                indent=2,
+            )
+        )
+        return 0 if ok else 1
+
+
+def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
+    """Boot live QEMU `aarch64 -machine virt -cpu max` with PCIe NVMe containing GPT+ESP+DATA+ext4
+    and verify 6-stage boot + `FOS_NVME:probe` + `FOS_NVME:gpt` + cryptographic read-only SHA-256."""
+    qemu_bin = shutil.which("qemu-system-aarch64")
+    fw_path = lab06.find_edk2_firmware("aarch64")
+    efi_path = Path(args.efi)
+    if qemu_bin is None or fw_path is None or not efi_path.is_file():
+        print(
+            json.dumps(
+                {
+                    "status": "did-not-run",
+                    "qemu": qemu_bin,
+                    "firmware": fw_path,
+                    "efi_exists": efi_path.is_file(),
+                },
+                indent=2,
+            )
+        )
+        return 2
+    efi_bytes = efi_path.read_bytes()
+    depth, _ = frame_evidence.stack_depth(efi_bytes)
+    if depth > frame_evidence.STACK_BUDGET:
+        print(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "reason": f"aarch64 stack depth {depth} > {frame_evidence.STACK_BUDGET}",
+                },
+                indent=2,
+            )
+        )
+        return 1
+    attempt, cfg_bytes = make_boot_cfg("full", args.attempt or "arm64-nvme-1")
+    with tempfile.TemporaryDirectory(prefix="fos-arm64-nvme-", dir="/tmp") as td:
+        tdir = Path(td)
+        boot_img = frm02.build_fat16_esp_image(
+            tdir / "boot.img",
+            efi_bytes,
+            b"BOOTAA64EFI",
+            cfg_bytes,
+            disk_signature=0x464F5364,
+            data=True,
+        )
+        nvme_img = tdir / "nvme.img"
+        shutil.copyfile(boot_img, nvme_img)
+        nvme_meta = append_linux_ext4_partition(nvme_img)
+        res = subprocess.run(
+            [
+                qemu_bin,
+                "-machine",
+                "virt",
+                "-cpu",
+                "max",
+                "-m",
+                "512M",
+                "-display",
+                "none",
+                "-no-reboot",
+                "-drive",
+                f"if=pflash,format=raw,readonly=on,file={fw_path}",
+                "-drive",
+                f"if=virtio,format=raw,file={boot_img}",
+                "-drive",
+                f"if=none,id=nv1,format=raw,file={nvme_img}",
+                "-device",
+                "nvme,serial=fos-nvme-arm64,drive=nv1",
+                "-serial",
+                "stdio",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=float(args.timeout),
+            check=False,
+        )
+        lines = res.stdout.splitlines()
+        marker_lines = [ln for ln in lines if ln.lstrip(" \t").startswith("FOS_BOOT:")]
+        required_stages = ("loader", "handoff", "mmu", "trap", "timer", "ready")
+        stages_ok = all(
+            any(
+                ln.startswith(f"FOS_BOOT:{st} arch=aarch64 attempt={attempt} ")
+                and ln.rstrip().endswith(" ok")
+                for ln in marker_lines
+            )
+            for st in required_stages
+        )
+        nvme_lines = [ln for ln in lines if ln.lstrip(" \t").startswith("FOS_NVME:")]
+        probe_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:probe ")]
+        gpt_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:gpt ")]
+        probe_ok, probe_detail = (
+            verify_nvme_probe_line(
+                probe_lines[0],
+                attempt,
+                int(nvme_meta["sector0_fnv1a64"]),
+                arch="aarch64",
+            )
+            if len(probe_lines) == 1
+            else (False, {"reason": "missing_probe_line"})
+        )
+        gpt_ok, gpt_detail = (
+            verify_nvme_gpt_line(
+                gpt_lines[0],
+                attempt,
+                arch="aarch64",
+                expected_parts=int(nvme_meta["parts"]),
+                expected_esp=str(nvme_meta["esp_span"]),
+                expected_esp_fnv=int(nvme_meta["esp_fnv1a64"]),
+                expected_data=str(nvme_meta["data_span"]),
+                expected_linux=str(nvme_meta["linux_span"]),
+                expected_ext4=int(nvme_meta["ext4"]),
+                expected_ext4_bs=int(nvme_meta["ext4_bs"]),
+            )
+            if len(gpt_lines) == 1
+            else (False, {"reason": "missing_gpt_line"})
+        )
+        sha_after = hashlib.sha256(nvme_img.read_bytes()).hexdigest()
+        readonly_unchanged = sha_after == nvme_meta["sha256"]
+        ok = stages_ok and probe_ok and gpt_ok and readonly_unchanged
+        print(
+            json.dumps(
+                {
+                    "status": "passed" if ok else "failed",
+                    "arch": "aarch64",
+                    "attempt": attempt,
+                    "stack_depth": depth,
+                    "stack_budget": frame_evidence.STACK_BUDGET,
+                    "stages_ok": stages_ok,
+                    "nvme": {
+                        "ok": probe_ok and gpt_ok and readonly_unchanged,
+                        "probe_ok": probe_ok,
+                        "gpt_ok": gpt_ok,
+                        "readonly_sha256_unchanged": readonly_unchanged,
+                        "lines": nvme_lines,
+                        "probe_detail": probe_detail,
+                        "gpt_detail": gpt_detail,
+                    },
+                    "marker_lines": marker_lines,
+                    "qemu_rc": res.returncode,
+                    "stderr": res.stderr.strip(),
                 },
                 indent=2,
             )
@@ -947,7 +1234,54 @@ def cmd_unit() -> int:
     )
     assert not bus0_fail
 
-    print(json.dumps({"status": "passed", "mode": "unit", "checks": 11}, indent=2))
+    # 5. NVMe GPT + ESP + ext4 marker verification (positive + mismatch controls).
+    esp_digest = fnv1a64(b"esp-boot-sector" + bytes(497))
+    good_gpt = (
+        f"FOS_NVME:gpt arch=aarch64 attempt=nv1 at=0000:00:04.0 parts=3 esp=2048+6144 "
+        f"esp_sig=1 esp_fnv1a64={esp_digest:016x} data=8192+1024 linux=9216+990 "
+        f"ext4=1 ext4_bs=4096 ok"
+    )
+    ok_gpt, det_gpt = verify_nvme_gpt_line(
+        good_gpt,
+        "nv1",
+        arch="aarch64",
+        expected_parts=3,
+        expected_esp="2048+6144",
+        expected_esp_fnv=esp_digest,
+        expected_data="8192+1024",
+        expected_linux="9216+990",
+        expected_ext4=1,
+        expected_ext4_bs=4096,
+    )
+    assert ok_gpt, det_gpt
+    bad_gpt_esp, _ = verify_nvme_gpt_line(
+        good_gpt,
+        "nv1",
+        arch="aarch64",
+        expected_parts=3,
+        expected_esp="2048+6144",
+        expected_esp_fnv=esp_digest ^ 1,
+        expected_data="8192+1024",
+        expected_linux="9216+990",
+        expected_ext4=1,
+        expected_ext4_bs=4096,
+    )
+    assert not bad_gpt_esp
+    bad_gpt_ext4, _ = verify_nvme_gpt_line(
+        good_gpt,
+        "nv1",
+        arch="aarch64",
+        expected_parts=3,
+        expected_esp="2048+6144",
+        expected_esp_fnv=esp_digest,
+        expected_data="8192+1024",
+        expected_linux="9216+990",
+        expected_ext4=1,
+        expected_ext4_bs=1024,
+    )
+    assert not bad_gpt_ext4
+
+    print(json.dumps({"status": "passed", "mode": "unit", "checks": 14}, indent=2))
     return 0
 
 
@@ -986,6 +1320,14 @@ def main() -> int:
     p_qemu.add_argument("--out-ppm", type=Path, default=None)
     p_qemu.add_argument("--timeout", type=float, default=45.0)
 
+    p_arm = sub.add_parser(
+        "qemu-arm64-nvme-verify",
+        help="Boot live QEMU aarch64 virt -cpu max with PCIe NVMe GPT+ESP+ext4 and verify read-only",
+    )
+    p_arm.add_argument("--efi", type=Path, default=DEFAULT_ARM64_EFI)
+    p_arm.add_argument("--attempt", default=None)
+    p_arm.add_argument("--timeout", type=float, default=45.0)
+
     p_usb = sub.add_parser(
         "build-usb-image",
         help="Build a standalone GPT+FAT16 UEFI disk image file (never writes to /dev/*)",
@@ -1006,6 +1348,8 @@ def main() -> int:
         return cmd_plan_stage(args)
     if args.cmd == "qemu-gop-verify":
         return cmd_qemu_gop_verify(args)
+    if args.cmd == "qemu-arm64-nvme-verify":
+        return cmd_qemu_arm64_nvme_verify(args)
     if args.cmd == "build-usb-image":
         return cmd_build_usb_image(args)
     parser.print_help()

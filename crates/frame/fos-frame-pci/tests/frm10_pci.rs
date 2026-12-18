@@ -3374,7 +3374,7 @@ struct FakeNvme<'a> {
     model: [u8; 40],
     sectors: u64,
     lbads: u8,
-    sector0: Vec<u8>,
+    disk: BTreeMap<u64, Vec<u8>>,
     fault: NvmeFault,
     saw_num_queues: bool,
     saw_shutdown: std::rc::Rc<std::cell::Cell<bool>>,
@@ -3403,6 +3403,8 @@ impl<'a> FakeNvme<'a> {
         model[..name.len()].copy_from_slice(name);
         // CAP: MQES=63 (64 entries), CQR=1, TO=20, DSTRD=0, CSS=1 (NVM), MPSMIN=0, MPSMAX=0.
         let cap = 63u64 | (1u64 << 16) | (20u64 << 24) | (1u64 << 37);
+        let mut disk = BTreeMap::new();
+        disk.insert(0, sector0);
         Self {
             ecam,
             nvme_fn,
@@ -3429,7 +3431,7 @@ impl<'a> FakeNvme<'a> {
             model,
             sectors: 10240,
             lbads,
-            sector0,
+            disk,
             fault: NvmeFault::None,
             saw_num_queues: false,
             saw_shutdown: std::rc::Rc::new(std::cell::Cell::new(false)),
@@ -3637,10 +3639,18 @@ impl<'a> FakeNvme<'a> {
                 panic!("forbidden non-read io opcode {opcode:#x}");
             }
             assert_eq!(nsid, 1);
-            assert_eq!(slba_lo, 0);
-            assert_eq!(slba_hi, 0);
+            let slba = u64::from(slba_lo) | (u64::from(slba_hi) << 32);
             assert_eq!(cdw12 & 0xFFFF, 0);
-            let data = self.sector0.clone();
+            if slba >= self.sectors {
+                self.post_cqe(false, cid, 0x80);
+                continue;
+            }
+            let lba_len = 1usize << self.lbads;
+            let data = self
+                .disk
+                .get(&slba)
+                .cloned()
+                .unwrap_or_else(|| vec![0u8; lba_len]);
             self.write_dma(prp1, &data);
             self.post_cqe(false, cid, 0);
         }
@@ -3768,8 +3778,9 @@ impl Port for FakeNvme<'_> {
 
 fn verify_nvme_simulator_and_fault_controls() {
     use fos_frame_pci::nvme::{
-        NVME_PAGES, NvmeProbe, digest_matches_fnv1a64, probe_readonly, probe_readonly_bounded,
-        write_nvme_probe,
+        GPT_TYPE_ESP, GPT_TYPE_FOS_DATA, GPT_TYPE_LINUX_ROOT_X64, NVME_PAGES, NvmeGptSummary,
+        NvmeProbe, crc32_ieee, digest_matches_fnv1a64, probe_readonly, probe_readonly_bounded,
+        write_nvme_gpt, write_nvme_probe,
     };
     use fos_frame_pci::{LentNvme, NVME_CLASS, claim_nvme};
 
@@ -3914,6 +3925,7 @@ fn verify_nvme_simulator_and_fault_controls() {
             lba_bytes: 4096,
             mbr_sig: true,
             sector0_digest: u64::MAX,
+            gpt: Ok(None),
         };
         write_nvme_probe(
             &mut widest,
@@ -3924,6 +3936,27 @@ fn verify_nvme_simulator_and_fault_controls() {
         )
         .unwrap();
         assert!(widest.len() <= 384, "{}", widest.len());
+        assert_eq!(probe.gpt, Ok(None));
+        let mut widest_gpt = String::new();
+        let wide_gpt = NvmeGptSummary {
+            parts: u16::MAX,
+            esp: Some((u64::MAX, u64::MAX)),
+            esp_boot_sig: true,
+            esp_digest: Some(u64::MAX),
+            data: Some((u64::MAX, u64::MAX)),
+            linux: Some((u64::MAX, u64::MAX)),
+            ext4_magic: true,
+            ext4_block_size: 65536,
+        };
+        write_nvme_gpt(
+            &mut widest_gpt,
+            "aarch64",
+            &"y".repeat(64),
+            &nc.claim,
+            Ok(Some(wide_gpt)),
+        )
+        .unwrap();
+        assert!(widest_gpt.len() <= 384, "{}", widest_gpt.len());
     }
 
     // 2. Behind a PCIe Root Port (00:1c.0 -> 01:00.0) with 4096-byte LBA, pre-enabled
@@ -4134,5 +4167,197 @@ fn verify_nvme_simulator_and_fault_controls() {
             0,
             "bridge BME stuck on {fault:?}"
         );
+    }
+
+    // 5. Real multi-LBA GPT CRC32 + ESP + DATA + Linux ext4 superblock tests
+    //    (both 512 B and 4096 B native LBAs) plus seeded corruption controls.
+    let build_gpt_disk = |lba_bytes: usize,
+                          sectors: u64,
+                          entries: &[([u8; 16], u64, u64)],
+                          ext4_magic: u16,
+                          corrupt_hdr: bool,
+                          corrupt_arr: bool|
+     -> (BTreeMap<u64, Vec<u8>>, u64) {
+        let mut disk: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut sec0 = vec![0u8; lba_bytes];
+        sec0[510] = 0x55;
+        sec0[511] = 0xAA;
+        disk.insert(0, sec0);
+
+        let num_entries = 128u32;
+        let entry_size = 128u32;
+        let mut arr = vec![0u8; (num_entries * entry_size) as usize];
+        for (i, &(guid, first, last)) in entries.iter().enumerate() {
+            let off = i * entry_size as usize;
+            arr[off..off + 16].copy_from_slice(&guid);
+            arr[off + 16..off + 32].fill((i + 1) as u8);
+            arr[off + 32..off + 40].copy_from_slice(&first.to_le_bytes());
+            arr[off + 40..off + 48].copy_from_slice(&last.to_le_bytes());
+        }
+        let arr_crc = crc32_ieee(&arr);
+        if corrupt_arr {
+            arr[0] ^= 0x01;
+        }
+        for (blk_idx, chunk) in arr.chunks(lba_bytes).enumerate() {
+            let mut blk = vec![0u8; lba_bytes];
+            blk[..chunk.len()].copy_from_slice(chunk);
+            disk.insert(2 + blk_idx as u64, blk);
+        }
+
+        let arr_blocks = arr.len().div_ceil(lba_bytes) as u64;
+        let mut hdr = vec![0u8; lba_bytes];
+        hdr[0..8].copy_from_slice(b"EFI PART");
+        hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+        hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+        hdr[32..40].copy_from_slice(&(sectors - 1).to_le_bytes());
+        hdr[40..48].copy_from_slice(&(2 + arr_blocks).to_le_bytes());
+        hdr[48..56].copy_from_slice(&(sectors - 2 - arr_blocks).to_le_bytes());
+        hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+        hdr[80..84].copy_from_slice(&num_entries.to_le_bytes());
+        hdr[84..88].copy_from_slice(&entry_size.to_le_bytes());
+        hdr[88..92].copy_from_slice(&arr_crc.to_le_bytes());
+        let hdr_crc = crc32_ieee(&hdr[0..92]);
+        hdr[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
+        if corrupt_hdr {
+            hdr[56] ^= 0x80;
+        }
+        disk.insert(1, hdr);
+
+        // Populate ESP first block (FAT BPB signature 0x55 0xAA) and Linux ext4 superblock.
+        let mut esp_blk = vec![0x22u8; lba_bytes];
+        esp_blk[510] = 0x55;
+        esp_blk[511] = 0xAA;
+        let esp_digest = fnv1a64(&esp_blk);
+        if let Some(&(_, esp_first, _)) = entries.iter().find(|e| e.0 == GPT_TYPE_ESP) {
+            disk.insert(esp_first, esp_blk);
+        }
+        if let Some(&(_, lx_first, _)) = entries.iter().find(|e| e.0 == GPT_TYPE_LINUX_ROOT_X64) {
+            let sb_lba = lx_first + (1024 / lba_bytes as u64);
+            let sb_off = 1024 % lba_bytes;
+            let mut sb_blk = vec![0u8; lba_bytes];
+            sb_blk[sb_off + 24..sb_off + 28].copy_from_slice(&2u32.to_le_bytes()); // 4096 B blocks
+            sb_blk[sb_off + 56..sb_off + 58].copy_from_slice(&ext4_magic.to_le_bytes());
+            disk.insert(sb_lba, sb_blk);
+        }
+        (disk, esp_digest)
+    };
+
+    // Valid IEEE CRC32 golden check ("123456789" -> 0xCBF43926).
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+    // 5a. 512 B & 4096 B valid GPT with ESP + FrankenOS DATA + Linux Root x86-64 ext4.
+    for (lbads, lba_bytes) in [(9u8, 512usize), (12u8, 4096usize)] {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(true, true);
+        let root_port = at(0, 0x1C, 0);
+        let (disk, esp_digest) = build_gpt_disk(
+            lba_bytes,
+            10240,
+            &[
+                (GPT_TYPE_ESP, 2048, 4095),
+                (GPT_TYPE_FOS_DATA, 4096, 5119),
+                (GPT_TYPE_LINUX_ROOT_X64, 5120, 9215),
+            ],
+            0xEF53,
+            false,
+            false,
+        );
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![root_port],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            lbads,
+            disk[&0].clone(),
+        );
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let g = probe.gpt.unwrap().expect("GPT parsed");
+        assert_eq!(g.parts, 3);
+        assert_eq!(g.esp, Some((2048, 2048)));
+        assert!(g.esp_boot_sig);
+        assert_eq!(g.esp_digest, Some(esp_digest));
+        assert_eq!(g.data, Some((4096, 1024)));
+        assert_eq!(g.linux, Some((5120, 4096)));
+        assert!(g.ext4_magic);
+        assert_eq!(g.ext4_block_size, 4096);
+
+        let mut gpt_line = String::new();
+        write_nvme_gpt(&mut gpt_line, "x86_64", "g1", &nc.claim, Ok(Some(g))).unwrap();
+        assert_eq!(
+            gpt_line,
+            format!(
+                "FOS_NVME:gpt arch=x86_64 attempt=g1 at=0000:01:00.0 parts=3 esp=2048+2048 \
+                 esp_sig=1 esp_fnv1a64={esp_digest:016x} data=4096+1024 linux=5120+4096 \
+                 ext4=1 ext4_bs=4096 ok\n"
+            )
+        );
+    }
+
+    // 5b. Seeded GPT corruption controls: header CRC, array CRC, out-of-bounds, bad ext4 magic.
+    for (case, entries, magic, corrupt_hdr, corrupt_arr, want) in [
+        (
+            "hdr_crc",
+            vec![(GPT_TYPE_ESP, 2048, 4095)],
+            0xEF53u16,
+            true,
+            false,
+            Err("gpt_header_crc"),
+        ),
+        (
+            "arr_crc",
+            vec![(GPT_TYPE_ESP, 2048, 4095)],
+            0xEF53u16,
+            false,
+            true,
+            Err("gpt_array_crc"),
+        ),
+        (
+            "bounds",
+            vec![(GPT_TYPE_ESP, 2048, 10239)],
+            0xEF53u16,
+            false,
+            false,
+            Err("gpt_bounds"),
+        ),
+        (
+            "bad_ext4",
+            vec![(GPT_TYPE_LINUX_ROOT_X64, 5120, 9215)],
+            0xEF54u16,
+            false,
+            false,
+            Ok(Some(NvmeGptSummary {
+                parts: 1,
+                esp: None,
+                esp_boot_sig: false,
+                esp_digest: None,
+                data: None,
+                linux: Some((5120, 4096)),
+                ext4_magic: false,
+                ext4_block_size: 0,
+            })),
+        ),
+    ] {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        let (disk, _) = build_gpt_disk(512, 10240, &entries, magic, corrupt_hdr, corrupt_arr);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            disk[&0].clone(),
+        );
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        assert_eq!(probe.gpt, want, "case {case}");
     }
 }
