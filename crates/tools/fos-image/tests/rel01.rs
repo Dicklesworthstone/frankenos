@@ -1587,10 +1587,480 @@ fn fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal() {
     ));
 }
 
+fn check_ab_boot_trial_and_rollback(arch: Arch) {
+    use fos_boot::cold::{
+        Authority, BootMode, QEMU_AB_DEV_SELECTOR_BYTES, QEMU_AB_SELECTOR_BYTES, QemuSelection,
+        VerifiedSlotSummary, dev_certificate_message,
+    };
+    use fos_boot::nucleus::boot_volumes_with_slot;
+    use fos_nucleus_region::block_ring::{BlockBackend, SimDisk};
+
+    let isa = match arch {
+        Arch::X86_64 => Architecture::X86_64,
+        Arch::Aarch64 => Architecture::Aarch64,
+    };
+    let other_isa = match arch {
+        Arch::X86_64 => Architecture::Aarch64,
+        Arch::Aarch64 => Architecture::X86_64,
+    };
+    let encode_raw03 = |disk: &[u8],
+                        journal: &ColdUpdateJournal,
+                        committed_env: [u8; 32],
+                        candidate_env: [u8; 32],
+                        layout: [u8; 32]| {
+        let total_sectors = (disk.len() / 512) as u64;
+        let mut map = total_sectors.to_le_bytes().to_vec();
+        for entry in disk[1024..].as_chunks::<128>().0.iter().take(10) {
+            map.extend_from_slice(&entry[..48]);
+        }
+        let mut wire = Vec::with_capacity(QEMU_AB_SELECTOR_BYTES);
+        wire.extend_from_slice(b"FOSRAW03");
+        wire.extend_from_slice(&journal.generation.to_le_bytes());
+        wire.extend_from_slice(&journal.anti_rollback_floor.to_le_bytes());
+        wire.extend_from_slice(&journal.sector_digest(&TEST_JOURNAL_KEY));
+        wire.extend_from_slice(&committed_env);
+        wire.extend_from_slice(&candidate_env);
+        wire.extend_from_slice(&layout);
+        wire.extend_from_slice(&sha256(&map));
+        assert_eq!(wire.len(), QEMU_AB_SELECTOR_BYTES);
+        wire
+    };
+    let grant_raw03 = |base: &[u8], signer: &[u8; 32], target: Architecture, key: [u8; 32]| {
+        let mut wire = Vec::with_capacity(QEMU_AB_DEV_SELECTOR_BYTES);
+        wire.extend_from_slice(base);
+        wire.extend_from_slice(&key);
+        wire.extend_from_slice(&sign(signer, &dev_certificate_message(target, &key)));
+        assert_eq!(wire.len(), QEMU_AB_DEV_SELECTOR_BYTES);
+        wire
+    };
+
+    // 1. Build SLOT-A (v0.1.0) and stage distinct SLOT-B (v0.2.0) with UpdateEngine + Installation.
+    let mut spec_a = sample_spec(arch, 0x7a);
+    spec_a.format_table_sha256 = sha256(&FormatTable::v1().encode());
+    let (img_a, manifest_a, payload_a) = build_update(&spec_a, FormatTable::v1(), None).unwrap();
+    let mut owner = UpdateEngine::bootstrap(
+        "ab-sim",
+        img_a.public_key,
+        public_key_from_seed(&[0x44; 32]),
+        TEST_JOURNAL_KEY,
+        [0x55; 32],
+        manifest_a,
+        payload_a,
+    )
+    .unwrap();
+    let mut disk_bytes = img_a.image_bytes.clone();
+    let mut installed = Installation::from_fresh(
+        &disk_bytes,
+        arch,
+        img_a.layout_identity,
+        img_a.envelope_sha256,
+        &owner,
+    )
+    .unwrap();
+
+    let mut spec_b = spec_a.clone();
+    spec_b.version = "0.2.0-ab-trial".to_string();
+    spec_b.build_id = format!("rel01-{}-ab-v2", arch.as_str());
+    spec_b.slot_generation = 2;
+    spec_b.rollback_counter = 3;
+    spec_b.constellation_lock_sha256 = sha256(b"constellation.lock:ab-v2");
+    let (img_b, manifest_b, payload_b) = build_update(&spec_b, FormatTable::v1(), None).unwrap();
+    let index = SignedChannelIndex::create_signed("stable", &manifest_b, 10, 20, &TEST_SEED);
+    owner
+        .stage_inactive_slot(&index, manifest_b, &payload_b, 15, 3, None)
+        .unwrap();
+    assert_eq!(
+        installed
+            .write_staged_slot(&mut disk_bytes, &owner, &img_b.image_bytes, img_b.envelope_sha256)
+            .unwrap(),
+        SlotId::SlotB
+    );
+    owner.arm_trial(77, 2, Default::default(), None, 15).unwrap();
+    let gpt = validate_gpt_image(&disk_bytes).unwrap();
+    let cold_part = gpt.partition("COLD-JOURNAL").unwrap();
+    let cold_range = cold_part.byte_offset()..cold_part.byte_offset() + cold_part.byte_len();
+    disk_bytes[cold_range.clone()].copy_from_slice(&owner.cold_partition);
+
+    let decode_active_journal = |raw_disk: &[u8], expected_gen: u64| {
+        let part = &raw_disk[cold_range.clone()];
+        let off = if expected_gen.is_multiple_of(2) { 0 } else { 8192 };
+        let j = ColdUpdateJournal::decode_segment(&part[off..off + 512], &TEST_JOURNAL_KEY)
+            .unwrap();
+        assert_eq!(j.generation, expected_gen);
+        j
+    };
+
+    // 2. Multi-boot trial debit cycle (boots 1..=3 debit 3->2->1->0, boot 4 auto-rolls back to SLOT-A).
+    let mut budget = AllocBudget::unlimited();
+    let mut sim = SimDisk::<512>::try_new(gpt.total_sectors, &mut budget).unwrap();
+    sim.write_blocks(0, disk_bytes.as_chunks::<512>().0).unwrap();
+    let mut observed = vec![0u8; disk_bytes.len()];
+    let mut cur_journal = decode_active_journal(&disk_bytes, 2);
+    assert_eq!(cur_journal.state, JournalState::Trial);
+    assert_eq!(cur_journal.remaining_attempts, 3);
+
+    for (boot_num, expected_rem) in [(1u64, 2u8), (2, 1), (3, 0)] {
+        let expected_gen = 2 + boot_num;
+        let wire = encode_raw03(
+            &disk_bytes,
+            &cur_journal,
+            img_a.envelope_sha256,
+            img_b.envelope_sha256,
+            img_a.layout_identity,
+        );
+        let sel = QemuSelection::parse(&wire, isa).unwrap();
+        assert!(sel.is_ab());
+        assert_eq!(sel.authority(), Authority::Validate);
+        let (_, _, init, summary) =
+            boot_volumes_with_slot(&mut sim, None, Some(&sel), &mut budget, |_| Ok(())).unwrap();
+        assert_eq!(init, None);
+        assert_eq!(
+            summary,
+            Some(VerifiedSlotSummary {
+                slot: 2,
+                generation: expected_gen,
+                mode: BootMode::Trial {
+                    trial_id: 77,
+                    remaining_attempts: expected_rem,
+                },
+                ab_mode: true,
+            })
+        );
+        sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+        let persisted = decode_active_journal(&observed, expected_gen);
+        // Verify bit-for-bit interop with fos-image's own ColdUpdateJournal::debit_attempt_before_launch!
+        let mut reference = cur_journal.clone();
+        assert_eq!(
+            reference.debit_attempt_before_launch().unwrap(),
+            DebitOutcome::LaunchTrial {
+                slot: SlotId::SlotB,
+                trial_id: 77,
+                remaining_attempts: expected_rem,
+            }
+        );
+        assert_eq!(persisted, reference);
+        cur_journal = persisted;
+    }
+
+    // Boot 4 (remaining_attempts == 0): must automatically roll back to SLOT-A and exclude trial 77!
+    let wire_exhausted = encode_raw03(
+        &disk_bytes,
+        &cur_journal,
+        img_a.envelope_sha256,
+        img_b.envelope_sha256,
+        img_a.layout_identity,
+    );
+    let sel_exhausted = QemuSelection::parse(&wire_exhausted, isa).unwrap();
+    let (_, _, _, summary) =
+        boot_volumes_with_slot(&mut sim, None, Some(&sel_exhausted), &mut budget, |_| Ok(()))
+            .unwrap();
+    assert_eq!(
+        summary,
+        Some(VerifiedSlotSummary {
+            slot: 1,
+            generation: 6,
+            mode: BootMode::RolledBack {
+                excluded_trial_id: 77,
+                reason: "trial_exhausted",
+            },
+            ab_mode: true,
+        })
+    );
+    sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+    let rolled = decode_active_journal(&observed, 6);
+    assert_eq!(rolled.state, JournalState::Idle);
+    assert_eq!(rolled.committed_slot, SlotId::SlotA);
+    assert_eq!(rolled.excluded_trial_id, 77);
+    assert_eq!(rolled.excluded_digest, img_b.payload_sha256);
+    assert_eq!(rolled.remaining_attempts, 0);
+    assert!(!rolled.outstanding_boot);
+
+    // Boot 5 (Idle on SLOT-A after rollback): boots SLOT-A committed without writing COLD-JOURNAL.
+    let before_idle = observed[cold_range.clone()].to_vec();
+    let wire_idle = encode_raw03(
+        &disk_bytes,
+        &rolled,
+        img_a.envelope_sha256,
+        [0u8; 32],
+        img_a.layout_identity,
+    );
+    let sel_idle = QemuSelection::parse(&wire_idle, isa).unwrap();
+    let (_, data_res, _, summary) =
+        boot_volumes_with_slot(&mut sim, None, Some(&sel_idle), &mut budget, |_| {
+            Err("stop_before_data_write")
+        })
+        .unwrap();
+    assert_eq!(data_res, Err("stop_before_data_write"));
+    assert_eq!(
+        summary,
+        Some(VerifiedSlotSummary {
+            slot: 1,
+            generation: 6,
+            mode: BootMode::Committed,
+            ab_mode: true,
+        })
+    );
+    sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+    assert_eq!(observed[cold_range.clone()], before_idle);
+
+    // 3. Corrupt SLOT-B during an active Trial (rem=3): immediate rollback to SLOT-A!
+    let mut corrupt_disk = disk_bytes.clone();
+    let slot_b_off = gpt.partition("SLOT-B").unwrap().byte_offset();
+    corrupt_disk[slot_b_off + DEFAULT_PAYLOAD_OFFSET as usize] ^= 0x01;
+    sim.write_blocks(0, corrupt_disk.as_chunks::<512>().0).unwrap();
+    let armed_journal = decode_active_journal(&disk_bytes, 2);
+    let wire_armed = encode_raw03(
+        &disk_bytes,
+        &armed_journal,
+        img_a.envelope_sha256,
+        img_b.envelope_sha256,
+        img_a.layout_identity,
+    );
+    let sel_armed = QemuSelection::parse(&wire_armed, isa).unwrap();
+    let (_, _, _, summary) =
+        boot_volumes_with_slot(&mut sim, None, Some(&sel_armed), &mut budget, |_| Ok(())).unwrap();
+    assert_eq!(
+        summary,
+        Some(VerifiedSlotSummary {
+            slot: 1,
+            generation: 3,
+            mode: BootMode::RolledBack {
+                excluded_trial_id: 77,
+                reason: "candidate_invalid",
+            },
+            ab_mode: true,
+        })
+    );
+    sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+    let rolled_corrupt = decode_active_journal(&observed, 3);
+    assert_eq!(rolled_corrupt.state, JournalState::Idle);
+    assert_eq!(rolled_corrupt.committed_slot, SlotId::SlotA);
+    assert_eq!(rolled_corrupt.excluded_trial_id, 77);
+
+    // 4. Fail-closed negative controls (NEVER write COLD-JOURNAL on error!).
+    // 4a. Both SLOT-B AND SLOT-A corrupt -> fail closed, no write admission.
+    let slot_a_off = gpt.partition("SLOT-A").unwrap().byte_offset();
+    let mut both_corrupt = corrupt_disk.clone();
+    both_corrupt[slot_a_off + DEFAULT_PAYLOAD_OFFSET as usize] ^= 0x01;
+    sim.write_blocks(0, both_corrupt.as_chunks::<512>().0).unwrap();
+    assert_eq!(
+        boot_volumes_with_slot(&mut sim, None, Some(&sel_armed), &mut budget, |_| {
+            panic!("corrupt fallback reached write admission")
+        })
+        .unwrap_err(),
+        "raw_digest"
+    );
+    // 4b. Missing candidate_envelope on Trial -> raw_selection before any write.
+    sim.write_blocks(0, disk_bytes.as_chunks::<512>().0).unwrap();
+    let wire_no_cand = encode_raw03(
+        &disk_bytes,
+        &armed_journal,
+        img_a.envelope_sha256,
+        [0u8; 32],
+        img_a.layout_identity,
+    );
+    let sel_no_cand = QemuSelection::parse(&wire_no_cand, isa).unwrap();
+    assert_eq!(
+        boot_volumes_with_slot(&mut sim, None, Some(&sel_no_cand), &mut budget, |_| {
+            panic!("missing candidate envelope reached write admission")
+        })
+        .unwrap_err(),
+        "raw_selection"
+    );
+    // 4c. Write refused on Trial -> fails closed with raw_journal_write, journal untouched!
+    assert_eq!(
+        boot_volumes_with_slot(&mut sim, None, Some(&sel_armed), &mut budget, |_| {
+            Err("ro_disk")
+        })
+        .unwrap_err(),
+        "raw_journal_write"
+    );
+    sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+    assert_eq!(observed[cold_range.clone()], disk_bytes[cold_range.clone()]);
+    // 4d. Floor above journal floor -> raw_selection.
+    let mut high_floor = wire_armed.clone();
+    high_floor[16..24].copy_from_slice(&99u64.to_le_bytes());
+    let sel_high_floor = QemuSelection::parse(&high_floor, isa).unwrap();
+    assert_eq!(
+        boot_volumes_with_slot(&mut sim, None, Some(&sel_high_floor), &mut budget, |_| {
+            panic!("stale floor reached write admission")
+        })
+        .unwrap_err(),
+        "raw_selection"
+    );
+    // 4e. Tampered journal MAC -> raw_mac.
+    let mut bad_mac_disk = disk_bytes.clone();
+    bad_mac_disk[cold_part.byte_offset() + 480] ^= 0x01;
+    sim.write_blocks(0, bad_mac_disk.as_chunks::<512>().0).unwrap();
+    assert_eq!(
+        boot_volumes_with_slot(&mut sim, None, Some(&sel_armed), &mut budget, |_| {
+            panic!("tampered MAC reached write admission")
+        })
+        .unwrap_err(),
+        "raw_mac"
+    );
+
+    // 5. Committed SLOT-B boot (Idle on SlotB after healthy credits) -> boots slot=2, zero writes!
+    let mut committed_b_journal = armed_journal.clone();
+    let mut committed_b_disk = disk_bytes.clone();
+    for _ in 0..2 {
+        committed_b_journal.debit_attempt_before_launch().unwrap();
+        committed_b_journal
+            .write_to_partition(&mut committed_b_disk[cold_range.clone()], &TEST_JOURNAL_KEY)
+            .unwrap();
+        committed_b_journal
+            .credit_healthy_boot(77, img_b.payload_sha256, true)
+            .unwrap();
+        committed_b_journal
+            .write_to_partition(&mut committed_b_disk[cold_range.clone()], &TEST_JOURNAL_KEY)
+            .unwrap();
+    }
+    assert_eq!(committed_b_journal.state, JournalState::Idle);
+    assert_eq!(committed_b_journal.committed_slot, SlotId::SlotB);
+    sim.write_blocks(0, committed_b_disk.as_chunks::<512>().0)
+        .unwrap();
+    let wire_b_committed = encode_raw03(
+        &committed_b_disk,
+        &committed_b_journal,
+        img_b.envelope_sha256,
+        [0u8; 32],
+        img_a.layout_identity,
+    );
+    let sel_b_committed = QemuSelection::parse(&wire_b_committed, isa).unwrap();
+    let (_, data_res, _, summary) =
+        boot_volumes_with_slot(&mut sim, None, Some(&sel_b_committed), &mut budget, |_| {
+            Err("no_write_needed")
+        })
+        .unwrap();
+    assert_eq!(data_res, Err("no_write_needed"));
+    assert_eq!(
+        summary,
+        Some(VerifiedSlotSummary {
+            slot: 2,
+            generation: committed_b_journal.generation,
+            mode: BootMode::Committed,
+            ab_mode: true,
+        })
+    );
+
+    // 6. FOSRAW03 Execute authority: distinct /sbin/init on SLOT-A vs SLOT-B!
+    let root_seed = [0x61; 32];
+    let root_pub = public_key_from_seed(&root_seed);
+    let release_seed = [0x62; 32];
+    let release_pub = public_key_from_seed(&release_seed);
+    let init_a = build_minimal_elf64(arch, "init-slot-a");
+    let init_b = build_minimal_elf64(arch, "init-slot-b");
+    assert_ne!(init_a, init_b);
+
+    let mut ex_spec_a = sample_spec(arch, 0x7b);
+    ex_spec_a.signing_seed = release_seed;
+    ex_spec_a.init_elf = Some(init_a.clone());
+    let ex_a = build_guest_image(&ex_spec_a).unwrap();
+    let mut ex_spec_b = ex_spec_a.clone();
+    ex_spec_b.version = "0.2.0-exec".to_string();
+    ex_spec_b.slot_generation = 2;
+    ex_spec_b.rollback_counter = 3;
+    ex_spec_b.constellation_lock_sha256 = sha256(b"constellation.lock:exec-v2");
+    ex_spec_b.init_elf = Some(init_b.clone());
+    let ex_b = build_guest_image(&ex_spec_b).unwrap();
+
+    let mut ex_disk = ex_a.image_bytes.clone();
+    let ex_gpt = validate_gpt_image(&ex_disk).unwrap();
+    let src_sa = validate_gpt_image(&ex_b.image_bytes)
+        .unwrap()
+        .partition("SLOT-A")
+        .unwrap()
+        .clone();
+    let dst_sb = ex_gpt.partition("SLOT-B").unwrap().clone();
+    ex_disk[dst_sb.byte_offset()..dst_sb.byte_offset() + dst_sb.byte_len()]
+        .copy_from_slice(&ex_b.image_bytes[src_sa.byte_offset()..src_sa.byte_offset() + src_sa.byte_len()]);
+    let ex_cold = ex_gpt.partition("COLD-JOURNAL").unwrap();
+    let ex_cold_range = ex_cold.byte_offset()..ex_cold.byte_offset() + ex_cold.byte_len();
+    let mut ex_journal = ColdUpdateJournal::new_idle(SlotId::SlotA, ex_a.payload_sha256, 2);
+    ex_journal
+        .arm_trial(88, SlotId::SlotB, ex_b.payload_sha256, 3, 1)
+        .unwrap();
+    ex_journal
+        .write_to_partition(&mut ex_disk[ex_cold_range.clone()], &TEST_JOURNAL_KEY)
+        .unwrap();
+
+    let base_ex_wire = encode_raw03(
+        &ex_disk,
+        &ex_journal,
+        ex_a.envelope_sha256,
+        ex_b.envelope_sha256,
+        ex_a.layout_identity,
+    );
+    // Negative authority controls on FOSRAW03 Execute grant.
+    assert_eq!(
+        QemuSelection::parse_with_root(
+            &grant_raw03(&base_ex_wire, &root_seed, other_isa, release_pub),
+            isa,
+            Some(root_pub),
+        )
+        .err(),
+        Some("reason=raw_authority")
+    );
+    assert_eq!(
+        QemuSelection::parse_with_root(
+            &grant_raw03(&base_ex_wire, &root_seed, isa, public_key_from_seed(&TEST_SEED)),
+            isa,
+            Some(root_pub),
+        )
+        .err(),
+        Some("reason=raw_authority")
+    );
+    assert_eq!(
+        QemuSelection::parse_with_root(
+            &grant_raw03(&base_ex_wire, &root_seed, isa, release_pub),
+            isa,
+            None,
+        )
+        .err(),
+        Some("reason=raw_authority")
+    );
+    let granted_ex_sel = QemuSelection::parse_with_root(
+        &grant_raw03(&base_ex_wire, &root_seed, isa, release_pub),
+        isa,
+        Some(root_pub),
+    )
+    .unwrap();
+    assert_eq!(granted_ex_sel.authority(), Authority::Execute);
+
+    // Valid Trial -> extracts SLOT-B's /sbin/init!
+    sim.write_blocks(0, ex_disk.as_chunks::<512>().0).unwrap();
+    let (_, _, init, summary) =
+        boot_volumes_with_slot(&mut sim, None, Some(&granted_ex_sel), &mut budget, |_| Ok(()))
+            .unwrap();
+    assert_eq!(init, Some(init_b));
+    assert_eq!(summary.unwrap().slot, 2);
+
+    // Corrupt SLOT-B -> rolls back and extracts SLOT-A's distinct /sbin/init!
+    ex_disk[dst_sb.byte_offset() + DEFAULT_PAYLOAD_OFFSET as usize] ^= 0x01;
+    sim.write_blocks(0, ex_disk.as_chunks::<512>().0).unwrap();
+    let (_, _, init, summary) =
+        boot_volumes_with_slot(&mut sim, None, Some(&granted_ex_sel), &mut budget, |_| Ok(()))
+            .unwrap();
+    assert_eq!(init, Some(init_a));
+    assert_eq!(
+        summary,
+        Some(VerifiedSlotSummary {
+            slot: 1,
+            generation: 3,
+            mode: BootMode::RolledBack {
+                excluded_trial_id: 88,
+                reason: "candidate_invalid",
+            },
+            ab_mode: true,
+        })
+    );
+}
+
 #[test]
 fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
     for arch in [Arch::X86_64, Arch::Aarch64] {
         check_installed_recovery(arch, None);
+        check_ab_boot_trial_and_rollback(arch);
     }
     check_trial_history();
     check_debit_recovery();

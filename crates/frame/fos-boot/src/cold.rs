@@ -26,6 +26,31 @@ fn read_u64(sector: &[u8; SEGMENT_BYTES], offset: usize) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+fn write_u64(sector: &mut [u8; SEGMENT_BYTES], offset: usize, value: u64) {
+    sector[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+#[inline(never)]
+fn sign_sector(mut sector: [u8; SEGMENT_BYTES], journal_key: &[u8; 32]) -> JournalUpdate {
+    let generation = read_u64(&sector, 8);
+    let mut mac = HmacSha256::new(journal_key);
+    mac.update(MAC_DOMAIN);
+    mac.update(&sector[..480]);
+    sector[480..512].copy_from_slice(&mac.finalize());
+    let sector_digest = sha256(&sector);
+    let segment_offset = if generation.is_multiple_of(2) {
+        SEG0_OFFSET
+    } else {
+        SEG1_OFFSET
+    };
+    JournalUpdate {
+        generation,
+        segment_offset,
+        sector,
+        sector_digest,
+    }
+}
+
 fn verify_mac(sector: &[u8; SEGMENT_BYTES], journal_key: &[u8; 32]) -> bool {
     if &sector[0..8] != MAGIC {
         return false;
@@ -176,12 +201,86 @@ pub struct CommittedSlot<'a> {
     pub sidecar: &'a [u8],
 }
 
+/// One authenticated `FOSJRNL1` 512-byte sector ready to persist into the
+/// alternating segment of `COLD-JOURNAL` before control transfers (`FOS-INV-26`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JournalUpdate {
+    pub generation: u64,
+    pub segment_offset: usize,
+    pub sector: [u8; SEGMENT_BYTES],
+    pub sector_digest: [u8; 32],
+}
+
+/// Which transition the loader took on an A/B boot (`UCR-20`, `STA.08`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootMode {
+    Committed,
+    Trial {
+        trial_id: u64,
+        remaining_attempts: u8,
+    },
+    RolledBack {
+        excluded_trial_id: u64,
+        reason: &'static str,
+    },
+}
+
+/// Verified cold-journal boot plan computed before reading either 128 KiB slot
+/// partition so the BSP heap holds at most one slot buffer at a time.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotPlan {
+    Committed {
+        slot: u8,
+        generation: u64,
+        anti_rollback_floor: u64,
+        committed_digest: [u8; 32],
+    },
+    Trial {
+        candidate_slot: u8,
+        candidate_digest: [u8; 32],
+        candidate_rollback: u64,
+        previous_slot: u8,
+        previous_digest: [u8; 32],
+        trial_id: u64,
+        anti_rollback_floor: u64,
+        remaining_after_debit: u8,
+        debit_write: JournalUpdate,
+        rollback_write: JournalUpdate,
+    },
+    ExhaustedRollback {
+        previous_slot: u8,
+        previous_digest: [u8; 32],
+        excluded_trial_id: u64,
+        anti_rollback_floor: u64,
+        rollback_write: JournalUpdate,
+    },
+}
+
+/// Summary of the raw slot the loader verified (and any journal transition
+/// persisted before entering Nucleus / sealed init).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedSlotSummary {
+    pub slot: u8,
+    pub generation: u64,
+    pub mode: BootMode,
+    pub ab_mode: bool,
+}
+
 /// Read-only validation inputs from the QEMU variable store. These fixtures
 /// can check a freshly built disk but cannot confer execution authority.
 pub const QEMU_SELECTOR_BYTES: usize = 136;
 /// A selector that names a release key with the dev root's certificate:
 /// the fixture form, then the key and the root's Ed25519 signature.
 pub const QEMU_DEV_SELECTOR_BYTES: usize = QEMU_SELECTOR_BYTES + 32 + 64;
+/// A/B cold-journal selector (`FOSRAW03`): magic (8), generation (8),
+/// min_floor (8), sector_digest (32), committed_envelope (32),
+/// candidate_envelope (32), layout (32), partition_map (32).
+pub const QEMU_AB_SELECTOR_BYTES: usize = 8 + 8 + 8 + 32 * 5;
+/// `FOSRAW03` plus dev-root-certified release key (32) and signature (64).
+pub const QEMU_AB_DEV_SELECTOR_BYTES: usize = QEMU_AB_SELECTOR_BYTES + 32 + 64;
+/// Largest selector `FosRel01` may hold.
+pub const QEMU_MAX_SELECTOR_BYTES: usize = QEMU_AB_DEV_SELECTOR_BYTES;
 
 /// The owner's local QEMU dev root (channel `qemu-dev`, §22.9, DEC-66): the
 /// public half of the Ed25519 key held outside the repository at
@@ -224,6 +323,8 @@ pub fn dev_certificate_message(arch: Architecture, release_key: &[u8; 32]) -> [u
 pub struct QemuSelection {
     pub(crate) committed: CommittedSelection,
     pub(crate) partition_map: [u8; 32],
+    candidate_envelope: Option<[u8; 32]>,
+    ab_mode: bool,
     authority: Authority,
 }
 
@@ -237,6 +338,32 @@ const QEMU_JOURNAL: [u8; 32] = [
     0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0,
 ];
 
+fn verify_dev_grant(
+    grant: &[u8],
+    arch: Architecture,
+    root: Option<[u8; 32]>,
+) -> Result<[u8; 32], &'static str> {
+    let Some((release_key, signature)) = grant.split_first_chunk::<32>() else {
+        return Err("reason=raw_selector");
+    };
+    let signature = <&[u8; 64]>::try_from(signature).map_err(|_| "reason=raw_selector")?;
+    let fixture = |key: &[u8; 32]| *key == QEMU_RELEASE || *key == PROBE_KEY;
+    let Some(root) = root.filter(|root| !fixture(root)) else {
+        return Err("reason=raw_authority");
+    };
+    if fixture(release_key)
+        || ed25519::verify(
+            &root,
+            &dev_certificate_message(arch, release_key),
+            signature,
+        )
+        .is_err()
+    {
+        return Err("reason=raw_authority");
+    }
+    Ok(*release_key)
+}
+
 impl QemuSelection {
     /// Parse the selector under the dev root built into this loader.
     pub fn parse(raw: &[u8], arch: Architecture) -> Result<Self, &'static str> {
@@ -246,38 +373,61 @@ impl QemuSelection {
     /// `FOSRAW01` names the public fixture release key and grants
     /// [`Authority::Validate`]. `FOSRAW02` names another release key and
     /// grants [`Authority::Execute`] only with `root`'s certificate for this
-    /// architecture. Without a root, or for a fixture key or root, it is
-    /// refused (`reason=raw_authority`), never downgraded to validation.
+    /// architecture. `FOSRAW03` generalizes both to arbitrary A/B committed,
+    /// trial, and rollback generations. Without a root, or for a fixture key
+    /// or root, Execute is refused (`reason=raw_authority`), never downgraded.
     pub fn parse_with_root(
         raw: &[u8],
         arch: Architecture,
         root: Option<[u8; 32]>,
     ) -> Result<Self, &'static str> {
+        if let Some(rest) = raw.strip_prefix(b"FOSRAW03") {
+            let fixed = QEMU_AB_SELECTOR_BYTES - 8;
+            let (body, release_key, authority) = if rest.len() == fixed {
+                (rest, QEMU_RELEASE, Authority::Validate)
+            } else if rest.len() == fixed + 96 {
+                let (body, grant) = rest.split_at(fixed);
+                let key = verify_dev_grant(grant, arch, root)?;
+                (body, key, Authority::Execute)
+            } else {
+                return Err("reason=raw_selector");
+            };
+            let generation = u64::from_le_bytes(body[0..8].try_into().unwrap());
+            let min_floor = u64::from_le_bytes(body[8..16].try_into().unwrap());
+            if generation == 0 || min_floor == 0 {
+                return Err("reason=raw_selector");
+            }
+            let ([sector, committed_env, candidate_env, layout, map], []) =
+                body[16..].as_chunks::<32>()
+            else {
+                return Err("reason=raw_selector");
+            };
+            let candidate_envelope = (*candidate_env != [0u8; 32]).then_some(*candidate_env);
+            return Ok(Self {
+                committed: CommittedSelection {
+                    generation,
+                    sector_digest: *sector,
+                    min_floor,
+                    floor_pending: false,
+                    arch,
+                    layout: *layout,
+                    envelope_digest: *committed_env,
+                    release_key,
+                },
+                partition_map: *map,
+                candidate_envelope,
+                ab_mode: true,
+                authority,
+            });
+        }
         let (body, release_key, authority) = if let Some(body) = raw.strip_prefix(b"FOSRAW01") {
             (body, QEMU_RELEASE, Authority::Validate)
         } else if let Some(rest) = raw.strip_prefix(b"FOSRAW02") {
             let Some((body, grant)) = rest.split_at_checked(128) else {
                 return Err("reason=raw_selector");
             };
-            let Some((release_key, signature)) = grant.split_first_chunk::<32>() else {
-                return Err("reason=raw_selector");
-            };
-            let signature = <&[u8; 64]>::try_from(signature).map_err(|_| "reason=raw_selector")?;
-            let fixture = |key: &[u8; 32]| *key == QEMU_RELEASE || *key == PROBE_KEY;
-            let Some(root) = root.filter(|root| !fixture(root)) else {
-                return Err("reason=raw_authority");
-            };
-            if fixture(release_key)
-                || ed25519::verify(
-                    &root,
-                    &dev_certificate_message(arch, release_key),
-                    signature,
-                )
-                .is_err()
-            {
-                return Err("reason=raw_authority");
-            }
-            (body, *release_key, Authority::Execute)
+            let key = verify_dev_grant(grant, arch, root)?;
+            (body, key, Authority::Execute)
         } else {
             return Err("reason=raw_selector");
         };
@@ -296,6 +446,8 @@ impl QemuSelection {
                 release_key,
             },
             partition_map: *map,
+            candidate_envelope: None,
+            ab_mode: false,
             authority,
         })
     }
@@ -304,6 +456,43 @@ impl QemuSelection {
         self.authority
     }
 
+    pub fn is_ab(&self) -> bool {
+        self.ab_mode
+    }
+
+    pub fn has_candidate_envelope(&self) -> bool {
+        self.candidate_envelope.is_some()
+    }
+
+    #[inline(never)]
+    pub fn plan_ab(&self, journal: &[u8]) -> Result<SlotPlan, &'static str> {
+        self.committed.plan_boot(journal, &QEMU_JOURNAL)
+    }
+
+    #[inline(never)]
+    pub fn verify_ab_slot<'a>(
+        &self,
+        raw: &'a [u8],
+        slot: u8,
+        is_candidate: bool,
+        expected_payload: &[u8; 32],
+        min_rollback: u64,
+    ) -> Result<CommittedSlot<'a>, &'static str> {
+        let expected_envelope = if is_candidate {
+            self.candidate_envelope.as_ref().ok_or("slot_selection")?
+        } else {
+            &self.committed.envelope_digest
+        };
+        self.committed.verify_slot_bytes(
+            raw,
+            slot,
+            expected_envelope,
+            expected_payload,
+            min_rollback,
+        )
+    }
+
+    #[inline(never)]
     pub(crate) fn verify_fresh<'a>(
         &self,
         journal: &[u8],
@@ -330,6 +519,175 @@ fn packed_file(bytes: &[u8]) -> Result<(&[u8], &[u8]), &'static str> {
 }
 
 impl CommittedSelection {
+    /// Authenticate the externally selected `FOSJRNL1` sector and compute the
+    /// boot/debit/rollback plan before touching either slot partition (`UCR-20`,
+    /// `STA.08`, `FOS-INV-26`).
+    #[inline(never)]
+    pub fn plan_boot(
+        &self,
+        partition: &[u8],
+        journal_key: &[u8; 32],
+    ) -> Result<SlotPlan, &'static str> {
+        if self.floor_pending {
+            return Err("floor_pending");
+        }
+        let sector = recover(
+            partition,
+            journal_key,
+            self.generation,
+            self.sector_digest,
+            self.min_floor,
+        )?;
+        let generation = read_u64(sector, 8);
+        let anti_rollback_floor = read_u64(sector, 16);
+        let committed_slot = sector[24];
+        let state = sector[25];
+        let mut committed_digest = [0u8; 32];
+        committed_digest.copy_from_slice(&sector[32..64]);
+
+        if state != 2 {
+            return Ok(SlotPlan::Committed {
+                slot: committed_slot,
+                generation,
+                anti_rollback_floor,
+                committed_digest,
+            });
+        }
+
+        let next_gen = generation
+            .checked_add(1)
+            .ok_or("reason=journal_generation")?;
+        let candidate_slot = sector[26];
+        let previous_slot = sector[27];
+        let remaining_attempts = sector[29];
+        let trial_id = read_u64(sector, 64);
+        let mut candidate_digest = [0u8; 32];
+        candidate_digest.copy_from_slice(&sector[72..104]);
+        let candidate_rollback = read_u64(sector, 104);
+        let mut previous_digest = [0u8; 32];
+        previous_digest.copy_from_slice(&sector[112..144]);
+
+        // Bit-for-bit match to `fos-image::journal::ColdUpdateJournal::debit_attempt_before_launch`
+        // fallback record: Idle on `previous_slot`, failed trial excluded.
+        let mut rollback = *sector;
+        write_u64(&mut rollback, 8, next_gen);
+        rollback[24] = previous_slot;
+        rollback[25] = 0;
+        rollback[28] = 0;
+        rollback[29] = 0;
+        rollback[30] = 0;
+        rollback[31] = 0;
+        rollback[32..64].copy_from_slice(&previous_digest);
+        write_u64(&mut rollback, 64, 0);
+        write_u64(&mut rollback, 144, trial_id);
+        rollback[152..184].copy_from_slice(&candidate_digest);
+        let rollback_write = sign_sector(rollback, journal_key);
+
+        if remaining_attempts == 0 {
+            return Ok(SlotPlan::ExhaustedRollback {
+                previous_slot,
+                previous_digest,
+                excluded_trial_id: trial_id,
+                anti_rollback_floor,
+                rollback_write,
+            });
+        }
+
+        let mut debit = *sector;
+        write_u64(&mut debit, 8, next_gen);
+        debit[29] = remaining_attempts - 1;
+        debit[31] = 1;
+        let debit_write = sign_sector(debit, journal_key);
+
+        Ok(SlotPlan::Trial {
+            candidate_slot,
+            candidate_digest,
+            candidate_rollback,
+            previous_slot,
+            previous_digest,
+            trial_id,
+            anti_rollback_floor,
+            remaining_after_debit: remaining_attempts - 1,
+            debit_write,
+            rollback_write,
+        })
+    }
+
+    /// Authenticate one REL.01 slot partition against an expected signed
+    /// envelope, payload digest, layout identity, and anti-rollback floor.
+    #[inline(never)]
+    pub fn verify_slot_bytes<'a>(
+        &self,
+        raw: &'a [u8],
+        slot: u8,
+        expected_envelope: &[u8; 32],
+        expected_payload: &[u8; 32],
+        min_rollback: u64,
+    ) -> Result<CommittedSlot<'a>, &'static str> {
+        if !matches!(slot, 1 | 2) {
+            return Err("slot_number");
+        }
+        let header = raw.first_chunk::<512>().ok_or("slot_header")?;
+        let isa = match self.arch {
+            Architecture::X86_64 => 1u16,
+            Architecture::Aarch64 => 2u16,
+        };
+        if &header[..16] != b"FOS-SLOT-ENV-V1\0"
+            || header[16..18] != isa.to_le_bytes()
+            || header[18] > 1
+            || header[19] != 1
+            || header[20..24] != [0; 4]
+            || header[296..304] != [0; 8]
+        {
+            return Err("slot_header");
+        }
+        if self.release_key == PROBE_KEY || header[264..296] != self.release_key {
+            return Err("slot_signer");
+        }
+        let signature = header[304..368].try_into().map_err(|_| "slot_signature")?;
+        ed25519::verify(&self.release_key, &header[..304], signature)
+            .map_err(|_| "slot_signature")?;
+        if !ct_eq(&sha256(&header[..368]), expected_envelope)
+            || header[72..104] != self.layout
+            || !ct_eq(&header[104..136], expected_payload)
+            || read_u64(header, 32) < min_rollback
+        {
+            return Err("slot_selection");
+        }
+        let extent = |at| {
+            let offset = usize::try_from(read_u64(header, at)).map_err(|_| "slot_bounds")?;
+            let length = usize::try_from(read_u64(header, at + 8)).map_err(|_| "slot_bounds")?;
+            let end = offset.checked_add(length).ok_or("slot_bounds")?;
+            if offset < header.len() || length == 0 || end > raw.len() {
+                return Err("slot_bounds");
+            }
+            Ok(offset..end)
+        };
+        let payload = extent(40)?;
+        let sidecar = extent(56)?;
+        if payload.start < sidecar.end && sidecar.start < payload.end {
+            return Err("slot_bounds");
+        }
+        let payload = &raw[payload];
+        let sidecar = &raw[sidecar];
+        if !ct_eq(&sha256(payload), expected_payload) || !ct_eq(&sha256(sidecar), &header[136..168])
+        {
+            return Err("slot_digest");
+        }
+        let (kernel, rest) = packed_file(payload)?;
+        let (bootfs, tail) = packed_file(rest)?;
+        if !tail.is_empty() || !ct_eq(&sha256(bootfs), &header[168..200]) {
+            return Err("slot_payload");
+        }
+        KernelImage::parse(kernel, self.arch)?;
+        Ok(CommittedSlot {
+            slot,
+            kernel,
+            bootfs,
+            sidecar,
+        })
+    }
+
     /// Check REL.01 slot bytes against a previously admitted signed envelope
     /// and the selected Idle publication. The caller supplies GPT-validated
     /// partitions in A, B order. Never try the other slot on failure.
@@ -358,64 +716,14 @@ impl CommittedSelection {
             2 => slots[1],
             _ => return Err("slot_number"),
         };
-        let header = raw.first_chunk::<512>().ok_or("slot_header")?;
-        let isa = match self.arch {
-            Architecture::X86_64 => 1u16,
-            Architecture::Aarch64 => 2u16,
-        };
-        if &header[..16] != b"FOS-SLOT-ENV-V1\0"
-            || header[16..18] != isa.to_le_bytes()
-            || header[18] > 1
-            || header[19] != 1
-            || header[20..24] != [0; 4]
-            || header[296..304] != [0; 8]
-        {
-            return Err("slot_header");
-        }
-        if self.release_key == PROBE_KEY || header[264..296] != self.release_key {
-            return Err("slot_signer");
-        }
-        let signature = header[304..368].try_into().map_err(|_| "slot_signature")?;
-        ed25519::verify(&self.release_key, &header[..304], signature)
-            .map_err(|_| "slot_signature")?;
-        if !ct_eq(&sha256(&header[..368]), &self.envelope_digest)
-            || header[72..104] != self.layout
-            || header[104..136] != sector[32..64]
-            || read_u64(header, 32) < read_u64(sector, 16)
-        {
-            return Err("slot_selection");
-        }
-        let extent = |at| {
-            let offset = usize::try_from(read_u64(header, at)).map_err(|_| "slot_bounds")?;
-            let length = usize::try_from(read_u64(header, at + 8)).map_err(|_| "slot_bounds")?;
-            let end = offset.checked_add(length).ok_or("slot_bounds")?;
-            if offset < header.len() || length == 0 || end > raw.len() {
-                return Err("slot_bounds");
-            }
-            Ok(offset..end)
-        };
-        let payload = extent(40)?;
-        let sidecar = extent(56)?;
-        if payload.start < sidecar.end && sidecar.start < payload.end {
-            return Err("slot_bounds");
-        }
-        let payload = &raw[payload];
-        let sidecar = &raw[sidecar];
-        if !ct_eq(&sha256(payload), &sector[32..64]) || !ct_eq(&sha256(sidecar), &header[136..168])
-        {
-            return Err("slot_digest");
-        }
-        let (kernel, rest) = packed_file(payload)?;
-        let (bootfs, tail) = packed_file(rest)?;
-        if !tail.is_empty() || !ct_eq(&sha256(bootfs), &header[168..200]) {
-            return Err("slot_payload");
-        }
-        KernelImage::parse(kernel, self.arch)?;
-        Ok(CommittedSlot {
+        let mut expected_payload = [0u8; 32];
+        expected_payload.copy_from_slice(&sector[32..64]);
+        self.verify_slot_bytes(
+            raw,
             slot,
-            kernel,
-            bootfs,
-            sidecar,
-        })
+            &self.envelope_digest,
+            &expected_payload,
+            read_u64(sector, 16),
+        )
     }
 }

@@ -67,6 +67,65 @@ def probe_external_tools() -> dict[str, str]:
     }
 
 
+# UCR-21 (`fos-2wjgr`, asupersync-fos-ucr-21-vjz): the upstream rule each bounded action
+# instantiates. `kp.` names are the kernel-profile annex, asupersync_v4_formal_semantics.md §12,
+# whose rule index heads the fixture that fos-reference replays; the other dotted names are
+# canonical v4 rules. A `frankenos:` name is behavior upstream does not define. The annex names
+# the G0 refusal of an expired drain (`kp.close.forced_finalization_required`) and leaves forced
+# retirement unnamed, so ForcedFinalizeStep is G1 NUC.20 work, never G0 evidence.
+UCR21_FIXTURE = ROOT / "crates" / "lab" / "fos-reference" / "tests" / "fixtures" / "ucr21_cases.txt"
+UCR21_FIXTURE_SHA256 = "1e5ea11d1347286cbbeb549e60aba9f67c7dd6ce71fede58c09c25a8c8669806"
+UPSTREAM_RULES: dict[str, tuple[str, ...]] = {
+    "CarveChild": ("kp.budget.carve",),
+    "Spend": ("kp.budget.spend",),
+    "ReserveObligation": ("rule.obligation.reserve",),
+    "CommitObligation": ("rule.obligation.commit",),
+    "AbortObligation": ("rule.obligation.abort",),
+    "EnterGuest": ("frankenos:§7.11 counted guest",),
+    "LeaveGuest": ("frankenos:§7.11 counted guest",),
+    "RequestCancel": ("rule.cancel.request",),
+    "EnterDrain": ("rule.region.close_cancel_children",),
+    "EnterFinalize": ("rule.region.close_children_done",),
+    "ForcedFinalizeStep": ("frankenos:NUC.20 forced retirement (G1)",),
+    "CloseRegion": ("rule.region.close_complete", "kp.budget.return"),
+    "Create": ("frankenos:§7.2 handles",),
+    "Duplicate": ("frankenos:§7.2 handles",),
+    "Transfer": ("kp.close.retire_authority", "frankenos:§7.2 handles"),
+    "ReleaseEntry": ("frankenos:§7.2 handles",),
+    "RevokeObject": ("frankenos:§7.2 handles",),
+    "Access": ("frankenos:§7.2 handles",),
+}
+
+
+def upstream_rules(action: str) -> tuple[str, ...]:
+    """Name an action by the rules it instantiates. A seeded defect breaks its base action's rules."""
+    base = action.split("(", 1)[0].split("_MUTANT_", 1)[0]
+    if base not in UPSTREAM_RULES:
+        raise ValueError(f"no upstream rule for bounded action {action}")
+    return UPSTREAM_RULES[base]
+
+
+def protocol_actions(model: Path) -> set[str]:
+    """The actions a TLA+ module's Protocol disjunction can take."""
+    body = model.read_text().split("\nProtocol ==", 1)[1].split("\n\n", 1)[0]
+    return set(re.findall(r"\b([A-Z][A-Za-z]*)\(", body))
+
+
+def check_upstream_names() -> None:
+    """The map names exactly the M1/M2 module actions, and every annex name is in the qualified
+    upstream fixture's rule index."""
+    actions = protocol_actions(MODEL_FILES["M1"]) | protocol_actions(MODEL_FILES["M2"])
+    if actions != set(UPSTREAM_RULES):
+        raise ValueError(f"TLA+ actions and upstream rule map differ: {sorted(actions ^ set(UPSTREAM_RULES))}")
+    if sha256_file(UCR21_FIXTURE) != UCR21_FIXTURE_SHA256:
+        raise ValueError(f"{UCR21_FIXTURE.name} differs from the qualified upstream fixture")
+    index = next((line.split()[1:] for line in UCR21_FIXTURE.read_text().splitlines()
+                  if line.startswith("rules ")), [])
+    cited = {name for names in UPSTREAM_RULES.values() for name in names if name.startswith("kp.")}
+    if not index or not cited <= set(index):
+        raise ValueError(f"annex names outside the upstream rule index: {sorted(cited - set(index))}")
+
+
 # ---------------------------------------------------------------------------
 # 1. M1 Bounded State-Space Checker (`fos-9me`, FOS-INV-04 / 06 / 07)
 # ---------------------------------------------------------------------------
@@ -265,6 +324,8 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
     model_path = MODEL_FILES["M1"]
     model_sha = sha256_file(model_path)
     checker_sha = sha256_file(Path(__file__))
+    check_upstream_names()
+    exercised: set[str] = set()
 
     init = M1State(
         r1_phase="Unallocated",
@@ -294,6 +355,8 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
             continue
         for action, nxt in m1_next_states(cur, carve_amt, reserve_amt, cleanup_reserve, mutant):
             transitions_checked += 1
+            rules = upstream_rules(action)
+            exercised.update(rules)
             if action.startswith("ForcedFinalizeStep"):
                 forced_finalize_steps += 1
             elif action.startswith("EnterGuest"):
@@ -327,6 +390,7 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
                     "guests_exercised": guests_exercised,
                     "violated_invariant": inv_name,
                     "first_bad_transition": action,
+                    "upstream_rules": list(rules),
                     "detail": detail,
                     "minimized_trace": [*trace, action],
                     "observed_state": nxt._asdict(),
@@ -365,6 +429,7 @@ def check_m1(mutant: str = "none", max_depth: int = 8) -> dict[str, object]:
         "closed_states_reached": closed_states,
         "forced_finalize_reached": forced_finalize_steps,
         "guests_exercised": guests_exercised,
+        "upstream_rules_exercised": sorted(exercised),
         "violated_invariant": None if non_vacuous else "VacuousExploration",
         "first_bad_transition": None,
         "detail": "all bounded M1 invariants held" if non_vacuous else "vacuous state space",
@@ -552,6 +617,8 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
     model_path = MODEL_FILES["M2"]
     model_sha = sha256_file(model_path)
     checker_sha = sha256_file(Path(__file__))
+    check_upstream_names()
+    exercised: set[str] = set()
 
     empty = SlotEntry(False, 0, 1, 0, 0, 0)
     init = M2State(
@@ -584,6 +651,8 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
             continue
         for action, nxt in m2_next_states(cur, max_gen, mutant):
             transitions_checked += 1
+            rules = upstream_rules(action)
+            exercised.update(rules)
             if action.startswith("Transfer("):
                 transfers += 1
             elif action.startswith("ReleaseEntry("):
@@ -625,6 +694,7 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
                     "revoked_probes_refused": revoked_probes_refused,
                     "violated_invariant": inv_name,
                     "first_bad_transition": action,
+                    "upstream_rules": list(rules),
                     "detail": detail,
                     "minimized_trace": [*trace, action],
                 }
@@ -668,6 +738,7 @@ def check_m2(mutant: str = "none", max_depth: int = 7) -> dict[str, object]:
         "tier2_revocations_explored": tier2_revocations,
         "stale_probes_refused": stale_probes_refused,
         "revoked_probes_refused": revoked_probes_refused,
+        "upstream_rules_exercised": sorted(exercised),
         "violated_invariant": None if non_vacuous else "VacuousExploration",
         "first_bad_transition": None,
         "detail": "all bounded M2 invariants held" if non_vacuous else "vacuous state space",

@@ -1712,13 +1712,14 @@ impl LoadedRun {
     const ORDER: &'static str = "reason=loaded_order";
 
     fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        let stop = match step {
-            LoadedStep::Start(image, bytes) => self.start(image, bytes)?,
-            LoadedStep::AfterYield => self.resume()?,
-            LoadedStep::Retire | LoadedStep::Kill => self.retire()?,
-        };
-        self.record.apply(step, stop)?;
-        Ok(stop)
+        match step {
+            LoadedStep::ReadUser { va, dst } => self.read_user(va, dst),
+            LoadedStep::WriteUser { va, src } => self.write_user(va, src),
+            LoadedStep::Start(image, bytes) => { let s = self.start(image, bytes)?; self.finish(LoadedStep::Start(image, bytes), s) }
+            LoadedStep::AfterYield => { let s = self.resume(None)?; self.finish(LoadedStep::AfterYield, s) }
+            LoadedStep::AfterCall(v, r) => { let s = self.resume(Some((v, r)))?; self.finish(LoadedStep::AfterCall(v, r), s) }
+            LoadedStep::Retire | LoadedStep::Kill => { let s = self.retire()?; self.finish(step, s) }
+        }
     }
 
     /// Copy the composed pages into the zeroed window, map them and enter.
@@ -1746,20 +1747,19 @@ impl LoadedRun {
         self.enter(&image, plan, regs)
     }
 
-    fn resume(&mut self) -> Result<LoadedStop, &'static str> {
+    fn resume(&mut self, call: Option<(u64, u64)>) -> Result<LoadedStop, &'static str> {
         let image = self.image.ok_or(Self::ORDER)?;
-        let Some((
-            trap,
-            LoadedStop::Call {
-                id: THREAD_YIELD_ID,
-                ..
-            },
-        )) = self.last
-        else {
+        let Some((trap, LoadedStop::Call { id, .. })) = self.last else {
             return Err(Self::ORDER);
         };
-        let (plan, regs) =
-            crate::vectors::loaded_resume(&image, &trap).ok_or("reason=loaded_resume")?;
+        let (plan, regs) = match call {
+            None if id == THREAD_YIELD_ID => crate::vectors::loaded_resume(&image, &trap),
+            Some((v, s)) if id != THREAD_YIELD_ID => {
+                crate::vectors::loaded_resume_call(&image, &trap, v, s)
+            }
+            _ => return Err(Self::ORDER),
+        }
+        .ok_or("reason=loaded_resume")?;
         self.enter(&image, plan, regs)
     }
 
@@ -2004,15 +2004,15 @@ mod user_stubs {
         // The loaded program's call gateway (`fos-jotdz`): call and return.
         ".global fos_arm_call_gateway",
         "fos_arm_call_gateway:",
-        ".space {exit_offset}, 0",
-        "svc #0", // thread_exit, never resumed
-        "brk #3",
-        ".space {padding}, 0",
-        "svc #0", // thread_yield, resumed at the RET with every register
-        "ret",
-        ".balign 4096, 0",
+        "svc #0\nret\n.space 8, 0\nsvc #0\nret\n.space 8, 0",
+        "svc #0\nret\n.space 8, 0\nsvc #0\nret\n.space 8, 0",
+        "svc #0\nret\n.space 8, 0\nsvc #0\nret\n.space 8, 0",
+        "svc #0\nret\n.space 8, 0\n.space 32, 0",
+        "svc #0\nbrk #3\n.space 8, 0",
+        "svc #0\nret\n.space 8, 0\n.space 48, 0",
+        "svc #0\nret\n.space 8, 0\nsvc #0\nret\n.space 8, 0\nsvc #0\nret\n.balign 4096, 0",
         close_offset = const fos_frame_api::trap::HANDLE_CLOSE_OFFSET,
-        exit_offset = const fos_frame_api::trap::THREAD_EXIT_OFFSET,
+        // call gateway shares close_offset/duplicate_gap/replace_gap/exit_gap above.
         read_mask = const fos_frame_api::trap::MAILBOX_READ_MASK,
         duplicate_gap = const fos_frame_api::trap::HANDLE_DUPLICATE_OFFSET - fos_frame_api::trap::HANDLE_CLOSE_OFFSET - 8,
         replace_gap = const fos_frame_api::trap::HANDLE_REPLACE_OFFSET - fos_frame_api::trap::HANDLE_DUPLICATE_OFFSET - 8,
@@ -2218,5 +2218,52 @@ fn scan_pci(
 fn emit_ready(attempt: &str, details: &str, ok: bool) {
     if let Ok(line) = ready_line(attempt, details, ok) {
         pl011_write_str(line.as_str());
+    }
+}
+
+impl LoadedRun {
+    fn finish(
+        &mut self,
+        step: LoadedStep<'_>,
+        stop: LoadedStop,
+    ) -> Result<LoadedStop, &'static str> {
+        self.record.apply(step, stop)?;
+        Ok(stop)
+    }
+
+    fn read_user(&self, va: u64, dst: &mut [u8]) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let Some((_, LoadedStop::Call { .. })) = self.last else {
+            return Err(Self::ORDER);
+        };
+        let Some(offset) = image.user_slice_offset(loaded_window(), va, dst.len(), false) else {
+            return Ok(LoadedStop::MemoryDenied);
+        };
+        if !dst.is_empty() {
+            // Keep PAN strictly enforced: switch loaded leaves to EL1-only
+            // around the copy, then restore exact EL0 W^X leaves.
+            switch_loaded(&image, LoadedLeaves::User, LoadedLeaves::Kernel)?;
+            with_window(|window| dst.copy_from_slice(&window[offset..offset + dst.len()]));
+            switch_loaded(&image, LoadedLeaves::Kernel, LoadedLeaves::User)?;
+        }
+        Ok(LoadedStop::MemoryOk(dst.len()))
+    }
+
+    fn write_user(&self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let Some((_, LoadedStop::Call { .. })) = self.last else {
+            return Err(Self::ORDER);
+        };
+        let Some(offset) = image.user_slice_offset(loaded_window(), va, src.len(), true) else {
+            return Ok(LoadedStop::MemoryDenied);
+        };
+        if !src.is_empty() {
+            // Keep PAN strictly enforced: switch loaded leaves to EL1-only
+            // around the copy, then restore exact EL0 W^X leaves.
+            switch_loaded(&image, LoadedLeaves::User, LoadedLeaves::Kernel)?;
+            with_window(|window| window[offset..offset + src.len()].copy_from_slice(src));
+            switch_loaded(&image, LoadedLeaves::Kernel, LoadedLeaves::User)?;
+        }
+        Ok(LoadedStop::MemoryOk(src.len()))
     }
 }

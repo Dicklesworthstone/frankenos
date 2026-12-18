@@ -13,7 +13,7 @@
 use fos_frame_api::trap::{
     AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
     HANDLE_REPLACE_OFFSET, LoadedImage, LoadedStop, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
-    UserReturnPlan, X86UserContext,
+    UserReturnPlan, X86UserContext, loaded_call_resumes,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 
@@ -93,8 +93,12 @@ pub struct UserTrap {
 /// Integer registers in encoding order, as entry loads and `SYSCALL` saves them.
 pub const RAX: usize = 0;
 pub const RCX: usize = 1;
+pub const RDX: usize = 2;
 pub const RSP: usize = 4;
+pub const RSI: usize = 6;
 pub const RDI: usize = 7;
+pub const R8: usize = 8;
+pub const R9: usize = 9;
 pub const R11: usize = 11;
 
 /// One validated entry: the privilege-lowering instruction, user RIP, user
@@ -283,11 +287,13 @@ impl UserImage {
 }
 
 /// The first entry of a loaded program (`fos-jotdz`): its entry and initial
-/// SP through checked `IRETQ`, every register zero but RDI, which holds the
-/// call gateway's base.
+/// SP through checked `IRETQ`, every register zero except RDI (the call
+/// gateway's base) and RSI (the initial capability handle, or zero).
 pub fn loaded_start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 16])> {
     let mut regs = [0; 16];
     regs[RDI] = image.gateway;
+    regs[RSI] = image.initial_handle;
+    regs[R8] = image.service_handle;
     let transfer = context(image.entry, image.sp, true)
         .validate(AddrWidth::Bits48)
         .ok()?;
@@ -334,9 +340,45 @@ pub fn loaded_resume(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan,
     ))
 }
 
+/// The return from an accepted capability handle call (`HANDLE_CLOSE_ID`,
+/// `HANDLE_DUPLICATE_ID`, `HANDLE_REPLACE_ID`): `SYSRET` to the `RET` after
+/// the stub with `(value, status)` in `(RAX, RDX)` and every other saved
+/// register preserved.
+pub fn loaded_resume_call(
+    image: &LoadedImage,
+    trap: &UserTrap,
+    value: u64,
+    status: u64,
+) -> Option<(EntryPlan, [u64; 16])> {
+    if !matches!(
+        loaded_stop(image, trap, 0),
+        LoadedStop::Call { id, .. } if id != THREAD_YIELD_ID && loaded_call_resumes(id)
+    ) {
+        return None;
+    }
+    let mut regs = trap.regs;
+    regs[RAX] = value;
+    regs[RDX] = status;
+    regs[RCX] = trap.pc;
+    regs[R11] = USER_RFLAGS;
+    regs[RSP] = trap.sp;
+    let transfer = context(trap.pc, trap.sp, false)
+        .validate(AddrWidth::Bits48)
+        .ok()?;
+    (transfer == UserReturnPlan::Sysret).then_some((
+        EntryPlan {
+            transfer,
+            pc: trap.pc,
+            sp: trap.sp,
+            value,
+        },
+        regs,
+    ))
+}
+
 /// Classify the trap that ended a loaded entry. Only `SYSCALL` at an exact
-/// call-gateway stub, with the program's own flags, is a call; its argument
-/// is RAX. Anything else stops the program.
+/// call-gateway stub, with the program's own flags, is a call; its operands
+/// are RAX (`argument`) and RDX (`mask`). Anything else stops the program.
 pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
     let call = (trap.syndrome == SYSCALL_SYNDROME
         && trap.far == 0
@@ -350,6 +392,13 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
             id,
             instruction,
             argument: trap.value,
+            mask: trap.mask,
+            args: [
+                trap.regs[RDI],
+                trap.regs[RSI],
+                trap.regs[R8],
+                trap.regs[R9],
+            ],
         },
         None => LoadedStop::Refused {
             pc: trap.pc,

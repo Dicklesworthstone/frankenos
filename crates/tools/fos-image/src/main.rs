@@ -4,6 +4,8 @@
 //!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>] [--init <path>]
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --qemu-esp <path> --expected-esp <hex>
 //!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>] [--expected-esp <hex>]
+//!   fos-image stage-trial --image <path> --arch <x86_64|aarch64> [--trial-id <u64>] [--required-boots <1..=3>] [--remaining-attempts <0..=3>] [--version <str>] [--init <path>] [--release-seed <path>] [--corrupt-candidate] [--commit]
+//!   fos-image inspect-journal --image <path> [--expected-gen <u64>] [--expected-slot <1|2>] [--expected-state <idle|staged|trial>] [--expected-remaining <u8>] [--expected-excluded <u64>]
 //!   fos-image rel01 <case-id>
 //!   fos-image rel01-g3 <case-id|all>
 //!   fos-image sta08 <case-id|all>
@@ -18,19 +20,23 @@ use std::process::ExitCode;
 
 use fos_image::bootfs::{MAX_INIT_BYTES, hex_encode};
 use fos_image::candidate::{
-    Arch, ImageBuildSpec, Installation, VerifyError, build_guest_image, build_qemu_image,
-    build_update, verify_candidate_image,
+    Arch, DEFAULT_PAYLOAD_OFFSET, ENVELOPE_TOTAL_BYTES, ImageBuildSpec, Installation, VerifyError,
+    build_guest_image, build_qemu_image, build_update, verify_candidate_image,
+    verify_candidate_slot, verify_signed_slot_in_image,
 };
 use fos_image::ed25519_sign::public_key_from_seed;
 use fos_image::gpt::{
-    LayoutError, QEMU_ESP_BYTES, default_partition_specs, validate_gpt_image, write_gpt_tables,
+    LayoutError, QEMU_ESP_BYTES, QEMU_IMAGE_SECTORS, SECTOR_SIZE, default_partition_specs,
+    validate_gpt_image, write_gpt_tables,
 };
 use fos_image::installer::validate_disposable_target;
-use fos_image::journal::{ColdUpdateJournal, DebitOutcome, JournalError, SlotId};
+use fos_image::journal::{
+    ColdUpdateJournal, DebitOutcome, JOURNAL_SEGMENT_BYTES, JournalError, JournalState, SlotId,
+};
 use fos_image::update::{
     BootResult, FormatTable, SignedChannelIndex, UpdateEngine, WarmHealthDeclaration,
 };
-use fos_kernel_crypto::sha256::sha256;
+use fos_kernel_crypto::sha256::{Sha256, sha256};
 
 const DEFAULT_CHANNEL_SEED: [u8; 32] = [
     0x46, 0x4f, 0x53, 0x2d, 0x52, 0x45, 0x4c, 0x30, 0x31, 0x2d, 0x43, 0x48, 0x41, 0x4e, 0x4e, 0x45,
@@ -623,15 +629,463 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
     }
 }
 
+fn partition_map_digest(image: &[u8]) -> Result<[u8; 32], String> {
+    if !image.len().is_multiple_of(SECTOR_SIZE) || image.len() < 1024 + 10 * 128 {
+        return Err("image too small for GPT partition map".into());
+    }
+    let total_sectors = (image.len() / SECTOR_SIZE) as u64;
+    let mut h = Sha256::new();
+    h.update(&total_sectors.to_le_bytes());
+    for idx in 0..10 {
+        let start = 1024 + idx * 128;
+        h.update(&image[start..start + 48]);
+    }
+    Ok(h.finalize())
+}
+
+fn journal_state_name(state: JournalState) -> &'static str {
+    match state {
+        JournalState::Idle => "idle",
+        JournalState::Staged => "staged",
+        JournalState::Trial => "trial",
+    }
+}
+
+fn encode_ab_selector(
+    generation: u64,
+    min_floor: u64,
+    sector_digest: &[u8; 32],
+    committed_envelope: &[u8; 32],
+    candidate_envelope: &[u8; 32],
+    layout_identity: &[u8; 32],
+    partition_map: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(184);
+    out.extend_from_slice(b"FOSRAW03");
+    out.extend_from_slice(&generation.to_le_bytes());
+    out.extend_from_slice(&min_floor.to_le_bytes());
+    out.extend_from_slice(sector_digest);
+    out.extend_from_slice(committed_envelope);
+    out.extend_from_slice(candidate_envelope);
+    out.extend_from_slice(layout_identity);
+    out.extend_from_slice(partition_map);
+    out
+}
+
+fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
+    let mut img_path: Option<PathBuf> = None;
+    let mut arch_s: Option<String> = None;
+    let mut trial_id: u64 = 42;
+    let mut required_boots: u8 = 1;
+    let mut remaining_attempts: u8 = 3;
+    let mut version = "0.2.0-trial".to_string();
+    let mut init_path: Option<PathBuf> = None;
+    let mut seed_path: Option<PathBuf> = None;
+    let mut corrupt_candidate = false;
+    let mut commit_slot_b = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--image" if i + 1 < args.len() => {
+                img_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--arch" if i + 1 < args.len() => {
+                arch_s = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--trial-id" if i + 1 < args.len() => {
+                trial_id = args[i + 1]
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --trial-id".to_string())?;
+                i += 2;
+            }
+            "--required-boots" if i + 1 < args.len() => {
+                required_boots = args[i + 1]
+                    .parse::<u8>()
+                    .map_err(|_| "invalid --required-boots".to_string())?;
+                i += 2;
+            }
+            "--remaining-attempts" if i + 1 < args.len() => {
+                remaining_attempts = args[i + 1]
+                    .parse::<u8>()
+                    .map_err(|_| "invalid --remaining-attempts".to_string())?;
+                i += 2;
+            }
+            "--version" if i + 1 < args.len() => {
+                version = args[i + 1].clone();
+                i += 2;
+            }
+            "--init" if i + 1 < args.len() && init_path.is_none() => {
+                init_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--release-seed" if i + 1 < args.len() && seed_path.is_none() => {
+                seed_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--corrupt-candidate" => {
+                corrupt_candidate = true;
+                i += 1;
+            }
+            "--commit" => {
+                commit_slot_b = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if remaining_attempts > 3 {
+        return Err("--remaining-attempts must be 0..=3".into());
+    }
+    if commit_slot_b && corrupt_candidate {
+        return Err("cannot combine --commit and --corrupt-candidate".into());
+    }
+    let path = img_path.ok_or("missing --image")?;
+    validate_disposable_target(&path).map_err(|e| e.to_string())?;
+    let arch = Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?)
+        .ok_or("invalid --arch")?;
+    let signing_seed = match seed_path.as_deref() {
+        Some(p) => {
+            let seed: [u8; 32] = read_artifact(p, "--release-seed", 32)?
+                .try_into()
+                .map_err(|_| "--release-seed requires exactly 32 bytes".to_string())?;
+            if seed == DEFAULT_CHANNEL_SEED {
+                return Err("--release-seed must not be the public fixture seed".into());
+            }
+            seed
+        }
+        None => DEFAULT_CHANNEL_SEED,
+    };
+    let pub_key = public_key_from_seed(&signing_seed);
+
+    let mut disk = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let gpt = validate_gpt_image(&disk).map_err(|e| e.to_string())?;
+    let slot_a = verify_candidate_image(
+        &disk,
+        arch,
+        Some(gpt.layout_identity),
+        &[pub_key],
+        1,
+        &DEFAULT_JOURNAL_KEY,
+    )
+    .map_err(|e| format!("verify base SLOT-A: {e}"))?;
+
+    let mut next_spec = default_spec(arch, sha256(b"constellation.lock:ab-trial-v2"), 0x10);
+    next_spec.disk_guid = gpt.disk_guid;
+    next_spec.signing_seed = signing_seed;
+    next_spec.format_table_sha256 = slot_a.sidecar.format_table_sha256;
+    next_spec.version = version.clone();
+    next_spec.build_id = format!("rel01-{}-ab-trial", arch.as_str());
+    next_spec.slot_generation = slot_a.slot_generation + 1;
+    next_spec.rollback_counter = slot_a.rollback_counter + 1;
+    next_spec.init_elf = init_path
+        .as_deref()
+        .map(|p| read_artifact(p, "--init", MAX_INIT_BYTES))
+        .transpose()?;
+
+    let next = if disk.len() == QEMU_IMAGE_SECTORS as usize * SECTOR_SIZE {
+        let esp_a = gpt.partition("ESP-A").ok_or("missing ESP-A")?;
+        let esp_bytes = disk[esp_a.byte_offset()..esp_a.byte_offset() + esp_a.byte_len()].to_vec();
+        let pin = sha256(&esp_bytes);
+        build_qemu_image(&next_spec, &esp_bytes, pin)
+    } else {
+        build_guest_image(&next_spec)
+    }
+    .map_err(|e| format!("build candidate SLOT-B: {e}"))?;
+
+    if next.layout_identity != gpt.layout_identity {
+        return Err("candidate layout_identity diverged from target disk".into());
+    }
+    let next_gpt = validate_gpt_image(&next.image_bytes).map_err(|e| e.to_string())?;
+    let next_slot_a = next_gpt.partition("SLOT-A").ok_or("missing source SLOT-A")?;
+    let target_slot_b = gpt.partition("SLOT-B").ok_or("missing target SLOT-B")?;
+    if next_slot_a.byte_len() != target_slot_b.byte_len() {
+        return Err("slot capacities differ".into());
+    }
+    let verified_next = verify_candidate_slot(
+        &next.image_bytes,
+        SlotId::SlotA,
+        arch,
+        Some(gpt.layout_identity),
+        &[pub_key],
+        1,
+    )
+    .map_err(|e| format!("verify source candidate: {e}"))?;
+
+    let src = &next.image_bytes[next_slot_a.byte_offset()..next_slot_a.byte_offset() + next_slot_a.byte_len()];
+    let dst = &mut disk[target_slot_b.byte_offset()..target_slot_b.byte_offset() + target_slot_b.byte_len()];
+    dst.fill(0);
+    for (offset, len) in [
+        (0u64, ENVELOPE_TOTAL_BYTES as u64),
+        (verified_next.payload_offset, verified_next.payload_len),
+        (verified_next.sidecar_offset, verified_next.sidecar_len),
+    ] {
+        let range = offset as usize..(offset + len) as usize;
+        dst[range.clone()].copy_from_slice(&src[range]);
+    }
+    verify_signed_slot_in_image(
+        &disk,
+        SlotId::SlotB,
+        arch,
+        Some(gpt.layout_identity),
+        &[pub_key],
+        1,
+    )
+    .map_err(|e| format!("verify staged SLOT-B: {e}"))?;
+
+    let cold = gpt.partition("COLD-JOURNAL").ok_or("missing COLD-JOURNAL")?;
+    let cold_range = cold.byte_offset()..cold.byte_offset() + cold.byte_len();
+    let mut journal = ColdUpdateJournal::new_idle(
+        SlotId::SlotA,
+        slot_a.payload_sha256,
+        slot_a.rollback_counter,
+    );
+    journal
+        .arm_trial(
+            trial_id,
+            SlotId::SlotB,
+            verified_next.payload_sha256,
+            verified_next.rollback_counter,
+            required_boots,
+        )
+        .map_err(|e| format!("arm trial: {e}"))?;
+    journal
+        .write_to_partition(&mut disk[cold_range.clone()], &DEFAULT_JOURNAL_KEY)
+        .map_err(|e| format!("write armed journal: {e}"))?;
+
+    if commit_slot_b {
+        for _ in 0..required_boots {
+            journal
+                .debit_attempt_before_launch()
+                .map_err(|e| format!("commit debit: {e}"))?;
+            journal
+                .write_to_partition(&mut disk[cold_range.clone()], &DEFAULT_JOURNAL_KEY)
+                .map_err(|e| format!("write commit debit: {e}"))?;
+            journal
+                .credit_healthy_boot(trial_id, verified_next.payload_sha256, true)
+                .map_err(|e| format!("credit healthy boot: {e}"))?;
+            journal
+                .write_to_partition(&mut disk[cold_range.clone()], &DEFAULT_JOURNAL_KEY)
+                .map_err(|e| format!("write commit credit: {e}"))?;
+        }
+    } else {
+        for _ in 0..(3 - remaining_attempts) {
+            journal
+                .debit_attempt_before_launch()
+                .map_err(|e| format!("pre-debit trial: {e}"))?;
+            journal
+                .write_to_partition(&mut disk[cold_range.clone()], &DEFAULT_JOURNAL_KEY)
+                .map_err(|e| format!("write pre-debit journal: {e}"))?;
+        }
+    }
+
+    if corrupt_candidate {
+        let bad_off = target_slot_b.byte_offset() + DEFAULT_PAYLOAD_OFFSET as usize;
+        disk[bad_off] ^= 0x01;
+    }
+
+    fs::write(&path, &disk).map_err(|e| format!("write {}: {e}", path.display()))?;
+    let sector_digest = journal.sector_digest(&DEFAULT_JOURNAL_KEY);
+    let partition_map = partition_map_digest(&disk)?;
+    let (committed_env, candidate_env) = if commit_slot_b {
+        (verified_next.envelope_sha256, [0u8; 32])
+    } else {
+        (slot_a.envelope_sha256, verified_next.envelope_sha256)
+    };
+    let selector = encode_ab_selector(
+        journal.generation,
+        journal.anti_rollback_floor,
+        &sector_digest,
+        &committed_env,
+        &candidate_env,
+        &gpt.layout_identity,
+        &partition_map,
+    );
+    println!(
+        "{{\"status\":\"passed\",\"command\":\"stage-trial\",\"arch\":\"{}\",\"generation\":{},\"min_floor\":{},\"state\":\"{}\",\"committed_slot\":{},\"candidate_slot\":{},\"trial_id\":{},\"remaining_attempts\":{},\"corrupt_candidate\":{},\"sector_digest\":\"{}\",\"committed_envelope\":\"{}\",\"candidate_envelope\":\"{}\",\"layout_identity\":\"{}\",\"partition_map_sha256\":\"{}\",\"slot_a_payload_sha256\":\"{}\",\"slot_b_payload_sha256\":\"{}\",\"selector_hex\":\"{}\"}}",
+        arch.as_str(),
+        journal.generation,
+        journal.anti_rollback_floor,
+        journal_state_name(journal.state),
+        journal.committed_slot as u8,
+        journal.candidate_slot as u8,
+        journal.trial_id,
+        journal.remaining_attempts,
+        corrupt_candidate,
+        hex_encode(&sector_digest),
+        hex_encode(&committed_env),
+        hex_encode(&candidate_env),
+        hex_encode(&gpt.layout_identity),
+        hex_encode(&partition_map),
+        hex_encode(&slot_a.payload_sha256),
+        hex_encode(&verified_next.payload_sha256),
+        hex_encode(&selector),
+    );
+    Ok(())
+}
+
+fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
+    let mut img_path: Option<PathBuf> = None;
+    let mut expected_gen: Option<u64> = None;
+    let mut expected_slot: Option<u8> = None;
+    let mut expected_state: Option<String> = None;
+    let mut expected_remaining: Option<u8> = None;
+    let mut expected_excluded: Option<u64> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--image" if i + 1 < args.len() => {
+                img_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--expected-gen" if i + 1 < args.len() => {
+                expected_gen = Some(
+                    args[i + 1]
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --expected-gen".to_string())?,
+                );
+                i += 2;
+            }
+            "--expected-slot" if i + 1 < args.len() => {
+                expected_slot = Some(
+                    args[i + 1]
+                        .parse::<u8>()
+                        .map_err(|_| "invalid --expected-slot".to_string())?,
+                );
+                i += 2;
+            }
+            "--expected-state" if i + 1 < args.len() => {
+                expected_state = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--expected-remaining" if i + 1 < args.len() => {
+                expected_remaining = Some(
+                    args[i + 1]
+                        .parse::<u8>()
+                        .map_err(|_| "invalid --expected-remaining".to_string())?,
+                );
+                i += 2;
+            }
+            "--expected-excluded" if i + 1 < args.len() => {
+                expected_excluded = Some(
+                    args[i + 1]
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --expected-excluded".to_string())?,
+                );
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let path = img_path.ok_or("missing --image")?;
+    let disk = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let gpt = validate_gpt_image(&disk).map_err(|e| e.to_string())?;
+    let cold = gpt.partition("COLD-JOURNAL").ok_or("missing COLD-JOURNAL")?;
+    let part = &disk[cold.byte_offset()..cold.byte_offset() + cold.byte_len()];
+    let seg0 = ColdUpdateJournal::decode_segment(&part[..JOURNAL_SEGMENT_BYTES], &DEFAULT_JOURNAL_KEY).ok();
+    let seg1 = ColdUpdateJournal::decode_segment(
+        &part[8192..8192 + JOURNAL_SEGMENT_BYTES],
+        &DEFAULT_JOURNAL_KEY,
+    )
+    .ok();
+    let (active_seg, active) = match (seg0.as_ref(), seg1.as_ref()) {
+        (Some(a), Some(b)) => {
+            if a.generation >= b.generation {
+                (0u8, a)
+            } else {
+                (1u8, b)
+            }
+        }
+        (Some(a), None) => (0u8, a),
+        (None, Some(b)) => (1u8, b),
+        (None, None) => return Err("no valid authenticated journal segment found".into()),
+    };
+    let expected_seg = if active.generation.is_multiple_of(2) { 0u8 } else { 1u8 };
+    if active_seg != expected_seg {
+        return Err(format!(
+            "generation {} placed in wrong segment {} (expected {})",
+            active.generation, active_seg, expected_seg
+        ));
+    }
+    let state_s = journal_state_name(active.state);
+    if let Some(g) = expected_gen
+        && active.generation != g
+    {
+        return Err(format!("expected generation {g}, got {}", active.generation));
+    }
+    if let Some(s) = expected_slot
+        && active.committed_slot as u8 != s
+    {
+        return Err(format!(
+            "expected committed_slot {s}, got {}",
+            active.committed_slot as u8
+        ));
+    }
+    if let Some(ref st) = expected_state
+        && state_s != st.as_str()
+    {
+        return Err(format!("expected state {st}, got {state_s}"));
+    }
+    if let Some(rem) = expected_remaining
+        && active.remaining_attempts != rem
+    {
+        return Err(format!(
+            "expected remaining_attempts {rem}, got {}",
+            active.remaining_attempts
+        ));
+    }
+    if let Some(ex) = expected_excluded
+        && active.excluded_trial_id != ex
+    {
+        return Err(format!(
+            "expected excluded_trial_id {ex}, got {}",
+            active.excluded_trial_id
+        ));
+    }
+    let raw_off = if active_seg == 0 { 0 } else { 8192 };
+    let sector_digest = sha256(&part[raw_off..raw_off + JOURNAL_SEGMENT_BYTES]);
+    let partition_map = partition_map_digest(&disk)?;
+    let opt_u64 = |j: Option<&ColdUpdateJournal>| match j {
+        Some(v) => v.generation.to_string(),
+        None => "null".to_string(),
+    };
+    println!(
+        "{{\"status\":\"passed\",\"command\":\"inspect-journal\",\"generation\":{},\"segment\":{},\"state\":\"{}\",\"committed_slot\":{},\"candidate_slot\":{},\"previous_slot\":{},\"anti_rollback_floor\":{},\"trial_id\":{},\"remaining_attempts\":{},\"healthy_credits\":{},\"outstanding_boot\":{},\"excluded_trial_id\":{},\"sector_digest\":\"{}\",\"layout_identity\":\"{}\",\"partition_map_sha256\":\"{}\",\"seg0_gen\":{},\"seg1_gen\":{}}}",
+        active.generation,
+        active_seg,
+        state_s,
+        active.committed_slot as u8,
+        active.candidate_slot as u8,
+        active.previous_slot as u8,
+        active.anti_rollback_floor,
+        active.trial_id,
+        active.remaining_attempts,
+        active.healthy_credits,
+        active.outstanding_boot,
+        active.excluded_trial_id,
+        hex_encode(&sector_digest),
+        hex_encode(&gpt.layout_identity),
+        hex_encode(&partition_map),
+        opt_u64(seg0.as_ref()),
+        opt_u64(seg1.as_ref()),
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: fos-image <build|verify|rel01|rel01-g3|sta08> ...");
+        eprintln!(
+            "usage: fos-image <build|verify|stage-trial|inspect-journal|rel01|rel01-g3|sta08> ..."
+        );
         return ExitCode::from(2);
     }
     let res = match args[1].as_str() {
         "build" => cmd_build(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
+        "stage-trial" => cmd_stage_trial(&args[2..]),
+        "inspect-journal" => cmd_inspect_journal(&args[2..]),
         "rel01" => {
             if args.len() != 3 {
                 eprintln!("usage: fos-image rel01 <case-id>");

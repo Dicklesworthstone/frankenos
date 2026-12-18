@@ -62,6 +62,96 @@ def signed(command, body, worker="worker"):
     return f"{body}[RCH] remote {worker} (1.0s)\n[RCH] source content receipt: {json.dumps(source)}\n"
 
 
+RUST_RAW = re.compile(r'b?r(#*)"')
+
+
+def rust_code(text):
+    """Blank comments, string and character literals so braces and keywords are real tokens."""
+    out, i, n = list(text), 0, len(text)
+
+    def blank(start, end):
+        for k in range(start, min(end, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    def starts_token(k):
+        return k == 0 or not (text[k - 1].isalnum() or text[k - 1] == "_")
+
+    while i < n:
+        raw = RUST_RAW.match(text, i) if starts_token(i) else None
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+        elif text.startswith("/*", i):
+            depth, end = 1, i + 2
+            while end < n and depth:
+                step = 2 if text.startswith(("/*", "*/"), end) else 1
+                depth += {"/*": 1, "*/": -1}.get(text[end:end + 2], 0) if step == 2 else 0
+                end += step
+        elif raw:
+            close = text.find('"' + raw[1], raw.end())
+            end = n if close < 0 else close + 1 + len(raw[1])
+        elif text[i] == '"' or (text.startswith('b"', i) and starts_token(i)):
+            end = i + (2 if text[i] == "b" else 1)
+            while end < n and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            end += 1
+        elif text[i] == "'" and i + 1 < n and text[i + 1] == "\\":
+            end = text.find("'", i + 3) + 1 or n
+        elif text[i] == "'" and i + 2 < n and text[i + 2] == "'":
+            end = i + 3
+        else:
+            i += 1
+            continue
+        blank(i, end)
+        i = end
+    return "".join(out)
+
+
+RUST_MOD = re.compile(r"\bmod\s+(\w+)\s*([;{])")
+RUST_FN = re.compile(r"((?:#\s*\[[^\]]*\]\s*)+)(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
+
+
+def rust_harness_tests(root):
+    """Name each #[test] reachable from one Cargo target root as its harness prints it.
+
+    Returns {name: ignored}. Follows `mod x;` to x.rs or x/mod.rs and inline `mod x { }` blocks."""
+    found = {}
+
+    def walk(path, prefix, owns_dir):
+        code = rust_code(path.read_text())
+        blocks = []
+        for match in RUST_MOD.finditer(code):
+            if match[2] == "{":
+                depth, end = 1, match.end()
+                while end < len(code) and depth:
+                    depth += {"{": 1, "}": -1}.get(code[end], 0)
+                    end += 1
+                blocks.append((match.start(), end, match[1]))
+
+        def scope(at):
+            return [name for start, end, name in blocks if start < at < end]
+
+        for match in RUST_FN.finditer(code):
+            attributes = re.findall(r"#\s*\[\s*(\w+)", match[1])
+            if "test" in attributes:
+                name = "::".join([*prefix, *scope(match.start()), match[2]])
+                assert name not in found, f"duplicate test {name} under {root}"
+                found[name] = "ignore" in attributes
+        base = path.parent if owns_dir else path.parent / path.stem
+        for match in RUST_MOD.finditer(code):
+            if match[2] == ";":
+                inline = scope(match.start())
+                where = base.joinpath(*inline)
+                child = next((p for p in (where / f"{match[1]}.rs", where / match[1] / "mod.rs")
+                              if p.is_file()), None)
+                assert child is not None, f"unresolved mod {match[1]} in {path}"
+                walk(child, [*prefix, *inline, match[1]], child.name == "mod.rs")
+
+    walk(root, [], True)
+    return found
+
+
 class Landing(unittest.TestCase):
     def test_lab_terminals_require_exact_case_inventory(self):
         self.assertEqual(len(set(fuzz.CASES[:18])), 18)
@@ -861,6 +951,89 @@ class Landing(unittest.TestCase):
         self.assertEqual(replay(success, 0), gate.PASS)
         self.assertEqual(replay(success, None), gate.MISSING)
         self.assertEqual(replay(prefix + "FAIL\n" + success, 0), gate.FAIL)
+
+    def test_unconfirmed_rch_completion_did_not_run(self):
+        # fos-xstdl: rch exits 1 when it keeps a job it lost contact with for recovery.
+        # That status is not the command's, so the lane did not run.
+        lost = ("[RCH] remote worker completion unconfirmed; "
+                "ownership retained for recovery (no local fallback)\n")
+        built = "    Finished `release` profile [optimized] target(s) in 1.0s\n"
+        expected = dict(self.expected, commands=dict(
+            self.expected["commands"], clippy=["rch", "exec", "--", "cargo", "clippy"],
+            **{"efi-aarch64": ["rch", "exec", "--", "cargo", "build"]}))
+
+        def judged(name, rc, log):
+            record = gate.record(expected, name, rc, log)
+            report = gate.decode(json.dumps(dict(manifest=expected, receipts=[record])))
+            return gate.judge(expected, report)[name]
+
+        for name in ("clippy", "efi-aarch64"):
+            self.assertEqual(judged(name, 1, lost), gate.MISSING)
+            self.assertEqual(judged(name, 1, built + lost), gate.MISSING)
+            self.assertEqual(judged(name, 1, "[RCH] remote worker failed (exit 1)\n"), gate.FAIL)
+        # A counterexample the log already holds still fails the lane.
+        failing = (self.log.replace("test refuse ... ok", "test refuse ... FAILED")
+                   .replace("ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed")
+                   .replace("[RCH] remote worker (1.1s)\n", lost))
+        self.assertEqual(judged("cargo-test", 1, failing), gate.FAIL)
+        self.assertEqual(judged("cargo-test", 1, self.log.replace("[RCH] remote worker (1.1s)\n", lost)),
+                         gate.MISSING)
+
+    def test_rust_test_scanner_names_tests_as_cargo_does(self):
+        # Braces, `mod` and `#[test]` inside literals and comments are not code.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "lib.rs"
+            root.write_text(
+                'mod outer;\n#[cfg(test)]\nmod tests {\n'
+                '    const OPEN: char = \'{\';\n    const QUOTE: char = \'\\\'\';\n'
+                '    const TEXT: &str = "}} mod fake { #[test] fn no() {} \\" }";\n'
+                '    const RAW: &str = r#"} "# ;\n    fn keep<\'a>(x: &\'a str) -> &\'a str { x }\n'
+                '    /* #[test] fn commented() {} /* nested } */ } */\n'
+                '    #[test]\n    #[should_panic(expected = "}")]\n    fn panics() { panic!("}") }\n'
+                '    mod inner {\n        #[ignore = "live lane"]\n        #[test]\n'
+                '        async fn waits() {}\n    }\n}\n#[test]\nfn top() {}\n')
+            (Path(tmp) / "outer").mkdir()
+            (Path(tmp) / "outer.rs").write_text("mod deep;\n#[test]\nfn shallow() {}\n")
+            (Path(tmp) / "outer" / "deep.rs").write_text("/// #[test] fn doc() {}\n#[test]\nfn deeper() {}\n")
+            self.assertEqual(rust_harness_tests(root), {
+                "tests::panics": False, "tests::inner::waits": True, "top": False,
+                "outer::shallow": False, "outer::deep::deeper": False})
+
+    def test_frozen_rust_inventories_match_their_sources(self):
+        # fos-alo4y: tests() passes a fixture only when Cargo reports exactly its frozen cases, so
+        # a #[test] added without its name, or a frozen name whose test is gone, leaves the lane
+        # unrun on every run (fos-41n8f). Harnesses declared empty must stay empty.
+        expected = {}
+
+        def want(root, label, cases, ignored=()):
+            self.assertNotIn(root, expected)
+            expected[root] = (label, sorted(cases), sorted(ignored))
+
+        for name, (relative, _, embedding) in gate.TARGETS.items():
+            if embedding != "CompileFail":
+                root = (relative.split("/src/")[0] + "/src/lib.rs" if name in gate.LIBRARIES
+                        else relative)
+                want(root, name, gate.CASES[name])
+        for root in gate.EMPTY:
+            want(root, root, [])
+        for name, (relative, _, _) in gate.MIR_TARGETS.items():
+            want(relative, name, gate.MIR_CASES[name])
+        for root in gate.MIR_EMPTY:
+            want(root, root, [])
+        for root, (_, _, ignored) in gate.MIR_IGNORED.items():
+            want(root, root, ignored, ignored)
+        for crate, spec in gate.ISOLATED.items():
+            for source, (_, _, fixture) in spec["targets"].items():
+                want(f"{spec['root']}/{source}", fixture or f"{crate} {source}",
+                     spec["cases"][fixture] if fixture else [])
+        drift = {}
+        for root, (label, cases, ignored) in expected.items():
+            found = rust_harness_tests(gate.ROOT / "crates" / root)
+            if sorted(found) != cases or sorted(n for n, skip in found.items() if skip) != ignored:
+                drift[label] = dict(unfrozen=sorted(set(found) - set(cases)),
+                                    absent=sorted(set(cases) - set(found)),
+                                    ignored=sorted(n for n, skip in found.items() if skip))
+        self.assertEqual(drift, {})
 
     def test_manifest_mutations_and_stale_receipts(self):
         for field in ("tree", "lock", "run", "commands", "embedding", "fixture"):

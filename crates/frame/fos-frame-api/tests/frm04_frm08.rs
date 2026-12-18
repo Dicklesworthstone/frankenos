@@ -1405,6 +1405,8 @@ fn fos_jotdz_loaded_image_layout_and_call_sites() {
         gateway: GATEWAY,
         entry: 0x10_1040,
         sp: 0x10_8FB0,
+        initial_handle: 0,
+        service_handle: 0,
     };
     let check = |image: LoadedImage| image.validate(WINDOW, GATEWAY);
     assert_eq!(check(good), Ok(()));
@@ -1492,12 +1494,30 @@ fn fos_jotdz_loaded_image_layout_and_call_sites() {
         assert_eq!(check(LoadedImage { sp, ..good }), Ok(()), "{sp:#x}");
     }
 
-    // Only the yield and exit stubs of the call gateway are calls.
-    assert_eq!(good.call_at(GATEWAY + 160), Some(THREAD_YIELD_ID));
+    // Only the admitted stubs in LOADED_CALLS are calls.
+    use fos_frame_api::trap::{
+        ABI_QUERY_ID, CHANNEL_CREATE_ID, CHANNEL_RECEIVE_ID, CHANNEL_SEND_ID, HANDLE_CLOSE_ID,
+        HANDLE_DUPLICATE_ID, HANDLE_REPLACE_ID, HANDLE_REVOKE_ID, MAX_LOADED_IO, REGION_CLOSE_ID,
+        REGION_OPEN_ID,
+    };
+    assert_eq!(good.call_at(GATEWAY), Some(ABI_QUERY_ID));
+    assert_eq!(good.call_at(GATEWAY + 16), Some(HANDLE_CLOSE_ID));
+    assert_eq!(good.call_at(GATEWAY + 32), Some(HANDLE_DUPLICATE_ID));
+    assert_eq!(good.call_at(GATEWAY + 48), Some(HANDLE_REPLACE_ID));
+    assert_eq!(good.call_at(GATEWAY + 64), Some(HANDLE_REVOKE_ID));
+    assert_eq!(good.call_at(GATEWAY + 80), Some(REGION_OPEN_ID));
+    assert_eq!(good.call_at(GATEWAY + 96), Some(REGION_CLOSE_ID));
     assert_eq!(good.call_at(GATEWAY + 144), Some(THREAD_EXIT_ID));
+    assert_eq!(good.call_at(GATEWAY + 160), Some(THREAD_YIELD_ID));
+    assert_eq!(good.call_at(GATEWAY + 224), Some(CHANNEL_CREATE_ID));
+    assert_eq!(good.call_at(GATEWAY + 240), Some(CHANNEL_SEND_ID));
+    assert_eq!(good.call_at(GATEWAY + 256), Some(CHANNEL_RECEIVE_ID));
     for site in [
-        GATEWAY + 16,
-        GATEWAY + 32,
+        GATEWAY + 112,
+        GATEWAY + 128,
+        GATEWAY + 176,
+        GATEWAY + 208,
+        GATEWAY + 272,
         GATEWAY + 161,
         GATEWAY + 143,
         GATEWAY + 4096 + 160,
@@ -1508,7 +1528,25 @@ fn fos_jotdz_loaded_image_layout_and_call_sites() {
     let gateway = good.call_gateway();
     assert!(gateway.sealed_rx_only && !gateway.writable);
     assert_eq!((gateway.base, gateway.len), (GATEWAY, 4096));
-    assert_eq!(gateway.stubs.iter().flatten().count(), 2);
+    assert_eq!(gateway.stubs.iter().flatten().count(), 12);
+
+    // User-slice validation enforces bounds and W^X on every touched page.
+    let win = fos_frame_api::trap::LoadedWindow {
+        base: 0x10_0000,
+        gateway: GATEWAY,
+    };
+    assert_eq!(good.user_slice_offset(win, 0, 0, true), Some(0));
+    assert_eq!(good.user_slice_offset(win, 0x10_0000, 64, false), Some(0));
+    assert_eq!(good.user_slice_offset(win, 0x10_0000, 64, true), None); // RO rejects write
+    assert_eq!(good.user_slice_offset(win, 0x10_1000, 64, false), Some(0x1000));
+    assert_eq!(good.user_slice_offset(win, 0x10_1000, 64, true), None); // RX rejects write (W^X!)
+    assert_eq!(good.user_slice_offset(win, 0x10_2010, 64, true), Some(0x2010)); // RW allows write
+    assert_eq!(good.user_slice_offset(win, 0x10_8100, 64, true), Some(0x8100)); // Stack allows write
+    assert_eq!(good.user_slice_offset(win, 0x10_3000, 16, false), None); // Unmapped gap
+    assert_eq!(good.user_slice_offset(win, 0x10_1FF0, 32, true), None); // Straddles RX -> RW
+    assert_eq!(good.user_slice_offset(win, 0x10_2FF0, 32, false), None); // Straddles RW -> unmapped
+    assert_eq!(good.user_slice_offset(win, 0x10_2000, MAX_LOADED_IO + 1, true), None);
+    assert_eq!(good.user_slice_offset(win, u64::MAX - 8, 16, false), None);
 }
 
 /// `fos-jotdz`: Frame's record accepts only start, yields, one exit and one
@@ -1539,12 +1577,16 @@ fn fos_jotdz_loaded_record_order_and_line() {
         gateway: 0x18_0000,
         entry: 0x10_1000,
         sp: 0x10_8FB0,
+        initial_handle: 0,
+        service_handle: 0,
     };
     let call = |id, argument| LoadedStop::Call {
         root: 0x9000,
         id,
         instruction: 0x18_0000 + 16 * u64::from(id),
         argument,
+        mask: 0,
+        args: [0; 4],
     };
     let refused = LoadedStop::Refused {
         pc: 0x10_1000,
@@ -1600,15 +1642,16 @@ fn fos_jotdz_loaded_record_order_and_line() {
         (LoadedStep::Retire, LoadedStop::Retired),
         (LoadedStep::Start(image, &[]), LoadedStop::Retired),
     ] {
+        let label = format!("{step:?} {stop:?}");
         assert_eq!(
             LoadedRecord::default().apply(step, stop),
             Err("reason=loaded_order"),
-            "{step:?} {stop:?}"
+            "{label}"
         );
     }
 
     // A refused stop or an unknown call never completes, even once retired.
-    for stop in [refused, call(1, 0)] {
+    for stop in [refused, call(13, 0)] {
         let mut record = LoadedRecord::default();
         record.apply(LoadedStep::Start(image, &[]), stop).unwrap();
         assert_eq!(
@@ -1621,6 +1664,47 @@ fn fos_jotdz_loaded_record_order_and_line() {
             .unwrap();
         assert!(!record.complete(), "{stop:?}");
         assert_eq!(line(&record), Err("reason=loaded_incomplete"));
+    }
+    // Admitted capability, region, and channel calls resume via AfterCall without inflating yields.
+    {
+        use fos_frame_api::trap::{
+            ABI_QUERY_ID, CHANNEL_CREATE_ID, CHANNEL_RECEIVE_ID, CHANNEL_SEND_ID, HANDLE_CLOSE_ID,
+            HANDLE_DUPLICATE_ID, HANDLE_REPLACE_ID, HANDLE_REVOKE_ID, REGION_CLOSE_ID,
+            REGION_OPEN_ID,
+        };
+        let mut record = LoadedRecord::default();
+        record
+            .apply(LoadedStep::Start(image, &[]), call(ABI_QUERY_ID, 0))
+            .unwrap();
+        for id in [
+            HANDLE_DUPLICATE_ID,
+            HANDLE_REPLACE_ID,
+            HANDLE_REVOKE_ID,
+            HANDLE_CLOSE_ID,
+            REGION_OPEN_ID,
+            REGION_CLOSE_ID,
+            CHANNEL_CREATE_ID,
+            CHANNEL_SEND_ID,
+            CHANNEL_RECEIVE_ID,
+        ] {
+            record
+                .apply(LoadedStep::AfterCall(1, 0), call(id, 1))
+                .unwrap();
+        }
+        record
+            .apply(LoadedStep::AfterCall(0, 0), call(THREAD_YIELD_ID, 0))
+            .unwrap();
+        record
+            .apply(LoadedStep::AfterYield, call(THREAD_EXIT_ID, 0))
+            .unwrap();
+        record
+            .apply(LoadedStep::Retire, LoadedStop::Retired)
+            .unwrap();
+        assert!(record.complete());
+        assert_eq!(
+            line(&record).unwrap(),
+            "FOS_PROC:exit arch=x86_64 attempt=a-1 pages=4 yields=1 status=0 ok\n"
+        );
     }
     // An exit without a retire, and a retire with no exit, are incomplete.
     let mut record = LoadedRecord::default();
@@ -1686,10 +1770,11 @@ fn fos_jotdz_loaded_record_order_and_line() {
         (LoadedStep::AfterYield, call(THREAD_YIELD_ID, 0)),
         (LoadedStep::Retire, LoadedStop::Retired),
     ] {
+        let label = format!("{step:?}");
         assert_eq!(
             record.apply(step, stop),
             Err("reason=loaded_order"),
-            "{step:?}"
+            "{label}"
         );
     }
     record
@@ -1717,27 +1802,27 @@ fn fos_jotdz_loaded_record_order_and_line() {
     );
     // Only a live program that has yielded can be killed: not one that
     // exited, was refused, never yielded, or was already retired.
-    for script in [
-        &[(LoadedStep::Start(image, &[]), call(THREAD_EXIT_ID, 0))][..],
-        &[(LoadedStep::Start(image, &[]), refused)][..],
-        &[(LoadedStep::Start(image, &[]), call(1, 0))][..],
-        &[
+    let scripts = [
+        vec![(LoadedStep::Start(image, &[]), call(THREAD_EXIT_ID, 0))],
+        vec![(LoadedStep::Start(image, &[]), refused)],
+        vec![(LoadedStep::Start(image, &[]), call(13, 0))],
+        vec![
             (LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
             (LoadedStep::AfterYield, call(THREAD_EXIT_ID, 0)),
-        ][..],
-        &[
+        ],
+        vec![
             (LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
             (LoadedStep::Retire, LoadedStop::Retired),
-        ][..],
-    ] {
+        ],
+    ];
+    for script in scripts {
         let mut record = LoadedRecord::default();
-        for &(step, stop) in script {
+        for (step, stop) in script {
             record.apply(step, stop).unwrap();
         }
         assert_eq!(
             record.apply(LoadedStep::Kill, LoadedStop::Retired),
             Err("reason=loaded_order"),
-            "{script:?}"
         );
     }
     let mut never_yielded = LoadedRecord {
@@ -1789,6 +1874,8 @@ fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
         gateway: window.gateway,
         entry: 0x20_1000,
         sp: 0x20_8FF0,
+        initial_handle: 0,
+        service_handle: 0,
     };
     let mut bytes = vec![0u8; LoadedWindow::BYTES];
     bytes[0x1000] = 0xC3;

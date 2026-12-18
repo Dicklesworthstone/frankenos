@@ -9,7 +9,7 @@ pub const GPT_NUM_ENTRIES: usize = 128;
 pub const GPT_ARRAY_SECTORS: u64 = ((GPT_ENTRY_SIZE * GPT_NUM_ENTRIES) / SECTOR_SIZE) as u64; // 32
 pub const DEFAULT_IMAGE_SECTORS: u64 = 1024; // 512 KiB disposable loop image
 pub const QEMU_ESP_BYTES: usize = 6144 * SECTOR_SIZE;
-pub(crate) const QEMU_IMAGE_SECTORS: u64 = 16384;
+pub const QEMU_IMAGE_SECTORS: u64 = 16384;
 
 /// All ten normative §21.3 disk partitions required before operational boot.
 pub const REQUIRED_PARTITIONS: [&str; 10] = [

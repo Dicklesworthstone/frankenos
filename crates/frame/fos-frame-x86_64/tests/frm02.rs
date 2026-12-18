@@ -5574,6 +5574,8 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
         gateway,
         entry: base + PAGE_SIZE_4K,
         sp: base + 9 * PAGE_SIZE_4K - 0x50,
+        initial_handle: 0,
+        service_handle: 0,
     };
     let leaf = |t: &EarlyPageTables, addr: u64| t.pt_a.entries[split_vaddr(addr).unwrap().3];
     let pristine = snapshot(&tables);
@@ -5697,10 +5699,12 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
 #[test]
 fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
     use fos_frame_api::trap::{
-        LOADED_PAGES, LoadedImage, LoadedPage, LoadedStop, PageAccess, THREAD_EXIT_ID,
+        ABI_QUERY_ID, CHANNEL_CREATE_ID, CHANNEL_RECEIVE_ID, CHANNEL_SEND_ID, HANDLE_CLOSE_ID,
+        HANDLE_DUPLICATE_ID, HANDLE_REPLACE_ID, HANDLE_REVOKE_ID, LOADED_PAGES, LoadedImage,
+        LoadedPage, LoadedStop, PageAccess, REGION_CLOSE_ID, REGION_OPEN_ID, THREAD_EXIT_ID,
         THREAD_YIELD_ID,
     };
-    use user::{R11, RAX, RCX, RDI, RSP};
+    use user::{R8, R9, R11, RAX, RCX, RDI, RDX, RSI, RSP};
     let base = 0x0620_e000;
     let gateway = 0x0620_3000;
     let mut pages = [None; LOADED_PAGES];
@@ -5714,6 +5718,8 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
         gateway,
         entry: base + 0x1010,
         sp: base + 0x8FB0,
+        initial_handle: 0,
+        service_handle: 0,
     };
     let (plan, regs) = user::loaded_start(&image).unwrap();
     assert_eq!(
@@ -5728,6 +5734,16 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
     let mut expected = [0; 16];
     expected[RDI] = gateway;
     assert_eq!(regs, expected);
+    // Initial capability handle is delivered in RSI and service channel in R8.
+    let with_handle = LoadedImage {
+        initial_handle: 1u64 << 32,
+        service_handle: (1u64 << 32) | 1,
+        ..image
+    };
+    let (_, handle_regs) = user::loaded_start(&with_handle).unwrap();
+    expected[RSI] = with_handle.initial_handle;
+    expected[R8] = with_handle.service_handle;
+    assert_eq!(handle_regs, expected);
     // A kernel-half entry or SP is refused before any transfer.
     for bad in [
         LoadedImage {
@@ -5758,6 +5774,7 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
         regs: saved,
     };
     let root = 0x000f_f000;
+    let expected_args = [saved[RDI], saved[RSI], saved[R8], saved[R9]];
     assert_eq!(
         user::loaded_stop(&image, &yielded, root),
         LoadedStop::Call {
@@ -5765,6 +5782,8 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             id: THREAD_YIELD_ID,
             instruction: gateway + 160,
             argument: saved[RAX],
+            mask: saved[RDX],
+            args: expected_args,
         }
     );
     let (plan, regs) = user::loaded_resume(&image, &yielded).unwrap();
@@ -5783,7 +5802,46 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
     restored[R11] = user::USER_RFLAGS;
     restored[RSP] = image.sp - 8;
     assert_eq!(regs, restored);
-    // Only a yield resumes; the exit and every other site never does.
+    // loaded_resume_call refuses yield and accepts all 10 non-yield resumable calls.
+    assert_eq!(user::loaded_resume_call(&image, &yielded, 1, 0), None);
+    for (id, offset) in [
+        (ABI_QUERY_ID, 0u64),
+        (HANDLE_CLOSE_ID, 16u64),
+        (HANDLE_DUPLICATE_ID, 32u64),
+        (HANDLE_REPLACE_ID, 48u64),
+        (HANDLE_REVOKE_ID, 64u64),
+        (REGION_OPEN_ID, 80u64),
+        (REGION_CLOSE_ID, 96u64),
+        (CHANNEL_CREATE_ID, 224u64),
+        (CHANNEL_SEND_ID, 240u64),
+        (CHANNEL_RECEIVE_ID, 256u64),
+    ] {
+        let htrap = UserTrap {
+            pc: gateway + offset + 2,
+            value: 1u64 << 32,
+            mask: 1,
+            ..yielded
+        };
+        assert_eq!(
+            user::loaded_stop(&image, &htrap, root),
+            LoadedStop::Call {
+                root,
+                id,
+                instruction: gateway + offset,
+                argument: 1u64 << 32,
+                mask: 1,
+                args: expected_args,
+            }
+        );
+        assert_eq!(user::loaded_resume(&image, &htrap), None);
+        let (hplan, hregs) = user::loaded_resume_call(&image, &htrap, (1u64 << 32) | 1, 0).unwrap();
+        assert_eq!(hplan.transfer, UserReturnPlan::Sysret);
+        assert_eq!(hplan.pc, gateway + offset + 2);
+        assert_eq!(hregs[RAX], (1u64 << 32) | 1);
+        assert_eq!(hregs[RDX], 0);
+        assert_eq!(hregs[RDI], saved[RDI]);
+    }
+    // Only a yield resumes via loaded_resume; exit and every other site never resume.
     let exited = UserTrap {
         pc: gateway + 144 + 2,
         value: 5,
@@ -5796,17 +5854,20 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             id: THREAD_EXIT_ID,
             instruction: gateway + 144,
             argument: 5,
+            mask: saved[RDX],
+            args: expected_args,
         }
     );
     assert_eq!(user::loaded_resume(&image, &exited), None);
+    assert_eq!(user::loaded_resume_call(&image, &exited, 0, 0), None);
     let refused = |trap: UserTrap| LoadedStop::Refused {
         pc: trap.pc,
         syndrome: trap.syndrome,
     };
     for trap in [
-        // The fixed gateway's close slot, an off-by-one site, the program page.
+        // An unmapped gateway slot (slot 8), an off-by-one site, the program page.
         UserTrap {
-            pc: gateway + 16 + 2,
+            pc: gateway + 128 + 2,
             ..yielded
         },
         UserTrap {

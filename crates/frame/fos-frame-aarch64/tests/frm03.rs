@@ -4399,6 +4399,8 @@ fn fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly() {
         gateway: 0x4420_1000,
         entry: base + 0x1000,
         sp: base + 9 * 4096 - 0x50,
+        initial_handle: 0,
+        service_handle: 0,
     };
     let leaf = |t: &EarlyArmTables, addr: u64| t.l3_a.entries[((addr >> 12) & 511) as usize];
     let snapshot = |t: &EarlyArmTables| {
@@ -4574,10 +4576,13 @@ fn fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly() {
 #[test]
 fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
     use fos_frame_aarch64::vectors::{
-        EntryPlan, SVC_SYNDROME, UserTrap, loaded_resume, loaded_start, loaded_stop,
+        EntryPlan, SVC_SYNDROME, UserTrap, loaded_resume, loaded_resume_call, loaded_start,
+        loaded_stop,
     };
     use fos_frame_api::trap::{
-        LOADED_PAGES, LoadedImage, LoadedPage, LoadedStop, PageAccess, THREAD_EXIT_ID,
+        ABI_QUERY_ID, CHANNEL_CREATE_ID, CHANNEL_RECEIVE_ID, CHANNEL_SEND_ID, HANDLE_CLOSE_ID,
+        HANDLE_DUPLICATE_ID, HANDLE_REPLACE_ID, HANDLE_REVOKE_ID, LOADED_PAGES, LoadedImage,
+        LoadedPage, LoadedStop, PageAccess, REGION_CLOSE_ID, REGION_OPEN_ID, THREAD_EXIT_ID,
         THREAD_YIELD_ID,
     };
     let base = 0x4421_0000;
@@ -4593,6 +4598,8 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         gateway,
         entry: base + 0x1010,
         sp: base + 0x8FB0,
+        initial_handle: 0,
+        service_handle: 0,
     };
     let (plan, regs) = loaded_start(&image).unwrap();
     assert_eq!(
@@ -4605,6 +4612,15 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
     let mut expected = [0; 31];
     expected[0] = gateway;
     assert_eq!(regs, expected);
+    let with_handle = LoadedImage {
+        initial_handle: 1u64 << 32,
+        service_handle: (1u64 << 32) | 1,
+        ..image
+    };
+    let (_, handle_regs) = loaded_start(&with_handle).unwrap();
+    expected[1] = with_handle.initial_handle;
+    expected[2] = with_handle.service_handle;
+    assert_eq!(handle_regs, expected);
     for bad in [
         LoadedImage {
             entry: 0xFFFF_0000_0000_1000,
@@ -4637,6 +4653,7 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         regs: saved,
     };
     let root = 0x4100_0000;
+    let expected_args = [saved[2], saved[3], saved[4], saved[5]];
     assert_eq!(
         loaded_stop(&image, &yielded, root),
         LoadedStop::Call {
@@ -4644,6 +4661,8 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
             id: THREAD_YIELD_ID,
             instruction: gateway + 160,
             argument: saved[0],
+            mask: saved[1],
+            args: expected_args,
         }
     );
     let (plan, regs) = loaded_resume(&image, &yielded).unwrap();
@@ -4657,6 +4676,49 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
     let mut restored = saved;
     restored[0] = 0;
     assert_eq!(regs, restored);
+    assert_eq!(loaded_resume_call(&image, &yielded, 1, 0), None);
+    for (id, offset) in [
+        (ABI_QUERY_ID, 0u64),
+        (HANDLE_CLOSE_ID, 16u64),
+        (HANDLE_DUPLICATE_ID, 32u64),
+        (HANDLE_REPLACE_ID, 48u64),
+        (HANDLE_REVOKE_ID, 64u64),
+        (REGION_OPEN_ID, 80u64),
+        (REGION_CLOSE_ID, 96u64),
+        (CHANNEL_CREATE_ID, 224u64),
+        (CHANNEL_SEND_ID, 240u64),
+        (CHANNEL_RECEIVE_ID, 256u64),
+    ] {
+        let htrap = UserTrap {
+            pc: gateway + offset + 4,
+            value: 1u64 << 32,
+            mask: 1,
+            ..yielded
+        };
+        assert_eq!(
+            loaded_stop(&image, &htrap, root),
+            LoadedStop::Call {
+                root,
+                id,
+                instruction: gateway + offset,
+                argument: 1u64 << 32,
+                mask: 1,
+                args: expected_args,
+            }
+        );
+        assert_eq!(loaded_resume(&image, &htrap), None);
+        let (hplan, hregs) = loaded_resume_call(&image, &htrap, (1u64 << 32) | 1, 0).unwrap();
+        assert_eq!(
+            hplan,
+            EntryPlan {
+                pc: gateway + offset + 4,
+                sp: image.sp,
+            }
+        );
+        assert_eq!(hregs[0], (1u64 << 32) | 1);
+        assert_eq!(hregs[1], 0);
+        assert_eq!(hregs[2], saved[2]);
+    }
     let exited = UserTrap {
         pc: gateway + 144 + 4,
         value: 5,
@@ -4669,9 +4731,12 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
             id: THREAD_EXIT_ID,
             instruction: gateway + 144,
             argument: 5,
+            mask: saved[1],
+            args: expected_args,
         }
     );
     assert_eq!(loaded_resume(&image, &exited), None);
+    assert_eq!(loaded_resume_call(&image, &exited, 0, 0), None);
     // `BLR` to a stub on a BTI processor leaves BTYPE in SPSR: still a call,
     // and the resume clears it.
     let branched = UserTrap {
@@ -4687,9 +4752,9 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         loaded_resume(&image, &yielded)
     );
     for trap in [
-        // The fixed gateway's close slot, an off-by-one site, the program page.
+        // An unmapped gateway slot (slot 8), an off-by-one site, the program page.
         UserTrap {
-            pc: gateway + 16 + 4,
+            pc: gateway + 128 + 4,
             ..yielded
         },
         UserTrap {

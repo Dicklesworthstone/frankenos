@@ -1109,3 +1109,205 @@ fn even_a_zero_cost_reservation_blocks_retirement() {
     rejected(&mut m, Cancel(ROOT), Refusal::Denied);
     rejected(&mut m, Create(100, 0), Refusal::NoRegion);
 }
+
+/// UCR-21: the upstream kernel-profile fixture (asupersync_v4_formal_semantics.md §12, copied
+/// byte for byte from asupersync tests/fixtures/kernel_profile). Every operation must give the
+/// hand-computed result, every refusal must leave the state unchanged (K2), and conservation (K6)
+/// and attribute monotonicity (K7) must hold on this model after every step.
+#[test]
+fn upstream_kernel_profile_fixture_replays_on_the_reference_model() {
+    const FIXTURE: &str = include_str!("fixtures/ucr21_cases.txt");
+    let (mut rules, mut cited) = (Vec::new(), std::collections::BTreeSet::new());
+    let (mut cases, mut ops, mut refusals, mut expects) = (0, 0, 0, 0);
+    let mut handles = std::collections::BTreeMap::<String, Handle>::new();
+    let (mut case, mut world) = (String::new(), None::<Model>);
+    for (index, raw) in FIXTURE.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let at = format!("{case} line {}", index + 1);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (op, want) = match words.iter().position(|w| *w == "=>") {
+            Some(i) => (&words[..i], &words[i + 1..]),
+            None => (&words[..], &[][..]),
+        };
+        let int = |w: &str| -> u64 { kp_number(w, &at) };
+        match op[0] {
+            "rules" => rules = op[1..].to_vec(),
+            "case" => {
+                (case, world) = (op[1].to_owned(), None);
+                cited.extend(op[2..].iter().copied());
+                handles.clear();
+                cases += 1;
+            }
+            "root" => world = Some(Model::with_budget(kp_budget(&op[1..], &at)).expect(&at)),
+            "expect" => {
+                kp_expect(world.as_ref().expect(&at).state(), &op[1..], &at);
+                expects += 1;
+            }
+            name => {
+                let m = world
+                    .as_mut()
+                    .unwrap_or_else(|| panic!("{at}: op before root"));
+                let r = || int(op[1]) as usize;
+                let step = match (name, op.get(2).copied()) {
+                    ("carve", _) => match kp_key(&op[2..], "grace", &at) {
+                        Some(g) => CarveWithGrace(r(), kp_budget(&op[2..], &at), g),
+                        None => CarveBudget(r(), kp_budget(&op[2..], &at)),
+                    },
+                    ("spend", Some("cost")) => Spend(r(), int(op[3])),
+                    ("spend", Some("cpu")) => SpendCpu(r(), int(op[3])),
+                    ("reserve", _) => Reserve(r(), int(op[2])),
+                    ("cancel", _) => Cancel(r()),
+                    ("drain", _) => Drain(r()),
+                    ("drain_pending", _) => DrainUntil(r(), u64::MAX),
+                    ("spend_cleanup", _) => SpendCleanup(r(), int(op[2])),
+                    ("exit_member", _) => ExitMember(r()),
+                    ("finalize", _) => Finalize(r()),
+                    ("close", _) => Close(r()),
+                    ("create", _) => Create(r(), int(op[2])),
+                    ("transfer", _) => Transfer(handles[op[1]], int(op[2]) as usize),
+                    ("read", _) => Read(handles[op[1]]),
+                    _ => panic!("{at}: unknown operation {line}"),
+                };
+                let before = m.state().clone();
+                let got = m.step(step);
+                let n = || int(want[1]);
+                match (want[0], got) {
+                    ("ok", Ok(Reply::Done)) => {}
+                    ("child", Ok(Reply::Child(c))) if c as u64 == n() => {}
+                    ("permit", Ok(Reply::Permit(t))) if t as u64 == n() => {}
+                    ("exited", Ok(Reply::Exited { leaked })) if leaked as u64 == n() => {}
+                    ("value", Ok(Reply::Value(v))) if v == n() => {}
+                    ("handle", Ok(Reply::Handle(h))) => {
+                        handles.insert(want[1].to_owned(), h);
+                    }
+                    ("refused", Err(e)) if e == kp_refusal(want[1], &at) => {
+                        assert_eq!(*m.state(), before, "{at}: refusal changed the state");
+                        refusals += 1;
+                    }
+                    (_, got) => panic!("{at}: {line} gave {got:?}"),
+                }
+                kp_invariants(m.state(), &at);
+                ops += 1;
+            }
+        }
+    }
+    let rules: std::collections::BTreeSet<&str> = rules.into_iter().collect();
+    assert_eq!(rules.len(), 11, "the annex names K1-K11");
+    assert_eq!(cited, rules, "every annex rule needs a replayed case");
+    assert_eq!(
+        (cases, ops, refusals, expects),
+        (6, 46, 12, 21),
+        "missing or extra fixture lines"
+    );
+}
+
+fn kp_number(word: &str, at: &str) -> u64 {
+    if word == "inf" {
+        return u64::MAX;
+    }
+    word.parse()
+        .unwrap_or_else(|_| panic!("{at}: not a number: {word}"))
+}
+
+fn kp_key(args: &[&str], key: &str, at: &str) -> Option<u64> {
+    args.iter().find_map(|a| {
+        let (k, v) = a
+            .split_once('=')
+            .unwrap_or_else(|| panic!("{at}: not key=value: {a}"));
+        (k == key).then(|| kp_number(v, at))
+    })
+}
+
+fn kp_budget(args: &[&str], at: &str) -> Budget {
+    let mut grant = Budget::cost(kp_key(args, "cost", at).expect(at));
+    grant.cpu = kp_key(args, "cpu", at).expect(at);
+    if let Some(ceiling) = kp_key(args, "ceiling", at) {
+        grant.priority_ceiling = u8::try_from(ceiling).expect(at);
+    }
+    if let Some(deadline) = kp_key(args, "deadline", at) {
+        grant.deadline = deadline;
+    }
+    grant
+}
+
+fn kp_refusal(code: &str, at: &str) -> Refusal {
+    match code {
+        "exhausted" => Refusal::Exhausted,
+        "closing" => Refusal::Closing,
+        "busy" => Refusal::Busy,
+        "wrong_phase" => Refusal::WrongPhase,
+        "forced_finalization_required" => Refusal::ForcedFinalizationRequired,
+        "stale" => Refusal::Stale,
+        "revoked" => Refusal::Revoked,
+        _ => panic!("{at}: unknown refusal {code}"),
+    }
+}
+
+fn kp_expect(state: &fos_reference::State, args: &[&str], at: &str) {
+    let r: usize = args[0].parse().expect(at);
+    let a = &state.accounts[r];
+    for check in &args[1..] {
+        let (field, want) = check.split_once('=').expect(at);
+        let got = match field {
+            "phase" => {
+                let phase = match a.phase {
+                    Phase::Open => "open",
+                    Phase::Closing => "closing",
+                    Phase::Draining => "draining",
+                    Phase::Finalizing => "finalizing",
+                    Phase::Closed => "closed",
+                };
+                assert_eq!(phase, want, "{at}: region {r} phase");
+                continue;
+            }
+            "free.cost" => a.free,
+            "free.cpu" => a.cpu_free,
+            "spent.cost" => a.spent,
+            "spent.cpu" => a.cpu_spent,
+            "escrow.cost" => a.escrow,
+            "ceiling" => u64::from(a.grant.priority_ceiling),
+            "deadline" => a.grant.deadline,
+            _ => panic!("{at}: unknown field {field}"),
+        };
+        assert_eq!(got, kp_number(want, at), "{at}: region {r} {field}");
+    }
+}
+
+/// K6 and K7 over live regions, computed from this model's own accounts.
+fn kp_invariants(state: &fos_reference::State, at: &str) {
+    for (r, a) in state.accounts.iter().enumerate() {
+        if a.phase == Phase::Closed {
+            continue;
+        }
+        let children = state
+            .accounts
+            .iter()
+            .filter(|c| c.parent == Some(r) && c.phase != Phase::Closed);
+        let (cost, cpu) = children.fold((0, 0), |(x, y), c| (x + c.grant.cost, y + c.grant.cpu));
+        let held_cpu = a.cpu_free + a.cpu_grace.unwrap_or(0) + a.cpu_protected.unwrap_or(0);
+        assert_eq!(
+            a.grant.cost,
+            a.free + a.escrow + a.spent + cost,
+            "{at}: K6 cost in {r}"
+        );
+        assert_eq!(
+            a.grant.cpu,
+            held_cpu + a.cpu_spent + cpu,
+            "{at}: K6 cpu in {r}"
+        );
+        if let Some(p) = a.parent {
+            let parent = &state.accounts[p].grant;
+            assert!(
+                a.grant.priority_ceiling <= parent.priority_ceiling,
+                "{at}: K7 ceiling in {r}"
+            );
+            assert!(
+                a.grant.deadline <= parent.deadline,
+                "{at}: K7 deadline in {r}"
+            );
+        }
+    }
+}

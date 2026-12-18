@@ -286,18 +286,34 @@ pub enum SyscallRoute {
 
 /// Native ABI v0 slots linked into the bootstrap gateway. The boot crate
 /// checks their offsets and error code against the Nucleus dispatch table.
+pub const ABI_QUERY_ID: u16 = 0;
+pub const ABI_QUERY_OFFSET: u64 = 16 * ABI_QUERY_ID as u64;
 pub const HANDLE_CLOSE_ID: u16 = 1;
 pub const HANDLE_CLOSE_OFFSET: u64 = 16 * HANDLE_CLOSE_ID as u64;
 pub const HANDLE_DUPLICATE_ID: u16 = 2;
 pub const HANDLE_DUPLICATE_OFFSET: u64 = 16 * HANDLE_DUPLICATE_ID as u64;
 pub const HANDLE_REPLACE_ID: u16 = 3;
 pub const HANDLE_REPLACE_OFFSET: u64 = 16 * HANDLE_REPLACE_ID as u64;
+pub const HANDLE_REVOKE_ID: u16 = 4;
+pub const HANDLE_REVOKE_OFFSET: u64 = 16 * HANDLE_REVOKE_ID as u64;
+pub const REGION_OPEN_ID: u16 = 5;
+pub const REGION_OPEN_OFFSET: u64 = 16 * REGION_OPEN_ID as u64;
+pub const REGION_CLOSE_ID: u16 = 6;
+pub const REGION_CLOSE_OFFSET: u64 = 16 * REGION_CLOSE_ID as u64;
 pub const MAILBOX_READ_MASK: u64 = 1;
 pub const BAD_HANDLE_RESULT: u64 = (1 << 32) | 16;
 pub const THREAD_EXIT_ID: u16 = 9;
 pub const THREAD_YIELD_ID: u16 = 10;
 pub const THREAD_EXIT_OFFSET: u64 = 16 * THREAD_EXIT_ID as u64;
 pub const THREAD_YIELD_OFFSET: u64 = 16 * THREAD_YIELD_ID as u64;
+pub const CHANNEL_CREATE_ID: u16 = 14;
+pub const CHANNEL_CREATE_OFFSET: u64 = 16 * CHANNEL_CREATE_ID as u64;
+pub const CHANNEL_SEND_ID: u16 = 15;
+pub const CHANNEL_SEND_OFFSET: u64 = 16 * CHANNEL_SEND_ID as u64;
+pub const CHANNEL_RECEIVE_ID: u16 = 16;
+pub const CHANNEL_RECEIVE_OFFSET: u64 = 16 * CHANNEL_RECEIVE_ID as u64;
+/// Maximum payload bytes copied in a single loaded-user IPC read/write.
+pub const MAX_LOADED_IO: usize = 512;
 
 /// Linked entry and fault sites for the read-only bootfs mapping.
 pub const FILE_ENTRY: u64 = 256;
@@ -427,6 +443,12 @@ pub struct LoadedImage {
     pub gateway: u64,
     pub entry: u64,
     pub sp: u64,
+    /// Initial capability handle delivered in `RSI` (x86_64) or `X1` (aarch64)
+    /// at entry (`0` when no initial handle is granted).
+    pub initial_handle: u64,
+    /// Optional bootstrap IPC service channel handle delivered in `R8` (x86_64)
+    /// or `X2` (aarch64) at entry (`0` when no service channel is attached).
+    pub service_handle: u64,
 }
 
 /// Why a loaded image cannot be mapped. Each names the offending address.
@@ -451,7 +473,38 @@ pub enum LoadedError {
 }
 
 /// The calls a loaded program may make, in its call gateway.
-pub const LOADED_CALLS: [u16; 2] = [THREAD_YIELD_ID, THREAD_EXIT_ID];
+pub const LOADED_CALLS: [u16; 12] = [
+    ABI_QUERY_ID,
+    HANDLE_CLOSE_ID,
+    HANDLE_DUPLICATE_ID,
+    HANDLE_REPLACE_ID,
+    HANDLE_REVOKE_ID,
+    REGION_OPEN_ID,
+    REGION_CLOSE_ID,
+    THREAD_EXIT_ID,
+    THREAD_YIELD_ID,
+    CHANNEL_CREATE_ID,
+    CHANNEL_SEND_ID,
+    CHANNEL_RECEIVE_ID,
+];
+
+/// Whether `id` is a loaded-program call that resumes at the `RET` after its stub.
+pub const fn loaded_call_resumes(id: u16) -> bool {
+    matches!(
+        id,
+        ABI_QUERY_ID
+            | HANDLE_CLOSE_ID
+            | HANDLE_DUPLICATE_ID
+            | HANDLE_REPLACE_ID
+            | HANDLE_REVOKE_ID
+            | REGION_OPEN_ID
+            | REGION_CLOSE_ID
+            | THREAD_YIELD_ID
+            | CHANNEL_CREATE_ID
+            | CHANNEL_SEND_ID
+            | CHANNEL_RECEIVE_ID
+    )
+}
 
 impl LoadedImage {
     /// The image pages in use, in the order given.
@@ -531,15 +584,67 @@ impl LoadedImage {
             _ => None,
         }
     }
+
+    /// Validate a loaded user buffer `[va, va + len)` against this image's
+    /// mapped pages and return its byte offset inside `window`.
+    ///
+    /// Enforces W^X (`writable == true` admits only `PageAccess::ReadWrite`
+    /// image pages or `self.stack`, rejecting `Read`, `ReadExecute`, unmapped
+    /// window gaps, gateway pages, and overflow).
+    pub fn user_slice_offset(
+        &self,
+        window: LoadedWindow,
+        va: u64,
+        len: usize,
+        writable: bool,
+    ) -> Option<usize> {
+        if len == 0 {
+            return Some(0);
+        }
+        if len > MAX_LOADED_IO {
+            return None;
+        }
+        let end = va.checked_add(len as u64)?;
+        let first_page = va & !(PAGE - 1);
+        let last_page = (end - 1) & !(PAGE - 1);
+        let mut page = first_page;
+        loop {
+            window.index(page)?;
+            let allowed = if page == self.stack {
+                true
+            } else {
+                self.image_pages().any(|p| {
+                    p.base == page && (!writable || p.access == PageAccess::ReadWrite)
+                })
+            };
+            if !allowed {
+                return None;
+            }
+            if page == last_page {
+                break;
+            }
+            page = page.checked_add(PAGE)?;
+        }
+        usize::try_from(va.checked_sub(window.base)?).ok()
+    }
 }
 
 /// Where a loaded program enters: at its entry, or back from `thread_yield`
 /// with every register restored and a zero result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum LoadedStep<'a> {
     /// Copy the composed window pages in, map them and enter.
     Start(LoadedImage, &'a [u8]),
     AfterYield,
+    /// Resume from an accepted non-yield call returning `(value, status)` in
+    /// `(RAX, RDX)` on x86_64 or `(X0, X1)` on aarch64.
+    AfterCall(u64, u64),
+    /// Copy `dst.len()` bytes out of the live loaded program's mapped user
+    /// memory at `va` (without altering `LoadedRecord`).
+    ReadUser { va: u64, dst: &'a mut [u8] },
+    /// Copy `src` bytes into the live loaded program's mapped WRITABLE user
+    /// memory at `va` (enforcing W^X, without altering `LoadedRecord`).
+    WriteUser { va: u64, src: &'a [u8] },
     /// Unmap every loaded page and scrub the window, after `thread_exit` or
     /// a refused stop.
     Retire,
@@ -552,13 +657,22 @@ pub enum LoadedStep<'a> {
 /// How a loaded program stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedStop {
-    /// An accepted call at an exact stub; `argument` is RAX or X0.
+    /// An accepted call at an exact stub; `argument` is RAX/X0, `mask` is
+    /// RDX/X1, and `args` holds `[RDI, RSI, R8, R9]` (x86_64) or
+    /// `[X2, X3, X4, X5]` (aarch64).
     Call {
         root: u64,
         id: u16,
         instruction: u64,
         argument: u64,
+        mask: u64,
+        args: [u64; 4],
     },
+    /// Completed [`LoadedStep::ReadUser`] or [`LoadedStep::WriteUser`].
+    MemoryOk(usize),
+    /// Refused [`LoadedStep::ReadUser`] or [`LoadedStep::WriteUser`] due to
+    /// bad/unmapped/non-writable user address (Nucleus translates to `BadAddr`).
+    MemoryDenied,
     /// Anything else: a fault, an off-gateway trap or a refused call.
     Refused { pc: u64, syndrome: u64 },
     /// After [`LoadedStep::Retire`] or [`LoadedStep::Kill`]: every loaded
@@ -602,8 +716,10 @@ impl LoadedRecord {
             {
                 self.pages = image.image_pages().count() + 1;
             }
-            (LoadedStep::AfterYield, LoadedStop::Call { .. } | LoadedStop::Refused { .. })
-                if open => {}
+            (
+                LoadedStep::AfterYield | LoadedStep::AfterCall(_, _),
+                LoadedStop::Call { .. } | LoadedStop::Refused { .. },
+            ) if open => {}
             (LoadedStep::Retire, LoadedStop::Retired) if self.pages != 0 && !self.retired => {
                 self.retired = true;
                 return Ok(());
@@ -621,6 +737,7 @@ impl LoadedRecord {
         }
         match stop {
             LoadedStop::Call { id, .. } if id == THREAD_YIELD_ID => self.yields += 1,
+            LoadedStop::Call { id, .. } if loaded_call_resumes(id) => {}
             LoadedStop::Call { id, argument, .. } if id == THREAD_EXIT_ID => {
                 self.status = Some(argument);
             }

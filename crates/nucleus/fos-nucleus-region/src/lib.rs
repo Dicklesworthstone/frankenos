@@ -968,6 +968,72 @@ impl ProcessAccess<'_> {
         self.0
             .native_handle_call(region, table, bits, operation, budget)
     }
+
+    pub fn create_object(
+        &mut self,
+        table_id: TableId,
+        home: RegionId,
+        opts: fos_nucleus_object::CreateOptions,
+        region_target: Option<RegionId>,
+        budget: &mut AllocBudget,
+    ) -> Result<HandleValue, ObjectError> {
+        self.0
+            .objects
+            .create_object(&mut self.0.core, table_id, home, opts, region_target, budget)
+    }
+
+    pub fn release_handle(
+        &mut self,
+        table: TableId,
+        handle: HandleValue,
+        budget: &mut AllocBudget,
+    ) -> Result<(), ObjectError> {
+        self.0.objects.release(&mut self.0.core, table, handle, budget)
+    }
+
+    pub fn revoke_whole_object(
+        &mut self,
+        table: TableId,
+        handle: HandleValue,
+        max_teardown_steps: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<fos_nucleus_object::RevokeOutcome, ObjectError> {
+        self.0.objects.revoke_whole_object(
+            &mut self.0.core,
+            table,
+            handle,
+            max_teardown_steps,
+            budget,
+        )
+    }
+
+    pub fn carve_subregion(
+        &mut self,
+        parent: RegionId,
+        grant: Budget,
+        budget: &mut AllocBudget,
+    ) -> Result<RegionId, RegionError> {
+        self.0
+            .carve(parent, grant, None, None, budget)
+            .map(|(child, _)| child)
+    }
+
+    pub fn create_escrow_table(
+        &mut self,
+        region: RegionId,
+        max_slots: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<TableId, ObjectError> {
+        let process_id = self
+            .0
+            .core
+            .account(region)
+            .map_err(|_| ObjectError::NoRegion)?
+            .process_id;
+        self.0
+            .objects
+            .create_table(process_id, max_slots, u64::from(u32::MAX), budget)
+    }
 }
 
 impl RegionRuntime {

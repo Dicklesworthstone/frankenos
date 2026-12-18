@@ -644,13 +644,13 @@ mod user_stubs {
         // The loaded program's call gateway (`fos-jotdz`): call and return.
         ".global fos_x86_call_gateway",
         "fos_x86_call_gateway:",
-        ".fill {exit_offset}, 1, 0xcc",
-        "syscall", // thread_exit, never resumed
-        "ud2",
-        ".fill {yield_gap}, 1, 0xcc",
-        "syscall", // thread_yield, resumed at the RET with every register
-        "ret",
-        ".balign 4096, 0xcc",
+        "syscall\nret\n.balign 16, 0xcc\nsyscall\nret\n.balign 16, 0xcc",
+        "syscall\nret\n.balign 16, 0xcc\nsyscall\nret\n.balign 16, 0xcc",
+        "syscall\nret\n.balign 16, 0xcc\nsyscall\nret\n.balign 16, 0xcc",
+        "syscall\nret\n.balign 16, 0xcc\n.fill 32, 1, 0xcc",
+        "syscall\nud2\n.balign 16, 0xcc",
+        "syscall\nret\n.balign 16, 0xcc\n.fill 48, 1, 0xcc",
+        "syscall\nret\n.balign 16, 0xcc\nsyscall\nret\n.balign 16, 0xcc\nsyscall\nret\n.balign 4096, 0xcc",
 
         kernel_rsp = sym KERNEL_RSP,
         tss = sym TSS,
@@ -670,7 +670,7 @@ mod user_stubs {
         syscall = const user::SYSCALL_SYNDROME,
         bad_handle = const BAD_HANDLE_RESULT,
         close_offset = const HANDLE_CLOSE_OFFSET,
-        exit_offset = const THREAD_EXIT_OFFSET,
+        // call gateway shares close_offset/exit_gap/yield_gap above.
         read_mask = const MAILBOX_READ_MASK,
         exit_gap = const THREAD_EXIT_OFFSET - HANDLE_REPLACE_OFFSET - 16,
         // The exit stub is SYSCALL then UD2: four bytes.
@@ -2188,13 +2188,14 @@ impl LoadedRun {
     const ORDER: &'static str = "reason=loaded_order";
 
     fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        let stop = match step {
-            LoadedStep::Start(image, bytes) => self.start(image, bytes)?,
-            LoadedStep::AfterYield => self.resume()?,
-            LoadedStep::Retire | LoadedStep::Kill => self.retire()?,
-        };
-        self.record.apply(step, stop)?;
-        Ok(stop)
+        match step {
+            LoadedStep::ReadUser { va, dst } => self.read_user(va, dst),
+            LoadedStep::WriteUser { va, src } => self.write_user(va, src),
+            LoadedStep::Start(image, bytes) => { let s = self.start(image, bytes)?; self.finish(LoadedStep::Start(image, bytes), s) }
+            LoadedStep::AfterYield => { let s = self.resume(None)?; self.finish(LoadedStep::AfterYield, s) }
+            LoadedStep::AfterCall(v, r) => { let s = self.resume(Some((v, r)))?; self.finish(LoadedStep::AfterCall(v, r), s) }
+            LoadedStep::Retire | LoadedStep::Kill => { let s = self.retire()?; self.finish(step, s) }
+        }
     }
 
     /// Copy the composed pages into the zeroed window, map them and enter.
@@ -2221,19 +2222,18 @@ impl LoadedRun {
         self.enter(&image, plan, &regs)
     }
 
-    fn resume(&mut self) -> Result<LoadedStop, &'static str> {
+    fn resume(&mut self, call: Option<(u64, u64)>) -> Result<LoadedStop, &'static str> {
         let image = self.image.ok_or(Self::ORDER)?;
-        let Some((
-            trap,
-            LoadedStop::Call {
-                id: THREAD_YIELD_ID,
-                ..
-            },
-        )) = self.last
-        else {
+        let Some((trap, LoadedStop::Call { id, .. })) = self.last else {
             return Err(Self::ORDER);
         };
-        let (plan, regs) = user::loaded_resume(&image, &trap).ok_or("reason=loaded_resume")?;
+        // Match AfterYield strictly to THREAD_YIELD_ID and AfterCall to handle stubs.
+        let (plan, regs) = match call {
+            None if id == THREAD_YIELD_ID => user::loaded_resume(&image, &trap),
+            Some((v, s)) if id != THREAD_YIELD_ID => user::loaded_resume_call(&image, &trap, v, s),
+            _ => return Err(Self::ORDER),
+        }
+        .ok_or("reason=loaded_resume")?;
         self.enter(&image, plan, &regs)
     }
 
@@ -2525,5 +2525,52 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed, Claimed) {
 fn emit_ready(attempt: &str, details: &str, ok: bool) {
     if let Ok(line) = ready_line(attempt, details, ok) {
         com1_write_str(line.as_str());
+    }
+}
+
+impl LoadedRun {
+    fn finish(
+        &mut self,
+        step: LoadedStep<'_>,
+        stop: LoadedStop,
+    ) -> Result<LoadedStop, &'static str> {
+        self.record.apply(step, stop)?;
+        Ok(stop)
+    }
+
+    fn read_user(&self, va: u64, dst: &mut [u8]) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let Some((_, LoadedStop::Call { .. })) = self.last else {
+            return Err(Self::ORDER);
+        };
+        let Some(offset) = image.user_slice_offset(loaded_window(), va, dst.len(), false) else {
+            return Ok(LoadedStop::MemoryDenied);
+        };
+        if !dst.is_empty() {
+            // Keep SMAP strictly enforced: switch loaded leaves to supervisor
+            // (U=0) around the copy, then restore exact user W^X leaves.
+            with_live_tables(|tables, root| tables.retire_loaded(root, &image))?;
+            with_window(|window| dst.copy_from_slice(&window[offset..offset + dst.len()]));
+            with_live_tables(|tables, root| tables.install_loaded(root, &image))?;
+        }
+        Ok(LoadedStop::MemoryOk(dst.len()))
+    }
+
+    fn write_user(&self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let Some((_, LoadedStop::Call { .. })) = self.last else {
+            return Err(Self::ORDER);
+        };
+        let Some(offset) = image.user_slice_offset(loaded_window(), va, src.len(), true) else {
+            return Ok(LoadedStop::MemoryDenied);
+        };
+        if !src.is_empty() {
+            // Keep SMAP strictly enforced: switch loaded leaves to supervisor
+            // (U=0) around the copy, then restore exact user W^X leaves.
+            with_live_tables(|tables, root| tables.retire_loaded(root, &image))?;
+            with_window(|window| window[offset..offset + src.len()].copy_from_slice(src));
+            with_live_tables(|tables, root| tables.install_loaded(root, &image))?;
+        }
+        Ok(LoadedStop::MemoryOk(src.len()))
     }
 }

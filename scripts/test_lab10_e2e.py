@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 from typing import Callable
 
@@ -674,6 +675,36 @@ class Lab10UnitTests(unittest.TestCase):
         stale = lab10.check_m2("accept-stale-gen")
         self.assertEqual(stale["status"], "failed")
         self.assertIn("InvNoStaleOrRevokedAccess", str(stale["violated_invariant"]))
+
+    def test_fos_2wjgr_bounded_actions_carry_upstream_rule_names(self) -> None:
+        m1, m2 = lab10.check_m1("none"), lab10.check_m2("none")
+        self.assertLessEqual({"kp.budget.carve", "kp.budget.spend", "kp.budget.return",
+                              "rule.obligation.reserve", "frankenos:NUC.20 forced retirement (G1)"},
+                             set(m1["upstream_rules_exercised"]))
+        self.assertIn("kp.close.retire_authority", m2["upstream_rules_exercised"])
+        premature = lab10.check_m1("premature-close")
+        self.assertEqual(premature["upstream_rules"], ["rule.region.close_complete", "kp.budget.return"])
+        dup = lab10.check_m1("duplicate-settle")
+        self.assertEqual(dup["upstream_rules"], ["rule.obligation.abort"])
+        with self.assertRaisesRegex(ValueError, "no upstream rule"):
+            lab10.upstream_rules("Teleport(1)")
+        with mock.patch.object(lab10, "UCR21_FIXTURE_SHA256", "0" * 64):
+            for check in (lab10.check_m1, lab10.check_m2):
+                with self.assertRaisesRegex(ValueError, "qualified upstream fixture"):
+                    check("none")
+        with mock.patch.dict(lab10.UPSTREAM_RULES, {"Spend": ("kp.budget.overdraft",)}):
+            with self.assertRaisesRegex(ValueError, "kp.budget.overdraft"):
+                lab10.check_m1("none")
+        self.assertEqual(len(lab10.protocol_actions(lab10.MODEL_FILES["M1"])), 12)
+        self.assertEqual(len(lab10.protocol_actions(lab10.MODEL_FILES["M2"])), 6)
+        with mock.patch.dict(lab10.UPSTREAM_RULES, {"Teleport": ("frankenos:none",)}):
+            with self.assertRaisesRegex(ValueError, "Teleport"):
+                lab10.check_m2("none")
+        unmapped = dict(lab10.UPSTREAM_RULES)
+        del unmapped["ForcedFinalizeStep"]
+        with mock.patch.object(lab10, "UPSTREAM_RULES", unmapped):
+            with self.assertRaisesRegex(ValueError, "ForcedFinalizeStep"):
+                lab10.check_m1("none")
 
     def test_fos_lkr_weak_memory_clean_and_relaxed_mutant(self) -> None:
         clean = lab10.check_weak_memory("release-acquire")

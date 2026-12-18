@@ -984,6 +984,29 @@ pub fn verify_candidate_slot(
     )
 }
 
+/// Verify a staged A/B slot's GPT geometry, signed envelope, ELF64, sidecar,
+/// bootfs, and rollback floor without requiring the immutable Witness genesis
+/// (which remains anchored to the initial installation in SLOT-A) to match it.
+pub fn verify_signed_slot_in_image(
+    image: &[u8],
+    slot_id: SlotId,
+    expected_arch: Arch,
+    expected_layout_identity: Option<[u8; 32]>,
+    trusted_pubkeys: &[[u8; 32]],
+    min_floor: u64,
+) -> Result<VerifiedCandidate, VerifyError> {
+    let gpt = validate_gpt_image(image).map_err(VerifyError::Layout)?;
+    verify_signed_slot(
+        image,
+        &gpt,
+        slot_id,
+        expected_arch,
+        expected_layout_identity,
+        trusted_pubkeys,
+        min_floor,
+    )
+}
+
 fn verify_slot_in_gpt(
     image: &[u8],
     gpt: &ValidatedGpt,

@@ -1,7 +1,7 @@
 //! Safe composition of the existing Nucleus runtimes at the BSP boundary.
 //! Neither Frame nor Nucleus needs a dependency on the other one's internals.
 
-use crate::cold::QemuSelection;
+use crate::cold::{BootMode, CommittedSlot, JournalUpdate, QemuSelection, SlotPlan, VerifiedSlotSummary};
 use crate::esp::{EspError, Fat16};
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -12,9 +12,12 @@ use fos_frame_api::mm::{
     FrameKind, FrameSource, FrameToken, KernelSlabHeap, MmError, SLAB_CLASSES, SlabHandle,
 };
 use fos_frame_api::trap::{
-    BAD_HANDLE_RESULT, HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_ID,
-    HANDLE_DUPLICATE_OFFSET, HANDLE_REPLACE_ID, HANDLE_REPLACE_OFFSET, MAILBOX_READ_MASK,
-    THREAD_EXIT_ID, THREAD_EXIT_OFFSET, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
+    ABI_QUERY_ID, ABI_QUERY_OFFSET, BAD_HANDLE_RESULT, CHANNEL_CREATE_ID, CHANNEL_CREATE_OFFSET,
+    CHANNEL_RECEIVE_ID, CHANNEL_RECEIVE_OFFSET, CHANNEL_SEND_ID, CHANNEL_SEND_OFFSET,
+    HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_ID, HANDLE_DUPLICATE_OFFSET,
+    HANDLE_REPLACE_ID, HANDLE_REPLACE_OFFSET, HANDLE_REVOKE_ID, HANDLE_REVOKE_OFFSET,
+    MAILBOX_READ_MASK, MAX_LOADED_IO, REGION_CLOSE_ID, REGION_CLOSE_OFFSET, REGION_OPEN_ID,
+    REGION_OPEN_OFFSET, THREAD_EXIT_ID, THREAD_EXIT_OFFSET, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
 };
 pub use fos_frame_api::trap::{
     LOADED_PAGES, LOADED_WINDOW, LoadedEntry, LoadedImage, LoadedPage, LoadedStep, LoadedStop,
@@ -24,13 +27,18 @@ pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
 use fos_frame_pci::{Arp, Console, Device, Disk, Nic, SECTOR};
 use fos_frame_sync::{AllocBudget, NoopYield};
 use fos_nucleus_object::{
-    HandleValue, ObjectError, RegionId, RegionPhase, Rights, TableId, TransferSpec,
+    CreateOptions, HandleValue, ObjectError, ObjectKind, RegionId, RegionPhase, Rights, TableId,
+    TransferSpec,
 };
 use fos_nucleus_region::block_ring::{
     self, BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus,
     GptPartitionSpec, IoPriority, SQE_FLAG_FUA, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
 };
 use fos_nucleus_region::bootfs::{BOOTFS_PAGE_SIZE, BootfsArchive, SealedBootfsObject};
+use fos_nucleus_region::channel::{
+    ChannelError, EndpointRef, IpcRuntime, ThreadConfig, ThreadId as ChanThreadId,
+};
+use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
 pub use fos_nucleus_region::elf_loader::TargetIsa;
 use fos_nucleus_region::elf_loader::{self, LoaderResourceLedger, PF_W, PF_X};
 use fos_nucleus_region::gateway::{
@@ -521,6 +529,83 @@ fn read_raw<B: BlockBackend<SECTOR>>(
     Ok(bytes)
 }
 
+/// Durably write one authenticated 512-byte `FOSJRNL1` sector into the
+/// alternating segment of `COLD-JOURNAL` using FUA + Flush + exact readback
+/// before any trial or rollback control transfer (`FOS-INV-26`).
+#[inline(never)]
+fn write_raw_journal_sector<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    journal_part: GptPartitionSpec,
+    update: &JournalUpdate,
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    if !update.segment_offset.is_multiple_of(SECTOR) {
+        return Err("raw_journal_write");
+    }
+    let lba = (update.segment_offset / SECTOR) as u64;
+    let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
+        .map_err(|_| "raw_journal_write")?;
+    let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+    let volume = blockd
+        .mint_or_replace_volume(
+            0,
+            journal_part.first_lba,
+            journal_part.block_count(),
+            rights,
+            Some(1),
+            budget,
+        )
+        .map_err(|_| "raw_journal_write")?;
+    let sqe = |op, flags, user_data| BlockSqe {
+        op,
+        flags,
+        priority: IoPriority::Normal,
+        volume_slot: volume.slot_index,
+        volume_gen: volume.volume_gen,
+        lba,
+        blocks: 1,
+        region_id: 0,
+        trace_id: 0,
+        user_data,
+    };
+    let write = blockd
+        .submit_write_block(
+            0,
+            sqe(BlockOp::Write, SQE_FLAG_FUA, 1),
+            update.sector,
+            true,
+            false,
+            budget,
+        )
+        .map_err(|_| "raw_journal_write")?;
+    let (Some(transfer), None) = write else {
+        return Err("raw_journal_write");
+    };
+    blockd
+        .submit_flush(0, sqe(BlockOp::Flush, 0, 2), budget)
+        .map_err(|_| "raw_journal_write")?;
+    blockd
+        .confirm_shard_persistence(transfer, budget)
+        .map_err(|_| "raw_journal_write")?;
+    let completed = blockd
+        .completions()
+        .iter()
+        .map(|c| (c.user_data, c.status, c.bytes_transferred));
+    if !completed.eq([(1, BlockStatus::Ok, SECTOR as u32), (2, BlockStatus::Ok, 0)]) {
+        return Err("raw_journal_write");
+    }
+    let mut back = [0u8; SECTOR];
+    let readback = blockd
+        .submit_read(0, sqe(BlockOp::Read, 0, 3), &mut back, budget)
+        .map_err(|_| "raw_journal_write")?;
+    if (readback.status, readback.bytes_transferred) != (BlockStatus::Ok, SECTOR as u32)
+        || back != update.sector
+    {
+        return Err("raw_journal_write");
+    }
+    Ok(())
+}
+
 /// The most pages `/sbin/init` may take from the sealed bootfs: the image
 /// builder's own bound (`MAX_INIT_BYTES`).
 pub const SEALED_INIT_PAGES: u32 = 4;
@@ -530,57 +615,25 @@ pub const SEALED_INIT_PAGES: u32 = 4;
 /// checked against the sealed root, the whole file and nothing past it.
 pub type SealedInit = Option<Vec<u8>>;
 
-fn check_raw_slot<B: BlockBackend<SECTOR>>(
-    backend: &mut B,
-    parts: &[GptPartitionSpec],
-    selection: &QemuSelection,
-    budget: &mut AllocBudget,
-) -> Result<SealedInit, &'static str> {
-    use crate::cold::Authority;
-    use fos_kernel_crypto::sha256::Sha256;
-    use fos_nucleus_region::bootfs::{MODE_EXEC, MODE_READ};
+fn map_cold_error(e: &'static str) -> &'static str {
+    match e {
+        "reason=journal_mac" => "raw_mac",
+        "reason=journal_selector" => "raw_selector",
+        "slot_signature" => "raw_signature",
+        "slot_digest" => "raw_digest",
+        _ => "raw_selection",
+    }
+}
 
-    let mut map = Sha256::new();
-    map.update(&backend.blocks().to_le_bytes());
-    for (index, p) in parts.iter().enumerate() {
-        if usize::from(p.slot_index) != index {
-            return Err("raw_map");
-        }
-        map.update(&p.type_guid);
-        map.update(&p.unique_guid);
-        map.update(&p.first_lba.to_le_bytes());
-        map.update(&p.last_lba.to_le_bytes());
-    }
-    if parts.len() != 10
-        || map.finalize() != selection.partition_map
-        || parts[2].block_count() != 256
-        || parts[4].block_count() != 32
-        || parts[9].type_guid != DATA_TYPE
-    {
-        return Err("raw_map");
-    }
-    let journal = read_raw(backend, parts[4], 17, budget)?;
-    let slot = read_raw(backend, parts[2], 256, budget)?;
-    let selected = selection
-        .verify_fresh(&journal, &slot)
-        .map_err(|e| match e {
-            "reason=journal_mac" => "raw_mac",
-            "reason=journal_selector" => "raw_selector",
-            "slot_signature" => "raw_signature",
-            "slot_digest" => "raw_digest",
-            _ => "raw_selection",
-        })?;
-    let sidecar = selected.sidecar;
-    if !sidecar.starts_with(b"FOSSIDE2\x02\0\0\0") {
-        return Err("raw_sidecar");
-    }
-    let root = sidecar
-        .get(184..216)
-        .and_then(|s| s.try_into().ok())
-        .ok_or("raw_sidecar")?;
-    let mut archive =
-        BootfsArchive::mount(selected.bootfs, Some(root), budget).map_err(|_| "raw_bootfs")?;
-    archive.verify_wx_audit().map_err(|_| "raw_permissions")?;
+#[inline(never)]
+fn read_os_release_from_bootfs(
+    archive: &mut BootfsArchive,
+    bootfs: &[u8],
+    capture: bool,
+    budget: &mut AllocBudget,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    use fos_nucleus_region::bootfs::MODE_READ;
+
     let file = archive
         .open_sealed("/etc/os-release", budget)
         .map_err(|_| "raw_file")?;
@@ -588,15 +641,32 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
         return Err("raw_file");
     }
     let page = archive
-        .fault_page_from_image(&file, 0, selected.bootfs, budget)
+        .fault_page_from_image(&file, 0, bootfs, budget)
         .map_err(|_| "raw_page")?;
     if !page.starts_with(b"NAME=FrankenOS\nID=frankenos\n") {
         return Err("raw_contents");
     }
-    // Without the dev root's grant nothing more is read from this bootfs.
-    if selection.authority() != Authority::Execute {
+    if !capture {
         return Ok(None);
     }
+    let len = usize::try_from(file.body_len)
+        .map_err(|_| "raw_file")?
+        .min(MAX_LOADED_IO);
+    let mut out = Vec::new();
+    budget.charge().map_err(|_| "raw_budget")?;
+    out.try_reserve_exact(len).map_err(|_| "raw_budget")?;
+    out.extend_from_slice(page.get(..len).ok_or("raw_file")?);
+    Ok(Some(out))
+}
+
+#[inline(never)]
+fn read_init_from_bootfs(
+    archive: &mut BootfsArchive,
+    bootfs: &[u8],
+    budget: &mut AllocBudget,
+) -> Result<Vec<u8>, &'static str> {
+    use fos_nucleus_region::bootfs::{MODE_EXEC, MODE_READ};
+
     let init = archive
         .open_sealed("/sbin/init", budget)
         .map_err(|_| "raw_init")?;
@@ -615,12 +685,258 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
         .map_err(|_| "raw_budget")?;
     for index in 0..init.page_count {
         let page = archive
-            .fault_page_from_image(&init, index, selected.bootfs, budget)
+            .fault_page_from_image(&init, index, bootfs, budget)
             .map_err(|_| "raw_init")?;
         bytes.extend_from_slice(&page);
     }
     bytes.truncate(len);
-    Ok(Some(bytes))
+    Ok(bytes)
+}
+
+#[inline(never)]
+fn verify_slot_bootfs_and_init(
+    selected: CommittedSlot<'_>,
+    authority: crate::cold::Authority,
+    budget: &mut AllocBudget,
+) -> Result<(SealedInit, Option<Vec<u8>>), &'static str> {
+    use crate::cold::Authority;
+
+    let sidecar = selected.sidecar;
+    if !sidecar.starts_with(b"FOSSIDE2\x02\0\0\0") {
+        return Err("raw_sidecar");
+    }
+    let root = sidecar
+        .get(184..216)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("raw_sidecar")?;
+    let mut archive =
+        BootfsArchive::mount(selected.bootfs, Some(root), budget).map_err(|_| "raw_bootfs")?;
+    archive.verify_wx_audit().map_err(|_| "raw_permissions")?;
+    let capture = authority == Authority::Execute;
+    let os_release = read_os_release_from_bootfs(&mut archive, selected.bootfs, capture, budget)?;
+    // Without the dev root's grant nothing more is read from this bootfs.
+    if !capture {
+        return Ok((None, None));
+    }
+    let init = read_init_from_bootfs(&mut archive, selected.bootfs, budget)?;
+    Ok((Some(init), os_release))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn read_and_verify_ab_slot<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    parts: &[GptPartitionSpec],
+    selection: &QemuSelection,
+    slot: u8,
+    is_candidate: bool,
+    expected_digest: &[u8; 32],
+    min_rollback: u64,
+    budget: &mut AllocBudget,
+) -> Result<(SealedInit, Option<Vec<u8>>), &'static str> {
+    let slot_bytes = read_raw(backend, slot_partition(parts, slot)?, 256, budget)?;
+    let selected = selection
+        .verify_ab_slot(&slot_bytes, slot, is_candidate, expected_digest, min_rollback)
+        .map_err(map_cold_error)?;
+    verify_slot_bootfs_and_init(selected, selection.authority(), budget)
+}
+
+fn slot_partition(parts: &[GptPartitionSpec], slot: u8) -> Result<GptPartitionSpec, &'static str> {
+    match slot {
+        1 => Ok(parts[2]),
+        2 => Ok(parts[3]),
+        _ => Err("raw_selection"),
+    }
+}
+
+#[inline(never)]
+fn check_raw_slot<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    parts: &[GptPartitionSpec],
+    selection: &QemuSelection,
+    permit_write: &mut impl FnMut(&B) -> Result<(), &'static str>,
+    budget: &mut AllocBudget,
+) -> Result<(VerifiedSlotSummary, SealedInit, Option<Vec<u8>>), &'static str> {
+    use fos_kernel_crypto::sha256::Sha256;
+
+    let mut map = Sha256::new();
+    map.update(&backend.blocks().to_le_bytes());
+    for (index, p) in parts.iter().enumerate() {
+        if usize::from(p.slot_index) != index {
+            return Err("raw_map");
+        }
+        map.update(&p.type_guid);
+        map.update(&p.unique_guid);
+        map.update(&p.first_lba.to_le_bytes());
+        map.update(&p.last_lba.to_le_bytes());
+    }
+    if parts.len() != 10
+        || map.finalize() != selection.partition_map
+        || parts[2].block_count() != 256
+        || parts[3].block_count() != 256
+        || parts[4].block_count() != 32
+        || parts[9].type_guid != DATA_TYPE
+    {
+        return Err("raw_map");
+    }
+    let journal = read_raw(backend, parts[4], 17, budget)?;
+    if !selection.is_ab() {
+        let slot = read_raw(backend, parts[2], 256, budget)?;
+        let selected = selection
+            .verify_fresh(&journal, &slot)
+            .map_err(map_cold_error)?;
+        let (init, os_release) =
+            verify_slot_bootfs_and_init(selected, selection.authority(), budget)?;
+        return Ok((
+            VerifiedSlotSummary {
+                slot: 1,
+                generation: 1,
+                mode: BootMode::Committed,
+                ab_mode: false,
+            },
+            init,
+            os_release,
+        ));
+    }
+
+    let plan = selection.plan_ab(&journal).map_err(map_cold_error)?;
+    drop(journal);
+    match plan {
+        SlotPlan::Committed {
+            slot,
+            generation,
+            anti_rollback_floor,
+            committed_digest,
+        } => {
+            let (init, os_release) = read_and_verify_ab_slot(
+                backend,
+                parts,
+                selection,
+                slot,
+                false,
+                &committed_digest,
+                anti_rollback_floor,
+                budget,
+            )?;
+            Ok((
+                VerifiedSlotSummary {
+                    slot,
+                    generation,
+                    mode: BootMode::Committed,
+                    ab_mode: true,
+                },
+                init,
+                os_release,
+            ))
+        }
+        SlotPlan::Trial {
+            candidate_slot,
+            candidate_digest,
+            candidate_rollback,
+            previous_slot,
+            previous_digest,
+            trial_id,
+            anti_rollback_floor,
+            remaining_after_debit,
+            debit_write,
+            rollback_write,
+        } => {
+            if !selection.has_candidate_envelope() {
+                return Err("raw_selection");
+            }
+            let min_rb = candidate_rollback.max(anti_rollback_floor);
+            match read_and_verify_ab_slot(
+                backend,
+                parts,
+                selection,
+                candidate_slot,
+                true,
+                &candidate_digest,
+                min_rb,
+                budget,
+            ) {
+                Ok((init, os_release)) => {
+                    permit_write(backend).map_err(|_| "raw_journal_write")?;
+                    write_raw_journal_sector(backend, parts[4], &debit_write, budget)?;
+                    return Ok((
+                        VerifiedSlotSummary {
+                            slot: candidate_slot,
+                            generation: debit_write.generation,
+                            mode: BootMode::Trial {
+                                trial_id,
+                                remaining_attempts: remaining_after_debit,
+                            },
+                            ab_mode: true,
+                        },
+                        init,
+                        os_release,
+                    ));
+                }
+                Err("raw_budget") => return Err("raw_budget"),
+                Err(_) => {}
+            }
+            // Candidate failed verification: its 128 KiB buffer is already dropped.
+            // Verify the committed fallback slot BEFORE persisting the rollback sector.
+            let (prev_init, prev_os_release) = read_and_verify_ab_slot(
+                backend,
+                parts,
+                selection,
+                previous_slot,
+                false,
+                &previous_digest,
+                anti_rollback_floor,
+                budget,
+            )?;
+            permit_write(backend).map_err(|_| "raw_journal_write")?;
+            write_raw_journal_sector(backend, parts[4], &rollback_write, budget)?;
+            Ok((
+                VerifiedSlotSummary {
+                    slot: previous_slot,
+                    generation: rollback_write.generation,
+                    mode: BootMode::RolledBack {
+                        excluded_trial_id: trial_id,
+                        reason: "candidate_invalid",
+                    },
+                    ab_mode: true,
+                },
+                prev_init,
+                prev_os_release,
+            ))
+        }
+        SlotPlan::ExhaustedRollback {
+            previous_slot,
+            previous_digest,
+            excluded_trial_id,
+            anti_rollback_floor,
+            rollback_write,
+        } => {
+            let (prev_init, prev_os_release) = read_and_verify_ab_slot(
+                backend,
+                parts,
+                selection,
+                previous_slot,
+                false,
+                &previous_digest,
+                anti_rollback_floor,
+                budget,
+            )?;
+            permit_write(backend).map_err(|_| "raw_journal_write")?;
+            write_raw_journal_sector(backend, parts[4], &rollback_write, budget)?;
+            Ok((
+                VerifiedSlotSummary {
+                    slot: previous_slot,
+                    generation: rollback_write.generation,
+                    mode: BootMode::RolledBack {
+                        excluded_trial_id,
+                        reason: "trial_exhausted",
+                    },
+                    ab_mode: true,
+                },
+                prev_init,
+                prev_os_release,
+            ))
+        }
+    }
 }
 
 /// Use the same verified partition table for all volumes. A later table
@@ -630,13 +946,55 @@ pub fn boot_volumes<B: BlockBackend<SECTOR>>(
     bootfs: Option<(&mut BootfsArchive, SealedBootfsObject)>,
     selection: Option<&QemuSelection>,
     budget: &mut AllocBudget,
-    permit_write: impl FnOnce(&B) -> Result<(), &'static str>,
+    permit_write: impl FnMut(&B) -> Result<(), &'static str>,
 ) -> Result<(BootVolume, DataWrite, SealedInit), &'static str> {
+    boot_volumes_with_slot(backend, bootfs, selection, budget, permit_write)
+        .map(|(v, d, i, _)| (v, d, i))
+}
+
+/// Verified boot volumes, optional DATA write, optional sealed init, and slot summary.
+pub type BootVolumesResult = (BootVolume, DataWrite, SealedInit, Option<VerifiedSlotSummary>);
+
+type BootVolumesFull = (
+    BootVolume,
+    DataWrite,
+    SealedInit,
+    Option<VerifiedSlotSummary>,
+    Option<Vec<u8>>,
+);
+
+/// Same as [`boot_volumes`], also returning the verified raw slot summary
+/// (including any A/B trial debit or automatic rollback transition).
+pub fn boot_volumes_with_slot<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    bootfs: Option<(&mut BootfsArchive, SealedBootfsObject)>,
+    selection: Option<&QemuSelection>,
+    budget: &mut AllocBudget,
+    permit_write: impl FnMut(&B) -> Result<(), &'static str>,
+) -> Result<BootVolumesResult, &'static str> {
+    boot_volumes_full(backend, bootfs, selection, budget, permit_write)
+        .map(|(v, d, i, s, _)| (v, d, i, s))
+}
+
+#[inline(never)]
+fn boot_volumes_full<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    bootfs: Option<(&mut BootfsArchive, SealedBootfsObject)>,
+    selection: Option<&QemuSelection>,
+    budget: &mut AllocBudget,
+    mut permit_write: impl FnMut(&B) -> Result<(), &'static str>,
+) -> Result<BootVolumesFull, &'static str> {
     let parts = block_ring::read_gpt(backend, budget).map_err(volume_error)?;
     let volume = read_esp(backend, parts.as_slice(), bootfs, budget)?;
     let mut init = None;
+    let mut slot_summary = None;
+    let mut slot_os_release = None;
     if let Some(selection) = selection {
-        init = check_raw_slot(backend, parts.as_slice(), selection, budget)?;
+        let (summary, sealed, os_release) =
+            check_raw_slot(backend, parts.as_slice(), selection, &mut permit_write, budget)?;
+        slot_summary = Some(summary);
+        init = sealed;
+        slot_os_release = os_release;
     } else {
         // A partial REL.01 table is not a selector-free Frame probe.
         let frame_probe = match parts.as_slice() {
@@ -658,7 +1016,7 @@ pub fn boot_volumes<B: BlockBackend<SECTOR>>(
         write_data_partition(backend, parts.as_slice(), &record, budget)
             .map(|d| d.map(|(first, blocks)| (first, blocks, record)))
     });
-    Ok((volume, data, init))
+    Ok((volume, data, init, slot_summary, slot_os_release))
 }
 
 /// Inputs retained across firmware exit, separate from the mutable disk.
@@ -683,12 +1041,34 @@ pub fn read_boot_disk(
     polls: u32,
     bootfs: Option<DiskHandoff<'_>>,
 ) -> Result<(u64, [u8; SECTOR], SealedInit), &'static str> {
+    read_boot_disk_with_slot(disk, polls, bootfs).map(|(c, s, i, _, _)| (c, s, i))
+}
+
+/// Boot disk capacity, sector 0, optional sealed init, optional verified slot summary,
+/// and optional active slot `/etc/os-release` bytes (captured under `Authority::Execute`).
+pub type DiskBootRead = (
+    u64,
+    [u8; SECTOR],
+    SealedInit,
+    Option<VerifiedSlotSummary>,
+    Option<Vec<u8>>,
+);
+
+/// Same as [`read_boot_disk`], also returning the verified A/B slot summary and
+/// verified `/etc/os-release` contents.
+pub fn read_boot_disk_with_slot(
+    disk: &mut dyn Disk,
+    polls: u32,
+    bootfs: Option<DiskHandoff<'_>>,
+) -> Result<DiskBootRead, &'static str> {
     let signed = bootfs.is_some();
     let Session {
         read,
         volume,
         data,
         init,
+        slot,
+        os_release,
     } = read_disk(disk, polls, bootfs);
     disk.record(
         read.as_ref()
@@ -713,7 +1093,7 @@ pub fn read_boot_disk(
         volume?;
         data?;
     }
-    read.map(|(capacity, sector)| (capacity, sector, init))
+    read.map(|(capacity, sector)| (capacity, sector, init, slot, os_release))
 }
 
 /// QEMU's user-mode network: the address it leases first, and its gateway.
@@ -1229,6 +1609,8 @@ struct Session {
     volume: Result<BootVolume, &'static str>,
     data: DataWrite,
     init: SealedInit,
+    slot: Option<VerifiedSlotSummary>,
+    os_release: Option<Vec<u8>>,
 }
 
 impl Session {
@@ -1238,6 +1620,8 @@ impl Session {
             volume: Err(reason),
             data: Err(reason),
             init: None,
+            slot: None,
+            os_release: None,
         }
     }
 }
@@ -1287,14 +1671,14 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
         ),
     };
     let mut poisoned = read == Err(ProbeError::FramesPoisoned);
-    let (volume, data, init) = if poisoned {
+    let (volume, data, init, slot, os_release) = if poisoned {
         let reason = probe_reason(ProbeError::FramesPoisoned);
-        (Err(reason), Err(reason), None)
+        (Err(reason), Err(reason), None, None, None)
     } else {
         match VirtioBlkBackend::open(layout, &port, &port, frames, polls) {
             Err(e) => {
                 poisoned = e == ProbeError::FramesPoisoned;
-                (Err(probe_reason(e)), Err(probe_reason(e)), None)
+                (Err(probe_reason(e)), Err(probe_reason(e)), None, None, None)
             }
             Ok(mut backend) => {
                 let budget = &mut AllocBudget::unlimited();
@@ -1309,8 +1693,8 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
                 };
                 let selection = bootfs.as_ref().and_then(|h| h.selection);
                 let result = match bootfs.map(|h| open_release(h.seal, h.pages, budget)) {
-                    None => boot_volumes(&mut backend, None, None, budget, permit_write),
-                    Some(Ok((mut archive, file))) => boot_volumes(
+                    None => boot_volumes_full(&mut backend, None, None, budget, permit_write),
+                    Some(Ok((mut archive, file))) => boot_volumes_full(
                         &mut backend,
                         Some((&mut archive, file)),
                         selection,
@@ -1321,8 +1705,10 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
                 };
                 poisoned = backend.poisoned();
                 match result {
-                    Ok((volume, data, init)) => (Ok(volume), data, init),
-                    Err(reason) => (Err(reason), Err(reason), None),
+                    Ok((volume, data, init, slot, os_release)) => {
+                        (Ok(volume), data, init, slot, os_release)
+                    }
+                    Err(reason) => (Err(reason), Err(reason), None, None, None),
                 }
             }
         }
@@ -1345,6 +1731,8 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
         volume,
         data,
         init,
+        slot,
+        os_release,
     }
 }
 
@@ -1393,13 +1781,20 @@ pub fn mount_handoff(
 }
 
 const _: () = {
+    assert!(NATIVE_CALL_TABLE[ABI_QUERY_ID as usize].stub_offset == ABI_QUERY_OFFSET);
     assert!(NATIVE_CALL_TABLE[HANDLE_CLOSE_ID as usize].stub_offset == HANDLE_CLOSE_OFFSET);
     assert!(NATIVE_CALL_TABLE[HANDLE_DUPLICATE_ID as usize].stub_offset == HANDLE_DUPLICATE_OFFSET);
     assert!(NATIVE_CALL_TABLE[HANDLE_REPLACE_ID as usize].stub_offset == HANDLE_REPLACE_OFFSET);
+    assert!(NATIVE_CALL_TABLE[HANDLE_REVOKE_ID as usize].stub_offset == HANDLE_REVOKE_OFFSET);
+    assert!(NATIVE_CALL_TABLE[REGION_OPEN_ID as usize].stub_offset == REGION_OPEN_OFFSET);
+    assert!(NATIVE_CALL_TABLE[REGION_CLOSE_ID as usize].stub_offset == REGION_CLOSE_OFFSET);
     assert!(MAILBOX_READ_MASK == Rights::READ.bits());
     assert!(BAD_HANDLE_RESULT == (1 << 32) | AbiErr::BadHandle as u64);
     assert!(NATIVE_CALL_TABLE[THREAD_YIELD_ID as usize].stub_offset == THREAD_YIELD_OFFSET);
     assert!(NATIVE_CALL_TABLE[THREAD_EXIT_ID as usize].stub_offset == THREAD_EXIT_OFFSET);
+    assert!(NATIVE_CALL_TABLE[CHANNEL_CREATE_ID as usize].stub_offset == CHANNEL_CREATE_OFFSET);
+    assert!(NATIVE_CALL_TABLE[CHANNEL_SEND_ID as usize].stub_offset == CHANNEL_SEND_OFFSET);
+    assert!(NATIVE_CALL_TABLE[CHANNEL_RECEIVE_ID as usize].stub_offset == CHANNEL_RECEIVE_OFFSET);
 };
 
 const GATEWAY: &str = "reason=user_gateway";
@@ -1914,6 +2309,10 @@ pub struct LoadedProgram<'a> {
     /// `supervise=restart` (`fos-lbmwn`): kill the first instance at its
     /// first yield, prove its authority dead, then start a fresh one.
     pub restart: bool,
+    /// Optional verified `/etc/os-release` bytes from the active `STO.02`
+    /// bootfs, served over the process's bootstrap `NUC.07` IPC channel
+    /// (`R8` on x86_64 / `X2` on aarch64) when `Some`.
+    pub service_os_release: Option<&'a [u8]>,
 }
 
 /// A defect the loader puts into its own copy of the loaded program's ELF
@@ -2001,18 +2400,41 @@ impl LoadedDefect {
 
 /// `argv[0]` of the loaded program. It has no environment.
 pub const LOADED_NAME: &str = "init";
-/// The calls the loaded program is funded for: two yields and its exit.
-pub const LOADED_CALL_COUNT: u64 = 3;
+/// The calls each loaded instance is funded for (enough for full ABI query,
+/// capability handle, nested region, and NUC.07 channel IPC exercises alongside
+/// yields and exit).
+pub const LOADED_CALL_COUNT: u64 = 48;
+/// Capability bitmap returned in `RDX`/`X1` by `abi_query(0)`.
+pub const LOADED_ABI_CAPS: u64 = (1 << ABI_QUERY_ID)
+    | (1 << HANDLE_CLOSE_ID)
+    | (1 << HANDLE_DUPLICATE_ID)
+    | (1 << HANDLE_REPLACE_ID)
+    | (1 << HANDLE_REVOKE_ID)
+    | (1 << REGION_OPEN_ID)
+    | (1 << REGION_CLOSE_ID)
+    | (1 << THREAD_EXIT_ID)
+    | (1 << THREAD_YIELD_ID)
+    | (1 << CHANNEL_CREATE_ID)
+    | (1 << CHANNEL_SEND_ID)
+    | (1 << CHANNEL_RECEIVE_ID);
 const LOADED_THREAD: u64 = 4;
 /// The thread of the instance its supervisor kills (`fos-lbmwn`).
 const KILLED_THREAD: u64 = 5;
-/// The handle entries each loaded instance is granted (`fos-lbmwn`).
-const LOADED_ENTRIES: u64 = 1;
+/// The handle table slots each loaded instance is granted.
+const LOADED_ENTRIES: u64 = 12;
+/// Memory units funded per loaded instance (entries + kernel objects + nested subregions).
+const LOADED_MEMORY: u64 = 32;
+/// Maximum nested child regions one loaded instance may carve via `region_open`.
+const MAX_LOADED_SUBREGIONS: usize = 4;
+/// Maximum `NUC.07` channel pairs one loaded instance may hold simultaneously.
+const MAX_LOADED_CHANNELS: usize = 4;
+/// Maximum in-flight transferred capability handles escrowed in channels.
+const MAX_LOADED_ESCROW: usize = 8;
 const LOADED_GRANT: Budget = Budget {
-    // One protected unit for teardown and one per entry.
-    cpu: LOADED_CALL_COUNT + 1 + LOADED_ENTRIES,
-    memory_guarantee: LOADED_ENTRIES,
-    memory_limit: LOADED_ENTRIES,
+    // One protected unit for teardown plus memory/object/subregion headroom.
+    cpu: LOADED_CALL_COUNT + 1 + LOADED_MEMORY,
+    memory_guarantee: LOADED_MEMORY,
+    memory_limit: LOADED_MEMORY,
     priority_ceiling: 4,
     ..Budget::cost(0)
 };
@@ -2114,6 +2536,8 @@ pub fn compose_loaded(
         gateway: window.gateway,
         entry: staged.entry_va,
         sp: initial.initial_sp,
+        initial_handle: 0,
+        service_handle: 0,
     };
     elf_loader::release_staged_elf(staged, &mut ledger);
     if ledger.live_images != 0 || ledger.live_staged_pages != 0 {
@@ -2128,9 +2552,11 @@ pub fn compose_loaded(
 /// What the loaded program did, for the accounting after its region closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LoadedRun {
-    calls: u64,
-    /// The calls of the instance the supervisor killed first, if any.
-    killed: Option<u64>,
+    spent: u64,
+    refund: u64,
+    subregions_closed: u64,
+    /// The `(spent, refund)` of the instance the supervisor killed first, if any.
+    killed: Option<(u64, u64)>,
 }
 
 /// Run the loaded program to `thread_exit`. Under `restart` (`fos-lbmwn`)
@@ -2147,6 +2573,7 @@ fn run_loaded(
         elf,
         isa,
         restart,
+        service_os_release,
     } = program;
     let killed = if restart {
         let composed = compose_loaded(elf, isa, window, budget)?;
@@ -2156,6 +2583,7 @@ fn run_loaded(
             composed,
             KILLED_THREAD,
             None,
+            service_os_release,
             budget,
         )?)
     } else {
@@ -2163,16 +2591,27 @@ fn run_loaded(
     };
     let composed = compose_loaded(elf, isa, window, budget)?;
     let dead = killed.map(|instance| instance.handles);
-    let calls = run_instance(sched, enter, composed, LOADED_THREAD, dead, budget)?.calls;
+    let ran = run_instance(
+        sched,
+        enter,
+        composed,
+        LOADED_THREAD,
+        dead,
+        service_os_release,
+        budget,
+    )?;
     Ok(LoadedRun {
-        calls,
-        killed: killed.map(|instance| instance.calls),
+        spent: ran.spent,
+        refund: ran.refund,
+        subregions_closed: ran.subregions_closed
+            + killed.map_or(0, |instance| instance.subregions_closed),
+        killed: killed.map(|instance| (instance.spent, instance.refund)),
     })
 }
 
 /// Carve a funded process region for one loaded instance and move it a
-/// read-only copy of a fresh root handle: the authority that must die with
-/// it. The root keeps the original, so the object outlives the instance.
+/// `READ | DUPLICATE` copy of a fresh root handle: the authority that must
+/// die with it. The root keeps the original, so the object outlives the instance.
 fn grant_loaded(
     sched: &mut Scheduler<'_>,
     budget: &mut AllocBudget,
@@ -2199,7 +2638,7 @@ fn grant_loaded(
     };
     let RegionReply::Handle(value) = sched
         .region_step(
-            RegionOp::Duplicate(held, Rights::READ.union(Rights::TRANSFER)),
+            RegionOp::Duplicate(held, MAILBOX_RIGHTS.union(Rights::TRANSFER)),
             budget,
         )
         .map_err(|_| REGION)?
@@ -2215,21 +2654,24 @@ fn grant_loaded(
                 handle: value,
                 dst_table: table,
                 dst_region: child,
-                mask: Some(Rights::READ),
+                mask: Some(MAILBOX_RIGHTS),
             },
             budget,
         )
         .map_err(|_| REGION)?;
+    if access.write_value(table, issued, 0) != Err(ObjectError::RightsDenied) {
+        return Err(REGION);
+    }
     let root = access.inspect();
     let live = root
         .objects
         .authorize(&root.core, table, issued, None, Rights::READ);
     if !live.is_ok_and(|(entry, object)| {
-        entry.owner == child && entry.rights == Rights::READ && object.home == ROOT_REGION
+        entry.owner == child && entry.rights == MAILBOX_RIGHTS && object.home == ROOT_REGION
     }) || root.objects.read_value(&root.core, table, issued) != Ok(LOADED_VALUE)
         || root.objects.read_value(&root.core, src_table, value) != Err(ObjectError::StaleHandle)
         || root.objects.read_value(&root.core, src_table, held) != Ok(LOADED_VALUE)
-        || root.objects.owned_entry_count(child) as u64 != LOADED_ENTRIES
+        || root.objects.owned_entry_count(child) != 1
     {
         return Err(REGION);
     }
@@ -2245,24 +2687,722 @@ fn grant_loaded(
 
 #[derive(Clone, Copy)]
 struct Instance {
-    calls: u64,
+    spent: u64,
+    refund: u64,
+    subregions_closed: u64,
     handles: UserHandles,
 }
 
+const fn abi_err_bits(err: AbiErr) -> u64 {
+    (1u64 << 32) | (err as u64)
+}
+
+const fn map_obj_err(err: ObjectError) -> AbiErr {
+    match err {
+        ObjectError::StaleHandle => AbiErr::BadHandle,
+        ObjectError::Revoked => AbiErr::Revoked,
+        ObjectError::RightsDenied | ObjectError::ExecuteDenied => AbiErr::AccessDenied,
+        ObjectError::WrongObjectKind => AbiErr::WrongType,
+        ObjectError::RegionClosing => AbiErr::RegionClosing,
+        ObjectError::Busy => AbiErr::Busy,
+        ObjectError::BudgetExhausted => AbiErr::BudgetExhausted,
+        ObjectError::SlotsExhausted => AbiErr::LimitExceeded,
+        ObjectError::OutOfMemory => AbiErr::NoMemory,
+        _ => AbiErr::BadState,
+    }
+}
+
+const fn map_region_err(err: RegionError) -> AbiErr {
+    match err {
+        RegionError::Exhausted => AbiErr::BudgetExhausted,
+        RegionError::Closing | RegionError::WrongPhase => AbiErr::RegionClosing,
+        RegionError::Busy => AbiErr::Busy,
+        RegionError::OutOfMemory => AbiErr::NoMemory,
+        _ => AbiErr::BadState,
+    }
+}
+
+const fn map_channel_err(err: ChannelError) -> AbiErr {
+    match err {
+        ChannelError::OutOfMemory => AbiErr::NoMemory,
+        ChannelError::QueueFull => AbiErr::RingFull,
+        ChannelError::PayloadTooLarge => AbiErr::BufferTooSmall,
+        ChannelError::PeerClosed => AbiErr::PeerClosed,
+        ChannelError::ServerPanicked => AbiErr::ServerLost,
+        ChannelError::LabelFlowDenied => AbiErr::FlowDenied,
+        ChannelError::InvalidEndpoint | ChannelError::StaleEndpoint => AbiErr::BadHandle,
+        _ => AbiErr::BadState,
+    }
+}
+
+/// Heap-boxed IPC + nested-region state for one live loaded process.
+/// Lazily allocated on first `region_open`, `channel_create`, or bootstrap
+/// service attachment so simple programs pay zero extra heap or stack cost.
+struct LoadedIpcState {
+    channels: IpcRuntime,
+    user_tid: ChanThreadId,
+    svc_tid: ChanThreadId,
+    endpoints: [Option<EndpointRef>; MAX_LOADED_CHANNELS * 2],
+    closed: [bool; MAX_LOADED_CHANNELS * 2],
+    service_user_ep: Option<EndpointRef>,
+    service_kernel_ep: Option<EndpointRef>,
+    escrow_table: Option<TableId>,
+    /// `(dst_ep_idx, msg_seq, escrowed_handle, attenuated_rights)`
+    escrow_entries: [Option<(usize, u64, HandleValue, Rights)>; MAX_LOADED_ESCROW],
+    subregions: [Option<RegionId>; MAX_LOADED_SUBREGIONS],
+    subregions_closed: u64,
+}
+
+#[inline(never)]
+fn ensure_loaded_ipc<'a>(
+    slot: &'a mut Vec<LoadedIpcState>,
+    child: RegionId,
+    budget: &mut AllocBudget,
+) -> Result<&'a mut LoadedIpcState, AbiErr> {
+    if slot.is_empty() {
+        let mut channels = IpcRuntime::new(1);
+        let mk_cfg = |home_region| ThreadConfig {
+            principal: PrincipalRef::default(),
+            home_region,
+            cpu_id: 0,
+            affinity_mask: 1,
+            security_tag: 1,
+            smt_sibling_tag: None,
+            team_id: 0,
+            lease_epoch: 1,
+            priority: 4,
+            budget_cost: 0,
+            budget_cpu: LOADED_CALL_COUNT,
+            label: LabelSet::new(0, 0, 0, 1),
+            dispatcher: None,
+        };
+        let user_tid = channels
+            .spawn_thread(mk_cfg(child), budget)
+            .map_err(map_channel_err)?;
+        let svc_tid = channels
+            .spawn_thread(mk_cfg(ROOT_REGION), budget)
+            .map_err(map_channel_err)?;
+        budget.charge().map_err(|_| AbiErr::NoMemory)?;
+        slot.try_reserve_exact(1).map_err(|_| AbiErr::NoMemory)?;
+        slot.push(LoadedIpcState {
+            channels,
+            user_tid,
+            svc_tid,
+            endpoints: [None; MAX_LOADED_CHANNELS * 2],
+            closed: [false; MAX_LOADED_CHANNELS * 2],
+            service_user_ep: None,
+            service_kernel_ep: None,
+            escrow_table: None,
+            escrow_entries: [None; MAX_LOADED_ESCROW],
+            subregions: [None; MAX_LOADED_SUBREGIONS],
+            subregions_closed: 0,
+        });
+    }
+    slot.first_mut().ok_or(AbiErr::NoMemory)
+}
+
+#[inline(never)]
+fn attach_service_channel(
+    sched: &mut Scheduler<'_>,
+    handles: UserHandles,
+    ipc_box: &mut Vec<LoadedIpcState>,
+    budget: &mut AllocBudget,
+) -> Result<u64, &'static str> {
+    const REGION: &str = "reason=loaded_region";
+    let ipc = ensure_loaded_ipc(ipc_box, handles.child, budget).map_err(|_| REGION)?;
+    let (user_ep, kernel_ep) = ipc
+        .channels
+        .create_channel(ipc.user_tid, ipc.svc_tid, 4, MAX_LOADED_IO, 1, budget)
+        .map_err(|_| REGION)?;
+    let mut opts = CreateOptions::value_cell(0);
+    opts.kind = ObjectKind::ChannelEndpoint;
+    opts.initial_rights = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::DUPLICATE);
+    let mut access = sched.process_access().map_err(|_| REGION)?;
+    let hv = access
+        .create_object(handles.table, handles.child, opts, None, budget)
+        .map_err(|_| REGION)?;
+    ipc.endpoints[0] = Some(user_ep);
+    ipc.endpoints[1] = Some(kernel_ep);
+    ipc.closed[0] = false;
+    ipc.closed[1] = false;
+    ipc.service_user_ep = Some(user_ep);
+    ipc.service_kernel_ep = Some(kernel_ep);
+    encode_handle(hv).map_err(|_| REGION)
+}
+
+#[inline(never)]
+fn close_region_steps(
+    sched: &mut Scheduler<'_>,
+    region: RegionId,
+    budget: &mut AllocBudget,
+) -> Result<(), AbiErr> {
+    for op in [
+        RegionOp::Cancel(region),
+        RegionOp::Drain(region),
+        RegionOp::Finalize(region),
+        RegionOp::Close(region),
+    ] {
+        if sched.region_step(op, budget) != Ok(RegionReply::Done) {
+            return Err(AbiErr::BadState);
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn loaded_region_open(
+    sched: &mut Scheduler<'_>,
+    handles: UserHandles,
+    ipc_box: &mut Vec<LoadedIpcState>,
+    cpu_req: u64,
+    mem_req: u64,
+    budget: &mut AllocBudget,
+) -> (u64, u64) {
+    if cpu_req < 2 {
+        return (0, abi_err_bits(AbiErr::InvalidArgument));
+    }
+    let ipc = match ensure_loaded_ipc(ipc_box, handles.child, budget) {
+        Ok(ipc) => ipc,
+        Err(e) => return (0, abi_err_bits(e)),
+    };
+    let Some(slot_idx) = ipc.subregions.iter().position(Option::is_none) else {
+        return (0, abi_err_bits(AbiErr::LimitExceeded));
+    };
+    let sub_grant = Budget {
+        cpu: cpu_req,
+        memory_guarantee: mem_req,
+        memory_limit: mem_req,
+        priority_ceiling: LOADED_GRANT.priority_ceiling,
+        ..Budget::cost(0)
+    };
+    let sub_id = {
+        let Ok(mut access) = sched.process_access() else {
+            return (0, abi_err_bits(AbiErr::BadState));
+        };
+        match access.carve_subregion(handles.child, sub_grant, budget) {
+            Ok(id) => id,
+            Err(e) => return (0, abi_err_bits(map_region_err(e))),
+        }
+    };
+    let mut opts = CreateOptions::value_cell(sub_id as u64);
+    opts.kind = ObjectKind::Region;
+    opts.initial_rights = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::DUPLICATE)
+        .union(Rights::REVOKE);
+    let created = {
+        let Ok(mut access) = sched.process_access() else {
+            return (0, abi_err_bits(AbiErr::BadState));
+        };
+        access.create_object(handles.table, handles.child, opts, Some(sub_id), budget)
+    };
+    match created {
+        Ok(hv) => match encode_handle(hv) {
+            Ok(bits) => {
+                ipc.subregions[slot_idx] = Some(sub_id);
+                (bits, 0)
+            }
+            Err(e) => {
+                if let Ok(mut access) = sched.process_access() {
+                    let _ = access.release_handle(handles.table, hv, budget);
+                }
+                if close_region_steps(sched, sub_id, budget).is_ok() {
+                    ipc.subregions_closed += 1;
+                }
+                (0, abi_err_bits(e))
+            }
+        },
+        Err(e) => {
+            if close_region_steps(sched, sub_id, budget).is_ok() {
+                ipc.subregions_closed += 1;
+            }
+            (0, abi_err_bits(map_obj_err(e)))
+        }
+    }
+}
+
+#[inline(never)]
+fn loaded_region_close(
+    sched: &mut Scheduler<'_>,
+    handles: UserHandles,
+    ipc_box: &mut [LoadedIpcState],
+    bits: u64,
+    budget: &mut AllocBudget,
+) -> (u64, u64) {
+    let Ok(hv) = decode_handle(bits) else {
+        return (0, abi_err_bits(AbiErr::BadHandle));
+    };
+    let Some(ipc) = ipc_box.first_mut() else {
+        return (0, abi_err_bits(AbiErr::WrongType));
+    };
+    let (sub_id, slot_idx, refund) = {
+        let Ok(root) = sched.regions() else {
+            return (0, abi_err_bits(AbiErr::BadState));
+        };
+        let (_, obj) = match root.objects.authorize(
+            &root.core,
+            handles.table,
+            hv,
+            Some(ObjectKind::Region),
+            Rights::WRITE,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => return (0, abi_err_bits(map_obj_err(e))),
+        };
+        let Some(sub_id) = obj.region_target else {
+            return (0, abi_err_bits(AbiErr::WrongType));
+        };
+        let Some(slot_idx) = ipc.subregions.iter().position(|&r| r == Some(sub_id)) else {
+            return (0, abi_err_bits(AbiErr::AccessDenied));
+        };
+        let Ok(acc) = root.core.account(sub_id) else {
+            return (0, abi_err_bits(AbiErr::BadState));
+        };
+        (sub_id, slot_idx, acc.cpu_free)
+    };
+    if let Err(e) = close_region_steps(sched, sub_id, budget) {
+        return (0, abi_err_bits(e));
+    }
+    ipc.subregions[slot_idx] = None;
+    ipc.subregions_closed += 1;
+    if let Ok(mut access) = sched.process_access() {
+        let _ = access.release_handle(handles.table, hv, budget);
+    }
+    (refund, 0)
+}
+
+#[inline(never)]
+fn loaded_handle_revoke(
+    sched: &mut Scheduler<'_>,
+    handles: UserHandles,
+    ipc_box: &mut [LoadedIpcState],
+    bits: u64,
+    budget: &mut AllocBudget,
+) -> (u64, u64) {
+    let Ok(hv) = decode_handle(bits) else {
+        let c = abi_err_bits(AbiErr::BadHandle);
+        return (c, c);
+    };
+    let ep_idx = sched.regions().ok().and_then(|root| {
+        let (_, obj) = root
+            .objects
+            .authorize(&root.core, handles.table, hv, None, Rights::REVOKE)
+            .ok()?;
+        (obj.kind == ObjectKind::ChannelEndpoint).then_some(obj.value as usize)
+    });
+    let Ok(mut access) = sched.process_access() else {
+        let c = abi_err_bits(AbiErr::BadState);
+        return (c, c);
+    };
+    match access.revoke_whole_object(handles.table, hv, 16, budget) {
+        Ok(_) => {
+            if let (Some(idx), Some(ipc)) = (ep_idx, ipc_box.first_mut())
+                && let Some(ep) = ipc.endpoints.get(idx).copied().flatten()
+            {
+                let _ = ipc.channels.close_endpoint(ep, false);
+                ipc.closed[idx] = true;
+            }
+            (0, 0)
+        }
+        Err(e) => {
+            let c = abi_err_bits(map_obj_err(e));
+            (c, c)
+        }
+    }
+}
+
+#[inline(never)]
+fn loaded_channel_create(
+    sched: &mut Scheduler<'_>,
+    handles: UserHandles,
+    ipc_box: &mut Vec<LoadedIpcState>,
+    max_msgs_arg: u64,
+    budget: &mut AllocBudget,
+) -> (u64, u64) {
+    let max_msgs = if max_msgs_arg == 0 {
+        4
+    } else {
+        usize::try_from(max_msgs_arg).unwrap_or(8).clamp(1, 8)
+    };
+    let ipc = match ensure_loaded_ipc(ipc_box, handles.child, budget) {
+        Ok(ipc) => ipc,
+        Err(e) => return (0, abi_err_bits(e)),
+    };
+    let Some(pair) = (0..MAX_LOADED_CHANNELS)
+        .find(|&p| ipc.endpoints[p * 2].is_none() && ipc.endpoints[p * 2 + 1].is_none())
+    else {
+        return (0, abi_err_bits(AbiErr::LimitExceeded));
+    };
+    let (idx_a, idx_b) = (pair * 2, pair * 2 + 1);
+    let (ep_a, ep_b) = match ipc.channels.create_channel(
+        ipc.user_tid,
+        ipc.user_tid,
+        max_msgs,
+        MAX_LOADED_IO,
+        1,
+        budget,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => return (0, abi_err_bits(map_channel_err(e))),
+    };
+    let rights = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::DUPLICATE)
+        .union(Rights::TRANSFER)
+        .union(Rights::REVOKE);
+    let mk_opts = |idx: usize| {
+        let mut opts = CreateOptions::value_cell(idx as u64);
+        opts.kind = ObjectKind::ChannelEndpoint;
+        opts.initial_rights = rights;
+        opts
+    };
+    let Ok(mut access) = sched.process_access() else {
+        let _ = ipc.channels.close_endpoint(ep_a, false);
+        let _ = ipc.channels.close_endpoint(ep_b, false);
+        return (0, abi_err_bits(AbiErr::BadState));
+    };
+    let hv_a = match access.create_object(handles.table, handles.child, mk_opts(idx_a), None, budget)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = ipc.channels.close_endpoint(ep_a, false);
+            let _ = ipc.channels.close_endpoint(ep_b, false);
+            return (0, abi_err_bits(map_obj_err(e)));
+        }
+    };
+    let hv_b = match access.create_object(handles.table, handles.child, mk_opts(idx_b), None, budget)
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = access.release_handle(handles.table, hv_a, budget);
+            let _ = ipc.channels.close_endpoint(ep_a, false);
+            let _ = ipc.channels.close_endpoint(ep_b, false);
+            return (0, abi_err_bits(map_obj_err(e)));
+        }
+    };
+    let (Ok(bits_a), Ok(bits_b)) = (encode_handle(hv_a), encode_handle(hv_b)) else {
+        let _ = access.release_handle(handles.table, hv_a, budget);
+        let _ = access.release_handle(handles.table, hv_b, budget);
+        let _ = ipc.channels.close_endpoint(ep_a, false);
+        let _ = ipc.channels.close_endpoint(ep_b, false);
+        return (0, abi_err_bits(AbiErr::LimitExceeded));
+    };
+    ipc.endpoints[idx_a] = Some(ep_a);
+    ipc.endpoints[idx_b] = Some(ep_b);
+    ipc.closed[idx_a] = false;
+    ipc.closed[idx_b] = false;
+    (bits_a, bits_b)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn loaded_channel_send(
+    sched: &mut Scheduler<'_>,
+    enter: &mut LoadedEntry<'_>,
+    handles: UserHandles,
+    ipc_box: &mut [LoadedIpcState],
+    service_os_release: Option<&[u8]>,
+    ep_bits: u64,
+    xfer_bits: u64,
+    buf_va: u64,
+    buf_len: u64,
+    xfer_rights_bits: u64,
+    budget: &mut AllocBudget,
+) -> Result<(u64, u64), &'static str> {
+    let Ok(ep_hv) = decode_handle(ep_bits) else {
+        return Ok((0, abi_err_bits(AbiErr::BadHandle)));
+    };
+    let ep_idx = {
+        let Ok(root) = sched.regions() else {
+            return Ok((0, abi_err_bits(AbiErr::BadState)));
+        };
+        match root.objects.authorize(
+            &root.core,
+            handles.table,
+            ep_hv,
+            Some(ObjectKind::ChannelEndpoint),
+            Rights::WRITE,
+        ) {
+            Ok((_, obj)) => obj.value as usize,
+            Err(e) => return Ok((0, abi_err_bits(map_obj_err(e)))),
+        }
+    };
+    let Some(ipc) = ipc_box.first_mut() else {
+        return Ok((0, abi_err_bits(AbiErr::BadHandle)));
+    };
+    let Some(ep_ref) = ipc.endpoints.get(ep_idx).copied().flatten() else {
+        return Ok((0, abi_err_bits(AbiErr::BadHandle)));
+    };
+    let Ok(len) = usize::try_from(buf_len) else {
+        return Ok((0, abi_err_bits(AbiErr::BufferTooSmall)));
+    };
+    if len > MAX_LOADED_IO {
+        return Ok((0, abi_err_bits(AbiErr::BufferTooSmall)));
+    }
+    let mut buf = [0u8; MAX_LOADED_IO];
+    if len > 0 {
+        match enter(LoadedStep::ReadUser {
+            va: buf_va,
+            dst: &mut buf[..len],
+        })? {
+            LoadedStop::MemoryOk(n) if n == len => {}
+            LoadedStop::MemoryDenied => return Ok((0, abi_err_bits(AbiErr::BadAddress))),
+            _ => return Err("reason=loaded_memory"),
+        }
+    }
+    let permit = match ipc.channels.reserve_send_permit(ep_ref, budget) {
+        Ok(p) => p,
+        Err(e) => return Ok((0, abi_err_bits(map_channel_err(e)))),
+    };
+    let mut escrowed: Option<(usize, HandleValue, Rights)> = None;
+    if xfer_bits != 0 {
+        let Ok(xfer_hv) = decode_handle(xfer_bits) else {
+            let _ = ipc.channels.abort_send_permit(permit);
+            return Ok((0, abi_err_bits(AbiErr::BadHandle)));
+        };
+        let Some(esc_slot) = ipc.escrow_entries.iter().position(Option::is_none) else {
+            let _ = ipc.channels.abort_send_permit(permit);
+            return Ok((0, abi_err_bits(AbiErr::LimitExceeded)));
+        };
+        let attenuated = {
+            let Ok(root) = sched.regions() else {
+                let _ = ipc.channels.abort_send_permit(permit);
+                return Ok((0, abi_err_bits(AbiErr::BadState)));
+            };
+            match root
+                .objects
+                .authorize(&root.core, handles.table, xfer_hv, None, Rights::TRANSFER)
+            {
+                Ok((entry, _)) => entry.rights.intersect(Rights::from_bits(xfer_rights_bits)),
+                Err(e) => {
+                    let _ = ipc.channels.abort_send_permit(permit);
+                    return Ok((0, abi_err_bits(map_obj_err(e))));
+                }
+            }
+        };
+        let Ok(mut access) = sched.process_access() else {
+            let _ = ipc.channels.abort_send_permit(permit);
+            return Ok((0, abi_err_bits(AbiErr::BadState)));
+        };
+        let escrow_table = match ipc.escrow_table {
+            Some(t) => t,
+            None => match access.create_escrow_table(handles.child, MAX_LOADED_ESCROW, budget) {
+                Ok(t) => {
+                    ipc.escrow_table = Some(t);
+                    t
+                }
+                Err(e) => {
+                    let _ = ipc.channels.abort_send_permit(permit);
+                    return Ok((0, abi_err_bits(map_obj_err(e))));
+                }
+            },
+        };
+        match access.transfer(
+            TransferSpec {
+                src_table: handles.table,
+                handle: xfer_hv,
+                dst_table: escrow_table,
+                dst_region: handles.child,
+                mask: Some(attenuated.union(Rights::TRANSFER)),
+            },
+            budget,
+        ) {
+            Ok(esc_hv) => escrowed = Some((esc_slot, esc_hv, attenuated)),
+            Err(e) => {
+                let _ = ipc.channels.abort_send_permit(permit);
+                return Ok((0, abi_err_bits(map_obj_err(e))));
+            }
+        }
+    }
+    let seq = match ipc
+        .channels
+        .channel_send_one_way(Some(permit), ep_ref, &buf[..len], &[], budget)
+    {
+        Ok(seq) => seq,
+        Err(e) => {
+            let _ = ipc.channels.abort_send_permit(permit);
+            if let (Some((_, esc_hv, _)), Some(esc_table)) = (escrowed, ipc.escrow_table)
+                && let Ok(mut access) = sched.process_access()
+            {
+                let _ = access.release_handle(esc_table, esc_hv, budget);
+            }
+            return Ok((0, abi_err_bits(map_channel_err(e))));
+        }
+    };
+    if let Some((esc_slot, esc_hv, attenuated)) = escrowed {
+        ipc.escrow_entries[esc_slot] = Some((ep_idx ^ 1, seq, esc_hv, attenuated));
+    }
+    // Bootstrap STO.02 bootfs service responder: replies synchronously over the
+    // kernel peer endpoint when the loaded process sends on `service_handle`.
+    if ipc.service_user_ep == Some(ep_ref)
+        && let (Some(svc_ep), Some(os_release)) = (ipc.service_kernel_ep, service_os_release)
+        && let Ok(Some(req)) = ipc.channels.channel_receive(svc_ep, budget)
+    {
+        let reply: &[u8] = if req.payload.as_slice() == b"GET:/etc/os-release" {
+            os_release
+        } else {
+            b"ERR:ENOENT"
+        };
+        let _ = ipc
+            .channels
+            .channel_send_one_way(None, svc_ep, reply, &[], budget);
+    }
+    Ok((len as u64, 0))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn loaded_channel_receive(
+    sched: &mut Scheduler<'_>,
+    enter: &mut LoadedEntry<'_>,
+    handles: UserHandles,
+    ipc_box: &mut [LoadedIpcState],
+    ep_bits: u64,
+    buf_va: u64,
+    max_len: u64,
+    budget: &mut AllocBudget,
+) -> Result<(u64, u64), &'static str> {
+    let Ok(ep_hv) = decode_handle(ep_bits) else {
+        return Ok((abi_err_bits(AbiErr::BadHandle), 0));
+    };
+    let ep_idx = {
+        let Ok(root) = sched.regions() else {
+            return Ok((abi_err_bits(AbiErr::BadState), 0));
+        };
+        match root.objects.authorize(
+            &root.core,
+            handles.table,
+            ep_hv,
+            Some(ObjectKind::ChannelEndpoint),
+            Rights::READ,
+        ) {
+            Ok((_, obj)) => obj.value as usize,
+            Err(e) => return Ok((abi_err_bits(map_obj_err(e)), 0)),
+        }
+    };
+    let Some(ipc) = ipc_box.first_mut() else {
+        return Ok((abi_err_bits(AbiErr::BadHandle), 0));
+    };
+    let Some(ep_ref) = ipc.endpoints.get(ep_idx).copied().flatten() else {
+        return Ok((abi_err_bits(AbiErr::BadHandle), 0));
+    };
+    let msg = match ipc.channels.channel_receive(ep_ref, budget) {
+        Ok(Some(msg)) => msg,
+        Ok(None) => {
+            let err = if ipc.closed.get(ep_idx ^ 1).copied().unwrap_or(false) {
+                AbiErr::PeerClosed
+            } else {
+                AbiErr::WouldBlock
+            };
+            return Ok((abi_err_bits(err), 0));
+        }
+        Err(e) => return Ok((abi_err_bits(map_channel_err(e)), 0)),
+    };
+    let payload = msg.payload.as_slice();
+    let take_escrow = |ipc: &mut LoadedIpcState| -> Option<(HandleValue, Rights)> {
+        let pos = ipc
+            .escrow_entries
+            .iter()
+            .position(|e| matches!(e, Some((idx, seq, _, _)) if *idx == ep_idx && *seq == msg.meta.seq))?;
+        let (_, _, hv, rights) = ipc.escrow_entries[pos].take()?;
+        Some((hv, rights))
+    };
+    if (payload.len() as u64) > max_len {
+        if let (Some((esc_hv, _)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table)
+            && let Ok(mut access) = sched.process_access()
+        {
+            let _ = access.release_handle(esc_table, esc_hv, budget);
+        }
+        return Ok((abi_err_bits(AbiErr::BufferTooSmall), 0));
+    }
+    if !payload.is_empty() {
+        match enter(LoadedStep::WriteUser {
+            va: buf_va,
+            src: payload,
+        })? {
+            LoadedStop::MemoryOk(n) if n == payload.len() => {}
+            LoadedStop::MemoryDenied => {
+                if let (Some((esc_hv, _)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table)
+                    && let Ok(mut access) = sched.process_access()
+                {
+                    let _ = access.release_handle(esc_table, esc_hv, budget);
+                }
+                return Ok((abi_err_bits(AbiErr::BadAddress), 0));
+            }
+            _ => return Err("reason=loaded_memory"),
+        }
+    }
+    let mut recv_handle = 0u64;
+    if let (Some((esc_hv, attenuated)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table) {
+        let Ok(mut access) = sched.process_access() else {
+            return Ok((abi_err_bits(AbiErr::BadState), 0));
+        };
+        match access.transfer(
+            TransferSpec {
+                src_table: esc_table,
+                handle: esc_hv,
+                dst_table: handles.table,
+                dst_region: handles.child,
+                mask: Some(attenuated),
+            },
+            budget,
+        ) {
+            Ok(hv) => match encode_handle(hv) {
+                Ok(bits) => recv_handle = bits,
+                Err(e) => {
+                    let _ = access.release_handle(handles.table, hv, budget);
+                    return Ok((abi_err_bits(e), 0));
+                }
+            },
+            Err(e) => {
+                let _ = access.release_handle(esc_table, esc_hv, budget);
+                return Ok((abi_err_bits(map_obj_err(e)), 0));
+            }
+        }
+    }
+    Ok((payload.len() as u64, recv_handle))
+}
+
+#[inline(never)]
+fn teardown_loaded_ipc(
+    sched: &mut Scheduler<'_>,
+    ipc_box: &mut Vec<LoadedIpcState>,
+    budget: &mut AllocBudget,
+) -> Result<u64, &'static str> {
+    let Some(mut ipc) = ipc_box.pop() else {
+        return Ok(0);
+    };
+    for sub in ipc.subregions.iter_mut().rev() {
+        if let Some(sub_id) = sub.take() {
+            close_region_steps(sched, sub_id, budget).map_err(|_| "reason=loaded_region")?;
+            ipc.subregions_closed += 1;
+        }
+    }
+    for ep in ipc.endpoints.iter().flatten() {
+        let _ = ipc.channels.close_endpoint(*ep, false);
+    }
+    Ok(ipc.subregions_closed)
+}
+
 /// Run one composed instance in its own process region, from its entry to
-/// `thread_exit`, then unmap it and close the region. Each call is charged
-/// before it takes effect; any other stop, or a nonzero exit status, retires
-/// the program and fails. With no `dead` instance before it, this one is
-/// killed at its first yield: it never runs again, and its handle must be
-/// dead once its region closes. A restart first checks that the killed
-/// instance's handle stays dead beside its own live one.
+/// `thread_exit`, then unmap it and close the region. Each call is checked
+/// through the `NUC.17` `GatewayDispatcher` and charged before taking effect;
+/// ABI query, handle capability, nested region, and `NUC.07` channel calls
+/// execute against the instance's own process table and return `(value, status)`
+/// in `(RAX, RDX)` / `(X0, X1)`. Any other stop, or a nonzero exit status,
+/// retires the program and fails. With no `dead` instance before it, this one
+/// is killed at its first yield: it never runs again, and its handles must be
+/// dead once its region closes.
 #[inline(never)]
 fn run_instance(
     sched: &mut Scheduler<'_>,
     enter: &mut LoadedEntry<'_>,
-    (image, bytes): (LoadedImage, Vec<u8>),
+    (mut image, bytes): (LoadedImage, Vec<u8>),
     thread: u64,
     dead: Option<UserHandles>,
+    service_os_release: Option<&[u8]>,
     budget: &mut AllocBudget,
 ) -> Result<Instance, &'static str> {
     const REGION: &str = "reason=loaded_region";
@@ -2271,6 +3411,11 @@ fn run_instance(
     let kill = thread == KILLED_THREAD;
     let (handles, held) = grant_loaded(sched, budget)?;
     let child = handles.child;
+    image.initial_handle = encode_handle(handles.issued).map_err(|_| REGION)?;
+    let mut ipc_box: Vec<LoadedIpcState> = Vec::new();
+    if service_os_release.is_some() {
+        image.service_handle = attach_service_channel(sched, handles, &mut ipc_box, budget)?;
+    }
     if let Some(old) = dead {
         let root = sched.regions().map_err(|_| REGION)?;
         if old.table == handles.table
@@ -2330,8 +3475,9 @@ fn run_instance(
     }
     let mut stop = enter(LoadedStep::Start(image, bytes.as_slice()))?;
     drop(bytes);
-    let mut bound = None;
-    let mut calls = 0;
+    let mut dispatcher = GatewayDispatcher::new();
+    let mut space: Option<ProcessSpace> = None;
+    let mut calls = 0u64;
     // `Ok(true)`: the supervisor killed it at a yield.
     let outcome = loop {
         let LoadedStop::Call {
@@ -2339,34 +3485,279 @@ fn run_instance(
             id,
             instruction,
             argument,
+            mask,
+            args,
         } = stop
         else {
             break Err("reason=loaded_refused");
         };
-        if *bound.get_or_insert(root) != root || instruction != image.gateway + 16 * u64::from(id) {
+        if instruction != image.gateway + 16 * u64::from(id) {
             break Err("reason=loaded_gateway");
         }
-        if sched
-            .region_step(RegionOp::SpendCpu(child, 1), budget)
-            .is_err()
+        let bound_space = match space.as_mut() {
+            Some(s) => {
+                if s.as_id != root {
+                    break Err("reason=loaded_gateway");
+                }
+                s
+            }
+            None => {
+                if root == 0 || !root.is_multiple_of(4096) || root == image.gateway {
+                    break Err("reason=loaded_gateway");
+                }
+                let Ok(created) = ProcessSpace::new(
+                    root,
+                    Personality::Native,
+                    Some(GatewayMapping {
+                        base_va: image.gateway,
+                        mapping_id: image.gateway,
+                        sealed: true,
+                        pinned: true,
+                    }),
+                ) else {
+                    break Err("reason=loaded_gateway");
+                };
+                space.insert(created)
+            }
+        };
+        let expected_name = match id {
+            ABI_QUERY_ID => "abi_query",
+            HANDLE_CLOSE_ID => "handle_close",
+            HANDLE_DUPLICATE_ID => "handle_duplicate",
+            HANDLE_REPLACE_ID => "handle_replace",
+            HANDLE_REVOKE_ID => "handle_revoke",
+            REGION_OPEN_ID => "region_open",
+            REGION_CLOSE_ID => "region_close",
+            THREAD_EXIT_ID => "thread_exit",
+            THREAD_YIELD_ID => "thread_yield",
+            CHANNEL_CREATE_ID => "channel_create",
+            CHANNEL_SEND_ID => "channel_send",
+            CHANNEL_RECEIVE_ID => "channel_receive",
+            _ => break Err("reason=loaded_call"),
+        };
+        if calls >= LOADED_CALL_COUNT
+            || sched
+                .region_step(RegionOp::SpendCpu(child, 1), budget)
+                .is_err()
         {
             break Err("reason=loaded_accounting");
         }
         calls += 1;
+        let request = TrapRequest {
+            trap_pc: instruction,
+            observed_mapping_id: image.gateway,
+            observed_as_gen: 1,
+            abi_version: NATIVE_ABI_VERSION,
+            call_number: u32::from(id),
+            handle: argument,
+            arg_size_bytes: NATIVE_CALL_TABLE[id as usize].expected_arg_bytes,
+            unknown_tail_nonzero: false,
+            reserved_flags: 0,
+            call_deadline_expired: false,
+            cx_deadline_expired: false,
+            audit_degraded: false,
+            ring_gen_operand: None,
+        };
+        let mut admitted = false;
+        let mut killed_now = false;
+        let mut sched_err: Option<&'static str> = None;
+        let mut pair_reply: Option<(u64, u64)> = None;
+        let dispatched = dispatcher.dispatch_with(bound_space, &request, |_, desc| {
+            if desc.name != expected_name || desc.number != request.call_number {
+                return AbiOutcome::Err(AbiErr::AbiMismatch);
+            }
+            admitted = true;
+            match id {
+                ABI_QUERY_ID => {
+                    if argument == 0 {
+                        pair_reply = Some((u64::from(NATIVE_ABI_VERSION), LOADED_ABI_CAPS));
+                        AbiOutcome::Ok(u64::from(NATIVE_ABI_VERSION))
+                    } else {
+                        pair_reply = Some((0, abi_err_bits(AbiErr::InvalidArgument)));
+                        AbiOutcome::Err(AbiErr::InvalidArgument)
+                    }
+                }
+                THREAD_YIELD_ID if kill => {
+                    killed_now = true;
+                    AbiOutcome::Ok(0)
+                }
+                THREAD_YIELD_ID => match sched.yield_current(0, thread, budget, &NoopYield) {
+                    Ok(next) if running(sched, &next) => AbiOutcome::Ok(0),
+                    _ => {
+                        sched_err = Some(SCHED);
+                        AbiOutcome::Err(AbiErr::BadState)
+                    }
+                },
+                THREAD_EXIT_ID => match sched.exit_current(0, budget, &NoopYield) {
+                    Ok(exited) if exited == thread && argument == 0 => AbiOutcome::Ok(0),
+                    Ok(exited) if exited == thread => {
+                        sched_err = Some("reason=loaded_status");
+                        AbiOutcome::Err(AbiErr::BadState)
+                    }
+                    _ => {
+                        sched_err = Some(SCHED);
+                        AbiOutcome::Err(AbiErr::BadState)
+                    }
+                },
+                HANDLE_CLOSE_ID => {
+                    let closed_ep = decode_handle(argument).ok().and_then(|hv| {
+                        let root = sched.regions().ok()?;
+                        let (entry, obj) = root
+                            .objects
+                            .authorize(&root.core, handles.table, hv, None, Rights::NONE)
+                            .ok()?;
+                        (obj.kind == ObjectKind::ChannelEndpoint)
+                            .then_some((entry.object_id, obj.value as usize))
+                    });
+                    let Ok(mut access) = sched.process_access() else {
+                        return AbiOutcome::Err(AbiErr::BadState);
+                    };
+                    let out = access.native_handle_call(
+                        child,
+                        handles.table,
+                        argument,
+                        HandleOperation::Close,
+                        budget,
+                    );
+                    if out == AbiOutcome::Ok(0)
+                        && let (Some((obj_id, ep_idx)), Some(ipc)) = (closed_ep, ipc_box.first_mut())
+                        && sched
+                            .regions()
+                            .ok()
+                            .and_then(|r| r.objects.objects().get(obj_id))
+                            .is_none_or(|o| o.refcount == 0)
+                        && let Some(ep) = ipc.endpoints.get(ep_idx).copied().flatten()
+                    {
+                        let _ = ipc.channels.close_endpoint(ep, false);
+                        ipc.closed[ep_idx] = true;
+                    }
+                    out
+                }
+                HANDLE_DUPLICATE_ID | HANDLE_REPLACE_ID => {
+                    let operation = if id == HANDLE_DUPLICATE_ID {
+                        HandleOperation::Duplicate(Rights::from_bits(mask))
+                    } else {
+                        HandleOperation::Replace(Rights::from_bits(mask))
+                    };
+                    let Ok(mut access) = sched.process_access() else {
+                        return AbiOutcome::Err(AbiErr::BadState);
+                    };
+                    access.native_handle_call(child, handles.table, argument, operation, budget)
+                }
+                HANDLE_REVOKE_ID => {
+                    let r = loaded_handle_revoke(sched, handles, &mut ipc_box, argument, budget);
+                    pair_reply = Some(r);
+                    AbiOutcome::Ok(r.0)
+                }
+                REGION_OPEN_ID => {
+                    let r = loaded_region_open(sched, handles, &mut ipc_box, argument, mask, budget);
+                    pair_reply = Some(r);
+                    AbiOutcome::Ok(r.0)
+                }
+                REGION_CLOSE_ID => {
+                    let r = loaded_region_close(sched, handles, &mut ipc_box, argument, budget);
+                    pair_reply = Some(r);
+                    AbiOutcome::Ok(r.0)
+                }
+                CHANNEL_CREATE_ID => {
+                    let r = loaded_channel_create(sched, handles, &mut ipc_box, argument, budget);
+                    pair_reply = Some(r);
+                    AbiOutcome::Ok(r.0)
+                }
+                CHANNEL_SEND_ID => match loaded_channel_send(
+                    sched,
+                    enter,
+                    handles,
+                    &mut ipc_box,
+                    service_os_release,
+                    argument,
+                    mask,
+                    args[0],
+                    args[1],
+                    args[2],
+                    budget,
+                ) {
+                    Ok(r) => {
+                        pair_reply = Some(r);
+                        AbiOutcome::Ok(r.0)
+                    }
+                    Err(e) => {
+                        sched_err = Some(e);
+                        AbiOutcome::Err(AbiErr::BadState)
+                    }
+                },
+                CHANNEL_RECEIVE_ID => match loaded_channel_receive(
+                    sched,
+                    enter,
+                    handles,
+                    &mut ipc_box,
+                    argument,
+                    mask,
+                    args[0],
+                    budget,
+                ) {
+                    Ok(r) => {
+                        pair_reply = Some(r);
+                        AbiOutcome::Ok(r.0)
+                    }
+                    Err(e) => {
+                        sched_err = Some(e);
+                        AbiOutcome::Err(AbiErr::BadState)
+                    }
+                },
+                _ => AbiOutcome::Err(AbiErr::NotImplemented),
+            }
+        });
+        let TrapDisposition::NativeDispatched { outcome, .. } = dispatched else {
+            break Err("reason=loaded_gateway");
+        };
+        if !admitted {
+            break Err("reason=loaded_gateway");
+        }
+        if let Some(reason) = sched_err {
+            break Err(reason);
+        }
+        if killed_now {
+            break Ok(true);
+        }
         match id {
-            THREAD_YIELD_ID if kill => break Ok(true),
-            THREAD_YIELD_ID => match sched.yield_current(0, thread, budget, &NoopYield) {
-                Ok(next) if running(sched, &next) => {}
-                _ => break Err(SCHED),
-            },
-            THREAD_EXIT_ID => match sched.exit_current(0, budget, &NoopYield) {
-                Ok(exited) if exited == thread && argument == 0 => break Ok(false),
-                Ok(exited) if exited == thread => break Err("reason=loaded_status"),
-                _ => break Err(SCHED),
-            },
+            THREAD_YIELD_ID => {
+                stop = enter(LoadedStep::AfterYield)?;
+            }
+            THREAD_EXIT_ID => break Ok(false),
+            HANDLE_CLOSE_ID => {
+                let (val, st) = match outcome {
+                    AbiOutcome::Ok(0) => (0, 0),
+                    AbiOutcome::Err(err) => {
+                        let code = abi_err_bits(err);
+                        (code, code)
+                    }
+                    _ => break Err(REGION),
+                };
+                stop = enter(LoadedStep::AfterCall(val, st))?;
+            }
+            HANDLE_DUPLICATE_ID | HANDLE_REPLACE_ID => {
+                let (val, st) = match outcome {
+                    AbiOutcome::Ok(new_handle) => (new_handle, 0),
+                    AbiOutcome::Err(err) => (0, abi_err_bits(err)),
+                    _ => break Err(REGION),
+                };
+                stop = enter(LoadedStep::AfterCall(val, st))?;
+            }
+            ABI_QUERY_ID
+            | HANDLE_REVOKE_ID
+            | REGION_OPEN_ID
+            | REGION_CLOSE_ID
+            | CHANNEL_CREATE_ID
+            | CHANNEL_SEND_ID
+            | CHANNEL_RECEIVE_ID => {
+                let Some((val, st)) = pair_reply else {
+                    break Err(REGION);
+                };
+                stop = enter(LoadedStep::AfterCall(val, st))?;
+            }
             _ => break Err("reason=loaded_call"),
         }
-        stop = enter(LoadedStep::AfterYield)?;
     };
     // Unmap and scrub before anything else, whatever the program did.
     let step = if outcome == Ok(true) {
@@ -2377,7 +3768,9 @@ fn run_instance(
     if enter(step)? != LoadedStop::Retired {
         return Err("reason=loaded_retire");
     }
-    if outcome? {
+    let was_killed = outcome?;
+    let subregions_closed = teardown_loaded_ipc(sched, &mut ipc_box, budget)?;
+    if was_killed {
         // The kill: cancel its region, then end its thread where it trapped.
         if sched.region_step(RegionOp::Cancel(child), budget) != Ok(RegionReply::Done)
             || sched.exit_current(0, budget, &NoopYield) != Ok(thread)
@@ -2398,6 +3791,25 @@ fn run_instance(
     {
         return Err(SCHED);
     }
+    let (live_entries, before_spent, before_prot, before_free) = {
+        let root = sched.regions().map_err(|_| REGION)?;
+        let acc = root.core.account(child).map_err(|_| REGION)?;
+        (
+            root.objects.owned_entry_count(child) as u64,
+            acc.cpu_spent,
+            acc.cpu_protected.unwrap_or(0),
+            acc.cpu_free,
+        )
+    };
+    if live_entries > LOADED_ENTRIES + MAX_LOADED_ESCROW as u64
+        || before_spent < calls
+        || before_spent
+            .checked_add(before_prot)
+            .and_then(|v| v.checked_add(before_free))
+            != Some(LOADED_GRANT.cpu)
+    {
+        return Err(REGION);
+    }
     let ops = [
         RegionOp::Cancel(child),
         RegionOp::Drain(child),
@@ -2413,13 +3825,14 @@ fn run_instance(
     let root = sched.regions().map_err(|_| REGION)?;
     let closed = root.core.account(child).map_err(|_| REGION)?;
     let tombstone = closed.tombstone.ok_or(REGION)?;
+    let spent = tombstone.final_cpu_spent;
+    let refund = LOADED_GRANT.cpu.checked_sub(spent).ok_or(REGION)?;
     if closed.phase != RegionPhase::Closed
         || tombstone.parent != Some(ROOT_REGION)
         || tombstone.outcome != RegionOutcome::Cancelled(CancelKind::User)
         || tombstone.historical_grant != LOADED_GRANT
-        // Its calls, then teardown: the region's unit and its entry's, which
-        // the close retired.
-        || tombstone.final_cpu_spent != calls + 1 + LOADED_ENTRIES
+        || spent != before_spent + before_prot
+        || refund != before_free
         || tombstone.leaked_obligations != 0
         || root.objects.owned_entry_count(child) != 0
     {
@@ -2446,7 +3859,12 @@ fn run_instance(
     if root.objects.read_value(&root.core, own, held) != Err(ObjectError::StaleHandle) {
         return Err(REGION);
     }
-    Ok(Instance { calls, handles })
+    Ok(Instance {
+        spent,
+        refund,
+        subregions_closed,
+        handles,
+    })
 }
 
 /// After thread_exit and an idle dispatch, the supervisor closes the scope.
@@ -2757,8 +4175,9 @@ pub fn run_programs(
         return Err(SCHED);
     }
     let workers = sched.threads_slice().len();
-    let mut loaded_calls = None;
-    let mut killed_calls: Option<u64> = None;
+    let mut loaded_acct: Option<(u64, u64)> = None;
+    let mut killed_acct: Option<(u64, u64)> = None;
+    let mut loaded_subregions = 0u64;
     if let Some(UserProgram { enter, .. }) = user {
         let handles = grant_mailbox(
             sched.process_access().map_err(|_| REGION)?,
@@ -2927,8 +4346,9 @@ pub fn run_programs(
         }
         if let Some(program) = loaded {
             let run = run_loaded(&mut sched, program, &mut budget)?;
-            loaded_calls = Some(run.calls);
-            killed_calls = run.killed;
+            loaded_acct = Some((run.spent, run.refund));
+            killed_acct = run.killed;
+            loaded_subregions = run.subregions_closed;
         }
     } else if sched.region_step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done) {
         return Err(REGION);
@@ -2938,7 +4358,7 @@ pub fn run_programs(
     if root.step(RegionOp::Read(mailbox), &mut budget) != Err(RegionError::Stale)
         || census.live_handles != 0
         || census.live_regions != 1
-        || census.closed_tombstones as u64 != u64::from(has_user) + loaded_regions
+        || census.closed_tombstones as u64 != u64::from(has_user) + loaded_regions + loaded_subregions
         || census.active_guests != 0
         || census.reserved_obligations != 0
         || census.leaked_obligations != 0
@@ -2948,16 +4368,15 @@ pub fn run_programs(
     }
     let parent = root.core.account(ROOT_REGION).map_err(|_| ACCOUNT)?;
     let child_spend = if has_user { USER_CALLS + 1 } else { 0 };
-    // Each loaded instance spends one unit per call and its teardown units;
-    // the calls it did not make return to the root.
-    let (loaded_spend, loaded_refund) = [loaded_calls, killed_calls]
+    // Each loaded instance spends one unit per call plus its region and
+    // surviving-entry teardown units; the unused grant returns to the root.
+    let (loaded_spend, loaded_refund) = [loaded_acct, killed_acct]
         .into_iter()
         .flatten()
-        .map(|calls| (calls + 1 + LOADED_ENTRIES, LOADED_CALL_COUNT - calls))
         .fold((0, 0), |(spend, refund), (s, r)| (spend + s, refund + r));
     if parent.phase != RegionPhase::Open
-        || loaded_calls.is_some() != has_loaded
-        || u64::from(loaded_calls.is_some()) + u64::from(killed_calls.is_some()) != loaded_regions
+        || loaded_acct.is_some() != has_loaded
+        || u64::from(loaded_acct.is_some()) + u64::from(killed_acct.is_some()) != loaded_regions
         || parent.cpu_spent != CPU + child_spend + loaded_spend
         || parent.cpu_free
             != 1 + USER_ENTRIES * u64::from(has_user) + loaded_refund + loaded_regions
@@ -3368,6 +4787,7 @@ mod tests {
     enum Seen {
         Start,
         Yield,
+        Call(u64, u64),
         Retire,
         Kill,
     }
@@ -3385,33 +4805,70 @@ mod tests {
     }
 
     /// [`boot_loaded`], with `supervise=restart` when `restart` is set.
-    fn boot_supervised(
+    fn boot_loaded_with_service(
         elf: &[u8],
         script: &[LoadedStop],
         fail_at: Option<usize>,
         restart: bool,
+        service_os_release: Option<&[u8]>,
+        user_ram: Option<&mut Vec<u8>>,
     ) -> Booted {
         let mut seen = std::vec::Vec::new();
         let mut marker = std::string::String::new();
         let mut visits = [0; 2];
         let mut fixed = fixed_stop;
         let mut next = script.iter();
+        let mut live_image: Option<LoadedImage> = None;
+        let mut fallback_ram = Vec::new();
+        let ram = user_ram.unwrap_or(&mut fallback_ram);
         let mut loaded = |step: LoadedStep<'_>| {
-            seen.push(match step {
+            match step {
+                LoadedStep::ReadUser { va, dst } => {
+                    let img = live_image.ok_or("reason=loaded_order")?;
+                    let Some(off) = img.user_slice_offset(WINDOW, va, dst.len(), false) else {
+                        return Ok(LoadedStop::MemoryDenied);
+                    };
+                    if !dst.is_empty() {
+                        dst.copy_from_slice(&ram[off..off + dst.len()]);
+                    }
+                    return Ok(LoadedStop::MemoryOk(dst.len()));
+                }
+                LoadedStep::WriteUser { va, src } => {
+                    let img = live_image.ok_or("reason=loaded_order")?;
+                    let Some(off) = img.user_slice_offset(WINDOW, va, src.len(), true) else {
+                        return Ok(LoadedStop::MemoryDenied);
+                    };
+                    if !src.is_empty() {
+                        ram[off..off + src.len()].copy_from_slice(src);
+                    }
+                    return Ok(LoadedStop::MemoryOk(src.len()));
+                }
                 LoadedStep::Start(image, bytes) => {
                     assert_eq!(WINDOW.accepts(&image, bytes), Ok(()));
-                    Seen::Start
+                    assert_eq!(image.initial_handle, 1u64 << 32);
+                    if service_os_release.is_some() {
+                        assert_eq!(image.service_handle, (1u64 << 32) | 1);
+                    } else {
+                        assert_eq!(image.service_handle, 0);
+                    }
+                    ram.clear();
+                    ram.extend_from_slice(bytes);
+                    live_image = Some(image);
+                    seen.push(Seen::Start);
                 }
-                LoadedStep::AfterYield => Seen::Yield,
+                LoadedStep::AfterYield => seen.push(Seen::Yield),
+                LoadedStep::AfterCall(v, s) => seen.push(Seen::Call(v, s)),
                 LoadedStep::Retire => {
+                    live_image = None;
                     seen.push(Seen::Retire);
                     return Ok(LoadedStop::Retired);
                 }
                 LoadedStep::Kill => {
+                    live_image = None;
                     seen.push(Seen::Kill);
                     return Ok(LoadedStop::Retired);
                 }
-            });
+            }
             next.next().copied().ok_or("reason=script_ended")
         };
         // The heap's pages, as the loader passes them.
@@ -3433,18 +4890,38 @@ mod tests {
                 elf,
                 isa: TargetIsa::X86_64,
                 restart,
+                service_os_release,
             }),
         );
         drop(loaded);
         (result, seen, marker)
     }
 
+    fn boot_supervised(
+        elf: &[u8],
+        script: &[LoadedStop],
+        fail_at: Option<usize>,
+        restart: bool,
+    ) -> Booted {
+        boot_loaded_with_service(elf, script, fail_at, restart, None, None)
+    }
+
     fn call(id: u16, argument: u64) -> LoadedStop {
+        call_args(id, argument, 0, [0; 4])
+    }
+
+    fn call_mask(id: u16, argument: u64, mask: u64) -> LoadedStop {
+        call_args(id, argument, mask, [0; 4])
+    }
+
+    fn call_args(id: u16, argument: u64, mask: u64, args: [u64; 4]) -> LoadedStop {
         LoadedStop::Call {
             root: 0x4300_0000,
             id,
             instruction: WINDOW.gateway + 16 * u64::from(id),
             argument,
+            mask,
+            args,
         }
     }
 
@@ -3460,10 +4937,167 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert_eq!(seen, [Seen::Start, Seen::Yield, Seen::Yield, Seen::Retire]);
         assert!(marker.ends_with(" exited=1 retired=1"), "{marker}");
-        // Exiting at once refunds the two unmade calls to the root.
+        // Exiting at once refunds the unmade calls to the root.
         let (result, seen, _) = boot_loaded(&elf, &[call(THREAD_EXIT_ID, 0)], None);
         assert_eq!(result, Ok(()));
         assert_eq!(seen, [Seen::Start, Seen::Retire]);
+
+        // Full 12-call native ABI lifecycle: abi_query, capability attenuation/
+        // replacement/revocation, nested region open/close (Bet B1), NUC.07
+        // channel IPC with payload copy + atomic handle transfer + W^X RX-write
+        // refusal (BadAddress) + PeerClosed.
+        let init_h = 1u64 << 32;
+        let dup_h = (1u64 << 32) | 1;
+        let rep_h = (2u64 << 32) | 1;
+        let reg_h = (3u64 << 32) | 1;
+        let ep_a = (4u64 << 32) | 1;
+        let ep_b = (1u64 << 32) | 2;
+        let xfer_h = (1u64 << 32) | 3;
+        let recv_h = (2u64 << 32) | 3;
+        let access_denied = abi_err_bits(AbiErr::AccessDenied);
+        let invalid_arg = abi_err_bits(AbiErr::InvalidArgument);
+        let budget_exhausted = abi_err_bits(AbiErr::BudgetExhausted);
+        let bad_addr = abi_err_bits(AbiErr::BadAddress);
+        let revoked = abi_err_bits(AbiErr::Revoked);
+        let peer_closed = abi_err_bits(AbiErr::PeerClosed);
+        let rx_va = WINDOW.base + PAGE as u64; // segment 1: RX
+        let rw_va = WINDOW.base + 2 * PAGE as u64; // segment 2: RW (contains 0x55 bytes)
+        let dst_va = rw_va + 64;
+        let cap_script = [
+            call(ABI_QUERY_ID, 0),
+            call(ABI_QUERY_ID, 7),
+            call_mask(HANDLE_DUPLICATE_ID, init_h, MAILBOX_READ_MASK),
+            // Attenuated READ-only copy lacks Rights::DUPLICATE -> AccessDenied!
+            call_mask(HANDLE_DUPLICATE_ID, dup_h, MAILBOX_READ_MASK),
+            // Root-owned initial handle lacks Rights::REVOKE -> AccessDenied!
+            call(HANDLE_REVOKE_ID, init_h),
+            // Replace copy with NONE -> gen 2 in slot 1; old gen 1 -> BAD_HANDLE!
+            call_mask(HANDLE_REPLACE_ID, dup_h, 0),
+            call(HANDLE_CLOSE_ID, dup_h),
+            call(HANDLE_CLOSE_ID, rep_h),
+            // Bet B1 nested child region: over-budget refused, valid open+close refunds!
+            call_mask(REGION_OPEN_ID, 999, 0),
+            call_mask(REGION_OPEN_ID, 4, 2),
+            call(REGION_CLOSE_ID, reg_h),
+            call(REGION_CLOSE_ID, reg_h),
+            // NUC.07 channel pair + duplicate transferable handle + atomic send/recv!
+            call(CHANNEL_CREATE_ID, 4),
+            call_mask(
+                HANDLE_DUPLICATE_ID,
+                ep_a,
+                Rights::READ.union(Rights::TRANSFER).bits(),
+            ),
+            // Send 4 bytes from RW page + transfer xfer_h attenuated to READ only.
+            call_args(CHANNEL_SEND_ID, ep_a, xfer_h, [rw_va, 4, Rights::READ.bits(), 0]),
+            // Transferred handle is immediately stale in sender's table!
+            call(HANDLE_CLOSE_ID, xfer_h),
+            // Send a second 4-byte message to test W^X RX-write refusal on receive.
+            call_args(CHANNEL_SEND_ID, ep_a, 0, [rw_va, 4, 0, 0]),
+            // Receive msg 1 into RW buffer -> gets 4 bytes + fresh recv_h!
+            call_args(CHANNEL_RECEIVE_ID, ep_b, dst_va, [64, 0, 0, 0]),
+            // Received handle was attenuated to READ -> duplicate refused!
+            call_mask(HANDLE_DUPLICATE_ID, recv_h, Rights::READ.bits()),
+            // Receive msg 2 into RX .text page -> W^X refuses with BadAddress!
+            call_args(CHANNEL_RECEIVE_ID, ep_b, rx_va, [64, 0, 0, 0]),
+            // Revoking ep_a makes ep_a Revoked and causes ep_b receive -> PeerClosed!
+            call(HANDLE_REVOKE_ID, ep_a),
+            call_args(CHANNEL_SEND_ID, ep_a, 0, [rw_va, 4, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, ep_b, dst_va, [64, 0, 0, 0]),
+            call(THREAD_YIELD_ID, 0),
+            call(THREAD_EXIT_ID, 0),
+        ];
+        let mut ram = Vec::new();
+        let (result, seen, marker) =
+            boot_loaded_with_service(&elf, &cap_script, None, false, None, Some(&mut ram));
+        assert_eq!(result, Ok(()));
+        assert!(marker.ends_with(" exited=1 retired=1"), "{marker}");
+        assert_eq!(
+            seen,
+            [
+                Seen::Start,
+                Seen::Call(u64::from(NATIVE_ABI_VERSION), LOADED_ABI_CAPS),
+                Seen::Call(0, invalid_arg),
+                Seen::Call(dup_h, 0),
+                Seen::Call(0, access_denied),
+                Seen::Call(access_denied, access_denied),
+                Seen::Call(rep_h, 0),
+                Seen::Call(BAD_HANDLE_RESULT, BAD_HANDLE_RESULT),
+                Seen::Call(0, 0),
+                Seen::Call(0, budget_exhausted),
+                Seen::Call(reg_h, 0),
+                Seen::Call(3, 0),
+                Seen::Call(0, BAD_HANDLE_RESULT),
+                Seen::Call(ep_a, ep_b),
+                Seen::Call(xfer_h, 0),
+                Seen::Call(4, 0),
+                Seen::Call(BAD_HANDLE_RESULT, BAD_HANDLE_RESULT),
+                Seen::Call(4, 0),
+                Seen::Call(4, recv_h),
+                Seen::Call(0, access_denied),
+                Seen::Call(bad_addr, 0),
+                Seen::Call(0, 0),
+                Seen::Call(0, revoked),
+                Seen::Call(peer_closed, 0),
+                Seen::Yield,
+                Seen::Retire,
+            ]
+        );
+        // Verify exact 4 bytes were copied across the NUC.07 channel into RW user RAM.
+        let src_off = (rw_va - WINDOW.base) as usize;
+        let dst_off = (dst_va - WINDOW.base) as usize;
+        assert_eq!(&ram[dst_off..dst_off + 4], &ram[src_off..src_off + 4]);
+
+        // Bootstrap STO.02 bootfs service channel + unclosed nested region teardown.
+        let os_rel = b"NAME=FrankenOS\nID=frankenos\nVERSION_ID=0.2.0\n";
+        let svc_h = (1u64 << 32) | 1;
+        // Stage request strings in the RW page of a customized copy of `elf`.
+        let mut svc_elf = elf.clone();
+        svc_elf.resize(0x2000 + 128, 0);
+        svc_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&128u64.to_le_bytes());
+        let req_ok = b"GET:/etc/os-release";
+        let req_miss = b"GET:/etc/missing";
+        svc_elf[0x2000..0x2000 + req_ok.len()].copy_from_slice(req_ok);
+        svc_elf[0x2040..0x2040 + req_miss.len()].copy_from_slice(req_miss);
+        let svc_script = [
+            // Open a nested region and intentionally leave it open until process exit!
+            call_mask(REGION_OPEN_ID, 3, 1),
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [rw_va, req_ok.len() as u64, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, rw_va + 0x100, [128, 0, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                svc_h,
+                0,
+                [rw_va + 0x40, req_miss.len() as u64, 0, 0],
+            ),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, rw_va + 0x200, [64, 0, 0, 0]),
+            call(THREAD_EXIT_ID, 0),
+        ];
+        let mut svc_ram = Vec::new();
+        let (result, seen, _) = boot_loaded_with_service(
+            &svc_elf,
+            &svc_script,
+            None,
+            false,
+            Some(os_rel),
+            Some(&mut svc_ram),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            seen,
+            [
+                Seen::Start,
+                Seen::Call((1u64 << 32) | 2, 0),
+                Seen::Call(req_ok.len() as u64, 0),
+                Seen::Call(os_rel.len() as u64, 0),
+                Seen::Call(req_miss.len() as u64, 0),
+                Seen::Call(10, 0),
+                Seen::Retire,
+            ]
+        );
+        let out_off = (rw_va + 0x100 - WINDOW.base) as usize;
+        assert_eq!(&svc_ram[out_off..out_off + os_rel.len()], os_rel);
+        let err_off = (rw_va + 0x200 - WINDOW.base) as usize;
+        assert_eq!(&svc_ram[err_off..err_off + 10], b"ERR:ENOENT");
     }
 
     #[test]
@@ -3566,25 +5200,28 @@ mod tests {
             id: THREAD_YIELD_ID,
             instruction: WINDOW.gateway + 160,
             argument: 0,
+            mask: 0,
+            args: [0; 4],
         };
         let off_site = LoadedStop::Call {
             root: 0x4300_0000,
             id: THREAD_YIELD_ID,
             instruction: WINDOW.gateway + 144,
             argument: 0,
+            mask: 0,
+            args: [0; 4],
         };
         let yields = call(THREAD_YIELD_ID, 0);
+        let mut over_budget = std::vec![yields; LOADED_CALL_COUNT as usize];
+        over_budget.push(call(THREAD_EXIT_ID, 0));
         for (script, reason) in [
             (&[call(THREAD_EXIT_ID, 5)][..], "reason=loaded_status"),
             (&[refused][..], "reason=loaded_refused"),
             (&[yields, refused][..], "reason=loaded_refused"),
             (&[yields, moved][..], "reason=loaded_gateway"),
             (&[off_site][..], "reason=loaded_gateway"),
-            (&[call(HANDLE_CLOSE_ID, 0)][..], "reason=loaded_call"),
-            (
-                &[yields, yields, yields, call(THREAD_EXIT_ID, 0)][..],
-                "reason=loaded_accounting",
-            ),
+            (&[call(13, 0)][..], "reason=loaded_call"),
+            (&over_budget[..], "reason=loaded_accounting"),
         ] {
             let (result, seen, marker) = boot_loaded(&elf, script, None);
             assert_eq!(result, Err(reason), "{script:?}");

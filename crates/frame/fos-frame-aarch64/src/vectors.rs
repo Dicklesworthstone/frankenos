@@ -6,7 +6,8 @@ pub const EC_DATA_ABORT_SAME_EL: u8 = 0x25;
 pub const EC_BRK64: u8 = 0x3C;
 
 use fos_frame_api::trap::{
-    AddrWidth, Arm64UserContext, LoadedImage, LoadedStop, THREAD_YIELD_ID, UserReturnPlan, UserStep,
+    AddrWidth, Arm64UserContext, LoadedImage, LoadedStop, THREAD_YIELD_ID, UserReturnPlan,
+    UserStep, loaded_call_resumes,
 };
 
 /// `ESR_EL1` for A64 `SVC #0` from EL0: EC 0x15, IL=1, no immediate.
@@ -63,10 +64,13 @@ fn eret_plan(pc: u64, sp: u64, regs: &[u64; 31]) -> Option<EntryPlan> {
 }
 
 /// The first entry of a loaded program (`fos-jotdz`): its entry and initial
-/// SP, every register zero but X0, which holds the call gateway's base.
+/// SP, every register zero except X0 (the call gateway's base) and X1 (the
+/// initial capability handle, or zero).
 pub fn loaded_start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 31])> {
     let mut regs = [0; 31];
     regs[0] = image.gateway;
+    regs[1] = image.initial_handle;
+    regs[2] = image.service_handle;
     Some((eret_plan(image.entry, image.sp, &regs)?, regs))
 }
 
@@ -87,10 +91,32 @@ pub fn loaded_resume(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan,
     Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
 }
 
+/// The return from an accepted capability handle call (`HANDLE_CLOSE_ID`,
+/// `HANDLE_DUPLICATE_ID`, `HANDLE_REPLACE_ID`): `ERET` to the `RET` after the
+/// stub with `(value, status)` in `(X0, X1)` and every other saved register
+/// preserved.
+pub fn loaded_resume_call(
+    image: &LoadedImage,
+    trap: &UserTrap,
+    value: u64,
+    status: u64,
+) -> Option<(EntryPlan, [u64; 31])> {
+    if !matches!(
+        loaded_stop(image, trap, 0),
+        LoadedStop::Call { id, .. } if id != THREAD_YIELD_ID && loaded_call_resumes(id)
+    ) {
+        return None;
+    }
+    let mut regs = trap.regs;
+    regs[0] = value;
+    regs[1] = status;
+    Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
+}
+
 /// Classify the trap that ended a loaded entry. Only `SVC #0` at an exact
 /// call-gateway stub, from EL0t with no mask bit set and only the condition
-/// flags and branch type changed, is a call; its argument is X0. Anything
-/// else stops the program.
+/// flags and branch type changed, is a call; its operands are X0 (`argument`)
+/// and X1 (`mask`). Anything else stops the program.
 pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
     let call = (trap.syndrome == SVC_SYNDROME && trap.status & !(NZCV | BTYPE) == 0)
         .then(|| trap.pc.checked_sub(INSN))
@@ -102,6 +128,8 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
             id,
             instruction,
             argument: trap.value,
+            mask: trap.mask,
+            args: [trap.regs[2], trap.regs[3], trap.regs[4], trap.regs[5]],
         },
         None => LoadedStop::Refused {
             pc: trap.pc,

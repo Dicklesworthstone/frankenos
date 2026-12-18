@@ -182,7 +182,7 @@ impl Account {
     }
 
     fn debit(&mut self, cost: u64, cpu: u64) -> Result<(), Refusal> {
-        // Publish neither balance until the entire request fits.
+        // Publish neither balance until the entire request fits (kp.budget.carve_refused, K2).
         let free = self.free.checked_sub(cost).ok_or(Refusal::Exhausted)?;
         let cpu_free = self.cpu_free.checked_sub(cpu).ok_or(Refusal::Exhausted)?;
         (self.free, self.cpu_free) = (free, cpu_free);
@@ -573,6 +573,7 @@ impl Model {
         self.open(parent)?;
         self.at_home(parent)?;
         let payer = self.account(parent)?;
+        // kp.budget.meet_attributes (K3): the minimum ceiling, unlike asupersync's `combine`.
         grant.priority_ceiling = grant.priority_ceiling.min(payer.grant.priority_ceiling);
         grant.deadline = grant.deadline.min(payer.grant.deadline);
         grant.memory_limit = grant.memory_limit.min(payer.grant.memory_limit);
@@ -782,7 +783,8 @@ impl Model {
             }
             for t in &mut self.0.tickets {
                 if t.holder == Holder::SoleMember(id) && t.decision == Decision::Reserved {
-                    // §7.4 releases capacity but retains the evidence of abandonment.
+                    // §7.4 releases capacity but retains the evidence of abandonment
+                    // (kp.close.leak_abort, K10).
                     let payer = &mut self.0.accounts[t.owner];
                     payer.escrow -= t.amount;
                     payer.free += t.amount;
@@ -813,7 +815,8 @@ impl Model {
             Phase::Closing => Phase::Draining,
             Phase::Draining => {
                 if a.cleanup == Cleanup::Expired {
-                    // G0 cannot terminate a member or settle on its behalf.
+                    // G0 cannot terminate a member or settle on its behalf
+                    // (kp.close.forced_finalization_required, K9). Forced retirement is NUC.20.
                     return Err(Refusal::ForcedFinalizationRequired);
                 }
                 let children = self
@@ -836,6 +839,7 @@ impl Model {
                 }
                 Phase::Finalizing
             }
+            // kp.budget.return (K5) and kp.close.retire_authority (K11).
             Phase::Finalizing => {
                 let parent = a.parent.ok_or(Refusal::Denied)?;
                 let p = &self.0.accounts[parent];
@@ -896,6 +900,7 @@ impl Model {
             Op::CarveWithGrace(parent, grant, units) => {
                 return self.carve(parent, grant, Some(units));
             }
+            // kp.budget.spend (K4).
             Op::Spend(id, amount) => {
                 let payer = self.payer(id)?;
                 payer.debit(amount, 0)?;
@@ -907,6 +912,7 @@ impl Model {
                 payer.cpu_spent += amount;
             }
             Op::Charge(id, amount) => self.payer(id)?.charge(amount)?,
+            // kp.close.drain_expiry (K8): exhausting the grace expires the drain for good.
             Op::SpendCleanup(id, amount) => {
                 self.at_home(id)?;
                 let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;

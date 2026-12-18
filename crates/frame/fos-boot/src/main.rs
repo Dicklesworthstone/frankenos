@@ -1351,10 +1351,10 @@ mod uefi_entry {
         rs: &EfiRuntimeServices,
         signed: bool,
     ) -> Result<Option<fos_boot::cold::QemuSelection>, &'static str> {
-        use fos_boot::cold::{QEMU_DEV_SELECTOR_BYTES, QemuSelection};
+        use fos_boot::cold::{QEMU_MAX_SELECTOR_BYTES, QemuSelection};
         use fos_boot::kernel::Architecture;
 
-        let mut raw = [0u8; QEMU_DEV_SELECTOR_BYTES];
+        let mut raw = [0u8; QEMU_MAX_SELECTOR_BYTES];
         let mut size = raw.len();
         let mut attributes = 0;
         let status = (rs.get_variable)(
@@ -1907,13 +1907,19 @@ fn enter_nucleus(
                     selection,
                 });
                 match (
-                    fos_boot::nucleus::read_boot_disk(disk, DISK_POLLS, handoff),
+                    fos_boot::nucleus::read_boot_disk_with_slot(disk, DISK_POLLS, handoff),
                     selection,
                 ) {
-                    (Ok((_, _, init)), Some(selection)) => {
-                        report_raw_slot(cfg.attempt(), selection.authority(), init.is_some())
-                            .map(|()| init)
+                    (Ok((_, _, init, Some(summary), os_release)), Some(selection)) => {
+                        report_raw_slot(
+                            cfg.attempt(),
+                            selection.authority(),
+                            summary,
+                            init.is_some(),
+                        )
+                        .map(|()| (init, os_release))
                     }
+                    (Ok((_, _, _, None, _)), Some(_)) => Err("reason=raw_selection"),
                     (Err(reason), _) if seal.is_some() => Err(match reason {
                         "raw_missing" => "reason=raw_missing",
                         "raw_selector" => "reason=raw_selector",
@@ -1923,19 +1929,20 @@ fn enter_nucleus(
                         "raw_map" => "reason=raw_map",
                         "raw_selection" => "reason=raw_selection",
                         "raw_init" => "reason=raw_init",
+                        "raw_journal_write" => "reason=raw_journal_write",
                         _ => "reason=boot_volume",
                     }),
-                    _ => Ok(None),
+                    _ => Ok((None, None)),
                 }
             }
             None if selection.is_some() => Err("reason=raw_disk"),
-            None => Ok(None),
+            None => Ok((None, None)),
         };
         // `fos-n2tl3`: `/sbin/init` from the verified slot, present only
         // under the dev root's grant. It lives on the heap until the
         // programs are done.
-        let sealed = match check {
-            Ok(sealed) => sealed,
+        let (sealed, slot_os_release) = match check {
+            Ok(pair) => pair,
             Err(reason) => {
                 let slab = BSP_HEAP
                     .access(|heap| heap.finish())
@@ -2048,10 +2055,12 @@ fn enter_nucleus(
                     fos_boot::nucleus::TargetIsa::X86_64
                 },
                 restart: cfg.supervise_restart,
+                service_os_release: slot_os_release.as_deref(),
             });
             fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded)
         });
         drop(defective);
+        drop(slot_os_release);
         drop(sealed);
         let slab = BSP_HEAP
             .access(|heap| heap.finish())
@@ -2075,9 +2084,11 @@ fn enter_nucleus(
 fn report_raw_slot(
     attempt: &str,
     authority: fos_boot::cold::Authority,
+    summary: fos_boot::cold::VerifiedSlotSummary,
     sealed: bool,
 ) -> Result<(), &'static str> {
     use core::fmt::Write;
+    use fos_boot::cold::BootMode;
     #[cfg(target_arch = "aarch64")]
     use fos_frame_aarch64::{hw::pl011_write_str as print, markers::MarkerBuf};
     #[cfg(target_arch = "x86_64")]
@@ -2095,11 +2106,39 @@ fn report_raw_slot(
         _ => return Err("reason=raw_init"),
     };
     let mut line = MarkerBuf::new();
-    writeln!(
-        line,
-        "FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 {grant} ok"
-    )
-    .map_err(|_| "reason=raw_marker")?;
+    if !summary.ab_mode {
+        writeln!(
+            line,
+            "FOS_SLOT:verified arch={arch} attempt={attempt} slot={} generation={} bootfs=1 file=1 {grant} ok",
+            summary.slot, summary.generation,
+        )
+        .map_err(|_| "reason=raw_marker")?;
+    } else {
+        match summary.mode {
+            BootMode::Committed => writeln!(
+                line,
+                "FOS_SLOT:verified arch={arch} attempt={attempt} slot={} generation={} mode=committed bootfs=1 file=1 {grant} ok",
+                summary.slot, summary.generation,
+            ),
+            BootMode::Trial {
+                trial_id,
+                remaining_attempts,
+            } => writeln!(
+                line,
+                "FOS_SLOT:verified arch={arch} attempt={attempt} slot={} generation={} mode=trial trial={trial_id} rem={remaining_attempts} bootfs=1 file=1 {grant} ok",
+                summary.slot, summary.generation,
+            ),
+            BootMode::RolledBack {
+                excluded_trial_id,
+                reason,
+            } => writeln!(
+                line,
+                "FOS_SLOT:verified arch={arch} attempt={attempt} slot={} generation={} mode=rollback excluded={excluded_trial_id} cause={reason} bootfs=1 file=1 {grant} ok",
+                summary.slot, summary.generation,
+            ),
+        }
+        .map_err(|_| "reason=raw_marker")?;
+    }
     print(line.as_str());
     Ok(())
 }

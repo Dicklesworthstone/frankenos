@@ -473,13 +473,14 @@ ISOLATED = {
     "fos-drv-virtio": dict(
         root="drivers/fos-drv-virtio",
         targets={
-            "src/lib.rs": ("lib", "fos_drv_virtio", None),
+            "src/lib.rs": ("lib", "fos_drv_virtio", "fos-drv-virtio"),
             "tests/drv02.rs": ("test", "drv02", "drv02"),
             "tests/drv02_console.rs": ("test", "drv02_console", "drv02_console"),
             "tests/drv03.rs": ("test", "drv03", "drv03"),
             "tests/drv04.rs": ("test", "drv04", "drv04"),
         },
         cases={
+            "fos-drv-virtio": ["tests::slots_census_sees_duplicates_and_strays"],
             "drv02": [
                 "drv02_ring_geometry_and_round_trip",
                 "drv02_out_of_order_completion_never_reuses_live_descriptors",
@@ -670,6 +671,13 @@ ISOLATED = {
                 "boot_info::tests::rejects_partial_or_ambiguous_handoffs_before_use",
                 "boot_info::tests::signed_probe_binds_all_inputs_before_handoff",
                 "nucleus::tests::probe_refusals_keep_the_names_the_read_line_documents",
+                "nucleus::tests::loaded_defects_change_one_field_and_reach_their_refusal",
+                "nucleus::tests::loaded_program_allocation_failures_never_reach_ready",
+                "nucleus::tests::loaded_program_failures_retire_it_and_fail_the_boot",
+                "nucleus::tests::loaded_program_pages_and_stack_are_composed_exactly",
+                "nucleus::tests::loaded_program_refuses_foreign_or_unsafe_images_before_running",
+                "nucleus::tests::loaded_program_runs_after_the_fixed_one_and_retires",
+                "nucleus::tests::supervisor_kills_the_first_instance_at_a_yield_and_restarts_it",
             ],
             "fos-boot": [
                 "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",
@@ -916,11 +924,12 @@ ISOLATED = {
     "fos-sh": dict(
         root="tools/fos-sh",
         targets={
-            "src/lib.rs": ("lib", "fos_sh", None),
+            "src/lib.rs": ("lib", "fos_sh", "fos-sh"),
             "src/main.rs": ("bin", "fos-sh", None),
             "tests/run01.rs": ("test", "run01", "run01"),
         },
         cases={
+            "fos-sh": ["plane_client::tests::plane_client_enforces_request_id_correlation_and_error_envelopes"],
             "run01": [
                 "run01_nested_substitutions_and_quoted_delimiters_match_posix",
                 "run01_pipeline_admission_failure_retires_stages_pipes_and_reservations",
@@ -949,7 +958,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 78),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 81),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 10),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -1264,6 +1273,7 @@ CASES = {
         "slot_reuse_and_revocation_do_not_resurrect_rights",
         "committed_cost_rolls_up_once_and_cancel_stays_in_its_subtree",
         "even_a_zero_cost_reservation_blocks_retirement",
+        "upstream_kernel_profile_fixture_replays_on_the_reference_model",
     ],
     "fos-seam": [
         "tests::cancellation_after_dispatch_preserves_the_actual_outcome",
