@@ -267,6 +267,18 @@ pub struct VerifiedSlotSummary {
     pub ab_mode: bool,
 }
 
+/// Authenticated `FOSJRNL1` health-credit or commit transition derived from an
+/// active trial boot's persisted debit sector (`UCR-20`, `STA.08`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrialCredit {
+    pub slot: u8,
+    pub generation: u64,
+    pub committed: bool,
+    pub healthy_credits: u8,
+    pub required_boots: u8,
+    pub update: JournalUpdate,
+}
+
 /// Read-only validation inputs from the QEMU variable store. These fixtures
 /// can check a freshly built disk but cannot confer execution authority.
 pub const QEMU_SELECTOR_BYTES: usize = 136;
@@ -478,18 +490,90 @@ impl QemuSelection {
         expected_payload: &[u8; 32],
         min_rollback: u64,
     ) -> Result<CommittedSlot<'a>, &'static str> {
-        let expected_envelope = if is_candidate {
-            self.candidate_envelope.as_ref().ok_or("slot_selection")?
-        } else {
-            &self.committed.envelope_digest
-        };
-        self.committed.verify_slot_bytes(
+        if is_candidate {
+            let expected_envelope = self.candidate_envelope.as_ref().ok_or("slot_selection")?;
+            return self.committed.verify_slot_bytes(
+                raw,
+                slot,
+                expected_envelope,
+                expected_payload,
+                min_rollback,
+            );
+        }
+        match self.committed.verify_slot_bytes(
             raw,
             slot,
-            expected_envelope,
+            &self.committed.envelope_digest,
             expected_payload,
             min_rollback,
-        )
+        ) {
+            Ok(verified) => Ok(verified),
+            Err("slot_selection") if self.ab_mode => {
+                let candidate = self.candidate_envelope.as_ref().ok_or("slot_selection")?;
+                self.committed.verify_slot_bytes(
+                    raw,
+                    slot,
+                    candidate,
+                    expected_payload,
+                    min_rollback,
+                )
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Build the authenticated `FOSJRNL1` healthy-boot credit (and final commit
+    /// when `healthy_credits + 1 >= required_healthy_boots`) from the exact
+    /// persisted debit sector of this active A/B trial boot. Bit-for-bit match
+    /// to `fos-image::journal::ColdUpdateJournal::credit_healthy_boot(_, _, true)`.
+    #[inline(never)]
+    pub fn credit_trial_boot(&self, debit_sector: &[u8]) -> Result<TrialCredit, &'static str> {
+        if !self.ab_mode || self.authority != Authority::Execute {
+            return Err("not_trial");
+        }
+        let sector: &[u8; SEGMENT_BYTES] = debit_sector.try_into().map_err(|_| "not_trial")?;
+        if !verify_mac(sector, &QEMU_JOURNAL) || sector[25] != 2 || sector[31] != 1 {
+            return Err("not_trial");
+        }
+        let debit_gen = read_u64(sector, 8);
+        let next_gen = debit_gen.checked_add(1).ok_or("journal_generation")?;
+        let candidate_slot = sector[26];
+        let required_boots = sector[28];
+        let prev_credits = sector[30];
+        if !matches!(candidate_slot, 1 | 2) || required_boots == 0 {
+            return Err("not_trial");
+        }
+        let next_credits = prev_credits.saturating_add(1);
+        let mut next = *sector;
+        write_u64(&mut next, 8, next_gen);
+        next[31] = 0; // outstanding_boot = false
+        next[30] = next_credits;
+        let committed = if next_credits >= required_boots {
+            let floor = read_u64(sector, 16);
+            let candidate_rollback = read_u64(sector, 104);
+            let mut candidate_digest = [0u8; 32];
+            candidate_digest.copy_from_slice(&sector[72..104]);
+            write_u64(&mut next, 16, floor.max(candidate_rollback));
+            next[24] = candidate_slot;
+            next[25] = 0; // JournalState::Idle (Committed)
+            next[28] = 0;
+            next[29] = 0;
+            next[30] = 0;
+            next[32..64].copy_from_slice(&candidate_digest);
+            write_u64(&mut next, 64, 0); // trial_id = 0
+            true
+        } else {
+            false
+        };
+        let update = sign_sector(next, &QEMU_JOURNAL);
+        Ok(TrialCredit {
+            slot: candidate_slot,
+            generation: next_gen,
+            committed,
+            healthy_credits: next_credits,
+            required_boots,
+            update,
+        })
     }
 
     #[inline(never)]

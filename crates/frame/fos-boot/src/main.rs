@@ -1899,7 +1899,8 @@ fn enter_nucleus(
         // The first native read of the claimed disk needs the heap; Frame
         // prints what it read once this call returns. It rereads the sealed
         // bootfs from the disk's ESP and checks it against the loader's seal.
-        let check = match disk {
+        let (mut disk, mut nic, mut console) = (disk, nic, console);
+        let check = match disk.as_deref_mut() {
             Some(disk) => {
                 let handoff = seal.map(|seal| fos_boot::nucleus::DiskHandoff {
                     seal,
@@ -1907,19 +1908,27 @@ fn enter_nucleus(
                     selection,
                 });
                 match (
-                    fos_boot::nucleus::read_boot_disk_with_slot(disk, DISK_POLLS, handoff),
+                    fos_boot::nucleus::read_boot_disk_context(disk, DISK_POLLS, handoff),
                     selection,
                 ) {
-                    (Ok((_, _, init, Some(summary), os_release)), Some(selection)) => {
-                        report_raw_slot(
+                    (Ok(ctx), Some(selection)) => match ctx.slot {
+                        Some(summary) => report_raw_slot(
                             cfg.attempt(),
                             selection.authority(),
                             summary,
-                            init.is_some(),
+                            ctx.init.is_some(),
                         )
-                        .map(|()| (init, os_release))
-                    }
-                    (Ok((_, _, _, None, _)), Some(_)) => Err("reason=raw_selection"),
+                        .map(|()| {
+                            (
+                                ctx.init,
+                                ctx.os_release,
+                                Some(summary),
+                                ctx.data_partition,
+                                ctx.trial_commit,
+                            )
+                        }),
+                        None => Err("reason=raw_selection"),
+                    },
                     (Err(reason), _) if seal.is_some() => Err(match reason {
                         "raw_missing" => "reason=raw_missing",
                         "raw_selector" => "reason=raw_selector",
@@ -1932,17 +1941,17 @@ fn enter_nucleus(
                         "raw_journal_write" => "reason=raw_journal_write",
                         _ => "reason=boot_volume",
                     }),
-                    _ => Ok((None, None)),
+                    _ => Ok((None, None, None, None, None)),
                 }
             }
             None if selection.is_some() => Err("reason=raw_disk"),
-            None => Ok((None, None)),
+            None => Ok((None, None, None, None, None)),
         };
         // `fos-n2tl3`: `/sbin/init` from the verified slot, present only
         // under the dev root's grant. It lives on the heap until the
         // programs are done.
-        let (sealed, slot_os_release) = match check {
-            Ok(pair) => pair,
+        let (sealed, slot_os_release, slot_summary, data_partition, trial_commit) = match check {
+            Ok(parts) => parts,
             Err(reason) => {
                 let slab = BSP_HEAP
                     .access(|heap| heap.finish())
@@ -1953,8 +1962,12 @@ fn enter_nucleus(
         };
         // Then the gateway, by one ARP exchange on the claimed network
         // function; Frame prints the answer once this call returns.
-        if let Some(nic) = nic {
+        let mut arp_resolved = None;
+        if let Some(nic) = nic.as_deref_mut() {
             let arp = fos_boot::nucleus::resolve_boot_gateway(nic, NET_POLLS);
+            if let Ok(resolved) = arp {
+                arp_resolved = Some(resolved);
+            }
             if cfg.net_tcp_port.is_some() || cfg.net_http_port.is_some() {
                 match arp {
                     Ok(arp) => {
@@ -2019,7 +2032,7 @@ fn enter_nucleus(
         }
         // Then one line on the claimed console; Frame prints what the device
         // took once this call returns.
-        if let Some(console) = console {
+        if let Some(console) = console.as_deref_mut() {
             let arch = if cfg!(target_arch = "aarch64") {
                 "aarch64"
             } else {
@@ -2044,21 +2057,38 @@ fn enter_nucleus(
             Some(Some(copy)) => Ok(copy.as_slice()),
             Some(None) => Err("reason=loaded_probe"),
         };
-        let result = elf.and_then(|elf| {
-            let loaded = loaded.map(|(enter, window, _)| fos_boot::nucleus::LoadedProgram {
-                enter,
-                window,
-                elf,
-                isa: if cfg!(target_arch = "aarch64") {
-                    fos_boot::nucleus::TargetIsa::Aarch64
-                } else {
-                    fos_boot::nucleus::TargetIsa::X86_64
-                },
-                restart: cfg.supervise_restart,
-                service_os_release: slot_os_release.as_deref(),
-            });
-            fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded)
-        });
+        let result = {
+            let mut native_io = if slot_os_release.is_some() {
+                Some(fos_boot::nucleus::NativeLoadedIo {
+                    os_release: slot_os_release.as_deref(),
+                    slot: slot_summary,
+                    console,
+                    net: nic.zip(arp_resolved),
+                    disk,
+                    data_partition,
+                    trial_commit: trial_commit.zip(selection),
+                    next_ephemeral_port: 49_200,
+                })
+            } else {
+                drop(trial_commit);
+                None
+            };
+            elf.and_then(|elf| {
+                let loaded = loaded.map(|(enter, window, _)| fos_boot::nucleus::LoadedProgram {
+                    enter,
+                    window,
+                    elf,
+                    isa: if cfg!(target_arch = "aarch64") {
+                        fos_boot::nucleus::TargetIsa::Aarch64
+                    } else {
+                        fos_boot::nucleus::TargetIsa::X86_64
+                    },
+                    restart: cfg.supervise_restart,
+                    services: native_io.as_mut(),
+                });
+                fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded)
+            })
+        };
         drop(defective);
         drop(slot_os_release);
         drop(sealed);

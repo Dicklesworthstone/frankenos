@@ -1,7 +1,9 @@
 //! Safe composition of the existing Nucleus runtimes at the BSP boundary.
 //! Neither Frame nor Nucleus needs a dependency on the other one's internals.
 
-use crate::cold::{BootMode, CommittedSlot, JournalUpdate, QemuSelection, SlotPlan, VerifiedSlotSummary};
+use crate::cold::{
+    Authority, BootMode, CommittedSlot, JournalUpdate, QemuSelection, SlotPlan, VerifiedSlotSummary,
+};
 use crate::esp::{EspError, Fat16};
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -749,6 +751,33 @@ fn slot_partition(parts: &[GptPartitionSpec], slot: u8) -> Result<GptPartitionSp
     }
 }
 
+/// Persisted trial debit metadata retained on the heap during an active
+/// `Authority::Execute` A/B trial boot so userspace can commit or credit the
+/// boot via `SLOT:COMMIT` without re-reading the journal partition.
+pub struct TrialCommitContext {
+    pub journal_part: GptPartitionSpec,
+    pub debit_sector: Vec<u8>,
+}
+
+/// Complete boot-disk read result, including the optional verified Data
+/// partition extent and active A/B trial commit context for [`NativeLoadedIo`].
+pub struct BootDiskContext {
+    pub capacity: u64,
+    pub sector0: [u8; SECTOR],
+    pub init: SealedInit,
+    pub slot: Option<VerifiedSlotSummary>,
+    pub os_release: Option<Vec<u8>>,
+    pub data_partition: Option<(u64, u64)>,
+    pub trial_commit: Option<TrialCommitContext>,
+}
+
+type RawSlotCheck = (
+    VerifiedSlotSummary,
+    SealedInit,
+    Option<Vec<u8>>,
+    Option<TrialCommitContext>,
+);
+
 #[inline(never)]
 fn check_raw_slot<B: BlockBackend<SECTOR>>(
     backend: &mut B,
@@ -756,7 +785,7 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
     selection: &QemuSelection,
     permit_write: &mut impl FnMut(&B) -> Result<(), &'static str>,
     budget: &mut AllocBudget,
-) -> Result<(VerifiedSlotSummary, SealedInit, Option<Vec<u8>>), &'static str> {
+) -> Result<RawSlotCheck, &'static str> {
     use fos_kernel_crypto::sha256::Sha256;
 
     let mut map = Sha256::new();
@@ -796,6 +825,7 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
             },
             init,
             os_release,
+            None,
         ));
     }
 
@@ -827,6 +857,7 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
                 },
                 init,
                 os_release,
+                None,
             ))
         }
         SlotPlan::Trial {
@@ -858,6 +889,20 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
                 Ok((init, os_release)) => {
                     permit_write(backend).map_err(|_| "raw_journal_write")?;
                     write_raw_journal_sector(backend, parts[4], &debit_write, budget)?;
+                    let trial_commit = if selection.authority() == Authority::Execute {
+                        budget.charge().map_err(|_| "raw_budget")?;
+                        let mut debit_sector = Vec::new();
+                        debit_sector
+                            .try_reserve_exact(debit_write.sector.len())
+                            .map_err(|_| "raw_budget")?;
+                        debit_sector.extend_from_slice(&debit_write.sector);
+                        Some(TrialCommitContext {
+                            journal_part: parts[4],
+                            debit_sector,
+                        })
+                    } else {
+                        None
+                    };
                     return Ok((
                         VerifiedSlotSummary {
                             slot: candidate_slot,
@@ -870,6 +915,7 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
                         },
                         init,
                         os_release,
+                        trial_commit,
                     ));
                 }
                 Err("raw_budget") => return Err("raw_budget"),
@@ -901,6 +947,7 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
                 },
                 prev_init,
                 prev_os_release,
+                None,
             ))
         }
         SlotPlan::ExhaustedRollback {
@@ -934,6 +981,7 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
                 },
                 prev_init,
                 prev_os_release,
+                None,
             ))
         }
     }
@@ -961,6 +1009,7 @@ type BootVolumesFull = (
     SealedInit,
     Option<VerifiedSlotSummary>,
     Option<Vec<u8>>,
+    Option<TrialCommitContext>,
 );
 
 /// Same as [`boot_volumes`], also returning the verified raw slot summary
@@ -973,7 +1022,7 @@ pub fn boot_volumes_with_slot<B: BlockBackend<SECTOR>>(
     permit_write: impl FnMut(&B) -> Result<(), &'static str>,
 ) -> Result<BootVolumesResult, &'static str> {
     boot_volumes_full(backend, bootfs, selection, budget, permit_write)
-        .map(|(v, d, i, s, _)| (v, d, i, s))
+        .map(|(v, d, i, s, _, _)| (v, d, i, s))
 }
 
 #[inline(never)]
@@ -989,12 +1038,14 @@ fn boot_volumes_full<B: BlockBackend<SECTOR>>(
     let mut init = None;
     let mut slot_summary = None;
     let mut slot_os_release = None;
+    let mut trial_commit = None;
     if let Some(selection) = selection {
-        let (summary, sealed, os_release) =
+        let (summary, sealed, os_release, commit_ctx) =
             check_raw_slot(backend, parts.as_slice(), selection, &mut permit_write, budget)?;
         slot_summary = Some(summary);
         init = sealed;
         slot_os_release = os_release;
+        trial_commit = commit_ctx;
     } else {
         // A partial REL.01 table is not a selector-free Frame probe.
         let frame_probe = match parts.as_slice() {
@@ -1016,7 +1067,7 @@ fn boot_volumes_full<B: BlockBackend<SECTOR>>(
         write_data_partition(backend, parts.as_slice(), &record, budget)
             .map(|d| d.map(|(first, blocks)| (first, blocks, record)))
     });
-    Ok((volume, data, init, slot_summary, slot_os_release))
+    Ok((volume, data, init, slot_summary, slot_os_release, trial_commit))
 }
 
 /// Inputs retained across firmware exit, separate from the mutable disk.
@@ -1061,6 +1112,26 @@ pub fn read_boot_disk_with_slot(
     polls: u32,
     bootfs: Option<DiskHandoff<'_>>,
 ) -> Result<DiskBootRead, &'static str> {
+    read_boot_disk_context(disk, polls, bootfs).map(|ctx| {
+        (
+            ctx.capacity,
+            ctx.sector0,
+            ctx.init,
+            ctx.slot,
+            ctx.os_release,
+        )
+    })
+}
+
+/// Same as [`read_boot_disk_with_slot`], also returning the verified GPT Data
+/// partition extent and optional A/B trial commit context for userspace
+/// capability-scoped services.
+#[inline(never)]
+pub fn read_boot_disk_context(
+    disk: &mut dyn Disk,
+    polls: u32,
+    bootfs: Option<DiskHandoff<'_>>,
+) -> Result<BootDiskContext, &'static str> {
     let signed = bootfs.is_some();
     let Session {
         read,
@@ -1069,6 +1140,7 @@ pub fn read_boot_disk_with_slot(
         init,
         slot,
         os_release,
+        trial_commit,
     } = read_disk(disk, polls, bootfs);
     disk.record(
         read.as_ref()
@@ -1089,11 +1161,23 @@ pub fn read_boot_disk_with_slot(
             })
             .map_err(|e| *e),
     );
+    let data_partition = data
+        .as_ref()
+        .ok()
+        .and_then(|d| d.as_ref().map(|(first, blocks, _)| (*first, *blocks)));
     if signed {
         volume?;
         data?;
     }
-    read.map(|(capacity, sector)| (capacity, sector, init, slot, os_release))
+    read.map(|(capacity, sector0)| BootDiskContext {
+        capacity,
+        sector0,
+        init,
+        slot,
+        os_release,
+        data_partition,
+        trial_commit,
+    })
 }
 
 /// QEMU's user-mode network: the address it leases first, and its gateway.
@@ -1506,6 +1590,120 @@ pub fn http_get_on_nic(
     })
 }
 
+/// Perform a general RFC 9293 TCP request/response exchange over the claimed
+/// virtio-net NIC and copy up to `out.len()` peer reply bytes into `out`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_exchange_on_nic(
+    nic: &mut dyn Nic,
+    arp: Arp,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    local_port: u16,
+    payload: &[u8],
+    out: &mut [u8],
+    max_steps: usize,
+    tx_polls: u32,
+    rx_polls: u32,
+) -> Result<usize, &'static str> {
+    if payload.is_empty() || remote_port == 0 || local_port == 0 {
+        return Err("net_arg");
+    }
+    let cfg = L2LinkConfig {
+        local_mac: arp.mac,
+        gateway_mac: arp.gateway_mac,
+        local_ip: arp.ip,
+        remote_ip,
+        local_port,
+        remote_port,
+        seed: 0xF05B_0073_u64 ^ (u64::from(local_port) << 16) ^ u64::from(remote_port),
+    };
+    run_nic_session(nic, |session| {
+        let mut budget = AllocBudget::unlimited();
+        let mut probe_err: Option<ProbeError> = None;
+        let report = tcp_l2_request_response(
+            cfg,
+            payload,
+            0,
+            max_steps,
+            |tx, rx| match session.step(tx, rx, tx_polls, rx_polls) {
+                Ok(got) => Ok(got),
+                Err(e) => {
+                    probe_err = Some(e);
+                    Err(NetError::InvalidTcpState)
+                }
+            },
+            &mut budget,
+        );
+        if let Some(e) = probe_err {
+            return Err(probe_reason(e));
+        }
+        let report = report.map_err(net_err_reason)?;
+        let raw = report.response.as_slice();
+        let take = raw.len().min(out.len());
+        out[..take].copy_from_slice(&raw[..take]);
+        Ok(take)
+    })
+}
+
+/// Complete a wire-format `HTTP/1.0 GET` over the claimed virtio-net NIC,
+/// copying up to `out.len()` response body bytes into `out` and returning
+/// `(status_code, bytes_written)`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn http_fetch_on_nic(
+    nic: &mut dyn Nic,
+    arp: Arp,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    local_port: u16,
+    host: &str,
+    path: &str,
+    out: &mut [u8],
+    max_steps: usize,
+    tx_polls: u32,
+    rx_polls: u32,
+) -> Result<(u16, usize), &'static str> {
+    if remote_port == 0 || local_port == 0 {
+        return Err("net_arg");
+    }
+    let cfg = L2LinkConfig {
+        local_mac: arp.mac,
+        gateway_mac: arp.gateway_mac,
+        local_ip: arp.ip,
+        remote_ip,
+        local_port,
+        remote_port,
+        seed: 0xF05B_0074_u64 ^ (u64::from(local_port) << 16) ^ u64::from(remote_port),
+    };
+    run_nic_session(nic, |session| {
+        let mut budget = AllocBudget::unlimited();
+        let mut probe_err: Option<ProbeError> = None;
+        let resp = http_get_l2(
+            cfg,
+            host,
+            path,
+            max_steps,
+            |tx, rx| match session.step(tx, rx, tx_polls, rx_polls) {
+                Ok(got) => Ok(got),
+                Err(e) => {
+                    probe_err = Some(e);
+                    Err(NetError::InvalidTcpState)
+                }
+            },
+            &mut budget,
+        );
+        if let Some(e) = probe_err {
+            return Err(probe_reason(e));
+        }
+        let resp = resp.map_err(net_err_reason)?;
+        let body = resp.body();
+        let take = body.len().min(out.len());
+        out[..take].copy_from_slice(&body[..take]);
+        Ok((resp.status_code, take))
+    })
+}
+
 /// Polls the console line may take before the write is refused.
 pub const CONSOLE_POLLS: u32 = 50_000_000;
 /// Room for the longest console line: the fixed text, an architecture name
@@ -1611,6 +1809,7 @@ struct Session {
     init: SealedInit,
     slot: Option<VerifiedSlotSummary>,
     os_release: Option<Vec<u8>>,
+    trial_commit: Option<TrialCommitContext>,
 }
 
 impl Session {
@@ -1622,8 +1821,324 @@ impl Session {
             init: None,
             slot: None,
             os_release: None,
+            trial_commit: None,
         }
     }
+}
+
+trait DiskBackendOp {
+    type Output;
+    fn run<B: BlockBackend<SECTOR>>(
+        self,
+        backend: &mut B,
+        budget: &mut AllocBudget,
+    ) -> Result<Self::Output, &'static str>;
+}
+
+#[inline(never)]
+fn with_disk_backend<O: DiskBackendOp>(
+    disk: &mut dyn Disk,
+    polls: u32,
+    op: O,
+) -> Result<O::Output, &'static str> {
+    let Some((layout, reached)) = claimed_layout(disk.claim()) else {
+        return Err("disk_layout");
+    };
+    if !reached {
+        return Err("disk_unmapped");
+    }
+    let [desc, avail, used, buffer] = disk.pages();
+    let frames = ProbeFrames {
+        desc,
+        avail,
+        used,
+        buffer,
+    };
+    if disk.bus_master(true).is_err() {
+        return Err("disk_bus_master");
+    }
+    let port = Borrowed::new(&mut *disk);
+    let (outcome, poisoned) = match VirtioBlkBackend::open(layout, &port, &port, frames, polls) {
+        Err(e) => (Err(probe_reason(e)), e == ProbeError::FramesPoisoned),
+        Ok(mut backend) => {
+            let mut budget = AllocBudget::unlimited();
+            let res = op.run(&mut backend, &mut budget);
+            let p = backend.poisoned();
+            (res, p)
+        }
+    };
+    let refused = port.refused.get();
+    let stopped = disk.bus_master(false);
+    if poisoned || stopped.is_err() {
+        disk.poison();
+    }
+    if stopped.is_err() {
+        return Err("disk_bus_master");
+    }
+    if refused {
+        return Err("disk_refused");
+    }
+    outcome
+}
+
+struct UserBlkWriteOp<'a> {
+    user_first: u64,
+    user_blocks: u64,
+    vol_lba: u64,
+    payload: &'a [u8],
+}
+
+impl DiskBackendOp for UserBlkWriteOp<'_> {
+    type Output = ();
+
+    #[inline(never)]
+    fn run<B: BlockBackend<SECTOR>>(
+        self,
+        backend: &mut B,
+        budget: &mut AllocBudget,
+    ) -> Result<(), &'static str> {
+        let mut record = [0u8; SECTOR];
+        record[..self.payload.len()].copy_from_slice(self.payload);
+        let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
+            .map_err(|_| "blk_runtime")?;
+        let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+        let volume = blockd
+            .mint_or_replace_volume(
+                0,
+                self.user_first,
+                self.user_blocks,
+                rights,
+                Some(1),
+                budget,
+            )
+            .map_err(|_| "blk_mint")?;
+        let sqe = |op, flags, user_data| BlockSqe {
+            op,
+            flags,
+            priority: IoPriority::Normal,
+            volume_slot: volume.slot_index,
+            volume_gen: volume.volume_gen,
+            lba: self.vol_lba,
+            blocks: 1,
+            region_id: 0,
+            trace_id: 0,
+            user_data,
+        };
+        let (Some(transfer), None) = blockd
+            .submit_write_block(
+                0,
+                sqe(BlockOp::Write, SQE_FLAG_FUA, 1),
+                record,
+                true,
+                false,
+                budget,
+            )
+            .map_err(|_| "blk_write")?
+        else {
+            return Err("blk_write");
+        };
+        blockd
+            .submit_flush(0, sqe(BlockOp::Flush, 0, 2), budget)
+            .map_err(|_| "blk_flush")?;
+        blockd
+            .confirm_shard_persistence(transfer, budget)
+            .map_err(|e| match e {
+                BlockError::Backend(BlockStatus::Denied) => "blk_read_only",
+                _ => "blk_device",
+            })?;
+        let ok_order = blockd
+            .completions()
+            .iter()
+            .map(|c| (c.user_data, c.status, c.bytes_transferred))
+            .eq([(1, BlockStatus::Ok, SECTOR as u32), (2, BlockStatus::Ok, 0)]);
+        if !ok_order {
+            return Err("blk_flush");
+        }
+        let mut back = [0u8; SECTOR];
+        let readback = blockd
+            .submit_read(0, sqe(BlockOp::Read, 0, 3), &mut back, budget)
+            .map_err(|_| "blk_readback")?;
+        if (readback.status, readback.bytes_transferred) != (BlockStatus::Ok, SECTOR as u32)
+            || back != record
+        {
+            return Err("blk_readback");
+        }
+        Ok(())
+    }
+}
+
+/// Write a user data sector strictly inside `data_first_lba + 1 .. data_first_lba + data_blocks`
+/// through `BlockDeviceRuntime` with FUA + Flush + confirmed persistence + readback.
+/// Sector `0` of the Data partition (`FOS-DATA-PROBE1`) is strictly unreachable.
+#[inline(never)]
+fn user_blk_write_on_disk(
+    disk: &mut dyn Disk,
+    data_first_lba: u64,
+    data_blocks: u64,
+    rel_sector: u64,
+    payload: &[u8],
+    polls: u32,
+) -> Result<(), &'static str> {
+    if rel_sector == 0 || rel_sector >= data_blocks || data_blocks <= 1 {
+        return Err("out_of_range");
+    }
+    if payload.is_empty() || payload.len() > SECTOR {
+        return Err("bad_arg");
+    }
+    let user_first = data_first_lba.checked_add(1).ok_or("out_of_range")?;
+    let user_blocks = data_blocks - 1;
+    let vol_lba = rel_sector - 1;
+    with_disk_backend(
+        disk,
+        polls,
+        UserBlkWriteOp {
+            user_first,
+            user_blocks,
+            vol_lba,
+            payload,
+        },
+    )
+}
+
+struct UserBlkReadOp<'a> {
+    user_first: u64,
+    user_blocks: u64,
+    vol_lba: u64,
+    out: &'a mut [u8],
+}
+
+impl DiskBackendOp for UserBlkReadOp<'_> {
+    type Output = usize;
+
+    #[inline(never)]
+    fn run<B: BlockBackend<SECTOR>>(
+        self,
+        backend: &mut B,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, &'static str> {
+        let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
+            .map_err(|_| "blk_runtime")?;
+        let volume = blockd
+            .mint_or_replace_volume(
+                0,
+                self.user_first,
+                self.user_blocks,
+                VOL_RIGHT_READ,
+                None,
+                budget,
+            )
+            .map_err(|_| "blk_mint")?;
+        let sqe = BlockSqe {
+            op: BlockOp::Read,
+            flags: 0,
+            priority: IoPriority::Normal,
+            volume_slot: volume.slot_index,
+            volume_gen: volume.volume_gen,
+            lba: self.vol_lba,
+            blocks: 1,
+            region_id: 0,
+            trace_id: 0,
+            user_data: 1,
+        };
+        let mut buf = [0u8; SECTOR];
+        let read = blockd
+            .submit_read(0, sqe, &mut buf, budget)
+            .map_err(|_| "blk_read")?;
+        if (read.status, read.bytes_transferred) != (BlockStatus::Ok, SECTOR as u32) {
+            return Err("blk_read");
+        }
+        let len = self.out.len();
+        self.out.copy_from_slice(&buf[..len]);
+        Ok(len)
+    }
+}
+
+/// Read `out.len()` bytes from user data sector `rel_sector`
+/// (`1 <= rel_sector < data_blocks`) through a read-only `BlockDeviceRuntime` volume.
+#[inline(never)]
+fn user_blk_read_on_disk(
+    disk: &mut dyn Disk,
+    data_first_lba: u64,
+    data_blocks: u64,
+    rel_sector: u64,
+    out: &mut [u8],
+    polls: u32,
+) -> Result<usize, &'static str> {
+    if rel_sector == 0 || rel_sector >= data_blocks || data_blocks <= 1 {
+        return Err("out_of_range");
+    }
+    if out.is_empty() || out.len() > SECTOR {
+        return Err("bad_arg");
+    }
+    let user_first = data_first_lba.checked_add(1).ok_or("out_of_range")?;
+    let user_blocks = data_blocks - 1;
+    let vol_lba = rel_sector - 1;
+    with_disk_backend(
+        disk,
+        polls,
+        UserBlkReadOp {
+            user_first,
+            user_blocks,
+            vol_lba,
+            out,
+        },
+    )
+}
+
+struct JournalWriteOp<'a> {
+    journal_part: GptPartitionSpec,
+    update: &'a JournalUpdate,
+}
+
+impl DiskBackendOp for JournalWriteOp<'_> {
+    type Output = ();
+
+    #[inline(never)]
+    fn run<B: BlockBackend<SECTOR>>(
+        self,
+        backend: &mut B,
+        budget: &mut AllocBudget,
+    ) -> Result<(), &'static str> {
+        write_raw_journal_sector(backend, self.journal_part, self.update, budget)
+    }
+}
+
+/// Compact summary returned to userspace after a durable `SLOT:COMMIT` journal
+/// write (avoids returning the 512-byte journal sector across stack frames).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrialCommitResult {
+    pub slot: u8,
+    pub generation: u64,
+    pub committed: bool,
+    pub healthy_credits: u8,
+    pub required_boots: u8,
+}
+
+/// Persist an authenticated `FOSJRNL1` healthy-boot credit/commit sector to
+/// `COLD-JOURNAL` via `BlockDeviceRuntime` FUA + Flush + readback.
+#[inline(never)]
+fn commit_trial_on_disk(
+    disk: &mut dyn Disk,
+    ctx: &TrialCommitContext,
+    selection: &QemuSelection,
+    polls: u32,
+) -> Result<TrialCommitResult, &'static str> {
+    let credit = selection.credit_trial_boot(&ctx.debit_sector)?;
+    with_disk_backend(
+        disk,
+        polls,
+        JournalWriteOp {
+            journal_part: ctx.journal_part,
+            update: &credit.update,
+        },
+    )?;
+    Ok(TrialCommitResult {
+        slot: credit.slot,
+        generation: credit.generation,
+        committed: credit.committed,
+        healthy_credits: credit.healthy_credits,
+        required_boots: credit.required_boots,
+    })
 }
 
 fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -> Session {
@@ -1671,14 +2186,21 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
         ),
     };
     let mut poisoned = read == Err(ProbeError::FramesPoisoned);
-    let (volume, data, init, slot, os_release) = if poisoned {
+    let (volume, data, init, slot, os_release, trial_commit) = if poisoned {
         let reason = probe_reason(ProbeError::FramesPoisoned);
-        (Err(reason), Err(reason), None, None, None)
+        (Err(reason), Err(reason), None, None, None, None)
     } else {
         match VirtioBlkBackend::open(layout, &port, &port, frames, polls) {
             Err(e) => {
                 poisoned = e == ProbeError::FramesPoisoned;
-                (Err(probe_reason(e)), Err(probe_reason(e)), None, None, None)
+                (
+                    Err(probe_reason(e)),
+                    Err(probe_reason(e)),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             }
             Ok(mut backend) => {
                 let budget = &mut AllocBudget::unlimited();
@@ -1705,10 +2227,10 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
                 };
                 poisoned = backend.poisoned();
                 match result {
-                    Ok((volume, data, init, slot, os_release)) => {
-                        (Ok(volume), data, init, slot, os_release)
+                    Ok((volume, data, init, slot, os_release, trial_commit)) => {
+                        (Ok(volume), data, init, slot, os_release, trial_commit)
                     }
-                    Err(reason) => (Err(reason), Err(reason), None, None, None),
+                    Err(reason) => (Err(reason), Err(reason), None, None, None, None),
                 }
             }
         }
@@ -1733,6 +2255,7 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
         init,
         slot,
         os_release,
+        trial_commit,
     }
 }
 
@@ -2297,11 +2820,249 @@ fn verify_copy(
     Ok(())
 }
 
+/// Capability-governed I/O backend backing a loaded program's bootstrap and
+/// opened device/service channels (`R8` on x86_64 / `X2` on aarch64).
+/// Implemented by [`NativeLoadedIo`] on real QEMU virtio hardware and by an
+/// in-memory simulator in host tests (Constraint C4).
+pub trait LoadedIo {
+    fn os_release(&self) -> Option<&[u8]>;
+    fn slot_info(&self) -> Option<VerifiedSlotSummary>;
+    fn slot_commit(&mut self) -> Result<TrialCommitResult, &'static str>;
+    fn has_console(&self) -> bool;
+    fn console_write(&mut self, bytes: &[u8]) -> Result<usize, &'static str>;
+    fn net_info(&self) -> Option<([u8; 4], [u8; 4])>;
+    fn net_tcp(&mut self, port: u16, payload: &[u8], out: &mut [u8]) -> Result<usize, &'static str>;
+    fn net_http(
+        &mut self,
+        port: u16,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<(u16, usize), &'static str>;
+    fn blk_info(&self) -> Option<(u64, u64)>;
+    fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str>;
+    fn blk_read(&mut self, rel_sector: u64, out: &mut [u8]) -> Result<usize, &'static str>;
+}
+
+/// Zero-sized fallback [`LoadedIo`] used when no kernel service channel is attached.
+pub struct NoLoadedIo;
+
+impl LoadedIo for NoLoadedIo {
+    fn os_release(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn slot_info(&self) -> Option<VerifiedSlotSummary> {
+        None
+    }
+
+    fn slot_commit(&mut self) -> Result<TrialCommitResult, &'static str> {
+        Err("no_dev")
+    }
+
+    fn has_console(&self) -> bool {
+        false
+    }
+
+    fn console_write(&mut self, _bytes: &[u8]) -> Result<usize, &'static str> {
+        Err("no_dev")
+    }
+
+    fn net_info(&self) -> Option<([u8; 4], [u8; 4])> {
+        None
+    }
+
+    fn net_tcp(
+        &mut self,
+        _port: u16,
+        _payload: &[u8],
+        _out: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        Err("no_dev")
+    }
+
+    fn net_http(
+        &mut self,
+        _port: u16,
+        _path: &str,
+        _out: &mut [u8],
+    ) -> Result<(u16, usize), &'static str> {
+        Err("no_dev")
+    }
+
+    fn blk_info(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    fn blk_write(&mut self, _rel_sector: u64, _data: &[u8]) -> Result<(), &'static str> {
+        Err("no_dev")
+    }
+
+    fn blk_read(&mut self, _rel_sector: u64, _out: &mut [u8]) -> Result<usize, &'static str> {
+        Err("no_dev")
+    }
+}
+
+/// Real QEMU virtio hardware + verified A/B slot backend for loaded programs.
+pub struct NativeLoadedIo<'a, 'c, 'n, 'd> {
+    pub os_release: Option<&'a [u8]>,
+    pub slot: Option<VerifiedSlotSummary>,
+    pub console: Option<&'c mut (dyn Console + 'c)>,
+    pub net: Option<(&'n mut (dyn Nic + 'n), Arp)>,
+    pub disk: Option<&'d mut (dyn Disk + 'd)>,
+    pub data_partition: Option<(u64, u64)>,
+    pub trial_commit: Option<(TrialCommitContext, &'a QemuSelection)>,
+    pub next_ephemeral_port: u16,
+}
+
+impl NativeLoadedIo<'_, '_, '_, '_> {
+    #[inline(never)]
+    fn alloc_local_port(&mut self) -> u16 {
+        let port = if self.next_ephemeral_port < 49_200 {
+            49_200
+        } else {
+            self.next_ephemeral_port
+        };
+        self.next_ephemeral_port = if port >= 60_000 { 49_200 } else { port + 1 };
+        port
+    }
+}
+
+impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
+    fn os_release(&self) -> Option<&[u8]> {
+        self.os_release
+    }
+
+    fn slot_info(&self) -> Option<VerifiedSlotSummary> {
+        self.slot
+    }
+
+    #[inline(never)]
+    fn slot_commit(&mut self) -> Result<TrialCommitResult, &'static str> {
+        let Some(disk) = self.disk.as_deref_mut() else {
+            return Err("no_dev");
+        };
+        let Some((ref ctx, selection)) = self.trial_commit else {
+            return Err("not_trial");
+        };
+        let credit = commit_trial_on_disk(disk, ctx, selection, DISK_POLLS)?;
+        self.trial_commit = None;
+        if let Some(summary) = self.slot.as_mut() {
+            summary.slot = credit.slot;
+            summary.generation = credit.generation;
+            if credit.committed {
+                summary.mode = BootMode::Committed;
+            }
+        }
+        Ok(credit)
+    }
+
+    fn has_console(&self) -> bool {
+        self.console.is_some()
+    }
+
+    #[inline(never)]
+    fn console_write(&mut self, bytes: &[u8]) -> Result<usize, &'static str> {
+        let Some(console) = self.console.as_deref_mut() else {
+            return Err("no_dev");
+        };
+        if bytes.is_empty()
+            || bytes.len() > CONSOLE_LINE
+            || !bytes
+                .iter()
+                .all(|&b| matches!(b, 0x20..=0x7E | b'\n' | b'\t'))
+        {
+            return Err("bad_arg");
+        }
+        print_console(console, bytes, CONSOLE_POLLS)?;
+        Ok(bytes.len())
+    }
+
+    fn net_info(&self) -> Option<([u8; 4], [u8; 4])> {
+        self.net.as_ref().map(|(_, arp)| (arp.ip, LAB_GATEWAY))
+    }
+
+    #[inline(never)]
+    fn net_tcp(&mut self, port: u16, payload: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
+        let local_port = self.alloc_local_port();
+        let Some((nic, arp)) = self.net.as_mut() else {
+            return Err("no_dev");
+        };
+        tcp_exchange_on_nic(
+            *nic,
+            *arp,
+            LAB_GATEWAY,
+            port,
+            local_port,
+            payload,
+            out,
+            64,
+            NET_POLLS,
+            NET_TCP_RX_POLLS,
+        )
+    }
+
+    #[inline(never)]
+    fn net_http(
+        &mut self,
+        port: u16,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<(u16, usize), &'static str> {
+        let local_port = self.alloc_local_port();
+        let Some((nic, arp)) = self.net.as_mut() else {
+            return Err("no_dev");
+        };
+        http_fetch_on_nic(
+            *nic,
+            *arp,
+            LAB_GATEWAY,
+            port,
+            local_port,
+            "10.0.2.2",
+            path,
+            out,
+            64,
+            NET_POLLS,
+            NET_TCP_RX_POLLS,
+        )
+    }
+
+    fn blk_info(&self) -> Option<(u64, u64)> {
+        if self.disk.is_some() {
+            self.data_partition
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str> {
+        let Some(disk) = self.disk.as_deref_mut() else {
+            return Err("no_dev");
+        };
+        let Some((first_lba, blocks)) = self.data_partition else {
+            return Err("no_dev");
+        };
+        user_blk_write_on_disk(disk, first_lba, blocks, rel_sector, data, DISK_POLLS)
+    }
+
+    #[inline(never)]
+    fn blk_read(&mut self, rel_sector: u64, out: &mut [u8]) -> Result<usize, &'static str> {
+        let Some(disk) = self.disk.as_deref_mut() else {
+            return Err("no_dev");
+        };
+        let Some((first_lba, blocks)) = self.data_partition else {
+            return Err("no_dev");
+        };
+        user_blk_read_on_disk(disk, first_lba, blocks, rel_sector, out, DISK_POLLS)
+    }
+}
+
 /// The second process (`fos-jotdz`): one static ELF that is part of the
 /// loader image, never a boot-archive file. Nucleus validates it, composes
 /// its pages and System V stack for Frame's window, and runs it in its own
 /// funded process region until `thread_exit`.
-pub struct LoadedProgram<'a> {
+pub struct LoadedProgram<'a, I: LoadedIo = NoLoadedIo> {
     pub enter: &'a mut LoadedEntry<'a>,
     pub window: LoadedWindow,
     pub elf: &'a [u8],
@@ -2309,10 +3070,10 @@ pub struct LoadedProgram<'a> {
     /// `supervise=restart` (`fos-lbmwn`): kill the first instance at its
     /// first yield, prove its authority dead, then start a fresh one.
     pub restart: bool,
-    /// Optional verified `/etc/os-release` bytes from the active `STO.02`
-    /// bootfs, served over the process's bootstrap `NUC.07` IPC channel
-    /// (`R8` on x86_64 / `X2` on aarch64) when `Some`.
-    pub service_os_release: Option<&'a [u8]>,
+    /// Optional capability-governed kernel service backend (verified `STO.02`
+    /// bootfs, A/B slot info/commit, and scoped `CON`/`NET`/`BLK` endpoints)
+    /// attached via the bootstrap `NUC.07` IPC channel (`R8` / `X2`).
+    pub services: Option<&'a mut I>,
 }
 
 /// A defect the loader puts into its own copy of the loaded program's ELF
@@ -2401,9 +3162,9 @@ impl LoadedDefect {
 /// `argv[0]` of the loaded program. It has no environment.
 pub const LOADED_NAME: &str = "init";
 /// The calls each loaded instance is funded for (enough for full ABI query,
-/// capability handle, nested region, and NUC.07 channel IPC exercises alongside
-/// yields and exit).
-pub const LOADED_CALL_COUNT: u64 = 48;
+/// capability handle, nested region, NUC.07 channel IPC, and capability-scoped
+/// console/network/storage/slot service exercises alongside yields and exit).
+pub const LOADED_CALL_COUNT: u64 = 96;
 /// Capability bitmap returned in `RDX`/`X1` by `abi_query(0)`.
 pub const LOADED_ABI_CAPS: u64 = (1 << ABI_QUERY_ID)
     | (1 << HANDLE_CLOSE_ID)
@@ -2421,15 +3182,15 @@ const LOADED_THREAD: u64 = 4;
 /// The thread of the instance its supervisor kills (`fos-lbmwn`).
 const KILLED_THREAD: u64 = 5;
 /// The handle table slots each loaded instance is granted.
-const LOADED_ENTRIES: u64 = 12;
+const LOADED_ENTRIES: u64 = 16;
 /// Memory units funded per loaded instance (entries + kernel objects + nested subregions).
-const LOADED_MEMORY: u64 = 32;
+const LOADED_MEMORY: u64 = 48;
 /// Maximum nested child regions one loaded instance may carve via `region_open`.
 const MAX_LOADED_SUBREGIONS: usize = 4;
 /// Maximum `NUC.07` channel pairs one loaded instance may hold simultaneously.
-const MAX_LOADED_CHANNELS: usize = 4;
+const MAX_LOADED_CHANNELS: usize = 8;
 /// Maximum in-flight transferred capability handles escrowed in channels.
-const MAX_LOADED_ESCROW: usize = 8;
+const MAX_LOADED_ESCROW: usize = 12;
 const LOADED_GRANT: Budget = Budget {
     // One protected unit for teardown plus memory/object/subregion headroom.
     cpu: LOADED_CALL_COUNT + 1 + LOADED_MEMORY,
@@ -2562,9 +3323,9 @@ struct LoadedRun {
 /// Run the loaded program to `thread_exit`. Under `restart` (`fos-lbmwn`)
 /// the supervisor first runs an instance it kills at its first yield; the
 /// one that exits is a fresh load into a fresh region with a fresh grant.
-fn run_loaded(
+fn run_loaded<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
-    program: LoadedProgram<'_>,
+    program: LoadedProgram<'_, I>,
     budget: &mut AllocBudget,
 ) -> Result<LoadedRun, &'static str> {
     let LoadedProgram {
@@ -2573,7 +3334,7 @@ fn run_loaded(
         elf,
         isa,
         restart,
-        service_os_release,
+        mut services,
     } = program;
     let killed = if restart {
         let composed = compose_loaded(elf, isa, window, budget)?;
@@ -2583,21 +3344,24 @@ fn run_loaded(
             composed,
             KILLED_THREAD,
             None,
-            service_os_release,
+            services.as_deref_mut(),
             budget,
         )?)
     } else {
         None
     };
     let composed = compose_loaded(elf, isa, window, budget)?;
-    let dead = killed.map(|instance| instance.handles);
+    let dead = killed.map(|instance| DeadInstance {
+        handles: instance.handles,
+        extra_handles: instance.extra_handles,
+    });
     let ran = run_instance(
         sched,
         enter,
         composed,
         LOADED_THREAD,
         dead,
-        service_os_release,
+        services,
         budget,
     )?;
     Ok(LoadedRun {
@@ -2686,11 +3450,20 @@ fn grant_loaded(
 }
 
 #[derive(Clone, Copy)]
+struct DeadInstance {
+    handles: UserHandles,
+    /// Additional bootstrap/device capability handles held by the killed
+    /// instance that must also be dead once its region closes.
+    extra_handles: [Option<HandleValue>; 4],
+}
+
+#[derive(Clone, Copy)]
 struct Instance {
     spent: u64,
     refund: u64,
     subregions_closed: u64,
     handles: UserHandles,
+    extra_handles: [Option<HandleValue>; 4],
 }
 
 const fn abi_err_bits(err: AbiErr) -> u64 {
@@ -2735,6 +3508,18 @@ const fn map_channel_err(err: ChannelError) -> AbiErr {
     }
 }
 
+/// Which kernel-side capability service owns a channel pair's server endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceKind {
+    Bootstrap,
+    Console,
+    Net,
+    Block,
+}
+
+/// `(dst_ep_idx, msg_seq, escrowed_handle, attenuated_rights, record_dead)`
+type EscrowEntry = (usize, u64, HandleValue, Rights, bool);
+
 /// Heap-boxed IPC + nested-region state for one live loaded process.
 /// Lazily allocated on first `region_open`, `channel_create`, or bootstrap
 /// service attachment so simple programs pay zero extra heap or stack cost.
@@ -2744,13 +3529,26 @@ struct LoadedIpcState {
     svc_tid: ChanThreadId,
     endpoints: [Option<EndpointRef>; MAX_LOADED_CHANNELS * 2],
     closed: [bool; MAX_LOADED_CHANNELS * 2],
-    service_user_ep: Option<EndpointRef>,
-    service_kernel_ep: Option<EndpointRef>,
+    service_kinds: [Option<ServiceKind>; MAX_LOADED_CHANNELS * 2],
+    /// Bootstrap + opened device capability handles minted into `handles.table`
+    /// so `supervise=restart` proves every one of them dies with its region.
+    issued_service_handles: [Option<HandleValue>; 4],
     escrow_table: Option<TableId>,
-    /// `(dst_ep_idx, msg_seq, escrowed_handle, attenuated_rights)`
-    escrow_entries: [Option<(usize, u64, HandleValue, Rights)>; MAX_LOADED_ESCROW],
+    escrow_entries: [Option<EscrowEntry>; MAX_LOADED_ESCROW],
     subregions: [Option<RegionId>; MAX_LOADED_SUBREGIONS],
     subregions_closed: u64,
+}
+
+impl LoadedIpcState {
+    fn record_issued_service_handle(&mut self, hv: HandleValue) {
+        if let Some(slot) = self
+            .issued_service_handles
+            .iter_mut()
+            .find(|s| s.is_none())
+        {
+            *slot = Some(hv);
+        }
+    }
 }
 
 #[inline(never)]
@@ -2790,8 +3588,8 @@ fn ensure_loaded_ipc<'a>(
             svc_tid,
             endpoints: [None; MAX_LOADED_CHANNELS * 2],
             closed: [false; MAX_LOADED_CHANNELS * 2],
-            service_user_ep: None,
-            service_kernel_ep: None,
+            service_kinds: [None; MAX_LOADED_CHANNELS * 2],
+            issued_service_handles: [None; 4],
             escrow_table: None,
             escrow_entries: [None; MAX_LOADED_ESCROW],
             subregions: [None; MAX_LOADED_SUBREGIONS],
@@ -2818,7 +3616,8 @@ fn attach_service_channel(
     opts.kind = ObjectKind::ChannelEndpoint;
     opts.initial_rights = Rights::READ
         .union(Rights::WRITE)
-        .union(Rights::DUPLICATE);
+        .union(Rights::DUPLICATE)
+        .union(Rights::TRANSFER);
     let mut access = sched.process_access().map_err(|_| REGION)?;
     let hv = access
         .create_object(handles.table, handles.child, opts, None, budget)
@@ -2827,8 +3626,8 @@ fn attach_service_channel(
     ipc.endpoints[1] = Some(kernel_ep);
     ipc.closed[0] = false;
     ipc.closed[1] = false;
-    ipc.service_user_ep = Some(user_ep);
-    ipc.service_kernel_ep = Some(kernel_ep);
+    ipc.service_kinds[0] = Some(ServiceKind::Bootstrap);
+    ipc.record_issued_service_handle(hv);
     encode_handle(hv).map_err(|_| REGION)
 }
 
@@ -3096,14 +3895,490 @@ fn loaded_channel_create(
     (bits_a, bits_b)
 }
 
+fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 20 {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+struct BoundedSlice<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> BoundedSlice<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let take = bytes.len().min(avail);
+        if take > 0 {
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+        }
+    }
+
+    fn push_u64(&mut self, mut val: u64) {
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        if val == 0 {
+            self.push_bytes(b"0");
+            return;
+        }
+        while val > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (val % 10) as u8;
+            val /= 10;
+        }
+        self.push_bytes(&tmp[i..]);
+    }
+
+    fn push_ipv4(&mut self, ip: [u8; 4]) {
+        for (idx, &oct) in ip.iter().enumerate() {
+            if idx > 0 {
+                self.push_bytes(b".");
+            }
+            self.push_u64(u64::from(oct));
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// Mint a capability-scoped device/service channel endpoint in `ipc.escrow_table`
+/// and send `ok_label` with the escrowed handle attached to the bootstrap channel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn loaded_channel_send(
+fn open_service_endpoint(
+    sched: &mut Scheduler<'_>,
+    handles: UserHandles,
+    ipc: &mut LoadedIpcState,
+    dst_ep_idx: usize,
+    svc_ep: EndpointRef,
+    kind: ServiceKind,
+    ok_label: &[u8],
+    budget: &mut AllocBudget,
+) {
+    let send_err = |ipc: &mut LoadedIpcState, msg: &[u8], budget: &mut AllocBudget| {
+        let _ = ipc.channels.channel_send_one_way(None, svc_ep, msg, &[], budget);
+    };
+    let Some(pair) = (0..MAX_LOADED_CHANNELS)
+        .find(|&p| ipc.endpoints[p * 2].is_none() && ipc.endpoints[p * 2 + 1].is_none())
+    else {
+        send_err(ipc, b"ERR:LIMIT", budget);
+        return;
+    };
+    let Some(esc_slot) = ipc.escrow_entries.iter().position(Option::is_none) else {
+        send_err(ipc, b"ERR:LIMIT", budget);
+        return;
+    };
+    let (idx_u, idx_k) = (pair * 2, pair * 2 + 1);
+    let Ok((user_ep, kernel_ep)) =
+        ipc.channels
+            .create_channel(ipc.user_tid, ipc.svc_tid, 4, MAX_LOADED_IO, 1, budget)
+    else {
+        send_err(ipc, b"ERR:NOMEM", budget);
+        return;
+    };
+    let rights = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::DUPLICATE)
+        .union(Rights::TRANSFER)
+        .union(Rights::REVOKE);
+    let mut opts = CreateOptions::value_cell(idx_u as u64);
+    opts.kind = ObjectKind::ChannelEndpoint;
+    opts.initial_rights = rights;
+    let Ok(mut access) = sched.process_access() else {
+        let _ = ipc.channels.close_endpoint(user_ep, false);
+        let _ = ipc.channels.close_endpoint(kernel_ep, false);
+        send_err(ipc, b"ERR:STATE", budget);
+        return;
+    };
+    let escrow_table = match ipc.escrow_table {
+        Some(t) => t,
+        None => match access.create_escrow_table(handles.child, MAX_LOADED_ESCROW, budget) {
+            Ok(t) => {
+                ipc.escrow_table = Some(t);
+                t
+            }
+            Err(_) => {
+                let _ = ipc.channels.close_endpoint(user_ep, false);
+                let _ = ipc.channels.close_endpoint(kernel_ep, false);
+                send_err(ipc, b"ERR:NOMEM", budget);
+                return;
+            }
+        },
+    };
+    let Ok(esc_hv) = access.create_object(escrow_table, handles.child, opts, None, budget) else {
+        let _ = ipc.channels.close_endpoint(user_ep, false);
+        let _ = ipc.channels.close_endpoint(kernel_ep, false);
+        send_err(ipc, b"ERR:LIMIT", budget);
+        return;
+    };
+    let Ok(reply_seq) =
+        ipc.channels
+            .channel_send_one_way(None, svc_ep, ok_label, &[], budget)
+    else {
+        let _ = access.release_handle(escrow_table, esc_hv, budget);
+        let _ = ipc.channels.close_endpoint(user_ep, false);
+        let _ = ipc.channels.close_endpoint(kernel_ep, false);
+        return;
+    };
+    ipc.endpoints[idx_u] = Some(user_ep);
+    ipc.endpoints[idx_k] = Some(kernel_ep);
+    ipc.closed[idx_u] = false;
+    ipc.closed[idx_k] = false;
+    ipc.service_kinds[idx_u] = Some(kind);
+    ipc.escrow_entries[esc_slot] = Some((dst_ep_idx, reply_seq, esc_hv, rights, true));
+}
+
+/// Fallibly allocate a zero-initialized heap buffer charged to `budget`.
+/// Uses `try_reserve_exact` + `resize` instead of `vec![0; len]` so OOM
+/// stays fallible in the kernel (`FOS-INV-20`).
+#[allow(clippy::slow_vector_initialization)]
+fn alloc_zeroed_buf(len: usize, budget: &mut AllocBudget) -> Option<Vec<u8>> {
+    budget.charge().ok()?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    Some(buf)
+}
+
+/// Dispatch one capability-scoped request sent to a kernel service endpoint
+/// (`Bootstrap`, `Console`, `Net`, or `Block`) and queue its reply on the peer.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn handle_service_send<I: LoadedIo>(
+    sched: &mut Scheduler<'_>,
+    handles: UserHandles,
+    ipc: &mut LoadedIpcState,
+    ep_idx: usize,
+    kind: ServiceKind,
+    services: &mut I,
+    budget: &mut AllocBudget,
+) {
+    let Some(svc_ep) = ipc.endpoints.get(ep_idx ^ 1).copied().flatten() else {
+        return;
+    };
+    let Ok(Some(req)) = ipc.channels.channel_receive(svc_ep, budget) else {
+        return;
+    };
+    let body = req.payload.as_slice();
+    let Some(mut reply_storage) = alloc_zeroed_buf(MAX_LOADED_IO, budget) else {
+        return;
+    };
+    let mut reply = BoundedSlice::new(reply_storage.as_mut_slice());
+    match kind {
+        ServiceKind::Bootstrap => {
+            if body == b"GET:/etc/os-release" {
+                if let Some(os_release) = services.os_release() {
+                    reply.push_bytes(os_release);
+                } else {
+                    reply.push_bytes(b"ERR:ENOENT");
+                }
+            } else if body == b"SLOT:INFO" {
+                if let Some(summary) = services.slot_info() {
+                    reply.push_bytes(b"OK:slot=");
+                    reply.push_u64(u64::from(summary.slot));
+                    reply.push_bytes(b" gen=");
+                    reply.push_u64(summary.generation);
+                    match summary.mode {
+                        BootMode::Committed => {
+                            reply.push_bytes(b" mode=committed rem=0");
+                        }
+                        BootMode::Trial {
+                            remaining_attempts, ..
+                        } => {
+                            reply.push_bytes(b" mode=trial rem=");
+                            reply.push_u64(u64::from(remaining_attempts));
+                        }
+                        BootMode::RolledBack { .. } => {
+                            reply.push_bytes(b" mode=rolled_back rem=0");
+                        }
+                    }
+                    reply.push_bytes(if summary.ab_mode { b" ab=1" } else { b" ab=0" });
+                } else {
+                    reply.push_bytes(b"ERR:NO_DEV");
+                }
+            } else if body == b"SLOT:COMMIT" {
+                match services.slot_commit() {
+                    Ok(credit) => {
+                        if credit.committed {
+                            reply.push_bytes(b"OK:committed slot=");
+                            reply.push_u64(u64::from(credit.slot));
+                            reply.push_bytes(b" gen=");
+                            reply.push_u64(credit.generation);
+                        } else {
+                            reply.push_bytes(b"OK:credited slot=");
+                            reply.push_u64(u64::from(credit.slot));
+                            reply.push_bytes(b" gen=");
+                            reply.push_u64(credit.generation);
+                            reply.push_bytes(b" credits=");
+                            reply.push_u64(u64::from(credit.healthy_credits));
+                            reply.push_bytes(b"/");
+                            reply.push_u64(u64::from(credit.required_boots));
+                        }
+                    }
+                    Err("not_trial") => {
+                        reply.push_bytes(b"ERR:NOT_TRIAL");
+                    }
+                    Err("no_dev") => {
+                        reply.push_bytes(b"ERR:NO_DEV");
+                    }
+                    Err(reason) => {
+                        reply.push_bytes(b"ERR:IO:");
+                        reply.push_bytes(reason.as_bytes());
+                    }
+                }
+            } else if body == b"OPEN:CON" {
+                if services.has_console() {
+                    open_service_endpoint(
+                        sched,
+                        handles,
+                        ipc,
+                        ep_idx,
+                        svc_ep,
+                        ServiceKind::Console,
+                        b"OK:CON",
+                        budget,
+                    );
+                    return;
+                }
+                reply.push_bytes(b"ERR:NO_DEV");
+            } else if body == b"OPEN:NET" {
+                if services.net_info().is_some() {
+                    open_service_endpoint(
+                        sched,
+                        handles,
+                        ipc,
+                        ep_idx,
+                        svc_ep,
+                        ServiceKind::Net,
+                        b"OK:NET",
+                        budget,
+                    );
+                    return;
+                }
+                reply.push_bytes(b"ERR:NO_DEV");
+            } else if body == b"OPEN:BLK" {
+                if services.blk_info().is_some() {
+                    open_service_endpoint(
+                        sched,
+                        handles,
+                        ipc,
+                        ep_idx,
+                        svc_ep,
+                        ServiceKind::Block,
+                        b"OK:BLK",
+                        budget,
+                    );
+                    return;
+                }
+                reply.push_bytes(b"ERR:NO_DEV");
+            } else {
+                reply.push_bytes(b"ERR:ENOENT");
+            }
+        }
+        ServiceKind::Console => {
+            if let Some(text) = body.strip_prefix(b"CON:WRITE:") {
+                match services.console_write(text) {
+                    Ok(n) => {
+                        reply.push_bytes(b"OK:");
+                        reply.push_u64(n as u64);
+                    }
+                    Err("bad_arg") => {
+                        reply.push_bytes(b"ERR:BAD_ARG");
+                    }
+                    Err("no_dev") => {
+                        reply.push_bytes(b"ERR:NO_DEV");
+                    }
+                    Err(r) => {
+                        reply.push_bytes(b"ERR:IO:");
+                        reply.push_bytes(r.as_bytes());
+                    }
+                }
+            } else {
+                reply.push_bytes(b"ERR:BAD_CMD");
+            }
+        }
+        ServiceKind::Net => {
+            if body == b"NET:INFO" {
+                if let Some((ip, gw)) = services.net_info() {
+                    reply.push_bytes(b"OK:ip=");
+                    reply.push_ipv4(ip);
+                    reply.push_bytes(b" gw=");
+                    reply.push_ipv4(gw);
+                } else {
+                    reply.push_bytes(b"ERR:NO_DEV");
+                }
+            } else if let Some(rest) = body.strip_prefix(b"TCP:") {
+                if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Some(port) =
+                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
+                    && port > 0
+                    && !rest[colon + 1..].is_empty()
+                {
+                    let cap = MAX_LOADED_IO.saturating_sub(3);
+                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
+                        match services.net_tcp(port, &rest[colon + 1..], scratch.as_mut_slice()) {
+                            Ok(n) => {
+                                reply.push_bytes(b"OK:");
+                                reply.push_bytes(&scratch[..n.min(cap)]);
+                            }
+                            Err("no_dev") => {
+                                reply.push_bytes(b"ERR:NO_DEV");
+                            }
+                            Err(r) => {
+                                reply.push_bytes(b"ERR:NET:");
+                                reply.push_bytes(r.as_bytes());
+                            }
+                        }
+                    } else {
+                        reply.push_bytes(b"ERR:NOMEM");
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
+            } else if let Some(rest) = body.strip_prefix(b"HTTP:") {
+                if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Some(port) =
+                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
+                    && port > 0
+                    && let Ok(path) = core::str::from_utf8(&rest[colon + 1..])
+                    && path.starts_with('/')
+                {
+                    let cap = MAX_LOADED_IO.saturating_sub(12);
+                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
+                        match services.net_http(port, path, scratch.as_mut_slice()) {
+                            Ok((status, n)) => {
+                                reply.push_bytes(b"OK:");
+                                reply.push_u64(u64::from(status));
+                                reply.push_bytes(b":");
+                                reply.push_bytes(&scratch[..n.min(cap)]);
+                            }
+                            Err("no_dev") => {
+                                reply.push_bytes(b"ERR:NO_DEV");
+                            }
+                            Err(r) => {
+                                reply.push_bytes(b"ERR:NET:");
+                                reply.push_bytes(r.as_bytes());
+                            }
+                        }
+                    } else {
+                        reply.push_bytes(b"ERR:NOMEM");
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
+            } else {
+                reply.push_bytes(b"ERR:BAD_CMD");
+            }
+        }
+        ServiceKind::Block => {
+            if body == b"BLK:INFO" {
+                if let Some((base, count)) = services.blk_info() {
+                    reply.push_bytes(b"OK:base=");
+                    reply.push_u64(base);
+                    reply.push_bytes(b" count=");
+                    reply.push_u64(count);
+                    reply.push_bytes(b" user_start=1");
+                } else {
+                    reply.push_bytes(b"ERR:NO_DEV");
+                }
+            } else if let Some(rest) = body.strip_prefix(b"BLK:WRITE:") {
+                if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Some(rel) = parse_u64_ascii(&rest[..colon])
+                    && !rest[colon + 1..].is_empty()
+                {
+                    let payload = &rest[colon + 1..];
+                    match services.blk_write(rel, payload) {
+                        Ok(()) => {
+                            reply.push_bytes(b"OK:");
+                            reply.push_u64(rel);
+                            reply.push_bytes(b":");
+                            reply.push_u64(payload.len() as u64);
+                        }
+                        Err("out_of_range") => {
+                            reply.push_bytes(b"ERR:OUT_OF_RANGE");
+                        }
+                        Err("bad_arg") => {
+                            reply.push_bytes(b"ERR:BAD_ARG");
+                        }
+                        Err("no_dev") => {
+                            reply.push_bytes(b"ERR:NO_DEV");
+                        }
+                        Err(r) => {
+                            reply.push_bytes(b"ERR:IO:");
+                            reply.push_bytes(r.as_bytes());
+                        }
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
+            } else if let Some(rest) = body.strip_prefix(b"BLK:READ:") {
+                if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Some(rel) = parse_u64_ascii(&rest[..colon])
+                    && let Some(len) =
+                        parse_u64_ascii(&rest[colon + 1..]).and_then(|v| usize::try_from(v).ok())
+                    && len > 0
+                    && len <= MAX_LOADED_IO.saturating_sub(3)
+                {
+                    if let Some(mut scratch) = alloc_zeroed_buf(len, budget) {
+                        match services.blk_read(rel, scratch.as_mut_slice()) {
+                            Ok(n) => {
+                                reply.push_bytes(b"OK:");
+                                reply.push_bytes(&scratch[..n.min(len)]);
+                            }
+                            Err("out_of_range") => {
+                                reply.push_bytes(b"ERR:OUT_OF_RANGE");
+                            }
+                            Err("bad_arg") => {
+                                reply.push_bytes(b"ERR:BAD_ARG");
+                            }
+                            Err("no_dev") => {
+                                reply.push_bytes(b"ERR:NO_DEV");
+                            }
+                            Err(r) => {
+                                reply.push_bytes(b"ERR:IO:");
+                                reply.push_bytes(r.as_bytes());
+                            }
+                        }
+                    } else {
+                        reply.push_bytes(b"ERR:NOMEM");
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
+            } else {
+                reply.push_bytes(b"ERR:BAD_CMD");
+            }
+        }
+    }
+    let _ = ipc
+        .channels
+        .channel_send_one_way(None, svc_ep, reply.as_slice(), &[], budget);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn loaded_channel_send<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
     enter: &mut LoadedEntry<'_>,
     handles: UserHandles,
     ipc_box: &mut [LoadedIpcState],
-    service_os_release: Option<&[u8]>,
+    services: Option<&mut I>,
     ep_bits: u64,
     xfer_bits: u64,
     buf_va: u64,
@@ -3141,11 +4416,15 @@ fn loaded_channel_send(
     if len > MAX_LOADED_IO {
         return Ok((0, abi_err_bits(AbiErr::BufferTooSmall)));
     }
-    let mut buf = [0u8; MAX_LOADED_IO];
+    let mut buf = Vec::new();
     if len > 0 {
+        if budget.charge().is_err() || buf.try_reserve_exact(len).is_err() {
+            return Ok((0, abi_err_bits(AbiErr::NoMemory)));
+        }
+        buf.resize(len, 0);
         match enter(LoadedStep::ReadUser {
             va: buf_va,
-            dst: &mut buf[..len],
+            dst: buf.as_mut_slice(),
         })? {
             LoadedStop::MemoryOk(n) if n == len => {}
             LoadedStop::MemoryDenied => return Ok((0, abi_err_bits(AbiErr::BadAddress))),
@@ -3232,22 +4511,15 @@ fn loaded_channel_send(
         }
     };
     if let Some((esc_slot, esc_hv, attenuated)) = escrowed {
-        ipc.escrow_entries[esc_slot] = Some((ep_idx ^ 1, seq, esc_hv, attenuated));
+        ipc.escrow_entries[esc_slot] = Some((ep_idx ^ 1, seq, esc_hv, attenuated, false));
     }
-    // Bootstrap STO.02 bootfs service responder: replies synchronously over the
-    // kernel peer endpoint when the loaded process sends on `service_handle`.
-    if ipc.service_user_ep == Some(ep_ref)
-        && let (Some(svc_ep), Some(os_release)) = (ipc.service_kernel_ep, service_os_release)
-        && let Ok(Some(req)) = ipc.channels.channel_receive(svc_ep, budget)
-    {
-        let reply: &[u8] = if req.payload.as_slice() == b"GET:/etc/os-release" {
-            os_release
-        } else {
-            b"ERR:ENOENT"
-        };
-        let _ = ipc
-            .channels
-            .channel_send_one_way(None, svc_ep, reply, &[], budget);
+    // Dispatch capability-scoped kernel service endpoints (`Bootstrap`, `Console`,
+    // `Net`, `Block`) synchronously over their kernel peer endpoint.
+    if let (Some(kind), Some(services)) = (
+        ipc.service_kinds.get(ep_idx).copied().flatten(),
+        services,
+    ) {
+        handle_service_send(sched, handles, ipc, ep_idx, kind, services, budget);
     }
     Ok((len as u64, 0))
 }
@@ -3301,16 +4573,16 @@ fn loaded_channel_receive(
         Err(e) => return Ok((abi_err_bits(map_channel_err(e)), 0)),
     };
     let payload = msg.payload.as_slice();
-    let take_escrow = |ipc: &mut LoadedIpcState| -> Option<(HandleValue, Rights)> {
+    let take_escrow = |ipc: &mut LoadedIpcState| -> Option<(HandleValue, Rights, bool)> {
         let pos = ipc
             .escrow_entries
             .iter()
-            .position(|e| matches!(e, Some((idx, seq, _, _)) if *idx == ep_idx && *seq == msg.meta.seq))?;
-        let (_, _, hv, rights) = ipc.escrow_entries[pos].take()?;
-        Some((hv, rights))
+            .position(|e| matches!(e, Some((idx, seq, _, _, _)) if *idx == ep_idx && *seq == msg.meta.seq))?;
+        let (_, _, hv, rights, record_dead) = ipc.escrow_entries[pos].take()?;
+        Some((hv, rights, record_dead))
     };
     if (payload.len() as u64) > max_len {
-        if let (Some((esc_hv, _)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table)
+        if let (Some((esc_hv, _, _)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table)
             && let Ok(mut access) = sched.process_access()
         {
             let _ = access.release_handle(esc_table, esc_hv, budget);
@@ -3324,7 +4596,7 @@ fn loaded_channel_receive(
         })? {
             LoadedStop::MemoryOk(n) if n == payload.len() => {}
             LoadedStop::MemoryDenied => {
-                if let (Some((esc_hv, _)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table)
+                if let (Some((esc_hv, _, _)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table)
                     && let Ok(mut access) = sched.process_access()
                 {
                     let _ = access.release_handle(esc_table, esc_hv, budget);
@@ -3335,7 +4607,9 @@ fn loaded_channel_receive(
         }
     }
     let mut recv_handle = 0u64;
-    if let (Some((esc_hv, attenuated)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table) {
+    if let (Some((esc_hv, attenuated, record_dead)), Some(esc_table)) =
+        (take_escrow(ipc), ipc.escrow_table)
+    {
         let Ok(mut access) = sched.process_access() else {
             return Ok((abi_err_bits(AbiErr::BadState), 0));
         };
@@ -3350,7 +4624,12 @@ fn loaded_channel_receive(
             budget,
         ) {
             Ok(hv) => match encode_handle(hv) {
-                Ok(bits) => recv_handle = bits,
+                Ok(bits) => {
+                    if record_dead {
+                        ipc.record_issued_service_handle(hv);
+                    }
+                    recv_handle = bits;
+                }
                 Err(e) => {
                     let _ = access.release_handle(handles.table, hv, budget);
                     return Ok((abi_err_bits(e), 0));
@@ -3370,10 +4649,11 @@ fn teardown_loaded_ipc(
     sched: &mut Scheduler<'_>,
     ipc_box: &mut Vec<LoadedIpcState>,
     budget: &mut AllocBudget,
-) -> Result<u64, &'static str> {
+) -> Result<(u64, [Option<HandleValue>; 4]), &'static str> {
     let Some(mut ipc) = ipc_box.pop() else {
-        return Ok(0);
+        return Ok((0, [None; 4]));
     };
+    let issued = ipc.issued_service_handles;
     for sub in ipc.subregions.iter_mut().rev() {
         if let Some(sub_id) = sub.take() {
             close_region_steps(sched, sub_id, budget).map_err(|_| "reason=loaded_region")?;
@@ -3383,7 +4663,7 @@ fn teardown_loaded_ipc(
     for ep in ipc.endpoints.iter().flatten() {
         let _ = ipc.channels.close_endpoint(*ep, false);
     }
-    Ok(ipc.subregions_closed)
+    Ok((ipc.subregions_closed, issued))
 }
 
 /// Run one composed instance in its own process region, from its entry to
@@ -3396,13 +4676,13 @@ fn teardown_loaded_ipc(
 /// is killed at its first yield: it never runs again, and its handles must be
 /// dead once its region closes.
 #[inline(never)]
-fn run_instance(
+fn run_instance<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
     enter: &mut LoadedEntry<'_>,
     (mut image, bytes): (LoadedImage, Vec<u8>),
     thread: u64,
-    dead: Option<UserHandles>,
-    service_os_release: Option<&[u8]>,
+    dead: Option<DeadInstance>,
+    mut services: Option<&mut I>,
     budget: &mut AllocBudget,
 ) -> Result<Instance, &'static str> {
     const REGION: &str = "reason=loaded_region";
@@ -3413,10 +4693,11 @@ fn run_instance(
     let child = handles.child;
     image.initial_handle = encode_handle(handles.issued).map_err(|_| REGION)?;
     let mut ipc_box: Vec<LoadedIpcState> = Vec::new();
-    if service_os_release.is_some() {
+    if services.is_some() {
         image.service_handle = attach_service_channel(sched, handles, &mut ipc_box, budget)?;
     }
-    if let Some(old) = dead {
+    if let Some(dead_inst) = dead {
+        let old = dead_inst.handles;
         let root = sched.regions().map_err(|_| REGION)?;
         if old.table == handles.table
             || old.child == child
@@ -3428,6 +4709,11 @@ fn run_instance(
                 .objects
                 .authorize(&root.core, old.table, old.issued, None, Rights::NONE)
                 .is_ok()
+            || dead_inst.extra_handles.into_iter().flatten().any(|hv| {
+                root.objects
+                    .authorize(&root.core, old.table, hv, None, Rights::NONE)
+                    .is_ok()
+            })
         {
             return Err(KILL);
         }
@@ -3669,7 +4955,7 @@ fn run_instance(
                     enter,
                     handles,
                     &mut ipc_box,
-                    service_os_release,
+                    services.as_deref_mut(),
                     argument,
                     mask,
                     args[0],
@@ -3769,7 +5055,7 @@ fn run_instance(
         return Err("reason=loaded_retire");
     }
     let was_killed = outcome?;
-    let subregions_closed = teardown_loaded_ipc(sched, &mut ipc_box, budget)?;
+    let (subregions_closed, extra_handles) = teardown_loaded_ipc(sched, &mut ipc_box, budget)?;
     if was_killed {
         // The kill: cancel its region, then end its thread where it trapped.
         if sched.region_step(RegionOp::Cancel(child), budget) != Ok(RegionReply::Done)
@@ -3846,6 +5132,11 @@ fn run_instance(
             .objects
             .authorize(&root.core, table, issued, None, Rights::NONE)
             .is_ok()
+        || extra_handles.into_iter().flatten().any(|hv| {
+            root.objects
+                .authorize(&root.core, table, hv, None, Rights::NONE)
+                .is_ok()
+        })
     {
         return Err(if kill { KILL } else { REGION });
     }
@@ -3864,6 +5155,7 @@ fn run_instance(
         refund,
         subregions_closed,
         handles,
+        extra_handles,
     })
 }
 
@@ -3945,17 +5237,17 @@ pub fn run(
     fail_at: Option<usize>,
     user: Option<UserProgram<'_>>,
 ) -> Result<(), &'static str> {
-    run_programs(free_pages, resume, out, fail_at, user, None)
+    run_programs::<NoLoadedIo>(free_pages, resume, out, fail_at, user, None)
 }
 
 /// [`run`], then the loaded program once the fixed one has retired.
-pub fn run_programs(
+pub fn run_programs<I: LoadedIo>(
     free_pages: usize,
     resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     out: &mut dyn Write,
     fail_at: Option<usize>,
     user: Option<UserProgram<'_>>,
-    loaded: Option<LoadedProgram<'_>>,
+    loaded: Option<LoadedProgram<'_, I>>,
 ) -> Result<(), &'static str> {
     const REGION: &str = "reason=nucleus_region";
     const SCHED: &str = "reason=nucleus_schedule";
@@ -4804,13 +6096,166 @@ mod tests {
         boot_supervised(elf, script, fail_at, false)
     }
 
+    struct SimLoadedIo {
+        os_release: Option<&'static [u8]>,
+        slot: Option<VerifiedSlotSummary>,
+        trial_active: bool,
+        has_console: bool,
+        console_writes: Vec<Vec<u8>>,
+        has_net: bool,
+        tcp_seen: Vec<(u16, Vec<u8>)>,
+        http_seen: Vec<(u16, std::string::String)>,
+        sectors: Vec<[u8; SECTOR]>,
+    }
+
+    impl SimLoadedIo {
+        fn new(os_release: &'static [u8]) -> Self {
+            Self {
+                os_release: Some(os_release),
+                slot: Some(VerifiedSlotSummary {
+                    slot: 2,
+                    generation: 4,
+                    mode: BootMode::Trial {
+                        trial_id: 42,
+                        remaining_attempts: 1,
+                    },
+                    ab_mode: true,
+                }),
+                trial_active: true,
+                has_console: true,
+                console_writes: Vec::new(),
+                has_net: true,
+                tcp_seen: Vec::new(),
+                http_seen: Vec::new(),
+                sectors: std::vec![[0u8; SECTOR]; 4],
+            }
+        }
+    }
+
+    impl LoadedIo for SimLoadedIo {
+        fn os_release(&self) -> Option<&[u8]> {
+            self.os_release
+        }
+
+        fn slot_info(&self) -> Option<VerifiedSlotSummary> {
+            self.slot
+        }
+
+        fn slot_commit(&mut self) -> Result<TrialCommitResult, &'static str> {
+            if !self.trial_active {
+                return Err("not_trial");
+            }
+            self.trial_active = false;
+            let (slot, next_gen) = match self.slot.as_mut() {
+                Some(s) => {
+                    s.generation += 1;
+                    s.mode = BootMode::Committed;
+                    (s.slot, s.generation)
+                }
+                None => return Err("not_trial"),
+            };
+            Ok(TrialCommitResult {
+                slot,
+                generation: next_gen,
+                committed: true,
+                healthy_credits: 1,
+                required_boots: 1,
+            })
+        }
+
+        fn has_console(&self) -> bool {
+            self.has_console
+        }
+
+        fn console_write(&mut self, bytes: &[u8]) -> Result<usize, &'static str> {
+            if !self.has_console {
+                return Err("no_dev");
+            }
+            if bytes.is_empty()
+                || bytes.len() > CONSOLE_LINE
+                || !bytes
+                    .iter()
+                    .all(|&b| matches!(b, 0x20..=0x7E | b'\n' | b'\t'))
+            {
+                return Err("bad_arg");
+            }
+            self.console_writes.push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+
+        fn net_info(&self) -> Option<([u8; 4], [u8; 4])> {
+            self.has_net.then_some((LAB_IP, LAB_GATEWAY))
+        }
+
+        fn net_tcp(
+            &mut self,
+            port: u16,
+            payload: &[u8],
+            out: &mut [u8],
+        ) -> Result<usize, &'static str> {
+            if !self.has_net {
+                return Err("no_dev");
+            }
+            self.tcp_seen.push((port, payload.to_vec()));
+            let mut reply = BoundedSlice::new(out);
+            reply.push_bytes(b"ACK:");
+            reply.push_bytes(payload);
+            Ok(reply.as_slice().len())
+        }
+
+        fn net_http(
+            &mut self,
+            port: u16,
+            path: &str,
+            out: &mut [u8],
+        ) -> Result<(u16, usize), &'static str> {
+            if !self.has_net {
+                return Err("no_dev");
+            }
+            self.http_seen.push((port, std::string::String::from(path)));
+            let mut reply = BoundedSlice::new(out);
+            reply.push_bytes(b"NONCE:");
+            reply.push_bytes(path.as_bytes());
+            Ok((200, reply.as_slice().len()))
+        }
+
+        fn blk_info(&self) -> Option<(u64, u64)> {
+            (!self.sectors.is_empty()).then_some((2048, self.sectors.len() as u64))
+        }
+
+        fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str> {
+            if rel_sector == 0 || rel_sector as usize >= self.sectors.len() {
+                return Err("out_of_range");
+            }
+            if data.is_empty() || data.len() > SECTOR {
+                return Err("bad_arg");
+            }
+            let slot = &mut self.sectors[rel_sector as usize];
+            slot.fill(0);
+            slot[..data.len()].copy_from_slice(data);
+            Ok(())
+        }
+
+        fn blk_read(&mut self, rel_sector: u64, out: &mut [u8]) -> Result<usize, &'static str> {
+            if rel_sector == 0 || rel_sector as usize >= self.sectors.len() {
+                return Err("out_of_range");
+            }
+            if out.is_empty() || out.len() > SECTOR {
+                return Err("bad_arg");
+            }
+            let len = out.len();
+            out.copy_from_slice(&self.sectors[rel_sector as usize][..len]);
+            Ok(len)
+        }
+    }
+
     /// [`boot_loaded`], with `supervise=restart` when `restart` is set.
-    fn boot_loaded_with_service(
+    fn boot_loaded_with_service<I: LoadedIo>(
         elf: &[u8],
         script: &[LoadedStop],
         fail_at: Option<usize>,
         restart: bool,
-        service_os_release: Option<&[u8]>,
+        services: Option<&mut I>,
         user_ram: Option<&mut Vec<u8>>,
     ) -> Booted {
         let mut seen = std::vec::Vec::new();
@@ -4821,6 +6266,7 @@ mod tests {
         let mut live_image: Option<LoadedImage> = None;
         let mut fallback_ram = Vec::new();
         let ram = user_ram.unwrap_or(&mut fallback_ram);
+        let has_service = services.is_some();
         let mut loaded = |step: LoadedStep<'_>| {
             match step {
                 LoadedStep::ReadUser { va, dst } => {
@@ -4846,7 +6292,7 @@ mod tests {
                 LoadedStep::Start(image, bytes) => {
                     assert_eq!(WINDOW.accepts(&image, bytes), Ok(()));
                     assert_eq!(image.initial_handle, 1u64 << 32);
-                    if service_os_release.is_some() {
+                    if has_service {
                         assert_eq!(image.service_handle, (1u64 << 32) | 1);
                     } else {
                         assert_eq!(image.service_handle, 0);
@@ -4890,7 +6336,7 @@ mod tests {
                 elf,
                 isa: TargetIsa::X86_64,
                 restart,
-                service_os_release,
+                services,
             }),
         );
         drop(loaded);
@@ -4903,7 +6349,7 @@ mod tests {
         fail_at: Option<usize>,
         restart: bool,
     ) -> Booted {
-        boot_loaded_with_service(elf, script, fail_at, restart, None, None)
+        boot_loaded_with_service::<NoLoadedIo>(elf, script, fail_at, restart, None, None)
     }
 
     fn call(id: u16, argument: u64) -> LoadedStop {
@@ -5007,8 +6453,14 @@ mod tests {
             call(THREAD_EXIT_ID, 0),
         ];
         let mut ram = Vec::new();
-        let (result, seen, marker) =
-            boot_loaded_with_service(&elf, &cap_script, None, false, None, Some(&mut ram));
+        let (result, seen, marker) = boot_loaded_with_service::<NoLoadedIo>(
+            &elf,
+            &cap_script,
+            None,
+            false,
+            None,
+            Some(&mut ram),
+        );
         assert_eq!(result, Ok(()));
         assert!(marker.ends_with(" exited=1 retired=1"), "{marker}");
         assert_eq!(
@@ -5047,57 +6499,175 @@ mod tests {
         let dst_off = (dst_va - WINDOW.base) as usize;
         assert_eq!(&ram[dst_off..dst_off + 4], &ram[src_off..src_off + 4]);
 
-        // Bootstrap STO.02 bootfs service channel + unclosed nested region teardown.
+        // Bootstrap STO.02 bootfs + SLOT:INFO/COMMIT + capability-scoped
+        // CON/NET/BLK services + attenuation & out-of-range refusals + unclosed
+        // nested region teardown.
         let os_rel = b"NAME=FrankenOS\nID=frankenos\nVERSION_ID=0.2.0\n";
         let svc_h = (1u64 << 32) | 1;
-        // Stage request strings in the RW page of a customized copy of `elf`.
         let mut svc_elf = elf.clone();
-        svc_elf.resize(0x2000 + 128, 0);
-        svc_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&128u64.to_le_bytes());
-        let req_ok = b"GET:/etc/os-release";
-        let req_miss = b"GET:/etc/missing";
-        svc_elf[0x2000..0x2000 + req_ok.len()].copy_from_slice(req_ok);
-        svc_elf[0x2040..0x2040 + req_miss.len()].copy_from_slice(req_miss);
+        svc_elf.resize(0x2000 + 1024, 0);
+        svc_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&1024u64.to_le_bytes());
+        let reqs: &[&[u8]] = &[
+            b"GET:/etc/os-release",
+            b"GET:/etc/missing",
+            b"SLOT:INFO",
+            b"OPEN:CON",
+            b"CON:WRITE:hello-fos\n",
+            b"CON:WRITE:",
+            b"OPEN:NET",
+            b"NET:INFO",
+            b"HTTP:18081:/r1",
+            b"TCP:18080:PING1",
+            b"OPEN:BLK",
+            b"BLK:INFO",
+            b"BLK:WRITE:0:FORBIDDEN",
+            b"BLK:WRITE:1:NONCE:/r1",
+            b"BLK:READ:1:9",
+            b"SLOT:COMMIT",
+        ];
+        let mut req_va = Vec::new();
+        let mut cur = 0usize;
+        for req in reqs {
+            svc_elf[0x2000 + cur..0x2000 + cur + req.len()].copy_from_slice(req);
+            req_va.push((rw_va + cur as u64, req.len() as u64));
+            cur += (req.len() + 7) & !7;
+        }
+        let reply_va = |slot: usize| rw_va + 0x400 + (slot as u64) * 64;
+        // Slot allocations in handles.table:
+        // slot 0: initial_handle; slot 1: svc_h; slot 2: nested region;
+        // slot 3: con_h; slot 4: con_ro_h (attenuated READ-only);
+        // slot 5: net_h; slot 6: blk_h.
+        let con_h = (1u64 << 32) | 3;
+        let con_ro_h = (1u64 << 32) | 4;
+        let net_h = (1u64 << 32) | 5;
+        let blk_h = (1u64 << 32) | 6;
         let svc_script = [
-            // Open a nested region and intentionally leave it open until process exit!
             call_mask(REGION_OPEN_ID, 3, 1),
-            call_args(CHANNEL_SEND_ID, svc_h, 0, [rw_va, req_ok.len() as u64, 0, 0]),
-            call_args(CHANNEL_RECEIVE_ID, svc_h, rw_va + 0x100, [128, 0, 0, 0]),
-            call_args(
-                CHANNEL_SEND_ID,
-                svc_h,
-                0,
-                [rw_va + 0x40, req_miss.len() as u64, 0, 0],
-            ),
-            call_args(CHANNEL_RECEIVE_ID, svc_h, rw_va + 0x200, [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[0].0, req_va[0].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(0), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[1].0, req_va[1].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(1), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[2].0, req_va[2].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(2), [64, 0, 0, 0]),
+            // OPEN:CON -> receive con_h, test attenuated READ-only refusal, write & bad_arg.
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[3].0, req_va[3].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(3), [64, 0, 0, 0]),
+            call_mask(HANDLE_DUPLICATE_ID, con_h, Rights::READ.bits()),
+            call_args(CHANNEL_SEND_ID, con_ro_h, 0, [req_va[4].0, req_va[4].1, 0, 0]),
+            call_args(CHANNEL_SEND_ID, con_h, 0, [req_va[4].0, req_va[4].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, con_h, reply_va(4), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, con_h, 0, [req_va[5].0, req_va[5].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, con_h, reply_va(5), [64, 0, 0, 0]),
+            // OPEN:NET -> NET:INFO + HTTP + TCP.
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[6].0, req_va[6].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(6), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, net_h, 0, [req_va[7].0, req_va[7].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(7), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, net_h, 0, [req_va[8].0, req_va[8].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(8), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, net_h, 0, [req_va[9].0, req_va[9].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(9), [64, 0, 0, 0]),
+            // OPEN:BLK -> BLK:INFO + sector-0 refusal + write/read sector 1.
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[10].0, req_va[10].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(10), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, blk_h, 0, [req_va[11].0, req_va[11].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, blk_h, reply_va(11), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, blk_h, 0, [req_va[12].0, req_va[12].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, blk_h, reply_va(12), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, blk_h, 0, [req_va[13].0, req_va[13].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, blk_h, reply_va(13), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, blk_h, 0, [req_va[14].0, req_va[14].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, blk_h, reply_va(14), [64, 0, 0, 0]),
+            // SLOT:COMMIT succeeds once, second SLOT:COMMIT refuses with ERR:NOT_TRIAL.
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[15].0, req_va[15].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(15), [64, 0, 0, 0]),
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[15].0, req_va[15].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(16), [64, 0, 0, 0]),
             call(THREAD_EXIT_ID, 0),
         ];
+        let mut sim_io = SimLoadedIo::new(os_rel);
         let mut svc_ram = Vec::new();
         let (result, seen, _) = boot_loaded_with_service(
             &svc_elf,
             &svc_script,
             None,
             false,
-            Some(os_rel),
+            Some(&mut sim_io),
             Some(&mut svc_ram),
         );
         assert_eq!(result, Ok(()));
-        assert_eq!(
-            seen,
-            [
-                Seen::Start,
-                Seen::Call((1u64 << 32) | 2, 0),
-                Seen::Call(req_ok.len() as u64, 0),
-                Seen::Call(os_rel.len() as u64, 0),
-                Seen::Call(req_miss.len() as u64, 0),
-                Seen::Call(10, 0),
-                Seen::Retire,
-            ]
+        let reply_bytes = |slot: usize, len: usize| {
+            let off = (reply_va(slot) - WINDOW.base) as usize;
+            &svc_ram[off..off + len]
+        };
+        assert_eq!(reply_bytes(0, os_rel.len()), os_rel);
+        assert_eq!(reply_bytes(1, 10), b"ERR:ENOENT");
+        assert_eq!(reply_bytes(2, 33), b"OK:slot=2 gen=4 mode=trial rem=1 ");
+        assert_eq!(reply_bytes(3, 6), b"OK:CON");
+        assert!(seen.contains(&Seen::Call(6, con_h)));
+        assert!(seen.contains(&Seen::Call(0, access_denied)));
+        assert_eq!(reply_bytes(4, 5), b"OK:10");
+        assert_eq!(reply_bytes(5, 11), b"ERR:BAD_ARG");
+        assert_eq!(reply_bytes(6, 6), b"OK:NET");
+        assert!(seen.contains(&Seen::Call(6, net_h)));
+        assert_eq!(reply_bytes(7, 25), b"OK:ip=10.0.2.15 gw=10.0.2");
+        assert_eq!(reply_bytes(8, 16), b"OK:200:NONCE:/r1");
+        assert_eq!(reply_bytes(9, 12), b"OK:ACK:PING1");
+        assert_eq!(reply_bytes(10, 6), b"OK:BLK");
+        assert!(seen.contains(&Seen::Call(6, blk_h)));
+        assert_eq!(reply_bytes(11, 29), b"OK:base=2048 count=4 user_sta");
+        assert_eq!(reply_bytes(12, 16), b"ERR:OUT_OF_RANGE");
+        assert_eq!(reply_bytes(13, 6), b"OK:1:9");
+        assert_eq!(reply_bytes(14, 12), b"OK:NONCE:/r1");
+        assert_eq!(reply_bytes(15, 25), b"OK:committed slot=2 gen=5");
+        assert_eq!(reply_bytes(16, 13), b"ERR:NOT_TRIAL");
+        assert_eq!(sim_io.console_writes, std::vec![b"hello-fos\n".to_vec()]);
+        assert_eq!(sim_io.sectors[0], [0u8; SECTOR]);
+        assert_eq!(&sim_io.sectors[1][..9], b"NONCE:/r1");
+        assert!(!sim_io.trial_active);
+
+        // Supervised restart (`fos-lbmwn` + `fos-gmu0o.2`): instance 1 opens BLK,
+        // persists sector 1, and yields -> Nucleus kills it, proves its service +
+        // BLK handles dead, starts fresh instance 2 which reads sector 1 cleanly.
+        let inst_blk_h = (1u64 << 32) | 2;
+        let restart_script = [
+            // Instance 1: OPEN:BLK -> BLK:WRITE:1:NONCE:/r1 -> yield (killed!)
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[10].0, req_va[10].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(0), [64, 0, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                inst_blk_h,
+                0,
+                [req_va[13].0, req_va[13].1, 0, 0],
+            ),
+            call_args(CHANNEL_RECEIVE_ID, inst_blk_h, reply_va(1), [64, 0, 0, 0]),
+            call(THREAD_YIELD_ID, 0),
+            // Instance 2 (fresh region & table): OPEN:BLK -> BLK:READ:1:9 -> exit(0)
+            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[10].0, req_va[10].1, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(0), [64, 0, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                inst_blk_h,
+                0,
+                [req_va[14].0, req_va[14].1, 0, 0],
+            ),
+            call_args(CHANNEL_RECEIVE_ID, inst_blk_h, reply_va(2), [64, 0, 0, 0]),
+            call(THREAD_EXIT_ID, 0),
+        ];
+        let mut restart_io = SimLoadedIo::new(os_rel);
+        let mut restart_ram = Vec::new();
+        let (result, seen, _) = boot_loaded_with_service(
+            &svc_elf,
+            &restart_script,
+            None,
+            true,
+            Some(&mut restart_io),
+            Some(&mut restart_ram),
         );
-        let out_off = (rw_va + 0x100 - WINDOW.base) as usize;
-        assert_eq!(&svc_ram[out_off..out_off + os_rel.len()], os_rel);
-        let err_off = (rw_va + 0x200 - WINDOW.base) as usize;
-        assert_eq!(&svc_ram[err_off..err_off + 10], b"ERR:ENOENT");
+        assert_eq!(result, Ok(()));
+        assert!(seen.contains(&Seen::Kill));
+        let off2 = (reply_va(2) - WINDOW.base) as usize;
+        assert_eq!(&restart_ram[off2..off2 + 12], b"OK:NONCE:/r1");
     }
 
     #[test]
