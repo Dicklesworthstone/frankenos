@@ -277,6 +277,7 @@ ISOLATED = {
                 "fos_tv9_epoch_reclamation_oracle_and_lock_order_refusals",
                 "fos_pkf_allocator_failure_injection_cancellation_and_pi_donation",
                 "fos_lmq_capacity_backpressure_and_reclaim_budget_failure",
+                "fos_d00_lab_lock_graph_edges_hold_on_frame_sync",
             ],
             "frm18_e2e": ["frm18_e2e_harness_passes_controls"],
         },

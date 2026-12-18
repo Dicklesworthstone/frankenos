@@ -13,7 +13,7 @@ use fos_frame_sync::{
 
 fn usage() {
     eprintln!(
-        "usage: fos-frame-sync <pub-check|inbox-check|epoch-check|lock-order-check|pi-check> [args]"
+        "usage: fos-frame-sync <pub-check|inbox-check|epoch-check|lock-order-check|lock-graph-check|pi-check> [args]"
     );
 }
 
@@ -418,6 +418,65 @@ fn cmd_pi_check(args: &[String]) -> ExitCode {
     }
 }
 
+/// `fos-d00`: one probe against the lock graph of `docs/spec/locking.md`. A
+/// refusal reports its exact edge, both depths and whether any state changed.
+fn cmd_lock_graph_check(args: &[String]) -> ExitCode {
+    enum Probe {
+        Release,
+        Acquire(LockClass),
+        Wait(WaitKind),
+    }
+    use LockClass::{IrqShared, Mappings, MaskIrq, PageTable};
+    let [flag, case] = args else {
+        return ExitCode::from(2);
+    };
+    let (setup, probe): (&[LockClass], Probe) = match (flag.as_str(), case.as_str()) {
+        ("--case", "legal-nested") => (&[PageTable(2), PageTable(5), Mappings(7)], Probe::Release),
+        ("--case", "reversed-pair") => (&[PageTable(5)], Probe::Acquire(PageTable(2))),
+        ("--case", "ipi-under-spin") => (&[MaskIrq, IrqShared(9)], Probe::Wait(WaitKind::Ipi)),
+        _ => return ExitCode::from(2),
+    };
+    let mut cpu = CpuLockState::try_new(0, 16, 8).expect("cpu lock state");
+    let mut budget = AllocBudget::unlimited();
+    for &guard in setup {
+        if let Err(err) = cpu.acquire(guard, &mut budget, &NoopYield) {
+            println!(
+                "{{\"unit\":\"fos-d00\",\"status\":\"failed\",\"case\":\"{case}\",\"phase\":\"setup\",\"error\":\"{err:?}\"}}"
+            );
+            return ExitCode::from(1);
+        }
+    }
+    let before = cpu.clone();
+    let (holds, preempt) = (cpu.hold_count(), cpu.preempt_depth());
+    let outcome = match probe {
+        Probe::Release => setup
+            .iter()
+            .rev()
+            .try_for_each(|&guard| cpu.release(guard, &NoopYield))
+            .and_then(|()| cpu.check_thread_exit()),
+        Probe::Acquire(guard) => cpu.acquire(guard, &mut budget, &NoopYield),
+        Probe::Wait(wait) => cpu.check_wait(wait),
+    };
+    let fields = format!(
+        "\"unit\":\"fos-d00\",\"case\":\"{case}\",\"holds_before\":{holds},\"holds_after\":{},\"preempt_before\":{preempt},\"preempt_after\":{}",
+        cpu.hold_count(),
+        cpu.preempt_depth()
+    );
+    match outcome {
+        Ok(()) => {
+            println!("{{{fields},\"status\":\"passed\"}}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            println!(
+                "{{{fields},\"status\":\"failed\",\"error\":\"{err:?}\",\"state_unchanged\":{}}}",
+                cpu == before
+            );
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -429,6 +488,7 @@ fn main() -> ExitCode {
         "inbox-check" => cmd_inbox_check(rest),
         "epoch-check" => cmd_epoch_check(rest),
         "lock-order-check" => cmd_lock_order_check(rest),
+        "lock-graph-check" => cmd_lock_graph_check(rest),
         "pi-check" => cmd_pi_check(rest),
         _ => {
             usage();

@@ -530,3 +530,156 @@ fn fos_lmq_capacity_backpressure_and_reclaim_budget_failure() {
     let g = domain.pin(0, &NoopYield).expect("pin");
     assert_eq!(g.read_slot(0, gen0), Ok(777));
 }
+
+/// `fos-d00`: the lock graph of `docs/spec/locking.md`, replayed with the exact
+/// edges and depths that the lab observer's own scenarios assert
+/// (`crates/lab/fos-lab/tests/locking.rs`), so the two encodings cannot drift.
+/// Every refusal happens before any wait and leaves the CPU state unchanged.
+#[test]
+fn fos_d00_lab_lock_graph_edges_hold_on_frame_sync() {
+    use LockClass::{IrqShared, Mappings, MaskIrq, PageTable, Preempt, Sleeping};
+    let mut cpu = CpuLockState::try_new(0, 16, 8).expect("cpu");
+    let mut budget = AllocBudget::unlimited();
+    let refused = |cpu: &CpuLockState,
+                   result: Result<(), SyncError>,
+                   expected: SyncError,
+                   before: &CpuLockState| {
+        assert_eq!(result, Err(expected));
+        assert_eq!(cpu, before, "a refusal changed state: {expected:?}");
+    };
+
+    // Legal nested acquisition: page keys 2 and 5, then list 7.
+    for guard in [PageTable(2), PageTable(5), Mappings(7)] {
+        cpu.acquire(guard, &mut budget, &NoopYield)
+            .expect("legal edge");
+    }
+    assert_eq!((cpu.hold_count(), cpu.preempt_depth()), (3, 3));
+    let before = cpu.clone();
+    let r = cpu
+        .try_acquire(PageTable(2), true, &mut budget, &NoopYield)
+        .map(|_| ());
+    refused(
+        &cpu,
+        r,
+        SyncError::LockOrderViolation {
+            held: PageTable(2),
+            requested: PageTable(2),
+        },
+        &before,
+    );
+    let r = cpu.release(PageTable(5), &NoopYield);
+    refused(
+        &cpu,
+        r,
+        SyncError::ReleaseMismatch {
+            top: Some(Mappings(7)),
+            requested: PageTable(5),
+        },
+        &before,
+    );
+    for guard in [Mappings(7), PageTable(5), PageTable(2)] {
+        cpu.release(guard, &NoopYield).expect("release in reverse");
+    }
+
+    // The reversed pairs and reentry: list -> 2, 5 -> 2 and 2 -> 2.
+    for (held, requested) in [
+        (Mappings(7), PageTable(2)),
+        (PageTable(5), PageTable(2)),
+        (PageTable(2), PageTable(2)),
+    ] {
+        cpu.acquire(held, &mut budget, &NoopYield).expect("outer");
+        let before = cpu.clone();
+        let r = cpu.acquire(requested, &mut budget, &NoopYield).map(|_| ());
+        refused(
+            &cpu,
+            r,
+            SyncError::LockOrderViolation { held, requested },
+            &before,
+        );
+        assert_eq!(cpu.preempt_depth(), 1);
+        cpu.release(held, &NoopYield).expect("outer release");
+        assert_eq!(cpu.preempt_depth(), 0);
+    }
+
+    // Opportunistic reclaim: a busy try changes nothing, a successful try is a leaf.
+    cpu.acquire(Mappings(7), &mut budget, &NoopYield)
+        .expect("reclaim list");
+    let before = cpu.clone();
+    assert_eq!(
+        cpu.try_acquire(PageTable(2), false, &mut budget, &NoopYield),
+        Ok(false)
+    );
+    assert_eq!(cpu, before);
+    assert_eq!(
+        cpu.try_acquire(PageTable(2), true, &mut budget, &NoopYield),
+        Ok(true)
+    );
+    let before = cpu.clone();
+    let r = cpu
+        .try_acquire(PageTable(5), true, &mut budget, &NoopYield)
+        .map(|_| ());
+    refused(
+        &cpu,
+        r,
+        SyncError::LockOrderViolation {
+            held: PageTable(2),
+            requested: PageTable(5),
+        },
+        &before,
+    );
+    cpu.release(PageTable(2), &NoopYield).expect("leaf");
+    cpu.release(Mappings(7), &NoopYield).expect("list");
+    assert_eq!(cpu.check_wait(WaitKind::Ipi), Ok(()));
+
+    // An IPI (remote acknowledgement) wait is refused under any guard, until the last release.
+    for (guards, blocker) in [
+        (&[MaskIrq, IrqShared(9)][..], IrqShared(9)),
+        (&[Preempt, PageTable(2)][..], PageTable(2)),
+        (&[Preempt][..], Preempt),
+        (&[Sleeping(3)][..], Sleeping(3)),
+    ] {
+        for &guard in guards {
+            cpu.acquire(guard, &mut budget, &NoopYield).expect("guard");
+        }
+        let before = cpu.clone();
+        let r = cpu.check_wait(WaitKind::Ipi);
+        refused(
+            &cpu,
+            r,
+            SyncError::WouldBlock {
+                wait: WaitKind::Ipi,
+                blocker: Some(blocker),
+            },
+            &before,
+        );
+        for &guard in guards.iter().rev() {
+            cpu.release(guard, &NoopYield).expect("unwind");
+        }
+    }
+    assert_eq!(cpu.check_wait(WaitKind::Ipi), Ok(()));
+
+    // Sleeping waits: refused under a spin guard, allowed while holding only a sleeping lock.
+    cpu.acquire(PageTable(2), &mut budget, &NoopYield)
+        .expect("spin");
+    assert_eq!(
+        cpu.check_wait(WaitKind::Sleep),
+        Err(SyncError::WouldBlock {
+            wait: WaitKind::Sleep,
+            blocker: Some(PageTable(2))
+        })
+    );
+    cpu.release(PageTable(2), &NoopYield).expect("spin release");
+    cpu.acquire(Sleeping(3), &mut budget, &NoopYield)
+        .expect("sleeping first");
+    assert_eq!(cpu.check_wait(WaitKind::Sleep), Ok(()));
+    assert_eq!(
+        cpu.check_wait(WaitKind::Component),
+        Err(SyncError::WouldBlock {
+            wait: WaitKind::Component,
+            blocker: Some(Sleeping(3))
+        })
+    );
+    cpu.release(Sleeping(3), &NoopYield)
+        .expect("sleeping release");
+    assert_eq!(cpu.check_thread_exit(), Ok(()));
+}

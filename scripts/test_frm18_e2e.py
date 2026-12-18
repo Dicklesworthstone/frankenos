@@ -2,12 +2,13 @@
 """FRM.18 G0 integrated verification harness (`fos-xvq` / `fos-4moud`).
 
 Exercises `fos-frame-sync` across:
-  - `--lane cli-controls`: 15 positive & negative CLI controls covering Release/Acquire
+  - `--lane cli-controls`: 18 positive & negative CLI controls covering Release/Acquire
     publication + Relaxed mutant refusal (`fos-3s1`/`fos-lmq`), lock-free `MpscInbox`
     conservation (`fos-3s1`), epoch reclamation oracle with paused reader (`fos-tv9`),
     `docs/spec/locking.md` lock-order/IRQ/NMI/wait/leaked-guard controls (`fos-e4g`),
+    the spec's lock graph with exact refused edges and unchanged state (`fos-d00`),
     and priority inheritance / allocation failure / cancellation controls (`fos-pkf`).
-  - `--lane miri`: runs all 15 CLI controls PLUS live pinned Miri (`cargo miri test
+  - `--lane miri`: runs all 18 CLI controls PLUS live pinned Miri (`cargo miri test
     --test frm18`) with `-Zmiri-weak-memory-emulation` on seeds 42 and 1337, PLUS a
     real live Miri data-race negative control that MUST fail under Miri (`fos-lmq`).
   - `--lane full`: exits `2` (`did-not-run`) because bare-metal ARM64/x86_64 SMP stress
@@ -47,6 +48,9 @@ CLI_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-e4g-nmi-lock-refused", ["lock-order-check", "--case", "nmi-refused"], 1),
     ("fos-e4g-leaked-guard-caught", ["lock-order-check", "--case", "leaked-guard"], 1),
     ("fos-e4g-wait-while-pinned-refused", ["lock-order-check", "--case", "wait-pinned"], 1),
+    ("fos-d00-lock-graph-legal-nested", ["lock-graph-check", "--case", "legal-nested"], 0),
+    ("fos-d00-lock-graph-reversed-pair-refused", ["lock-graph-check", "--case", "reversed-pair"], 1),
+    ("fos-d00-lock-graph-ipi-under-spin-refused", ["lock-graph-check", "--case", "ipi-under-spin"], 1),
     ("fos-pkf-pi-donate-and-grant", ["pi-check", "--case", "donate-and-grant"], 0),
     ("fos-pkf-pi-cancel-exact-once", ["pi-check", "--case", "cancel-once"], 1),
     ("fos-pkf-pi-alloc-fail-rollback", ["pi-check", "--case", "alloc-fail"], 1),
@@ -89,6 +93,18 @@ def validate_cli(case_id: str, payload: dict[str, object]) -> str | None:
         "fos-e4g-nmi-lock-refused": lambda p: p.get("status") == "failed" and "LockContextRefused" in str(p.get("error", "")),
         "fos-e4g-leaked-guard-caught": lambda p: p.get("status") == "failed" and "LeakedGuard" in str(p.get("error", "")),
         "fos-e4g-wait-while-pinned-refused": lambda p: p.get("status") == "failed" and "WouldBlock" in str(p.get("error", "")),
+        # Edges and depths fixed by docs/spec/locking.md (keys 2 and 5, list 7), not by the binary.
+        "fos-d00-lock-graph-legal-nested": lambda p: p == {
+            "unit": "fos-d00", "case": "legal-nested", "status": "passed",
+            "holds_before": 3, "holds_after": 0, "preempt_before": 3, "preempt_after": 0},
+        "fos-d00-lock-graph-reversed-pair-refused": lambda p: p == {
+            "unit": "fos-d00", "case": "reversed-pair", "status": "failed", "state_unchanged": True,
+            "error": "LockOrderViolation { held: PageTable(5), requested: PageTable(2) }",
+            "holds_before": 1, "holds_after": 1, "preempt_before": 1, "preempt_after": 1},
+        "fos-d00-lock-graph-ipi-under-spin-refused": lambda p: p == {
+            "unit": "fos-d00", "case": "ipi-under-spin", "status": "failed", "state_unchanged": True,
+            "error": "WouldBlock { wait: Ipi, blocker: Some(IrqShared(9)) }",
+            "holds_before": 2, "holds_after": 2, "preempt_before": 1, "preempt_after": 1},
         "fos-pkf-pi-donate-and-grant": lambda p: p.get("status") == "passed",
         "fos-pkf-pi-cancel-exact-once": lambda p: p.get("status") == "failed" and "NotWaiting" in str(p.get("error", "")),
         "fos-pkf-pi-alloc-fail-rollback": lambda p: p.get("status") == "failed" and "AllocFailed" in str(p.get("error", "")),
