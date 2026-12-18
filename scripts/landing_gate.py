@@ -182,6 +182,7 @@ ISOLATED = {
             "src/main.rs": ("bin", "fos-fuzz", None),
             "tests/lab09.rs": ("test", "lab09", "lab09"),
             "tests/lab09_e2e.rs": ("test", "lab09_e2e", "lab09_e2e"),
+            "tests/frm18_lab.rs": ("test", "frm18_lab", "frm18_lab"),
         },
         cases={
             "lab09": [
@@ -198,6 +199,11 @@ ISOLATED = {
                 "pass1_fresh_eyes_regressions_boot_info_and_handle_ops",
             ],
             "lab09_e2e": ["lab09_e2e_harness_passes_all_cases"],
+            "frm18_lab": [
+                "fos_xvq_pubcell_histories_linearize_under_lab_schedules",
+                "fos_xvq_mpsc_inbox_histories_meet_claim_order_fifo_under_lab_schedules",
+                "fos_xvq_epoch_readers_never_observe_a_reclaimed_node_under_lab_schedules",
+            ],
         },
     ),
     "fos-oracle-readiness": dict(
@@ -278,6 +284,9 @@ ISOLATED = {
                 "fos_pkf_allocator_failure_injection_cancellation_and_pi_donation",
                 "fos_lmq_capacity_backpressure_and_reclaim_budget_failure",
                 "fos_d00_lab_lock_graph_edges_hold_on_frame_sync",
+                "fos_e4g_delivery_on_each_side_of_mask_acquire_release_restore",
+                "fos_tv9_no_reuse_before_the_last_pre_retire_guard_leaves",
+                "fos_pkf_deferred_cancel_is_observed_only_after_the_protected_region",
             ],
             "frm18_e2e": ["frm18_e2e_harness_passes_controls"],
         },

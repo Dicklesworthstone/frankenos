@@ -52,6 +52,9 @@ impl YieldHook for CountingYield {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyncError {
     AlreadyPublished,
+    /// Another publisher has claimed the cell but its value is not visible yet.
+    /// Unlike `AlreadyPublished`, a reader may still find the cell empty.
+    PublishInProgress,
     InvalidCapacity,
     InboxFull,
     AllocFailed,
@@ -135,6 +138,8 @@ impl PubCell {
 
     /// Correct Release publication: claims exclusive writer state via CAS BEFORE storing
     /// payload and tag (preventing concurrent-publisher tearing), then publishes with Release.
+    /// A loser reports what its claim saw: `AlreadyPublished` once the value is
+    /// visible, `PublishInProgress` while the winner has yet to release it.
     pub fn publish(&self, payload: u64, tag: u64, hook: &dyn YieldHook) -> Result<(), SyncError> {
         self.state
             .compare_exchange(
@@ -143,7 +148,10 @@ impl PubCell {
                 Ordering::Acquire,
                 Ordering::Relaxed,
             )
-            .map_err(|_| SyncError::AlreadyPublished)?;
+            .map_err(|seen| match seen {
+                PUB_READY => SyncError::AlreadyPublished,
+                _ => SyncError::PublishInProgress,
+            })?;
         self.payload.store(payload, Ordering::Relaxed);
         self.tag.store(tag, Ordering::Relaxed);
         hook.yield_at("pub_before_release");
@@ -260,6 +268,9 @@ impl MpscInbox {
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
+                        // A claimed slot stays invisible until its sequence store, and
+                        // the consumer stops there: a later commit is not yet poppable.
+                        hook.yield_at("inbox_push_commit");
                         slot.val.store(wake_ticket, Ordering::Relaxed);
                         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
                         return Ok(pos);
@@ -878,8 +889,14 @@ impl CpuLockState {
     }
 
     /// Poll cancellation at a safe boundary (before acquire or after final release).
+    /// A request stays deferred wherever `docs/spec/locking.md` refuses a wait: in a
+    /// handler, with IRQs masked (by a guard or on entry) and under a spin lock or
+    /// `PreemptGuard`, since acting on it means draining, and draining waits.
     pub fn poll_cancel_boundary(&self) -> Result<(), SyncError> {
-        if self.preempt_depth() > 0 {
+        if self.preempt_depth() > 0
+            || self.effective_irq_masked()
+            || self.current_frame() != ExecFrame::Normal
+        {
             return Err(SyncError::CannotCancelInsideCriticalSection);
         }
         if self.cancel_requested {

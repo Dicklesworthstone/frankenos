@@ -17,26 +17,13 @@ fn usage() {
     );
 }
 
+/// Release/Acquire publication on the host. A Relaxed mutant is not offered
+/// here: hardware rarely shows its stale read, so only Miri's weak-memory
+/// model judges it (`fos-lmq`, `scripts/test_frm18_e2e.py --lane miri`).
 fn cmd_pub_check(args: &[String]) -> ExitCode {
-    let mut mutant_relaxed = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--mutant" => {
-                i += 1;
-                if args.get(i).map(String::as_str) == Some("relaxed") {
-                    mutant_relaxed = true;
-                } else {
-                    eprintln!("unknown --mutant value");
-                    return ExitCode::from(2);
-                }
-            }
-            other => {
-                eprintln!("unknown flag: {other}");
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
+    if let Some(other) = args.first() {
+        eprintln!("unknown flag: {other}");
+        return ExitCode::from(2);
     }
 
     let cell = Arc::new(PubCell::new());
@@ -46,21 +33,11 @@ fn cmd_pub_check(args: &[String]) -> ExitCode {
     let expected_payload = 0xDEAD_BEEF_CAFE_BABEu64;
     let expected_tag = 0x1818_2026u64;
 
-    let writer = thread::spawn(move || {
-        if mutant_relaxed {
-            c_pub.publish_relaxed_mutant(expected_payload, expected_tag)
-        } else {
-            c_pub.publish(expected_payload, expected_tag, h_pub.as_ref())
-        }
-    });
+    let writer =
+        thread::spawn(move || c_pub.publish(expected_payload, expected_tag, h_pub.as_ref()));
 
     let observed = loop {
-        let got = if mutant_relaxed {
-            cell.try_consume_relaxed_mutant()
-        } else {
-            cell.try_consume(hook.as_ref())
-        };
-        if let Some(pair) = got {
+        if let Some(pair) = cell.try_consume(hook.as_ref()) {
             break pair;
         }
         thread::yield_now();
@@ -70,22 +47,15 @@ fn cmd_pub_check(args: &[String]) -> ExitCode {
         .publish(1, 2, &NoopYield)
         .is_err_and(|e| e == SyncError::AlreadyPublished);
 
-    let ordering_contract_ok = !mutant_relaxed
-        && pub_ok
-        && observed == (expected_payload, expected_tag)
-        && double_pub_refused;
+    let ordering_contract_ok =
+        pub_ok && observed == (expected_payload, expected_tag) && double_pub_refused;
 
     println!(
-        "{{\"unit\":\"fos-3s1\",\"status\":\"{}\",\"ordering\":\"{}\",\"payload_matched\":{},\"double_publish_refused\":{},\"yield_points\":{}}}",
+        "{{\"unit\":\"fos-3s1\",\"status\":\"{}\",\"ordering\":\"release_acquire\",\"payload_matched\":{},\"double_publish_refused\":{},\"yield_points\":{}}}",
         if ordering_contract_ok {
             "passed"
         } else {
             "failed"
-        },
-        if mutant_relaxed {
-            "relaxed_mutant_refused"
-        } else {
-            "release_acquire"
         },
         observed == (expected_payload, expected_tag),
         double_pub_refused,
@@ -294,8 +264,9 @@ fn cmd_lock_order_check(args: &[String]) -> ExitCode {
             assert!(!busy);
             let got = cpu.try_acquire(LockClass::PageTable(2), true, &mut budget, &hook)?;
             assert!(got);
-            // Reverse try is terminal leaf -> taking another lock must fail!
-            cpu.acquire(LockClass::PageTable(5), &mut budget, &hook)?;
+            // The reverse try is a leaf: even a second reverse try, which the list
+            // lock alone would admit, is refused at the leaf.
+            cpu.try_acquire(LockClass::PageTable(5), true, &mut budget, &hook)?;
             Ok("unexpected")
         })(),
         "irq-nested" => (|| {
