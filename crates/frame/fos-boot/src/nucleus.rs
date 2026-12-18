@@ -6464,6 +6464,14 @@ impl<'a> BoundedSlice<'a> {
         }
     }
 
+    fn push_hex(&mut self, bytes: &[u8]) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &b in bytes {
+            let pair = [HEX[usize::from(b >> 4)], HEX[usize::from(b & 0x0F)]];
+            self.push_bytes(&pair);
+        }
+    }
+
     fn as_slice(&self) -> &[u8] {
         &self.buf[..self.len]
     }
@@ -8150,7 +8158,7 @@ impl KernelWarden {
             }
         }
 
-        let mut engine = WardenEngine::new(1, 1, MediationPosture::Enforce);
+        let mut engine = WardenEngine::new(1, 1, MediationPosture::NativeBrokeredEffects);
         let make_grant = |grant_id, family, broker_id, max_uses, max_bytes| StandingGrant {
             grant_id,
             family,
@@ -9652,6 +9660,9 @@ fn linux_read_fd<I: LoadedIo>(
             {
                 return Ok(errno);
             }
+            *rx_pos += take;
+            Ok(take as i64)
+        }
         LinuxFd::TcpServerConn { rx_buf, rx_pos, .. } => {
             if explicit_off.is_some() {
                 return Ok(-LINUX_ESPIPE);
@@ -9902,18 +9913,21 @@ fn linux_write_fd<I: LoadedIo>(
             if explicit_off.is_some() {
                 return Ok(-LINUX_ESPIPE);
             }
-            linux_sendto(enter, proc, services, fd, buf_va, count, 0, 0, budget)
+            linux_udp_sendto(enter, proc, services, idx, buf_va, count, 0, 0, budget)
         }
     }
 }
 
 #[inline(never)]
 fn format_ipv4_port(ip: [u8; 4], port: u16, buf: &mut [u8; 24]) -> &str {
-    let mut bs = BoundedSlice::new(buf);
-    bs.push_ipv4(ip);
-    bs.push_bytes(b":");
-    bs.push_u64(u64::from(port));
-    core::str::from_utf8(bs.as_slice()).unwrap_or("ipv4")
+    let used = {
+        let mut bs = BoundedSlice::new(buf);
+        bs.push_ipv4(ip);
+        bs.push_bytes(b":");
+        bs.push_u64(u64::from(port));
+        bs.as_slice().len()
+    };
+    core::str::from_utf8(&buf[..used]).unwrap_or("ipv4")
 }
 
 #[inline(never)]
@@ -10130,7 +10144,7 @@ fn linux_listen(proc: &mut LinuxProcState, fd: u64) -> i64 {
 fn linux_accept<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    mut services: Option<&mut I>,
+    services: Option<&mut I>,
     fd: u64,
     addr_va: u64,
     addrlen_va: u64,
@@ -10157,7 +10171,7 @@ fn linux_accept<I: LoadedIo>(
         Some(LinuxFd::TcpSocket { .. }) => return Ok(-LINUX_EINVAL),
         _ => return Ok(-LINUX_ENOTSOCK),
     };
-    let Some(svc) = services.as_deref_mut() else {
+    let Some(svc) = services else {
         return Ok(-LINUX_EIO);
     };
     if let Err(e) = linux_witness_preflight(svc) {
@@ -10207,7 +10221,7 @@ fn linux_accept<I: LoadedIo>(
 fn linux_sendto<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    mut services: Option<&mut I>,
+    services: Option<&mut I>,
     fd: u64,
     buf_va: u64,
     len: u64,
@@ -10225,6 +10239,22 @@ fn linux_sendto<I: LoadedIo>(
         }
         return linux_write_fd(enter, proc, services, fd, buf_va, len, None, budget);
     }
+    linux_udp_sendto(enter, proc, services, idx, buf_va, len, dest_va, dest_len, budget)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_udp_sendto<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    idx: usize,
+    buf_va: u64,
+    len: u64,
+    dest_va: u64,
+    dest_len: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
     let (ip, port) = if dest_va != 0 {
         if dest_len < 16 {
             return Ok(-LINUX_EINVAL);
@@ -10272,7 +10302,7 @@ fn linux_sendto<I: LoadedIo>(
             Ok(ids) => ids,
             Err(_) => {
                 if let Err(e) = linux_witness_record(
-                    services.as_deref_mut(),
+                    services,
                     WITNESS_KIND_POLICY_DENY,
                     WITNESS_DECISION_DENY,
                     LINUX_EACCES as u8,
@@ -10283,7 +10313,7 @@ fn linux_sendto<I: LoadedIo>(
                 return Ok(-LINUX_EACCES);
             }
         };
-    let Some(svc) = services.as_deref_mut() else {
+    let Some(svc) = services else {
         return Ok(-LINUX_EIO);
     };
     if svc.net_info().is_none() {
