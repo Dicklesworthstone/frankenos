@@ -191,13 +191,10 @@ impl FramebufferInfo {
         if required_bytes == 0 || self.size < required_bytes {
             return Err(FbError::BufferTooSmall);
         }
-        let Some(aligned_size) = self
-            .size
-            .checked_add(PAGE_SIZE_4K - 1)
-            .map(|n| n & !(PAGE_SIZE_4K - 1))
-        else {
+        let Some(rounded) = self.size.checked_add(PAGE_SIZE_4K - 1) else {
             return Err(FbError::AddressOverflow);
         };
+        let aligned_size = rounded & !(PAGE_SIZE_4K - 1);
         if aligned_size > MAX_FB_BYTES {
             return Err(FbError::ExceedsMaxSize);
         }
@@ -341,7 +338,7 @@ impl FbConsole {
     #[inline(never)]
     pub fn init(fb: ValidatedFb, sink: &mut impl PixelSink) -> Self {
         let palette = Palette::for_format(fb.format);
-        let mut con = Self {
+        let con = Self {
             fb,
             palette,
             col: 0,
@@ -436,13 +433,8 @@ impl FbConsole {
     }
 
     fn draw_row_text(&self, row: u32, s: &str, fg: u32, bg: u32, sink: &mut impl PixelSink) {
-        let mut col = 0u32;
-        for b in s.bytes() {
-            if col >= self.fb.cols {
-                break;
-            }
-            self.draw_glyph(col, row, b, fg, bg, sink);
-            col += 1;
+        for (col, b) in s.bytes().take(self.fb.cols as usize).enumerate() {
+            self.draw_glyph(col as u32, row, b, fg, bg, sink);
         }
     }
 
@@ -508,10 +500,8 @@ impl FbConsole {
 
     fn pick_color(&self, s: &str) -> u32 {
         let trimmed = s.trim_end_matches(['\r', '\n']);
-        if trimmed.ends_with(" fail") || trimmed.contains("reason=") && trimmed.contains("fail") {
+        if trimmed.ends_with(" fail") || (trimmed.contains("reason=") && trimmed.contains("fail")) {
             self.palette.fail
-        } else if trimmed.starts_with("FOS_BOOT:ready ") && trimmed.ends_with(" ok") {
-            self.palette.ok
         } else if trimmed.ends_with(" ok") {
             self.palette.ok
         } else if trimmed.starts_with("FOS_BOOT:") || trimmed.starts_with("FOS_PCI:") {

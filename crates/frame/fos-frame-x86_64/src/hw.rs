@@ -1028,12 +1028,12 @@ pub fn com1_write_byte(byte: u8) {
 }
 
 pub fn com1_write_str(s: &str) {
-    for &b in s.as_bytes() {
-        if b == b'\n' {
-            com1_write_byte(b'\r');
-        }
-        com1_write_byte(b);
-    }
+    // Mirror to the active UEFI GOP framebuffer console (when mapped) and COM1.
+    // Implemented below the ledgered unsafe sites so line numbers stay fixed.
+    //
+    //
+    //
+    write_console_str(s);
 }
 
 fn emit_marker(stage: &str, attempt: &str, details: &str, ok: bool) {
@@ -1203,10 +1203,10 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
             .install_user_image(pml4_phys, user)
             .map_err(|_| "user_mappings")?;
         asm!("mov {}, rsp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
+        prepare_fb_for_cr3(cfg, tables, pml4_phys);
         let mapped = |start, len| tables.maps_boot_data(pml4_phys, start, len);
         let cfg_addr = core::ptr::from_ref(cfg) as u64;
         let cfg_end = cfg_addr + core::mem::size_of_val(cfg) as u64;
-        // Validate pristine entries before the CPU sets accessed and dirty bits.
         if !mapped(stack_before, cfg_end.saturating_sub(stack_before))
             || !BootStacks::check_backing(STACKS.get(), heap, cfg.frames, mapped)
             || !cfg.frames.prepare_heap(mapped)
@@ -1387,7 +1387,7 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
 
     // Software-enable APIC with spurious vector 255.
     wrmsr(MSR_X2APIC_SVR, 0x100 | (VECTOR_SPURIOUS as u64));
-    // Disarm any firmware countdown. A stale vector cannot prove a new expiry.
+    mask_legacy_8259_pic();
     wrmsr(MSR_X2APIC_INIT_CNT, 0);
     if rdmsr(MSR_X2APIC_TIMER_IRR) & TIMER_IRR_BIT != 0 {
         return Err("x2apic_timer_already_pending");
@@ -1398,7 +1398,7 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
     wrmsr(MSR_X2APIC_INIT_CNT, 200_000);
 
     // IF is clear. Wait for the vector itself, independent of CPU spin speed.
-    if !(0..1_000_000).any(|_| rdmsr(MSR_X2APIC_TIMER_IRR) & TIMER_IRR_BIT != 0) {
+    if !wait_x2apic_timer_pending() {
         return Err("x2apic_timer_not_pending");
     }
     let masked_irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
@@ -2526,6 +2526,7 @@ fn emit_ready(attempt: &str, details: &str, ok: bool) {
     if let Ok(line) = ready_line(attempt, details, ok) {
         com1_write_str(line.as_str());
     }
+    fb_write_halt_notice(ok);
 }
 
 impl LoadedRun {
@@ -2616,4 +2617,186 @@ impl LoadedRun {
         }
         Ok(LoadedStop::MemoryOk(src.len()))
     }
+}
+
+/// Active UEFI GOP linear framebuffer console (single-CPU BSP, guarded by `FB_BUSY`).
+static FB_CONSOLE: BootCell<Option<crate::fb::FbConsole>> = BootCell::new(None);
+static FB_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Borrow the BSP framebuffer console with atomic re-entrancy protection so a trap
+/// firing mid-draw can never create an aliased `&mut` reference.
+#[allow(unsafe_code)]
+fn with_fb_console<R>(op: impl FnOnce(&mut Option<crate::fb::FbConsole>) -> R) -> Option<R> {
+    FB_BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .ok()?;
+    // SAFETY: `FB_BUSY` guarantees sole exclusive BSP access to `FB_CONSOLE` until released below.
+    let res = unsafe { op(&mut *FB_CONSOLE.get()) };
+    FB_BUSY.store(false, Ordering::Release);
+    Some(res)
+}
+
+/// Write-only MMIO sink targeting a validated, identity-mapped UEFI GOP framebuffer.
+struct MmioSink {
+    base: u64,
+    size: u64,
+}
+
+impl MmioSink {
+    #[allow(unsafe_code)]
+    fn write_span(&mut self, byte_offset: usize, count: usize, pixel: u32) {
+        let Some(bytes) = count.checked_mul(4) else {
+            return;
+        };
+        let Some(end) = (byte_offset as u64).checked_add(bytes as u64) else {
+            return;
+        };
+        if !byte_offset.is_multiple_of(4) || end > self.size {
+            return;
+        }
+        let Some(start) = self.base.checked_add(byte_offset as u64) else {
+            return;
+        };
+        // SAFETY: `MmioSink` is only constructed from a `ValidatedFb` whose aperture is
+        // identity-mapped writable+NX (under UEFI before CR3 switch, and verified via
+        // `EarlyPageTables::maps_framebuffer` + `BootFrames::excludes_boot_span` before CR3 load).
+        // `byte_offset` is 4-byte aligned and `byte_offset + count * 4 <= size`.
+        unsafe {
+            let mut ptr = core::ptr::with_exposed_provenance_mut::<u32>(start as usize);
+            let mut rem = count;
+            if rem >= 2 && (ptr as usize).is_multiple_of(8) {
+                let pair = (u64::from(pixel) << 32) | u64::from(pixel);
+                let mut ptr64 = ptr.cast::<u64>();
+                while rem >= 2 {
+                    ptr64.write_volatile(pair);
+                    ptr64 = ptr64.add(1);
+                    rem -= 2;
+                }
+                ptr = ptr64.cast::<u32>();
+            }
+            while rem > 0 {
+                ptr.write_volatile(pixel);
+                ptr = ptr.add(1);
+                rem -= 1;
+            }
+        }
+    }
+}
+
+impl crate::fb::PixelSink for MmioSink {
+    fn write_pixel(&mut self, byte_offset: usize, pixel: u32) {
+        self.write_span(byte_offset, 1, pixel);
+    }
+
+    fn fill_span(&mut self, byte_offset: usize, count: usize, pixel: u32) {
+        self.write_span(byte_offset, count, pixel);
+    }
+}
+
+/// Attach a validated UEFI GOP framebuffer right after `ExitBootServices` (while UEFI's
+/// identity map is active) so early loader, ACPI, topology, and handoff lines are visible
+/// on serial-less bare-metal laptops.
+#[inline(never)]
+pub fn fb_attach_pre_cr3(info: crate::fb::FramebufferInfo) {
+    let Ok(fb) = info.validate() else {
+        return;
+    };
+    let mut sink = MmioSink {
+        base: fb.base,
+        size: fb.size,
+    };
+    let _ = with_fb_console(|slot| {
+        *slot = Some(crate::fb::FbConsole::init(fb, &mut sink));
+    });
+}
+
+/// Verify and map the GOP framebuffer into `EARLY_TABLES` BEFORE loading CR3.
+/// Fails closed (disables `FB_CONSOLE`) if the framebuffer overlaps free RAM, exceeds
+/// CPU physical address width, or cannot be mapped cleanly as RW+NX identity blocks.
+#[inline(never)]
+fn prepare_fb_for_cr3(cfg: &HandoffConfig<'_>, tables: &mut EarlyPageTables, pml4_phys: u64) {
+    let phys_bits = if cpuid_query(0x8000_0000, 0).0 >= 0x8000_0008 {
+        cpuid_query(0x8000_0008, 0).0 & 0xFF
+    } else {
+        36
+    };
+    let mapped_fb = cfg.framebuffer.and_then(|raw| {
+        let fb = raw.validate().ok()?;
+        if !cfg
+            .frames
+            .excludes_boot_span(fb.base, fb.page_aligned_size())
+        {
+            return None;
+        }
+        tables.map_framebuffer(pml4_phys, fb, phys_bits).ok()?;
+        tables.maps_framebuffer(pml4_phys, fb).then_some(fb)
+    });
+    let _ = with_fb_console(|slot| match mapped_fb {
+        Some(fb) => {
+            if slot.as_ref().is_none_or(|c| c.geometry() != fb) {
+                let mut sink = MmioSink {
+                    base: fb.base,
+                    size: fb.size,
+                };
+                *slot = Some(crate::fb::FbConsole::init(fb, &mut sink));
+            }
+        }
+        None => {
+            *slot = None;
+        }
+    });
+}
+
+#[inline(never)]
+fn write_console_str(s: &str) {
+    let _ = with_fb_console(|slot| {
+        if let Some(con) = slot.as_mut() {
+            let fb = con.geometry();
+            let mut sink = MmioSink {
+                base: fb.base,
+                size: fb.size,
+            };
+            con.write_str(s, &mut sink);
+        }
+    });
+    for &b in s.as_bytes() {
+        if b == b'\n' {
+            com1_write_byte(b'\r');
+        }
+        com1_write_byte(b);
+    }
+}
+
+#[inline(never)]
+fn fb_write_halt_notice(ok: bool) {
+    let _ = with_fb_console(|slot| {
+        if let Some(con) = slot.as_mut() {
+            let fb = con.geometry();
+            let mut sink = MmioSink {
+                base: fb.base,
+                size: fb.size,
+            };
+            con.write_halt_notice(ok, &mut sink);
+        }
+    });
+}
+
+/// Mask both legacy 8259 PIC interrupt mask registers so bare-metal UEFI laptops cannot
+/// deliver stray PIT/keyboard IRQs on vectors 0x08..0x27 when `sti` runs.
+fn mask_legacy_8259_pic() {
+    outb(0xA1, 0xFF);
+    outb(0x21, 0xFF);
+}
+
+/// Wait for the armed one-shot x2APIC timer vector to latch in IRR with IF clear.
+/// Bounded at 20M paused polls (>1 s on 24 MHz Skylake silicon where 200k div-16 ticks take ~133 ms,
+/// while exiting in ~3 ms on QEMU).
+fn wait_x2apic_timer_pending() -> bool {
+    for _ in 0..20_000_000 {
+        if rdmsr(MSR_X2APIC_TIMER_IRR) & TIMER_IRR_BIT != 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
 }

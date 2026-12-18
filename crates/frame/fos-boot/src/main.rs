@@ -32,11 +32,11 @@ mod uefi_entry {
 
     #[repr(C)]
     #[derive(Clone, Copy, PartialEq, Eq)]
-    struct EfiGuid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
+    pub(super) struct EfiGuid {
+        pub(super) data1: u32,
+        pub(super) data2: u16,
+        pub(super) data3: u16,
+        pub(super) data4: [u8; 8],
     }
 
     const EFI_ACPI_20_TABLE_GUID: EfiGuid = EfiGuid {
@@ -1064,9 +1064,9 @@ mod uefi_entry {
         )
         .and_then(|plan| plan.reserve(|pages, below| allocate_below(bs, pages, below)));
 
-        // Optional OQ-60 firmware presentation probe (`probe_firmware=1`): emit observed
-        // UEFI tables, GIC/MSI/SPCR/MCFG resources, and CPU ID features over UEFI ConOut
-        // before ExitBootServices and power off cleanly via ResetSystem.
+        #[cfg(target_arch = "x86_64")]
+        let gop_fb = super::gop_uefi::try_read_x86_gop(bs.locate_protocol);
+        // Optional OQ-60 firmware presentation probe (`probe_firmware=1`).
         if boot_cfg.probe_firmware {
             firmware_probe(st, rs, &mut |record_line: &mut dyn FnMut(&str)| {
                 use core::fmt::Write as _;
@@ -1132,26 +1132,21 @@ mod uefi_entry {
                     }
                 }
                 #[cfg(target_arch = "x86_64")]
-                {
-                    let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
-                    let _ = writeln!(
-                        line,
-                        "FOS_OQ60:probe arch=x86_64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} efi_rng={} ecam={} ecam_base=0x{:x}",
-                        boot_cfg.attempt(),
-                        text_start,
-                        text_end,
-                        acpi_rsdp,
-                        u8::from(firmware_seed.is_some()),
-                        ecam_windows,
-                        ecam[0].map_or(0, |e| e.base),
-                    );
-                    record_line(line.as_str());
-                }
+                super::gop_uefi::record_x86_oq60(
+                    boot_cfg.attempt(),
+                    text_start,
+                    text_end,
+                    acpi_rsdp,
+                    firmware_seed.is_some(),
+                    ecam_windows,
+                    ecam[0].map_or(0, |e| e.base),
+                    gop_fb,
+                    record_line,
+                );
             });
         }
 
-        // 4. The final EFI snapshot owns the allocator input. The opt-in
-        // signature probe can never grant ownership over physical memory.
+        // 4. The final EFI snapshot owns the allocator input.
         let frames = match exit_to_frames(image_handle, bs, rs, loaded_image) {
             Ok(frames) => frames,
             Err(reason) => {
@@ -1159,7 +1154,10 @@ mod uefi_entry {
                 (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
             }
         };
-
+        #[cfg(target_arch = "x86_64")]
+        if let Some(fb) = gop_fb {
+            fos_frame_x86_64::hw::fb_attach_pre_cr3(fb);
+        }
         // 5. Emit `FOS_BOOT:loader ... ok` on raw early console and hand off to Frame!
         // Injected faults are compile-time feature-gated; no config file can enable them.
         if cfg!(feature = "lab-stall") {
@@ -1212,6 +1210,7 @@ mod uefi_entry {
                     text_end,
                     loader_scratch: &scratch,
                     disable_hw_rng: boot_cfg.disable_hw_rng,
+                    framebuffer: gop_fb,
                 },
                 super::heap_range(),
                 &mut |p, r, m, u, l, w, images, disk, nic, console| {
@@ -1241,6 +1240,7 @@ mod uefi_entry {
                     text_end,
                     loader_scratch: &scratch,
                     disable_hw_rng: boot_cfg.disable_hw_rng,
+                    framebuffer: gop_fb,
                 },
                 super::heap_range(),
                 &mut |p, r, m, u, l, w, images, disk, nic, console| {
@@ -2237,6 +2237,147 @@ fn inspect_kernel(path: &str) -> Result<(), &'static str> {
         image.segments().len()
     );
     Ok(())
+}
+
+#[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
+mod gop_uefi {
+    use super::uefi_entry::EfiGuid;
+    use core::ffi::c_void;
+    use core::fmt::Write as _;
+    use fos_frame_x86_64::fb::{FramebufferInfo, PixelFormat, format_gop_oq60};
+
+    const EFI_SUCCESS: usize = 0;
+    // UEFI Spec §12.9 `EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID`: 9042a9de-23dc-4a38-96fb-7aded080516a.
+    const EFI_GOP_GUID: EfiGuid = EfiGuid {
+        data1: 0x9042_a9de,
+        data2: 0x23dc,
+        data3: 0x4a38,
+        data4: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+    };
+
+    #[repr(C)]
+    struct EfiPixelBitmask {
+        red_mask: u32,
+        green_mask: u32,
+        blue_mask: u32,
+        reserved_mask: u32,
+    }
+
+    #[repr(C)]
+    struct EfiGopModeInfo {
+        version: u32,
+        horizontal_resolution: u32,
+        vertical_resolution: u32,
+        pixel_format: u32,
+        pixel_information: EfiPixelBitmask,
+        pixels_per_scan_line: u32,
+    }
+
+    #[repr(C)]
+    struct EfiGopMode {
+        max_mode: u32,
+        mode: u32,
+        info: *const EfiGopModeInfo,
+        size_of_info: usize,
+        frame_buffer_base: u64,
+        frame_buffer_size: usize,
+    }
+
+    #[repr(C)]
+    struct EfiGop {
+        query_mode: *const c_void,
+        set_mode: *const c_void,
+        blt: *const c_void,
+        mode: *const EfiGopMode,
+    }
+
+    /// Query the active UEFI GOP linear framebuffer before `ExitBootServices`.
+    /// Returns `None` on headless guests, `PixelBltOnly`, or invalid descriptors.
+    #[inline(never)]
+    #[allow(unsafe_code)]
+    pub(super) fn try_read_x86_gop(
+        locate_protocol: extern "efiapi" fn(
+            protocol: *const EfiGuid,
+            registration: *mut c_void,
+            interface: *mut *mut c_void,
+        ) -> usize,
+    ) -> Option<FramebufferInfo> {
+        let mut gop_ptr: *mut c_void = core::ptr::null_mut();
+        if locate_protocol(&EFI_GOP_GUID, core::ptr::null_mut(), &mut gop_ptr) != EFI_SUCCESS
+            || gop_ptr.is_null()
+        {
+            return None;
+        }
+        // SAFETY: `LocateProtocol` returned `EFI_SUCCESS` with a non-null `EFI_GRAPHICS_OUTPUT_PROTOCOL`
+        // pointer before `ExitBootServices`. `mode` and `mode.info` are checked non-null and
+        // `size_of_info >= size_of::<EfiGopModeInfo>()` before dereferencing, and no firmware pointer
+        // escapes this function.
+        let (base, size, width, height, stride, raw_fmt, r_mask, g_mask, b_mask) = unsafe {
+            let gop = &*(gop_ptr as *const EfiGop);
+            if gop.mode.is_null() {
+                return None;
+            }
+            let mode = &*gop.mode;
+            if mode.info.is_null() || mode.size_of_info < core::mem::size_of::<EfiGopModeInfo>() {
+                return None;
+            }
+            let info = &*mode.info;
+            (
+                mode.frame_buffer_base,
+                mode.frame_buffer_size as u64,
+                info.horizontal_resolution,
+                info.vertical_resolution,
+                info.pixels_per_scan_line,
+                info.pixel_format,
+                info.pixel_information.red_mask,
+                info.pixel_information.green_mask,
+                info.pixel_information.blue_mask,
+            )
+        };
+        let format = PixelFormat::from_uefi(raw_fmt, r_mask, g_mask, b_mask).ok()?;
+        let fb = FramebufferInfo {
+            base,
+            size,
+            width,
+            height,
+            stride,
+            format,
+        };
+        fb.validate().ok()?;
+        Some(fb)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_x86_oq60(
+        attempt: &str,
+        text_start: u64,
+        text_end: u64,
+        acpi_rsdp: u64,
+        efi_rng: bool,
+        ecam_windows: usize,
+        ecam_base: u64,
+        gop_fb: Option<FramebufferInfo>,
+        record_line: &mut dyn FnMut(&str),
+    ) {
+        let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
+        let _ = writeln!(
+            line,
+            "FOS_OQ60:probe arch=x86_64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} efi_rng={} ecam={} ecam_base=0x{:x}",
+            attempt,
+            text_start,
+            text_end,
+            acpi_rsdp,
+            u8::from(efi_rng),
+            ecam_windows,
+            ecam_base,
+        );
+        record_line(line.as_str());
+        let mut gop_line = fos_frame_x86_64::markers::MarkerBuf::new();
+        if format_gop_oq60(gop_fb, &mut gop_line).is_ok() {
+            record_line(gop_line.as_str());
+        }
+    }
 }
 
 #[cfg(target_os = "uefi")]

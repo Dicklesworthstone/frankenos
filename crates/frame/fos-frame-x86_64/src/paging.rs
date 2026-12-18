@@ -163,6 +163,11 @@ pub struct EarlyPageTables {
     /// One cached identity block split so a single device page in it is
     /// uncached ([`Self::map_uncached_page`]).
     pub pt_dev: PageTable,
+    /// Dedicated upper tables for a UEFI GOP framebuffer residing at or above
+    /// 4 GiB, keeping the framebuffer disjoint from `hi_pdpt`/`hi_pd` used by
+    /// PCI ECAM/BAR claims.
+    pub fb_pdpt: PageTable,
+    pub fb_pd: PageTable,
 }
 
 /// Pages from the user data address: stack, control page, file window, then
@@ -613,7 +618,160 @@ impl EarlyPageTables {
             hi_pdpt: PageTable::empty(),
             hi_pd: PageTable::empty(),
             pt_dev: PageTable::empty(),
+            fb_pdpt: PageTable::empty(),
+            fb_pd: PageTable::empty(),
         }
+    }
+
+    /// Map a validated UEFI GOP framebuffer `[fb.base, fb.aligned_end())` as
+    /// writable, never-executable, non-global 2 MiB identity blocks.
+    ///
+    /// - Framebuffers in `0..3 GiB` reuse existing unsplit 2 MiB RW+NX blocks
+    ///   (preserving firmware MTRR write-combining and avoiding split kernel/user
+    ///   4 KiB windows).
+    /// - Framebuffers in `3..4 GiB` reuse existing uncached `MMIO_LEAF` blocks.
+    /// - Framebuffers at or above `4 GiB` map uncached `MMIO_LEAF` blocks in
+    ///   dedicated `fb_pdpt`/`fb_pd` tables so they never collide with `hi_pd`.
+    pub fn map_framebuffer(
+        &mut self,
+        root: u64,
+        fb: crate::fb::ValidatedFb,
+        phys_bits: u32,
+    ) -> Result<(), PagingError> {
+        let pa = fb.base;
+        let len = fb.page_aligned_size();
+        let end = pa
+            .checked_add(len)
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        if root & !ADDR_MASK_4K != 0 {
+            return Err(PagingError::MisalignedAddress);
+        }
+        if len == 0 || phys_bits < 32 {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        let max_pa = if phys_bits >= 47 {
+            HIGH_END
+        } else {
+            1u64 << phys_bits
+        };
+        if end > max_pa {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        if end <= 4 << 30 {
+            return if self.maps_framebuffer(root, fb) {
+                Ok(())
+            } else {
+                Err(PagingError::MmioWindowInUse)
+            };
+        }
+        if pa < 4 << 30 || end > HIGH_END || pa >> 30 != (end - 1) >> 30 {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        let at = |field: usize| root + field as u64;
+        let (i4, i3) = ((pa >> 39) as usize, ((pa >> 30) & 511) as usize);
+        let fb_pdpt = at(core::mem::offset_of!(Self, fb_pdpt));
+        let fb_pd = at(core::mem::offset_of!(Self, fb_pd));
+        let unused = |table: &PageTable| table.entries.iter().all(|&e| e == 0);
+        let top = self.pml4.entries[i4];
+        let upper = if i4 == 0 {
+            if !links(top, at(core::mem::offset_of!(Self, pdpt))) {
+                return Err(PagingError::MmioWindowInUse);
+            }
+            self.pdpt.entries[i3]
+        } else if links(top, fb_pdpt) || (top == 0 && unused(&self.fb_pdpt)) {
+            self.fb_pdpt.entries[i3]
+        } else {
+            return Err(PagingError::MmioWindowInUse);
+        };
+        if !(links(upper, fb_pd) || (upper == 0 && unused(&self.fb_pd))) {
+            return Err(PagingError::MmioWindowInUse);
+        }
+        let blocks = (pa & ADDR_MASK_2M..end).step_by(PAGE_SIZE_2M as usize);
+        let slot = |addr: u64| ((addr >> 21) & 511) as usize;
+        if blocks.clone().any(|addr| {
+            let entry = self.fb_pd.entries[slot(addr)];
+            entry != 0 && entry & !(PTE_ACCESSED | PTE_DIRTY) != addr | MMIO_LEAF
+        }) {
+            return Err(PagingError::MmioWindowInUse);
+        }
+        if i4 != 0 && top == 0 {
+            self.pml4.entries[i4] = fb_pdpt | PTE_PRESENT | PTE_WRITABLE;
+        }
+        let upper = if i4 == 0 {
+            &mut self.pdpt.entries[i3]
+        } else {
+            &mut self.fb_pdpt.entries[i3]
+        };
+        if *upper == 0 {
+            *upper = fb_pd | PTE_PRESENT | PTE_WRITABLE;
+        }
+        for addr in blocks {
+            let entry = &mut self.fb_pd.entries[slot(addr)];
+            if *entry == 0 {
+                *entry = addr | MMIO_LEAF;
+            }
+        }
+        if !self.maps_framebuffer(root, fb) {
+            return Err(PagingError::MmioWindowInUse);
+        }
+        Ok(())
+    }
+
+    /// Whether every 2 MiB block covering `[fb.base, fb.aligned_end())` is
+    /// identity-mapped present, writable, non-executable, and non-global under
+    /// `root` (never overlapping a 4 KiB split kernel/user window).
+    pub fn maps_framebuffer(&self, root: u64, fb: crate::fb::ValidatedFb) -> bool {
+        let Some(end) = fb.base.checked_add(fb.page_aligned_size()) else {
+            return false;
+        };
+        if fb.page_aligned_size() == 0 || root & !ADDR_MASK_4K != 0 || end > HIGH_END {
+            return false;
+        }
+        let at = |field: usize| root + field as u64;
+        let hw = PTE_ACCESSED | PTE_DIRTY;
+        let wb_leaf = PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE;
+        let mut addr = fb.base & ADDR_MASK_2M;
+        while addr < end {
+            let (i4, i3, i2) = (
+                (addr >> 39) as usize,
+                ((addr >> 30) & 511) as usize,
+                ((addr >> 21) & 511) as usize,
+            );
+            let Some(pdpt) = (if i4 == 0 {
+                links(self.pml4.entries[0], at(core::mem::offset_of!(Self, pdpt)))
+                    .then_some(&self.pdpt)
+            } else {
+                links(
+                    *self.pml4.entries.get(i4).unwrap_or(&0),
+                    at(core::mem::offset_of!(Self, fb_pdpt)),
+                )
+                .then_some(&self.fb_pdpt)
+            }) else {
+                return false;
+            };
+            let entry = if i4 == 0 && i3 < 4 {
+                let pd_off =
+                    core::mem::offset_of!(Self, pds) + i3 * core::mem::size_of::<PageTable>();
+                if !links(pdpt.entries[i3], at(pd_off)) {
+                    return false;
+                }
+                self.pds[i3].entries[i2]
+            } else if links(pdpt.entries[i3], at(core::mem::offset_of!(Self, fb_pd))) {
+                self.fb_pd.entries[i2]
+            } else {
+                return false;
+            };
+            let expected = if i4 == 0 && i3 < 3 {
+                addr | wb_leaf
+            } else {
+                addr | MMIO_LEAF
+            };
+            if entry & !hw != expected || validate_leaf_pte(entry).is_err() {
+                return false;
+            }
+            addr += PAGE_SIZE_2M;
+        }
+        true
     }
 
     /// Populate early identity tables for `0..4 GiB` with section-accurate W^X (`RO + X` for
@@ -719,6 +877,8 @@ impl EarlyPageTables {
         self.hi_pdpt = PageTable::empty();
         self.hi_pd = PageTable::empty();
         self.pt_dev = PageTable::empty();
+        self.fb_pdpt.entries.fill(0);
+        self.fb_pd.entries.fill(0);
 
         self.pml4.entries[0] = pdpt_phys | PTE_PRESENT | PTE_WRITABLE;
 

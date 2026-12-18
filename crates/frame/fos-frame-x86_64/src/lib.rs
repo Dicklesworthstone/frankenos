@@ -16,6 +16,7 @@ pub mod acpi;
 pub mod cpuid;
 pub mod ecam;
 pub mod entropy;
+pub mod fb;
 pub mod idt;
 pub mod markers;
 pub mod paging;
@@ -53,4 +54,6 @@ pub struct HandoffConfig<'a> {
     pub loader_scratch: &'a fos_frame_mm::LoaderScratch,
     /// Optional test knob allowing `fos-boot` to verify entropy refusal even on CPUs with RDRAND.
     pub disable_hw_rng: bool,
+    /// Optional UEFI GOP linear framebuffer captured before `ExitBootServices`.
+    pub framebuffer: Option<fb::FramebufferInfo>,
 }
