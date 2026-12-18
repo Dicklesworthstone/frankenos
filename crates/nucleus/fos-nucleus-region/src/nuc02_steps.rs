@@ -569,7 +569,14 @@ fn guest_transitions(s: &mut Steps) -> Result<(), String> {
             &mut b,
         ),
     );
-    s.note("drain c", rt.step(RegionOp::Drain(c), &mut b));
+    s.note(
+        "drain c until 10",
+        rt.step(RegionOp::DrainUntil(c, 10), &mut b),
+    );
+    s.note(
+        "c's last member exits with a inside",
+        rt.step(RegionOp::ExitMember(c), &mut b),
+    );
     s.note(
         "finalize c with a inside",
         rt.step(RegionOp::Finalize(c), &mut b),

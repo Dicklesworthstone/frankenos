@@ -433,7 +433,9 @@ GUEST_TRANSITIONS_STEPS = [
     ("c first cancel", "Some(ParentCancelled)"),
     ("new guest into closing c", "Err(Closing)"),
     ("new guest into closing r", "Err(Closing)"),
-    ("drain c", "Ok(Done)"),
+    ("drain c until 10", "Ok(Done)"),
+    # c's own member leaves; a stays as an adopted guest and still blocks finalization.
+    ("c's last member exits with a inside", "Ok(Exited { leaked: 0 })"),
     ("finalize c with a inside", "Err(Busy)"),
     ("outer guest leaves first", "Err(Busy)"),
     ("inner guest leaves", "Ok(Done)"),
