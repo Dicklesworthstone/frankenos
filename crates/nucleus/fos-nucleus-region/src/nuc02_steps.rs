@@ -493,7 +493,176 @@ fn resurrection(s: &mut Steps) -> Result<(), String> {
     Ok(())
 }
 
-pub const CASES: &str = "close-reserve|carve-spend|held-guest-close|resurrection";
+fn funded_root(b: &mut AllocBudget) -> Result<RegionRuntime, String> {
+    let root = Budget {
+        cost: 30,
+        cpu: 30,
+        traffic: traffic(100, 10),
+        memory_guarantee: 8,
+        memory_limit: 8,
+        priority_ceiling: 4,
+        deadline: 100,
+    };
+    RegionRuntime::with_budget(root, true, 4096, b).map_err(|e| format!("{e:?}"))
+}
+
+fn guest(reply: &Result<RegionReply, RegionError>) -> Result<fos_nucleus_region::GuestId, String> {
+    match reply {
+        Ok(RegionReply::Entered(g)) => Ok(*g),
+        other => Err(format!("expected a guest, got {other:?}")),
+    }
+}
+
+/// `fos-we21`: home membership, guest presence and obligation custody stay separate.
+/// A member visiting elsewhere cannot spend at home; a nested guest needs the outer
+/// region as parent; closing a region refuses new guests but keeps every existing
+/// guest's way out, each guest leaves exactly once, and members of unrelated regions
+/// keep their homes.
+fn guest_transitions(s: &mut Steps) -> Result<(), String> {
+    let mut b = AllocBudget::unlimited();
+    let mut rt = funded_root(&mut b)?;
+    let mut carve = |parent, cost, cpu| {
+        child(&rt.step(RegionOp::CarveBudget(parent, grant(cost, cpu, 0)), &mut b))
+    };
+    let a = carve(ROOT_REGION, 4, 6)?;
+    let r = carve(ROOT_REGION, 8, 12)?;
+    let c = carve(r, 4, 6)?;
+    let u = carve(ROOT_REGION, 4, 6)?;
+    let reply = rt.step(RegionOp::EnterGuest { home: a, region: r }, &mut b);
+    let g0 = guest(&reply);
+    s.note("a visits r", reply);
+    let g0 = g0?;
+    s.note(
+        "a visits u while in r",
+        rt.step(RegionOp::EnterGuest { home: a, region: u }, &mut b),
+    );
+    let reply = rt.step(RegionOp::EnterGuest { home: a, region: c }, &mut b);
+    let g1 = guest(&reply);
+    s.note("a visits c inside r", reply);
+    let g1 = g1?;
+    let reply = rt.step(RegionOp::EnterGuest { home: u, region: r }, &mut b);
+    let gu = guest(&reply);
+    s.note("u visits r", reply);
+    let gu = gu?;
+    s.note(
+        "a spends at home while away",
+        rt.step(RegionOp::Spend(a, 1), &mut b),
+    );
+    s.note("active guests", rt.census().active_guests);
+
+    s.note("cancel r", rt.step(RegionOp::Cancel(r), &mut b));
+    s.note(
+        "c first cancel",
+        rt.accounts().get(c).and_then(|x| x.first_cancel),
+    );
+    s.note(
+        "new guest into closing c",
+        rt.step(RegionOp::EnterGuest { home: u, region: c }, &mut b),
+    );
+    s.note(
+        "new guest into closing r",
+        rt.step(
+            RegionOp::EnterGuest {
+                home: ROOT_REGION,
+                region: r,
+            },
+            &mut b,
+        ),
+    );
+    s.note("drain c", rt.step(RegionOp::Drain(c), &mut b));
+    s.note(
+        "finalize c with a inside",
+        rt.step(RegionOp::Finalize(c), &mut b),
+    );
+    s.note(
+        "outer guest leaves first",
+        rt.step(RegionOp::LeaveGuest(g0), &mut b),
+    );
+    s.note(
+        "inner guest leaves",
+        rt.step(RegionOp::LeaveGuest(g1), &mut b),
+    );
+    s.note(
+        "inner guest leaves again",
+        rt.step(RegionOp::LeaveGuest(g1), &mut b),
+    );
+    s.note(
+        "outer guest leaves",
+        rt.step(RegionOp::LeaveGuest(g0), &mut b),
+    );
+    s.note(
+        "outer guest leaves again",
+        rt.step(RegionOp::LeaveGuest(g0), &mut b),
+    );
+    s.note("u leaves r", rt.step(RegionOp::LeaveGuest(gu), &mut b));
+    s.note("active guests after leaving", rt.census().active_guests);
+    s.note("a spends at home", rt.step(RegionOp::Spend(a, 1), &mut b));
+    s.note("u spends at home", rt.step(RegionOp::Spend(u, 1), &mut b));
+    for (step, op) in [
+        ("finalize c", RegionOp::Finalize(c)),
+        ("close c", RegionOp::Close(c)),
+        ("drain r", RegionOp::Drain(r)),
+        ("finalize r", RegionOp::Finalize(r)),
+        ("close r", RegionOp::Close(r)),
+    ] {
+        s.note(step, rt.step(op, &mut b));
+    }
+    s.text("a", terms(&rt, a));
+    s.text("u", terms(&rt, u));
+    s.note(
+        "a and u open",
+        (rt.accounts()[a].phase, rt.accounts()[u].phase),
+    );
+    s.note("invariants", rt.verify_invariants());
+    Ok(())
+}
+
+/// `fos-r8g6`: abort and commit race on each ticket in both orders and exactly one
+/// wins; the totals balance; a member exiting with a reservation outstanding is
+/// reported as a leak naming the ticket, its owner and its amount.
+fn settle_once(s: &mut Steps) -> Result<(), String> {
+    let mut b = AllocBudget::unlimited();
+    let mut rt = RegionRuntime::new_cost(12, 4096, &mut b).map_err(|e| format!("{e:?}"))?;
+    let a = child(&rt.step(RegionOp::Carve(ROOT_REGION, 6), &mut b))?;
+    let t0 = ticket(&rt.step(RegionOp::Reserve(a, 2), &mut b))?;
+    let t1 = ticket(&rt.step(RegionOp::Reserve(a, 3), &mut b))?;
+    s.text("a with two tickets", terms(&rt, a));
+    s.note("abort t0", rt.step(RegionOp::Abort(t0), &mut b));
+    s.note(
+        "commit t0 after abort",
+        rt.step(RegionOp::Commit(t0), &mut b),
+    );
+    s.note("commit t1", rt.step(RegionOp::Commit(t1), &mut b));
+    s.note(
+        "abort t1 after commit",
+        rt.step(RegionOp::Abort(t1), &mut b),
+    );
+    s.text("a settled", terms(&rt, a));
+    let t2 = ticket(&rt.step(RegionOp::Reserve(a, 1), &mut b))?;
+    s.text("a with t2 outstanding", terms(&rt, a));
+    for (step, op) in [
+        ("cancel a", RegionOp::Cancel(a)),
+        ("drain a until 10", RegionOp::DrainUntil(a, 10)),
+        ("member exits with t2 outstanding", RegionOp::ExitMember(a)),
+    ] {
+        s.note(step, rt.step(op, &mut b));
+    }
+    s.note("leak records", rt.leak_faults());
+    s.note("t2 decision", rt.obligations().get(t2).map(|t| t.decision));
+    s.note("abort leaked t2", rt.step(RegionOp::Abort(t2), &mut b));
+    for (step, op) in [
+        ("finalize a", RegionOp::Finalize(a)),
+        ("close a", RegionOp::Close(a)),
+    ] {
+        s.note(step, rt.step(op, &mut b));
+    }
+    s.text("root", terms(&rt, ROOT_REGION));
+    s.note("invariants", rt.verify_invariants());
+    Ok(())
+}
+
+pub const CASES: &str =
+    "close-reserve|carve-spend|held-guest-close|resurrection|guest-transitions|settle-once";
 
 pub fn run(case: &str) -> Result<(), String> {
     match case {
@@ -501,6 +670,8 @@ pub fn run(case: &str) -> Result<(), String> {
         "carve-spend" => run_steps("carve-spend", carve_spend),
         "held-guest-close" => run_steps("held-guest-close", held_guest_close),
         "resurrection" => run_steps("resurrection", resurrection),
+        "guest-transitions" => run_steps("guest-transitions", guest_transitions),
+        "settle-once" => run_steps("settle-once", settle_once),
         _ => Err(format!("usage: fos-nucleus-region nuc02 <{CASES}>")),
     }
 }

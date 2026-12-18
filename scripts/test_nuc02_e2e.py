@@ -414,7 +414,76 @@ RESURRECTION_STEPS = [
     ("invariants", "Ok(())"),
 ]
 
+# fos-we21, funded root (30, cpu 30). a (4, cpu 6), r (8, cpu 12) with child c (4, cpu 6),
+# and u (4, cpu 6). A nested guest must enter a child of the region it is in, so
+# a in r may enter c but not the sibling u. A member away as a guest cannot spend at
+# home. Cancelling r cancels c as ParentCancelled and both refuse new guests, while
+# the guests already inside keep their way out: they leave innermost first (an outer
+# leave while the inner frame is live is Busy) and exactly once (a second leave is
+# Stale). c cannot finalize with a inside. Closing r and c leaves a and u open with
+# their homes, each having spent 1 after returning.
+GUEST_TRANSITIONS_STEPS = [
+    ("a visits r", "Ok(Entered(GuestId(0)))"),
+    ("a visits u while in r", "Err(Denied)"),
+    ("a visits c inside r", "Ok(Entered(GuestId(1)))"),
+    ("u visits r", "Ok(Entered(GuestId(2)))"),
+    ("a spends at home while away", "Err(Busy)"),
+    ("active guests", "3"),
+    ("cancel r", "Ok(Done)"),
+    ("c first cancel", "Some(ParentCancelled)"),
+    ("new guest into closing c", "Err(Closing)"),
+    ("new guest into closing r", "Err(Closing)"),
+    ("drain c", "Ok(Done)"),
+    ("finalize c with a inside", "Err(Busy)"),
+    ("outer guest leaves first", "Err(Busy)"),
+    ("inner guest leaves", "Ok(Done)"),
+    ("inner guest leaves again", "Err(Stale)"),
+    ("outer guest leaves", "Ok(Done)"),
+    ("outer guest leaves again", "Err(Stale)"),
+    ("u leaves r", "Ok(Done)"),
+    ("active guests after leaving", "0"),
+    ("a spends at home", "Ok(Done)"),
+    ("u spends at home", "Ok(Done)"),
+    ("finalize c", "Ok(Done)"),
+    ("close c", "Ok(Done)"),
+    ("drain r", "Ok(Done)"),
+    ("finalize r", "Ok(Done)"),
+    ("close r", "Ok(Done)"),
+    ("a", terms(4 - 1, 0, 1, 0)),
+    ("u", terms(4 - 1, 0, 1, 0)),
+    ("a and u open", "(Open, Open)"),
+    ("invariants", "Ok(())"),
+]
+
+# fos-r8g6, unfunded root of 12 with child a (6). t0 (2) and t1 (3) move 5 to escrow.
+# Abort then commit on t0, commit then abort on t1: the first settlement wins and the
+# second is Settled. t0 returns 2 to free, t1 moves 3 to spent. t2 (1) is left
+# outstanding when the member exits: the reply counts one leak, the leak record names
+# t2, a's sole member, region a and the amount, t2 is Leaked (an abort is Settled),
+# and its 1 returns to free. Closing a rolls 3 spent into root and returns a's 3.
+SETTLE_ONCE_STEPS = [
+    ("a with two tickets", terms(6 - 5, 5, 0, 0)),
+    ("abort t0", "Ok(Done)"),
+    ("commit t0 after abort", "Err(Settled)"),
+    ("commit t1", "Ok(Done)"),
+    ("abort t1 after commit", "Err(Settled)"),
+    ("a settled", terms(1 + 2, 0, 3, 0)),
+    ("a with t2 outstanding", terms(3 - 1, 1, 3, 0)),
+    ("cancel a", "Ok(Done)"),
+    ("drain a until 10", "Ok(Done)"),
+    ("member exits with t2 outstanding", "Ok(Exited { leaked: 1 })"),
+    ("leak records", "[ObligationLeakRecord { ticket: 2, kind: SemaphorePermit, holder: SoleMember(1), region: 1, amount: 1 }]"),
+    ("t2 decision", "Some(Leaked)"),
+    ("abort leaked t2", "Err(Settled)"),
+    ("finalize a", "Ok(Done)"),
+    ("close a", "Ok(Done)"),
+    ("root", terms(12 - 3, 0, 3, 0)),
+    ("invariants", "Ok(())"),
+]
+
 EXPECTED_STEPS: dict[str, list[tuple[str, str]]] = {
+    "fos_we21_guest_transitions": GUEST_TRANSITIONS_STEPS,
+    "fos_r8g6_settle_once": SETTLE_ONCE_STEPS,
     "fos_5f7m_resurrection": RESURRECTION_STEPS,
     "fos_8s40_held_guest_close": HELD_GUEST_CLOSE_STEPS,
     "fos_7t7q_close_reserve": CLOSE_RESERVE_STEPS,
@@ -688,6 +757,8 @@ def main() -> int:
             run_cli_case(args.region_bin, "fos_u2qg_carve_spend", ["nuc02", "carve-spend"]),
             run_cli_case(args.region_bin, "fos_8s40_held_guest_close", ["nuc02", "held-guest-close"]),
             run_cli_case(args.region_bin, "fos_5f7m_resurrection", ["nuc02", "resurrection"]),
+            run_cli_case(args.region_bin, "fos_we21_guest_transitions", ["nuc02", "guest-transitions"]),
+            run_cli_case(args.region_bin, "fos_r8g6_settle_once", ["nuc02", "settle-once"]),
             run_cli_case(args.region_bin, "fos_vn5h_two_granule_hand_worked", ["hand-worked"]),
             run_cli_case(args.region_bin, "fos_wcev_integrated_scenario", ["scenario"]),
             run_cli_case(args.region_bin, "fos_r8g6_120_order_permit_matrix", ["permit-matrix"]),

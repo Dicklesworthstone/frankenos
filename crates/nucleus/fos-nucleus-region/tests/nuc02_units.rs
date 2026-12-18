@@ -8,7 +8,8 @@
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{HandleValue, RegionPhase};
 use fos_nucleus_region::{
-    Budget, CancelKind, ROOT_REGION, RegionAccount, RegionError, RegionOp, RegionReply,
+    Budget, CancelKind, GuestId, ObligationDecision, ObligationHolder, ObligationKind,
+    ObligationLeakRecord, ROOT_REGION, RegionAccount, RegionError, RegionOp, RegionReply,
     RegionRuntime, Traffic,
 };
 
@@ -393,5 +394,157 @@ fn fos_5f7m_leaks_are_reported_and_a_closed_region_stays_closed() {
     );
     // a spent nothing and the leaked ticket's 2 came back at exit: root has all 30.
     assert_eq!(terms(&rt, ROOT_REGION), (30, 0, 0, 0));
+    rt.verify_invariants().unwrap();
+}
+
+/// `fos-r8g6`: abort and commit race on a ticket in both orders and the first
+/// settlement wins; the totals balance; a member exiting with a reservation
+/// outstanding is reported as a leak naming the ticket, its custodian, its region
+/// and its amount, and the leaked ticket cannot then be settled.
+#[test]
+fn fos_r8g6_first_settlement_wins_and_an_exit_leak_names_its_custodian() {
+    let mut b = AllocBudget::unlimited();
+    let mut rt = RegionRuntime::new_cost(12, 4096, &mut b).unwrap();
+    let a = child(rt.step(RegionOp::Carve(ROOT_REGION, 6), &mut b));
+    let t0 = permit(rt.step(RegionOp::Reserve(a, 2), &mut b));
+    let t1 = permit(rt.step(RegionOp::Reserve(a, 3), &mut b));
+    assert_eq!(terms(&rt, a), (1, 5, 0, 0));
+    for (first, second) in [
+        (RegionOp::Abort(t0), RegionOp::Commit(t0)),
+        (RegionOp::Commit(t1), RegionOp::Abort(t1)),
+    ] {
+        assert_eq!(rt.step(first, &mut b), Ok(RegionReply::Done));
+        let settled = terms(&rt, a);
+        assert_eq!(rt.step(second, &mut b), Err(RegionError::Settled));
+        assert_eq!(terms(&rt, a), settled, "{second:?} moved funds");
+    }
+    // t0's 2 returned to free and t1's 3 moved to spent: still 6 in all.
+    assert_eq!(terms(&rt, a), (3, 0, 3, 0));
+    assert_eq!(rt.obligations()[t0].decision, ObligationDecision::Aborted);
+    assert_eq!(rt.obligations()[t1].decision, ObligationDecision::Committed);
+
+    let t2 = permit(rt.step(RegionOp::Reserve(a, 1), &mut b));
+    rt.step(RegionOp::Cancel(a), &mut b).unwrap();
+    rt.step(RegionOp::DrainUntil(a, 10), &mut b).unwrap();
+    assert_eq!(
+        rt.step(RegionOp::ExitMember(a), &mut b),
+        Ok(RegionReply::Exited { leaked: 1 })
+    );
+    assert_eq!(
+        rt.leak_faults(),
+        [ObligationLeakRecord {
+            ticket: t2,
+            kind: ObligationKind::SemaphorePermit,
+            holder: ObligationHolder::SoleMember(a),
+            region: a,
+            amount: 1,
+        }]
+    );
+    assert_eq!(rt.obligations()[t2].decision, ObligationDecision::Leaked);
+    assert_eq!(
+        rt.step(RegionOp::Abort(t2), &mut b),
+        Err(RegionError::Settled)
+    );
+    assert_eq!(
+        rt.step(RegionOp::Commit(t2), &mut b),
+        Err(RegionError::Settled)
+    );
+    assert_eq!(terms(&rt, a), (3, 0, 3, 0));
+    rt.step(RegionOp::Finalize(a), &mut b).unwrap();
+    rt.step(RegionOp::Close(a), &mut b).unwrap();
+    assert_eq!(terms(&rt, ROOT_REGION), (9, 0, 3, 0));
+    rt.verify_invariants().unwrap();
+}
+
+fn entered(reply: Result<RegionReply, RegionError>) -> GuestId {
+    match reply {
+        Ok(RegionReply::Entered(g)) => g,
+        other => panic!("expected a guest, got {other:?}"),
+    }
+}
+
+/// `fos-we21`: home membership, guest presence and custody stay separate. A nested
+/// guest may only enter a child of the region it is in, a member away cannot spend at
+/// home, closing a region refuses new guests but keeps every existing guest's way
+/// out (innermost first, each exactly once), and closing it leaves the members of
+/// unrelated regions at home.
+#[test]
+fn fos_we21_closing_refuses_new_guests_and_keeps_each_way_out() {
+    let mut b = AllocBudget::unlimited();
+    let root = Budget {
+        cost: 30,
+        cpu: 30,
+        traffic: traffic(100, 10),
+        memory_guarantee: 8,
+        memory_limit: 8,
+        priority_ceiling: 4,
+        deadline: 100,
+    };
+    let mut rt = RegionRuntime::with_budget(root, true, 4096, &mut b).unwrap();
+    let a = child(rt.step(RegionOp::CarveBudget(ROOT_REGION, grant(4, 6, 0)), &mut b));
+    let r = child(rt.step(RegionOp::CarveBudget(ROOT_REGION, grant(8, 12, 0)), &mut b));
+    let c = child(rt.step(RegionOp::CarveBudget(r, grant(4, 6, 0)), &mut b));
+    let u = child(rt.step(RegionOp::CarveBudget(ROOT_REGION, grant(4, 6, 0)), &mut b));
+    let enter = |home, region| RegionOp::EnterGuest { home, region };
+
+    let outer = entered(rt.step(enter(a, r), &mut b));
+    assert_eq!(rt.step(enter(a, u), &mut b), Err(RegionError::Denied));
+    let inner = entered(rt.step(enter(a, c), &mut b));
+    let visitor = entered(rt.step(enter(u, r), &mut b));
+    assert_eq!(
+        rt.step(RegionOp::Spend(a, 1), &mut b),
+        Err(RegionError::Busy)
+    );
+    assert_eq!(rt.census().active_guests, 3);
+
+    rt.step(RegionOp::Cancel(r), &mut b).unwrap();
+    assert_eq!(
+        rt.accounts()[c].first_cancel,
+        Some(CancelKind::ParentCancelled)
+    );
+    assert_eq!(rt.step(enter(u, c), &mut b), Err(RegionError::Closing));
+    assert_eq!(
+        rt.step(enter(ROOT_REGION, r), &mut b),
+        Err(RegionError::Closing)
+    );
+    rt.step(RegionOp::Drain(c), &mut b).unwrap();
+    assert_eq!(
+        rt.step(RegionOp::Finalize(c), &mut b),
+        Err(RegionError::Busy)
+    );
+    assert_eq!(
+        rt.step(RegionOp::LeaveGuest(outer), &mut b),
+        Err(RegionError::Busy)
+    );
+    for g in [inner, outer, visitor] {
+        assert_eq!(
+            rt.step(RegionOp::LeaveGuest(g), &mut b),
+            Ok(RegionReply::Done)
+        );
+        assert_eq!(
+            rt.step(RegionOp::LeaveGuest(g), &mut b),
+            Err(RegionError::Stale)
+        );
+    }
+    assert_eq!(rt.census().active_guests, 0);
+    for home in [a, u] {
+        assert_eq!(
+            rt.step(RegionOp::Spend(home, 1), &mut b),
+            Ok(RegionReply::Done)
+        );
+    }
+    for op in [
+        RegionOp::Finalize(c),
+        RegionOp::Close(c),
+        RegionOp::Drain(r),
+        RegionOp::Finalize(r),
+        RegionOp::Close(r),
+    ] {
+        assert_eq!(rt.step(op, &mut b), Ok(RegionReply::Done), "{op:?}");
+    }
+    for home in [a, u] {
+        assert_eq!(rt.accounts()[home].phase, RegionPhase::Open);
+        assert_eq!(terms(&rt, home), (3, 0, 1, 0));
+    }
     rt.verify_invariants().unwrap();
 }
