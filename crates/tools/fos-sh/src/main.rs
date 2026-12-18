@@ -163,6 +163,10 @@ fn main() -> ExitCode {
                 plane_self_test = true;
             }
             "--hosted-plane" => {
+                if hosted_plane_bin.is_some() {
+                    eprintln!("fos-sh: duplicate --hosted-plane argument");
+                    return ExitCode::from(2);
+                }
                 i += 1;
                 let Some(p) = args.get(i) else {
                     eprintln!("fos-sh: --hosted-plane requires a binary path");
@@ -175,6 +179,10 @@ fn main() -> ExitCode {
                 nerve_dir = args.get(i).map(PathBuf::from);
             }
             "--nerve-sock" => {
+                if nerve_sock.is_some() {
+                    eprintln!("fos-sh: duplicate --nerve-sock argument");
+                    return ExitCode::from(2);
+                }
                 i += 1;
                 let Some(p) = args.get(i) else {
                     eprintln!("fos-sh: --nerve-sock requires a socket path");
@@ -403,25 +411,46 @@ fn run_mcp_subcommand(
         j += 1;
     }
 
-    let resolved_profile = profile
-        .or_else(|| {
-            env::var_os("FOS_PLANE_PROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            let sock = nerve_sock.or_else(|| {
-                env::var_os("FOS_NERVE_SOCK")
+    if profile.is_some() && nerve_sock.is_some() {
+        eprintln!("fos mcp serve: cannot combine --profile and --nerve-sock");
+        return ExitCode::from(2);
+    }
+
+    // Explicit CLI flags always take precedence over ambient environment variables.
+    let resolved_profile = if let Some(p) = profile {
+        Some(p)
+    } else if let Some(sock) = nerve_sock {
+        let Some(parent) = sock.parent().map(Path::to_path_buf) else {
+            eprintln!(
+                "fos mcp serve: --nerve-sock `{}` has no parent directory",
+                sock.display()
+            );
+            return ExitCode::from(2);
+        };
+        if fs::symlink_metadata(parent.join("mcp.sock")).is_err() {
+            eprintln!(
+                "fos mcp serve: no mcp.sock beside --nerve-sock `{}`",
+                sock.display()
+            );
+            return ExitCode::from(2);
+        }
+        Some(parent)
+    } else {
+        env::var_os("FOS_PLANE_PROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let sock = env::var_os("FOS_NERVE_SOCK")
                     .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            })?;
-            let parent = sock.parent()?.to_path_buf();
-            if fs::symlink_metadata(parent.join("mcp.sock")).is_ok() {
-                Some(parent)
-            } else {
-                None
-            }
-        });
+                    .map(PathBuf::from)?;
+                let parent = sock.parent()?.to_path_buf();
+                if fs::symlink_metadata(parent.join("mcp.sock")).is_ok() {
+                    Some(parent)
+                } else {
+                    None
+                }
+            })
+    };
     let Some(profile_dir) = resolved_profile else {
         eprintln!("fos mcp serve: missing --profile <dir> (or FOS_PLANE_PROFILE)");
         return ExitCode::from(2);
@@ -477,7 +506,9 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         .duration_since(UNIX_EPOCH)
         .map_err(|e| format!("clock: {e}"))?
         .as_nanos();
-    let root = env::temp_dir().join(format!(
+    // Keep the profile root under /tmp so profile/nerve.sock and profile/mcp.sock
+    // always stay below Unix domain socket SUN_LEN even under deep TMPDIR paths.
+    let root = PathBuf::from("/tmp").join(format!(
         "fp-{}-{:08x}",
         std::process::id(),
         (nanos & 0xffff_ffff) as u32
@@ -3128,7 +3159,71 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         if rc_wc != 0 {
             return Err(format!("T08b watch close failed: rc={rc_wc} err={err_wc}"));
         }
-        // Leave small_wid open so cancel_client("shell-a") retires it automatically.
+
+        // T08c: Confined zone jail enforcement (`FOS-INV-10`) for `fos watch` & `fos fs-lease`,
+        // plus live cross-shell STO.14 path-lease writer fencing (`FOS-INV-18`) and auto-release on cancel!
+        let (rc_zw, _, err_zw) = eval_cmd(
+            &mut sh,
+            "fos zone exec dev -- fos watch register /../../etc",
+        )?;
+        if rc_zw == 0 || !err_zw.contains("PERMISSION_DENIED") {
+            return Err(format!(
+                "T08c confined zone watch escape was not refused: rc={rc_zw} err={err_zw}"
+            ));
+        }
+        let (rc_zl, _, err_zl) = eval_cmd(
+            &mut sh,
+            "fos zone exec dev -- fos fs-lease acquire /../../etc",
+        )?;
+        if rc_zl == 0 || !err_zl.contains("PERMISSION_DENIED") {
+            return Err(format!(
+                "T08c confined zone fs-lease escape was not refused: rc={rc_zl} err={err_zl}"
+            ));
+        }
+        let (rc_la, out_la, err_la) = eval_cmd(
+            &mut sh,
+            "mkdir -p /home/agent/locked && fos fs-lease acquire /home/agent/locked --reason T08c --json",
+        )?;
+        let la_doc = parse_json(out_la.trim())
+            .map_err(|e| format!("T08c lease acquire json: {e} ({out_la})"))?;
+        let lease_id = la_doc
+            .get("lease_id")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if rc_la != 0 || lease_id <= 0 {
+            return Err(format!(
+                "T08c lease acquire failed: rc={rc_la} out={out_la:?} err={err_la}"
+            ));
+        }
+        let (rc_fw, _, err_fw) =
+            eval_cmd(&mut sh_b, "echo intruder > /home/agent/locked/bad.txt")?;
+        if rc_fw == 0 || !err_fw.contains("LEASE_CONFLICT") {
+            return Err(format!(
+                "T08c foreign write inside leased subtree was not fenced: rc={rc_fw} err={err_fw}"
+            ));
+        }
+        let (rc_fmv, _, err_fmv) = eval_cmd(&mut sh_b, "mv /home/agent /home/agent_stolen")?;
+        if rc_fmv == 0 || !err_fmv.contains("LEASE_CONFLICT") {
+            return Err(format!(
+                "T08c foreign ancestor rename was not fenced: rc={rc_fmv} err={err_fmv}"
+            ));
+        }
+        let (rc_frel, _, err_frel) =
+            eval_cmd(&mut sh_b, &format!("fos fs-lease release {lease_id}"))?;
+        if rc_frel == 0 || !err_frel.contains("PERMISSION_DENIED") {
+            return Err(format!(
+                "T08c foreign lease release was not refused: rc={rc_frel} err={err_frel}"
+            ));
+        }
+        let (rc_own, _, err_own) =
+            eval_cmd(&mut sh, "echo holder-ok > /home/agent/locked/good.txt")?;
+        if rc_own != 0 {
+            return Err(format!(
+                "T08c holder write inside own lease failed: rc={rc_own} err={err_own}"
+            ));
+        }
+
+        // Leave small_wid AND lease_id open so cancel_client("shell-a") retires both automatically.
         sh_b.ffsd_client()
             .ok_or("missing ffsd_client")?
             .cancel_client("shell-a")?;
@@ -3137,6 +3232,16 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         if rc_ret == 0 || !err_ret.contains("WATCH_NOT_FOUND") {
             return Err(format!(
                 "T08b cancelled client's watch was not retired: rc={rc_ret} err={err_ret}"
+            ));
+        }
+        // Verify lease_id was also released by cancel_client("shell-a") so shell-b can now write & acquire!
+        let (rc_succ, _, err_succ) = eval_cmd(
+            &mut sh_b,
+            "fos fs-lease acquire /home/agent/locked --reason takeover --json && echo takeover-ok > /home/agent/locked/good.txt",
+        )?;
+        if rc_succ != 0 {
+            return Err(format!(
+                "T08c successor acquire/write after cancel_client failed: rc={rc_succ} err={err_succ}"
             ));
         }
         let (rc_a_after, _, err_a_after) =
