@@ -183,6 +183,7 @@ ISOLATED = {
             "tests/lab09.rs": ("test", "lab09", "lab09"),
             "tests/lab09_e2e.rs": ("test", "lab09_e2e", "lab09_e2e"),
             "tests/frm18_lab.rs": ("test", "frm18_lab", "frm18_lab"),
+            "tests/nuc21_lab.rs": ("test", "nuc21_lab", "nuc21_lab"),
         },
         cases={
             "lab09": [
@@ -203,6 +204,9 @@ ISOLATED = {
                 "fos_xvq_pubcell_histories_linearize_under_lab_schedules",
                 "fos_xvq_mpsc_inbox_histories_meet_claim_order_fifo_under_lab_schedules",
                 "fos_xvq_epoch_readers_never_observe_a_reclaimed_node_under_lab_schedules",
+            ],
+            "nuc21_lab": [
+                "fos_e6n_radix_lookups_linearize_and_never_see_a_freed_slot_under_lab_schedules",
             ],
         },
     ),
@@ -325,8 +329,16 @@ ISOLATED = {
                 "fos_574_object_rehome_and_handle_rehome_separation",
                 "fos_93u_fuzz_handle_calls_finds_no_rights_gain_and_preserves_census",
                 "pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retire",
+                "fos_vet_two_holders_trace_transfer_close_and_retirement_and_bare_ids_grant_nothing",
+                "fos_s4e_umt_old_keys_refused_sends_and_sent_revocation_chains",
+                "fos_58i_574_one_fence_sibling_survives_and_rehomes_are_atomic_and_order_free",
+                "fos_heu_publication_and_whole_object_fence_in_both_orders",
+                "fos_574_unfunded_entry_promotion_is_refused_without_state_change",
             ],
-            "nuc01_e2e": ["nuc01_e2e_harness_passes_controls"],
+            "nuc01_e2e": [
+                "nuc01_e2e_harness_passes_controls",
+                "fos_27m_scripted_rows_match_independent_expectations",
+            ],
         },
     ),
     "fos-nucleus-region": dict(
@@ -342,6 +354,7 @@ ISOLATED = {
             "tests/net13.rs": ("test", "net13", "net13"),
             "tests/nuc02.rs": ("test", "nuc02", "nuc02"),
             "tests/nuc02_e2e.rs": ("test", "nuc02_e2e", "nuc02_e2e"),
+            "tests/nuc02_units.rs": ("test", "nuc02_units", "nuc02_units"),
             "tests/nuc14.rs": ("test", "nuc14", "nuc14"),
             "tests/nuc15.rs": ("test", "nuc15", "nuc15"),
             "tests/nuc19_transport.rs": ("test", "nuc19_transport", "nuc19_transport"),
@@ -387,6 +400,11 @@ ISOLATED = {
                 "fos_vn5h_two_granule_hand_worked_12_unit_cost_trace",
             ],
             "nuc02_e2e": ["nuc02_e2e_harness_passes_controls"],
+            "nuc02_units": [
+                "fos_7t7q_close_reserve_precedes_publication_and_children_count_until_closed",
+                "fos_u2qg_terms_stay_separate_and_each_ticket_settles_once",
+                "fos_5f7m_leaks_are_reported_and_a_closed_region_stays_closed",
+            ],
             "nuc14": [
                 "fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit",
                 "fos_o8z8_private_read_raced_against_queued_public_output_forbids_private_egress",
@@ -542,6 +560,8 @@ ISOLATED = {
                 "nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04",
                 "nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab04",
                 "nuc01_nuc02_objects_v1_differential_campaign_matches_reference_and_passes_lab04",
+                "fos_93u_minimizer_returns_a_one_minimal_failing_input",
+                "fos_8s40_close_with_held_guest_agrees_with_reference_at_both_granules",
             ],
             "refine_e2e": ["refine_e2e_harness_passes_controls"],
         },
