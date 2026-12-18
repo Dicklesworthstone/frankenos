@@ -759,6 +759,13 @@ impl LoadedRecord {
         self.pages == 0 && !self.retired
     }
 
+    /// The timer interrupts a whole boot takes: the masked probe, four
+    /// worker turns and, after a kill, the one that ends the supervisor's
+    /// back-off (`fos-u1uu5`).
+    pub fn timer_irqs(&self) -> usize {
+        5 + usize::from(self.killed.is_some())
+    }
+
     /// Apply one completed step and its stop. A start, a resume, a retire or
     /// a kill out of order, or anything after a refused stop, poisons the
     /// record. A kill needs a live program that has yielded, and only one

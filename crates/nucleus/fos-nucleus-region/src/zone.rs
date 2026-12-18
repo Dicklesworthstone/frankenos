@@ -33,6 +33,7 @@ pub enum ZoneError {
     LiveChildZonesRemain,
     PendingObligationsRemain,
     SessionSplitViolated,
+    MediationLevelInvalid,
     InvariantViolation(&'static str),
 }
 
@@ -124,10 +125,15 @@ pub struct ZoneDescriptor {
 
 impl ZoneDescriptor {
     fn covers_capability(&self, req: &ZoneCapGrant) -> bool {
-        self.capabilities.as_slice().iter().any(|p| {
+        Self::slice_covers_capability(self.capabilities.as_slice(), req)
+    }
+
+    fn slice_covers_capability(grants: &[ZoneCapGrant], req: &ZoneCapGrant) -> bool {
+        grants.iter().any(|p| {
             p.object_id == req.object_id
                 && p.path_hash == req.path_hash
                 && req.rights.is_subset_of(p.rights)
+                && (!req.standing_grant || p.standing_grant)
         })
     }
 }
@@ -203,8 +209,9 @@ impl ZoneManager {
                 alloc,
             )
             .map_err(|_| ZoneError::OutOfMemory)?;
+        let next_region_id = root_region.checked_add(1).ok_or(ZoneError::InvalidZone)?;
         let mut mgr = Self {
-            next_region_id: root_region + 1,
+            next_region_id,
             zones,
             witness_log: FallibleVec::new(),
             witness_head_hash: 0x5EC0_2000_0000_0001,
@@ -313,6 +320,13 @@ impl ZoneManager {
             if spec.budget.deadline > p.granted_budget.deadline {
                 return Err(ZoneError::DeadlineExceedsParent);
             }
+            // 5. Mediation level: valid levels 1..=4, child cannot claim stronger (lower) posture than parent.
+            if spec.mediation_level == 0
+                || spec.mediation_level > 4
+                || spec.mediation_level < p.mediation_level
+            {
+                return Err(ZoneError::MediationLevelInvalid);
+            }
             (
                 p.policy_epoch,
                 p.free_cost,
@@ -320,6 +334,11 @@ impl ZoneManager {
                 p.free_mem_guarantee,
             )
         };
+
+        let next_region_id = self
+            .next_region_id
+            .checked_add(1)
+            .ok_or(ZoneError::BudgetExceedsParent)?;
 
         // Pre-allocate child capability vector fallibly before mutating parent!
         let mut caps = FallibleVec::try_with_capacity(spec.capabilities.len(), alloc)
@@ -380,7 +399,7 @@ impl ZoneManager {
             p.free_cpu = parent_free_cpu - spec.budget.cpu;
             p.free_mem_guarantee = parent_free_mem - spec.budget.memory_guarantee;
         }
-        self.next_region_id += 1;
+        self.next_region_id = next_region_id;
         Ok(child_id)
     }
 
@@ -392,10 +411,18 @@ impl ZoneManager {
         if z.free_cost < cost || z.free_cpu < cpu {
             return Err(ZoneError::BudgetExceedsParent);
         }
+        let next_spent_cost = z
+            .spent_cost
+            .checked_add(cost)
+            .ok_or(ZoneError::BudgetExceedsParent)?;
+        let next_spent_cpu = z
+            .spent_cpu
+            .checked_add(cpu)
+            .ok_or(ZoneError::BudgetExceedsParent)?;
         z.free_cost -= cost;
-        z.spent_cost += cost;
+        z.spent_cost = next_spent_cost;
         z.free_cpu -= cpu;
-        z.spent_cpu += cpu;
+        z.spent_cpu = next_spent_cpu;
         Ok(())
     }
 
@@ -413,10 +440,72 @@ impl ZoneManager {
 
     pub fn settle_obligation(&mut self, id: ZoneId) -> Result<(), ZoneError> {
         let z = self.zones.get_mut(id.0).ok_or(ZoneError::InvalidZone)?;
+        if z.phase != RegionPhase::Open {
+            return Err(ZoneError::ZoneNotOpen);
+        }
         if z.pending_obligations == 0 {
             return Err(ZoneError::PendingObligationsRemain);
         }
         z.pending_obligations -= 1;
+        Ok(())
+    }
+
+    /// Monotonically attenuate a live zone's capability descriptor and record the change in Witness (`§22.4`).
+    /// Refuses any widening beyond the zone's existing capabilities, any standing grant on `AgentExec`,
+    /// or any removal that would leave an open child zone holding authority its parent no longer covers.
+    pub fn attenuate_zone_capabilities(
+        &mut self,
+        id: ZoneId,
+        new_capabilities: &[ZoneCapGrant],
+        new_epoch: u64,
+        alloc: &mut AllocBudget,
+    ) -> Result<(), ZoneError> {
+        let parent = {
+            let z = self.zone(id)?;
+            if z.phase != RegionPhase::Open {
+                return Err(ZoneError::ZoneNotOpen);
+            }
+            if new_epoch <= z.policy_epoch {
+                return Err(ZoneError::InvariantViolation("policy epoch must advance"));
+            }
+            if z.role == ZoneRole::AgentExec && new_capabilities.iter().any(|c| c.standing_grant) {
+                return Err(ZoneError::SessionSplitViolated);
+            }
+            for req in new_capabilities {
+                if !z.covers_capability(req) {
+                    return Err(ZoneError::CapabilityExceedsParent);
+                }
+            }
+            // Do not revoke a parent capability while an open child descriptor still relies on it.
+            for child in self.zones.as_slice() {
+                if child.parent == Some(id) && child.phase != RegionPhase::Closed {
+                    for ccap in child.capabilities.as_slice() {
+                        if !ZoneDescriptor::slice_covers_capability(new_capabilities, ccap) {
+                            return Err(ZoneError::LiveChildZonesRemain);
+                        }
+                    }
+                }
+            }
+            z.parent
+        };
+
+        let mut caps = FallibleVec::try_with_capacity(new_capabilities.len(), alloc)
+            .map_err(|_| ZoneError::OutOfMemory)?;
+        for c in new_capabilities {
+            caps.try_push(*c, alloc)
+                .map_err(|_| ZoneError::OutOfMemory)?;
+        }
+        self.record_witness(
+            id,
+            parent,
+            new_epoch,
+            ZoneEventKind::DescriptorUpdated,
+            alloc,
+        )?;
+        if let Some(z) = self.zones.get_mut(id.0) {
+            z.capabilities = caps;
+            z.policy_epoch = new_epoch;
+        }
         Ok(())
     }
 
@@ -480,6 +569,30 @@ impl ZoneManager {
             )
         };
 
+        let parent_updates = if let Some(pid) = parent_id {
+            let p = self.zone(pid)?;
+            Some((
+                pid,
+                p.free_cost
+                    .checked_add(ret_cost)
+                    .ok_or(ZoneError::BudgetExceedsParent)?,
+                p.spent_cost
+                    .checked_add(spent_cost)
+                    .ok_or(ZoneError::BudgetExceedsParent)?,
+                p.free_cpu
+                    .checked_add(ret_cpu)
+                    .ok_or(ZoneError::BudgetExceedsParent)?,
+                p.spent_cpu
+                    .checked_add(spent_cpu)
+                    .ok_or(ZoneError::BudgetExceedsParent)?,
+                p.free_mem_guarantee
+                    .checked_add(ret_mem)
+                    .ok_or(ZoneError::BudgetExceedsParent)?,
+            ))
+        } else {
+            None
+        };
+
         self.record_witness(id, parent_id, epoch, ZoneEventKind::Closed, alloc)?;
         if let Some(z) = self.zones.get_mut(id.0) {
             z.phase = RegionPhase::Closed;
@@ -487,14 +600,14 @@ impl ZoneManager {
             z.free_cpu = 0;
             z.free_mem_guarantee = 0;
         }
-        if let Some(pid) = parent_id
+        if let Some((pid, fc, sc, fcpu, scpu, fm)) = parent_updates
             && let Some(p) = self.zones.get_mut(pid.0)
         {
-            p.free_cost += ret_cost;
-            p.spent_cost += spent_cost;
-            p.free_cpu += ret_cpu;
-            p.spent_cpu += spent_cpu;
-            p.free_mem_guarantee += ret_mem;
+            p.free_cost = fc;
+            p.spent_cost = sc;
+            p.free_cpu = fcpu;
+            p.spent_cpu = scpu;
+            p.free_mem_guarantee = fm;
         }
         Ok(())
     }
@@ -533,9 +646,29 @@ impl ZoneManager {
             }
             expected_prev = h;
         }
+        if expected_prev != self.witness_head_hash {
+            return Err(ZoneError::InvariantViolation("witness head hash mismatch"));
+        }
 
-        // 2. Verify monotonicity, quiescence, and exact tree-wide cost/cpu/memory conservation!
+        // 2. Verify monotonicity, session split, quiescence, and exact tree-wide cost/cpu/memory conservation!
         for z in self.zones.as_slice() {
+            if z.granted_budget.memory_guarantee > z.granted_budget.memory_limit {
+                return Err(ZoneError::InvariantViolation(
+                    "zone memory_guarantee exceeds memory_limit",
+                ));
+            }
+            if z.mediation_level == 0 || z.mediation_level > 4 {
+                return Err(ZoneError::InvariantViolation(
+                    "zone mediation_level invalid",
+                ));
+            }
+            if z.role == ZoneRole::AgentExec
+                && z.capabilities.as_slice().iter().any(|c| c.standing_grant)
+            {
+                return Err(ZoneError::InvariantViolation(
+                    "AgentExec zone holds standing grant",
+                ));
+            }
             if let Some(pid) = z.parent {
                 let p = self.zone(pid)?;
                 if !p.clearance.dominates(z.clearance) {
@@ -548,6 +681,15 @@ impl ZoneManager {
                 {
                     return Err(ZoneError::InvariantViolation("child initial_label invalid"));
                 }
+                if z.granted_budget.memory_limit > p.granted_budget.memory_limit
+                    || z.granted_budget.priority_ceiling < p.granted_budget.priority_ceiling
+                    || z.granted_budget.deadline > p.granted_budget.deadline
+                    || z.mediation_level < p.mediation_level
+                {
+                    return Err(ZoneError::InvariantViolation(
+                        "child budget or mediation exceeds parent bounds",
+                    ));
+                }
                 for c in z.capabilities.as_slice() {
                     if !p.covers_capability(c) {
                         return Err(ZoneError::InvariantViolation(
@@ -556,51 +698,81 @@ impl ZoneManager {
                     }
                 }
             }
-            if z.phase == RegionPhase::Closed
-                && (z.pending_obligations != 0
+            if z.phase == RegionPhase::Closed {
+                if z.pending_obligations != 0
                     || z.free_cost != 0
                     || z.free_cpu != 0
-                    || z.free_mem_guarantee != 0)
-            {
-                return Err(ZoneError::InvariantViolation(
-                    "closed zone retained obligations or unreturned budget",
-                ));
+                    || z.free_mem_guarantee != 0
+                {
+                    return Err(ZoneError::InvariantViolation(
+                        "closed zone retained obligations or unreturned budget",
+                    ));
+                }
+                if self
+                    .zones
+                    .as_slice()
+                    .iter()
+                    .any(|c| c.parent == Some(z.id) && c.phase != RegionPhase::Closed)
+                {
+                    return Err(ZoneError::InvariantViolation(
+                        "closed zone still has live child zone",
+                    ));
+                }
             }
             // Exact conservation at every live zone:
             // granted_budget == free + spent + sum(live children's granted_budget)
             if z.phase == RegionPhase::Open {
-                let live_child_cost: u64 = self
+                let live_child_cost = self
                     .zones
                     .as_slice()
                     .iter()
                     .filter(|c| c.parent == Some(z.id) && c.phase != RegionPhase::Closed)
-                    .map(|c| c.granted_budget.cost)
-                    .sum();
-                let live_child_cpu: u64 = self
+                    .try_fold(0_u64, |acc, c| acc.checked_add(c.granted_budget.cost))
+                    .ok_or(ZoneError::InvariantViolation("zone cost sum overflow"))?;
+                let live_child_cpu = self
                     .zones
                     .as_slice()
                     .iter()
                     .filter(|c| c.parent == Some(z.id) && c.phase != RegionPhase::Closed)
-                    .map(|c| c.granted_budget.cpu)
-                    .sum();
-                let live_child_mem: u64 = self
+                    .try_fold(0_u64, |acc, c| acc.checked_add(c.granted_budget.cpu))
+                    .ok_or(ZoneError::InvariantViolation("zone cpu sum overflow"))?;
+                let live_child_mem = self
                     .zones
                     .as_slice()
                     .iter()
                     .filter(|c| c.parent == Some(z.id) && c.phase != RegionPhase::Closed)
-                    .map(|c| c.granted_budget.memory_guarantee)
-                    .sum();
-                if z.free_cost + z.spent_cost + live_child_cost != z.granted_budget.cost {
+                    .try_fold(0_u64, |acc, c| {
+                        acc.checked_add(c.granted_budget.memory_guarantee)
+                    })
+                    .ok_or(ZoneError::InvariantViolation("zone mem sum overflow"))?;
+                let total_cost = z
+                    .free_cost
+                    .checked_add(z.spent_cost)
+                    .and_then(|v| v.checked_add(live_child_cost))
+                    .ok_or(ZoneError::InvariantViolation(
+                        "zone cost conservation overflow",
+                    ))?;
+                let total_cpu = z
+                    .free_cpu
+                    .checked_add(z.spent_cpu)
+                    .and_then(|v| v.checked_add(live_child_cpu))
+                    .ok_or(ZoneError::InvariantViolation(
+                        "zone cpu conservation overflow",
+                    ))?;
+                let total_mem = z.free_mem_guarantee.checked_add(live_child_mem).ok_or(
+                    ZoneError::InvariantViolation("zone mem conservation overflow"),
+                )?;
+                if total_cost != z.granted_budget.cost {
                     return Err(ZoneError::InvariantViolation(
                         "zone cost budget conservation violated",
                     ));
                 }
-                if z.free_cpu + z.spent_cpu + live_child_cpu != z.granted_budget.cpu {
+                if total_cpu != z.granted_budget.cpu {
                     return Err(ZoneError::InvariantViolation(
                         "zone cpu budget conservation violated",
                     ));
                 }
-                if z.free_mem_guarantee + live_child_mem != z.granted_budget.memory_guarantee {
+                if total_mem != z.granted_budget.memory_guarantee {
                     return Err(ZoneError::InvariantViolation(
                         "zone memory_guarantee conservation violated",
                     ));

@@ -54,6 +54,10 @@ use fos_nucleus_region::gateway::{
     NATIVE_CALL_TABLE, Personality, ProcessSpace, TrapDisposition, TrapRequest, decode_handle,
     encode_handle,
 };
+use fos_nucleus_region::init_supervisor::{
+    AuditEventKind, AuditPool, InitError, InitSupervisor, RestartPolicy, SerialAuditLine,
+    ServiceLifecycle, ServiceManifest,
+};
 use fos_nucleus_region::labels::{
     CAT_PUBLIC, CAT_SECRET_CRED, Clearance, InfoLabel, Integrity, LabelPolicyEngine, SinkPolicy,
     TAINT_NET_RAW, TAINT_NONE,
@@ -5866,8 +5870,10 @@ pub struct LoadedProgram<'a, I: LoadedIo = NoLoadedIo> {
     pub elf: &'a [u8],
     pub isa: TargetIsa,
     /// `supervise=restart` (`fos-lbmwn`): kill the first instance at its
-    /// first yield, prove its authority dead, then start a fresh one.
-    pub restart: bool,
+    /// first yield, prove its authority dead, then start a fresh one when
+    /// `init`'s supervisor allows it (`fos-u1uu5`). The sink prints each of
+    /// the supervisor's audit records, in order, as they are made.
+    pub restart: Option<&'a mut SupervisionSink<'a>>,
     /// `personality=linux` (`fos-gmu0o.2` / `FOS-INV-11`): run unmodified
     /// Linux ELF64 user code with zero native gateway mapping and zero native
     /// handles, routing `SYSCALL`/`SVC #0` through the clean-room Linux ABI.
@@ -6200,13 +6206,273 @@ struct LoadedRun {
     killed: Option<(u64, u64)>,
 }
 
+/// Prints one supervisor audit record, with the region its instance ran in.
+pub type SupervisionSink<'a> =
+    dyn FnMut(&SerialAuditLine, Option<RegionId>) -> Result<(), &'static str> + 'a;
+
+/// `FOS_SVC:<event> arch=<isa> attempt=<id> seq=<n> tick=<ns> service=<id>
+/// region=<n|none> pool=<ordinary|reserve> ok`: metadata only, never a value
+/// the service holds.
+pub fn write_supervision_line(
+    out: &mut dyn Write,
+    arch: &str,
+    attempt: &str,
+    line: &SerialAuditLine,
+    region: Option<RegionId>,
+) -> Result<(), &'static str> {
+    const LINE: &str = "reason=loaded_line";
+    let event = match line.event_kind {
+        AuditEventKind::OrdinaryServiceEvent => "event",
+        AuditEventKind::ServiceStart => "start",
+        AuditEventKind::ServiceReady => "ready",
+        AuditEventKind::ServiceFault => "fault",
+        AuditEventKind::RegionClosed => "closed",
+        AuditEventKind::CapabilityGrantRederived => "grant",
+        AuditEventKind::ServiceRestartExec => "restart",
+        AuditEventKind::AuditDegradedEntered => "degraded",
+        AuditEventKind::RecoveryModeEntered => "recovery",
+        AuditEventKind::ServiceShutdown => "stop",
+    };
+    let pool = match line.pool {
+        AuditPool::Ordinary => "ordinary",
+        AuditPool::InitReserve => "reserve",
+    };
+    write!(
+        out,
+        "FOS_SVC:{event} arch={arch} attempt={attempt} seq={} tick={} service={} region=",
+        line.seq, line.tick, line.service_id
+    )
+    .map_err(|_| LINE)?;
+    match region {
+        Some(region) => write!(out, "{region}"),
+        None => out.write_str("none"),
+    }
+    .map_err(|_| LINE)?;
+    writeln!(out, " pool={pool} ok").map_err(|_| LINE)
+}
+
+/// The loaded program's service ID, after the two `init_kernel_evidence` binds.
+const LOADED_SERVICE: u64 = 3;
+/// The restarts its manifest allows in one window.
+const LOADED_RESTARTS: u32 = 1;
+
+/// `RTM.07` (`fos-u1uu5`): `init`'s supervisor deciding the loaded program's
+/// starts, over its real regions. It starts an instance only with the rights
+/// its manifest names, and a replacement only once the old region is closed
+/// with its authority dead and the back-off has passed on the guest's timer.
+struct LoadedSupervisor<'a> {
+    init: InitSupervisor,
+    /// The supervisor's number for each instance and the region it ran in.
+    bound: [Option<(u64, RegionId)>; 2],
+    sink: &'a mut SupervisionSink<'a>,
+}
+
+impl<'a> LoadedSupervisor<'a> {
+    const REASON: &'static str = "reason=loaded_supervise";
+
+    /// Register the program under a manifest bound to its ELF's digest. On
+    /// the heap: the stack below holds both instances' runs.
+    #[inline(never)]
+    fn boxed(
+        elf: &[u8],
+        sink: &'a mut SupervisionSink<'a>,
+        budget: &mut AllocBudget,
+    ) -> Result<Vec<Self>, &'static str> {
+        // The root's own rights over the object it grants. No Witness drains
+        // these records yet, and one service needs no jitter between peers.
+        let root = MAILBOX_RIGHTS.union(Rights::TRANSFER).bits();
+        let mut init = InitSupervisor::new(root, 0, None, 16, 4);
+        let manifest = ServiceManifest::new(
+            LOADED_SERVICE,
+            elf,
+            MAILBOX_RIGHTS.bits(),
+            &[],
+            &[],
+            RestartPolicy::Transient,
+            LOADED_RESTARTS,
+            u64::MAX,
+            DEFAULT_TIMESLICE_NS,
+            2 * DEFAULT_TIMESLICE_NS,
+            true,
+            true,
+        )
+        .map_err(|_| Self::REASON)?;
+        init.register_manifest(manifest, budget)
+            .map_err(|_| Self::REASON)?;
+        init.validate_and_plan_boot_order(budget)
+            .map_err(|_| Self::REASON)?;
+        budget.charge().map_err(|_| Self::REASON)?;
+        let mut slot = Vec::new();
+        slot.try_reserve_exact(1).map_err(|_| Self::REASON)?;
+        slot.push(Self {
+            init,
+            bound: [None; 2],
+            sink,
+        });
+        Ok(slot)
+    }
+
+    fn now(sched: &Scheduler<'_>) -> Result<u64, &'static str> {
+        Ok(sched.regions().map_err(|_| Self::REASON)?.now())
+    }
+
+    /// Ask to start the next instance and return the rights it may hold. A
+    /// replacement refused for its back-off idles until then and asks again.
+    #[inline(never)]
+    fn start(
+        &mut self,
+        sched: &mut Scheduler<'_>,
+        idle: &mut dyn FnMut() -> Result<(), &'static str>,
+        budget: &mut AllocBudget,
+    ) -> Result<Rights, &'static str> {
+        let now = Self::now(sched)?;
+        let started = if self.bound[0].is_none() {
+            self.init.start_service(LOADED_SERVICE, now, budget)
+        } else {
+            match self.init.spawn_replacement(LOADED_SERVICE, now, budget) {
+                Err(InitError::BackoffNotElapsed { earliest_tick }) => {
+                    idle_until(sched, earliest_tick, idle, budget)?;
+                    let now = Self::now(sched)?;
+                    self.init.spawn_replacement(LOADED_SERVICE, now, budget)
+                }
+                asked => asked,
+            }
+        };
+        if started.is_err() {
+            // Past the restart limit, it records entering recovery.
+            self.drain()?;
+            return Err(Self::REASON);
+        }
+        let slot = self.init.service_slot(LOADED_SERVICE).ok_or(Self::REASON)?;
+        Ok(Rights::from_bits(slot.granted_rights_mask))
+    }
+
+    /// The started instance runs in `child`.
+    #[inline(never)]
+    fn bind(&mut self, child: RegionId) -> Result<(), &'static str> {
+        let slot = self.init.service_slot(LOADED_SERVICE).ok_or(Self::REASON)?;
+        let free = self.bound.iter_mut().find(|b| b.is_none());
+        *free.ok_or(Self::REASON)? = Some((slot.active_region_id, child));
+        self.drain()
+    }
+
+    /// The instance yielded: the first time, it is ready, having checked its
+    /// start-up block. `kill` faults it there.
+    #[inline(never)]
+    fn yielded(
+        &mut self,
+        sched: &Scheduler<'_>,
+        kill: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<(), &'static str> {
+        let now = Self::now(sched)?;
+        let slot = self.init.service_slot(LOADED_SERVICE).ok_or(Self::REASON)?;
+        if slot.state == ServiceLifecycle::Starting {
+            self.init
+                .signal_ready(LOADED_SERVICE, now, budget)
+                .map_err(|_| Self::REASON)?;
+        }
+        if kill {
+            self.init
+                .fault_service(LOADED_SERVICE, now, budget)
+                .map_err(|_| Self::REASON)?;
+        }
+        self.drain()
+    }
+
+    /// `child` is closed and nothing it held still works. A faulted instance
+    /// may now be replaced; one that exited is stopped.
+    #[inline(never)]
+    fn closed(
+        &mut self,
+        sched: &Scheduler<'_>,
+        child: RegionId,
+        budget: &mut AllocBudget,
+    ) -> Result<(), &'static str> {
+        let now = Self::now(sched)?;
+        let slot = self.init.service_slot(LOADED_SERVICE).ok_or(Self::REASON)?;
+        let token = slot.active_region_id;
+        if self.bound.iter().flatten().next_back() != Some(&(token, child)) {
+            return Err(Self::REASON);
+        }
+        if slot.state == ServiceLifecycle::Draining {
+            self.init
+                .complete_region_closure(LOADED_SERVICE, token, now, budget)
+                .map_err(|_| Self::REASON)?;
+        } else {
+            self.init
+                .stop_service(LOADED_SERVICE, now, budget)
+                .map_err(|_| Self::REASON)?;
+        }
+        self.drain()
+    }
+
+    /// Print the records made since the last drain, then free their slots.
+    fn drain(&mut self) -> Result<(), &'static str> {
+        self.init.verify_invariants().map_err(|_| Self::REASON)?;
+        for line in self.init.audit_ring() {
+            if !line.drained_to_serial {
+                let mut bound = self.bound.iter().flatten();
+                let region = bound.find(|b| b.0 == line.region_id).map(|b| b.1);
+                (self.sink)(line, region)?;
+            }
+        }
+        self.init.drain_to_serial_sink();
+        Ok(())
+    }
+}
+
+/// Leave the CPU idle until logical instant `at`: one root one-shot, one
+/// timer interrupt that `idle` waits for, and exactly its one packet.
+#[inline(never)]
+fn idle_until(
+    sched: &mut Scheduler<'_>,
+    at: u64,
+    idle: &mut dyn FnMut() -> Result<(), &'static str>,
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    const BACKOFF: &str = "reason=loaded_backoff";
+    sched
+        .arm_timer(0, ROOT_REGION, at, at, 0, budget)
+        .map_err(|_| BACKOFF)?;
+    if sched.compute_next_deadline(0) != Ok(Some(at)) {
+        return Err(BACKOFF);
+    }
+    idle()?;
+    let tick = sched
+        .on_timer_tick(0, at, budget, &NoopYield)
+        .map_err(|_| BACKOFF)?;
+    let fired = sched.take_timer_packet(0, ROOT_REGION);
+    let expected = |packet: &PortPacket| {
+        packet.key == at && packet.edge_count == 1 && packet.trigger == TriggerMode::OneShot
+    };
+    if tick.charged_ns != 0
+        || !matches!(
+            tick.action,
+            DispatchAction::Idle {
+                next_deadline_ns: None,
+                ..
+            }
+        )
+        || !matches!(&fired, Ok(Some(packet)) if expected(packet))
+        || sched.take_timer_packet(0, ROOT_REGION) != Ok(None)
+        || sched.regions().map_err(|_| BACKOFF)?.now() != at
+    {
+        return Err(BACKOFF);
+    }
+    Ok(())
+}
+
 /// Run the loaded program to `thread_exit`. Under `restart` (`fos-lbmwn`)
 /// the supervisor first runs an instance it kills at its first yield; the
-/// one that exits is a fresh load into a fresh region with a fresh grant.
+/// one that exits is a fresh load into a fresh region with a fresh grant,
+/// which `init`'s supervisor admits (`fos-u1uu5`). `idle` waits for one
+/// timer interrupt.
 fn run_loaded<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
     evidence: &mut EvidenceRuntime,
     program: LoadedProgram<'_, I>,
+    idle: &mut dyn FnMut() -> Result<(), &'static str>,
     budget: &mut AllocBudget,
 ) -> Result<LoadedRun, &'static str> {
     let LoadedProgram {
@@ -6218,7 +6484,12 @@ fn run_loaded<I: LoadedIo>(
         linux_personality,
         mut services,
     } = program;
-    let killed = if restart {
+    let mut supervisor = match restart {
+        Some(sink) => LoadedSupervisor::boxed(elf, sink, budget)?,
+        None => Vec::new(),
+    };
+    let killed = if let Some(supervisor) = supervisor.first_mut() {
+        let rights = supervisor.start(sched, idle, budget)?;
         let (image, bytes, mmap_base, mmap_pages) =
             compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
         let inst = if linux_personality {
@@ -6231,6 +6502,7 @@ fn run_loaded<I: LoadedIo>(
                 mmap_pages,
                 isa,
                 KILLED_THREAD,
+                (rights, Some(supervisor)),
                 None,
                 services.as_deref_mut(),
                 budget,
@@ -6242,6 +6514,7 @@ fn run_loaded<I: LoadedIo>(
                 enter,
                 (image, bytes),
                 KILLED_THREAD,
+                (rights, Some(supervisor)),
                 None,
                 services.as_deref_mut(),
                 budget,
@@ -6250,6 +6523,10 @@ fn run_loaded<I: LoadedIo>(
         Some(inst)
     } else {
         None
+    };
+    let supervised = match supervisor.first_mut() {
+        Some(supervisor) => (supervisor.start(sched, idle, budget)?, Some(supervisor)),
+        None => (MAILBOX_RIGHTS, None),
     };
     let (image, bytes, mmap_base, mmap_pages) =
         compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
@@ -6267,6 +6544,7 @@ fn run_loaded<I: LoadedIo>(
             mmap_pages,
             isa,
             LOADED_THREAD,
+            supervised,
             dead,
             services,
             budget,
@@ -6278,6 +6556,7 @@ fn run_loaded<I: LoadedIo>(
             enter,
             (image, bytes),
             LOADED_THREAD,
+            supervised,
             dead,
             services,
             budget,
@@ -6292,11 +6571,13 @@ fn run_loaded<I: LoadedIo>(
     })
 }
 
-/// Carve a funded process region for one loaded instance and move it a
-/// `READ | DUPLICATE` copy of a fresh root handle: the authority that must
-/// die with it. The root keeps the original, so the object outlives the instance.
+/// Carve a funded process region for one loaded instance and move it a copy
+/// of a fresh root handle with `rights` (`READ | DUPLICATE`): the authority
+/// that must die with it. The root keeps the original, so the object
+/// outlives the instance.
 fn grant_loaded(
     sched: &mut Scheduler<'_>,
+    rights: Rights,
     budget: &mut AllocBudget,
 ) -> Result<(UserHandles, HandleValue), &'static str> {
     const REGION: &str = "reason=loaded_region";
@@ -6337,7 +6618,7 @@ fn grant_loaded(
                 handle: value,
                 dst_table: table,
                 dst_region: child,
-                mask: Some(MAILBOX_RIGHTS),
+                mask: Some(rights),
             },
             budget,
         )
@@ -7867,7 +8148,8 @@ fn teardown_loaded_ipc(
 /// in `(RAX, RDX)` / `(X0, X1)`. Any other stop, or a nonzero exit status,
 /// retires the program and fails. With no `dead` instance before it, this one
 /// is killed at its first yield: it never runs again, and its handles must be
-/// dead once its region closes.
+/// dead once its region closes. A supervisor hears of its region, yields and
+/// closure as each happens.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_instance<I: LoadedIo>(
@@ -7876,6 +8158,7 @@ fn run_instance<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     (mut image, bytes): (LoadedImage, Vec<u8>),
     thread: u64,
+    (rights, mut supervisor): (Rights, Option<&mut LoadedSupervisor<'_>>),
     dead: Option<DeadInstance>,
     mut services: Option<&mut I>,
     budget: &mut AllocBudget,
@@ -7884,8 +8167,11 @@ fn run_instance<I: LoadedIo>(
     const SCHED: &str = "reason=loaded_schedule";
     const KILL: &str = "reason=loaded_kill";
     let kill = thread == KILLED_THREAD;
-    let (handles, held) = grant_loaded(sched, budget)?;
+    let (handles, held) = grant_loaded(sched, rights, budget)?;
     let child = handles.child;
+    if let Some(supervisor) = supervisor.as_deref_mut() {
+        supervisor.bind(child)?;
+    }
     image.initial_handle = encode_handle(handles.issued).map_err(|_| REGION)?;
     let mut ipc_box: Vec<LoadedIpcState> = Vec::new();
     if services.is_some() {
@@ -8205,6 +8491,12 @@ fn run_instance<I: LoadedIo>(
         if let Some(reason) = sched_err {
             break Err(reason);
         }
+        if id == THREAD_YIELD_ID
+            && let Some(supervisor) = supervisor.as_deref_mut()
+            && let Err(reason) = supervisor.yielded(sched, killed_now, budget)
+        {
+            break Err(reason);
+        }
         if killed_now {
             break Ok(true);
         }
@@ -8354,6 +8646,9 @@ fn run_instance<I: LoadedIo>(
     let root = sched.regions().map_err(|_| REGION)?;
     if root.objects.read_value(&root.core, own, held) != Err(ObjectError::StaleHandle) {
         return Err(REGION);
+    }
+    if let Some(supervisor) = supervisor {
+        supervisor.closed(sched, child, budget)?;
     }
     Ok(Instance {
         spent,
@@ -15419,6 +15714,7 @@ fn run_linux_instance<I: LoadedIo>(
     mmap_pages: u8,
     isa: TargetIsa,
     thread: u64,
+    (rights, mut supervisor): (Rights, Option<&mut LoadedSupervisor<'_>>),
     dead: Option<DeadInstance>,
     mut services: Option<&mut I>,
     budget: &mut AllocBudget,
@@ -15434,8 +15730,11 @@ fn run_linux_instance<I: LoadedIo>(
         return Err("reason=loaded_gateway");
     }
     let kill = thread == KILLED_THREAD;
-    let (handles, held) = grant_loaded(sched, budget)?;
+    let (handles, held) = grant_loaded(sched, rights, budget)?;
     let child = handles.child;
+    if let Some(supervisor) = supervisor.as_deref_mut() {
+        supervisor.bind(child)?;
+    }
     if let Some(dead_inst) = dead {
         let old = dead_inst.handles;
         let root = sched.regions().map_err(|_| REGION)?;
@@ -15670,6 +15969,11 @@ fn run_linux_instance<I: LoadedIo>(
             }
         }
         if is_yield {
+            if let Some(supervisor) = supervisor.as_deref_mut()
+                && let Err(reason) = supervisor.yielded(sched, kill, budget)
+            {
+                break Err(reason);
+            }
             if kill {
                 break Ok(true);
             }
@@ -15801,6 +16105,9 @@ fn run_linux_instance<I: LoadedIo>(
     let root = sched.regions().map_err(|_| REGION)?;
     if root.objects.read_value(&root.core, own, held) != Err(ObjectError::StaleHandle) {
         return Err(REGION);
+    }
+    if let Some(supervisor) = supervisor {
+        supervisor.closed(sched, child, budget)?;
     }
     Ok(Instance {
         spent,
@@ -16198,7 +16505,7 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
     let has_loaded = loaded.is_some();
     // `fos-lbmwn`: a supervised restart funds a second loaded instance.
     let loaded_regions =
-        u64::from(has_loaded) + u64::from(loaded.as_ref().is_some_and(|p| p.restart));
+        u64::from(has_loaded) + u64::from(loaded.as_ref().is_some_and(|p| p.restart.is_some()));
     if has_loaded && !has_user {
         return Err("reason=loaded_alone");
     }
@@ -16574,7 +16881,16 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
             return Err(REGION);
         }
         if let Some(program) = loaded {
-            let run = run_loaded(&mut sched, evidence, program, &mut budget)?;
+            // Both workers have exited. Worker 1's stack carries the idle CPU
+            // through the one interrupt a supervised restart waits for.
+            let mut idle = || {
+                visits[0] += 1;
+                if resume(0)? != visits[0] {
+                    return Err("reason=nucleus_resume");
+                }
+                Ok(())
+            };
+            let run = run_loaded(&mut sched, evidence, program, &mut idle, &mut budget)?;
             loaded_acct = Some((run.spent, run.refund));
             killed_acct = run.killed;
             loaded_subregions = run.subregions_closed;
@@ -17567,6 +17883,23 @@ mod tests {
         services: Option<&mut I>,
         user_ram: Option<&mut Vec<u8>>,
     ) -> Booted {
+        boot_logged(elf, script, fail_at, restart, services, user_ram).0
+    }
+
+    /// [`boot_loaded_with_service`], and one log of Frame's steps, the idle
+    /// interrupts after both workers exited, and the supervisor's lines.
+    fn boot_logged<I: LoadedIo>(
+        elf: &[u8],
+        script: &[LoadedStop],
+        fail_at: Option<usize>,
+        restart: bool,
+        services: Option<&mut I>,
+        user_ram: Option<&mut Vec<u8>>,
+    ) -> (Booted, std::string::String) {
+        let log = core::cell::RefCell::new(std::string::String::new());
+        let mut audit = |line: &SerialAuditLine, region: Option<RegionId>| {
+            write_supervision_line(&mut *log.borrow_mut(), "x86_64", "a-1", line, region)
+        };
         let mut seen = std::vec::Vec::new();
         let mut marker = std::string::String::new();
         let mut visits = [0; 2];
@@ -17577,6 +17910,13 @@ mod tests {
         let ram = user_ram.unwrap_or(&mut fallback_ram);
         let has_service = services.is_some();
         let mut loaded = |step: LoadedStep<'_>| {
+            log.borrow_mut().push_str(match &step {
+                LoadedStep::Start(..) => "enter\n",
+                LoadedStep::AfterYield => "resume\n",
+                LoadedStep::Retire => "retire\n",
+                LoadedStep::Kill => "kill\n",
+                _ => "",
+            });
             match step {
                 LoadedStep::ReadUser { va, dst } => {
                     let img = live_image.ok_or("reason=loaded_order")?;
@@ -17632,6 +17972,9 @@ mod tests {
             HEAP_PAGES,
             &mut |id| {
                 visits[id] += 1;
+                if visits[id] > 2 {
+                    log.borrow_mut().push_str("interrupt\n");
+                }
                 Ok(visits[id])
             },
             &mut marker,
@@ -17645,13 +17988,13 @@ mod tests {
                 window: WINDOW,
                 elf,
                 isa: TargetIsa::X86_64,
-                restart,
+                restart: restart.then_some(&mut audit as &mut SupervisionSink<'_>),
                 linux_personality: false,
                 services,
             }),
         );
         drop(loaded);
-        (result, seen, marker)
+        ((result, seen, marker), log.into_inner())
     }
 
     fn boot_supervised(
@@ -18137,6 +18480,12 @@ mod tests {
                 }
                 next.next().copied().ok_or("reason=script_ended")
             };
+            let mut records = 0;
+            let mut audit = |line: &SerialAuditLine, region: Option<RegionId>| {
+                records += 1;
+                assert!(line.seq == records && region.is_some(), "{line:?}");
+                Ok(())
+            };
             let result = run_programs(
                 HEAP_PAGES,
                 &mut |id| {
@@ -18154,12 +18503,14 @@ mod tests {
                     window: WINDOW,
                     elf: elf_bytes,
                     isa,
-                    restart,
+                    restart: restart.then_some(&mut audit as &mut SupervisionSink<'_>),
                     linux_personality: true,
                     services,
                 }),
             );
             drop(loaded);
+            // A complete supervised boot makes eight records, any other none.
+            assert!(result.is_err() || records == 8 * u64::from(restart));
             (result, seen, marker)
         };
 
@@ -20101,6 +20452,147 @@ mod tests {
             after_kill |= seen.contains(&Seen::Kill);
         }
         panic!("never reached a fully funded supervised boot");
+    }
+
+    /// `fos-u1uu5`: what the log of one supervised boot must be. Frame's
+    /// steps are the anchors: an instance is ready and faulted before it is
+    /// unmapped, its region is closed after, and the replacement is granted
+    /// only once the back-off's interrupt has come.
+    #[test]
+    fn init_supervisor_orders_the_native_restart() {
+        let elf = three_segment_elf(62, 6);
+        let yields = call(THREAD_YIELD_ID, 0);
+        let exit = call(THREAD_EXIT_ID, 0);
+        let boot = |script: &[LoadedStop], restart| {
+            boot_logged::<NoLoadedIo>(&elf, script, None, restart, None, None)
+        };
+        let ((result, ..), log) = boot(&[yields, yields, yields, exit], true);
+        assert_eq!(result, Ok(()));
+        let field = |line: &str, key: &str| -> u64 {
+            let value = line.split(' ').find_map(|f| f.strip_prefix(key));
+            value.unwrap().parse().unwrap()
+        };
+        let lines: std::vec::Vec<&str> = log.lines().collect();
+        let closed = field(lines[4], "tick=");
+        let granted = field(lines[6], "tick=");
+        let (first, second) = (field(lines[0], "region="), field(lines[6], "region="));
+        assert_eq!(closed, 4 * DEFAULT_TIMESLICE_NS);
+        // One slice of back-off and under a quarter of it in jitter.
+        assert!((DEFAULT_TIMESLICE_NS..DEFAULT_TIMESLICE_NS * 5 / 4).contains(&(granted - closed)));
+        assert_ne!(first, second);
+        let record = |event: &str, seq, tick, region| {
+            std::format!(
+                "FOS_SVC:{event} arch=x86_64 attempt=a-1 seq={seq} tick={tick} service=3 region={region} pool=ordinary ok"
+            )
+        };
+        let expected = [
+            record("start", 1, closed, first),
+            "enter".into(),
+            record("ready", 2, closed, first),
+            record("fault", 3, closed, first),
+            "kill".into(),
+            record("closed", 4, closed, first),
+            "interrupt".into(),
+            record("grant", 5, granted, second),
+            record("restart", 6, granted, second),
+            "enter".into(),
+            record("ready", 7, granted, second),
+            "resume".into(),
+            "resume".into(),
+            "retire".into(),
+            record("stop", 8, granted, second),
+        ];
+        let at = expected.iter().zip(&lines).position(|(e, l)| e != l);
+        assert_eq!((at, lines.len()), (None, expected.len()), "{log}");
+        // An unsupervised boot has no records and no idle interrupt, and a
+        // replacement that fails is never recorded as stopped.
+        let (_, log) = boot(&[yields, yields, exit], false);
+        assert_eq!(log, "enter\nresume\nresume\nretire\n");
+        let ((result, ..), log) = boot(&[yields, call(THREAD_EXIT_ID, 5)], true);
+        assert_eq!(result, Err("reason=loaded_status"));
+        assert!(log.ends_with("enter\nretire\n"), "{log}");
+    }
+
+    /// `fos-u1uu5`: the supervisor refuses a replacement while the old
+    /// region is open, for a region it did not bind, and past the manifest's
+    /// restart limit.
+    #[test]
+    fn init_supervisor_refuses_overlap_and_a_second_restart() {
+        const REFUSED: &str = "reason=loaded_supervise";
+        let mut budget = AllocBudget::unlimited();
+        let grant = Budget {
+            memory_guarantee: 64,
+            memory_limit: 64,
+            ..Budget::cost(64)
+        };
+        let mut root = RegionRuntime::with_budget(grant, true, PAGE as u32, &mut budget).unwrap();
+        let mut sched =
+            Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).unwrap();
+        sched.bind_regions(&mut root).unwrap();
+        let mut log = std::string::String::new();
+        let mut waits = 0;
+        {
+            let mut sink = |line: &SerialAuditLine, region: Option<RegionId>| {
+                write_supervision_line(&mut log, "aarch64", "b", line, region)
+            };
+            let mut idle = || {
+                waits += 1;
+                Ok(())
+            };
+            let mut boxed = LoadedSupervisor::boxed(b"elf", &mut sink, &mut budget).unwrap();
+            let supervisor = &mut boxed[0];
+            assert_eq!(
+                supervisor.start(&mut sched, &mut idle, &mut budget),
+                Ok(MAILBOX_RIGHTS)
+            );
+            supervisor.bind(7).unwrap();
+            supervisor.yielded(&sched, true, &mut budget).unwrap();
+            assert_eq!(
+                supervisor.start(&mut sched, &mut idle, &mut budget),
+                Err(REFUSED)
+            );
+            assert_eq!(supervisor.closed(&sched, 8, &mut budget), Err(REFUSED));
+            supervisor.closed(&sched, 7, &mut budget).unwrap();
+            assert_eq!(
+                supervisor.start(&mut sched, &mut idle, &mut budget),
+                Ok(MAILBOX_RIGHTS)
+            );
+            supervisor.bind(9).unwrap();
+            supervisor.yielded(&sched, true, &mut budget).unwrap();
+            supervisor.closed(&sched, 9, &mut budget).unwrap();
+            assert_eq!(
+                supervisor.start(&mut sched, &mut idle, &mut budget),
+                Err(REFUSED)
+            );
+        }
+        // Neither refusal before the closure waited; the limit's did.
+        assert_eq!(waits, 2);
+        let events: std::vec::Vec<&str> = log
+            .lines()
+            .map(|line| line.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "FOS_SVC:start",
+                "FOS_SVC:ready",
+                "FOS_SVC:fault",
+                "FOS_SVC:closed",
+                "FOS_SVC:grant",
+                "FOS_SVC:restart",
+                "FOS_SVC:ready",
+                "FOS_SVC:fault",
+                "FOS_SVC:closed",
+                "FOS_SVC:recovery",
+            ]
+        );
+        assert!(
+            log.lines()
+                .last()
+                .unwrap()
+                .ends_with(" region=none pool=ordinary ok"),
+            "{log}"
+        );
     }
 
     #[test]

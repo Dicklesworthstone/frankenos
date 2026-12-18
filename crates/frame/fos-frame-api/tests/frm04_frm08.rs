@@ -1791,7 +1791,10 @@ fn fos_jotdz_loaded_record_order_and_line() {
         .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0))
         .unwrap();
     assert!(!record.startable());
+    assert_eq!(record.timer_irqs(), 5);
     record.apply(LoadedStep::Kill, LoadedStop::Retired).unwrap();
+    // The supervisor's back-off takes one more interrupt.
+    assert_eq!(record.timer_irqs(), 6);
     assert_eq!(
         record,
         LoadedRecord {

@@ -1717,7 +1717,7 @@ package = "fos-boot"
 target_kind = "bin"
 target_name = "fos-boot"
 path = "crates/frame/fos-boot/src/main.rs"
-line = 2315
+line = 2350
 invariant = "FOS-INV-01"
 safety_invariant = "LocateProtocol returned EFI_SUCCESS with a non-null EFI_GRAPHICS_OUTPUT_PROTOCOL pointer before ExitBootServices; mode and mode.info are checked non-null with size_of_info >= size_of::<EfiGopModeInfo>() before reading scalar geometry fields, and no firmware pointer escapes"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;FRM.02:gop"

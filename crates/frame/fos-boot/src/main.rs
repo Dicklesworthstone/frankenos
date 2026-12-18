@@ -2073,6 +2073,7 @@ fn enter_nucleus(
                 drop(trial_commit);
                 None
             };
+            let mut audit = |line: &_, region| report_supervision(cfg.attempt(), line, region);
             elf.and_then(|elf| {
                 let loaded = loaded.map(|(enter, window, _)| fos_boot::nucleus::LoadedProgram {
                     enter,
@@ -2083,7 +2084,9 @@ fn enter_nucleus(
                     } else {
                         fos_boot::nucleus::TargetIsa::X86_64
                     },
-                    restart: cfg.supervise_restart,
+                    restart: cfg
+                        .supervise_restart
+                        .then_some(&mut audit as &mut fos_boot::nucleus::SupervisionSink<'_>),
                     linux_personality: cfg.linux_personality,
                     services: native_io.as_mut(),
                 });
@@ -2117,6 +2120,30 @@ fn enter_nucleus(
     result?;
     write!(marker, " heap={HEAP_PAGES} slab=1 reclaimed={reclaimed}")
         .map_err(|_| "reason=heap_marker")
+}
+
+/// Print one of the supervisor's audit records (`fos-u1uu5`).
+#[cfg(target_os = "uefi")]
+#[inline(never)]
+fn report_supervision(
+    attempt: &str,
+    record: &fos_nucleus_region::init_supervisor::SerialAuditLine,
+    region: Option<fos_nucleus_object::RegionId>,
+) -> Result<(), &'static str> {
+    #[cfg(target_arch = "aarch64")]
+    use fos_frame_aarch64::{hw::pl011_write_str as print, markers::MarkerBuf};
+    #[cfg(target_arch = "x86_64")]
+    use fos_frame_x86_64::{hw::com1_write_str as print, markers::MarkerBuf};
+
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let mut line = MarkerBuf::new();
+    fos_boot::nucleus::write_supervision_line(&mut line, arch, attempt, record, region)?;
+    print(line.as_str());
+    Ok(())
 }
 
 #[cfg(target_os = "uefi")]

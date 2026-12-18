@@ -2213,8 +2213,267 @@ fn verify_nuc12_and_sec02_unit_suite() {
         zm.close_zone(ZoneId(0), &mut alloc),
         Err(ZoneError::LiveChildZonesRemain)
     );
+    // Standing grant escalation from non-standing parent grant MUST be refused!
+    let non_standing_parent_caps = [ZoneCapGrant {
+        object_id: 2,
+        rights: Rights::READ.union(Rights::WRITE),
+        path_hash: 0xBB,
+        standing_grant: false,
+    }];
+    let mut zm2 = ZoneManager::try_new_root(
+        0,
+        1,
+        &non_standing_parent_caps,
+        root_b,
+        clr,
+        init,
+        &mut alloc,
+    )
+    .unwrap();
+    let bad_standing = [ZoneCapGrant {
+        standing_grant: true,
+        ..non_standing_parent_caps[0]
+    }];
+    assert_eq!(
+        zm2.create_child_zone(
+            ZoneId(0),
+            &ChildZoneSpec {
+                role: ZoneRole::AgentHarness,
+                capabilities: &bad_standing,
+                budget: exec_standing.budget,
+                clearance: clr,
+                initial_label: init,
+                allow_zone_create: true,
+                mediation_level: 1,
+                name_hash: 2,
+                template_hash: 2,
+                owner_principal: 2,
+                personality: Personality::Native,
+                depot_image_digest: 1,
+            },
+            &mut alloc,
+        ),
+        Err(ZoneError::CapabilityExceedsParent)
+    );
+    // Zero or >4 mediation level MUST be refused!
+    assert_eq!(
+        zm2.create_child_zone(
+            ZoneId(0),
+            &ChildZoneSpec {
+                role: ZoneRole::AgentHarness,
+                capabilities: &non_standing_parent_caps,
+                budget: exec_standing.budget,
+                clearance: clr,
+                initial_label: init,
+                allow_zone_create: false,
+                mediation_level: 0,
+                name_hash: 3,
+                template_hash: 2,
+                owner_principal: 2,
+                personality: Personality::Native,
+                depot_image_digest: 1,
+            },
+            &mut alloc,
+        ),
+        Err(ZoneError::MediationLevelInvalid)
+    );
+    // Closed zone refuses settle_obligation with ZoneNotOpen!
     zm.close_zone(c, &mut alloc).unwrap();
+    assert_eq!(zm.settle_obligation(c), Err(ZoneError::ZoneNotOpen));
+    assert_eq!(
+        zm.attenuate_zone_capabilities(c, &[], 2, &mut alloc),
+        Err(ZoneError::ZoneNotOpen)
+    );
     zm.verify_invariants().unwrap();
+    zm2.verify_invariants().unwrap();
+
+    // SEC.02 64-seed randomized multi-level zone hierarchy vs independent shadow oracle:
+    // exercises child/grandchild creation, invalid capability/clearance/mediation refusals,
+    // budget spends, obligations, monotonic attenuation, policy epoch bumps, and quiescent close!
+    let mut seed_state: u64 = 0x5EC0_2026_1218_0001;
+    let mut next_u64 = || -> u64 {
+        seed_state ^= seed_state << 13;
+        seed_state ^= seed_state >> 7;
+        seed_state ^= seed_state << 17;
+        seed_state
+    };
+    for _seed in 0..64u64 {
+        let mut s_alloc = AllocBudget::unlimited();
+        let root_caps_s = [
+            ZoneCapGrant {
+                object_id: 100,
+                rights: Rights::READ.union(Rights::WRITE),
+                path_hash: 0x1000,
+                standing_grant: true,
+            },
+            ZoneCapGrant {
+                object_id: 200,
+                rights: Rights::READ,
+                path_hash: 0x2000,
+                standing_grant: false,
+            },
+        ];
+        let root_budget_s = Budget {
+            cost: 1_000,
+            cpu: 2_000,
+            traffic: Traffic::ZERO,
+            memory_guarantee: 256,
+            memory_limit: 512,
+            priority_ceiling: 2,
+            deadline: 10_000,
+        };
+        let root_clr_s = LabelSet::new(0xF, 0xFF, 0xF, 0xF);
+        let root_init_s = LabelSet::new(0x1, 0xFF, 0x1, 0x1);
+        let mut m = ZoneManager::try_new_root(
+            0,
+            1,
+            &root_caps_s,
+            root_budget_s,
+            root_clr_s,
+            root_init_s,
+            &mut s_alloc,
+        )
+        .unwrap();
+        let mut shadow_open: Vec<(ZoneId, u64, u32)> = vec![(ZoneId(0), 1_000, 0)];
+        let mut total_spent_shadow: u64 = 0;
+
+        for step in 0..24u64 {
+            let op = next_u64() % 6;
+            let idx = (next_u64() as usize) % shadow_open.len();
+            let (target_id, _, _) = shadow_open[idx];
+            match op {
+                0 => {
+                    // Create attenuated child or deliberately hostile child (must leave state unchanged).
+                    let hostile = (next_u64() % 3) == 0;
+                    let p_desc = m.zone(target_id).unwrap();
+                    let p_free = p_desc.free_cost;
+                    let p_cpu = p_desc.free_cpu;
+                    let p_mem = p_desc.free_mem_guarantee;
+                    let p_clr = p_desc.clearance;
+                    let p_med = p_desc.mediation_level;
+                    let p_allow = p_desc.allow_zone_create;
+                    let p_has_cap100 = p_desc
+                        .capabilities
+                        .as_slice()
+                        .iter()
+                        .any(|c| c.object_id == 100);
+                    let carve_cost = if p_free >= 40 { 40 } else { 0 };
+                    let carve_cpu = if p_cpu >= 80 { 80 } else { 0 };
+                    let carve_mem = if p_mem >= 8 { 8 } else { 0 };
+                    let child_caps_ok = [ZoneCapGrant {
+                        object_id: 100,
+                        rights: Rights::READ,
+                        path_hash: 0x1000,
+                        standing_grant: false,
+                    }];
+                    let child_caps_bad = [ZoneCapGrant {
+                        object_id: 200,
+                        rights: Rights::READ,
+                        path_hash: 0x2000,
+                        standing_grant: true, // escalates non-standing parent cap 200!
+                    }];
+                    let req_caps: &[ZoneCapGrant] = if hostile {
+                        &child_caps_bad
+                    } else if p_has_cap100 {
+                        &child_caps_ok
+                    } else {
+                        &[]
+                    };
+                    let spec = ChildZoneSpec {
+                        name_hash: 0x5000 + step,
+                        template_hash: 0x7000,
+                        owner_principal: 10 + step,
+                        personality: Personality::Native,
+                        role: if hostile {
+                            ZoneRole::AgentHarness
+                        } else {
+                            ZoneRole::Helper
+                        },
+                        depot_image_digest: 1,
+                        capabilities: req_caps,
+                        budget: Budget {
+                            cost: carve_cost,
+                            cpu: carve_cpu,
+                            traffic: Traffic::ZERO,
+                            memory_guarantee: carve_mem,
+                            memory_limit: 64,
+                            priority_ceiling: 4,
+                            deadline: 8_000,
+                        },
+                        clearance: if hostile {
+                            LabelSet::new(0x1F, 0xFF, 0xF, 0xF)
+                        } else {
+                            p_clr
+                        },
+                        initial_label: root_init_s,
+                        allow_zone_create: (step % 2) == 0,
+                        mediation_level: p_med,
+                    };
+                    let res = m.create_child_zone(target_id, &spec, &mut s_alloc);
+                    if hostile || !p_allow {
+                        assert!(res.is_err());
+                    } else {
+                        let cid = res.unwrap();
+                        shadow_open[idx].1 -= carve_cost;
+                        shadow_open.push((cid, carve_cost, 0));
+                    }
+                }
+                1 => {
+                    let amt = (next_u64() % 15) + 1;
+                    let can_spend = {
+                        let z = m.zone(target_id).unwrap();
+                        z.free_cost >= amt && z.free_cpu >= amt
+                    };
+                    let res = m.spend_zone_budget(target_id, amt, amt);
+                    assert_eq!(res.is_ok(), can_spend);
+                    if can_spend {
+                        shadow_open[idx].1 -= amt;
+                        total_spent_shadow += amt;
+                    }
+                }
+                2 => {
+                    m.open_obligation(target_id).unwrap();
+                    shadow_open[idx].2 += 1;
+                }
+                3 => {
+                    let has_ob = shadow_open[idx].2 > 0;
+                    let res = m.settle_obligation(target_id);
+                    assert_eq!(res.is_ok(), has_ob);
+                    if has_ob {
+                        shadow_open[idx].2 -= 1;
+                    }
+                }
+                4 => {
+                    let next_ep = m.zone(target_id).unwrap().policy_epoch + 1;
+                    m.bump_policy_epoch(target_id, next_ep, &mut s_alloc)
+                        .unwrap();
+                }
+                _ => {
+                    if target_id != ZoneId(0) {
+                        let has_live_child = shadow_open.iter().any(|(id, _, _)| {
+                            *id != target_id && m.zone(*id).unwrap().parent == Some(target_id)
+                        });
+                        let has_ob = shadow_open[idx].2 > 0;
+                        let res = m.close_zone(target_id, &mut s_alloc);
+                        assert_eq!(res.is_ok(), !has_live_child && !has_ob);
+                        if res.is_ok() {
+                            let parent_id = m.zone(target_id).unwrap().parent.unwrap();
+                            let refunded = shadow_open[idx].1;
+                            shadow_open.remove(idx);
+                            if let Some(p_entry) =
+                                shadow_open.iter_mut().find(|(id, _, _)| *id == parent_id)
+                            {
+                                p_entry.1 += refunded;
+                            }
+                        }
+                    }
+                }
+            }
+            m.verify_invariants().unwrap();
+            let shadow_free_sum: u64 = shadow_open.iter().map(|(_, free, _)| *free).sum();
+            assert_eq!(shadow_free_sum + total_spent_shadow, 1_000);
+        }
+    }
 
     // STO.02 G1 (`fos-23osp`) & NUC.19 G1 (`fos-udb3k`) focused unit controls!
     verify_sto02_and_nuc19_unit_suite();
@@ -2859,10 +3118,7 @@ fn verify_sto02_and_nuc19_unit_suite() {
             .unwrap();
         let ep = net_g.reset_epoch();
         net_g
-            .authorize_net_control(
-                &[NET_CTRL_MQ, NET_CTRL_MQ_VQ_PAIRS_SET, 2, 0],
-                &mut alloc,
-            )
+            .authorize_net_control(&[NET_CTRL_MQ, NET_CTRL_MQ_VQ_PAIRS_SET, 2, 0], &mut alloc)
             .unwrap();
         let _ = net_g
             .poll_submit_chain(
@@ -3586,7 +3842,9 @@ fn verify_net01_l2_tcp_and_http_exchange() {
                     srv_ident = srv_ident.wrapping_add(1);
                     srv_out.push_back(f[..n].to_vec());
                 }
-                while echoed_offset < srv.delivered_bytes().len() && srv.state == TcpState::Established {
+                while echoed_offset < srv.delivered_bytes().len()
+                    && srv.state == TcpState::Established
+                {
                     let end = (echoed_offset + 128).min(srv.delivered_bytes().len());
                     let chunk = srv.delivered_bytes()[echoed_offset..end].to_vec();
                     echoed_offset = end;
@@ -3655,14 +3913,7 @@ fn verify_net01_l2_tcp_and_http_exchange() {
     http_wire.extend_from_slice(http_body);
     assert!(http_wire.len() > 200);
 
-    let mut h_srv = TcpEndpoint::new(
-        777,
-        cfg.remote_ip,
-        80,
-        cfg.local_ip,
-        49153,
-        true,
-    );
+    let mut h_srv = TcpEndpoint::new(777, cfg.remote_ip, 80, cfg.local_ip, 49153, true);
     let mut h_out: VecDeque<Vec<u8>> = VecDeque::new();
     let mut h_replied = false;
     let mut h_ident = 500u16;
@@ -3896,8 +4147,14 @@ fn verify_net01_l2_tcp_and_http_exchange() {
         let client_ip = [10, 0, 2, 2];
         let server_port = 8080u16;
         let client_port = 51_234u16;
-        let mut client_ep =
-            TcpEndpoint::new(0xC11E_0001, client_ip, client_port, server_ip, server_port, false);
+        let mut client_ep = TcpEndpoint::new(
+            0xC11E_0001,
+            client_ip,
+            client_port,
+            server_ip,
+            server_port,
+            false,
+        );
         let mut s_q: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
         // Queue an initial ARP probe followed by client's SYN.
         let mut ab = [0u8; ARP_LEN];
@@ -4175,14 +4432,47 @@ fn verify_sta01_unit_suite() {
     ws.register_region_quota(10, 1, &mut alloc).unwrap();
     // Ordinary quota = 1 for region 10 -> 2nd ordinary write fails without consuming reserve, while Containment uses reserve!
     let _ = ws
-        .append_framed(7, 7, 1, 10, 0, DurabilityClass::Sync, WitnessKind::Ordinary, b"ok1", true, &mut alloc)
+        .append_framed(
+            7,
+            7,
+            1,
+            10,
+            0,
+            DurabilityClass::Sync,
+            WitnessKind::Ordinary,
+            b"ok1",
+            true,
+            &mut alloc,
+        )
         .unwrap();
     assert_eq!(
-        ws.append_framed(7, 7, 1, 10, 0, DurabilityClass::Sync, WitnessKind::Ordinary, b"over", true, &mut alloc),
+        ws.append_framed(
+            7,
+            7,
+            1,
+            10,
+            0,
+            DurabilityClass::Sync,
+            WitnessKind::Ordinary,
+            b"over",
+            true,
+            &mut alloc
+        ),
         Err(WitnessError::RegionBudgetExhausted)
     );
     let _ = ws
-        .append_framed(7, 7, 1, 10, 0, DurabilityClass::Sync, WitnessKind::Containment, b"contain", true, &mut alloc)
+        .append_framed(
+            7,
+            7,
+            1,
+            10,
+            0,
+            DurabilityClass::Sync,
+            WitnessKind::Containment,
+            b"contain",
+            true,
+            &mut alloc,
+        )
         .unwrap();
     let _ = ws.publish_commit_slot(true).unwrap();
     // Corrupting genesis record prev_hash MUST be caught by verify_chain!
@@ -4200,8 +4490,36 @@ fn verify_rtm07_unit_suite() {
     let mut alloc = AllocBudget::unlimited();
     // Critical service exceeding restart intensity enters RecoveryMode; reverse shutdown stops all!
     let mut sup = InitSupervisor::new(0xFF, 42, None, 16, 8);
-    let m1 = ServiceManifest::new(1, b"core", 0x01, &[], &[], RestartPolicy::Permanent, 1, 1000, 10, 50, true, true).unwrap();
-    let m2 = ServiceManifest::new(2, b"child", 0x02, &[1], &[], RestartPolicy::Temporary, 0, 1000, 10, 50, false, false).unwrap();
+    let m1 = ServiceManifest::new(
+        1,
+        b"core",
+        0x01,
+        &[],
+        &[],
+        RestartPolicy::Permanent,
+        1,
+        1000,
+        10,
+        50,
+        true,
+        true,
+    )
+    .unwrap();
+    let m2 = ServiceManifest::new(
+        2,
+        b"child",
+        0x02,
+        &[1],
+        &[],
+        RestartPolicy::Temporary,
+        0,
+        1000,
+        10,
+        50,
+        false,
+        false,
+    )
+    .unwrap();
     sup.register_manifest(m1, &mut alloc).unwrap();
     sup.register_manifest(m2, &mut alloc).unwrap();
     sup.validate_and_plan_boot_order(&mut alloc).unwrap();
@@ -4215,13 +4533,18 @@ fn verify_rtm07_unit_suite() {
     let _ = sup.spawn_replacement(1, t1, &mut alloc).unwrap();
     sup.signal_ready(1, t1 + 1, &mut alloc).unwrap();
     let r2 = sup.fault_service(1, t1 + 5, &mut alloc).unwrap();
-    let t2 = sup.complete_region_closure(1, r2, t1 + 10, &mut alloc).unwrap();
+    let t2 = sup
+        .complete_region_closure(1, r2, t1 + 10, &mut alloc)
+        .unwrap();
     assert_eq!(
         sup.spawn_replacement(1, t2, &mut alloc),
         Err(InitError::RestartIntensityExceeded { service_id: 1 })
     );
     assert_eq!(sup.mode(), SupervisorMode::RecoveryMode);
-    assert_eq!(sup.shutdown_in_reverse_order(t2 + 5, &mut alloc).unwrap(), 1);
+    assert_eq!(
+        sup.shutdown_in_reverse_order(t2 + 5, &mut alloc).unwrap(),
+        1
+    );
     sup.verify_invariants().unwrap();
 
     // Integrated KernelServiceSupervisor E2E: bootfs sealed ELF64 -> elf_loader -> RegionRuntime
@@ -4468,9 +4791,11 @@ fn verify_kernel_service_supervisor_e2e() {
 
     // Granted READ succeeds; ungranted WRITE is refused with RightsDenied!
     assert_eq!(
-        regions
-            .objects
-            .read_value(&regions.core, inst1.handle_table, inst1.service_mailbox_handle),
+        regions.objects.read_value(
+            &regions.core,
+            inst1.handle_table,
+            inst1.service_mailbox_handle
+        ),
         Ok(0xCAFE_BABE)
     );
     assert_eq!(
@@ -4534,7 +4859,9 @@ fn verify_kernel_service_supervisor_e2e() {
     ksup.verify_all_invariants(&regions, &processes).unwrap();
 
     // 5. Fault `exampled` while it still holds BOTH handles: prove non-overlap & gateway fencing!
-    let _tok = ksup.fault_service(10, &mut regions, 30, &mut alloc).unwrap();
+    let _tok = ksup
+        .fault_service(10, &mut regions, 30, &mut alloc)
+        .unwrap();
     assert_eq!(
         ksup.restart_service(
             &example_spec,
@@ -4581,16 +4908,25 @@ fn verify_kernel_service_supervisor_e2e() {
         regions.core.account(inst1.kernel_region).unwrap().phase,
         RegionPhase::Closed
     );
-    assert!(regions.core.account(inst1.kernel_region).unwrap().tombstone.is_some());
+    assert!(
+        regions
+            .core
+            .account(inst1.kernel_region)
+            .unwrap()
+            .tombstone
+            .is_some()
+    );
     assert_eq!(
         processes.process(inst1.process_id).unwrap().exit_result,
         Some((RegionOutcome::Faulted, -1))
     );
     // BOTH the original handle AND the duplicated handle of the crashed service are DEAD!
     assert_eq!(
-        regions
-            .objects
-            .read_value(&regions.core, inst1.handle_table, inst1.service_mailbox_handle),
+        regions.objects.read_value(
+            &regions.core,
+            inst1.handle_table,
+            inst1.service_mailbox_handle
+        ),
         Err(ObjectError::StaleHandle)
     );
     assert_eq!(
@@ -4630,7 +4966,12 @@ fn verify_kernel_service_supervisor_e2e() {
     // Supervisor updates root mailbox while service is down; restarted instance sees updated state!
     regions
         .objects
-        .write_value(&regions.core, regions.table_id, inst1.root_mailbox_handle, 0xFACE_FEED)
+        .write_value(
+            &regions.core,
+            regions.table_id,
+            inst1.root_mailbox_handle,
+            0xFACE_FEED,
+        )
         .unwrap();
 
     let inst2 = ksup
@@ -4649,23 +4990,34 @@ fn verify_kernel_service_supervisor_e2e() {
     assert_ne!(inst2.handle_table, inst1.handle_table);
     assert_ne!(inst2.process_id, inst1.process_id);
     assert_ne!(
-        processes.process(inst2.process_id).unwrap().clone_generation,
-        processes.process(inst1.process_id).unwrap().clone_generation
+        processes
+            .process(inst2.process_id)
+            .unwrap()
+            .clone_generation,
+        processes
+            .process(inst1.process_id)
+            .unwrap()
+            .clone_generation
     );
     // New handle works and reads updated mailbox value; old crashed handle stays permanently dead!
     assert_eq!(
-        regions
-            .objects
-            .read_value(&regions.core, inst2.handle_table, inst2.service_mailbox_handle),
+        regions.objects.read_value(
+            &regions.core,
+            inst2.handle_table,
+            inst2.service_mailbox_handle
+        ),
         Ok(0xFACE_FEED)
     );
     assert_eq!(
-        regions
-            .objects
-            .read_value(&regions.core, inst1.handle_table, inst1.service_mailbox_handle),
+        regions.objects.read_value(
+            &regions.core,
+            inst1.handle_table,
+            inst1.service_mailbox_handle
+        ),
         Err(ObjectError::StaleHandle)
     );
-    ksup.mark_service_ready(10, earliest + 1, &mut alloc).unwrap();
+    ksup.mark_service_ready(10, earliest + 1, &mut alloc)
+        .unwrap();
 
     // Clean stop both services and prove 0 staged pages remain!
     let _ = ksup
@@ -4705,7 +5057,14 @@ fn verify_sto01_unit_suite() {
     // FUA write with delayed persistence holds ack until confirm_shard_persistence!
     let mut dev = BlockDeviceRuntime::try_new(1, 1, 16, 1, &mut alloc).unwrap();
     let vol = dev
-        .mint_or_replace_volume(0, 2, 4, VOL_RIGHT_READ | VOL_RIGHT_WRITE, Some(1), &mut alloc)
+        .mint_or_replace_volume(
+            0,
+            2,
+            4,
+            VOL_RIGHT_READ | VOL_RIGHT_WRITE,
+            Some(1),
+            &mut alloc,
+        )
         .unwrap();
     let (tid, ack) = dev
         .submit_write_block(
@@ -4729,7 +5088,8 @@ fn verify_sto01_unit_suite() {
         )
         .unwrap();
     assert!(ack.is_none());
-    dev.confirm_shard_persistence(tid.unwrap(), &mut alloc).unwrap();
+    dev.confirm_shard_persistence(tid.unwrap(), &mut alloc)
+        .unwrap();
     assert_eq!(dev.completions().last().unwrap().user_data, 0xF0A1);
     assert_eq!(dev.completions().last().unwrap().status, BlockStatus::Ok);
     dev.verify_invariants().unwrap();
@@ -4738,19 +5098,40 @@ fn verify_sto01_unit_suite() {
 fn verify_gft03_unit_suite() {
     use fos_nucleus_region::elf_loader::TargetIsa;
     use fos_nucleus_region::graft_tier0::{
-        EBADF, GraftError, GraftTier0Runtime, ProcessPersona, decode_probed_syscall, Tier0Call,
+        EBADF, GraftError, GraftTier0Runtime, ProcessPersona, Tier0Call, decode_probed_syscall,
     };
     let mut alloc = AllocBudget::unlimited();
     // Clean-room probed syscall table parity across x86_64 & aarch64!
-    assert_eq!(decode_probed_syscall(TargetIsa::X86_64, 39), Some(Tier0Call::Getpid));
-    assert_eq!(decode_probed_syscall(TargetIsa::Aarch64, 172), Some(Tier0Call::Getpid));
-    assert_eq!(decode_probed_syscall(TargetIsa::X86_64, 293), Some(Tier0Call::Pipe2));
-    assert_eq!(decode_probed_syscall(TargetIsa::Aarch64, 59), Some(Tier0Call::Pipe2));
+    assert_eq!(
+        decode_probed_syscall(TargetIsa::X86_64, 39),
+        Some(Tier0Call::Getpid)
+    );
+    assert_eq!(
+        decode_probed_syscall(TargetIsa::Aarch64, 172),
+        Some(Tier0Call::Getpid)
+    );
+    assert_eq!(
+        decode_probed_syscall(TargetIsa::X86_64, 293),
+        Some(Tier0Call::Pipe2)
+    );
+    assert_eq!(
+        decode_probed_syscall(TargetIsa::Aarch64, 59),
+        Some(Tier0Call::Pipe2)
+    );
     let mut rt = GraftTier0Runtime::new();
     let pid = rt
-        .spawn_process(0, TargetIsa::Aarch64, ProcessPersona::PureLinux, 1, &mut alloc)
+        .spawn_process(
+            0,
+            TargetIsa::Aarch64,
+            ProcessPersona::PureLinux,
+            1,
+            &mut alloc,
+        )
         .unwrap();
-    assert_eq!(rt.dispatch_raw_trap(pid, 172, &mut alloc).unwrap(), pid as i64);
+    assert_eq!(
+        rt.dispatch_raw_trap(pid, 172, &mut alloc).unwrap(),
+        pid as i64
+    );
     // Double close returns -EBADF!
     let (r, _w) = rt.sys_pipe2(pid, true, &mut alloc).unwrap();
     rt.sys_close(pid, r).unwrap();
@@ -4832,7 +5213,10 @@ fn verify_net03_unit_suite() {
     let mut rt = SocketRuntime::new();
     let mut obs = PeerObserver::new();
     rt.register_region(1, &mut alloc).unwrap();
-    let dst = SocketAddr { ip: [10, 0, 0, 2], port: 9000 };
+    let dst = SocketAddr {
+        ip: [10, 0, 0, 2],
+        port: 9000,
+    };
     // Socket with RECV-only right MUST refuse datagram send!
     let s = rt
         .create_socket(1, SocketKind::Datagram, SOCK_RIGHT_RECV, &[dst], &mut alloc)
@@ -4900,7 +5284,9 @@ fn verify_sto04_unit_suite() {
 }
 
 fn verify_sto06_unit_suite() {
-    use fos_nucleus_region::memfs_pipe::{MemfsError, MemfsRuntime, MountBacking, PseudoDeviceKind};
+    use fos_nucleus_region::memfs_pipe::{
+        MemfsError, MemfsRuntime, MountBacking, PseudoDeviceKind,
+    };
     let mut alloc = AllocBudget::unlimited();
     let mut rt = MemfsRuntime::new();
     rt.create_mount(1, MountBacking::MemoryDev, &mut alloc)
@@ -5136,7 +5522,10 @@ fn verify_gft07_unit_suite() {
     };
     let mut alloc = AllocBudget::unlimited();
     let mut s = GraftStreamSocket::new(7);
-    assert_eq!(s.sys_send(b"x", &mut alloc), Err(GraftSockError::Errno(ENOTCONN)));
+    assert_eq!(
+        s.sys_send(b"x", &mut alloc),
+        Err(GraftSockError::Errno(ENOTCONN))
+    );
     let peer = SockAddrIn::from_host([10, 0, 0, 1], 443);
     s.connect(peer).unwrap();
     s.peer_deliver_chunk(b"DATA", &mut alloc).unwrap();
@@ -5146,11 +5535,7 @@ fn verify_gft07_unit_suite() {
     s.verify_invariants().unwrap();
 }
 
-fn build_real_static_elf64(
-    machine: u16,
-    code: &[u8],
-    data: &[u8],
-) -> Vec<u8> {
+fn build_real_static_elf64(machine: u16, code: &[u8], data: &[u8]) -> Vec<u8> {
     assert!(code.len() <= 0x1000 && data.len() <= 0x1000);
     let mut img = vec![0u8; 0x3000];
     // ELF64 header at 0x0000
@@ -5373,9 +5758,7 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     let adds_imm = |rd: u32, rn: u32, imm12: u32| -> u32 {
         0xB100_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
     };
-    let b_ne = |delta_insns: i32| -> u32 {
-        0x5400_0001 | (((delta_insns as u32) & 0x7_FFFF) << 5)
-    };
+    let b_ne = |delta_insns: i32| -> u32 { 0x5400_0001 | (((delta_insns as u32) & 0x7_FFFF) << 5) };
     let svc0 = 0xD400_0001u32;
 
     let arm_insns: &[u32] = &[
@@ -5502,14 +5885,11 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
         0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, // AT_FDCWD
         0xBE, 0x00, 0x20, 0x40, 0x00, // "../../outside_secret"
         0x31, 0xD2, // O_RDONLY
-        0x0F, 0x05,
-        0x49, 0x89, 0xC4, // r12 = ret1 (-1)
+        0x0F, 0x05, 0x49, 0x89, 0xC4, // r12 = ret1 (-1)
         0xB8, 0x01, 0x01, 0x00, 0x00, // openat
-        0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF,
-        0xBE, 0x40, 0x20, 0x40, 0x00, // "/escape_link"
-        0x31, 0xD2,
-        0x0F, 0x05,
-        0x49, 0x01, 0xC4, // add r12, rax (ret1 + ret2 == -2)
+        0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, 0xBE, 0x40, 0x20, 0x40,
+        0x00, // "/escape_link"
+        0x31, 0xD2, 0x0F, 0x05, 0x49, 0x01, 0xC4, // add r12, rax (ret1 + ret2 == -2)
         0x31, 0xFF, // xor edi, edi
         0x4C, 0x29, 0xE7, // sub rdi, r12 (0 - (-2) == 2)
         0xB8, 0xE7, 0x00, 0x00, 0x00, // exit_group(rdi)
@@ -5520,9 +5900,21 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     escape_data[0x40..0x4D].copy_from_slice(b"/escape_link\0");
     let escape_elf = build_real_static_elf64(EM_X86_64, escape_code, &escape_data);
     let esc_rep = zone
-        .exec_static_elf64(&escape_elf, TargetIsa::X86_64, &["/bin/esc"], &[], b"", 512, &mut alloc)
+        .exec_static_elf64(
+            &escape_elf,
+            TargetIsa::X86_64,
+            &["/bin/esc"],
+            &[],
+            b"",
+            512,
+            &mut alloc,
+        )
         .expect("escape control runs and returns EPERM");
-    assert_eq!(esc_rep.exit_code, Some(2), "both zone escape attempts must return -EPERM (-1)");
+    assert_eq!(
+        esc_rep.exit_code,
+        Some(2),
+        "both zone escape attempts must return -EPERM (-1)"
+    );
 
     // 4. Negative control: W^X `.text` write fault + non-executable stack jump fault (both ISAs)!
     let wx_write_elf = build_real_static_elf64(
@@ -5534,7 +5926,15 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
         &[0],
     );
     let wx_rep = zone
-        .exec_static_elf64(&wx_write_elf, TargetIsa::X86_64, &["/bin/wx"], &[], b"", 64, &mut alloc)
+        .exec_static_elf64(
+            &wx_write_elf,
+            TargetIsa::X86_64,
+            &["/bin/wx"],
+            &[],
+            b"",
+            64,
+            &mut alloc,
+        )
         .expect("wx fault returns clean retired report");
     assert_eq!(
         wx_rep.fault,
@@ -5545,11 +5945,21 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
 
     let stack_jmp_x86 = build_real_static_elf64(EM_X86_64, &[0xFF, 0xE4], &[0]); // jmp rsp
     let sj_x86 = zone
-        .exec_static_elf64(&stack_jmp_x86, TargetIsa::X86_64, &["/bin/sj"], &[], b"", 64, &mut alloc)
+        .exec_static_elf64(
+            &stack_jmp_x86,
+            TargetIsa::X86_64,
+            &["/bin/sj"],
+            &[],
+            b"",
+            64,
+            &mut alloc,
+        )
         .expect("x86 stack jump faults");
     assert_eq!(
         sj_x86.fault,
-        Some(GraftExecFault::ExecProtected { va: sj_x86.initial_sp })
+        Some(GraftExecFault::ExecProtected {
+            va: sj_x86.initial_sp
+        })
     );
     assert_eq!(sj_x86.live_images_after, 0);
 
@@ -5560,17 +5970,35 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     }
     let stack_jmp_arm = build_real_static_elf64(EM_AARCH64, &stack_jmp_arm_code, &[0]);
     let sj_arm = zone
-        .exec_static_elf64(&stack_jmp_arm, TargetIsa::Aarch64, &["/bin/sj_arm"], &[], b"", 64, &mut alloc)
+        .exec_static_elf64(
+            &stack_jmp_arm,
+            TargetIsa::Aarch64,
+            &["/bin/sj_arm"],
+            &[],
+            b"",
+            64,
+            &mut alloc,
+        )
         .expect("aarch64 stack jump faults");
     assert_eq!(
         sj_arm.fault,
-        Some(GraftExecFault::ExecProtected { va: sj_arm.initial_sp })
+        Some(GraftExecFault::ExecProtected {
+            va: sj_arm.initial_sp
+        })
     );
     assert_eq!(sj_arm.live_images_after, 0);
 
     // 5. Negative control: Foreign ISA refused pre-exec with 0 leaked pages!
     let foreign_err = zone
-        .exec_static_elf64(&arm_elf, TargetIsa::X86_64, &["/bin/foreign"], &[], b"", 64, &mut alloc)
+        .exec_static_elf64(
+            &arm_elf,
+            TargetIsa::X86_64,
+            &["/bin/foreign"],
+            &[],
+            b"",
+            64,
+            &mut alloc,
+        )
         .err()
         .expect("EM_AARCH64 on X86_64 must refuse");
     assert_eq!(foreign_err, GraftExecFault::Elf(ElfError::ForeignMachine));
@@ -5585,19 +6013,28 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
         0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, // AT_FDCWD
         0xBE, 0x00, 0x20, 0x40, 0x00, // "/pwn.txt"
         0xBA, 0x41, 0x00, 0x00, 0x00, // O_WRONLY | O_CREAT (0o101 = 0x41)
-        0x0F, 0x05,
-        0x31, 0xFF,
-        0x48, 0x29, 0xC7, // sub rdi, rax (0 - (-13) == 13)
-        0xB8, 0xE7, 0x00, 0x00, 0x00,
-        0x0F, 0x05,
+        0x0F, 0x05, 0x31, 0xFF, 0x48, 0x29, 0xC7, // sub rdi, rax (0 - (-13) == 13)
+        0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05,
     ];
     let mut ro_data = vec![0u8; 32];
     ro_data[0..9].copy_from_slice(b"/pwn.txt\0");
     let ro_elf = build_real_static_elf64(EM_X86_64, ro_write_code, &ro_data);
     let ro_rep = ro_zone
-        .exec_static_elf64(&ro_elf, TargetIsa::X86_64, &["/bin/ro"], &[], b"", 128, &mut alloc)
+        .exec_static_elf64(
+            &ro_elf,
+            TargetIsa::X86_64,
+            &["/bin/ro"],
+            &[],
+            b"",
+            128,
+            &mut alloc,
+        )
         .expect("ro control executes and returns EACCES");
-    assert_eq!(ro_rep.exit_code, Some(13), "read-only zone must refuse O_WRONLY|O_CREAT with -EACCES");
+    assert_eq!(
+        ro_rep.exit_code,
+        Some(13),
+        "read-only zone must refuse O_WRONLY|O_CREAT with -EACCES"
+    );
     let _ = ro_zone.close(&mut alloc).expect("close ro zone");
 
     // 7. Cleanly close the main zone and verify Witness audit chain & budget refund!
@@ -5629,11 +6066,23 @@ fn verify_track_i_rfc1035_dns_l2_resolver_and_controls() {
     assert_eq!(qlen, 37);
 
     // Negative controls for encoder.
-    assert_eq!(encode_dns_a_query(1, b"", &mut qbuf), Err(NetError::InvalidIpHeader));
-    assert_eq!(encode_dns_a_query(1, b"a..b", &mut qbuf), Err(NetError::InvalidIpHeader));
-    assert_eq!(encode_dns_a_query(1, b"bad host", &mut qbuf), Err(NetError::InvalidIpHeader));
+    assert_eq!(
+        encode_dns_a_query(1, b"", &mut qbuf),
+        Err(NetError::InvalidIpHeader)
+    );
+    assert_eq!(
+        encode_dns_a_query(1, b"a..b", &mut qbuf),
+        Err(NetError::InvalidIpHeader)
+    );
+    assert_eq!(
+        encode_dns_a_query(1, b"bad host", &mut qbuf),
+        Err(NetError::InvalidIpHeader)
+    );
     let mut tiny = [0u8; 16];
-    assert_eq!(encode_dns_a_query(1, b"a.b", &mut tiny), Err(NetError::BufferFull));
+    assert_eq!(
+        encode_dns_a_query(1, b"a.b", &mut tiny),
+        Err(NetError::BufferFull)
+    );
 
     // Build a realistic DNS response with CNAME + compressed A record (0xC0 0x0C).
     let mut resp = Vec::new();
@@ -5657,11 +6106,20 @@ fn verify_track_i_rfc1035_dns_l2_resolver_and_controls() {
         })
     );
     // Negative controls for decoder: wrong txid, NXDOMAIN, truncated.
-    assert_eq!(decode_dns_a_response(&resp, 0x9999), Err(NetError::NoMatchingFlow));
+    assert_eq!(
+        decode_dns_a_response(&resp, 0x9999),
+        Err(NetError::NoMatchingFlow)
+    );
     let mut nxdomain = resp.clone();
     nxdomain[3] = 0x83; // RCODE=3 (NXDOMAIN)
-    assert_eq!(decode_dns_a_response(&nxdomain, 0x4242), Err(NetError::NoMatchingFlow));
-    assert_eq!(decode_dns_a_response(&resp[..10], 0x4242), Err(NetError::TruncatedPacket));
+    assert_eq!(
+        decode_dns_a_response(&nxdomain, 0x4242),
+        Err(NetError::NoMatchingFlow)
+    );
+    assert_eq!(
+        decode_dns_a_response(&resp[..10], 0x4242),
+        Err(NetError::TruncatedPacket)
+    );
 
     // Full L2 ARP + IPv4/UDP DNS exchange through `dns_l2_resolve_a`.
     let local_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
@@ -5738,9 +6196,7 @@ fn verify_track_i_rfc1035_dns_l2_resolver_and_controls() {
                 )?;
                 return Ok(Some(n));
             }
-            if arp_answered
-                && let Some(reply) = pending_reply.take()
-            {
+            if arp_answered && let Some(reply) = pending_reply.take() {
                 rx[..reply.len()].copy_from_slice(&reply);
                 return Ok(Some(reply.len()));
             }

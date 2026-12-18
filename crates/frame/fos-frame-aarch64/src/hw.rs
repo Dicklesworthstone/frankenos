@@ -1416,7 +1416,7 @@ fn run_workers(
         return Err("reason=loaded_missing");
     }
     let irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
-    if irqs != 5 {
+    if irqs != loaded.record.timer_irqs() {
         return Err("reason=worker_irq_count");
     }
     write!(out, " ticks={} guards=2", irqs - 1).map_err(|_| "reason=worker_marker")

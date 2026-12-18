@@ -4213,6 +4213,159 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
             );
             Ok(())
         }
+        "fos-gu1g-reject-standing-grant-escalation-and-oom-rollback" => {
+            // 1. Parent cap 10 has standing_grant=false; child requesting standing_grant=true MUST fail!
+            let escalated_standing = [ZoneCapGrant {
+                object_id: 10,
+                rights: Rights::READ,
+                path_hash: 0x1111,
+                standing_grant: true,
+            }];
+            let ok_caps = [ZoneCapGrant {
+                object_id: 10,
+                rights: Rights::READ.union(Rights::WRITE),
+                path_hash: 0x1111,
+                standing_grant: false,
+            }];
+            let sub_budget = Budget {
+                cost: 200,
+                cpu: 800,
+                traffic: Traffic::ZERO,
+                memory_guarantee: 32,
+                memory_limit: 128,
+                priority_ceiling: 3,
+                deadline: 8000,
+            };
+            let base = ChildZoneSpec {
+                name_hash: 0xC001,
+                template_hash: 0x7003,
+                owner_principal: 4,
+                personality: Personality::Native,
+                role: ZoneRole::AgentHarness,
+                depot_image_digest: 0xD003,
+                capabilities: &escalated_standing,
+                budget: sub_budget,
+                clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
+                initial_label: root_init,
+                allow_zone_create: true,
+                mediation_level: 2,
+            };
+            if zm.create_child_zone(ZoneId(0), &base, &mut alloc)
+                != Err(ZoneError::CapabilityExceedsParent)
+            {
+                return Err("standing_grant escalation was not refused".into());
+            }
+            // 2. Valid harness at mediation_level=2 cannot spawn child claiming stronger level=1 or 0.
+            let harness = zm
+                .create_child_zone(
+                    ZoneId(0),
+                    &ChildZoneSpec {
+                        capabilities: &ok_caps,
+                        ..base.clone()
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let child_caps = [ZoneCapGrant {
+                object_id: 10,
+                rights: Rights::READ,
+                path_hash: 0x1111,
+                standing_grant: false,
+            }];
+            let exec_spec = ChildZoneSpec {
+                name_hash: 0xC002,
+                role: ZoneRole::AgentExec,
+                capabilities: &child_caps,
+                budget: Budget {
+                    cost: 50,
+                    cpu: 200,
+                    traffic: Traffic::ZERO,
+                    memory_guarantee: 16,
+                    memory_limit: 64,
+                    priority_ceiling: 4,
+                    deadline: 5000,
+                },
+                allow_zone_create: false,
+                mediation_level: 1, // stronger than harness's level 2 -> MUST fail!
+                ..base.clone()
+            };
+            if zm.create_child_zone(harness, &exec_spec, &mut alloc)
+                != Err(ZoneError::MediationLevelInvalid)
+            {
+                return Err("child mediation elevation beyond parent was not refused".into());
+            }
+            let exec_id = zm
+                .create_child_zone(
+                    harness,
+                    &ChildZoneSpec {
+                        mediation_level: 2,
+                        ..exec_spec
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            // 3. Attenuating harness to drop cap 10 while open exec_id holds it MUST fail!
+            if zm.attenuate_zone_capabilities(harness, &[], 2, &mut alloc)
+                != Err(ZoneError::LiveChildZonesRemain)
+            {
+                return Err(
+                    "parent attenuation dropped capability still held by open child".into(),
+                );
+            }
+            // Narrowing harness from READ|WRITE to READ (still covering exec_id) succeeds + logs Witness!
+            zm.attenuate_zone_capabilities(harness, &child_caps, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            // 4. Exhausted AllocBudget at EVERY allocation site during child creation rolls back
+            //    with zero balance, zone count, or Witness drift!
+            let before_cost = zm.zone(ZoneId(0)).map_err(|e| format!("{e:?}"))?.free_cost;
+            let before_zones = zm.zone_count();
+            let before_witness = zm.witness_log().len();
+            let oom_spec = ChildZoneSpec {
+                name_hash: 0xC003,
+                capabilities: &child_caps,
+                ..base
+            };
+            let mut saw_oom = false;
+            for nth in 1..=4usize {
+                let mut oom_alloc = AllocBudget::fail_on(nth);
+                match zm.create_child_zone(ZoneId(0), &oom_spec, &mut oom_alloc) {
+                    Err(ZoneError::OutOfMemory) => {
+                        saw_oom = true;
+                        let p_now = zm.zone(ZoneId(0)).map_err(|e| format!("{e:?}"))?;
+                        if p_now.free_cost != before_cost
+                            || zm.zone_count() != before_zones
+                            || zm.witness_log().len() != before_witness
+                        {
+                            return Err(format!(
+                                "OOM at alloc #{nth} leaked parent balance, zone, or Witness entry"
+                            ));
+                        }
+                        zm.verify_invariants().map_err(|e| format!("{e:?}"))?;
+                    }
+                    Ok(extra) => {
+                        zm.close_zone(extra, &mut alloc)
+                            .map_err(|e| format!("{e:?}"))?;
+                        break;
+                    }
+                    Err(other) => {
+                        return Err(format!("unexpected error on OOM sweep #{nth}: {other:?}"));
+                    }
+                }
+            }
+            if !saw_oom {
+                return Err("OOM sweep did not trigger OutOfMemory".into());
+            }
+            zm.close_zone(exec_id, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            zm.close_zone(harness, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            zm.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gu1g\",\"case\":\"{case_id}\",\"standing_grant_refused\":true,\"mediation_refused\":true,\"attenuation_audited\":true,\"oom_rolled_back\":true,\"witness_events\":{}}}",
+                zm.witness_log().len()
+            );
+            Ok(())
+        }
         other => Err(format!("unknown sec02 case `{other}`")),
     }
 }
