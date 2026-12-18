@@ -1,5 +1,21 @@
 #!/usr/bin/env python3
-"""E2E, static hygiene, live Miri, and 1,048,576-op differential runner for NUC.02 + fos-refine.
+"""E2E, static hygiene, live Miri and differential runner for NUC.02 + fos-refine (fos-wcev).
+
+Prerequisites: the `fos-nucleus-region` CLI and, for `--scope all`, the `fos-refine` CLI,
+built by `cargo build --manifest-path crates/nucleus/fos-nucleus-region/Cargo.toml` and
+`cargo build --manifest-path crates/lab/fos-refine/Cargo.toml` (or pass `--region-bin` and
+`--refine-bin`); the miri lane also needs the pinned nightly with Miri. Invocation:
+`python3 scripts/test_nuc02_e2e.py --lane simulated|miri|full [--scope all|region]`.
+`--scope region` runs only the rows driven by the region CLI, so the region crate's own test
+can run it without the fos-refine binary; the refine rows are then not part of the frozen
+list. Each run writes `events.jsonl` to a fresh directory under BIG_SCRATCH (never the
+checkout) and keeps it for replay; there is nothing else to tear down.
+
+Every CLI case carries its replay command. Step rows are compared step by step with tables
+written here from the funding rules; every expected `Err(...)` step is a negative control,
+and an unexpected success fails the run. Other rows are judged field by field. The frozen
+case list is reconciled with the terminal events: a missing, duplicate or foreign result
+never passes, and a run with no negative controls fails.
 
 Strict Doctrine C5 three-state verdict contract:
   0 = passed (every required case in the requested lane passed)
@@ -9,14 +25,17 @@ Strict Doctrine C5 three-state verdict contract:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -194,7 +213,16 @@ def git_tree_short() -> str:
             stderr=subprocess.DEVNULL,
             timeout=10,
         ).strip()
-        return out[:12]
+        # The fixture and binary digests pin the exact inputs; mark a tree with
+        # uncommitted changes to this unit so HEAD is never mistaken for it.
+        dirty = subprocess.run(
+            ["git", "diff", "--quiet", "HEAD", "--", str(REGION_CRATE), str(REFINE_CRATE),
+             str(Path(__file__).resolve())],
+            cwd=ROOT,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        ).returncode
+        return out[:12] + ("-dirty" if dirty else "")
     except Exception:
         return "unbound"
 
@@ -493,6 +521,110 @@ EXPECTED_STEPS: dict[str, list[tuple[str, str]]] = {
 }
 
 
+REGION_CASES: list[tuple[str, list[str]]] = [
+    ("fos_7t7q_close_reserve", ["nuc02", "close-reserve"]),
+    ("fos_u2qg_carve_spend", ["nuc02", "carve-spend"]),
+    ("fos_8s40_held_guest_close", ["nuc02", "held-guest-close"]),
+    ("fos_5f7m_resurrection", ["nuc02", "resurrection"]),
+    ("fos_we21_guest_transitions", ["nuc02", "guest-transitions"]),
+    ("fos_r8g6_settle_once", ["nuc02", "settle-once"]),
+    ("fos_vn5h_two_granule_hand_worked", ["hand-worked"]),
+    ("fos_wcev_integrated_scenario", ["scenario"]),
+    ("fos_r8g6_120_order_permit_matrix", ["permit-matrix"]),
+]
+
+# Focused unit tests behind each case, as "<test file stem>::<name>". The permit
+# matrix has no test of its own; the tests named for it check the same rules
+# (first settlement wins, exit leaks are recorded) on single orders.
+UNIT_TEST_FILES = {
+    "nuc02_units": REGION_CRATE / "tests" / "nuc02_units.rs",
+    "nuc02": REGION_CRATE / "tests" / "nuc02.rs",
+    "refine": REFINE_CRATE / "tests" / "refine.rs",
+}
+UNIT_TESTS: dict[str, list[str]] = {
+    "static_no_std_no_unsafe_fallible_alloc_and_dep_edges": [
+        "nuc02::fos_7t7q_u2qg_funded_tree_carving_memory_guarantees_and_rollback",
+    ],
+    "fos_7t7q_close_reserve": [
+        "nuc02_units::fos_7t7q_close_reserve_precedes_publication_and_children_count_until_closed",
+        "nuc02::fos_7t7q_u2qg_funded_tree_carving_memory_guarantees_and_rollback",
+    ],
+    "fos_u2qg_carve_spend": [
+        "nuc02_units::fos_u2qg_terms_stay_separate_and_each_ticket_settles_once",
+        "nuc02::fos_7t7q_u2qg_funded_tree_carving_memory_guarantees_and_rollback",
+    ],
+    "fos_8s40_held_guest_close": [
+        "nuc02::fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
+        "refine::fos_8s40_close_with_held_guest_agrees_with_reference_at_both_granules",
+    ],
+    "fos_5f7m_resurrection": [
+        "nuc02_units::fos_5f7m_leaks_are_reported_and_a_closed_region_stays_closed",
+        "nuc02::fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
+    ],
+    "fos_we21_guest_transitions": [
+        "nuc02_units::fos_we21_closing_refuses_new_guests_and_keeps_each_way_out",
+        "nuc02::fos_we21_r8g6_guests_obligations_and_injected_leaks",
+        "refine::fos_we21_guest_transitions_agree_with_reference_and_forged_zeros_are_caught",
+    ],
+    "fos_r8g6_settle_once": [
+        "nuc02_units::fos_r8g6_first_settlement_wins_and_an_exit_leak_names_its_custodian",
+        "nuc02::fos_we21_r8g6_guests_obligations_and_injected_leaks",
+    ],
+    "fos_vn5h_two_granule_hand_worked": [
+        "nuc02::fos_vn5h_two_granule_hand_worked_12_unit_cost_trace",
+        "refine::nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04",
+    ],
+    "fos_wcev_integrated_scenario": [
+        "nuc02::fos_we21_r8g6_guests_obligations_and_injected_leaks",
+        "nuc02::fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
+    ],
+    "fos_r8g6_120_order_permit_matrix": [
+        "nuc02_units::fos_r8g6_first_settlement_wins_and_an_exit_leak_names_its_custodian",
+        "nuc02::fos_we21_r8g6_guests_obligations_and_injected_leaks",
+    ],
+    "refine_hand_worked_and_seeded_faults": [
+        "refine::nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04",
+    ],
+    "refine_funded_guests_grace_and_leak_oracle": [
+        "refine::nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab04",
+    ],
+    "refine_objects_v1": [
+        "refine::nuc01_nuc02_objects_v1_differential_campaign_matches_reference_and_passes_lab04",
+        "refine::fos_93u_minimizer_returns_a_one_minimal_failing_input",
+    ],
+    "live_miri_fos_nucleus_region": [
+        "nuc02::fos_7t7q_u2qg_funded_tree_carving_memory_guarantees_and_rollback",
+    ],
+    "live_miri_fos_refine": [
+        "refine::nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04",
+    ],
+}
+
+
+def unit_tests_for(case: str) -> list[str] | None:
+    if case.startswith("refine_objects_v1_"):
+        case = "refine_objects_v1"
+    return UNIT_TESTS.get(case)
+
+
+def unit_test_gaps(cases: list[str]) -> list[str]:
+    gate = (ROOT / "scripts" / "landing_gate.py").read_text(encoding="utf-8")
+    sources = {stem: path.read_text(encoding="utf-8") for stem, path in UNIT_TEST_FILES.items()}
+    gaps = []
+    for case in cases:
+        for entry in unit_tests_for(case) or []:
+            stem, name = entry.split("::")
+            if f"fn {name}(" not in sources[stem]:
+                gaps.append(f"{case}: unit test {name} not in tests/{stem}.rs")
+            elif f'"{name}"' not in gate:
+                gaps.append(f"{case}: unit test {name} not frozen in landing_gate.py")
+    return gaps
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def first_step_divergence(expected: list[tuple[str, str]], payload: object) -> str | None:
     steps = payload.get("steps") if isinstance(payload, dict) else None
     if not isinstance(steps, list):
@@ -609,7 +741,12 @@ def run_cli_case(
     args: list[str],
     timeout_s: int = 180,
     expected_seeds: int = 16384,
+    canary: str = "",
 ) -> dict:
+    env = os.environ.copy()
+    env["FOS_NUC02_CANARY"] = canary
+    started = time.monotonic()
+    judged = "steps" if name in EXPECTED_STEPS else "fields"
     try:
         proc = subprocess.run(
             [str(binary), *args],
@@ -617,11 +754,16 @@ def run_cli_case(
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         return {
             "case": name,
+            "command": [str(binary), *args],
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "judged": judged,
             "status": "did-not-run",
+            "reason": f"did not finish within {timeout_s}s",
             "returncode": None,
             "payload": None,
             "stderr": f"did not finish within {timeout_s}s",
@@ -647,13 +789,22 @@ def run_cli_case(
     stderr_out = proc.stderr.strip()
     if validation_error:
         stderr_out = f"{stderr_out}\n{validation_error}".strip()
-    return {
+    leaked = bool(canary) and (canary in proc.stdout or canary in proc.stderr)
+    event = {
         "case": name,
-        "status": "passed" if ok else "failed",
+        "command": [str(binary), *args],
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+        "judged": judged,
+        "status": "passed" if ok and not leaked else "failed",
+        "reason": "canary leaked" if leaked else ("command failed" if proc.returncode else None),
         "returncode": proc.returncode,
         "payload": payload,
         "stderr": stderr_out,
+        "first_divergence": validation_error,
     }
+    if judged == "steps":
+        event["expected_steps"] = EXPECTED_STEPS[name]
+    return event
 
 
 def miri_available() -> bool:
@@ -721,6 +872,7 @@ def main() -> int:
     parser.add_argument("--region-bin", type=Path, default=DEFAULT_REGION_BIN)
     parser.add_argument("--refine-bin", type=Path, default=DEFAULT_REFINE_BIN)
     parser.add_argument("--seeds", type=int, default=16384)
+    parser.add_argument("--scope", choices=("all", "region"), default="all")
     args = parser.parse_args()
 
     run_id = f"nuc02-{uuid.uuid4().hex[:8]}"
@@ -728,13 +880,15 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     events_path = out_dir / "events.jsonl"
 
-    missing_bins = [str(p) for p in (args.region_bin, args.refine_bin) if not p.is_file()]
+    used_bins = [args.region_bin] if args.scope == "region" else [args.region_bin, args.refine_bin]
+    missing_bins = [str(p) for p in used_bins if not p.is_file()]
     if missing_bins:
         print(
             json.dumps(
                 {
                     "status": "did-not-run",
                     "lane": args.lane,
+                    "scope": args.scope,
                     "error": f"binary not found: {', '.join(missing_bins)}",
                     "run": run_id,
                 },
@@ -753,22 +907,17 @@ def main() -> int:
         }
     )
 
-    events.extend(
-        [
-            run_cli_case(args.region_bin, "fos_7t7q_close_reserve", ["nuc02", "close-reserve"]),
-            run_cli_case(args.region_bin, "fos_u2qg_carve_spend", ["nuc02", "carve-spend"]),
-            run_cli_case(args.region_bin, "fos_8s40_held_guest_close", ["nuc02", "held-guest-close"]),
-            run_cli_case(args.region_bin, "fos_5f7m_resurrection", ["nuc02", "resurrection"]),
-            run_cli_case(args.region_bin, "fos_we21_guest_transitions", ["nuc02", "guest-transitions"]),
-            run_cli_case(args.region_bin, "fos_r8g6_settle_once", ["nuc02", "settle-once"]),
-            run_cli_case(args.region_bin, "fos_vn5h_two_granule_hand_worked", ["hand-worked"]),
-            run_cli_case(args.region_bin, "fos_wcev_integrated_scenario", ["scenario"]),
-            run_cli_case(args.region_bin, "fos_r8g6_120_order_permit_matrix", ["permit-matrix"]),
-            run_cli_case(args.refine_bin, "refine_hand_worked_and_seeded_faults", ["hand-worked"]),
+    canary = f"nuc02-canary-{uuid.uuid4().hex}"
+    events.extend(run_cli_case(args.region_bin, name, cli_args, canary=canary) for name, cli_args in REGION_CASES)
+    refine_cases: list[str] = []
+    if args.scope == "all":
+        refine_events = [
+            run_cli_case(args.refine_bin, "refine_hand_worked_and_seeded_faults", ["hand-worked"], canary=canary),
             run_cli_case(
                 args.refine_bin,
                 "refine_funded_guests_grace_and_leak_oracle",
                 ["funded-guests-grace"],
+                canary=canary,
             ),
             run_cli_case(
                 args.refine_bin,
@@ -776,6 +925,7 @@ def main() -> int:
                 ["objects-v1", str(args.seeds), "4096"],
                 timeout_s=300,
                 expected_seeds=args.seeds,
+                canary=canary,
             ),
             run_cli_case(
                 args.refine_bin,
@@ -783,9 +933,11 @@ def main() -> int:
                 ["objects-v1", "256", "16384"],
                 timeout_s=180,
                 expected_seeds=args.seeds,
+                canary=canary,
             ),
         ]
-    )
+        refine_cases = [ev["case"] for ev in refine_events]
+        events.extend(refine_events)
 
     miri_status = "did-not-run"
     if args.lane in ("miri", "full"):
@@ -801,12 +953,41 @@ def main() -> int:
         else:
             miri_status = "did-not-run"
 
+    # Reconcile the frozen case list with the terminal events.
+    frozen = [
+        "static_no_std_no_unsafe_fallible_alloc_and_dep_edges",
+        *(name for name, _ in REGION_CASES),
+        *refine_cases,
+    ]
+    if args.lane in ("miri", "full"):
+        frozen.append("live_miri_fos_nucleus_region")
+        frozen.append("live_miri_fos_refine")
+    seen = Counter(ev["case"] for ev in events)
+    gaps = [f"missing result: {case}" for case in frozen if seen[case] == 0]
+    gaps += [f"duplicate result: {case}" for case in frozen if seen[case] > 1]
+    gaps += [f"foreign result: {case}" for case in seen if case not in frozen]
+    negative_controls = sum(
+        1
+        for case in frozen
+        for _, observed in EXPECTED_STEPS.get(case, [])
+        if observed.startswith("Err(")
+    )
+    if negative_controls == 0:
+        gaps.append("no negative controls")
+    gaps += [f"unmapped case: {case}" for case in frozen if unit_tests_for(case) is None]
+    gaps += unit_test_gaps(frozen)
+    for step, ev in enumerate(events, start=1):
+        ev.update({"run": run_id, "attempt": 1, "step": step, "unit_tests": unit_tests_for(ev["case"]) or []})
+
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
     failures = [ev["case"] for ev in events if ev["status"] == "failed"]
-    missing_lanes: list[str] = [ev["case"] for ev in events if ev["status"] == "did-not-run"]
+    failures += [gap for gap in gaps if not gap.startswith("missing result")]
+    unrun = [ev["case"] for ev in events if ev["status"] == "did-not-run"]
+    unrun += [gap.removeprefix("missing result: ") for gap in gaps if gap.startswith("missing result")]
+    missing_lanes: list[str] = list(unrun)
     if args.lane == "full":
         missing_lanes.extend(["g1_nuc20_forced_finalization", "g1_nuc03_scheduler_integration"])
 
@@ -820,17 +1001,29 @@ def main() -> int:
         status = "passed"
         rc = 0
 
-    evidence_class = (
-        "Simulated+Static+Differential+MiriWeakMemory"
-        if miri_status == "passed"
-        else "Simulated+Static+Differential"
+    # Only the refine rows compare with fos-reference; region scope runs none of them.
+    differential = args.scope == "all"
+    evidence_class = "Simulated+Static" + ("+Differential" if differential else "") + (
+        "+MiriWeakMemory" if miri_status == "passed" else ""
     )
+    fixtures = [REGION_CRATE / "src" / "main.rs", REGION_CRATE / "src" / "nuc02_steps.rs"]
+    if args.scope == "all":
+        fixtures += [REFINE_CRATE / "src" / "main.rs", REFINE_CRATE / "src" / "lib.rs"]
     summary = {
+        "binary_sha256": {str(path.name): sha256_file(path) for path in used_bins},
+        "cases_expected": len(frozen),
         "cases_failed": len(failures),
-        "cases_passed": len(events) - len(failures),
+        "cases_passed": sum(1 for ev in events if ev["status"] == "passed"),
         "cases_total": len(events),
-        "differential_seeds_4k": args.seeds,
-        "differential_steps_4k": args.seeds * 64,
+        "cases_unrun": len(unrun),
+        "embedding": "Simulated",
+        "fixture_sha256": {str(path.relative_to(ROOT)): sha256_file(path) for path in fixtures},
+        "gaps": gaps,
+        "negative_controls": negative_controls,
+        "scope": args.scope,
+        "target": f"{platform.machine()}-{platform.system().lower()}",
+        "differential_seeds_4k": args.seeds if differential else 0,
+        "differential_steps_4k": args.seeds * 64 if differential else 0,
         "events_path": str(events_path),
         "evidence_class": evidence_class,
         "failures": failures,

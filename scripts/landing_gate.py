@@ -399,7 +399,10 @@ ISOLATED = {
                 "fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
                 "fos_vn5h_two_granule_hand_worked_12_unit_cost_trace",
             ],
-            "nuc02_e2e": ["nuc02_e2e_harness_passes_controls"],
+            "nuc02_e2e": [
+                "nuc02_e2e_harness_passes_controls",
+                "fos_wcev_scripted_rows_match_independent_expectations",
+            ],
             "nuc02_units": [
                 "fos_7t7q_close_reserve_precedes_publication_and_children_count_until_closed",
                 "fos_u2qg_terms_stay_separate_and_each_ticket_settles_once",

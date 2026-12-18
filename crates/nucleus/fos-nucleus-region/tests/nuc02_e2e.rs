@@ -601,3 +601,43 @@ fn nuc02_e2e_harness_passes_controls() {
         String::from_utf8_lossy(&out_gft07.stderr),
     );
 }
+
+/// `fos-wcev`: the scripted NUC.02 rows driven by this crate's CLI match the expectation
+/// tables in `scripts/test_nuc02_e2e.py`, every frozen case is accounted for, and a missing
+/// binary is reported as did-not-run, never as a pass. The fos-refine rows run from that
+/// crate's own tests.
+#[cfg(not(miri))]
+#[test]
+fn fos_wcev_scripted_rows_match_independent_expectations() {
+    let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let run = |bin: &str| {
+        std::process::Command::new("python3")
+            .args(["-IB", "scripts/test_nuc02_e2e.py", "--lane", "simulated"])
+            .args(["--scope", "region", "--region-bin", bin])
+            .current_dir(&root_dir)
+            .output()
+            .expect("run scripts/test_nuc02_e2e.py")
+    };
+    let out = run(env!("CARGO_BIN_EXE_fos-nucleus-region"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "scripts/test_nuc02_e2e.py failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    for want in [
+        "\"status\": \"passed\"",
+        "\"cases_expected\": 10",
+        "\"cases_passed\": 10",
+        "\"cases_failed\": 0",
+        "\"cases_unrun\": 0",
+        "\"gaps\": []",
+    ] {
+        assert!(stdout.contains(want), "missing {want} in:\n{stdout}");
+    }
+
+    let missing = run("crates/nucleus/fos-nucleus-region/no-such-binary");
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("\"status\": \"did-not-run\""));
+}
