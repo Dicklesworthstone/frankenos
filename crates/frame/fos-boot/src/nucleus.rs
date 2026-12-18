@@ -33,6 +33,10 @@ use fos_nucleus_object::{
     CreateOptions, HandleValue, ObjectError, ObjectKind, RegionId, RegionPhase, Rights, TableId,
     TransferSpec,
 };
+use fos_nucleus_region::atlas::{
+    AtlasError, AtlasLogRecord, AtlasRecordKind, AtlasReplica, CallerScope,
+    SUPPORTED_SCHEMA_VERSION, StatementKind,
+};
 use fos_nucleus_region::block_ring::{
     self, BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus,
     GptPartitionSpec, IoPriority, SQE_FLAG_FUA, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
@@ -53,6 +57,10 @@ use fos_nucleus_region::labels::{
     CAT_PUBLIC, CAT_SECRET_CRED, Clearance, InfoLabel, Integrity, LabelPolicyEngine, SinkPolicy,
     TAINT_NET_RAW, TAINT_NONE,
 };
+use fos_nucleus_region::mcp_gateway::{
+    CAP_ADMIN_SHUTDOWN, CAP_ATLAS_QUERY, CAP_MAIL_SEND, CAP_SESSION_READ, McpCallRequest,
+    McpGateway, McpResponse, NativeErrorCode, ProtocolErrorCode, ToolDef, ToolTier,
+};
 use fos_nucleus_region::net_proto::{
     ArpPacket, DnsARecord, ETHERTYPE_ARP, EthHeader, L2LinkConfig, NeighborTable, NetError,
     TcpAcceptedState, decode_arp, decode_eth, dns_l2_resolve_a, encode_arp, encode_eth,
@@ -63,6 +71,7 @@ use fos_nucleus_region::seccomp_landlock::{
     SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA, SECCOMP_RET_ERRNO,
     SECCOMP_RET_LOG, SeccompData, SockFilter, VerifiedBpfProgram, compose_seccomp_actions,
 };
+use fos_nucleus_region::sessiond::{JournalEventKind, SessionError, SessionRuntime};
 use fos_nucleus_region::warden::{
     DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity, EffectProposal,
     ExecutionProvenance, IndependentReceiver, MediationPosture, ResolvedTarget, RetryResolution,
@@ -2439,6 +2448,8 @@ pub const WITNESS_KIND_NET_SERVE: u16 = 9;
 pub const WITNESS_KIND_LABEL_RAISE: u16 = 10;
 pub const WITNESS_KIND_SANDBOX_LOAD: u16 = 11;
 pub const WITNESS_KIND_NET_DNS: u16 = 12;
+pub const WITNESS_KIND_MCP_CALL: u16 = 13;
+pub const WITNESS_KIND_ATLAS_QUERY: u16 = 14;
 pub const WITNESS_DECISION_ALLOW: u8 = 1;
 pub const WITNESS_DECISION_DENY: u8 = 2;
 
@@ -3774,6 +3785,8 @@ fn witness_kind_name(kind: u16) -> &'static [u8] {
         WITNESS_KIND_LABEL_RAISE => b"label_raise",
         WITNESS_KIND_SANDBOX_LOAD => b"sandbox_load",
         WITNESS_KIND_NET_DNS => b"net_dns",
+        WITNESS_KIND_MCP_CALL => b"mcp_call",
+        WITNESS_KIND_ATLAS_QUERY => b"atlas_query",
         _ => b"unknown",
     }
 }
@@ -8097,15 +8110,30 @@ const LINUX_O_APPEND: u64 = 0x400;
 const LINUX_O_NONBLOCK: u64 = 0x800;
 const LINUX_O_DIRECTORY: u64 = 0x10000;
 const LINUX_O_CLOEXEC: u64 = 0x80000;
+const LINUX_AF_UNIX: u16 = 1;
 const LINUX_AF_INET: u16 = 2;
 const LINUX_SOCK_STREAM: u64 = 1;
 const LINUX_SOCK_DGRAM: u64 = 2;
 const LINUX_MAX_FDS: usize = 16;
-const LINUX_MAX_PIPES: usize = 4;
+const LINUX_MAX_PIPES: usize = 8;
+const LINUX_MAX_EPOLLS: usize = 2;
+const LINUX_EPOLL_MAX_ENTRIES: usize = 8;
 const LINUX_PIPE_CAP: usize = 2048;
 const LINUX_SERVER_TX_MAX: usize = 16_384;
 const LINUX_SERVER_RX_MAX: usize = 2048;
 const LINUX_UDP_MAX: usize = 1400;
+
+const LINUX_POLLIN: u32 = 0x0001;
+const LINUX_POLLOUT: u32 = 0x0004;
+const LINUX_POLLERR: u32 = 0x0008;
+const LINUX_POLLHUP: u32 = 0x0010;
+const LINUX_POLLNVAL: u32 = 0x0020;
+const LINUX_EPOLL_CTL_ADD: u64 = 1;
+const LINUX_EPOLL_CTL_DEL: u64 = 2;
+const LINUX_EPOLL_CTL_MOD: u64 = 3;
+const LINUX_EFD_SEMAPHORE: u64 = 1;
+const LINUX_CLOCK_REALTIME: u64 = 0;
+const LINUX_CLOCK_MONOTONIC: u64 = 1;
 
 const WARDEN_BROKER_NET_ANY: u64 = 1;
 const WARDEN_BROKER_FS: u64 = 2;
@@ -8162,6 +8190,7 @@ enum LinuxSyscall {
     Stat,
     Fstat,
     Lstat,
+    Poll,
     Lseek,
     Mmap,
     Munmap,
@@ -8188,6 +8217,7 @@ enum LinuxSyscall {
     Listen,
     Getsockname,
     Getpeername,
+    Socketpair,
     Setsockopt,
     Getsockopt,
     Exit,
@@ -8213,13 +8243,23 @@ enum LinuxSyscall {
     SetTidAddress,
     ClockGettime,
     ExitGroup,
+    EpollWait,
+    EpollCtl,
     Openat,
     Mkdirat,
     Newfstatat,
     Unlinkat,
     Renameat,
     Faccessat,
+    Ppoll,
+    EpollPwait,
+    TimerfdCreate,
+    Eventfd,
+    TimerfdSettime,
+    TimerfdGettime,
     Accept4,
+    Eventfd2,
+    EpollCreate1,
     Dup3,
     Pipe2,
     Renameat2,
@@ -8238,6 +8278,7 @@ const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
         (TargetIsa::X86_64, 4) => Some(LinuxSyscall::Stat),
         (TargetIsa::X86_64, 5) | (TargetIsa::Aarch64, 80) => Some(LinuxSyscall::Fstat),
         (TargetIsa::X86_64, 6) => Some(LinuxSyscall::Lstat),
+        (TargetIsa::X86_64, 7) => Some(LinuxSyscall::Poll),
         (TargetIsa::X86_64, 8) | (TargetIsa::Aarch64, 62) => Some(LinuxSyscall::Lseek),
         (TargetIsa::X86_64, 9) | (TargetIsa::Aarch64, 222) => Some(LinuxSyscall::Mmap),
         (TargetIsa::X86_64, 11) | (TargetIsa::Aarch64, 215) => Some(LinuxSyscall::Munmap),
@@ -8264,6 +8305,7 @@ const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
         (TargetIsa::X86_64, 50) | (TargetIsa::Aarch64, 201) => Some(LinuxSyscall::Listen),
         (TargetIsa::X86_64, 51) | (TargetIsa::Aarch64, 204) => Some(LinuxSyscall::Getsockname),
         (TargetIsa::X86_64, 52) | (TargetIsa::Aarch64, 205) => Some(LinuxSyscall::Getpeername),
+        (TargetIsa::X86_64, 53) | (TargetIsa::Aarch64, 199) => Some(LinuxSyscall::Socketpair),
         (TargetIsa::X86_64, 54) | (TargetIsa::Aarch64, 208) => Some(LinuxSyscall::Setsockopt),
         (TargetIsa::X86_64, 55) | (TargetIsa::Aarch64, 209) => Some(LinuxSyscall::Getsockopt),
         (TargetIsa::X86_64, 60) | (TargetIsa::Aarch64, 93) => Some(LinuxSyscall::Exit),
@@ -8289,13 +8331,23 @@ const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
         (TargetIsa::X86_64, 218) | (TargetIsa::Aarch64, 96) => Some(LinuxSyscall::SetTidAddress),
         (TargetIsa::X86_64, 228) | (TargetIsa::Aarch64, 113) => Some(LinuxSyscall::ClockGettime),
         (TargetIsa::X86_64, 231) | (TargetIsa::Aarch64, 94) => Some(LinuxSyscall::ExitGroup),
+        (TargetIsa::X86_64, 232) => Some(LinuxSyscall::EpollWait),
+        (TargetIsa::X86_64, 233) | (TargetIsa::Aarch64, 21) => Some(LinuxSyscall::EpollCtl),
         (TargetIsa::X86_64, 257) | (TargetIsa::Aarch64, 56) => Some(LinuxSyscall::Openat),
         (TargetIsa::X86_64, 258) | (TargetIsa::Aarch64, 34) => Some(LinuxSyscall::Mkdirat),
         (TargetIsa::X86_64, 262) | (TargetIsa::Aarch64, 79) => Some(LinuxSyscall::Newfstatat),
         (TargetIsa::X86_64, 263) | (TargetIsa::Aarch64, 35) => Some(LinuxSyscall::Unlinkat),
         (TargetIsa::X86_64, 264) | (TargetIsa::Aarch64, 38) => Some(LinuxSyscall::Renameat),
         (TargetIsa::X86_64, 269) | (TargetIsa::Aarch64, 48) => Some(LinuxSyscall::Faccessat),
+        (TargetIsa::X86_64, 271) | (TargetIsa::Aarch64, 73) => Some(LinuxSyscall::Ppoll),
+        (TargetIsa::X86_64, 281) | (TargetIsa::Aarch64, 22) => Some(LinuxSyscall::EpollPwait),
+        (TargetIsa::X86_64, 283) | (TargetIsa::Aarch64, 85) => Some(LinuxSyscall::TimerfdCreate),
+        (TargetIsa::X86_64, 284) => Some(LinuxSyscall::Eventfd),
+        (TargetIsa::X86_64, 286) | (TargetIsa::Aarch64, 86) => Some(LinuxSyscall::TimerfdSettime),
+        (TargetIsa::X86_64, 287) | (TargetIsa::Aarch64, 87) => Some(LinuxSyscall::TimerfdGettime),
         (TargetIsa::X86_64, 288) | (TargetIsa::Aarch64, 242) => Some(LinuxSyscall::Accept4),
+        (TargetIsa::X86_64, 290) | (TargetIsa::Aarch64, 19) => Some(LinuxSyscall::Eventfd2),
+        (TargetIsa::X86_64, 291) | (TargetIsa::Aarch64, 20) => Some(LinuxSyscall::EpollCreate1),
         (TargetIsa::X86_64, 292) | (TargetIsa::Aarch64, 24) => Some(LinuxSyscall::Dup3),
         (TargetIsa::X86_64, 293) | (TargetIsa::Aarch64, 59) => Some(LinuxSyscall::Pipe2),
         (TargetIsa::X86_64, 316) | (TargetIsa::Aarch64, 276) => Some(LinuxSyscall::Renameat2),
@@ -9101,6 +9153,443 @@ impl KernelSandbox {
     }
 }
 
+struct KernelAgentPlane {
+    gateway: McpGateway,
+    sessions: SessionRuntime,
+    active_session_id: u64,
+    active_principal_id: u64,
+    active_exec_zone_id: u64,
+    active_handle_id: u64,
+    secret_prompt_id: u64,
+    tick: u64,
+}
+
+impl KernelAgentPlane {
+    #[inline(never)]
+    fn init(pid: u64, budget: &mut AllocBudget) -> Result<Self, &'static str> {
+        const MEM: &str = "reason=loaded_memory";
+        let mut sessions = SessionRuntime::new();
+        let rec = sessions
+            .register_session(
+                pid.max(1),
+                0x464F_535F_4147_454E,
+                0x4D4F_4445_4C5F_5631,
+                0x4D4F_4445_4C5F_5631,
+                10,
+                budget,
+            )
+            .map_err(|_| MEM)?;
+        let handle_id = sessions
+            .mint_zone_handle(rec.session_id, budget)
+            .map_err(|_| MEM)?;
+        let secret_prompt_id = sessions
+            .store_labelled_prompt(2, b"CLASSIFIED_SYSTEM_PROMPT_TOKEN", budget)
+            .map_err(|_| MEM)?;
+        sessions
+            .append_journal_event(
+                rec.session_id,
+                1,
+                JournalEventKind::Start,
+                0,
+                None,
+                false,
+                budget,
+            )
+            .map_err(|_| MEM)?;
+        sessions
+            .append_journal_event(
+                rec.session_id,
+                2,
+                JournalEventKind::PromptRef,
+                0,
+                Some(secret_prompt_id),
+                false,
+                budget,
+            )
+            .map_err(|_| MEM)?;
+
+        let mut gateway = McpGateway::new();
+        let defs = [
+            ToolDef {
+                tool_id: 101,
+                method_id: 101,
+                category_tag: 1,
+                required_cap: CAP_ATLAS_QUERY,
+                tier: ToolTier::Core,
+                requires_non_zero_arg: true,
+            },
+            ToolDef {
+                tool_id: 102,
+                method_id: 102,
+                category_tag: 2,
+                required_cap: CAP_SESSION_READ,
+                tier: ToolTier::Core,
+                requires_non_zero_arg: false,
+            },
+            ToolDef {
+                tool_id: 201,
+                method_id: 201,
+                category_tag: 1,
+                required_cap: CAP_MAIL_SEND,
+                tier: ToolTier::Extended,
+                requires_non_zero_arg: true,
+            },
+            ToolDef {
+                tool_id: 301,
+                method_id: 101,
+                category_tag: 1,
+                required_cap: CAP_ATLAS_QUERY,
+                tier: ToolTier::CompatAlias {
+                    target_method_id: 101,
+                },
+                requires_non_zero_arg: true,
+            },
+            ToolDef {
+                tool_id: 401,
+                method_id: 401,
+                category_tag: 9,
+                required_cap: CAP_ADMIN_SHUTDOWN,
+                tier: ToolTier::Core,
+                requires_non_zero_arg: false,
+            },
+        ];
+        for def in defs {
+            gateway.register_tool(def, budget).map_err(|_| MEM)?;
+        }
+        let default_caps = CAP_ATLAS_QUERY | CAP_SESSION_READ | CAP_MAIL_SEND;
+        gateway
+            .open_session(rec.session_id, rec.principal_id, default_caps, budget)
+            .map_err(|_| MEM)?;
+        Ok(Self {
+            gateway,
+            sessions,
+            active_session_id: rec.session_id,
+            active_principal_id: rec.principal_id,
+            active_exec_zone_id: rec.exec_zone_id,
+            active_handle_id: handle_id,
+            secret_prompt_id,
+            tick: 2,
+        })
+    }
+
+    #[inline(never)]
+    fn format_mcp(&self, budget: &mut AllocBudget) -> Result<Vec<u8>, i64> {
+        let Some(mut tmp) = alloc_zeroed_buf(384, budget) else {
+            return Err(-LINUX_ENOMEM);
+        };
+        let inv_ok = self.gateway.verify_invariants().is_ok();
+        let core_tools = self
+            .gateway
+            .discover_core_tools(self.active_session_id, budget)
+            .ok();
+        let mut bs = BoundedSlice::new(&mut tmp);
+        bs.push_bytes(b"session_id=");
+        bs.push_u64(self.active_session_id);
+        bs.push_bytes(b"\nprincipal_id=");
+        bs.push_u64(self.active_principal_id);
+        bs.push_bytes(b"\ninvocations=");
+        bs.push_u64(self.gateway.invocations_logged());
+        bs.push_bytes(b"\ncore_tools=");
+        if let Some(ref tools) = core_tools {
+            for (i, &tid) in tools.as_slice().iter().enumerate() {
+                if i > 0 {
+                    bs.push_bytes(b",");
+                }
+                bs.push_u64(u64::from(tid));
+            }
+        }
+        bs.push_bytes(if inv_ok {
+            b"\ninvariants=ok\n"
+        } else {
+            b"\ninvariants=fail\n"
+        });
+        let used = bs.as_slice().len();
+        tmp.truncate(used);
+        Ok(tmp)
+    }
+
+    #[inline(never)]
+    fn format_session(&self, budget: &mut AllocBudget) -> Result<Vec<u8>, i64> {
+        let Some(mut tmp) = alloc_zeroed_buf(512, budget) else {
+            return Err(-LINUX_ENOMEM);
+        };
+        let inv_ok = self.sessions.verify_invariants().is_ok();
+        let rec = self.sessions.session(self.active_session_id);
+        let explain0 = self
+            .sessions
+            .explain_session(self.active_session_id, 0, budget)
+            .ok();
+        let mut bs = BoundedSlice::new(&mut tmp);
+        bs.push_bytes(b"session_id=");
+        bs.push_u64(self.active_session_id);
+        bs.push_bytes(b"\nprincipal_id=");
+        bs.push_u64(self.active_principal_id);
+        bs.push_bytes(b"\nexec_zone_id=");
+        bs.push_u64(self.active_exec_zone_id);
+        bs.push_bytes(b"\nhandle_id=");
+        bs.push_u64(self.active_handle_id);
+        if let Some(r) = rec {
+            bs.push_bytes(b"\nbudget_total=");
+            bs.push_u64(r.total_budget_units);
+            bs.push_bytes(b"\nlast_seq=");
+            bs.push_u64(r.last_seq);
+            bs.push_bytes(b"\ncausal_hash=");
+            push_hex8(&mut bs, &r.last_causal_hash.to_be_bytes());
+        }
+        if let Some(ex) = explain0 {
+            bs.push_bytes(b"\nevents=");
+            bs.push_u64(ex.total_events as u64);
+            bs.push_bytes(b"\nwithheld_at_0=");
+            bs.push_u64(ex.withheld_prompt_count as u64);
+            bs.push_bytes(b"\nlast_denial=");
+            bs.push_u64(u64::from(ex.last_denial_reason.unwrap_or(0)));
+        }
+        bs.push_bytes(if inv_ok {
+            b"\ninvariants=ok\n"
+        } else {
+            b"\ninvariants=fail\n"
+        });
+        let used = bs.as_slice().len();
+        tmp.truncate(used);
+        Ok(tmp)
+    }
+}
+
+fn parse_witness_kind_code(name: &[u8]) -> u16 {
+    match name {
+        b"ext4_fsync" => WITNESS_KIND_EXT4_FSYNC,
+        b"ext4_mkdir" => WITNESS_KIND_EXT4_MKDIR,
+        b"ext4_unlink" => WITNESS_KIND_EXT4_UNLINK,
+        b"ext4_rename" => WITNESS_KIND_EXT4_RENAME,
+        b"net_connect" => WITNESS_KIND_NET_CONNECT,
+        b"slot_commit" => WITNESS_KIND_SLOT_COMMIT,
+        b"policy_deny" => WITNESS_KIND_POLICY_DENY,
+        b"net_udp" => WITNESS_KIND_NET_UDP,
+        b"net_serve" => WITNESS_KIND_NET_SERVE,
+        b"label_raise" => WITNESS_KIND_LABEL_RAISE,
+        b"sandbox_load" => WITNESS_KIND_SANDBOX_LOAD,
+        b"net_dns" => WITNESS_KIND_NET_DNS,
+        b"mcp_call" => WITNESS_KIND_MCP_CALL,
+        b"atlas_query" => WITNESS_KIND_ATLAS_QUERY,
+        _ => 0,
+    }
+}
+
+fn parse_hex_u32_prefix(hex: &[u8]) -> u32 {
+    let mut out = 0u32;
+    let take = hex.len().min(8);
+    for &b in &hex[..take] {
+        let digit = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a' + 10),
+            b'A'..=b'F' => u32::from(b - b'A' + 10),
+            _ => break,
+        };
+        out = (out << 4) | digit;
+    }
+    out
+}
+
+/// Rebuild a fresh `AtlasReplica` (`STA.03 G1`, `FOS-INV-14`, `FOS-INV-15`, `FOS-INV-32`)
+/// strictly from the durable on-disk SHA-256 hash-chained `FOSWIT01` Witness log!
+/// Also independently replays into a second clean `AtlasReplica` (plus a mid-batch crash
+/// cut check when >= 2 records exist) to verify deterministic canonical-digest equality.
+#[inline(never)]
+fn atlas_rebuild_from_witness<I: LoadedIo>(
+    services: Option<&mut I>,
+    budget: &mut AllocBudget,
+) -> Result<(AtlasReplica, bool, u32), i64> {
+    let Some(svc) = services else {
+        return Err(-LINUX_ENOENT);
+    };
+    let Some(mut raw) = alloc_zeroed_buf(3072, budget) else {
+        return Err(-LINUX_ENOMEM);
+    };
+    let (summary, n) = match svc.witness_read(&mut raw) {
+        Ok(pair) => pair,
+        Err("no_dev") => return Err(-LINUX_ENOENT),
+        Err(_) => return Err(-LINUX_EIO),
+    };
+    let mut records: Vec<AtlasLogRecord> = Vec::new();
+    let text = &raw[..n.min(raw.len())];
+    for line in text.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut seq = 0u64;
+        let mut kind_code = 0u16;
+        let mut is_deny = false;
+        let mut is_secret_target = false;
+        let mut hash_val = 0u64;
+        for tok in line.split(|&b| b == b' ') {
+            if let Some(v) = tok.strip_prefix(b"seq=") {
+                seq = parse_u64_ascii(v).unwrap_or(0);
+            } else if let Some(v) = tok.strip_prefix(b"kind=") {
+                kind_code = parse_witness_kind_code(v);
+            } else if let Some(v) = tok.strip_prefix(b"dec=") {
+                is_deny = v == b"DENY";
+            } else if let Some(v) = tok.strip_prefix(b"target=") {
+                is_secret_target = v.starts_with(b"conf=secret");
+            } else if let Some(v) = tok.strip_prefix(b"hash=") {
+                hash_val = u64::from(parse_hex_u32_prefix(v));
+            }
+        }
+        if seq == 0 {
+            continue;
+        }
+        let restricted = is_deny || kind_code == WITNESS_KIND_POLICY_DENY || is_secret_target;
+        let zone_id = if restricted { 2 } else { 1 };
+        let label_level = if restricted {
+            2
+        } else if kind_code == WITNESS_KIND_LABEL_RAISE {
+            1
+        } else {
+            0
+        };
+        budget.charge().map_err(|_| -LINUX_ENOMEM)?;
+        records.try_reserve(1).map_err(|_| -LINUX_ENOMEM)?;
+        records.push(AtlasLogRecord {
+            seq,
+            schema_ver: SUPPORTED_SCHEMA_VERSION,
+            kind: AtlasRecordKind::RowUpsert,
+            optional_hint: false,
+            row_id: seq,
+            zone_id,
+            principal_id: 100,
+            label_level,
+            join_key: u64::from(kind_code),
+            value: hash_val,
+            poison_predicate: false,
+        });
+    }
+    let mut atlas_a = AtlasReplica::new();
+    atlas_a
+        .apply_batch_with_cut(&records, None, budget)
+        .map_err(|_| -LINUX_EIO)?;
+    let mut atlas_b = AtlasReplica::new();
+    atlas_b
+        .apply_batch_with_cut(&records, None, budget)
+        .map_err(|_| -LINUX_EIO)?;
+    let mut replay_match = atlas_a.verify_invariants().is_ok()
+        && atlas_b.verify_invariants().is_ok()
+        && atlas_a.canonical_digest() == atlas_b.canonical_digest();
+    if records.len() >= 2 {
+        let mut atlas_cut = AtlasReplica::new();
+        let cut_ok = atlas_cut.apply_batch_with_cut(&records, Some(records.len() - 1), budget)
+            == Err(AtlasError::BatchAborted)
+            && atlas_cut.applied_seq() == 0;
+        replay_match = replay_match && cut_ok;
+    }
+    Ok((atlas_a, replay_match, summary.count))
+}
+
+#[inline(never)]
+fn format_atlas_proc<I: LoadedIo>(
+    services: Option<&mut I>,
+    budget: &mut AllocBudget,
+) -> Result<Vec<u8>, i64> {
+    let (atlas, replay_match, _wit_count) = atlas_rebuild_from_witness(services, budget)?;
+    let q_z1_pub = atlas
+        .execute_scoped_query(
+            StatementKind::Select,
+            CallerScope {
+                allowed_zone: 1,
+                max_label: 0,
+                budget_rows: 64,
+            },
+            None,
+            None,
+            budget,
+        )
+        .map_err(|_| -LINUX_EIO)?;
+    let q_z1_all = atlas
+        .execute_scoped_query(
+            StatementKind::Select,
+            CallerScope {
+                allowed_zone: 1,
+                max_label: 2,
+                budget_rows: 64,
+            },
+            None,
+            None,
+            budget,
+        )
+        .map_err(|_| -LINUX_EIO)?;
+    let q_z2_sec = atlas
+        .execute_scoped_query(
+            StatementKind::Select,
+            CallerScope {
+                allowed_zone: 2,
+                max_label: 2,
+                budget_rows: 64,
+            },
+            None,
+            None,
+            budget,
+        )
+        .map_err(|_| -LINUX_EIO)?;
+    let mut_refused = atlas.execute_scoped_query(
+        StatementKind::Insert,
+        CallerScope {
+            allowed_zone: 1,
+            max_label: 2,
+            budget_rows: 64,
+        },
+        None,
+        None,
+        budget,
+    ) == Err(AtlasError::NonSelectStatementRefused);
+    let inv_ok = atlas.verify_invariants().is_ok();
+    let Some(mut tmp) = alloc_zeroed_buf(512, budget) else {
+        return Err(-LINUX_ENOMEM);
+    };
+    let mut bs = BoundedSlice::new(&mut tmp);
+    bs.push_bytes(b"applied_seq=");
+    bs.push_u64(atlas.applied_seq());
+    bs.push_bytes(b"\nchain_hash=");
+    push_hex8(&mut bs, &atlas.chain_hash().to_be_bytes());
+    bs.push_bytes(b"\ncanonical_digest=");
+    push_hex8(&mut bs, &atlas.canonical_digest().to_be_bytes());
+    bs.push_bytes(b"\nreplay_match=");
+    bs.push_u64(u64::from(replay_match));
+    bs.push_bytes(b"\nzone1_pub=");
+    bs.push_u64(q_z1_pub.visible_count as u64);
+    bs.push_bytes(b"\nzone1_all=");
+    bs.push_u64(q_z1_all.visible_count as u64);
+    bs.push_bytes(b"\nzone2_sec=");
+    bs.push_u64(q_z2_sec.visible_count as u64);
+    bs.push_bytes(b"\nmutation_refused=");
+    bs.push_u64(u64::from(mut_refused));
+    bs.push_bytes(if inv_ok {
+        b"\ninvariants=ok\n"
+    } else {
+        b"\ninvariants=fail\n"
+    });
+    let used = bs.as_slice().len();
+    tmp.truncate(used);
+    Ok(tmp)
+}
+
+#[derive(Clone, Copy)]
+struct LinuxEpollEntry {
+    fd: u16,
+    events: u32,
+    data: u64,
+}
+
+#[derive(Clone, Copy)]
+struct LinuxEpollTable {
+    entries: [Option<LinuxEpollEntry>; LINUX_EPOLL_MAX_ENTRIES],
+}
+
+impl LinuxEpollTable {
+    const fn new() -> Self {
+        Self {
+            entries: [None; LINUX_EPOLL_MAX_ENTRIES],
+        }
+    }
+}
+
 struct LinuxPipe {
     buf: Vec<u8>,
     pos: usize,
@@ -9136,6 +9625,28 @@ enum LinuxFd {
     },
     PipeRead(usize),
     PipeWrite(usize),
+    UnixSocket {
+        rx_pipe: usize,
+        tx_pipe: usize,
+        shutdown_wr: bool,
+    },
+    EventFd {
+        counter: u64,
+        semaphore: bool,
+        nonblock: bool,
+    },
+    TimerFd {
+        armed: bool,
+        interval_ticks: u64,
+        next_expiry_tick: u64,
+        expirations: u64,
+        nonblock: bool,
+    },
+    Epoll(usize),
+    McpDevice {
+        reply_buf: Vec<u8>,
+        reply_pos: usize,
+    },
     LandlockRuleset(usize),
     TcpSocket {
         remote_port: u16,
@@ -9184,8 +9695,10 @@ struct LinuxProcState {
     ext4_ready: Option<bool>,
     warden: KernelWarden,
     sandbox: KernelSandbox,
+    agent: KernelAgentPlane,
     fds: [Option<LinuxFd>; LINUX_MAX_FDS],
     pipes: [Option<LinuxPipe>; LINUX_MAX_PIPES],
+    epolls: [Option<LinuxEpollTable>; LINUX_MAX_EPOLLS],
 }
 
 impl LinuxProcState {
@@ -9235,6 +9748,27 @@ impl LinuxProcState {
                     }
                 }
             }
+            LinuxFd::UnixSocket {
+                rx_pipe, tx_pipe, ..
+            } => {
+                if let Some(pipe) = self.pipes.get_mut(rx_pipe).and_then(Option::as_mut) {
+                    pipe.readers = pipe.readers.saturating_sub(1);
+                    if pipe.readers == 0 && pipe.writers == 0 {
+                        self.pipes[rx_pipe] = None;
+                    }
+                }
+                if let Some(pipe) = self.pipes.get_mut(tx_pipe).and_then(Option::as_mut) {
+                    pipe.writers = pipe.writers.saturating_sub(1);
+                    if pipe.readers == 0 && pipe.writers == 0 {
+                        self.pipes[tx_pipe] = None;
+                    }
+                }
+            }
+            LinuxFd::Epoll(slot) => {
+                if let Some(ep) = self.epolls.get_mut(slot) {
+                    *ep = None;
+                }
+            }
             LinuxFd::LandlockRuleset(slot) => {
                 if let Some(b) = self.sandbox.landlock_builders.get_mut(slot) {
                     *b = None;
@@ -9258,6 +9792,7 @@ fn alloc_linux_proc_state(
     budget: &mut AllocBudget,
 ) -> Result<Vec<LinuxProcState>, &'static str> {
     let warden = KernelWarden::init(os_release, pid, budget)?;
+    let agent = KernelAgentPlane::init(pid, budget)?;
     budget.charge().map_err(|_| "reason=loaded_memory")?;
     let mut slot = Vec::new();
     slot.try_reserve_exact(1)
@@ -9280,7 +9815,8 @@ fn alloc_linux_proc_state(
         None,
         None,
     ];
-    let pipes: [Option<LinuxPipe>; LINUX_MAX_PIPES] = [None, None, None, None];
+    let pipes: [Option<LinuxPipe>; LINUX_MAX_PIPES] = [None, None, None, None, None, None, None, None];
+    let epolls: [Option<LinuxEpollTable>; LINUX_MAX_EPOLLS] = [None, None];
     slot.push(LinuxProcState {
         pid,
         brk_base,
@@ -9298,8 +9834,10 @@ fn alloc_linux_proc_state(
         ext4_ready: None,
         warden,
         sandbox: KernelSandbox::new(),
+        agent,
         fds,
         pipes,
+        epolls,
     });
     Ok(slot)
 }
@@ -9620,6 +10158,7 @@ fn linux_virtual_dir(
                 (b".", 3, EXT4_FT_DIR),
                 (b"..", 1, EXT4_FT_DIR),
                 (b"null", 4, 3),
+                (b"mcp", 16, LINUX_DT_CHR),
             ],
         ),
         "etc" => (
@@ -9647,6 +10186,9 @@ fn linux_virtual_dir(
                 (b"witness", 10, EXT4_FT_REG_FILE),
                 (b"warden", 11, EXT4_FT_REG_FILE),
                 (b"labels", 12, EXT4_FT_REG_FILE),
+                (b"atlas", 13, EXT4_FT_REG_FILE),
+                (b"mcp", 14, EXT4_FT_REG_FILE),
+                (b"session", 15, EXT4_FT_REG_FILE),
             ],
         ),
         _ => return Ok(None),
@@ -9775,9 +10317,24 @@ fn linux_stat_of_fd(proc: &LinuxProcState, fd: u64) -> Result<Ext4Stat, i64> {
             size: 0,
             blocks_512: 0,
         },
+        LinuxFd::EventFd { .. } | LinuxFd::TimerFd { .. } | LinuxFd::Epoll(_) => Ext4Stat {
+            ino: 310,
+            mode: 0x8180,
+            nlink: 1,
+            size: 0,
+            blocks_512: 0,
+        },
+        LinuxFd::McpDevice { reply_buf, .. } => Ext4Stat {
+            ino: 16,
+            mode: 0x21B6,
+            nlink: 1,
+            size: reply_buf.len() as u32,
+            blocks_512: 0,
+        },
         LinuxFd::TcpSocket { .. }
         | LinuxFd::TcpServerConn { .. }
-        | LinuxFd::UdpSocket { .. } => Ext4Stat {
+        | LinuxFd::UdpSocket { .. }
+        | LinuxFd::UnixSocket { .. } => Ext4Stat {
             ino: 200,
             mode: 0xC180,
             nlink: 1,
@@ -9814,6 +10371,15 @@ fn linux_resolve_stat<I: LoadedIo>(
     if norm == "dev/null" {
         return Ok(Ext4Stat {
             ino: 4,
+            mode: 0x21B6,
+            nlink: 1,
+            size: 0,
+            blocks_512: 0,
+        });
+    }
+    if norm == "dev/mcp" {
+        return Ok(Ext4Stat {
+            ino: 16,
             mode: 0x21B6,
             nlink: 1,
             size: 0,
@@ -9876,6 +10442,36 @@ fn linux_resolve_stat<I: LoadedIo>(
         let tmp = proc.warden.format_labels(&proc.sandbox, budget)?;
         return Ok(Ext4Stat {
             ino: 12,
+            mode: 0x8124,
+            nlink: 1,
+            size: tmp.len() as u32,
+            blocks_512: tmp.len().div_ceil(SECTOR) as u32,
+        });
+    }
+    if norm == "proc/self/atlas" {
+        let tmp = format_atlas_proc(services, budget)?;
+        return Ok(Ext4Stat {
+            ino: 13,
+            mode: 0x8124,
+            nlink: 1,
+            size: tmp.len() as u32,
+            blocks_512: tmp.len().div_ceil(SECTOR) as u32,
+        });
+    }
+    if norm == "proc/self/mcp" {
+        let tmp = proc.agent.format_mcp(budget)?;
+        return Ok(Ext4Stat {
+            ino: 14,
+            mode: 0x8124,
+            nlink: 1,
+            size: tmp.len() as u32,
+            blocks_512: tmp.len().div_ceil(SECTOR) as u32,
+        });
+    }
+    if norm == "proc/self/session" {
+        let tmp = proc.agent.format_session(budget)?;
+        return Ok(Ext4Stat {
+            ino: 15,
             mode: 0x8124,
             nlink: 1,
             size: tmp.len() as u32,
@@ -9976,6 +10572,17 @@ fn linux_openat<I: LoadedIo>(
         }
         return Ok(proc.alloc_fd(LinuxFd::DevNull).map_or_else(|e| e, |f| f as i64));
     }
+    if norm == "dev/mcp" {
+        if want_dir {
+            return Ok(-LINUX_ENOTDIR);
+        }
+        return Ok(proc
+            .alloc_fd(LinuxFd::McpDevice {
+                reply_buf: Vec::new(),
+                reply_pos: 0,
+            })
+            .map_or_else(|e| e, |f| f as i64));
+    }
     if norm == "etc/os-release" {
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
@@ -10055,6 +10662,51 @@ fn linux_openat<I: LoadedIo>(
             return Ok(-LINUX_EROFS);
         }
         let tmp = match proc.warden.format_labels(&proc.sandbox, budget) {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
+        return Ok(proc
+            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
+            .map_or_else(|e| e, |f| f as i64));
+    }
+    if norm == "proc/self/atlas" {
+        if want_dir {
+            return Ok(-LINUX_ENOTDIR);
+        }
+        if writable || creat || trunc {
+            return Ok(-LINUX_EROFS);
+        }
+        let tmp = match format_atlas_proc(services, budget) {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
+        return Ok(proc
+            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
+            .map_or_else(|e| e, |f| f as i64));
+    }
+    if norm == "proc/self/mcp" {
+        if want_dir {
+            return Ok(-LINUX_ENOTDIR);
+        }
+        if writable || creat || trunc {
+            return Ok(-LINUX_EROFS);
+        }
+        let tmp = match proc.agent.format_mcp(budget) {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
+        return Ok(proc
+            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
+            .map_or_else(|e| e, |f| f as i64));
+    }
+    if norm == "proc/self/session" {
+        if want_dir {
+            return Ok(-LINUX_ENOTDIR);
+        }
+        if writable || creat || trunc {
+            return Ok(-LINUX_EROFS);
+        }
+        let tmp = match proc.agent.format_session(budget) {
             Ok(v) => v,
             Err(e) => return Ok(e),
         };
@@ -10210,6 +10862,419 @@ fn linux_openat<I: LoadedIo>(
 }
 
 #[inline(never)]
+fn linux_mcp_execute<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    raw_cmd: &[u8],
+    budget: &mut AllocBudget,
+) -> Result<Vec<u8>, i64> {
+    let mut cmd = raw_cmd;
+    while cmd.last().is_some_and(|&b| b == b'\n' || b == b'\r' || b == b' ') {
+        cmd = &cmd[..cmd.len() - 1];
+    }
+    while cmd.first().is_some_and(|&b| b == b' ') {
+        cmd = &cmd[1..];
+    }
+    let Some(mut out) = alloc_zeroed_buf(384, budget) else {
+        return Err(-LINUX_ENOMEM);
+    };
+    let mut bs = BoundedSlice::new(&mut out);
+    let mut parts = cmd.split(|&b| b == b' ').filter(|s| !s.is_empty());
+    let op = parts.next().unwrap_or(b"");
+
+    match op {
+        b"discover" => match proc
+            .agent
+            .gateway
+            .discover_core_tools(proc.agent.active_session_id, budget)
+        {
+            Ok(tools) => {
+                bs.push_bytes(b"OK discover=");
+                for (i, &tid) in tools.as_slice().iter().enumerate() {
+                    if i > 0 {
+                        bs.push_bytes(b",");
+                    }
+                    bs.push_u64(u64::from(tid));
+                }
+                bs.push_bytes(b"\n");
+            }
+            Err(_) => bs.push_bytes(b"ERR discover_failed\n"),
+        },
+        b"search" => {
+            let tag = parts
+                .next()
+                .and_then(parse_u64_ascii)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            match proc
+                .agent
+                .gateway
+                .search_catalogue(proc.agent.active_session_id, tag, budget)
+            {
+                Ok(tools) => {
+                    bs.push_bytes(b"OK search=");
+                    for (i, &tid) in tools.as_slice().iter().enumerate() {
+                        if i > 0 {
+                            bs.push_bytes(b",");
+                        }
+                        bs.push_u64(u64::from(tid));
+                    }
+                    bs.push_bytes(b"\n");
+                }
+                Err(_) => bs.push_bytes(b"ERR search_failed\n"),
+            }
+        }
+        b"badcall" => {
+            let resp = proc.agent.gateway.invoke_mcp(
+                proc.agent.active_session_id,
+                McpCallRequest {
+                    framing_valid: false,
+                    params_well_typed: true,
+                    tool_id: 101,
+                    arg_value: 1,
+                },
+            );
+            match resp {
+                McpResponse::ProtocolError(ProtocolErrorCode::ParseError) => {
+                    bs.push_bytes(b"ERR protocol=ParseError\n");
+                }
+                _ => bs.push_bytes(b"ERR protocol=Other\n"),
+            }
+        }
+        b"call" => {
+            let tool_id = parts
+                .next()
+                .and_then(parse_u64_ascii)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let arg_value = parts.next().and_then(parse_u64_ascii).unwrap_or(0);
+            let resp = proc.agent.gateway.invoke_mcp(
+                proc.agent.active_session_id,
+                McpCallRequest {
+                    framing_valid: true,
+                    params_well_typed: true,
+                    tool_id,
+                    arg_value,
+                },
+            );
+            proc.agent.tick = proc.agent.tick.saturating_add(1);
+            let tick = proc.agent.tick;
+            match resp {
+                McpResponse::ToolResult {
+                    is_error: false,
+                    envelope,
+                } => {
+                    let _ = proc.agent.sessions.append_journal_event(
+                        proc.agent.active_session_id,
+                        tick,
+                        JournalEventKind::ToolCall,
+                        envelope.method_id,
+                        None,
+                        false,
+                        budget,
+                    );
+                    let mut tbuf = [0u8; 24];
+                    let mut tbs = BoundedSlice::new(&mut tbuf);
+                    tbs.push_bytes(b"mcp:");
+                    tbs.push_u64(u64::from(tool_id));
+                    tbs.push_bytes(b":");
+                    tbs.push_u64(u64::from(envelope.method_id));
+                    let target = core::str::from_utf8(tbs.as_slice()).unwrap_or("mcp");
+                    linux_witness_record(
+                        services.as_deref_mut(),
+                        WITNESS_KIND_MCP_CALL,
+                        WITNESS_DECISION_ALLOW,
+                        0,
+                        target,
+                    )?;
+                    bs.push_bytes(b"OK tool=");
+                    bs.push_u64(u64::from(tool_id));
+                    bs.push_bytes(b" method=");
+                    bs.push_u64(u64::from(envelope.method_id));
+                    bs.push_bytes(b" principal=");
+                    bs.push_u64(envelope.principal_id);
+                    bs.push_bytes(b" digest=");
+                    push_hex8(&mut bs, &envelope.result_digest.to_be_bytes());
+                    bs.push_bytes(b"\n");
+                }
+                McpResponse::ToolResult {
+                    is_error: true,
+                    envelope,
+                } => {
+                    let _ = proc.agent.sessions.append_journal_event(
+                        proc.agent.active_session_id,
+                        tick,
+                        JournalEventKind::EffectDenied,
+                        u32::from(envelope.teaching_hint_id),
+                        None,
+                        false,
+                        budget,
+                    );
+                    let mut tbuf = [0u8; 24];
+                    let mut tbs = BoundedSlice::new(&mut tbuf);
+                    tbs.push_bytes(b"mcp_deny:");
+                    tbs.push_u64(u64::from(tool_id));
+                    let target = core::str::from_utf8(tbs.as_slice()).unwrap_or("mcp_deny");
+                    linux_witness_record(
+                        services.as_deref_mut(),
+                        WITNESS_KIND_POLICY_DENY,
+                        WITNESS_DECISION_DENY,
+                        LINUX_EACCES as u8,
+                        target,
+                    )?;
+                    bs.push_bytes(b"ERR tool_denied method=");
+                    bs.push_u64(u64::from(envelope.method_id));
+                    bs.push_bytes(b" code=");
+                    bs.push_bytes(match envelope.error_code {
+                        NativeErrorCode::PermissionDenied => b"PermissionDenied",
+                        NativeErrorCode::SessionClosed => b"SessionClosed",
+                        NativeErrorCode::UnknownMethod => b"UnknownMethod",
+                        NativeErrorCode::None => b"None",
+                    });
+                    bs.push_bytes(b" hint=");
+                    bs.push_u64(u64::from(envelope.teaching_hint_id));
+                    bs.push_bytes(b"\n");
+                }
+                McpResponse::ProtocolError(pe) => {
+                    bs.push_bytes(b"ERR protocol=");
+                    bs.push_bytes(match pe {
+                        ProtocolErrorCode::ParseError => b"ParseError",
+                        ProtocolErrorCode::InvalidRequest => b"InvalidRequest",
+                        ProtocolErrorCode::MethodNotFound => b"MethodNotFound",
+                        ProtocolErrorCode::InvalidParams => b"InvalidParams",
+                    });
+                    bs.push_bytes(b"\n");
+                }
+            }
+        }
+        b"revoke" => {
+            let mask = parts.next().and_then(parse_u64_ascii).unwrap_or(0);
+            match proc
+                .agent
+                .gateway
+                .revoke_channel_grant(proc.agent.active_session_id, mask)
+            {
+                Ok(remaining) => {
+                    linux_witness_record(
+                        services.as_deref_mut(),
+                        WITNESS_KIND_MCP_CALL,
+                        WITNESS_DECISION_ALLOW,
+                        0,
+                        "mcp_revoke",
+                    )?;
+                    bs.push_bytes(b"OK caps=");
+                    bs.push_u64(remaining);
+                    bs.push_bytes(b"\n");
+                }
+                Err(_) => bs.push_bytes(b"ERR revoke_failed\n"),
+            }
+        }
+        b"explain" => {
+            let clearance = parts
+                .next()
+                .and_then(parse_u64_ascii)
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(0);
+            match (
+                proc.agent
+                    .sessions
+                    .explain_session(proc.agent.active_session_id, clearance, budget),
+                proc.agent
+                    .sessions
+                    .replay_session(proc.agent.active_session_id, clearance, budget),
+            ) {
+                (Ok(ex), Ok(views)) => {
+                    let mut exposed_bytes = 0usize;
+                    for v in views.as_slice() {
+                        exposed_bytes = exposed_bytes.saturating_add(v.prompt_bytes_exposed);
+                    }
+                    bs.push_bytes(b"OK session=");
+                    bs.push_u64(ex.session_id);
+                    bs.push_bytes(b" events=");
+                    bs.push_u64(ex.total_events as u64);
+                    bs.push_bytes(b" withheld=");
+                    bs.push_u64(ex.withheld_prompt_count as u64);
+                    bs.push_bytes(b" exposed=");
+                    bs.push_u64(exposed_bytes as u64);
+                    bs.push_bytes(b" last_denial=");
+                    bs.push_u64(u64::from(ex.last_denial_reason.unwrap_or(0)));
+                    bs.push_bytes(b"\n");
+                }
+                _ => bs.push_bytes(b"ERR explain_failed\n"),
+            }
+        }
+        b"handoff" => {
+            let unresolved = parts.next().and_then(parse_u64_ascii).unwrap_or(0);
+            let req_budget = parts.next().and_then(parse_u64_ascii).unwrap_or(0);
+            let old_sid = proc.agent.active_session_id;
+            let old_hid = proc.agent.active_handle_id;
+            if proc
+                .agent
+                .sessions
+                .set_unresolved_reservation(old_sid, unresolved)
+                .is_err()
+            {
+                bs.push_bytes(b"ERR budget_overcommitted\n");
+            } else {
+                match proc
+                    .agent
+                    .sessions
+                    .handoff_session(old_sid, req_budget, budget)
+                {
+                    Ok(succ) => {
+                        let old_handle_denied = proc
+                            .agent
+                            .sessions
+                            .access_zone_handle(succ.session_id, old_hid)
+                            == Err(SessionError::HandleIsolationDenied);
+                        let new_hid = proc
+                            .agent
+                            .sessions
+                            .mint_zone_handle(succ.session_id, budget)
+                            .unwrap_or(0);
+                        let _ = proc.agent.gateway.close_session(old_sid);
+                        let _ = proc.agent.gateway.open_session(
+                            succ.session_id,
+                            succ.principal_id,
+                            CAP_ATLAS_QUERY | CAP_SESSION_READ,
+                            budget,
+                        );
+                        proc.agent.tick = proc.agent.tick.saturating_add(1);
+                        let _ = proc.agent.sessions.append_journal_event(
+                            succ.session_id,
+                            proc.agent.tick,
+                            JournalEventKind::Handoff,
+                            0,
+                            None,
+                            false,
+                            budget,
+                        );
+                        let _ = proc.agent.sessions.append_journal_event(
+                            succ.session_id,
+                            proc.agent.tick + 1,
+                            JournalEventKind::PromptRef,
+                            0,
+                            Some(proc.agent.secret_prompt_id),
+                            false,
+                            budget,
+                        );
+                        proc.agent.tick = proc.agent.tick.saturating_add(1);
+                        proc.agent.active_session_id = succ.session_id;
+                        proc.agent.active_principal_id = succ.principal_id;
+                        proc.agent.active_exec_zone_id = succ.exec_zone_id;
+                        proc.agent.active_handle_id = new_hid;
+                        linux_witness_record(
+                            services.as_deref_mut(),
+                            WITNESS_KIND_MCP_CALL,
+                            WITNESS_DECISION_ALLOW,
+                            0,
+                            "session_handoff",
+                        )?;
+                        bs.push_bytes(b"OK handoff old=");
+                        bs.push_u64(old_sid);
+                        bs.push_bytes(b" new=");
+                        bs.push_u64(succ.session_id);
+                        bs.push_bytes(b" principal=");
+                        bs.push_u64(succ.principal_id);
+                        bs.push_bytes(b" zone=");
+                        bs.push_u64(succ.exec_zone_id);
+                        bs.push_bytes(b" budget=");
+                        bs.push_u64(succ.total_budget_units);
+                        bs.push_bytes(b" old_handle_denied=");
+                        bs.push_u64(u64::from(old_handle_denied));
+                        bs.push_bytes(b"\n");
+                    }
+                    Err(SessionError::BudgetOvercommitted) => {
+                        bs.push_bytes(b"ERR budget_overcommitted\n");
+                    }
+                    Err(_) => bs.push_bytes(b"ERR handoff_failed\n"),
+                }
+            }
+        }
+        b"atlas_query" => {
+            let zone = parts
+                .next()
+                .and_then(parse_u64_ascii)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(1);
+            let max_label = parts
+                .next()
+                .and_then(parse_u64_ascii)
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(0);
+            let as_of = parts.next().and_then(parse_u64_ascii);
+            let (atlas, replay_match, _cnt) =
+                atlas_rebuild_from_witness(services.as_deref_mut(), budget)?;
+            match atlas.execute_scoped_query(
+                StatementKind::Select,
+                CallerScope {
+                    allowed_zone: zone,
+                    max_label,
+                    budget_rows: 64,
+                },
+                None,
+                as_of,
+                budget,
+            ) {
+                Ok(res) => {
+                    let mut tbuf = [0u8; 24];
+                    let mut tbs = BoundedSlice::new(&mut tbuf);
+                    tbs.push_bytes(b"atlas:z");
+                    tbs.push_u64(u64::from(zone));
+                    tbs.push_bytes(b":l");
+                    tbs.push_u64(u64::from(max_label));
+                    let target = core::str::from_utf8(tbs.as_slice()).unwrap_or("atlas");
+                    linux_witness_record(
+                        services.as_deref_mut(),
+                        WITNESS_KIND_ATLAS_QUERY,
+                        WITNESS_DECISION_ALLOW,
+                        0,
+                        target,
+                    )?;
+                    bs.push_bytes(b"OK atlas seq=");
+                    bs.push_u64(atlas.applied_seq());
+                    bs.push_bytes(b" cut=");
+                    bs.push_u64(res.cut_seq);
+                    bs.push_bytes(b" visible=");
+                    bs.push_u64(res.visible_count as u64);
+                    bs.push_bytes(b" scanned=");
+                    bs.push_u64(res.scanned_cost as u64);
+                    bs.push_bytes(b" digest=");
+                    push_hex8(&mut bs, &atlas.canonical_digest().to_be_bytes());
+                    bs.push_bytes(b" replay=");
+                    bs.push_u64(u64::from(replay_match));
+                    bs.push_bytes(b"\n");
+                }
+                Err(_) => bs.push_bytes(b"ERR atlas_query_failed\n"),
+            }
+        }
+        b"atlas_mutate" => {
+            let (atlas, _, _) = atlas_rebuild_from_witness(services, budget)?;
+            match atlas.execute_scoped_query(
+                StatementKind::Insert,
+                CallerScope {
+                    allowed_zone: 1,
+                    max_label: 2,
+                    budget_rows: 64,
+                },
+                None,
+                None,
+                budget,
+            ) {
+                Err(AtlasError::NonSelectStatementRefused) => {
+                    bs.push_bytes(b"ERR atlas_non_select_refused\n");
+                }
+                _ => bs.push_bytes(b"ERR atlas_unexpected\n"),
+            }
+        }
+        _ => bs.push_bytes(b"ERR unknown_cmd\n"),
+    }
+    let used = bs.as_slice().len();
+    out.truncate(used);
+    Ok(out)
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn linux_read_fd<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
@@ -10228,7 +11293,12 @@ fn linux_read_fd<I: LoadedIo>(
         Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
-    if let Some(LinuxFd::PipeRead(p_idx)) = proc.fds[idx] {
+    let read_pipe_idx = match proc.fds[idx] {
+        Some(LinuxFd::PipeRead(p_idx)) => Some(p_idx),
+        Some(LinuxFd::UnixSocket { rx_pipe, .. }) => Some(rx_pipe),
+        _ => None,
+    };
+    if let Some(p_idx) = read_pipe_idx {
         if explicit_off.is_some() {
             return Ok(-LINUX_ESPIPE);
         }
@@ -10253,6 +11323,7 @@ fn linux_read_fd<I: LoadedIo>(
         }
         return Ok(if pipe.writers == 0 { 0 } else { -LINUX_EAGAIN });
     }
+    let clock_now = proc.clock_ticks;
     let warden = &mut proc.warden;
     let Some(entry) = proc.fds[idx].as_mut() else {
         return Ok(-LINUX_EBADF);
@@ -10286,8 +11357,87 @@ fn linux_read_fd<I: LoadedIo>(
             }
         }
         LinuxFd::Dir { .. } => Ok(-LINUX_EISDIR),
-        LinuxFd::PipeWrite(_) | LinuxFd::PipeRead(_) | LinuxFd::LandlockRuleset(_) => {
-            Ok(-LINUX_EBADF)
+        LinuxFd::PipeWrite(_)
+        | LinuxFd::PipeRead(_)
+        | LinuxFd::UnixSocket { .. }
+        | LinuxFd::Epoll(_)
+        | LinuxFd::LandlockRuleset(_) => Ok(-LINUX_EBADF),
+        LinuxFd::EventFd {
+            counter,
+            semaphore,
+            ..
+        } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if want < 8 {
+                return Ok(-LINUX_EINVAL);
+            }
+            if *counter == 0 {
+                return Ok(-LINUX_EAGAIN);
+            }
+            let val = if *semaphore {
+                *counter -= 1;
+                1u64
+            } else {
+                let v = *counter;
+                *counter = 0;
+                v
+            };
+            if let Err(errno) = linux_write_user(enter, buf_va, &val.to_le_bytes())? {
+                return Ok(errno);
+            }
+            Ok(8)
+        }
+        LinuxFd::TimerFd {
+            armed,
+            interval_ticks,
+            next_expiry_tick,
+            expirations,
+            ..
+        } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if want < 8 {
+                return Ok(-LINUX_EINVAL);
+            }
+            if *armed && clock_now >= *next_expiry_tick {
+                *expirations = expirations.saturating_add(1);
+                if *interval_ticks > 0 {
+                    *next_expiry_tick = clock_now.saturating_add(*interval_ticks);
+                } else {
+                    *armed = false;
+                }
+            }
+            if *expirations == 0 {
+                return Ok(-LINUX_EAGAIN);
+            }
+            let val = *expirations;
+            *expirations = 0;
+            if let Err(errno) = linux_write_user(enter, buf_va, &val.to_le_bytes())? {
+                return Ok(errno);
+            }
+            Ok(8)
+        }
+        LinuxFd::McpDevice {
+            reply_buf,
+            reply_pos,
+        } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if *reply_pos >= reply_buf.len() || want == 0 {
+                return Ok(0);
+            }
+            let take = want.min(reply_buf.len() - *reply_pos);
+            if let Err(errno) =
+                linux_write_user(enter, buf_va, &reply_buf[*reply_pos..*reply_pos + take])?
+            {
+                return Ok(errno);
+            }
+            *reply_pos += take;
+            Ok(take as i64)
         }
         LinuxFd::StaticFile { data, pos } => {
             let start = match explicit_off {
@@ -10479,7 +11629,21 @@ fn linux_write_fd<I: LoadedIo>(
         Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
-    if let Some(LinuxFd::PipeWrite(p_idx)) = proc.fds[idx] {
+    let write_pipe_idx = match proc.fds[idx] {
+        Some(LinuxFd::PipeWrite(p_idx)) => Some(p_idx),
+        Some(LinuxFd::UnixSocket {
+            tx_pipe,
+            shutdown_wr,
+            ..
+        }) => {
+            if shutdown_wr {
+                return Ok(-LINUX_EPIPE);
+            }
+            Some(tx_pipe)
+        }
+        _ => None,
+    };
+    if let Some(p_idx) = write_pipe_idx {
         if explicit_off.is_some() {
             return Ok(-LINUX_ESPIPE);
         }
@@ -10509,6 +11673,34 @@ fn linux_write_fd<I: LoadedIo>(
         }
         pipe.buf = grown;
         pipe.pos = 0;
+        return Ok(take as i64);
+    }
+    if matches!(proc.fds[idx], Some(LinuxFd::McpDevice { .. })) {
+        if explicit_off.is_some() {
+            return Ok(-LINUX_ESPIPE);
+        }
+        let take = want.min(256);
+        if take == 0 {
+            return Ok(0);
+        }
+        let Some(mut cmd_buf) = alloc_zeroed_buf(take, budget) else {
+            return Ok(-LINUX_ENOMEM);
+        };
+        if let Err(errno) = linux_read_user(enter, buf_va, &mut cmd_buf)? {
+            return Ok(errno);
+        }
+        let reply = match linux_mcp_execute(proc, services, &cmd_buf, budget) {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
+        if let Some(LinuxFd::McpDevice {
+            reply_buf,
+            reply_pos,
+        }) = proc.fds[idx].as_mut()
+        {
+            *reply_buf = reply;
+            *reply_pos = 0;
+        }
         return Ok(take as i64);
     }
     let Some(entry) = proc.fds[idx].as_mut() else {
@@ -10550,12 +11742,40 @@ fn linux_write_fd<I: LoadedIo>(
                 Err(_) => Ok(-LINUX_EIO),
             }
         }
+        LinuxFd::EventFd { counter, .. } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if want < 8 {
+                return Ok(-LINUX_EINVAL);
+            }
+            let mut raw = [0u8; 8];
+            if let Err(errno) = linux_read_user(enter, buf_va, &mut raw)? {
+                return Ok(errno);
+            }
+            let add = u64::from_le_bytes(raw);
+            if add == u64::MAX {
+                return Ok(-LINUX_EINVAL);
+            }
+            let Some(next) = counter.checked_add(add) else {
+                return Ok(-LINUX_EAGAIN);
+            };
+            if next == u64::MAX {
+                return Ok(-LINUX_EAGAIN);
+            }
+            *counter = next;
+            Ok(8)
+        }
         LinuxFd::ConsoleIn
         | LinuxFd::StaticFile { .. }
         | LinuxFd::Dir { .. }
         | LinuxFd::PipeRead(_)
+        | LinuxFd::PipeWrite(_)
+        | LinuxFd::UnixSocket { .. }
+        | LinuxFd::TimerFd { .. }
+        | LinuxFd::Epoll(_)
+        | LinuxFd::McpDevice { .. }
         | LinuxFd::LandlockRuleset(_) => Ok(-LINUX_EBADF),
-        LinuxFd::PipeWrite(_) => Ok(-LINUX_EBADF),
         LinuxFd::Ext4File {
             buf,
             pos,
@@ -11911,7 +13131,56 @@ fn linux_clone_fd(
             dirty: *dirty,
             is_secret: *is_secret,
         },
-        LinuxFd::LandlockRuleset(_) => return Err(-LINUX_EINVAL),
+        LinuxFd::LandlockRuleset(_) | LinuxFd::Epoll(_) => return Err(-LINUX_EINVAL),
+        LinuxFd::EventFd {
+            counter,
+            semaphore,
+            nonblock,
+        } => LinuxFd::EventFd {
+            counter: *counter,
+            semaphore: *semaphore,
+            nonblock: *nonblock,
+        },
+        LinuxFd::TimerFd {
+            armed,
+            interval_ticks,
+            next_expiry_tick,
+            expirations,
+            nonblock,
+        } => LinuxFd::TimerFd {
+            armed: *armed,
+            interval_ticks: *interval_ticks,
+            next_expiry_tick: *next_expiry_tick,
+            expirations: *expirations,
+            nonblock: *nonblock,
+        },
+        LinuxFd::McpDevice {
+            reply_buf,
+            reply_pos,
+        } => LinuxFd::McpDevice {
+            reply_buf: linux_copy_vec(reply_buf, budget)?,
+            reply_pos: *reply_pos,
+        },
+        LinuxFd::UnixSocket {
+            rx_pipe,
+            tx_pipe,
+            shutdown_wr,
+        } => {
+            let rx = *rx_pipe;
+            let tx = *tx_pipe;
+            let sw = *shutdown_wr;
+            if let Some(pipe) = proc.pipes.get_mut(rx).and_then(Option::as_mut) {
+                pipe.readers = pipe.readers.saturating_add(1);
+            }
+            if let Some(pipe) = proc.pipes.get_mut(tx).and_then(Option::as_mut) {
+                pipe.writers = pipe.writers.saturating_add(1);
+            }
+            LinuxFd::UnixSocket {
+                rx_pipe: rx,
+                tx_pipe: tx,
+                shutdown_wr: sw,
+            }
+        }
         LinuxFd::PipeRead(p) => {
             let p_idx = *p;
             if let Some(pipe) = proc.pipes.get_mut(p_idx).and_then(Option::as_mut) {
@@ -12039,6 +13308,18 @@ fn linux_dup_fd(
                         pipe.writers = pipe.writers.saturating_sub(1);
                     }
                 }
+                Some(LinuxFd::UnixSocket {
+                    rx_pipe, tx_pipe, ..
+                }) => {
+                    let rx = *rx_pipe;
+                    let tx = *tx_pipe;
+                    if let Some(pipe) = proc.pipes.get_mut(rx).and_then(Option::as_mut) {
+                        pipe.readers = pipe.readers.saturating_sub(1);
+                    }
+                    if let Some(pipe) = proc.pipes.get_mut(tx).and_then(Option::as_mut) {
+                        pipe.writers = pipe.writers.saturating_sub(1);
+                    }
+                }
                 _ => {}
             }
             e
@@ -12087,11 +13368,16 @@ fn linux_fcntl(
             LinuxFd::TcpSocket { .. }
             | LinuxFd::TcpServerConn { .. }
             | LinuxFd::UdpSocket { .. }
+            | LinuxFd::UnixSocket { .. }
+            | LinuxFd::McpDevice { .. }
+            | LinuxFd::EventFd { .. }
             | LinuxFd::DevNull => LINUX_O_RDWR as i64,
             LinuxFd::ConsoleIn
             | LinuxFd::StaticFile { .. }
             | LinuxFd::Dir { .. }
             | LinuxFd::PipeRead(_)
+            | LinuxFd::TimerFd { .. }
+            | LinuxFd::Epoll(_)
             | LinuxFd::LandlockRuleset(_) => 0,
         },
         _ => -LINUX_EINVAL,
@@ -12707,6 +13993,669 @@ fn linux_munmap(
 }
 
 #[inline(never)]
+fn linux_fd_poll_mask(proc: &LinuxProcState, idx: usize) -> u32 {
+    let Some(entry) = proc.fds.get(idx).and_then(Option::as_ref) else {
+        return LINUX_POLLNVAL;
+    };
+    match entry {
+        LinuxFd::DevNull | LinuxFd::StaticFile { .. } | LinuxFd::Ext4File { .. } => {
+            LINUX_POLLIN | LINUX_POLLOUT
+        }
+        LinuxFd::ConsoleIn => LINUX_POLLIN,
+        LinuxFd::Console => LINUX_POLLOUT,
+        LinuxFd::Dir { .. } | LinuxFd::LandlockRuleset(_) | LinuxFd::Epoll(_) => LINUX_POLLIN,
+        LinuxFd::PipeRead(p) => {
+            let Some(pipe) = proc.pipes.get(*p).and_then(Option::as_ref) else {
+                return LINUX_POLLNVAL;
+            };
+            let mut m = 0u32;
+            if pipe.pos < pipe.buf.len() {
+                m |= LINUX_POLLIN;
+            }
+            if pipe.writers == 0 {
+                m |= LINUX_POLLHUP;
+            }
+            m
+        }
+        LinuxFd::PipeWrite(p) => {
+            let Some(pipe) = proc.pipes.get(*p).and_then(Option::as_ref) else {
+                return LINUX_POLLNVAL;
+            };
+            if pipe.readers == 0 {
+                LINUX_POLLERR
+            } else if pipe.buf.len().saturating_sub(pipe.pos) < LINUX_PIPE_CAP {
+                LINUX_POLLOUT
+            } else {
+                0
+            }
+        }
+        LinuxFd::UnixSocket {
+            rx_pipe,
+            tx_pipe,
+            shutdown_wr,
+        } => {
+            let mut m = 0u32;
+            if let Some(rx) = proc.pipes.get(*rx_pipe).and_then(Option::as_ref) {
+                if rx.pos < rx.buf.len() {
+                    m |= LINUX_POLLIN;
+                }
+                if rx.writers == 0 {
+                    m |= LINUX_POLLHUP;
+                }
+            }
+            if !*shutdown_wr
+                && let Some(tx) = proc.pipes.get(*tx_pipe).and_then(Option::as_ref)
+                && tx.readers > 0
+                && tx.buf.len().saturating_sub(tx.pos) < LINUX_PIPE_CAP
+            {
+                m |= LINUX_POLLOUT;
+            }
+            m
+        }
+        LinuxFd::EventFd { counter, .. } => {
+            let mut m = 0u32;
+            if *counter > 0 {
+                m |= LINUX_POLLIN;
+            }
+            if *counter < u64::MAX - 1 {
+                m |= LINUX_POLLOUT;
+            }
+            m
+        }
+        LinuxFd::TimerFd {
+            armed,
+            next_expiry_tick,
+            expirations,
+            ..
+        } => {
+            if *expirations > 0 || (*armed && proc.clock_ticks >= *next_expiry_tick) {
+                LINUX_POLLIN
+            } else {
+                0
+            }
+        }
+        LinuxFd::McpDevice {
+            reply_buf,
+            reply_pos,
+        } => {
+            let mut m = LINUX_POLLOUT;
+            if *reply_pos < reply_buf.len() {
+                m |= LINUX_POLLIN;
+            }
+            m
+        }
+        LinuxFd::TcpSocket {
+            connected,
+            listening,
+            rx_buf,
+            rx_pos,
+            shutdown_wr,
+            ..
+        } => {
+            let mut m = 0u32;
+            if *listening || (*connected && *rx_pos < rx_buf.len()) {
+                m |= LINUX_POLLIN;
+            }
+            if *connected && !*shutdown_wr {
+                m |= LINUX_POLLOUT;
+            }
+            m
+        }
+        LinuxFd::TcpServerConn {
+            rx_buf,
+            rx_pos,
+            replied,
+            ..
+        } => {
+            let mut m = 0u32;
+            if *rx_pos < rx_buf.len() {
+                m |= LINUX_POLLIN;
+            }
+            if !*replied {
+                m |= LINUX_POLLOUT;
+            }
+            m
+        }
+        LinuxFd::UdpSocket { rx_buf, rx_pos, .. } => {
+            let mut m = LINUX_POLLOUT;
+            if *rx_pos < rx_buf.len() {
+                m |= LINUX_POLLIN;
+            }
+            m
+        }
+    }
+}
+
+#[inline(never)]
+fn linux_advance_armed_timers(proc: &mut LinuxProcState) -> bool {
+    let mut soonest: Option<u64> = None;
+    for slot in proc.fds.iter().flatten() {
+        if let LinuxFd::TimerFd {
+            armed: true,
+            next_expiry_tick,
+            expirations: 0,
+            ..
+        } = slot
+            && *next_expiry_tick > proc.clock_ticks
+        {
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(*next_expiry_tick),
+                None => *next_expiry_tick,
+            });
+        }
+    }
+    if let Some(target) = soonest {
+        proc.clock_ticks = target;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(never)]
+fn linux_poll(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    fds_va: u64,
+    nfds: u64,
+    allow_wait: bool,
+) -> Result<i64, &'static str> {
+    let Ok(n) = usize::try_from(nfds) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    if n > LINUX_MAX_FDS {
+        return Ok(-LINUX_EINVAL);
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut entries = [(0i32, 0u16, 0u16); LINUX_MAX_FDS];
+    for (i, slot) in entries.iter_mut().take(n).enumerate() {
+        let Some(ptr) = fds_va.checked_add((i * 8) as u64) else {
+            return Ok(-LINUX_EFAULT);
+        };
+        let mut raw = [0u8; 8];
+        if let Err(errno) = linux_read_user(enter, ptr, &mut raw)? {
+            return Ok(errno);
+        }
+        let fd = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let events = u16::from_le_bytes([raw[4], raw[5]]);
+        *slot = (fd, events, 0);
+    }
+    let mut ready = 0i64;
+    for pass in 0..2 {
+        ready = 0;
+        for (fd, events, revents) in entries.iter_mut().take(n) {
+            if *fd < 0 {
+                *revents = 0;
+                continue;
+            }
+            let mask = linux_fd_poll_mask(proc, *fd as usize);
+            let want = u32::from(*events) | LINUX_POLLERR | LINUX_POLLHUP | LINUX_POLLNVAL;
+            let got = (mask & want) as u16;
+            *revents = got;
+            if got != 0 {
+                ready += 1;
+            }
+        }
+        if ready > 0 || !allow_wait || pass == 1 || !linux_advance_armed_timers(proc) {
+            break;
+        }
+    }
+    for (i, (fd, events, revents)) in entries.iter().take(n).enumerate() {
+        let Some(ptr) = fds_va.checked_add((i * 8) as u64) else {
+            return Ok(-LINUX_EFAULT);
+        };
+        let mut raw = [0u8; 8];
+        raw[0..4].copy_from_slice(&fd.to_le_bytes());
+        raw[4..6].copy_from_slice(&events.to_le_bytes());
+        raw[6..8].copy_from_slice(&revents.to_le_bytes());
+        if let Err(errno) = linux_write_user(enter, ptr, &raw)? {
+            return Ok(errno);
+        }
+    }
+    Ok(ready)
+}
+
+#[inline(never)]
+fn linux_socketpair(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    domain: u64,
+    sock_type: u64,
+    protocol: u64,
+    sv_va: u64,
+) -> Result<i64, &'static str> {
+    if domain != u64::from(LINUX_AF_UNIX) {
+        return Ok(-LINUX_EAFNOSUPPORT);
+    }
+    let stype = sock_type & 0xFF;
+    if stype != LINUX_SOCK_STREAM && stype != LINUX_SOCK_DGRAM {
+        return Ok(-LINUX_EPROTONOSUPPORT);
+    }
+    if protocol != 0 {
+        return Ok(-LINUX_EPROTONOSUPPORT);
+    }
+    let mut free_pipes = [0usize; 2];
+    let mut found_p = 0usize;
+    for (i, slot) in proc.pipes.iter().enumerate() {
+        if slot.is_none() {
+            free_pipes[found_p] = i;
+            found_p += 1;
+            if found_p == 2 {
+                break;
+            }
+        }
+    }
+    if found_p < 2 {
+        return Ok(-LINUX_EMFILE);
+    }
+    let mut free_fds = [0usize; 2];
+    let mut found_f = 0usize;
+    for (i, slot) in proc.fds.iter().enumerate() {
+        if slot.is_none() {
+            free_fds[found_f] = i;
+            found_f += 1;
+            if found_f == 2 {
+                break;
+            }
+        }
+    }
+    if found_f < 2 {
+        return Ok(-LINUX_EMFILE);
+    }
+    let mut wire = [0u8; 8];
+    wire[0..4].copy_from_slice(&(free_fds[0] as i32).to_le_bytes());
+    wire[4..8].copy_from_slice(&(free_fds[1] as i32).to_le_bytes());
+    if let Err(errno) = linux_write_user(enter, sv_va, &wire)? {
+        return Ok(errno);
+    }
+    proc.pipes[free_pipes[0]] = Some(LinuxPipe {
+        buf: Vec::new(),
+        pos: 0,
+        readers: 1,
+        writers: 1,
+    });
+    proc.pipes[free_pipes[1]] = Some(LinuxPipe {
+        buf: Vec::new(),
+        pos: 0,
+        readers: 1,
+        writers: 1,
+    });
+    proc.fds[free_fds[0]] = Some(LinuxFd::UnixSocket {
+        rx_pipe: free_pipes[0],
+        tx_pipe: free_pipes[1],
+        shutdown_wr: false,
+    });
+    proc.fds[free_fds[1]] = Some(LinuxFd::UnixSocket {
+        rx_pipe: free_pipes[1],
+        tx_pipe: free_pipes[0],
+        shutdown_wr: false,
+    });
+    Ok(0)
+}
+
+#[inline(never)]
+fn linux_eventfd2(proc: &mut LinuxProcState, initval: u64, flags: u64) -> i64 {
+    let allowed = LINUX_EFD_SEMAPHORE | LINUX_O_NONBLOCK | LINUX_O_CLOEXEC;
+    if (flags & !allowed) != 0 {
+        return -LINUX_EINVAL;
+    }
+    let init = u64::from(initval as u32);
+    proc.alloc_fd(LinuxFd::EventFd {
+        counter: init,
+        semaphore: (flags & LINUX_EFD_SEMAPHORE) != 0,
+        nonblock: (flags & LINUX_O_NONBLOCK) != 0,
+    })
+    .map_or_else(|e| e, |f| f as i64)
+}
+
+#[inline(never)]
+fn linux_timerfd_create(proc: &mut LinuxProcState, clockid: u64, flags: u64) -> i64 {
+    if clockid != LINUX_CLOCK_REALTIME && clockid != LINUX_CLOCK_MONOTONIC {
+        return -LINUX_EINVAL;
+    }
+    if (flags & !(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)) != 0 {
+        return -LINUX_EINVAL;
+    }
+    proc.alloc_fd(LinuxFd::TimerFd {
+        armed: false,
+        interval_ticks: 0,
+        next_expiry_tick: 0,
+        expirations: 0,
+        nonblock: (flags & LINUX_O_NONBLOCK) != 0,
+    })
+    .map_or_else(|e| e, |f| f as i64)
+}
+
+#[inline(never)]
+fn linux_timerfd_settime(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    fd: u64,
+    flags: u64,
+    new_va: u64,
+    old_va: u64,
+) -> Result<i64, &'static str> {
+    if flags > 1 || new_va == 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let mut raw = [0u8; 32];
+    if let Err(errno) = linux_read_user(enter, new_va, &mut raw)? {
+        return Ok(errno);
+    }
+    let int_sec = i64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let int_nsec = i64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    let val_sec = i64::from_le_bytes([
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+    ]);
+    let val_nsec = i64::from_le_bytes([
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ]);
+    if int_sec < 0
+        || val_sec < 0
+        || !(0..1_000_000_000).contains(&int_nsec)
+        || !(0..1_000_000_000).contains(&val_nsec)
+    {
+        return Ok(-LINUX_EINVAL);
+    }
+    let now = proc.clock_ticks;
+    let entry = match proc.fd_mut(fd) {
+        Ok(f) => f,
+        Err(e) => return Ok(e),
+    };
+    let LinuxFd::TimerFd {
+        armed,
+        interval_ticks,
+        next_expiry_tick,
+        expirations,
+        ..
+    } = entry
+    else {
+        return Ok(-LINUX_EINVAL);
+    };
+    let old_int = *interval_ticks;
+    let old_rem = if *armed {
+        next_expiry_tick.saturating_sub(now)
+    } else {
+        0
+    };
+    let val_nonzero = val_sec > 0 || val_nsec > 0;
+    let int_nonzero = int_sec > 0 || int_nsec > 0;
+    if val_nonzero {
+        let delta = (val_sec as u64)
+            .saturating_mul(1000)
+            .saturating_add((val_nsec as u64).div_ceil(1_000_000))
+            .max(1);
+        *armed = true;
+        *next_expiry_tick = now.saturating_add(delta);
+        *interval_ticks = if int_nonzero {
+            (int_sec as u64)
+                .saturating_mul(1000)
+                .saturating_add((int_nsec as u64).div_ceil(1_000_000))
+                .max(1)
+        } else {
+            0
+        };
+        *expirations = 0;
+    } else {
+        *armed = false;
+        *interval_ticks = 0;
+        *next_expiry_tick = 0;
+        *expirations = 0;
+    }
+    if old_va != 0 {
+        let mut old_raw = [0u8; 32];
+        old_raw[0..8].copy_from_slice(&((old_int / 1000) as i64).to_le_bytes());
+        old_raw[8..16].copy_from_slice(&(((old_int % 1000) * 1_000_000) as i64).to_le_bytes());
+        old_raw[16..24].copy_from_slice(&((old_rem / 1000) as i64).to_le_bytes());
+        old_raw[24..32].copy_from_slice(&(((old_rem % 1000) * 1_000_000) as i64).to_le_bytes());
+        if let Err(errno) = linux_write_user(enter, old_va, &old_raw)? {
+            return Ok(errno);
+        }
+    }
+    Ok(0)
+}
+
+#[inline(never)]
+fn linux_timerfd_gettime(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    fd: u64,
+    cur_va: u64,
+) -> Result<i64, &'static str> {
+    if cur_va == 0 {
+        return Ok(-LINUX_EFAULT);
+    }
+    let now = proc.clock_ticks;
+    let entry = match proc.fd_mut(fd) {
+        Ok(f) => f,
+        Err(e) => return Ok(e),
+    };
+    let LinuxFd::TimerFd {
+        armed,
+        interval_ticks,
+        next_expiry_tick,
+        ..
+    } = entry
+    else {
+        return Ok(-LINUX_EINVAL);
+    };
+    let int_t = *interval_ticks;
+    let rem_t = if *armed {
+        next_expiry_tick.saturating_sub(now)
+    } else {
+        0
+    };
+    let mut raw = [0u8; 32];
+    raw[0..8].copy_from_slice(&((int_t / 1000) as i64).to_le_bytes());
+    raw[8..16].copy_from_slice(&(((int_t % 1000) * 1_000_000) as i64).to_le_bytes());
+    raw[16..24].copy_from_slice(&((rem_t / 1000) as i64).to_le_bytes());
+    raw[24..32].copy_from_slice(&(((rem_t % 1000) * 1_000_000) as i64).to_le_bytes());
+    match linux_write_user(enter, cur_va, &raw)? {
+        Ok(()) => Ok(0),
+        Err(errno) => Ok(errno),
+    }
+}
+
+#[inline(never)]
+fn linux_epoll_create1(proc: &mut LinuxProcState, flags: u64) -> i64 {
+    if (flags & !LINUX_O_CLOEXEC) != 0 {
+        return -LINUX_EINVAL;
+    }
+    let Some(ep_slot) = proc.epolls.iter().position(Option::is_none) else {
+        return -LINUX_EMFILE;
+    };
+    match proc.alloc_fd(LinuxFd::Epoll(ep_slot)) {
+        Ok(fd) => {
+            proc.epolls[ep_slot] = Some(LinuxEpollTable::new());
+            fd as i64
+        }
+        Err(e) => e,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_epoll_ctl(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    isa: TargetIsa,
+    epfd: u64,
+    op: u64,
+    target_fd: u64,
+    event_va: u64,
+) -> Result<i64, &'static str> {
+    let Ok(ep_idx) = usize::try_from(epfd) else {
+        return Ok(-LINUX_EBADF);
+    };
+    let Some(&LinuxFd::Epoll(ep_slot)) = proc.fds.get(ep_idx).and_then(Option::as_ref) else {
+        return Ok(if ep_idx < LINUX_MAX_FDS && proc.fds[ep_idx].is_some() {
+            -LINUX_EINVAL
+        } else {
+            -LINUX_EBADF
+        });
+    };
+    let Ok(t_idx) = usize::try_from(target_fd) else {
+        return Ok(-LINUX_EBADF);
+    };
+    if t_idx >= LINUX_MAX_FDS || proc.fds[t_idx].is_none() {
+        return Ok(-LINUX_EBADF);
+    }
+    if t_idx == ep_idx {
+        return Ok(-LINUX_EINVAL);
+    }
+    let ev_pair = if op == LINUX_EPOLL_CTL_ADD || op == LINUX_EPOLL_CTL_MOD {
+        if event_va == 0 {
+            return Ok(-LINUX_EFAULT);
+        }
+        // Clean-room ABI (§32.7): `struct epoll_event` is packed 12 B on x86_64
+        // (events@0, data@4) and naturally aligned 16 B on aarch64 (events@0, data@8).
+        let (ev_size, data_off) = match isa {
+            TargetIsa::X86_64 => (12usize, 4usize),
+            TargetIsa::Aarch64 => (16usize, 8usize),
+        };
+        let mut raw = [0u8; 16];
+        if let Err(errno) = linux_read_user(enter, event_va, &mut raw[..ev_size])? {
+            return Ok(errno);
+        }
+        let events = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let data = u64::from_le_bytes([
+            raw[data_off],
+            raw[data_off + 1],
+            raw[data_off + 2],
+            raw[data_off + 3],
+            raw[data_off + 4],
+            raw[data_off + 5],
+            raw[data_off + 6],
+            raw[data_off + 7],
+        ]);
+        Some((events, data))
+    } else {
+        None
+    };
+    let Some(table) = proc.epolls.get_mut(ep_slot).and_then(Option::as_mut) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    let existing = table
+        .entries
+        .iter()
+        .position(|e| matches!(e, Some(x) if usize::from(x.fd) == t_idx));
+    match op {
+        LINUX_EPOLL_CTL_ADD => {
+            if existing.is_some() {
+                return Ok(-LINUX_EEXIST);
+            }
+            let Some(free) = table.entries.iter().position(Option::is_none) else {
+                return Ok(-LINUX_ENOSPC);
+            };
+            let (events, data) = ev_pair.unwrap_or((0, 0));
+            table.entries[free] = Some(LinuxEpollEntry {
+                fd: t_idx as u16,
+                events,
+                data,
+            });
+            Ok(0)
+        }
+        LINUX_EPOLL_CTL_MOD => {
+            let Some(pos) = existing else {
+                return Ok(-LINUX_ENOENT);
+            };
+            let (events, data) = ev_pair.unwrap_or((0, 0));
+            table.entries[pos] = Some(LinuxEpollEntry {
+                fd: t_idx as u16,
+                events,
+                data,
+            });
+            Ok(0)
+        }
+        LINUX_EPOLL_CTL_DEL => {
+            let Some(pos) = existing else {
+                return Ok(-LINUX_ENOENT);
+            };
+            table.entries[pos] = None;
+            Ok(0)
+        }
+        _ => Ok(-LINUX_EINVAL),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_epoll_wait(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    isa: TargetIsa,
+    epfd: u64,
+    events_va: u64,
+    maxevents: u64,
+    timeout_ms: i64,
+) -> Result<i64, &'static str> {
+    let Ok(max_ev) = usize::try_from(maxevents) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    if max_ev == 0 || max_ev > LINUX_EPOLL_MAX_ENTRIES {
+        return Ok(-LINUX_EINVAL);
+    }
+    let Ok(ep_idx) = usize::try_from(epfd) else {
+        return Ok(-LINUX_EBADF);
+    };
+    let Some(&LinuxFd::Epoll(ep_slot)) = proc.fds.get(ep_idx).and_then(Option::as_ref) else {
+        return Ok(if ep_idx < LINUX_MAX_FDS && proc.fds[ep_idx].is_some() {
+            -LINUX_EINVAL
+        } else {
+            -LINUX_EBADF
+        });
+    };
+    let Some(table) = proc.epolls.get(ep_slot).and_then(Option::as_ref).copied() else {
+        return Ok(-LINUX_EINVAL);
+    };
+    let mut ready = [(0u32, 0u64); LINUX_EPOLL_MAX_ENTRIES];
+    let mut count = 0usize;
+    for pass in 0..2 {
+        count = 0;
+        for entry in table.entries.iter().flatten() {
+            if count >= max_ev {
+                break;
+            }
+            let mask = linux_fd_poll_mask(proc, usize::from(entry.fd));
+            if (mask & LINUX_POLLNVAL) != 0 {
+                continue;
+            }
+            let want = entry.events | LINUX_POLLERR | LINUX_POLLHUP;
+            let got = mask & want;
+            if got != 0 {
+                ready[count] = (got, entry.data);
+                count += 1;
+            }
+        }
+        if count > 0 || timeout_ms == 0 || pass == 1 || !linux_advance_armed_timers(proc) {
+            break;
+        }
+    }
+    let (ev_size, data_off) = match isa {
+        TargetIsa::X86_64 => (12usize, 4usize),
+        TargetIsa::Aarch64 => (16usize, 8usize),
+    };
+    for (i, &(events, data)) in ready.iter().take(count).enumerate() {
+        let Some(ptr) = events_va.checked_add((i * ev_size) as u64) else {
+            return Ok(-LINUX_EFAULT);
+        };
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&events.to_le_bytes());
+        raw[data_off..data_off + 8].copy_from_slice(&data.to_le_bytes());
+        if let Err(errno) = linux_write_user(enter, ptr, &raw[..ev_size])? {
+            return Ok(errno);
+        }
+    }
+    Ok(count as i64)
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn linux_dispatch_syscall<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
@@ -12845,6 +14794,42 @@ fn linux_dispatch_syscall<I: LoadedIo>(
         }
         LinuxSyscall::Pipe => linux_pipe2(enter, proc, args[0], 0),
         LinuxSyscall::Pipe2 => linux_pipe2(enter, proc, args[0], args[1]),
+        LinuxSyscall::Socketpair => {
+            linux_socketpair(enter, proc, args[0], args[1], args[2], args[3])
+        }
+        LinuxSyscall::Poll => linux_poll(enter, proc, args[0], args[1], (args[2] as i32) != 0),
+        LinuxSyscall::Ppoll => {
+            let allow_wait = if args[2] == 0 {
+                true
+            } else {
+                let mut ts = [0u8; 16];
+                if let Err(errno) = linux_read_user(enter, args[2], &mut ts)? {
+                    return Ok(errno);
+                }
+                ts.iter().any(|&b| b != 0)
+            };
+            linux_poll(enter, proc, args[0], args[1], allow_wait)
+        }
+        LinuxSyscall::Eventfd => Ok(linux_eventfd2(proc, args[0], 0)),
+        LinuxSyscall::Eventfd2 => Ok(linux_eventfd2(proc, args[0], args[1])),
+        LinuxSyscall::TimerfdCreate => Ok(linux_timerfd_create(proc, args[0], args[1])),
+        LinuxSyscall::TimerfdSettime => {
+            linux_timerfd_settime(enter, proc, args[0], args[1], args[2], args[3])
+        }
+        LinuxSyscall::TimerfdGettime => linux_timerfd_gettime(enter, proc, args[0], args[1]),
+        LinuxSyscall::EpollCreate1 => Ok(linux_epoll_create1(proc, args[0])),
+        LinuxSyscall::EpollCtl => {
+            linux_epoll_ctl(enter, proc, isa, args[0], args[1], args[2], args[3])
+        }
+        LinuxSyscall::EpollWait | LinuxSyscall::EpollPwait => linux_epoll_wait(
+            enter,
+            proc,
+            isa,
+            args[0],
+            args[1],
+            args[2],
+            i64::from(args[3] as i32),
+        ),
         LinuxSyscall::Dup => Ok(linux_dup_fd(proc, args[0], None, 0, false, budget)),
         LinuxSyscall::Dup2 => Ok(linux_dup_fd(proc, args[0], Some(args[1]), 0, false, budget)),
         LinuxSyscall::Dup3 => {
@@ -13111,7 +15096,8 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             Ok(
                 LinuxFd::TcpSocket { .. }
                 | LinuxFd::TcpServerConn { .. }
-                | LinuxFd::UdpSocket { .. },
+                | LinuxFd::UdpSocket { .. }
+                | LinuxFd::UnixSocket { .. },
             ) => Ok(0),
             Ok(_) => Ok(-LINUX_ENOTSOCK),
             Err(e) => Ok(e),
@@ -13120,7 +15106,8 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             Ok(
                 LinuxFd::TcpSocket { .. }
                 | LinuxFd::TcpServerConn { .. }
-                | LinuxFd::UdpSocket { .. },
+                | LinuxFd::UdpSocket { .. }
+                | LinuxFd::UnixSocket { .. },
             ) => {
                 if args[3] != 0 {
                     let zeros = [0u8; 4];
@@ -13162,6 +15149,16 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                 Ok(f) => f,
                 Err(e) => return Ok(e),
             };
+            if let LinuxFd::UnixSocket { shutdown_wr, .. } = entry {
+                return match args[1] {
+                    0 => Ok(0),
+                    1 | 2 => {
+                        *shutdown_wr = true;
+                        Ok(0)
+                    }
+                    _ => Ok(-LINUX_EINVAL),
+                };
+            }
             let LinuxFd::TcpSocket {
                 connected,
                 shutdown_wr,
@@ -16578,6 +18575,301 @@ mod tests {
                 Seen::Linux(LINUX_LANDLOCK_ABI_VERSION as u64),
                 Seen::Retire,
             ]
+        );
+
+        // Track J: Live Bet B5 (AtlasReplica rebuilt from on-disk FOSWIT01),
+        // Live Bet B6 (McpGateway + SessionRuntime via /dev/mcp & /proc/self/{atlas,mcp,session}),
+        // and Linux async event-loop syscalls (epoll, poll/ppoll, eventfd2, timerfd, AF_UNIX socketpair)
+        // verified on BOTH x86_64 and aarch64!
+        let mut j_elf = three_segment_elf(62, 6);
+        j_elf.resize(0x2000 + 4096, 0);
+        j_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&4096u64.to_le_bytes());
+        j_elf[64 + 56 * 2 + 40..64 + 56 * 2 + 48].copy_from_slice(&0x2000u64.to_le_bytes());
+        let j_data_file = 0x2000usize;
+        let j_data_va = WINDOW.base + 0x2000;
+        let mut j_cur = 0usize;
+        let mut put_j = |bytes: &[u8]| -> u64 {
+            j_cur = (j_cur + 7) & !7;
+            let va = j_data_va + j_cur as u64;
+            j_elf[j_data_file + j_cur..j_data_file + j_cur + bytes.len()].copy_from_slice(bytes);
+            j_cur += bytes.len();
+            va
+        };
+        let jp_dev_mcp = put_j(b"/dev/mcp\0");
+        let jp_atlas = put_j(b"/proc/self/atlas\0");
+        let jp_mcp = put_j(b"/proc/self/mcp\0");
+        let jp_sess = put_j(b"/proc/self/session\0");
+        let jc_discover = put_j(b"discover");
+        let jc_search1 = put_j(b"search 1");
+        let jc_call101 = put_j(b"call 101 42");
+        let jc_call301 = put_j(b"call 301 42");
+        let jc_call401 = put_j(b"call 401 1");
+        let jc_badcall = put_j(b"badcall");
+        let jc_call999 = put_j(b"call 999 1");
+        let jc_revoke2 = put_j(b"revoke 2");
+        let jc_call201 = put_j(b"call 201 7");
+        let jc_explain0 = put_j(b"explain 0");
+        let jc_explain2 = put_j(b"explain 2");
+        let jc_ho_bad = put_j(b"handoff 4 7");
+        let jc_ho_ok = put_j(b"handoff 4 6");
+        let jc_atlas_q1 = put_j(b"atlas_query 1 0");
+        let jc_atlas_q2 = put_j(b"atlas_query 2 2");
+        let jc_atlas_mut = put_j(b"atlas_mutate");
+        let j_unix_msg = put_j(b"unix-ping");
+        let j_u64_two = put_j(&2u64.to_le_bytes());
+        let j_u64_max = put_j(&u64::MAX.to_le_bytes());
+        // itimerspec: interval=0, value=0s + 5ms -> 5 ticks
+        let mut tspec = [0u8; 32];
+        tspec[24..32].copy_from_slice(&5_000_000i64.to_le_bytes());
+        let j_tspec = put_j(&tspec);
+        // x86_64 packed 12B epoll_event: events=POLLIN, data=0xCAFE_0001
+        let mut ep_ev_x86 = [0u8; 12];
+        ep_ev_x86[0..4].copy_from_slice(&LINUX_POLLIN.to_le_bytes());
+        ep_ev_x86[4..12].copy_from_slice(&0xCAFE_0001u64.to_le_bytes());
+        let j_ep_ev_x86 = put_j(&ep_ev_x86);
+        // aarch64 aligned 16B epoll_event: events=POLLIN, pad=0, data=0xCAFE_0002
+        let mut ep_ev_arm = [0u8; 16];
+        ep_ev_arm[0..4].copy_from_slice(&LINUX_POLLIN.to_le_bytes());
+        ep_ev_arm[8..16].copy_from_slice(&0xCAFE_0002u64.to_le_bytes());
+        let j_ep_ev_arm = put_j(&ep_ev_arm);
+        // pollfd array for fd 4 (timerfd) + fd 5 (eventfd): 2 * 8B = 16B
+        let mut pfd = [0u8; 16];
+        pfd[0..4].copy_from_slice(&4i32.to_le_bytes());
+        pfd[4..6].copy_from_slice(&(LINUX_POLLIN as u16).to_le_bytes());
+        pfd[8..12].copy_from_slice(&5i32.to_le_bytes());
+        pfd[12..14].copy_from_slice(&(LINUX_POLLIN as u16).to_le_bytes());
+        let j_pollfds = put_j(&pfd);
+        let j_out_base = j_data_va + 0x400;
+        let j_r_disc = j_out_base;
+        let j_r_srch1 = j_out_base + 0x40;
+        let j_r_c101 = j_out_base + 0x80;
+        let j_r_c301 = j_out_base + 0xE0;
+        let j_r_c401 = j_out_base + 0x140;
+        let j_r_bad = j_out_base + 0x1A0;
+        let j_r_c999 = j_out_base + 0x1E0;
+        let j_r_rev = j_out_base + 0x220;
+        let j_r_srch2 = j_out_base + 0x260;
+        let j_r_c201 = j_out_base + 0x2A0;
+        let j_r_ex0 = j_out_base + 0x300;
+        let j_r_ex2 = j_out_base + 0x360;
+        let j_r_hobad = j_out_base + 0x3C0;
+        let j_r_hook = j_out_base + 0x400;
+        let j_r_aq1 = j_out_base + 0x480;
+        let j_r_aq2 = j_out_base + 0x500;
+        let j_r_amut = j_out_base + 0x580;
+        let j_r_atlas_proc = j_out_base + 0x600;
+        let j_r_mcp_proc = j_out_base + 0x740;
+        let j_r_sess_proc = j_out_base + 0x840;
+        let j_sv_buf = j_out_base + 0x980;
+        let j_unix_rx = j_out_base + 0x990;
+        let j_efd_rx = j_out_base + 0x9B0;
+        let j_tfd_rx = j_out_base + 0x9C0;
+        let j_ep_out = j_out_base + 0x9E0;
+
+        let mut j_io = SimLoadedIo::new(b"NAME=FrankenOS\n");
+        // Seed one public witness record on disk before running!
+        assert!(j_io.ext4_mkdir("app").is_ok());
+        assert!(
+            j_io.witness_append(WITNESS_KIND_EXT4_MKDIR, WITNESS_DECISION_ALLOW, 0, "app")
+                .is_ok()
+        );
+        let mut j_ram = Vec::new();
+        let (j_res, j_seen, _) = boot_linux(
+            &j_elf,
+            TargetIsa::X86_64,
+            &[
+                // Open /dev/mcp -> fd 3
+                lsys(257, [at_fdcwd, jp_dev_mcp, LINUX_O_RDWR, 0, 0, 0], None, false),
+                // discover
+                lsys(1, [3, jc_discover, 8, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_disc, 60, 0, 0, 0], None, false),
+                // search 1 -> 101,201
+                lsys(1, [3, jc_search1, 8, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_srch1, 60, 0, 0, 0], None, false),
+                // call 101 42 (Core) & call 301 42 (CompatAlias -> identical method & digest)
+                lsys(1, [3, jc_call101, 11, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_c101, 90, 0, 0, 0], None, false),
+                lsys(1, [3, jc_call301, 11, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_c301, 90, 0, 0, 0], None, false),
+                // call 401 1 -> PermissionDenied (adds zone 2 witness deny!)
+                lsys(1, [3, jc_call401, 10, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_c401, 90, 0, 0, 0], None, false),
+                // badcall -> ProtocolError(ParseError); call 999 1 -> MethodNotFound
+                lsys(1, [3, jc_badcall, 7, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_bad, 60, 0, 0, 0], None, false),
+                lsys(1, [3, jc_call999, 10, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_c999, 60, 0, 0, 0], None, false),
+                // revoke 2 (CAP_MAIL_SEND), verify search narrows & call 201 denied!
+                lsys(1, [3, jc_revoke2, 8, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_rev, 60, 0, 0, 0], None, false),
+                lsys(1, [3, jc_search1, 8, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_srch2, 60, 0, 0, 0], None, false),
+                lsys(1, [3, jc_call201, 10, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_c201, 90, 0, 0, 0], None, false),
+                // explain 0 (withheld=1, exposed=0) vs explain 2 (withheld=0, exposed=30)
+                lsys(1, [3, jc_explain0, 9, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_ex0, 90, 0, 0, 0], None, false),
+                lsys(1, [3, jc_explain2, 9, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_ex2, 90, 0, 0, 0], None, false),
+                // handoff 4 7 -> overcommitted; handoff 4 6 -> succeeds & isolates old handle!
+                lsys(1, [3, jc_ho_bad, 11, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_hobad, 60, 0, 0, 0], None, false),
+                lsys(1, [3, jc_ho_ok, 11, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_hook, 120, 0, 0, 0], None, false),
+                // Live Atlas queries rebuilt from FOSWIT01: zone 1 pub, zone 2 sec, mutate refused!
+                lsys(1, [3, jc_atlas_q1, 15, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_aq1, 120, 0, 0, 0], None, false),
+                lsys(1, [3, jc_atlas_q2, 15, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_aq2, 120, 0, 0, 0], None, false),
+                lsys(1, [3, jc_atlas_mut, 12, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_amut, 60, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // Read /proc/self/atlas, /proc/self/mcp, /proc/self/session!
+                lsys(257, [at_fdcwd, jp_atlas, 0, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_atlas_proc, 300, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(257, [at_fdcwd, jp_mcp, 0, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_mcp_proc, 240, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(257, [at_fdcwd, jp_sess, 0, 0, 0, 0], None, false),
+                lsys(0, [3, j_r_sess_proc, 300, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // Event-loop & AF_UNIX syscalls on x86_64:
+                // socketpair(AF_UNIX, SOCK_STREAM, 0) -> fds 3, 4
+                lsys(53, [1, LINUX_SOCK_STREAM, 0, j_sv_buf, 0, 0], None, false),
+                lsys(1, [3, j_unix_msg, 9, 0, 0, 0], None, false),
+                lsys(0, [4, j_unix_rx, 16, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(3, [4, 0, 0, 0, 0, 0], None, false),
+                // epoll_create1(0) -> fd 3; timerfd_create(MONO,0) -> fd 4; eventfd2(1, SEM) -> fd 5
+                lsys(291, [0, 0, 0, 0, 0, 0], None, false),
+                lsys(283, [LINUX_CLOCK_MONOTONIC, 0, 0, 0, 0, 0], None, false),
+                lsys(290, [1, LINUX_EFD_SEMAPHORE, 0, 0, 0, 0], None, false),
+                // eventfd2 write u64::MAX -> -EINVAL; write 2 -> 8; read -> 1 (semaphore)
+                lsys(1, [5, j_u64_max, 8, 0, 0, 0], None, false),
+                lsys(1, [5, j_u64_two, 8, 0, 0, 0], None, false),
+                lsys(0, [5, j_efd_rx, 8, 0, 0, 0], None, false),
+                // Arm timerfd (5ms) + add timerfd (fd 4) to epoll (fd 3) + epoll_wait(timeout=10)
+                lsys(286, [4, 0, j_tspec, 0, 0, 0], None, false),
+                lsys(233, [3, LINUX_EPOLL_CTL_ADD, 4, j_ep_ev_x86, 0, 0], None, false),
+                lsys(232, [3, j_ep_out, 4, 10, 0, 0], None, false),
+                // Read expired timerfd (fd 4) -> 8B (val=1); poll(fd4, fd5) -> fd 5 ready!
+                lsys(0, [4, j_tfd_rx, 8, 0, 0, 0], None, false),
+                lsys(7, [j_pollfds, 2, 0, 0, 0, 0], None, false),
+                lsys(231, [0; 6], Some(0), false),
+            ],
+            false,
+            Some(&mut j_io),
+            Some(&mut j_ram),
+        );
+        assert_eq!(j_res, Ok(()));
+        let j_str = |va: u64, cap: usize| -> &str {
+            let off = (va - WINDOW.base) as usize;
+            let raw = &j_ram[off..off + cap];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            core::str::from_utf8(&raw[..end]).unwrap()
+        };
+        assert_eq!(j_str(j_r_disc, 60), "OK discover=101,102\n");
+        assert_eq!(j_str(j_r_srch1, 60), "OK search=101,201\n");
+        let s101 = j_str(j_r_c101, 90);
+        let s301 = j_str(j_r_c301, 90);
+        assert!(s101.starts_with("OK tool=101 method=101 principal=100 digest="), "{s101}");
+        assert!(s301.starts_with("OK tool=301 method=101 principal=100 digest="), "{s301}");
+        // CompatAlias 301 must produce the EXACT same NativeEnvelope digest as tool 101!
+        assert_eq!(&s101[s101.find("digest=").unwrap()..], &s301[s301.find("digest=").unwrap()..]);
+        assert_eq!(j_str(j_r_c401, 90), "ERR tool_denied method=401 code=PermissionDenied hint=403\n");
+        assert_eq!(j_str(j_r_bad, 60), "ERR protocol=ParseError\n");
+        assert_eq!(j_str(j_r_c999, 60), "ERR protocol=MethodNotFound\n");
+        assert_eq!(j_str(j_r_rev, 60), "OK caps=9\n");
+        assert_eq!(j_str(j_r_srch2, 60), "OK search=101\n");
+        assert_eq!(j_str(j_r_c201, 90), "ERR tool_denied method=201 code=PermissionDenied hint=403\n");
+        assert!(j_str(j_r_ex0, 90).contains("withheld=1 exposed=0 last_denial=403"), "{}", j_str(j_r_ex0, 90));
+        assert!(j_str(j_r_ex2, 90).contains("withheld=0 exposed=30 last_denial=403"), "{}", j_str(j_r_ex2, 90));
+        assert_eq!(j_str(j_r_hobad, 60), "ERR budget_overcommitted\n");
+        assert_eq!(
+            j_str(j_r_hook, 120),
+            "OK handoff old=1 new=2 principal=101 zone=1001 budget=6 old_handle_denied=1\n"
+        );
+        assert!(j_str(j_r_aq1, 120).contains("replay=1\n"), "{}", j_str(j_r_aq1, 120));
+        assert!(j_str(j_r_aq2, 120).contains("visible=2 scanned=2"), "{}", j_str(j_r_aq2, 120));
+        assert_eq!(j_str(j_r_amut, 60), "ERR atlas_non_select_refused\n");
+        assert!(j_str(j_r_atlas_proc, 300).contains("replay_match=1\n"));
+        assert!(j_str(j_r_atlas_proc, 300).contains("mutation_refused=1\n"));
+        assert!(j_str(j_r_atlas_proc, 300).contains("invariants=ok\n"));
+        assert!(j_str(j_r_mcp_proc, 240).contains("session_id=2\nprincipal_id=101\n"));
+        assert!(j_str(j_r_mcp_proc, 240).contains("invariants=ok\n"));
+        assert!(j_str(j_r_sess_proc, 300).contains("exec_zone_id=1001\n"));
+        assert!(j_str(j_r_sess_proc, 300).contains("invariants=ok\n"));
+        assert_eq!(j_str(j_unix_rx, 9), "unix-ping");
+        let j_off = |va: u64| (va - WINDOW.base) as usize;
+        assert_eq!(
+            u64::from_le_bytes(j_ram[j_off(j_efd_rx)..j_off(j_efd_rx) + 8].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(j_ram[j_off(j_tfd_rx)..j_off(j_tfd_rx) + 8].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(j_ram[j_off(j_ep_out)..j_off(j_ep_out) + 4].try_into().unwrap()),
+            LINUX_POLLIN
+        );
+        assert_eq!(
+            u64::from_le_bytes(j_ram[j_off(j_ep_out) + 4..j_off(j_ep_out) + 12].try_into().unwrap()),
+            0xCAFE_0001
+        );
+        assert!(j_seen.contains(&Seen::Linux((-LINUX_EINVAL) as u64)));
+
+        // Verify aarch64 Track J event-loop syscalls (16-byte aligned epoll_event,
+        // epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19, timerfd=85/86, ppoll=73, socketpair=199)!
+        let mut j_arm_elf = j_elf.clone();
+        j_arm_elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        let mut j_arm_ram = Vec::new();
+        let (ja_res, ja_seen, _) = boot_linux(
+            &j_arm_elf,
+            TargetIsa::Aarch64,
+            &[
+                lsys(20, [0, 0, 0, 0, 0, 0], None, false), // epoll_create1 -> fd 3
+                lsys(85, [LINUX_CLOCK_MONOTONIC, 0, 0, 0, 0, 0], None, false), // timerfd -> fd 4
+                lsys(19, [2, 0, 0, 0, 0, 0], None, false), // eventfd2(2, 0) -> fd 5
+                lsys(86, [4, 0, j_tspec, 0, 0, 0], None, false), // timerfd_settime
+                lsys(21, [3, LINUX_EPOLL_CTL_ADD, 4, j_ep_ev_arm, 0, 0], None, false),
+                lsys(22, [3, j_ep_out, 4, 10, 0, 0], None, false), // epoll_pwait -> 1
+                lsys(73, [j_pollfds, 2, 0, 0, 0, 0], None, false), // ppoll -> 2 ready (fd4+fd5)
+                lsys(199, [1, LINUX_SOCK_STREAM, 0, j_sv_buf, 0, 0], None, false), // socketpair -> 0
+                lsys(94, [0; 6], Some(0), false),
+            ],
+            false,
+            Some(&mut j_io),
+            Some(&mut j_arm_ram),
+        );
+        assert_eq!(ja_res, Ok(()));
+        assert_eq!(
+            ja_seen,
+            [
+                Seen::Start,
+                Seen::Linux(3),
+                Seen::Linux(4),
+                Seen::Linux(5),
+                Seen::Linux(0),
+                Seen::Linux(0),
+                Seen::Linux(1),
+                Seen::Linux(2),
+                Seen::Linux(0),
+                Seen::Retire,
+            ]
+        );
+        assert_eq!(
+            u32::from_le_bytes(j_arm_ram[j_off(j_ep_out)..j_off(j_ep_out) + 4].try_into().unwrap()),
+            LINUX_POLLIN
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                j_arm_ram[j_off(j_ep_out) + 8..j_off(j_ep_out) + 16]
+                    .try_into()
+                    .unwrap()
+            ),
+            0xCAFE_0002
         );
     }
 
