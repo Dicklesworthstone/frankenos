@@ -13144,8 +13144,8 @@ mod tests {
         let gb_cwd2 = rw_va + 0x180;
         let gb_cwd3 = rw_va + 0x1C0;
         let gb_wit = rw_va + 0x200;
-        // Expected anonymous mmap pool base for 3-segment ELF (pages 0,1,2 -> pool starts page 3)
-        let mmap_va = WINDOW.base + 3 * PAGE as u64;
+        // Expected anonymous mmap pool base for three_segment_elf (pages 0..4 -> pool starts page 4)
+        let mmap_va = WINDOW.base + 4 * PAGE as u64;
         let anon_rw = LINUX_PROT_READ | LINUX_PROT_WRITE;
         let anon_rwx = LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC;
         let anon_flags = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS;
