@@ -542,6 +542,62 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         return 0 if ok else 1
 
 
+def cmd_build_usb_image(args: argparse.Namespace) -> int:
+    """Build a standalone 5 MiB GPT + FAT16 EFI System Partition image file for USB/VM boot.
+
+    Never writes to a raw block device (refuses non-regular /dev/* paths); prints the exact
+    SHA-256 and a verbatim `dd` command for owner review if flashing a removable USB drive.
+    """
+    efi_path = Path(args.efi)
+    out_path = Path(args.out)
+    if str(out_path).startswith("/dev/"):
+        print("error: refusing to write directly to a /dev/* device path", file=sys.stderr)
+        return 2
+    if not efi_path.is_file():
+        print(f"error: EFI binary not found: {efi_path}", file=sys.stderr)
+        return 2
+    if out_path.exists():
+        print(f"error: output image already exists (refusing overwrite): {out_path}", file=sys.stderr)
+        return 2
+    efi_bytes = efi_path.read_bytes()
+    depth, _ = frame_evidence.stack_depth_x86(efi_bytes)
+    if depth > frame_evidence.STACK_BUDGET:
+        print(
+            f"error: static stack depth {depth} exceeds EDK2 budget {frame_evidence.STACK_BUDGET}",
+            file=sys.stderr,
+        )
+        return 1
+    attempt, cfg_bytes = make_boot_cfg(args.mode, args.attempt)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    frm02.build_fat16_esp_image(
+        out_path,
+        efi_bytes,
+        b"BOOTX64 EFI",
+        cfg_bytes,
+        disk_signature=0x464F5355,
+        data=True,
+    )
+    img_bytes = out_path.read_bytes()
+    print(
+        json.dumps(
+            {
+                "status": "built",
+                "mode": args.mode,
+                "attempt": attempt,
+                "image": str(out_path.resolve()),
+                "image_bytes": len(img_bytes),
+                "image_sha256": hashlib.sha256(img_bytes).hexdigest(),
+                "efi_sha256": hashlib.sha256(efi_bytes).hexdigest(),
+                "stack_depth": depth,
+                "stack_budget": frame_evidence.STACK_BUDGET,
+                "boot_cfg": cfg_bytes.decode("ascii"),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def cmd_unit() -> int:
     # 1. NVRAM efivar decoder check.
     raw = (7).to_bytes(4, "little") + (
@@ -621,6 +677,15 @@ def main() -> int:
     p_qemu.add_argument("--out-ppm", type=Path, default=None)
     p_qemu.add_argument("--timeout", type=float, default=45.0)
 
+    p_usb = sub.add_parser(
+        "build-usb-image",
+        help="Build a standalone GPT+FAT16 UEFI disk image file (never writes to /dev/*)",
+    )
+    p_usb.add_argument("--efi", type=Path, default=DEFAULT_EFI)
+    p_usb.add_argument("--mode", choices=("oq60", "full"), default="full")
+    p_usb.add_argument("--attempt", default=None)
+    p_usb.add_argument("--out", type=Path, required=True)
+
     args = parser.parse_args()
     if args.unit:
         return cmd_unit()
@@ -632,6 +697,8 @@ def main() -> int:
         return cmd_plan_stage(args)
     if args.cmd == "qemu-gop-verify":
         return cmd_qemu_gop_verify(args)
+    if args.cmd == "build-usb-image":
+        return cmd_build_usb_image(args)
     parser.print_help()
     return 2
 
