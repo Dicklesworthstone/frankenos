@@ -274,19 +274,21 @@ def run_e2e() -> int:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
+    ext_tools = lab10_g1.probe_external_tools(run_lean=True)
+    lean_ok = ext_tools.get("external_lean_lane") != "failed"
     summary = {
         "run": run_id,
         "attempt": attempt,
         "evidence_class": "FixtureReadiness",
         "qualifies_product_integration": False,
         "qualifies_native_evidence": False,
-        "status": reconciliation["status"],
+        "status": "passed" if (reconciliation["ok"] and lean_ok) else "failed",
         "reconciliation": reconciliation,
-        "external_tools": lab10_g1.probe_external_tools(),
+        "external_tools": ext_tools,
         "events_path": str(events_path),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if reconciliation["ok"] else 1
+    return 0 if (reconciliation["ok"] and lean_ok) else 1
 
 
 class Lab10G1UnitTests(unittest.TestCase):
@@ -348,6 +350,16 @@ class Lab10G1UnitTests(unittest.TestCase):
         self.assertFalse(reconcile_events(base + [base[0]], ["c1", "c2"], "r1")["ok"])
         self.assertFalse(reconcile_events([dict(base[0], run="foreign"), base[1]], ["c1", "c2"], "r1")["ok"])
         self.assertFalse(reconcile_events([dict(base[0], leaked_canary=True), base[1]], ["c1", "c2"], "r1")["ok"])
+
+    def test_m7_lean_kernel_proof_and_negative_downward_flow_control(self) -> None:
+        res = lab10_g1.verify_m7_lean()
+        if res["status"] == "did-not-run":
+            self.assertIn("lean not found", res.get("reason", ""))
+        else:
+            self.assertEqual(res["status"], "passed", res)
+            self.assertEqual(res["positive_exit"], 0)
+            self.assertTrue(res["positive_sorry_free"])
+            self.assertTrue(res["negative_downward_flow_rejected"])
 
 
 def main() -> int:

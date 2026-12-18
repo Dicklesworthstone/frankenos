@@ -888,6 +888,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to `fos-refine objects-v1 16384 16384` JSON output.",
     )
     parser.add_argument("--seeds", type=int, default=DEFAULT_CAMPAIGN_SEEDS)
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Verbose unittest output (matches scripts/landing_gate.py PYTHON_SUITES).",
+    )
     args = parser.parse_args(argv)
 
     if args.unit:

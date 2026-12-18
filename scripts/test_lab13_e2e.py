@@ -2,20 +2,38 @@
 """LAB.13 G1 readiness (`fos-c1u0f` / `fos-pdsa`) unit + integrated E2E harness.
 
 Exercises `fos-h1ux`, `fos-c7e8`, and `fos-qcvc` across 6 frozen cases via
-fresh-process invocations of `scripts/check_lab13.py`, verifying clean-room
-sentinel-buffer provenance across x86_64 & aarch64, all 7 normalizer symbol
-classes, refusal preservation, side-effect divergence with identical return
-value, registered divergence attribution against `registries/graft_divergences.toml`,
-two-attempt determinism, canary non-leakage, and honest exit-2 on unknown cases.
+fresh-process invocations of `scripts/check_lab13.py` backed by REAL stock Linux
+`6.12.121` dual-arch captures (`registries/lab13_linux_traces.json`),
+`registries/linux_abi_layouts.json`, `registries/linux_abi_observations.json`,
+`registries/linux_abi_census.json`, `registries/linux_abi.toml`, and
+`registries/graft_divergences.toml`.
+
+Verifies:
+  - clean-room sentinel-buffer provenance across real `x86_64` & `aarch64` stock
+    Linux captures (`clock_gettime`, `pipe2`) plus `epoll_event` packed 12B vs 16B
+  - all 7 normalizer symbol classes (`pid`, `tid`, `fd`, `addr`, `time`,
+    `inode_dev`, `rand`) across real two-run stock Linux traces
+  - refusal preservation (`ENOENT -> EACCES` caught while normalizing nondeterminism)
+  - side-effect divergence caught even when syscall return value is identical,
+    naming first divergent syscall and retaining normalized trace
+  - registered divergence attribution against `registries/graft_divergences.toml`
+    cross-checked against `registries/linux_abi.toml`
+  - exact tree, run, attempt (1 & 2), case, and ordered step JSONL event logging
+    and strict reconciliation (rejecting omitted, duplicate, foreign, or mixed
+    attempt/run events)
+  - deterministic two-attempt replay equality, canary non-leakage across stdout,
+    stderr, replay commands, and JSONL logs, and honest exit-2 on unknown cases
 
 Prerequisites:
   - Python 3.11+
   - `scripts/check_lab13.py`
   - `registries/graft_divergences.toml`
-  - `registries/linux_abi_observations.json`
+  - `registries/lab13_linux_traces.json`
+  - `registries/linux_abi.toml`, `registries/linux_abi_layouts.json`,
+    `registries/linux_abi_observations.json`, `registries/linux_abi_census.json`
 
 Invocation:
-  python3 -IB scripts/test_lab13_e2e.py --unit --e2e
+  python3 -IB scripts/test_lab13_e2e.py --unit --e2e [--events-out PATH]
 """
 
 from __future__ import annotations
@@ -28,6 +46,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import uuid
@@ -49,11 +68,100 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
 )
 
 
+def current_tree_hash() -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown-tree"
+
+
+def reconcile_events(
+    events: list[dict[str, Any]],
+    *,
+    expected_cases: tuple[tuple[str, str], ...],
+    expected_run: str,
+    expected_tree: str,
+    required_attempts: tuple[int, ...] = (1, 2),
+) -> dict[str, Any]:
+    """Reconcile frozen case list against terminal JSONL attempt events (`fos-pdsa`)."""
+    expected_ids = {c for c, _ in expected_cases}
+    seen_pairs: Counter[tuple[str, int]] = Counter()
+    foreign: list[str] = []
+    mixed_binding: list[str] = []
+    failed_cases: set[str] = set()
+    passed_pairs: set[tuple[str, int]] = set()
+    first_divergence: str | None = None
+
+    for ev in events:
+        cid = ev.get("case")
+        att = ev.get("attempt")
+        if ev.get("run") != expected_run or ev.get("tree") != expected_tree:
+            mixed_binding.append(f"{cid}:run={ev.get('run')}:tree={ev.get('tree')}")
+            first_divergence = first_divergence or f"mixed_binding:{cid}"
+            continue
+        if cid not in expected_ids or att not in required_attempts:
+            foreign.append(f"{cid}@attempt={att}")
+            first_divergence = first_divergence or f"foreign_event:{cid}@attempt={att}"
+            continue
+        seen_pairs[(cid, att)] += 1
+        if ev.get("passed") is True and ev.get("leaked_canary") is False:
+            passed_pairs.add((cid, att))
+        else:
+            failed_cases.add(cid)
+            first_divergence = first_divergence or f"failed:{cid}@attempt={att}:{ev.get('reason')}"
+
+    duplicates = sorted(f"{c}@attempt={a}" for (c, a), cnt in seen_pairs.items() if cnt != 1)
+    missing = sorted(
+        f"{c}@attempt={a}"
+        for c in sorted(expected_ids)
+        for a in required_attempts
+        if seen_pairs[(c, a)] == 0
+    )
+    if duplicates and first_divergence is None:
+        first_divergence = f"duplicate:{duplicates[0]}"
+    if missing and first_divergence is None:
+        first_divergence = f"missing:{missing[0]}"
+
+    passed_cases = sorted(
+        c for c in expected_ids if all((c, a) in passed_pairs for a in required_attempts) and c not in failed_cases
+    )
+    unrun_cases = sorted(
+        c for c in expected_ids if any(seen_pairs[(c, a)] == 0 for a in required_attempts)
+    )
+    ok = (
+        len(passed_cases) == len(expected_ids)
+        and not failed_cases
+        and not duplicates
+        and not foreign
+        and not mixed_binding
+        and not missing
+    )
+    return {
+        "ok": ok,
+        "expected": len(expected_ids),
+        "passed": len(passed_cases),
+        "failed": len(failed_cases),
+        "unrun": len(unrun_cases),
+        "duplicates": duplicates,
+        "foreign": foreign,
+        "mixed_binding": mixed_binding,
+        "missing": missing,
+        "first_divergence": first_divergence,
+    }
+
+
 class Lab13UnitTests(unittest.TestCase):
     def test_sentinel_buffer_verification_and_clean_room_gate(self) -> None:
         r_ok = lab13.run_frozen_case("fos-h1ux-sentinel-observations-x86_64-and-aarch64-verified")
         r_bad = lab13.run_frozen_case("fos-h1ux-unpermitted-source-and-stride-mismatch-rejected")
-        self.assertTrue(r_ok["matched"])
+        self.assertTrue(r_ok["matched"], r_ok.get("errors"))
+        self.assertEqual(len(r_ok["x86_64"]), 2)
+        self.assertEqual(len(r_ok["aarch64"]), 2)
+        self.assertEqual(r_ok["epoll_event_strides"], {"x86_64": 12, "aarch64": 16})
         self.assertTrue(r_bad["matched"])
 
     def test_all_7_symbol_classes_and_refusal_preservation(self) -> None:
@@ -61,6 +169,7 @@ class Lab13UnitTests(unittest.TestCase):
         r_ref = lab13.run_frozen_case("fos-c7e8-refusal-change-preserved-while-normalizing-nondeterminism")
         self.assertTrue(r_ok["matched"])
         self.assertEqual(len(r_ok["symbol_classes_bound"]), 7)
+        self.assertTrue(all(r_ok["symbol_classes_bound"].values()))
         self.assertTrue(r_ref["matched"])
 
     def test_side_effect_divergence_and_registered_divergence(self) -> None:
@@ -69,11 +178,10 @@ class Lab13UnitTests(unittest.TestCase):
         self.assertTrue(r_se["matched"])
         self.assertTrue(r_reg["matched"])
 
-    def test_divergence_registry_rejects_unpermitted_clean_room_source(self) -> None:
-        import tempfile
-        with tempfile.TemporaryDirectory() as td:
-            bad = Path(td) / "bad.toml"
-            bad.write_text(
+    def test_divergence_registry_rejects_unpermitted_source_and_abi_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fos-lab13-div-") as td:
+            bad_src = Path(td) / "bad_src.toml"
+            bad_src.write_text(
                 'schema_version = 1\n'
                 '[[divergence]]\n'
                 'id = "DIV-999"\n'
@@ -87,7 +195,96 @@ class Lab13UnitTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):
-                lab13.load_divergence_registry(bad)
+                lab13.load_divergence_registry(bad_src)
+
+            bad_abi = Path(td) / "bad_abi.toml"
+            bad_abi.write_text(
+                'schema_version = 1\n'
+                '[[divergence]]\n'
+                'id = "DIV-998"\n'
+                'syscall = "kexec_load"\n'
+                'field = "errno"\n'
+                'linux_observed = "EPERM"\n'
+                'graft_expected = "EINVAL"\n'
+                'source = "plan Appendix B.3; man 2 kexec_load"\n'
+                'decision = "DEC-16"\n'
+                'owner = "GFT.01"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                lab13.load_divergence_registry(bad_abi)
+
+    def test_strace_ptrace_parser_captures_nr_name_and_errno(self) -> None:
+        sample = (
+            "[pid 4242] [257] openat(AT_FDCWD, \"probe.dat\", O_RDWR|O_CREAT, 0600) = 3\n"
+            "[  1] write(3, \"hello\", 5) = 5\n"
+            "4243  [  56] openat(AT_FDCWD, \"nonexistent_probe_target\", O_RDONLY) = -1 ENOENT (No such file)\n"
+            "+++ exited with 0 +++\n"
+        )
+        evs = lab13.parse_strace_events(sample)
+        self.assertEqual(len(evs), 3)
+        self.assertEqual((evs[0]["pid"], evs[0]["nr"], evs[0]["name"], evs[0]["errno"]), (4242, 257, "openat", None))
+        self.assertEqual((evs[1]["pid"], evs[1]["nr"], evs[1]["name"], evs[1]["errno"]), (None, 1, "write", None))
+        self.assertEqual((evs[2]["pid"], evs[2]["nr"], evs[2]["name"], evs[2]["errno"]), (4243, 56, "openat", "ENOENT"))
+
+    def test_standalone_compare_cli_passes_real_runs_and_catches_seeded_mutation(self) -> None:
+        ref, cand = lab13.sample_pair_all_7_classes("x86_64")
+        with tempfile.TemporaryDirectory(prefix="fos-lab13-cmp-") as td:
+            p_ref = Path(td) / "ref.json"
+            p_cand = Path(td) / "cand.json"
+            p_ref.write_text(json.dumps(ref), encoding="utf-8")
+            p_cand.write_text(json.dumps(cand), encoding="utf-8")
+            proc_ok = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER), "--compare", str(p_ref), str(p_cand)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            self.assertEqual(json.loads(proc_ok.stdout)["verdict"], "passed")
+
+            cand_bad = json.loads(json.dumps(cand))
+            cand_bad[2]["side_effects"] = [{"kind": "file_bytes", "path": "probe.dat", "bytes": "corrupt"}]
+            p_bad = Path(td) / "cand_bad.json"
+            p_bad.write_text(json.dumps(cand_bad), encoding="utf-8")
+            proc_bad = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER), "--compare", str(p_ref), str(p_bad)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 1)
+            rep_bad = json.loads(proc_bad.stdout)
+            self.assertEqual(rep_bad["reason_code"], "SIDE_EFFECT_DIVERGENCE")
+            self.assertEqual(rep_bad["first_divergent_syscall"]["syscall"], "write")
+
+    def test_reconciler_rejects_omitted_duplicate_foreign_and_mixed_attempt_events(self) -> None:
+        sample_cases = (("c1", "fos-h1ux"), ("c2", "fos-c7e8"))
+        valid = [
+            {"run": "r1", "tree": "t1", "attempt": a, "case": c, "passed": True, "leaked_canary": False}
+            for c, _ in sample_cases
+            for a in (1, 2)
+        ]
+        self.assertTrue(reconcile_events(valid, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"])
+        self.assertFalse(
+            reconcile_events(valid[:-1], expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
+        self.assertFalse(
+            reconcile_events(valid + [valid[0]], expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
+        foreign = valid + [
+            {"run": "r1", "tree": "t1", "attempt": 1, "case": "c99", "passed": True, "leaked_canary": False}
+        ]
+        self.assertFalse(
+            reconcile_events(foreign, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
+        mixed = list(valid)
+        mixed[0] = dict(mixed[0], run="r-other")
+        self.assertFalse(
+            reconcile_events(mixed, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
 
 
 def run_case_subprocess(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
@@ -109,85 +306,144 @@ def run_case_subprocess(case_id: str, canary: str) -> tuple[int, str, str, int, 
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
-def run_e2e() -> int:
-    if not CHECKER.is_file() or not lab13.DIVERGENCE_REGISTRY.is_file():
-        print(json.dumps({"verdict": "did_not_run", "reason": "missing checker or divergence registry"}))
+def run_e2e(events_out: Path | None = None) -> int:
+    required_files = (
+        CHECKER,
+        lab13.DIVERGENCE_REGISTRY,
+        lab13.LINUX_TRACES,
+        lab13.ABI_REGISTRY,
+        lab13.ABI_LAYOUTS,
+        lab13.ABI_OBSERVATIONS,
+        lab13.ABI_CENSUS,
+    )
+    if not all(p.is_file() for p in required_files):
+        print(json.dumps({"verdict": "did_not_run", "reason": "missing checker, trace capture, or ABI registries"}))
         return 2
 
+    tree = current_tree_hash()
     run_id = f"lab13-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_LAB13_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, Any]] = []
     first_divergence: str | None = None
+    step_num = 0
+    all_deterministic = True
 
-    for step, (case_id, unit) in enumerate(FROZEN_CASES, 1):
+    for case_id, unit in FROZEN_CASES:
         rc1, out1, err1, ms1, lk1 = run_case_subprocess(case_id, canary)
-        rc2, out2, _, ms2, lk2 = run_case_subprocess(case_id, canary)
-        leaked = lk1 or lk2
+        rc2, out2, err2, ms2, lk2 = run_case_subprocess(case_id, canary)
         deterministic = out1 == out2 and rc1 == rc2
-        matched = False
-        detail = "ok"
-        try:
-            p1 = json.loads(out1)
-            matched = rc1 == 0 and deterministic and not leaked and p1.get("matched") is True
-            if not matched:
-                detail = f"rc1={rc1} det={deterministic} leaked={leaked} err={err1[:160]!r}"
-        except json.JSONDecodeError as exc:
-            detail = f"invalid_json:{exc}"
-        if not matched and first_divergence is None:
-            first_divergence = f"{case_id}:{detail}"
-        events.append({
-            "run": run_id,
-            "step": step,
-            "case": case_id,
-            "unit": unit,
-            "embedding": "FixtureReadiness",
-            "passed": matched,
-            "deterministic_two_attempts": deterministic,
-            "leaked_canary": leaked,
-            "elapsed_ms": ms1 + ms2,
-            "detail": detail,
-            "replay_cmd": f"python3 -IB scripts/check_lab13.py --case {case_id}",
-        })
+        if not deterministic:
+            all_deterministic = False
+            first_divergence = first_divergence or f"nondeterministic:{case_id}"
 
-    rc_bad, _, _, _, _ = run_case_subprocess("unknown-foreign-lab13-case", canary)
-    unknown_exit2 = rc_bad == 2
+        for attempt, (rc, out, err, ms, lk) in (
+            (1, (rc1, out1, err1, ms1, lk1)),
+            (2, (rc2, out2, err2, ms2, lk2)),
+        ):
+            step_num += 1
+            matched = False
+            expected_v = "matched=true"
+            observed_v = f"rc={rc}"
+            reason = "ok"
+            try:
+                payload = json.loads(out)
+                expected_v = str(payload.get("expected_verdict", "matched=true"))
+                rep = payload.get("report", {})
+                if isinstance(rep, dict) and "verdict" in rep:
+                    observed_v = f"{rep.get('verdict')}/{rep.get('reason_code')}"
+                else:
+                    observed_v = "verified" if payload.get("matched") else f"unmatched:{payload.get('errors')}"
+                matched = rc == 0 and deterministic and not lk and payload.get("matched") is True
+                if not matched:
+                    reason = f"rc={rc} det={deterministic} leaked={lk} err={err[:120]!r}"
+            except json.JSONDecodeError as exc:
+                reason = f"invalid_json:{exc}"
+            if not matched and first_divergence is None:
+                first_divergence = f"{case_id}@attempt={attempt}:{reason}"
+            events.append({
+                "tree": tree,
+                "run": run_id,
+                "attempt": attempt,
+                "step": step_num,
+                "case": case_id,
+                "unit": unit,
+                "embedding": "FixtureReadiness",
+                "expected": expected_v,
+                "observed": observed_v,
+                "passed": matched,
+                "deterministic_two_attempts": deterministic,
+                "leaked_canary": lk,
+                "elapsed_ms": ms,
+                "reason": reason,
+                "first_divergence": None if matched else f"{case_id}:{reason}",
+                "replay_cmd": f"python3 -IB scripts/check_lab13.py --case {case_id}",
+            })
+
+    rc_bad, out_bad, err_bad, _, lk_bad = run_case_subprocess("unknown-foreign-lab13-case", canary)
+    unknown_exit2 = rc_bad == 2 and not lk_bad and canary not in out_bad and canary not in err_bad
     if not unknown_exit2 and first_divergence is None:
         first_divergence = f"unknown_case_rc={rc_bad}"
 
-    seen_counts = Counter(e["case"] for e in events)
-    duplicates = [k for k, v in seen_counts.items() if v != 1]
-    expected_ids = {c for c, _ in FROZEN_CASES}
-    missing = sorted(expected_ids - set(seen_counts))
-    passed_count = sum(1 for e in events if e["passed"])
-    failed_count = len(events) - passed_count
+    jsonl_text = "\n".join(json.dumps(ev, sort_keys=True) for ev in events) + "\n"
+    log_leaked_canary = canary in jsonl_text
+    if log_leaked_canary and first_divergence is None:
+        first_divergence = "canary_leaked_in_events_jsonl"
+
+    if events_out is not None:
+        events_out.parent.mkdir(parents=True, exist_ok=True)
+        events_out.write_text(jsonl_text, encoding="utf-8")
+        retained_events_path: str | None = str(events_out)
+    else:
+        with tempfile.NamedTemporaryFile(prefix="fos-lab13-events-", suffix=".jsonl", delete=True) as tf:
+            tf.write(jsonl_text.encode("utf-8"))
+            tf.flush()
+            parsed_back = [json.loads(line) for line in Path(tf.name).read_text(encoding="utf-8").splitlines()]
+            assert len(parsed_back) == len(events)
+        retained_events_path = None
+
+    rec = reconcile_events(
+        events,
+        expected_cases=FROZEN_CASES,
+        expected_run=run_id,
+        expected_tree=tree,
+    )
     fixture_digest = "sha256:" + hashlib.sha256(
         json.dumps(
-            [(e["case"], e["passed"], e["deterministic_two_attempts"]) for e in events],
+            [(e["case"], e["attempt"], e["passed"], e["deterministic_two_attempts"], e["observed"]) for e in events],
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
+    traces_sha256 = "sha256:" + hashlib.sha256(lab13.LINUX_TRACES.read_bytes()).hexdigest()
 
     all_ok = (
-        passed_count == len(FROZEN_CASES)
-        and failed_count == 0
-        and not duplicates
-        and not missing
+        rec["ok"]
+        and all_deterministic
         and unknown_exit2
+        and not log_leaked_canary
+        and first_divergence is None
     )
     summary = {
+        "tree": tree,
         "run": run_id,
         "target": "LAB.13 G1 readiness",
         "embedding": "FixtureReadiness",
         "qualifies_graft_product": False,
         "oracle_version": lab13.ORACLE_VERSION,
         "symbol_classes": list(lab13.NORMALIZER_SYMBOL_CLASSES),
+        "traces_fixture": str(lab13.LINUX_TRACES.relative_to(ROOT)),
+        "traces_sha256": traces_sha256,
         "fixture_digest": fixture_digest,
-        "expected": len(FROZEN_CASES),
-        "passed": passed_count,
-        "failed": failed_count,
-        "unrun": len(missing),
+        "expected": rec["expected"],
+        "passed": rec["passed"],
+        "failed": rec["failed"],
+        "unrun": rec["unrun"],
+        "events_logged": len(events),
+        "events_out": retained_events_path,
+        "duplicates": rec["duplicates"],
+        "foreign": rec["foreign"],
         "unknown_case_exit2": unknown_exit2,
-        "first_divergence": first_divergence,
+        "leaked_canary": log_leaked_canary,
+        "first_divergence": first_divergence or rec["first_divergence"],
         "verdict": "passed" if all_ok else "failed",
         "replay_cmd": "python3 -IB scripts/test_lab13_e2e.py --unit --e2e",
     }
@@ -199,6 +455,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="LAB.13 G1 readiness unit + E2E harness")
     parser.add_argument("--unit", action="store_true", help="Run unit tests")
     parser.add_argument("--e2e", action="store_true", help="Run integrated fresh-process E2E")
+    parser.add_argument("--events-out", type=Path, default=None, help="Optional path to retain redacted JSONL events")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Verbose unittest output")
     args = parser.parse_args()
     run_u = args.unit or not args.e2e
     run_e = args.e2e or not args.unit
@@ -209,7 +467,7 @@ def main() -> int:
         if not res.wasSuccessful():
             return 1
     if run_e:
-        return run_e2e()
+        return run_e2e(events_out=args.events_out)
     return 0
 
 

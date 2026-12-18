@@ -31,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from typing import Any, NamedTuple
 
@@ -136,15 +137,64 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def probe_external_tools() -> dict[str, str]:
+def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str, Any]:
+    """Run real Lean 4 type-checking on M7_labels.lean plus a seeded downward-flow rejection control."""
+    lean_bin = shutil.which("lean")
+    if not lean_bin or not Path(lean_bin).exists():
+        return {
+            "status": "did-not-run",
+            "reason": "lean not found on PATH",
+            "model_path": model_path.relative_to(ROOT).as_posix(),
+        }
+    ver_proc = subprocess.run([lean_bin, "--version"], capture_output=True, text=True, check=False, timeout=15)
+    version_line = (ver_proc.stdout.splitlines() or ["unknown"])[0].strip()
+
+    pos = subprocess.run([lean_bin, str(model_path)], capture_output=True, text=True, check=False, timeout=60)
+    pos_text = pos.stdout + "\n" + pos.stderr
+    pos_ok = pos.returncode == 0 and "sorry" not in pos_text.lower()
+
+    # Seeded negative control: attempting an unauthorized downward `.direct` flow from Alpha -> Public
+    # MUST be rejected by Lean's type-checker!
+    neg_src = (
+        model_path.read_text(encoding="utf-8")
+        + "\nexample : FosLabelAlgebra.FlowStep FosLabelAlgebra.Alpha FosLabelAlgebra.Public := .direct (by decide)\n"
+    )
+    neg = subprocess.run(
+        [lean_bin, "--stdin"],
+        input=neg_src,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    neg_rejected = neg.returncode != 0
+
+    ok = pos_ok and neg_rejected
+    return {
+        "status": "passed" if ok else "failed",
+        "lean_version": version_line,
+        "model_path": model_path.relative_to(ROOT).as_posix(),
+        "model_sha256": sha256_file(model_path),
+        "positive_exit": pos.returncode,
+        "positive_sorry_free": "sorry" not in pos_text.lower(),
+        "negative_downward_flow_rejected": neg_rejected,
+        "negative_exit": neg.returncode,
+    }
+
+
+def probe_external_tools(*, run_lean: bool = False) -> dict[str, Any]:
     tlc_bin = shutil.which("tlc") or shutil.which("tlc2") or os.environ.get("FOS_TLC_JAR")
     lean_bin = shutil.which("lean")
-    return {
+    lean_res: dict[str, Any] | None = verify_m7_lean() if (run_lean and lean_bin) else None
+    out: dict[str, Any] = {
         "external_tlc_lane": "did-not-run",
         "external_tlc_detected": "true" if (tlc_bin and Path(tlc_bin).exists()) else "false",
-        "external_lean_lane": "did-not-run",
+        "external_lean_lane": lean_res["status"] if lean_res is not None else "did-not-run",
         "external_lean_detected": "true" if (lean_bin and Path(lean_bin).exists()) else "false",
     }
+    if lean_res is not None:
+        out["external_lean_detail"] = lean_res
+    return out
 
 
 def _model_envelope(
@@ -1236,10 +1286,18 @@ def main(argv: list[str] | None = None) -> int:
         choices=("none", "stale-input", "stale-tool", "drop-m22", "forged-count", "wrong-gate"),
     )
 
+    sub.add_parser("lean-check", help="Run real Lean 4 type-check + negative downward-flow control on M7_labels.lean")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "model-check":
             res = CHECKERS[args.model](args.mutant)
+        elif args.cmd == "lean-check":
+            res = verify_m7_lean()
+            print(json.dumps(res, indent=2, sort_keys=True))
+            if res["status"] == "did-not-run":
+                return 2
+            return 0 if res["status"] == "passed" else 1
         else:
             receipts = build_valid_g1_receipts()
             if args.mutate == "stale-input":

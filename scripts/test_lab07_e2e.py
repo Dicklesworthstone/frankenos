@@ -1,18 +1,30 @@
 #!/usr/bin/env python3
 """LAB.07 G1 readiness (`fos-lceot` / `fos-rg1o`) unit + integrated E2E harness.
 
-Exercises `fos-9ydw` and `fos-fbo0` across 9 frozen cases via fresh-process
-invocations of `scripts/check_lab07.py`, verifying deterministic two-attempt
-replay equality, canary non-leakage, honest exit-2 `did-not-run` on missing/bad
-cases, and distinct non-green outcomes for regression vs missing target vs
-denominator shrinkage vs omitted mandatory case vs zero-test run.
+Exercises `fos-9ydw` and `fos-fbo0` across 11 frozen cases via fresh-process
+invocations of `scripts/check_lab07.py` backed by the published pass-list
+registry `registries/conformance_tier0_x86_64.toml` and `registries/linux_abi.toml`.
+Verifies:
+  - exact tree, run, attempt (1 & 2), case, and ordered step JSONL event logging
+  - frozen case reconciliation (rejecting missing, duplicate, foreign, or
+    mixed-attempt events)
+  - deterministic two-attempt replay equality
+  - canary non-leakage across stdout, stderr, replay commands, and JSONL logs
+  - honest exit-2 `did-not-run` on missing/bad cases
+  - distinct non-green outcomes for regression, hard failure, floor miss,
+    missing target, denominator shrinkage, floor lowering, omitted mandatory
+    case, zero-test run, and duplicate/foreign results
+  - oracle sensitivity control (mutating a negative-control outcome to a false
+    pass fails reconciliation)
 
 Prerequisites:
   - Python 3.11+
   - `scripts/check_lab07.py`
+  - `registries/conformance_tier0_x86_64.toml`
+  - `registries/linux_abi.toml`
 
 Invocation:
-  python3 -IB scripts/test_lab07_e2e.py --unit --e2e
+  python3 -IB scripts/test_lab07_e2e.py --unit --e2e [--events-out PATH]
 """
 
 from __future__ import annotations
@@ -25,6 +37,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import uuid
@@ -40,8 +53,10 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-9ydw-clean-tier0-roster-meets-90pct-floor", "fos-9ydw"),
     ("fos-9ydw-move-required-tier0-app-to-exclusions-rejected", "fos-9ydw"),
     ("fos-9ydw-downgrade-pass-row-without-decision-rejected", "fos-9ydw"),
+    ("fos-9ydw-lower-floor-without-decision-rejected", "fos-9ydw"),
     ("fos-9ydw-unargued-not-applicable-rejected", "fos-9ydw"),
     ("fos-fbo0-seeded-regression-fails-distinct-from-unrun", "fos-fbo0"),
+    ("fos-fbo0-hard-failure-fails-even-above-floor", "fos-fbo0"),
     ("fos-fbo0-missing-target-yields-did-not-run", "fos-fbo0"),
     ("fos-fbo0-omitted-mandatory-case-reports-missing-coverage", "fos-fbo0"),
     ("fos-fbo0-zero-test-run-never-passes", "fos-fbo0"),
@@ -49,29 +64,144 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
 )
 
 
+def current_tree_hash() -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown-tree"
+
+
+def reconcile_events(
+    events: list[dict[str, Any]],
+    *,
+    expected_cases: tuple[tuple[str, str], ...],
+    expected_run: str,
+    expected_tree: str,
+    required_attempts: tuple[int, ...] = (1, 2),
+) -> dict[str, Any]:
+    """Reconcile frozen case list against terminal JSONL attempt events (`fos-rg1o`)."""
+    expected_ids = {c for c, _ in expected_cases}
+    seen_pairs: Counter[tuple[str, int]] = Counter()
+    foreign: list[str] = []
+    mixed_binding: list[str] = []
+    failed_cases: set[str] = set()
+    passed_pairs: set[tuple[str, int]] = set()
+    first_divergence: str | None = None
+
+    for ev in events:
+        cid = ev.get("case")
+        att = ev.get("attempt")
+        if ev.get("run") != expected_run or ev.get("tree") != expected_tree:
+            mixed_binding.append(f"{cid}:run={ev.get('run')}:tree={ev.get('tree')}")
+            first_divergence = first_divergence or f"mixed_binding:{cid}"
+            continue
+        if cid not in expected_ids or att not in required_attempts:
+            foreign.append(f"{cid}@attempt={att}")
+            first_divergence = first_divergence or f"foreign_event:{cid}@attempt={att}"
+            continue
+        seen_pairs[(cid, att)] += 1
+        if ev.get("passed") is True and ev.get("leaked_canary") is False:
+            passed_pairs.add((cid, att))
+        else:
+            failed_cases.add(cid)
+            first_divergence = first_divergence or f"failed:{cid}@attempt={att}:{ev.get('reason')}"
+
+    duplicates = sorted(f"{c}@attempt={a}" for (c, a), cnt in seen_pairs.items() if cnt != 1)
+    missing = sorted(
+        f"{c}@attempt={a}"
+        for c in sorted(expected_ids)
+        for a in required_attempts
+        if seen_pairs[(c, a)] == 0
+    )
+    if duplicates and first_divergence is None:
+        first_divergence = f"duplicate:{duplicates[0]}"
+    if missing and first_divergence is None:
+        first_divergence = f"missing:{missing[0]}"
+
+    passed_cases = sorted(
+        c for c in expected_ids if all((c, a) in passed_pairs for a in required_attempts) and c not in failed_cases
+    )
+    unrun_cases = sorted(
+        c for c in expected_ids if any(seen_pairs[(c, a)] == 0 for a in required_attempts)
+    )
+    ok = (
+        len(passed_cases) == len(expected_ids)
+        and not failed_cases
+        and not duplicates
+        and not foreign
+        and not mixed_binding
+        and not missing
+    )
+    return {
+        "ok": ok,
+        "expected": len(expected_ids),
+        "passed": len(passed_cases),
+        "failed": len(failed_cases),
+        "unrun": len(unrun_cases),
+        "duplicates": duplicates,
+        "foreign": foreign,
+        "mixed_binding": mixed_binding,
+        "missing": missing,
+        "first_divergence": first_divergence,
+    }
+
+
 class Lab07UnitTests(unittest.TestCase):
-    def test_clean_tier0_roster_passes_90pct_floor(self) -> None:
+    def test_published_toml_registry_loads_and_matches_linux_abi_b3_rows(self) -> None:
+        reg = lab07.canonical_tier0_g1_registry()
+        self.assertEqual(reg.registry_id, "lab07-tier0-x86_64")
+        self.assertEqual(reg.arch, "x86_64")
+        self.assertEqual(reg.gate, "G1")
+        self.assertEqual(reg.floor_pct_target, 90.0)
+        self.assertEqual(reg.floor_status, "TARGET")
+        self.assertEqual(len(reg.cases), 14)
         res = lab07.run_frozen_case("fos-9ydw-clean-tier0-roster-meets-90pct-floor")
         self.assertTrue(res["matched"])
+        self.assertEqual(res["b3_refused_count"], 21)
         self.assertEqual(res["report"]["embedding"], "FixtureReadiness")
         self.assertFalse(res["report"]["qualifies_product_conformance"])
 
     def test_moving_required_tier0_app_to_exclusions_rejects_before_scoring(self) -> None:
         res = lab07.run_frozen_case("fos-9ydw-move-required-tier0-app-to-exclusions-rejected")
         self.assertTrue(res["matched"])
+        self.assertFalse(res["report"]["scored"])
         self.assertEqual(res["report"]["reason_code"], "DENOMINATOR_SHRINKAGE_DETECTED")
 
-    def test_regression_missing_target_omitted_case_and_zero_run_are_distinct(self) -> None:
+    def test_downgrade_lower_floor_and_unargued_not_applicable_reject_before_scoring(self) -> None:
+        r_down = lab07.run_frozen_case("fos-9ydw-downgrade-pass-row-without-decision-rejected")
+        r_flr = lab07.run_frozen_case("fos-9ydw-lower-floor-without-decision-rejected")
+        r_na = lab07.run_frozen_case("fos-9ydw-unargued-not-applicable-rejected")
+        self.assertTrue(r_down["matched"])
+        self.assertFalse(r_down["report"]["scored"])
+        self.assertTrue(r_flr["matched"])
+        self.assertFalse(r_flr["report"]["scored"])
+        self.assertTrue(r_na["matched"])
+        self.assertFalse(r_na["report"]["bad_reason"]["scored"])
+        self.assertFalse(r_na["report"]["non_b3_syscall"]["scored"])
+
+    def test_regression_hard_failure_missing_target_omitted_case_and_zero_run_are_distinct(self) -> None:
         r_reg = lab07.run_frozen_case("fos-fbo0-seeded-regression-fails-distinct-from-unrun")["report"]
+        r_hrd = lab07.run_frozen_case("fos-fbo0-hard-failure-fails-even-above-floor")["report"]
         r_tgt = lab07.run_frozen_case("fos-fbo0-missing-target-yields-did-not-run")["report"]
         r_omi = lab07.run_frozen_case("fos-fbo0-omitted-mandatory-case-reports-missing-coverage")["report"]
         r_zer = lab07.run_frozen_case("fos-fbo0-zero-test-run-never-passes")["report"]
         self.assertEqual(r_reg["verdict"], "failed")
+        self.assertEqual(r_hrd["verdict"], "failed")
         self.assertEqual(r_tgt["verdict"], "did_not_run")
         self.assertEqual(r_omi["verdict"], "did_not_run")
         self.assertEqual(r_zer["verdict"], "did_not_run")
-        codes = {r_reg["reason_code"], r_tgt["reason_code"], r_omi["reason_code"], r_zer["reason_code"]}
-        self.assertEqual(len(codes), 4)
+        codes = {
+            r_reg["reason_code"],
+            r_hrd["reason_code"],
+            r_tgt["reason_code"],
+            r_omi["reason_code"],
+            r_zer["reason_code"],
+        }
+        self.assertEqual(len(codes), 5)
 
     def test_section_29_10_compat_miss_vs_missing_vs_regression_distinction(self) -> None:
         frozen = lab07.canonical_tier0_g1_roster()
@@ -89,6 +219,117 @@ class Lab07UnitTests(unittest.TestCase):
         rep_unrun = lab07.evaluate_conformance_run(roster=frozen, frozen_roster=frozen, observed_results=obs_missing)
         self.assertEqual(rep_unrun["verdict"], "did_not_run")
         self.assertEqual(rep_unrun["unrun_count"], 1)
+
+    def test_floor_not_met_without_regression_fails_rc1(self) -> None:
+        frozen = lab07.canonical_tier0_g1_roster()
+        # Simulate a decision-approved downgrade of one mandatory pass row to expected-fail:
+        # denominator shrinkage is authorized by `decision_id`, zero regressions occur,
+        # yet 9/11 = 81.82% < 90.0% floor -> must fail with FLOOR_NOT_MET (rc=1).
+        approved_roster = tuple(
+            lab07.RosterRow(
+                r.case_id,
+                r.app_family,
+                r.suite,
+                r.tier,
+                r.arch,
+                "expected-fail" if r.case_id == "t0-busybox-ash-pipeline" else r.expected_status,
+                r.mandatory_tier0,
+                r.reason,
+                r.owner,
+                "DEC-99" if r.case_id == "t0-busybox-ash-pipeline" else r.decision_id,
+                r.refusal_syscall,
+            )
+            for r in frozen
+        )
+        obs = lab07.all_passing_observations(approved_roster)
+        rep = lab07.evaluate_conformance_run(roster=approved_roster, frozen_roster=frozen, observed_results=obs)
+        self.assertEqual(rep["verdict"], "failed")
+        self.assertEqual(rep["exit_code"], 1)
+        self.assertEqual(rep["reason_code"], "FLOOR_NOT_MET")
+        self.assertEqual(rep["regression_count"], 0)
+        self.assertLess(rep["pass_pct_of_applicable"], 90.0)
+
+    def test_standalone_cli_evaluates_published_toml_and_rejects_mutated_fixture(self) -> None:
+        reg = lab07.canonical_tier0_g1_registry()
+        obs = lab07.all_passing_observations(reg.cases)
+        with tempfile.TemporaryDirectory(prefix="fos-lab07-cli-") as td:
+            obs_path = Path(td) / "obs.json"
+            obs_path.write_text(json.dumps(obs), encoding="utf-8")
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-IB",
+                    str(CHECKER),
+                    "--roster",
+                    str(lab07.DEFAULT_ROSTER_PATH),
+                    "--observations",
+                    str(obs_path),
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            rep_ok = json.loads(proc_ok.stdout)
+            self.assertEqual(rep_ok["verdict"], "passed")
+            self.assertEqual(rep_ok["passed_count"], 10)
+
+            # Mutate the TOML roster to exclude `busybox` -> CLI must exit 2 before scoring!
+            bad_toml = Path(td) / "bad_roster.toml"
+            bad_toml.write_text(
+                lab07.DEFAULT_ROSTER_PATH.read_text(encoding="utf-8").replace(
+                    "[exclusions]\n",
+                    '[exclusions.busybox]\nreason = "unapproved"\nowner = "fixture"\n\n',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            proc_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-IB",
+                    str(CHECKER),
+                    "--roster",
+                    str(bad_toml),
+                    "--observations",
+                    str(obs_path),
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 2)
+            rep_bad = json.loads(proc_bad.stdout)
+            self.assertEqual(rep_bad["reason_code"], "DENOMINATOR_SHRINKAGE_DETECTED")
+            self.assertFalse(rep_bad["scored"])
+
+    def test_reconciler_rejects_omitted_duplicate_foreign_and_mixed_attempt_events(self) -> None:
+        sample_cases = (("c1", "fos-9ydw"), ("c2", "fos-fbo0"))
+        valid = [
+            {"run": "r1", "tree": "t1", "attempt": a, "case": c, "passed": True, "leaked_canary": False}
+            for c, _ in sample_cases
+            for a in (1, 2)
+        ]
+        self.assertTrue(reconcile_events(valid, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"])
+        self.assertFalse(
+            reconcile_events(valid[:-1], expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
+        self.assertFalse(
+            reconcile_events(valid + [valid[0]], expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
+        foreign = valid + [
+            {"run": "r1", "tree": "t1", "attempt": 1, "case": "c99", "passed": True, "leaked_canary": False}
+        ]
+        self.assertFalse(
+            reconcile_events(foreign, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
+        mixed = list(valid)
+        mixed[0] = dict(mixed[0], run="r-other")
+        self.assertFalse(
+            reconcile_events(mixed, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
 
 
 def run_case_subprocess(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
@@ -110,86 +351,139 @@ def run_case_subprocess(case_id: str, canary: str) -> tuple[int, str, str, int, 
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
-def run_e2e() -> int:
-    if not CHECKER.is_file():
-        print(json.dumps({"verdict": "did_not_run", "reason": f"missing checker {CHECKER}"}))
+def run_e2e(events_out: Path | None = None) -> int:
+    if (
+        not CHECKER.is_file()
+        or not lab07.DEFAULT_ROSTER_PATH.is_file()
+        or not lab07.DEFAULT_ABI_REGISTRY_PATH.is_file()
+    ):
+        print(json.dumps({"verdict": "did_not_run", "reason": "missing checker, roster, or ABI registry"}))
         return 2
 
+    tree = current_tree_hash()
     run_id = f"lab07-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_LAB07_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, Any]] = []
     first_divergence: str | None = None
+    step_num = 0
+    all_deterministic = True
 
-    for step, (case_id, unit) in enumerate(FROZEN_CASES, 1):
+    for case_id, unit in FROZEN_CASES:
         rc1, out1, err1, ms1, lk1 = run_case_subprocess(case_id, canary)
-        rc2, out2, _, ms2, lk2 = run_case_subprocess(case_id, canary)
-        leaked = lk1 or lk2
+        rc2, out2, err2, ms2, lk2 = run_case_subprocess(case_id, canary)
         deterministic = out1 == out2 and rc1 == rc2
-        matched = False
-        detail = "ok"
-        try:
-            p1 = json.loads(out1)
-            matched = rc1 == 0 and deterministic and not leaked and p1.get("matched") is True
-            if not matched:
-                detail = f"rc1={rc1} det={deterministic} leaked={leaked} err={err1[:160]!r}"
-        except json.JSONDecodeError as exc:
-            detail = f"invalid_json:{exc}"
-        if not matched and first_divergence is None:
-            first_divergence = f"{case_id}:{detail}"
-        events.append({
-            "run": run_id,
-            "step": step,
-            "case": case_id,
-            "unit": unit,
-            "embedding": "FixtureReadiness",
-            "passed": matched,
-            "deterministic_two_attempts": deterministic,
-            "leaked_canary": leaked,
-            "elapsed_ms": ms1 + ms2,
-            "detail": detail,
-            "replay_cmd": f"python3 -IB scripts/check_lab07.py --case {case_id}",
-        })
+        if not deterministic:
+            all_deterministic = False
+            first_divergence = first_divergence or f"nondeterministic:{case_id}"
+
+        for attempt, (rc, out, err, ms, lk) in (
+            (1, (rc1, out1, err1, ms1, lk1)),
+            (2, (rc2, out2, err2, ms2, lk2)),
+        ):
+            step_num += 1
+            matched = False
+            expected_v = "matched=true"
+            observed_v = f"rc={rc}"
+            reason = "ok"
+            try:
+                payload = json.loads(out)
+                expected_v = str(payload.get("expected_verdict", "matched=true"))
+                rep = payload.get("report", {})
+                observed_v = (
+                    f"{rep.get('verdict')}/{rep.get('reason_code')}"
+                    if isinstance(rep, dict) and "verdict" in rep
+                    else "compound-matched"
+                )
+                matched = rc == 0 and deterministic and not lk and payload.get("matched") is True
+                if not matched:
+                    reason = f"rc={rc} det={deterministic} leaked={lk} err={err[:120]!r}"
+            except json.JSONDecodeError as exc:
+                reason = f"invalid_json:{exc}"
+            if not matched and first_divergence is None:
+                first_divergence = f"{case_id}@attempt={attempt}:{reason}"
+            events.append({
+                "tree": tree,
+                "run": run_id,
+                "attempt": attempt,
+                "step": step_num,
+                "case": case_id,
+                "unit": unit,
+                "embedding": "FixtureReadiness",
+                "expected": expected_v,
+                "observed": observed_v,
+                "passed": matched,
+                "deterministic_two_attempts": deterministic,
+                "leaked_canary": lk,
+                "elapsed_ms": ms,
+                "reason": reason,
+                "first_divergence": None if matched else f"{case_id}:{reason}",
+                "replay_cmd": f"python3 -IB scripts/check_lab07.py --case {case_id}",
+            })
 
     # Honest exit-2 negative control on unknown case.
-    rc_bad, _, _, _, _ = run_case_subprocess("unknown-foreign-lab07-case", canary)
-    unknown_exit2 = rc_bad == 2
+    rc_bad, out_bad, err_bad, _, lk_bad = run_case_subprocess("unknown-foreign-lab07-case", canary)
+    unknown_exit2 = rc_bad == 2 and not lk_bad and canary not in out_bad and canary not in err_bad
     if not unknown_exit2 and first_divergence is None:
         first_divergence = f"unknown_case_rc={rc_bad}"
 
-    seen_counts = Counter(e["case"] for e in events)
-    duplicates = [k for k, v in seen_counts.items() if v != 1]
-    expected_ids = {c for c, _ in FROZEN_CASES}
-    missing = sorted(expected_ids - set(seen_counts))
-    passed_count = sum(1 for e in events if e["passed"])
-    failed_count = len(events) - passed_count
+    jsonl_text = "\n".join(json.dumps(ev, sort_keys=True) for ev in events) + "\n"
+    log_leaked_canary = canary in jsonl_text
+    if log_leaked_canary and first_divergence is None:
+        first_divergence = "canary_leaked_in_events_jsonl"
+
+    if events_out is not None:
+        events_out.parent.mkdir(parents=True, exist_ok=True)
+        events_out.write_text(jsonl_text, encoding="utf-8")
+        retained_events_path: str | None = str(events_out)
+    else:
+        with tempfile.NamedTemporaryFile(prefix="fos-lab07-events-", suffix=".jsonl", delete=True) as tf:
+            tf.write(jsonl_text.encode("utf-8"))
+            tf.flush()
+            parsed_back = [json.loads(line) for line in Path(tf.name).read_text(encoding="utf-8").splitlines()]
+            assert len(parsed_back) == len(events)
+        retained_events_path = None
+
+    rec = reconcile_events(
+        events,
+        expected_cases=FROZEN_CASES,
+        expected_run=run_id,
+        expected_tree=tree,
+    )
     fixture_digest = "sha256:" + hashlib.sha256(
         json.dumps(
-            [(e["case"], e["passed"], e["deterministic_two_attempts"]) for e in events],
+            [(e["case"], e["attempt"], e["passed"], e["deterministic_two_attempts"], e["observed"]) for e in events],
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
 
     all_ok = (
-        passed_count == len(FROZEN_CASES)
-        and failed_count == 0
-        and not duplicates
-        and not missing
+        rec["ok"]
+        and all_deterministic
         and unknown_exit2
+        and not log_leaked_canary
+        and first_divergence is None
     )
     summary = {
+        "tree": tree,
         "run": run_id,
         "target": "LAB.07 G1 readiness",
         "embedding": "FixtureReadiness",
         "qualifies_product_conformance": False,
         "oracle_version": lab07.ORACLE_VERSION,
+        "roster_registry": str(lab07.DEFAULT_ROSTER_PATH.relative_to(ROOT)),
         "roster_digest": lab07.roster_digest(lab07.canonical_tier0_g1_roster()),
         "fixture_digest": fixture_digest,
-        "expected": len(FROZEN_CASES),
-        "passed": passed_count,
-        "failed": failed_count,
-        "unrun": len(missing),
+        "expected": rec["expected"],
+        "passed": rec["passed"],
+        "failed": rec["failed"],
+        "unrun": rec["unrun"],
+        "events_logged": len(events),
+        "events_out": retained_events_path,
+        "duplicates": rec["duplicates"],
+        "foreign": rec["foreign"],
         "unknown_case_exit2": unknown_exit2,
-        "first_divergence": first_divergence,
+        "leaked_canary": log_leaked_canary,
+        "first_divergence": first_divergence or rec["first_divergence"],
         "verdict": "passed" if all_ok else "failed",
         "replay_cmd": "python3 -IB scripts/test_lab07_e2e.py --unit --e2e",
     }
@@ -201,6 +495,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="LAB.07 G1 readiness unit + E2E harness")
     parser.add_argument("--unit", action="store_true", help="Run unit tests")
     parser.add_argument("--e2e", action="store_true", help="Run integrated fresh-process E2E")
+    parser.add_argument("--events-out", type=Path, default=None, help="Optional path to retain redacted JSONL events")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Verbose unittest output")
     args = parser.parse_args()
     run_u = args.unit or not args.e2e
     run_e = args.e2e or not args.unit
@@ -211,7 +507,7 @@ def main() -> int:
         if not res.wasSuccessful():
             return 1
     if run_e:
-        return run_e2e()
+        return run_e2e(events_out=args.events_out)
     return 0
 
 

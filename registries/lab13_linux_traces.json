@@ -1,0 +1,864 @@
+{
+  "aarch64": {
+    "arch": "aarch64",
+    "clean_room_attested": true,
+    "embedding": "Hosted",
+    "kernel_release": "6.12.121-0-virt",
+    "raw_nondeterminism_differed": {
+      "addr": true,
+      "fd": true,
+      "inode_dev": true,
+      "pid": true,
+      "rand": true,
+      "tid": true,
+      "time": true
+    },
+    "recorder_sha256": "90563ca92121ae465101a713f992b186145f84c7a70f86c05c4856dc0c943f26",
+    "run_a": {
+      "ptrace_event_count": 4539,
+      "ptrace_saw_enoent_refusal": true,
+      "ptrace_verified_numbers": {
+        "clock_gettime": 113,
+        "getrandom": 278,
+        "mmap": 222,
+        "openat": 56,
+        "pipe2": 59,
+        "write": 64
+      },
+      "trace": [
+        {
+          "arguments": {},
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "getpid",
+          "errno": null,
+          "result": {
+            "sym": "pid",
+            "val": 360
+          },
+          "sequence": 1,
+          "side_effects": [],
+          "signals": [],
+          "thread": 360
+        },
+        {
+          "arguments": {
+            "flags": "O_RDWR|O_CREAT|O_TRUNC",
+            "path": "probe.dat"
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "stat": {
+              "ino_dev": {
+                "sym": "inode_dev",
+                "val": "2:3936"
+              }
+            }
+          },
+          "call": "openat",
+          "errno": null,
+          "result": {
+            "sym": "fd",
+            "val": 3
+          },
+          "sequence": 2,
+          "side_effects": [
+            {
+              "kind": "create",
+              "path": "probe.dat"
+            }
+          ],
+          "signals": [],
+          "thread": 360
+        },
+        {
+          "arguments": {
+            "fd": {
+              "sym": "fd",
+              "val": 3
+            },
+            "len": 5
+          },
+          "buffers_in": {
+            "data": "hello"
+          },
+          "buffers_out": {
+            "written_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+          },
+          "call": "write",
+          "errno": null,
+          "result": 5,
+          "sequence": 3,
+          "side_effects": [
+            {
+              "bytes": "hello",
+              "kind": "file_bytes",
+              "path": "probe.dat"
+            }
+          ],
+          "signals": [],
+          "thread": 360
+        },
+        {
+          "arguments": {
+            "len": 4096,
+            "prot": "PROT_READ|PROT_WRITE"
+          },
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "mmap",
+          "errno": null,
+          "result": {
+            "sym": "addr",
+            "val": "0xffff8bb55000"
+          },
+          "sequence": 4,
+          "side_effects": [],
+          "signals": [],
+          "thread": 360
+        },
+        {
+          "arguments": {
+            "clk": "CLOCK_MONOTONIC"
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "ts_ns": {
+              "sym": "time",
+              "val": 2517062000
+            }
+          },
+          "call": "clock_gettime",
+          "errno": null,
+          "result": 0,
+          "sequence": 5,
+          "side_effects": [],
+          "signals": [],
+          "thread": 360
+        },
+        {
+          "arguments": {
+            "len": 8
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "bytes": {
+              "sym": "rand",
+              "val": "868db07228a590e2"
+            }
+          },
+          "call": "getrandom",
+          "errno": null,
+          "result": 8,
+          "sequence": 6,
+          "side_effects": [],
+          "signals": [],
+          "thread": 360
+        },
+        {
+          "arguments": {
+            "flags": 0
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "read_fd": {
+              "sym": "fd",
+              "val": 4
+            },
+            "write_fd": {
+              "sym": "fd",
+              "val": 5
+            }
+          },
+          "call": "pipe2",
+          "errno": null,
+          "result": 0,
+          "sequence": 7,
+          "side_effects": [],
+          "signals": [],
+          "thread": 360
+        },
+        {
+          "arguments": {
+            "flags": "O_RDONLY",
+            "path": "nonexistent_probe_target"
+          },
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "openat",
+          "errno": "ENOENT",
+          "result": -1,
+          "sequence": 8,
+          "side_effects": [],
+          "signals": [],
+          "thread": 360
+        }
+      ]
+    },
+    "run_b": {
+      "ptrace_event_count": 4543,
+      "ptrace_saw_enoent_refusal": true,
+      "ptrace_verified_numbers": {
+        "clock_gettime": 113,
+        "getrandom": 278,
+        "mmap": 222,
+        "openat": 56,
+        "pipe2": 59,
+        "write": 64
+      },
+      "trace": [
+        {
+          "arguments": {},
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "getpid",
+          "errno": null,
+          "result": {
+            "sym": "pid",
+            "val": 364
+          },
+          "sequence": 1,
+          "side_effects": [],
+          "signals": [],
+          "thread": 364
+        },
+        {
+          "arguments": {
+            "flags": "O_RDWR|O_CREAT|O_TRUNC",
+            "path": "probe.dat"
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "stat": {
+              "ino_dev": {
+                "sym": "inode_dev",
+                "val": "2:3942"
+              }
+            }
+          },
+          "call": "openat",
+          "errno": null,
+          "result": {
+            "sym": "fd",
+            "val": 5
+          },
+          "sequence": 2,
+          "side_effects": [
+            {
+              "kind": "create",
+              "path": "probe.dat"
+            }
+          ],
+          "signals": [],
+          "thread": 364
+        },
+        {
+          "arguments": {
+            "fd": {
+              "sym": "fd",
+              "val": 5
+            },
+            "len": 5
+          },
+          "buffers_in": {
+            "data": "hello"
+          },
+          "buffers_out": {
+            "written_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+          },
+          "call": "write",
+          "errno": null,
+          "result": 5,
+          "sequence": 3,
+          "side_effects": [
+            {
+              "bytes": "hello",
+              "kind": "file_bytes",
+              "path": "probe.dat"
+            }
+          ],
+          "signals": [],
+          "thread": 364
+        },
+        {
+          "arguments": {
+            "len": 4096,
+            "prot": "PROT_READ|PROT_WRITE"
+          },
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "mmap",
+          "errno": null,
+          "result": {
+            "sym": "addr",
+            "val": "0xffff9354d000"
+          },
+          "sequence": 4,
+          "side_effects": [],
+          "signals": [],
+          "thread": 364
+        },
+        {
+          "arguments": {
+            "clk": "CLOCK_MONOTONIC"
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "ts_ns": {
+              "sym": "time",
+              "val": 4722580751
+            }
+          },
+          "call": "clock_gettime",
+          "errno": null,
+          "result": 0,
+          "sequence": 5,
+          "side_effects": [],
+          "signals": [],
+          "thread": 364
+        },
+        {
+          "arguments": {
+            "len": 8
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "bytes": {
+              "sym": "rand",
+              "val": "0a0a47c49edae078"
+            }
+          },
+          "call": "getrandom",
+          "errno": null,
+          "result": 8,
+          "sequence": 6,
+          "side_effects": [],
+          "signals": [],
+          "thread": 364
+        },
+        {
+          "arguments": {
+            "flags": 0
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "read_fd": {
+              "sym": "fd",
+              "val": 6
+            },
+            "write_fd": {
+              "sym": "fd",
+              "val": 7
+            }
+          },
+          "call": "pipe2",
+          "errno": null,
+          "result": 0,
+          "sequence": 7,
+          "side_effects": [],
+          "signals": [],
+          "thread": 364
+        },
+        {
+          "arguments": {
+            "flags": "O_RDONLY",
+            "path": "nonexistent_probe_target"
+          },
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "openat",
+          "errno": "ENOENT",
+          "result": -1,
+          "sequence": 8,
+          "side_effects": [],
+          "signals": [],
+          "thread": 364
+        }
+      ]
+    },
+    "schema_version": 1,
+    "sentinels": [
+      {
+        "arch": "aarch64",
+        "clean_room_attested": true,
+        "expected_changed_offsets": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "observed_after_hex": "020000000000000070bdd11e00000000",
+        "sentinel_before_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        "source": "probe:lab13-stock-linux-aarch64",
+        "stride_bytes": 16,
+        "syscall": "clock_gettime",
+        "syscall_nr": 113
+      },
+      {
+        "arch": "aarch64",
+        "clean_room_attested": true,
+        "expected_changed_offsets": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "observed_after_hex": "0400000005000000a5a5a5a5a5a5a5a5",
+        "sentinel_before_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        "source": "probe:lab13-stock-linux-aarch64",
+        "stride_bytes": 16,
+        "syscall": "pipe2",
+        "syscall_nr": 59
+      }
+    ],
+    "source": "probe:lab13-stock-linux-aarch64",
+    "strace_version": "strace -- version 6.13"
+  },
+  "x86_64": {
+    "arch": "x86_64",
+    "clean_room_attested": true,
+    "embedding": "Hosted",
+    "kernel_release": "6.12.121-0-virt",
+    "raw_nondeterminism_differed": {
+      "addr": true,
+      "fd": true,
+      "inode_dev": true,
+      "pid": true,
+      "rand": true,
+      "tid": true,
+      "time": true
+    },
+    "recorder_sha256": "90563ca92121ae465101a713f992b186145f84c7a70f86c05c4856dc0c943f26",
+    "run_a": {
+      "ptrace_event_count": 4348,
+      "ptrace_saw_enoent_refusal": true,
+      "ptrace_verified_numbers": {
+        "clock_gettime": 228,
+        "getrandom": 318,
+        "mmap": 9,
+        "openat": 257,
+        "pipe2": 293,
+        "write": 1
+      },
+      "trace": [
+        {
+          "arguments": {},
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "getpid",
+          "errno": null,
+          "result": {
+            "sym": "pid",
+            "val": 470
+          },
+          "sequence": 1,
+          "side_effects": [],
+          "signals": [],
+          "thread": 470
+        },
+        {
+          "arguments": {
+            "flags": "O_RDWR|O_CREAT|O_TRUNC",
+            "path": "probe.dat"
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "stat": {
+              "ino_dev": {
+                "sym": "inode_dev",
+                "val": "2:3816"
+              }
+            }
+          },
+          "call": "openat",
+          "errno": null,
+          "result": {
+            "sym": "fd",
+            "val": 3
+          },
+          "sequence": 2,
+          "side_effects": [
+            {
+              "kind": "create",
+              "path": "probe.dat"
+            }
+          ],
+          "signals": [],
+          "thread": 470
+        },
+        {
+          "arguments": {
+            "fd": {
+              "sym": "fd",
+              "val": 3
+            },
+            "len": 5
+          },
+          "buffers_in": {
+            "data": "hello"
+          },
+          "buffers_out": {
+            "written_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+          },
+          "call": "write",
+          "errno": null,
+          "result": 5,
+          "sequence": 3,
+          "side_effects": [
+            {
+              "bytes": "hello",
+              "kind": "file_bytes",
+              "path": "probe.dat"
+            }
+          ],
+          "signals": [],
+          "thread": 470
+        },
+        {
+          "arguments": {
+            "len": 4096,
+            "prot": "PROT_READ|PROT_WRITE"
+          },
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "mmap",
+          "errno": null,
+          "result": {
+            "sym": "addr",
+            "val": "0x7f3e75e49000"
+          },
+          "sequence": 4,
+          "side_effects": [],
+          "signals": [],
+          "thread": 470
+        },
+        {
+          "arguments": {
+            "clk": "CLOCK_MONOTONIC"
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "ts_ns": {
+              "sym": "time",
+              "val": 30674978224
+            }
+          },
+          "call": "clock_gettime",
+          "errno": null,
+          "result": 0,
+          "sequence": 5,
+          "side_effects": [],
+          "signals": [],
+          "thread": 470
+        },
+        {
+          "arguments": {
+            "len": 8
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "bytes": {
+              "sym": "rand",
+              "val": "3231b58212aa2fa2"
+            }
+          },
+          "call": "getrandom",
+          "errno": null,
+          "result": 8,
+          "sequence": 6,
+          "side_effects": [],
+          "signals": [],
+          "thread": 470
+        },
+        {
+          "arguments": {
+            "flags": 0
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "read_fd": {
+              "sym": "fd",
+              "val": 4
+            },
+            "write_fd": {
+              "sym": "fd",
+              "val": 5
+            }
+          },
+          "call": "pipe2",
+          "errno": null,
+          "result": 0,
+          "sequence": 7,
+          "side_effects": [],
+          "signals": [],
+          "thread": 470
+        },
+        {
+          "arguments": {
+            "flags": "O_RDONLY",
+            "path": "nonexistent_probe_target"
+          },
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "openat",
+          "errno": "ENOENT",
+          "result": -1,
+          "sequence": 8,
+          "side_effects": [],
+          "signals": [],
+          "thread": 470
+        }
+      ]
+    },
+    "run_b": {
+      "ptrace_event_count": 4350,
+      "ptrace_saw_enoent_refusal": true,
+      "ptrace_verified_numbers": {
+        "clock_gettime": 228,
+        "getrandom": 318,
+        "mmap": 9,
+        "openat": 257,
+        "pipe2": 293,
+        "write": 1
+      },
+      "trace": [
+        {
+          "arguments": {},
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "getpid",
+          "errno": null,
+          "result": {
+            "sym": "pid",
+            "val": 474
+          },
+          "sequence": 1,
+          "side_effects": [],
+          "signals": [],
+          "thread": 474
+        },
+        {
+          "arguments": {
+            "flags": "O_RDWR|O_CREAT|O_TRUNC",
+            "path": "probe.dat"
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "stat": {
+              "ino_dev": {
+                "sym": "inode_dev",
+                "val": "2:3822"
+              }
+            }
+          },
+          "call": "openat",
+          "errno": null,
+          "result": {
+            "sym": "fd",
+            "val": 5
+          },
+          "sequence": 2,
+          "side_effects": [
+            {
+              "kind": "create",
+              "path": "probe.dat"
+            }
+          ],
+          "signals": [],
+          "thread": 474
+        },
+        {
+          "arguments": {
+            "fd": {
+              "sym": "fd",
+              "val": 5
+            },
+            "len": 5
+          },
+          "buffers_in": {
+            "data": "hello"
+          },
+          "buffers_out": {
+            "written_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+          },
+          "call": "write",
+          "errno": null,
+          "result": 5,
+          "sequence": 3,
+          "side_effects": [
+            {
+              "bytes": "hello",
+              "kind": "file_bytes",
+              "path": "probe.dat"
+            }
+          ],
+          "signals": [],
+          "thread": 474
+        },
+        {
+          "arguments": {
+            "len": 4096,
+            "prot": "PROT_READ|PROT_WRITE"
+          },
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "mmap",
+          "errno": null,
+          "result": {
+            "sym": "addr",
+            "val": "0x7f959679d000"
+          },
+          "sequence": 4,
+          "side_effects": [],
+          "signals": [],
+          "thread": 474
+        },
+        {
+          "arguments": {
+            "clk": "CLOCK_MONOTONIC"
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "ts_ns": {
+              "sym": "time",
+              "val": 46318396465
+            }
+          },
+          "call": "clock_gettime",
+          "errno": null,
+          "result": 0,
+          "sequence": 5,
+          "side_effects": [],
+          "signals": [],
+          "thread": 474
+        },
+        {
+          "arguments": {
+            "len": 8
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "bytes": {
+              "sym": "rand",
+              "val": "cd6872630ae67d0c"
+            }
+          },
+          "call": "getrandom",
+          "errno": null,
+          "result": 8,
+          "sequence": 6,
+          "side_effects": [],
+          "signals": [],
+          "thread": 474
+        },
+        {
+          "arguments": {
+            "flags": 0
+          },
+          "buffers_in": {},
+          "buffers_out": {
+            "read_fd": {
+              "sym": "fd",
+              "val": 6
+            },
+            "write_fd": {
+              "sym": "fd",
+              "val": 7
+            }
+          },
+          "call": "pipe2",
+          "errno": null,
+          "result": 0,
+          "sequence": 7,
+          "side_effects": [],
+          "signals": [],
+          "thread": 474
+        },
+        {
+          "arguments": {
+            "flags": "O_RDONLY",
+            "path": "nonexistent_probe_target"
+          },
+          "buffers_in": {},
+          "buffers_out": {},
+          "call": "openat",
+          "errno": "ENOENT",
+          "result": -1,
+          "sequence": 8,
+          "side_effects": [],
+          "signals": [],
+          "thread": 474
+        }
+      ]
+    },
+    "schema_version": 1,
+    "sentinels": [
+      {
+        "arch": "x86_64",
+        "clean_room_attested": true,
+        "expected_changed_offsets": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "observed_after_hex": "1e00000000000000b0593b2800000000",
+        "sentinel_before_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        "source": "probe:lab13-stock-linux-x86_64",
+        "stride_bytes": 16,
+        "syscall": "clock_gettime",
+        "syscall_nr": 228
+      },
+      {
+        "arch": "x86_64",
+        "clean_room_attested": true,
+        "expected_changed_offsets": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "observed_after_hex": "0400000005000000a5a5a5a5a5a5a5a5",
+        "sentinel_before_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        "source": "probe:lab13-stock-linux-x86_64",
+        "stride_bytes": 16,
+        "syscall": "pipe2",
+        "syscall_nr": 293
+      }
+    ],
+    "source": "probe:lab13-stock-linux-x86_64",
+    "strace_version": "strace -- version 6.13"
+  }
+}

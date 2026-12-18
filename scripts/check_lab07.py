@@ -2,21 +2,34 @@
 """LAB.07 G1 readiness conformance harness & tiered pass-list verifier
 (`fos-lceot`: `fos-9ydw`, `fos-fbo0`, `fos-rg1o`; plan §§29.5, 14.5, 29.10).
 
-Enforces the three pass-list honesty rules (§29.5) and three-state verdict
-discipline (§29.10) on independent fixtures:
+Reads the published pass-list registry (`registries/conformance_tier0_x86_64.toml`),
+cross-checks every Appendix B.3 refusal citation against the live Tier 4 rows of
+`registries/linux_abi.toml`, and enforces the three pass-list honesty rules (§29.5)
+plus three-state verdict discipline (§29.10):
   1. No silent shrinkage (`fos-9ydw`): moving a required Tier 0 application or
-     mandatory passing case into `exclusions` or `not-applicable` without a
-     recorded decision is rejected BEFORE scoring (`DENOMINATOR_SHRINKAGE_DETECTED`).
+     mandatory passing case into `[exclusions]`, downgrading a `pass` row, or
+     lowering `floor_pct_target` without a recorded `decision_id` is rejected
+     BEFORE scoring (`scored: false`, exit 2).
   2. Applicability argued per test: `not-applicable` requires a valid refusal
-     citation (Appendix B.3 or outside-tier); `expected-fail` requires an owner
-     and reason.
-  3. Published denominator (`fos-fbo0`): every report states expected, passed,
-     expected_fail, not_applicable, measured_compat_misses, failed, and unrun
-     counts. Removing a mandatory passing case (`OMITTED_MANDATORY_CASE`),
-     executing zero cases (`ZERO_TEST_RUN`), missing a target (`MISSING_TARGET`),
-     duplicate or foreign cases (`DUPLICATE_CASE_RESULT` / `FOREIGN_CASE_RESULT`),
-     and seeded regressions (`SEEDED_REGRESSION_DETECTED`) each yield distinct
-     non-green outcomes.
+     citation (Appendix B.3 backed by a real `status="refused", tier=4` row in
+     `registries/linux_abi.toml`, or `OUTSIDE-TIER-0`); `expected-fail` requires
+     an explicit `owner` and `reason`.
+  3. Published denominator (`fos-fbo0`): every report states expected_applicable,
+     expected_mandatory_pass, passed_count, expected_fail_count,
+     not_applicable_count, measured_compat_miss_count, hard_failure_count,
+     regression_count, and unrun_count. Removing a mandatory passing case
+     (`OMITTED_MANDATORY_CASE`), executing zero cases (`ZERO_TEST_RUN`), missing
+     a target (`MISSING_TARGET`), duplicate or foreign cases
+     (`DUPLICATE_CASE_RESULT` / `FOREIGN_CASE_RESULT`), hard failures
+     (`HARD_FAILURE`), floor misses (`FLOOR_NOT_MET`), and seeded regressions
+     (`SEEDED_REGRESSION_DETECTED`) each yield distinct non-green outcomes.
+
+CLI modes:
+  - Frozen readiness case:
+      python3 -IB scripts/check_lab07.py --case <case_id>
+  - Standalone conformance evaluation (reusable by GFT.03 / GFT.20 / GFT.21):
+      python3 -IB scripts/check_lab07.py --roster <toml> --observations <json>
+        [--frozen <toml>] [--abi-registry <toml>] [--target-missing]
 
 Honest C5 discipline:
   - Emits `"embedding": "FixtureReadiness"` and
@@ -31,10 +44,17 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+from pathlib import Path
 import sys
+import tempfile
+import tomllib
 from typing import Any
 
-ORACLE_VERSION = "lab07-passlist-v1"
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ROSTER_PATH = ROOT / "registries" / "conformance_tier0_x86_64.toml"
+DEFAULT_ABI_REGISTRY_PATH = ROOT / "registries" / "linux_abi.toml"
+
+ORACLE_VERSION = "lab07-passlist-v2"
 TARGET_ARCH = "x86_64"
 TIER0_G1_FLOOR_PCT = 90.0
 VALID_EXPECTED_STATUSES = frozenset({"pass", "expected-fail", "not-applicable"})
@@ -46,6 +66,7 @@ B3_REFUSAL_CODES = frozenset({
     "B.3-raw-mem",
     "B.3-perf-event-open",
     "B.3-direct-port-io",
+    "B.3-host-clock-or-swap",
     "OUTSIDE-TIER-0",
 })
 
@@ -62,24 +83,99 @@ class RosterRow:
     reason: str
     owner: str
     decision_id: str | None = None
+    refusal_syscall: str | None = None
 
 
-def canonical_tier0_g1_roster() -> tuple[RosterRow, ...]:
-    """Frozen Tier 0 + Hybrid smoke x86_64 roster for G1 (`fos-9ydw`, §14.5, §29.5)."""
-    return (
-        RosterRow("t0-busybox-ash-pipeline", "busybox", "tier0-smoke", 0, TARGET_ARCH, "pass", True, "mandatory Tier 0 shell pipeline", "GFT.03"),
-        RosterRow("t0-busybox-file-ops", "busybox", "tier0-smoke", 0, TARGET_ARCH, "pass", True, "mandatory Tier 0 file ops", "GFT.03"),
-        RosterRow("t0-busybox-tcp-echo", "busybox", "tier0-smoke", 0, TARGET_ARCH, "pass", True, "mandatory Tier 0 TCP echo", "GFT.07"),
-        RosterRow("t0-busybox-http-fetch", "busybox", "tier0-smoke", 0, TARGET_ARCH, "pass", True, "mandatory Tier 0 HTTP fetch", "GFT.07"),
-        RosterRow("t0-static-musl-exec", "static-musl", "tier0-smoke", 0, TARGET_ARCH, "pass", True, "static Rust/musl ELF startup", "GFT.02"),
-        RosterRow("t0-static-musl-tls-threads", "static-musl", "tier0-smoke", 0, TARGET_ARCH, "pass", True, "static musl thread/TLS smoke", "GFT.02"),
-        RosterRow("t0-asupersync-smoke", "asupersync-bin", "tier0-smoke", 0, TARGET_ARCH, "pass", True, "stock asupersync test binary smoke", "GFT.03"),
-        RosterRow("t0-hybrid-service-smoke", "hybrid-service", "hybrid-smoke", 0, TARGET_ARCH, "pass", True, "hybrid system service smoke", "RTM.01"),
-        RosterRow("t0-gvisor-pipe-rw", "gvisor-subset", "gvisor-tier0", 0, TARGET_ARCH, "pass", True, "Tier 0 pipe read/write", "GFT.03"),
-        RosterRow("t0-gvisor-epoll-edge", "gvisor-subset", "gvisor-tier0", 0, TARGET_ARCH, "pass", True, "Tier 0 epoll readiness", "GFT.03"),
-        RosterRow("t0-gvisor-statx-compat", "gvisor-subset", "gvisor-tier0", 0, TARGET_ARCH, "expected-fail", False, "optional statx extended mask tracked for G2", "GFT.05"),
-        RosterRow("t0-gvisor-kexec-refused", "gvisor-subset", "gvisor-tier0", 0, TARGET_ARCH, "not-applicable", False, "B.3-kexec", "GFT.01"),
+@dataclass(frozen=True)
+class PassListRegistry:
+    registry_id: str
+    arch: str
+    gate: str
+    tier: int
+    floor_pct_target: float
+    floor_status: str
+    required_tier0_apps: tuple[str, ...]
+    cases: tuple[RosterRow, ...]
+    exclusions: dict[str, dict[str, Any]]
+    floor_decision_id: str | None = None
+    source_path: str | None = None
+
+
+def load_b3_refused_syscalls(abi_path: Path = DEFAULT_ABI_REGISTRY_PATH) -> frozenset[str]:
+    """Load the live Appendix B.3 permanent Tier 4 refusal syscall set from linux_abi.toml."""
+    if not abi_path.is_file():
+        raise FileNotFoundError(f"missing linux ABI registry: {abi_path}")
+    data = tomllib.loads(abi_path.read_text(encoding="utf-8"))
+    refused: set[str] = set()
+    for row in data.get("syscalls", []):
+        if (
+            row.get("status") == "refused"
+            and row.get("tier") == 4
+            and row.get("group") == "refused_by_design"
+            and isinstance(row.get("name"), str)
+        ):
+            refused.add(row["name"])
+    if not refused:
+        raise ValueError(f"no Tier 4 refused_by_design rows found in {abi_path}")
+    return frozenset(refused)
+
+
+def load_roster_toml(path: Path = DEFAULT_ROSTER_PATH) -> PassListRegistry:
+    """Parse a published LAB.07 pass-list TOML registry."""
+    if not path.is_file():
+        raise FileNotFoundError(f"missing pass-list registry: {path}")
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    if raw.get("schema_version") != 1:
+        raise ValueError(f"unsupported pass-list schema_version: {raw.get('schema_version')!r}")
+    rows: list[RosterRow] = []
+    for item in raw.get("cases", []):
+        rows.append(
+            RosterRow(
+                case_id=str(item["case_id"]),
+                app_family=str(item["app_family"]),
+                suite=str(item["suite"]),
+                tier=int(item["tier"]),
+                arch=str(item["arch"]),
+                expected_status=str(item["expected_status"]),
+                mandatory_tier0=bool(item["mandatory_tier0"]),
+                reason=str(item.get("reason", "")),
+                owner=str(item.get("owner", "")),
+                decision_id=item.get("decision_id"),
+                refusal_syscall=item.get("refusal_syscall"),
+            )
+        )
+    excl_raw = raw.get("exclusions", {})
+    if not isinstance(excl_raw, dict):
+        raise ValueError("pass-list `[exclusions]` must be a TOML table")
+    exclusions: dict[str, dict[str, Any]] = {}
+    for key, meta in excl_raw.items():
+        if not isinstance(meta, dict):
+            raise ValueError(f"exclusion `{key}` must be a table")
+        exclusions[str(key)] = dict(meta)
+    req_apps = tuple(str(a) for a in raw.get("required_tier0_apps", []))
+    return PassListRegistry(
+        registry_id=str(raw.get("registry_id", "")),
+        arch=str(raw.get("arch", "")),
+        gate=str(raw.get("gate", "")),
+        tier=int(raw.get("tier", 0)),
+        floor_pct_target=float(raw.get("floor_pct_target", TIER0_G1_FLOOR_PCT)),
+        floor_status=str(raw.get("floor_status", "TARGET")),
+        required_tier0_apps=req_apps,
+        cases=tuple(rows),
+        exclusions=exclusions,
+        floor_decision_id=raw.get("floor_decision_id"),
+        source_path=str(path),
     )
+
+
+def canonical_tier0_g1_registry(path: Path = DEFAULT_ROSTER_PATH) -> PassListRegistry:
+    """Load the published Tier 0 + Hybrid smoke x86_64 registry (`fos-9ydw`)."""
+    return load_roster_toml(path)
+
+
+def canonical_tier0_g1_roster(path: Path = DEFAULT_ROSTER_PATH) -> tuple[RosterRow, ...]:
+    """Return the frozen Tier 0 + Hybrid smoke x86_64 roster rows from the published registry."""
+    return load_roster_toml(path).cases
 
 
 def roster_digest(rows: tuple[RosterRow, ...]) -> str:
@@ -95,6 +191,7 @@ def roster_digest(rows: tuple[RosterRow, ...]) -> str:
             "reason": r.reason,
             "owner": r.owner,
             "decision_id": r.decision_id,
+            "refusal_syscall": r.refusal_syscall,
         }
         for r in rows
     ]
@@ -107,13 +204,30 @@ def validate_roster_against_frozen(
     candidate: tuple[RosterRow, ...],
     frozen: tuple[RosterRow, ...],
     exclusions: dict[str, dict[str, Any]] | None = None,
+    *,
+    b3_refused_syscalls: frozenset[str] | None = None,
+    required_tier0_apps: tuple[str, ...] | None = None,
+    candidate_floor_pct: float | None = None,
+    frozen_floor_pct: float = TIER0_G1_FLOOR_PCT,
+    floor_decision_id: str | None = None,
 ) -> tuple[bool, str | None, str | None]:
     """Validate candidate roster against the frozen Tier 0 G1 denominator (`fos-9ydw`).
 
     Returns `(ok, error_code, first_divergence)`.
-    Rejects ANY denominator shrinkage or silent exclusion BEFORE scoring!
+    Rejects ANY denominator shrinkage, silent exclusion, floor lowering without
+    decision, or unargued `not-applicable` BEFORE scoring!
     """
     exclusions = exclusions or {}
+    if b3_refused_syscalls is None:
+        b3_refused_syscalls = load_b3_refused_syscalls()
+
+    if candidate_floor_pct is not None and candidate_floor_pct < frozen_floor_pct and not floor_decision_id:
+        return (
+            False,
+            "FLOOR_LOWERED_WITHOUT_DECISION",
+            f"floor_pct_target lowered from {frozen_floor_pct:.2f}% to {candidate_floor_pct:.2f}% without decision_id",
+        )
+
     frozen_by_id = {r.case_id: r for r in frozen}
     cand_by_id: dict[str, RosterRow] = {}
     for row in candidate:
@@ -121,19 +235,29 @@ def validate_roster_against_frozen(
             return False, "DUPLICATE_ROSTER_ENTRY", f"duplicate roster entry `{row.case_id}`"
         if row.expected_status not in VALID_EXPECTED_STATUSES:
             return False, "INVALID_ROSTER_STATUS", f"{row.case_id}: invalid status `{row.expected_status}`"
-        if row.expected_status == "not-applicable" and row.reason not in B3_REFUSAL_CODES:
-            return (
-                False,
-                "UNARGUED_NOT_APPLICABLE",
-                f"{row.case_id}: not-applicable reason `{row.reason}` lacks Appendix B.3 or tier citation",
-            )
+        if row.expected_status == "not-applicable":
+            if row.reason not in B3_REFUSAL_CODES:
+                return (
+                    False,
+                    "UNARGUED_NOT_APPLICABLE",
+                    f"{row.case_id}: not-applicable reason `{row.reason}` lacks Appendix B.3 or tier citation",
+                )
+            if row.reason.startswith("B.3-"):
+                if not row.refusal_syscall or row.refusal_syscall not in b3_refused_syscalls:
+                    return (
+                        False,
+                        "UNARGUED_NOT_APPLICABLE",
+                        f"{row.case_id}: B.3 refusal_syscall `{row.refusal_syscall}` is not a Tier 4 refused row in registries/linux_abi.toml",
+                    )
         if row.expected_status == "expected-fail" and (not row.owner or not row.reason):
             return False, "UNOWNED_EXPECTED_FAIL", f"{row.case_id}: expected-fail requires owner and reason"
         cand_by_id[row.case_id] = row
 
     # Check exclusions table for moved required Tier 0 applications or cases (`fos-9ydw`).
-    frozen_mandatory_apps = {r.app_family for r in frozen if r.mandatory_tier0}
-    for excl_key, meta in exclusions.items():
+    frozen_mandatory_apps = set(required_tier0_apps or ()) | {
+        r.app_family for r in frozen if r.mandatory_tier0
+    }
+    for excl_key, meta in sorted(exclusions.items()):
         decision = meta.get("decision_id")
         if excl_key in frozen_mandatory_apps or (
             excl_key in frozen_by_id and frozen_by_id[excl_key].mandatory_tier0
@@ -173,14 +297,19 @@ def evaluate_conformance_run(
     target_present: bool = True,
     exclusions: dict[str, dict[str, Any]] | None = None,
     floor_pct: float = TIER0_G1_FLOOR_PCT,
+    frozen_floor_pct: float = TIER0_G1_FLOOR_PCT,
+    floor_decision_id: str | None = None,
+    required_tier0_apps: tuple[str, ...] | None = None,
+    b3_refused_syscalls: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Score a conformance run against the frozen Tier 0 pass list (`fos-9ydw`, `fos-fbo0`).
 
     Strictly distinguishes:
       - `passed` (rc=0)
-      - `failed` (rc=1): regression of a required pass case or hard failure or floor miss
-      - `did_not_run` (rc=2): missing target, denominator shrinkage, omitted mandatory case,
-        zero-test run, duplicate/foreign results
+      - `failed` (rc=1): regression of a required pass case, hard failure, or floor miss
+      - `did_not_run` (rc=2): missing target, denominator shrinkage (`scored=false`),
+        floor lowering without decision (`scored=false`), unargued not-applicable,
+        omitted mandatory case, zero-test run, duplicate/foreign results
     """
     frozen_digest = roster_digest(frozen_roster)
     cand_digest = roster_digest(roster)
@@ -192,9 +321,11 @@ def evaluate_conformance_run(
         "arch": TARGET_ARCH,
         "embedding": "FixtureReadiness",
         "qualifies_product_conformance": False,
+        "scored": False,
         "frozen_denominator_digest": frozen_digest,
         "candidate_denominator_digest": cand_digest,
         "floor_pct_target": floor_pct,
+        "floor_status": "TARGET",
         "expected_applicable": len(applicable),
         "expected_mandatory_pass": len(mandatory_pass),
         "not_applicable_count": len(not_applicable_rows),
@@ -216,7 +347,16 @@ def evaluate_conformance_run(
         base_report["first_divergence"] = "missing_target: x86_64 Tier 0 conformance target unavailable"
         return base_report
 
-    roster_ok, r_code, r_div = validate_roster_against_frozen(roster, frozen_roster, exclusions)
+    roster_ok, r_code, r_div = validate_roster_against_frozen(
+        roster,
+        frozen_roster,
+        exclusions,
+        b3_refused_syscalls=b3_refused_syscalls,
+        required_tier0_apps=required_tier0_apps,
+        candidate_floor_pct=floor_pct,
+        frozen_floor_pct=frozen_floor_pct,
+        floor_decision_id=floor_decision_id,
+    )
     if not roster_ok:
         base_report["reason_code"] = r_code
         base_report["first_divergence"] = r_div
@@ -283,6 +423,7 @@ def evaluate_conformance_run(
     pass_pct = (100.0 * passed / len(applicable)) if applicable else 0.0
 
     base_report.update({
+        "scored": True,
         "passed_count": passed,
         "expected_fail_count": expected_fail,
         "measured_compat_miss_count": compat_misses,
@@ -338,96 +479,299 @@ def all_passing_observations(roster: tuple[RosterRow, ...]) -> list[dict[str, An
 
 def run_frozen_case(case_id: str) -> dict[str, Any]:
     """Execute one frozen LAB.07 G1 readiness case against independent fixtures."""
-    frozen = canonical_tier0_g1_roster()
+    reg = canonical_tier0_g1_registry()
+    frozen = reg.cases
+    b3_refused = load_b3_refused_syscalls()
     clean_obs = all_passing_observations(frozen)
 
     if case_id == "fos-9ydw-clean-tier0-roster-meets-90pct-floor":
-        rep = evaluate_conformance_run(roster=frozen, frozen_roster=frozen, observed_results=clean_obs)
+        rep = evaluate_conformance_run(
+            roster=frozen,
+            frozen_roster=frozen,
+            observed_results=clean_obs,
+            exclusions=reg.exclusions,
+            floor_pct=reg.floor_pct_target,
+            frozen_floor_pct=reg.floor_pct_target,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
         ok = (
             rep["verdict"] == "passed"
             and rep["exit_code"] == 0
+            and rep["scored"] is True
             and rep["passed_count"] == 10
             and rep["expected_fail_count"] == 1
-            and rep["not_applicable_count"] == 1
+            and rep["not_applicable_count"] == 3
             and rep["unrun_count"] == 0
             and rep["pass_pct_of_applicable"] >= TIER0_G1_FLOOR_PCT
+            and len(b3_refused) == 21
         )
-        return {"case": case_id, "unit": "fos-9ydw", "matched": ok, "expected_verdict": "passed", "report": rep}
+        return {
+            "case": case_id,
+            "unit": "fos-9ydw",
+            "matched": ok,
+            "expected_verdict": "passed",
+            "registry_id": reg.registry_id,
+            "b3_refused_count": len(b3_refused),
+            "report": rep,
+        }
 
     if case_id == "fos-9ydw-move-required-tier0-app-to-exclusions-rejected":
-        exclusions = {"busybox": {"reason": "deferred in fixture", "decision_id": None}}
+        # Exact fos-9ydw Notes control: load a real TOML fixture moving required Tier 0
+        # app `busybox` into `[exclusions]` and reject the changed denominator BEFORE scoring!
+        raw_toml = DEFAULT_ROSTER_PATH.read_text(encoding="utf-8")
+        mutated_toml = raw_toml.replace(
+            "[exclusions]\n",
+            '[exclusions.busybox]\nreason = "deferred in fixture"\nowner = "fixture"\n\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory(prefix="fos-lab07-excl-") as td:
+            mut_path = Path(td) / "conformance_tier0_x86_64.toml"
+            mut_path.write_text(mutated_toml, encoding="utf-8")
+            cand_reg = load_roster_toml(mut_path)
         rep = evaluate_conformance_run(
-            roster=frozen, frozen_roster=frozen, observed_results=clean_obs, exclusions=exclusions
+            roster=cand_reg.cases,
+            frozen_roster=frozen,
+            observed_results=clean_obs,
+            exclusions=cand_reg.exclusions,
+            floor_pct=cand_reg.floor_pct_target,
+            frozen_floor_pct=reg.floor_pct_target,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
         )
         ok = (
             rep["verdict"] == "did_not_run"
             and rep["exit_code"] == 2
+            and rep["scored"] is False
             and rep["reason_code"] == "DENOMINATOR_SHRINKAGE_DETECTED"
             and "busybox" in (rep["first_divergence"] or "")
         )
-        return {"case": case_id, "unit": "fos-9ydw", "matched": ok, "expected_verdict": "did_not_run/DENOMINATOR_SHRINKAGE_DETECTED", "report": rep}
+        return {
+            "case": case_id,
+            "unit": "fos-9ydw",
+            "matched": ok,
+            "expected_verdict": "did_not_run/DENOMINATOR_SHRINKAGE_DETECTED",
+            "report": rep,
+        }
 
     if case_id == "fos-9ydw-downgrade-pass-row-without-decision-rejected":
         mutated = tuple(
             RosterRow(
-                r.case_id, r.app_family, r.suite, r.tier, r.arch,
+                r.case_id,
+                r.app_family,
+                r.suite,
+                r.tier,
+                r.arch,
                 "expected-fail" if r.case_id == "t0-busybox-ash-pipeline" else r.expected_status,
-                r.mandatory_tier0, r.reason, r.owner, None,
+                r.mandatory_tier0,
+                r.reason,
+                r.owner,
+                None,
+                r.refusal_syscall,
             )
             for r in frozen
         )
-        rep = evaluate_conformance_run(roster=mutated, frozen_roster=frozen, observed_results=clean_obs)
+        rep = evaluate_conformance_run(
+            roster=mutated,
+            frozen_roster=frozen,
+            observed_results=clean_obs,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
         ok = (
             rep["verdict"] == "did_not_run"
             and rep["exit_code"] == 2
+            and rep["scored"] is False
             and rep["reason_code"] == "DENOMINATOR_SHRINKAGE_DETECTED"
         )
-        return {"case": case_id, "unit": "fos-9ydw", "matched": ok, "expected_verdict": "did_not_run/DENOMINATOR_SHRINKAGE_DETECTED", "report": rep}
+        return {
+            "case": case_id,
+            "unit": "fos-9ydw",
+            "matched": ok,
+            "expected_verdict": "did_not_run/DENOMINATOR_SHRINKAGE_DETECTED",
+            "report": rep,
+        }
 
-    if case_id == "fos-9ydw-unargued-not-applicable-rejected":
-        mutated = tuple(
-            RosterRow(
-                r.case_id, r.app_family, r.suite, r.tier, r.arch,
-                r.expected_status, r.mandatory_tier0,
-                "too hard right now" if r.expected_status == "not-applicable" else r.reason,
-                r.owner, r.decision_id,
-            )
-            for r in frozen
+    if case_id == "fos-9ydw-lower-floor-without-decision-rejected":
+        rep = evaluate_conformance_run(
+            roster=frozen,
+            frozen_roster=frozen,
+            observed_results=clean_obs,
+            floor_pct=80.0,
+            frozen_floor_pct=reg.floor_pct_target,
+            floor_decision_id=None,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
         )
-        rep = evaluate_conformance_run(roster=mutated, frozen_roster=frozen, observed_results=clean_obs)
         ok = (
             rep["verdict"] == "did_not_run"
             and rep["exit_code"] == 2
-            and rep["reason_code"] == "UNARGUED_NOT_APPLICABLE"
+            and rep["scored"] is False
+            and rep["reason_code"] == "FLOOR_LOWERED_WITHOUT_DECISION"
         )
-        return {"case": case_id, "unit": "fos-9ydw", "matched": ok, "expected_verdict": "did_not_run/UNARGUED_NOT_APPLICABLE", "report": rep}
+        return {
+            "case": case_id,
+            "unit": "fos-9ydw",
+            "matched": ok,
+            "expected_verdict": "did_not_run/FLOOR_LOWERED_WITHOUT_DECISION",
+            "report": rep,
+        }
+
+    if case_id == "fos-9ydw-unargued-not-applicable-rejected":
+        mutated_bad_reason = tuple(
+            RosterRow(
+                r.case_id,
+                r.app_family,
+                r.suite,
+                r.tier,
+                r.arch,
+                r.expected_status,
+                r.mandatory_tier0,
+                "too hard right now" if r.case_id == "t0-gvisor-kexec-refused" else r.reason,
+                r.owner,
+                r.decision_id,
+                r.refusal_syscall,
+            )
+            for r in frozen
+        )
+        rep1 = evaluate_conformance_run(
+            roster=mutated_bad_reason,
+            frozen_roster=frozen,
+            observed_results=clean_obs,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
+        # Also reject citing a non-Tier-4 syscall (`read`) as an Appendix B.3 refusal!
+        mutated_non_b3_call = tuple(
+            RosterRow(
+                r.case_id,
+                r.app_family,
+                r.suite,
+                r.tier,
+                r.arch,
+                r.expected_status,
+                r.mandatory_tier0,
+                r.reason,
+                r.owner,
+                r.decision_id,
+                "read" if r.case_id == "t0-gvisor-kexec-refused" else r.refusal_syscall,
+            )
+            for r in frozen
+        )
+        rep2 = evaluate_conformance_run(
+            roster=mutated_non_b3_call,
+            frozen_roster=frozen,
+            observed_results=clean_obs,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
+        ok = (
+            rep1["verdict"] == "did_not_run"
+            and rep1["exit_code"] == 2
+            and rep1["scored"] is False
+            and rep1["reason_code"] == "UNARGUED_NOT_APPLICABLE"
+            and rep2["verdict"] == "did_not_run"
+            and rep2["exit_code"] == 2
+            and rep2["scored"] is False
+            and rep2["reason_code"] == "UNARGUED_NOT_APPLICABLE"
+        )
+        return {
+            "case": case_id,
+            "unit": "fos-9ydw",
+            "matched": ok,
+            "expected_verdict": "did_not_run/UNARGUED_NOT_APPLICABLE",
+            "report": {"bad_reason": rep1, "non_b3_syscall": rep2},
+        }
 
     if case_id == "fos-fbo0-seeded-regression-fails-distinct-from-unrun":
         obs = [dict(x) for x in clean_obs]
         for x in obs:
             if x["case_id"] == "t0-busybox-tcp-echo":
                 x["outcome"] = "compat-miss"
-        rep = evaluate_conformance_run(roster=frozen, frozen_roster=frozen, observed_results=obs)
+        rep = evaluate_conformance_run(
+            roster=frozen,
+            frozen_roster=frozen,
+            observed_results=obs,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
         ok = (
             rep["verdict"] == "failed"
             and rep["exit_code"] == 1
+            and rep["scored"] is True
             and rep["reason_code"] == "SEEDED_REGRESSION_DETECTED"
             and rep["regression_count"] == 1
             and rep["measured_compat_miss_count"] == 1
             and rep["unrun_count"] == 0
         )
-        return {"case": case_id, "unit": "fos-fbo0", "matched": ok, "expected_verdict": "failed/SEEDED_REGRESSION_DETECTED", "report": rep}
+        return {
+            "case": case_id,
+            "unit": "fos-fbo0",
+            "matched": ok,
+            "expected_verdict": "failed/SEEDED_REGRESSION_DETECTED",
+            "report": rep,
+        }
+
+    if case_id == "fos-fbo0-hard-failure-fails-even-above-floor":
+        obs = [dict(x) for x in clean_obs]
+        for x in obs:
+            if x["case_id"] == "t0-gvisor-statx-compat":
+                x["outcome"] = "hard-failure"
+        rep = evaluate_conformance_run(
+            roster=frozen,
+            frozen_roster=frozen,
+            observed_results=obs,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
+        ok = (
+            rep["verdict"] == "failed"
+            and rep["exit_code"] == 1
+            and rep["scored"] is True
+            and rep["reason_code"] == "HARD_FAILURE"
+            and rep["hard_failure_count"] == 1
+            and rep["pass_pct_of_applicable"] >= TIER0_G1_FLOOR_PCT
+        )
+        return {
+            "case": case_id,
+            "unit": "fos-fbo0",
+            "matched": ok,
+            "expected_verdict": "failed/HARD_FAILURE",
+            "report": rep,
+        }
 
     if case_id == "fos-fbo0-missing-target-yields-did-not-run":
         rep = evaluate_conformance_run(
-            roster=frozen, frozen_roster=frozen, observed_results=clean_obs, target_present=False
+            roster=frozen,
+            frozen_roster=frozen,
+            observed_results=clean_obs,
+            target_present=False,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
         )
-        ok = rep["verdict"] == "did_not_run" and rep["exit_code"] == 2 and rep["reason_code"] == "MISSING_TARGET"
-        return {"case": case_id, "unit": "fos-fbo0", "matched": ok, "expected_verdict": "did_not_run/MISSING_TARGET", "report": rep}
+        ok = (
+            rep["verdict"] == "did_not_run"
+            and rep["exit_code"] == 2
+            and rep["scored"] is False
+            and rep["reason_code"] == "MISSING_TARGET"
+        )
+        return {
+            "case": case_id,
+            "unit": "fos-fbo0",
+            "matched": ok,
+            "expected_verdict": "did_not_run/MISSING_TARGET",
+            "report": rep,
+        }
 
     if case_id == "fos-fbo0-omitted-mandatory-case-reports-missing-coverage":
         shortened = [x for x in clean_obs if x["case_id"] != "t0-hybrid-service-smoke"]
-        rep = evaluate_conformance_run(roster=frozen, frozen_roster=frozen, observed_results=shortened)
+        rep = evaluate_conformance_run(
+            roster=frozen,
+            frozen_roster=frozen,
+            observed_results=shortened,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
         ok = (
             rep["verdict"] == "did_not_run"
             and rep["exit_code"] == 2
@@ -435,18 +779,53 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
             and rep["unrun_count"] == 1
             and "t0-hybrid-service-smoke" in rep.get("missing_cases", [])
         )
-        return {"case": case_id, "unit": "fos-fbo0", "matched": ok, "expected_verdict": "did_not_run/OMITTED_MANDATORY_CASE", "report": rep}
+        return {
+            "case": case_id,
+            "unit": "fos-fbo0",
+            "matched": ok,
+            "expected_verdict": "did_not_run/OMITTED_MANDATORY_CASE",
+            "report": rep,
+        }
 
     if case_id == "fos-fbo0-zero-test-run-never-passes":
-        rep = evaluate_conformance_run(roster=frozen, frozen_roster=frozen, observed_results=[])
-        ok = rep["verdict"] == "did_not_run" and rep["exit_code"] == 2 and rep["reason_code"] == "ZERO_TEST_RUN"
-        return {"case": case_id, "unit": "fos-fbo0", "matched": ok, "expected_verdict": "did_not_run/ZERO_TEST_RUN", "report": rep}
+        rep = evaluate_conformance_run(
+            roster=frozen,
+            frozen_roster=frozen,
+            observed_results=[],
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
+        ok = (
+            rep["verdict"] == "did_not_run"
+            and rep["exit_code"] == 2
+            and rep["scored"] is False
+            and rep["reason_code"] == "ZERO_TEST_RUN"
+        )
+        return {
+            "case": case_id,
+            "unit": "fos-fbo0",
+            "matched": ok,
+            "expected_verdict": "did_not_run/ZERO_TEST_RUN",
+            "report": rep,
+        }
 
     if case_id == "fos-fbo0-duplicate-and-foreign-results-rejected":
         dup = clean_obs + [clean_obs[0]]
-        rep_dup = evaluate_conformance_run(roster=frozen, frozen_roster=frozen, observed_results=dup)
+        rep_dup = evaluate_conformance_run(
+            roster=frozen,
+            frozen_roster=frozen,
+            observed_results=dup,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
         foreign = clean_obs + [{"case_id": "t99-invented-case", "outcome": "passed"}]
-        rep_for = evaluate_conformance_run(roster=frozen, frozen_roster=frozen, observed_results=foreign)
+        rep_for = evaluate_conformance_run(
+            roster=frozen,
+            frozen_roster=frozen,
+            observed_results=foreign,
+            required_tier0_apps=reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
         ok = (
             rep_dup["verdict"] == "did_not_run"
             and rep_dup["reason_code"] == "DUPLICATE_CASE_RESULT"
@@ -466,15 +845,59 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="LAB.07 G1 readiness conformance pass-list verifier")
-    parser.add_argument("--case", required=True, help="Frozen LAB.07 case ID to execute")
+    parser.add_argument("--case", help="Frozen LAB.07 readiness case ID to execute")
+    parser.add_argument("--roster", type=Path, help="Candidate pass-list TOML path")
+    parser.add_argument("--frozen", type=Path, default=DEFAULT_ROSTER_PATH, help="Frozen baseline TOML path")
+    parser.add_argument("--observations", type=Path, help="JSON file of observed case outcomes")
+    parser.add_argument("--abi-registry", type=Path, default=DEFAULT_ABI_REGISTRY_PATH, help="linux_abi.toml path")
+    parser.add_argument("--target-missing", action="store_true", help="Report target missing (did_not_run)")
     args = parser.parse_args()
-    try:
-        out = run_frozen_case(args.case)
-    except ValueError as exc:
-        print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}))
-        return 2
-    print(json.dumps(out, sort_keys=True))
-    return 0 if out["matched"] else 1
+
+    if args.case:
+        try:
+            out = run_frozen_case(args.case)
+        except (ValueError, FileNotFoundError) as exc:
+            print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True))
+            return 2
+        print(json.dumps(out, sort_keys=True))
+        return 0 if out["matched"] else 1
+
+    if args.roster is not None and args.observations is not None:
+        try:
+            frozen_reg = load_roster_toml(args.frozen)
+            cand_reg = load_roster_toml(args.roster)
+            b3_refused = load_b3_refused_syscalls(args.abi_registry)
+            obs_payload = json.loads(args.observations.read_text(encoding="utf-8"))
+            if not isinstance(obs_payload, list):
+                raise ValueError("observations JSON must be a list of {case_id, outcome}")
+        except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+            print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True))
+            return 2
+        rep = evaluate_conformance_run(
+            roster=cand_reg.cases,
+            frozen_roster=frozen_reg.cases,
+            observed_results=obs_payload,
+            target_present=not args.target_missing,
+            exclusions=cand_reg.exclusions,
+            floor_pct=cand_reg.floor_pct_target,
+            frozen_floor_pct=frozen_reg.floor_pct_target,
+            floor_decision_id=cand_reg.floor_decision_id,
+            required_tier0_apps=frozen_reg.required_tier0_apps,
+            b3_refused_syscalls=b3_refused,
+        )
+        print(json.dumps(rep, sort_keys=True))
+        return int(rep["exit_code"])
+
+    print(
+        json.dumps(
+            {
+                "verdict": "did_not_run",
+                "reason": "specify --case <id> or both --roster <toml> and --observations <json>",
+            },
+            sort_keys=True,
+        )
+    )
+    return 2
 
 
 if __name__ == "__main__":

@@ -1,0 +1,191 @@
+# FrankenOS LAB.07 G1 Tier 0 + Hybrid Smoke Pass-List Registry (`x86_64`)
+# Plan §§14.5, 29.5, 29.10; Beads: `fos-9ydw`, `fos-fbo0`, `fos-rg1o`, `fos-lceot`.
+#
+# Rules enforced mechanically by `scripts/check_lab07.py`:
+#   1. No silent shrinkage: a mandatory `pass` case or required Tier 0 app
+#      cannot move to `exclusions`, `expected-fail`, or `not-applicable`
+#      without a recorded `decision_id`.
+#   2. Applicability is argued per test: every `not-applicable` row cites
+#      either an Appendix B.3 permanent Tier 4 refusal verified against
+#      `registries/linux_abi.toml` (`status = "refused"`, `tier = 4`) or an
+#      explicit out-of-tier citation (`OUTSIDE-TIER-0`).
+#   3. Published denominator: every report publishes expected, passed,
+#      expected_fail, not_applicable, measured_compat_misses, failed, and
+#      unrun counts; the `[TARGET]` floor (`floor_pct_target`) may be raised
+#      after a measured baseline and never lowered without a decision revision.
+
+schema_version = 1
+registry_id = "lab07-tier0-x86_64"
+arch = "x86_64"
+gate = "G1"
+tier = 0
+floor_pct_target = 90.0
+floor_status = "TARGET"
+required_tier0_apps = [
+  "busybox",
+  "static-musl",
+  "asupersync-bin",
+  "hybrid-service",
+  "gvisor-subset",
+]
+
+[exclusions]
+# Empty in the frozen Tier 0 G1 baseline. Any future exclusion of a required
+# Tier 0 application or mandatory pass case requires a recorded `decision_id`.
+
+[[cases]]
+case_id = "t0-busybox-ash-pipeline"
+app_family = "busybox"
+suite = "tier0-smoke"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "mandatory Tier 0 shell pipeline (fork/vfork/execve/wait4/exit_group)"
+owner = "GFT.03"
+
+[[cases]]
+case_id = "t0-busybox-file-ops"
+app_family = "busybox"
+suite = "tier0-smoke"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "mandatory Tier 0 file open/read/write/stat/unlink operations"
+owner = "GFT.03"
+
+[[cases]]
+case_id = "t0-busybox-tcp-echo"
+app_family = "busybox"
+suite = "tier0-smoke"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "mandatory Tier 0 TCP loopback echo"
+owner = "GFT.07"
+
+[[cases]]
+case_id = "t0-busybox-http-fetch"
+app_family = "busybox"
+suite = "tier0-smoke"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "mandatory Tier 0 HTTP fetch against local peer"
+owner = "GFT.07"
+
+[[cases]]
+case_id = "t0-static-musl-exec"
+app_family = "static-musl"
+suite = "tier0-smoke"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "static Rust/musl ELF startup, auxv, and clean exit_group"
+owner = "GFT.02"
+
+[[cases]]
+case_id = "t0-static-musl-tls-threads"
+app_family = "static-musl"
+suite = "tier0-smoke"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "static musl thread/TLS initialization and futex wake smoke"
+owner = "GFT.02"
+
+[[cases]]
+case_id = "t0-asupersync-smoke"
+app_family = "asupersync-bin"
+suite = "tier0-smoke"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "stock asupersync static test binary smoke"
+owner = "GFT.03"
+
+[[cases]]
+case_id = "t0-hybrid-service-smoke"
+app_family = "hybrid-service"
+suite = "hybrid-smoke"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "hybrid system service smoke with native control page entry"
+owner = "RTM.01"
+
+[[cases]]
+case_id = "t0-gvisor-pipe-rw"
+app_family = "gvisor-subset"
+suite = "gvisor-tier0"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "gVisor Tier 0 pipe2 read/write/EOF semantics"
+owner = "GFT.03"
+
+[[cases]]
+case_id = "t0-gvisor-epoll-edge"
+app_family = "gvisor-subset"
+suite = "gvisor-tier0"
+tier = 0
+arch = "x86_64"
+expected_status = "pass"
+mandatory_tier0 = true
+reason = "gVisor Tier 0 epoll readiness and edge notification"
+owner = "GFT.03"
+
+[[cases]]
+case_id = "t0-gvisor-statx-compat"
+app_family = "gvisor-subset"
+suite = "gvisor-tier0"
+tier = 0
+arch = "x86_64"
+expected_status = "expected-fail"
+mandatory_tier0 = false
+reason = "optional statx extended mask tracked for G2"
+owner = "GFT.05"
+
+[[cases]]
+case_id = "t0-gvisor-kexec-refused"
+app_family = "gvisor-subset"
+suite = "gvisor-tier0"
+tier = 0
+arch = "x86_64"
+expected_status = "not-applicable"
+mandatory_tier0 = false
+reason = "B.3-kexec"
+refusal_syscall = "kexec_load"
+owner = "GFT.01"
+
+[[cases]]
+case_id = "t0-gvisor-bpf-refused"
+app_family = "gvisor-subset"
+suite = "gvisor-tier0"
+tier = 0
+arch = "x86_64"
+expected_status = "not-applicable"
+mandatory_tier0 = false
+reason = "B.3-ebpf"
+refusal_syscall = "bpf"
+owner = "GFT.01"
+
+[[cases]]
+case_id = "t0-gvisor-iopl-refused"
+app_family = "gvisor-subset"
+suite = "gvisor-tier0"
+tier = 0
+arch = "x86_64"
+expected_status = "not-applicable"
+mandatory_tier0 = false
+reason = "B.3-direct-port-io"
+refusal_syscall = "iopl"
+owner = "GFT.01"
