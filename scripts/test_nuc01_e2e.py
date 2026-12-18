@@ -309,9 +309,10 @@ DESCRIPTOR_SCM_STEPS: list[tuple[str, str]] = [
         "sender_fd0=Err(BadFd) sender_raw=Err(StaleHandle) in_flight=Ok(1) flight_mem=1",
     ),
     ("full_receiver_preserves_flight", "res=Err(FdTableFull) in_flight=Ok(1)"),
+    # recv_mem = 1 (fd_b handle entry) + 1 (Mapping consumer registered through fd_b2).
     (
         "delivered_attenuated",
-        "fd_b=0 cloexec=Ok(true) read=Ok(55) write=Err(Object(RightsDenied)) flight_mem=0 recv_mem=1 obj_home=1",
+        "fd_b=0 cloexec=Ok(true) read=Ok(55) write=Err(Object(RightsDenied)) flight_mem=0 recv_mem=2 obj_home=1",
     ),
     ("in_flight_revocation_rejected", "res=Err(Object(Revoked)) in_flight=Ok(0) flight_mem=0"),
     ("channel_close_drains_flight", "released=1 flight_mem=0 send_after_close=Err(ChannelClosed)"),
@@ -912,6 +913,15 @@ def main() -> int:
         if miri_status == "passed"
         else "Simulated+Static"
     )
+    failure_details = {
+        ev["case"]: {
+            "first_divergence": ev.get("first_divergence"),
+            "reason": ev.get("reason"),
+            "stderr": ev.get("stderr"),
+        }
+        for ev in events
+        if ev["status"] == "failed"
+    }
     summary = {
         "cases_expected": len(frozen),
         "cases_failed": len(failures),
@@ -927,6 +937,7 @@ def main() -> int:
         "events_path": str(events_path),
         "evidence_class": evidence_class,
         "failures": failures,
+        "failure_details": failure_details,
         "infallible_alloc_lint": "clean" if not hygiene_errors else "failed",
         "lane": args.lane,
         "live_miri_weak_memory": miri_status,

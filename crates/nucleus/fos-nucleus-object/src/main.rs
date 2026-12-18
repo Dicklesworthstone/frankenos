@@ -2146,10 +2146,10 @@ fn descriptor_scm_rights(steps: &mut Steps) -> Result<(), String> {
         mut mgr,
     } = fixture()?;
     let stranger_reg = ledger
-        .open_child(0, 3, 16, 0, 16, &mut budget)
+        .open_child(0, 3, 16, 0, 8, &mut budget)
         .map_err(|e| fail("stranger_reg", e))?;
     let flight_reg = ledger
-        .open_child(0, 4, 16, 0, 16, &mut budget)
+        .open_child(0, 4, 16, 0, 8, &mut budget)
         .map_err(|e| fail("flight_reg", e))?;
     let table_a = mgr
         .create_table(1, 16, u64::MAX, &mut budget)

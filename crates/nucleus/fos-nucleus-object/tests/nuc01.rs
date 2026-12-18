@@ -1892,9 +1892,7 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
 
     let mut lease_opts = CreateOptions::value_cell(1);
     lease_opts.kind = ObjectKind::Lease;
-    lease_opts.initial_rights = Rights::READ
-        .union(Rights::DUPLICATE)
-        .union(Rights::TRANSFER);
+    lease_opts.initial_rights = Rights::READ;
     let h_lease = mgr
         .create_object(&mut ledger, t_a, r_a, lease_opts, None, &mut budget)
         .unwrap();
@@ -1946,7 +1944,30 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
     assert_eq!(dm.get_cloexec(p_a, f1), Ok(true));
     assert_eq!(dm.fd_generation(p_a, f1), Some(2));
 
-    // 4. `SCM_RIGHTS` send while live + whole-object revoke while in flight + stale-flight close.
+    // 4. `SCM_RIGHTS` delivery stripping TRANSFER delivers READ-only without wedging the channel,
+    //    then send while live + whole-object revoke while in flight + stale-flight close.
+    dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan,
+        p_a,
+        f0,
+        Some(Rights::READ),
+        &mut budget,
+    )
+    .unwrap();
+    let f_ro = dm
+        .scm_recv_fd(&mut mgr, &mut ledger, chan, p_b, false, &mut budget)
+        .unwrap();
+    assert_eq!(dm.read_fd(&mgr, &ledger, p_b, f_ro), Ok(314));
+    assert_eq!(dm.rights_fd(&mgr, &ledger, p_b, f_ro), Ok(Rights::READ));
+    assert_eq!(
+        dm.scm_send_fd(&mut mgr, &mut ledger, chan, p_b, f_ro, None, &mut budget),
+        Err(DescriptorError::Object(ObjectError::RightsDenied))
+    );
+    dm.close_fd(&mut mgr, &mut ledger, p_b, f_ro, &mut budget)
+        .unwrap();
+
     dm.scm_send_fd(&mut mgr, &mut ledger, chan, p_a, f0, None, &mut budget)
         .unwrap();
     assert_eq!(dm.scm_in_flight(chan), Ok(1));

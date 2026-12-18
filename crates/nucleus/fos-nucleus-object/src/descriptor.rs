@@ -122,6 +122,13 @@ impl DescriptorProcess {
     }
 }
 
+/// One queued `AF_UNIX` `SCM_RIGHTS` in-flight descriptor and its final delivery attenuation mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScmFlightEntry {
+    handle: HandleValue,
+    delivery_mask: Option<Rights>,
+}
+
 /// Bounded FIFO `AF_UNIX` `SCM_RIGHTS` ancillary flight queue backed by a real Nucleus `HandleTable`.
 struct ScmChannel {
     flight_table: TableId,
@@ -130,37 +137,37 @@ struct ScmChannel {
     closed: bool,
     head: usize,
     len: usize,
-    ring: FallibleVec<Option<HandleValue>>,
+    ring: FallibleVec<Option<ScmFlightEntry>>,
 }
 
 impl ScmChannel {
-    fn peek_front(&self) -> Option<HandleValue> {
+    fn peek_front(&self) -> Option<ScmFlightEntry> {
         if self.len == 0 {
             return None;
         }
         self.ring.get(self.head).copied().flatten()
     }
 
-    fn push_back(&mut self, handle: HandleValue) -> Result<(), DescriptorError> {
+    fn push_back(&mut self, entry: ScmFlightEntry) -> Result<(), DescriptorError> {
         if self.len >= self.capacity {
             return Err(DescriptorError::ChannelFull);
         }
         let tail = (self.head + self.len) % self.capacity;
         let slot = self.ring.get_mut(tail).ok_or(DescriptorError::NoChannel)?;
-        *slot = Some(handle);
+        *slot = Some(entry);
         self.len += 1;
         Ok(())
     }
 
-    fn pop_front(&mut self) -> Option<HandleValue> {
+    fn pop_front(&mut self) -> Option<ScmFlightEntry> {
         if self.len == 0 {
             return None;
         }
         let slot = self.ring.get_mut(self.head)?;
-        let handle = slot.take();
+        let entry = slot.take();
         self.head = (self.head + 1) % self.capacity;
         self.len -= 1;
-        handle
+        entry
     }
 }
 
@@ -774,6 +781,10 @@ impl DescriptorAliasManager {
             }
             (ch.flight_table, ch.flight_region)
         };
+        // Retain TRANSFER only on the kernel-owned flight handle so delivery can attenuate it away
+        // at receipt (`scm_recv_fd`) without wedging the channel; `duplicate_to` intersects with
+        // `src_handle.rights`, so rights never widen beyond the sender's handle.
+        let flight_mask = mask.map(|m| m.union(Rights::TRANSFER));
         let flight_handle = mgr.duplicate_to(
             accounting,
             TransferSpec {
@@ -781,14 +792,17 @@ impl DescriptorAliasManager {
                 handle: src_handle,
                 dst_table: flight_table,
                 dst_region: flight_region,
-                mask,
+                mask: flight_mask,
             },
             budget,
         )?;
         self.channels
             .get_mut(chan_id)
             .expect("channel checked")
-            .push_back(flight_handle)?;
+            .push_back(ScmFlightEntry {
+                handle: flight_handle,
+                delivery_mask: mask,
+            })?;
         Ok(())
     }
 
@@ -807,7 +821,7 @@ impl DescriptorAliasManager {
         cloexec: bool,
         budget: &mut AllocBudget,
     ) -> Result<Fd, DescriptorError> {
-        let (flight_table, flight_handle) = {
+        let (flight_table, flight_entry) = {
             let ch = self
                 .channels
                 .get(chan_id)
@@ -815,8 +829,8 @@ impl DescriptorAliasManager {
             if ch.closed {
                 return Err(DescriptorError::ChannelClosed);
             }
-            let h = ch.peek_front().ok_or(DescriptorError::ChannelEmpty)?;
-            (ch.flight_table, h)
+            let e = ch.peek_front().ok_or(DescriptorError::ChannelEmpty)?;
+            (ch.flight_table, e)
         };
         let (dst_table, dst_region, fd_idx) = {
             let p = self
@@ -838,10 +852,10 @@ impl DescriptorAliasManager {
             accounting,
             TransferSpec {
                 src_table: flight_table,
-                handle: flight_handle,
+                handle: flight_entry.handle,
                 dst_table,
                 dst_region,
-                mask: None,
+                mask: flight_entry.delivery_mask,
             },
             budget,
         ) {
@@ -855,8 +869,12 @@ impl DescriptorAliasManager {
                     .pop_front();
                 if err == ObjectError::Revoked {
                     let mut cleanup_budget = AllocBudget::unlimited();
-                    let _ =
-                        mgr.release(accounting, flight_table, flight_handle, &mut cleanup_budget);
+                    let _ = mgr.release(
+                        accounting,
+                        flight_table,
+                        flight_entry.handle,
+                        &mut cleanup_budget,
+                    );
                 }
                 return Err(DescriptorError::Object(err));
             }
@@ -907,13 +925,13 @@ impl DescriptorAliasManager {
             ch.flight_table
         };
         let mut released = 0usize;
-        while let Some(flight_handle) = self
+        while let Some(flight_entry) = self
             .channels
             .get_mut(chan_id)
             .expect("channel checked")
             .pop_front()
         {
-            mgr.release(accounting, flight_table, flight_handle, budget)?;
+            mgr.release(accounting, flight_table, flight_entry.handle, budget)?;
             released += 1;
         }
         Ok(released)
