@@ -1294,7 +1294,8 @@ pub fn run_nuc10_oom_and_exhaustion() -> Result<OomExhaustionStats, Box<Nuc10Div
         }
     }
 
-    // 3d. Boundary exhaustion controls: SequenceExhausted and terminal u64::MAX periodic retirement.
+    // 3d. Boundary exhaustion controls: SequenceExhausted (both wheel-level and port-level),
+    // non-wrapping near-u64::MAX periodic retirement, and terminal u64::MAX root-grant cutoff.
     {
         let mut unlim = AllocBudget::unlimited();
         let mut regions =
@@ -1314,7 +1315,9 @@ pub fn run_nuc10_oom_and_exhaustion() -> Result<OomExhaustionStats, Box<Nuc10Div
                 &mut unlim,
             )
             .unwrap();
-        let seq_res = sched.on_timer_tick(0, u64::MAX, &mut unlim, &hook);
+        // At `u64::MAX - 1`, root region 0 (`grant.deadline = u64::MAX`) remains open,
+        // so `elapsed = u64::MAX - 1` demands `u64::MAX` edges on `next_seq = 1` -> overflow!
+        let seq_res = sched.on_timer_tick(0, u64::MAX - 1, &mut unlim, &hook);
         if seq_res != Err(SchedError::Timer(TimerError::SequenceExhausted)) {
             return Err(Box::new(Nuc10Divergence {
                 case: "nuc10-oom-and-exhaustion",
@@ -1327,7 +1330,9 @@ pub fn run_nuc10_oom_and_exhaustion() -> Result<OomExhaustionStats, Box<Nuc10Div
         }
         stats.boundary_checks += 1;
 
-        // Terminal-clock periodic timer near u64::MAX fires once and cleanly retires (no wrap!).
+        // Near-terminal periodic timer (`u64::MAX - 5`, period 10) ticked at `u64::MAX - 1`:
+        // root region stays open, 1 edge delivers cleanly, and `next = (u64::MAX - 1) + 6`
+        // overflows cleanly into retirement (no wrap, next_deadline = None!).
         let mut regions2 =
             RegionRuntime::with_budget(NucBudget::cost(16), false, 4096, &mut unlim).unwrap();
         let mut sched2 = Scheduler::try_new(&topos, 8, &mut unlim).unwrap();
@@ -1346,7 +1351,7 @@ pub fn run_nuc10_oom_and_exhaustion() -> Result<OomExhaustionStats, Box<Nuc10Div
             )
             .unwrap();
         let _ = sched2
-            .on_timer_tick(0, u64::MAX, &mut unlim, &hook)
+            .on_timer_tick(0, u64::MAX - 1, &mut unlim, &hook)
             .unwrap();
         let pkt = sched2.take_timer_packet(0, 0).unwrap().unwrap();
         if pkt.key != 502
@@ -1357,9 +1362,37 @@ pub fn run_nuc10_oom_and_exhaustion() -> Result<OomExhaustionStats, Box<Nuc10Div
                 case: "nuc10-oom-and-exhaustion",
                 seed: 300,
                 step: 2,
-                op: "periodic_terminal_clock_retire".into(),
+                op: "periodic_near_terminal_retire".into(),
                 expected: "key=502 edges=1 next_deadline=None".into(),
                 observed: format!("pkt={pkt:?} next={:?}", sched2.compute_next_deadline(0)),
+            }));
+        }
+        stats.boundary_checks += 1;
+
+        // At terminal sample `u64::MAX`, root region's `grant.deadline = u64::MAX` elapses
+        // and retires its timers BEFORE firing (equal-time deadline cutoff precedence!).
+        let _ = sched
+            .on_timer_tick(0, u64::MAX, &mut unlim, &hook)
+            .map_err(|e| {
+                Box::new(Nuc10Divergence {
+                    case: "nuc10-oom-and-exhaustion",
+                    seed: 300,
+                    step: 3,
+                    op: "terminal_root_grant_cutoff".into(),
+                    expected: "Ok(Idle)".into(),
+                    observed: format!("Err({e:?})"),
+                })
+            })?;
+        if sched.take_timer_packet(0, 0).is_ok()
+            || sched.compute_next_deadline(0).unwrap().is_some()
+        {
+            return Err(Box::new(Nuc10Divergence {
+                case: "nuc10-oom-and-exhaustion",
+                seed: 300,
+                step: 3,
+                op: "terminal_root_grant_quiesced".into(),
+                expected: "take_timer_packet Err && next_deadline None".into(),
+                observed: format!("{:?}", sched.compute_next_deadline(0)),
             }));
         }
         stats.boundary_checks += 1;
