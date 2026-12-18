@@ -2,11 +2,13 @@
 """NUC.21 G0 integrated verification harness (`fos-ee4` / `fos-4sup2`).
 
 Exercises `fos-nucleus-collections` across:
-  - `--lane cli-controls`: 4 CLI property/OOM/concurrent-radix checks PLUS the static
+  - `--lane cli-controls`: 4 CLI property/OOM/concurrent-radix checks, each compared
+    with an exact payload computed here, a negative control (`refusal-check`) whose
+    must-refuse operations are judged against a hand-written table, PLUS the static
     infallible-allocation lint audit over `crates/nucleus/fos-nucleus-collections/src/lib.rs`
     (verifying `#![forbid(unsafe_code)]`, `#![no_std]`, zero `vec![` / `Box::new` /
     `Vec::with_capacity` / unguarded allocations).
-  - `--lane miri`: runs all 5 `cli-controls` checks PLUS live pinned Miri (`cargo miri test
+  - `--lane miri`: runs every `cli-controls` check PLUS live pinned Miri (`cargo miri test
     --test nuc21`) on weak-memory seeds 42 and 1337.
 """
 
@@ -43,6 +45,7 @@ CLI_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-c6l-fallible-map-btree-model", ["map-check"], 0),
     ("fos-c6l-alloc-failure-rollback-sweep", ["alloc-fail-sweep"], 0),
     ("fos-e6n-radix-concurrent-reclamation", ["radix-check"], 0),
+    ("fos-ee4-refusals-negative-control", ["refusal-check"], 0),
 )
 
 
@@ -145,28 +148,102 @@ def check_infallible_alloc_lint(path: Path) -> tuple[bool, list[str]]:
     return not violations, violations
 
 
+def map_check_entries() -> int:
+    """Replay `map-check`'s generator over a dict, independent of FallibleMap."""
+    mask = (1 << 64) - 1
+    state = 0x5EED_CAFE_1234_5678
+    model: dict[int, int] = {}
+    for _ in range(300):
+        state = (state * 6364136223846793005 + 1442695040888963407) & mask
+        key = (state >> 32) % 64
+        if (state >> 60) % 3 in (0, 1):
+            model[key] = state & 0xFFFF_FFFF
+        else:
+            model.pop(key, None)
+    return len(model)
+
+
+def growth_charges(items: int) -> int:
+    """std's Vec grows from 4 slots by doubling; each growth charges the budget once."""
+    charges, capacity = 0, 0
+    for n in range(1, items + 1):
+        if n > capacity:
+            capacity = max(4, capacity * 2)
+            charges += 1
+    return charges
+
+
+RADIX_KEYS = (*range(8), *range(192, 200))
+RADIX_FANOUT = 64
+
+# `refusal-check` (`fos-ee4`): what each operation that must be refused returns,
+# written from the contract, not from a run. An accepted refusal fails the row.
+REFUSALS = {
+    "radix_key_out_of_range": "Err(KeyOutOfRange)",
+    "radix_foreign_directory_insert": "Err(DirectoryMismatch)",
+    "radix_first_insert": "Ok(None)",
+    "radix_foreign_directory_lookup": "Err(DirectoryMismatch)",
+    "radix_replace_while_pinned": f"Ok(Some({0x11}))",
+    "radix_reclaim_while_pinned": "0",
+    "radix_new_key_while_slot_held": "Err(SlotsExhausted)",
+    "radix_pinned_lookup": f"Ok(Some({0x12}))",
+    "radix_reclaim_after_unpin": "1",
+    "radix_new_key_after_reclaim": "Ok(None)",
+    "vec_insert_past_end": "Err(Refused { error: IndexOutOfBounds, value: 42 })",
+    "vec_push_refused": "Err(Refused { error: AllocFailed, value: 7 })",
+    "vec_len_unchanged": "true",
+    "map_insert_refused": "Err(Refused { error: AllocFailed, value: (900, 90) })",
+}
+
+
+def expected_payload(case_id: str) -> dict[str, object] | None:
+    sweep = growth_charges(40)
+    return {
+        # 128 pushes and a 3-item extend, less one pop and one swap_remove.
+        "fos-c6l-fallible-vec-model": {
+            "unit": "fos-c6l", "status": "passed", "len": 128 + 3 - 2,
+            "model_equal": True, "oob_refused": True,
+        },
+        "fos-c6l-fallible-map-btree-model": {
+            "unit": "fos-c6l", "status": "passed", "entries": map_check_entries(),
+            "btree_model_equal": True,
+        },
+        "fos-c6l-alloc-failure-rollback-sweep": {
+            "unit": "fos-c6l", "status": "passed", "vec_rollbacks": sweep,
+            "map_rollbacks": sweep, "update_zero_alloc": True,
+        },
+        # Reads by the two threads vary by schedule; validate_cli checks them apart.
+        "fos-e6n-radix-concurrent-reclamation": {
+            "unit": "fos-e6n", "status": "passed", "pending_reclaim": 0,
+            "allocated_leaves": len({k // RADIX_FANOUT for k in RADIX_KEYS}),
+            "model_equal": True,
+        },
+        "fos-ee4-refusals-negative-control": {"unit": "fos-ee4", "observed": REFUSALS},
+    }.get(case_id)
+
+
+def first_difference(expected: object, observed: object, path: str = "") -> str | None:
+    if isinstance(expected, dict) and isinstance(observed, dict):
+        for key in [*expected, *(k for k in observed if k not in expected)]:
+            found = first_difference(expected.get(key), observed.get(key), f"{path}.{key}")
+            if found:
+                return found
+        return None
+    if expected == observed and type(expected) is type(observed):
+        return None
+    return f"{path or '.'}: expected {expected!r}, observed {observed!r}"
+
+
 def validate_cli(case_id: str, payload: dict[str, object]) -> str | None:
-    checks: dict[str, Callable[[dict[str, object]], bool]] = {
-        "fos-c6l-fallible-vec-model": lambda p: p.get("status") == "passed" and p.get("model_equal") is True and p.get("oob_refused") is True,
-        "fos-c6l-fallible-map-btree-model": lambda p: p.get("status") == "passed" and p.get("btree_model_equal") is True,
-        "fos-c6l-alloc-failure-rollback-sweep": lambda p: (
-            p.get("status") == "passed"
-            and isinstance(p.get("vec_rollbacks"), int)
-            and p["vec_rollbacks"] > 0
-            and isinstance(p.get("map_rollbacks"), int)
-            and p["map_rollbacks"] > 0
-            and p.get("update_zero_alloc") is True
-        ),
-        "fos-e6n-radix-concurrent-reclamation": lambda p: (
-            p.get("status") == "passed"
-            and p.get("model_equal") is True
-            and p.get("pending_reclaim") == 0
-        ),
-    }
-    fn = checks.get(case_id)
-    if fn is None:
+    expected = expected_payload(case_id)
+    if expected is None:
         return f"missing validator for {case_id}"
-    return None if fn(payload) else f"payload mismatch for {case_id}: {payload}"
+    observed = dict(payload)
+    if case_id == "fos-e6n-radix-concurrent-reclamation":
+        reads = observed.pop("concurrent_reads", None)
+        if not isinstance(reads, int) or isinstance(reads, bool) or reads <= 0:
+            return f"no concurrent reads observed: {reads!r}"
+    return first_difference(expected, observed)
 
 
 MIRI_TIMEOUT_S = 180
@@ -286,8 +363,8 @@ def main(argv: list[str] | None = None) -> int:
                 "step": step,
                 "case": case_id,
                 "tree": tree,
-                "expected": {"exit": expected_exit},
-                "observed": {"exit": proc.returncode},
+                "expected": {"exit": expected_exit, "payload": expected_payload(case_id)},
+                "observed": {"exit": proc.returncode, "payload": payload},
                 "first_divergence": divergence,
                 "leaked_canary": leaked,
                 "elapsed_ms": elapsed_ms,

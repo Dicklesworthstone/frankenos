@@ -14,7 +14,9 @@ use fos_nucleus_collections::{
 };
 
 fn usage() {
-    eprintln!("usage: fos-nucleus-collections <vec-check|map-check|radix-check|alloc-fail-sweep>");
+    eprintln!(
+        "usage: fos-nucleus-collections <vec-check|map-check|radix-check|alloc-fail-sweep|refusal-check>"
+    );
 }
 
 fn cmd_vec_check() -> ExitCode {
@@ -289,9 +291,130 @@ fn cmd_radix_check() -> ExitCode {
     }
 }
 
+/// Negative control (`fos-ee4`): operations that must be refused. Each result
+/// is printed as observed, never judged here, so the harness compares it with
+/// its own expectations and an unexpected success fails the run.
+fn cmd_refusal_check() -> ExitCode {
+    let mut budget = AllocBudget::unlimited();
+    let (Ok(dir), Ok(other)) = (
+        RadixDirectory::try_new(128, 1, 2, &mut budget),
+        RadixDirectory::try_new(128, 1, 2, &mut budget),
+    ) else {
+        return ExitCode::from(1);
+    };
+    let Ok(mut writer) = RadixWriter::try_for_directory(&dir, &mut budget) else {
+        return ExitCode::from(1);
+    };
+    let mut seen: Vec<(&str, String)> = Vec::new();
+    let mut note = |case, observed: String| seen.push((case, observed));
+    note(
+        "radix_key_out_of_range",
+        format!(
+            "{:?}",
+            writer.try_insert(&dir, 128, 1, &mut budget, &NoopYield)
+        ),
+    );
+    note(
+        "radix_foreign_directory_insert",
+        format!(
+            "{:?}",
+            writer.try_insert(&other, 1, 1, &mut budget, &NoopYield)
+        ),
+    );
+    note(
+        "radix_first_insert",
+        format!(
+            "{:?}",
+            writer.try_insert(&dir, 1, 0x11, &mut budget, &NoopYield)
+        ),
+    );
+    // A reader pinned before the replacement keeps the old slot from reuse.
+    let Ok(guard) = dir.pin(0, &NoopYield) else {
+        return ExitCode::from(1);
+    };
+    note(
+        "radix_foreign_directory_lookup",
+        format!("{:?}", other.lookup(&guard, 1, &NoopYield)),
+    );
+    note(
+        "radix_replace_while_pinned",
+        format!(
+            "{:?}",
+            writer.try_insert(&dir, 1, 0x12, &mut budget, &NoopYield)
+        ),
+    );
+    note(
+        "radix_reclaim_while_pinned",
+        format!("{}", writer.reclaim(&dir, &NoopYield)),
+    );
+    note(
+        "radix_new_key_while_slot_held",
+        format!(
+            "{:?}",
+            writer.try_insert(&dir, 2, 0x21, &mut budget, &NoopYield)
+        ),
+    );
+    note(
+        "radix_pinned_lookup",
+        format!("{:?}", dir.lookup(&guard, 1, &NoopYield)),
+    );
+    drop(guard);
+    note(
+        "radix_reclaim_after_unpin",
+        format!("{}", writer.reclaim(&dir, &NoopYield)),
+    );
+    note(
+        "radix_new_key_after_reclaim",
+        format!(
+            "{:?}",
+            writer.try_insert(&dir, 2, 0x21, &mut budget, &NoopYield)
+        ),
+    );
+    let mut fv: FallibleVec<u64> = FallibleVec::new();
+    note(
+        "vec_insert_past_end",
+        format!("{:?}", fv.try_insert_owned(1, 42, &mut budget)),
+    );
+    while fv.len() < fv.capacity().max(1) {
+        if fv.try_push(0, &mut budget).is_err() {
+            return ExitCode::from(1);
+        }
+    }
+    let full = fv.len();
+    note(
+        "vec_push_refused",
+        format!("{:?}", fv.try_push_owned(7, &mut AllocBudget::fail_on(1))),
+    );
+    note("vec_len_unchanged", format!("{}", fv.len() == full));
+    let mut fmap: FallibleMap<u32, u64> = FallibleMap::new();
+    while fmap.len() < fmap.capacity().max(1) {
+        let key = fmap.len() as u32;
+        if fmap.try_insert(key, 0, &mut budget).is_err() {
+            return ExitCode::from(1);
+        }
+    }
+    note(
+        "map_insert_refused",
+        format!(
+            "{:?}",
+            fmap.try_insert_owned(900, 90, &mut AllocBudget::fail_on(1))
+        ),
+    );
+    let fields: Vec<String> = seen
+        .iter()
+        .map(|(case, observed)| format!("\"{case}\":\"{}\"", observed.replace('"', "'")))
+        .collect();
+    println!(
+        "{{\"unit\":\"fos-ee4\",\"observed\":{{{}}}}}",
+        fields.join(",")
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("refusal-check") => cmd_refusal_check(),
         Some("vec-check") => cmd_vec_check(),
         Some("map-check") => cmd_map_check(),
         Some("radix-check") => cmd_radix_check(),

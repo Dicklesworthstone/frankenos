@@ -33,9 +33,9 @@ fn nuc21_e2e_harness_passes_controls() {
     );
     assert!(
         stdout.contains("\"status\": \"passed\"")
-            && stdout.contains("\"cases_passed\": 5")
+            && stdout.contains("\"cases_passed\": 6")
             && stdout.contains("\"cases_failed\": 0")
             && stdout.contains("\"infallible_alloc_lint\": \"clean\""),
-        "NUC.21 cli-controls summary did not report 5/5 clean passes:\n{stdout}"
+        "NUC.21 cli-controls summary did not report 6/6 clean passes:\n{stdout}"
     );
 }
