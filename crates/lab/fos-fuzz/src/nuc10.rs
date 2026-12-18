@@ -689,9 +689,11 @@ pub fn run_nuc10_timer_ports_differential(
 
         let wrap_base = 255 * WHEEL_TICK_NS;
         let mut handles: Vec<(ScheduledTimer, RefScheduledTimer)> = Vec::new();
-        // Track every one-shot expiry on (cpu, region, key) that survived until consumption
-        // (removed if withdrawn by region cancellation before being consumed).
-        let mut expected_oneshots_per_cpu_reg: Vec<(usize, usize, u64)> = Vec::new();
+        // Track unread one-shot expiries `(cpu, region, key)` separately from already-delivered
+        // one-shot keys: a later region cancellation withdraws only UNREAD packets, never
+        // packets that were already consumed by an earlier `take_timer_packet`.
+        let mut ref_unread_oneshots: Vec<(usize, usize, u64)> = Vec::new();
+        let mut expected_delivered_oneshots: Vec<u64> = Vec::new();
         let mut delivered_packets_all: Vec<RefPortPacket> = Vec::new();
         let mut cpu_now = [0u64; 2];
         let mut next_key = 100u64;
@@ -793,7 +795,7 @@ pub fn run_nuc10_timer_ports_differential(
                         observed: format!("{nuc_n}"),
                     }));
                 }
-                expected_oneshots_per_cpu_reg.retain(|&(_, r, _)| r != target_r);
+                ref_unread_oneshots.retain(|&(_, r, _)| r != target_r);
                 stats.region_retirements += ref_n as u64;
             } else if choice < 68 {
                 // Explicit NUC.02 region subtree cancellation via `sched.region_step(Cancel(r))`.
@@ -814,7 +816,7 @@ pub fn run_nuc10_timer_ports_differential(
                     }));
                 }
                 if ref_res.is_ok() {
-                    expected_oneshots_per_cpu_reg.retain(|&(_, r, _)| ref_model.is_region_open(r));
+                    ref_unread_oneshots.retain(|&(_, r, _)| ref_model.is_region_open(r));
                     stats.region_retirements += 1;
                 }
             } else if choice < 84 {
@@ -833,11 +835,10 @@ pub fn run_nuc10_timer_ports_differential(
                     (Ok(fired), Ok(_outcome)) => {
                         cpu_now[cpu] = next_now;
                         // Any region whose grant expired had its unread packets withdrawn on all CPUs!
-                        expected_oneshots_per_cpu_reg
-                            .retain(|&(_, r, _)| ref_model.is_region_open(r));
+                        ref_unread_oneshots.retain(|&(_, r, _)| ref_model.is_region_open(r));
                         for f in fired {
                             if !f.periodic {
-                                expected_oneshots_per_cpu_reg.push((cpu, f.owner_region, f.key));
+                                ref_unread_oneshots.push((cpu, f.owner_region, f.key));
                             }
                         }
                     }
@@ -893,6 +894,23 @@ pub fn run_nuc10_timer_ports_differential(
                             expected: format!("{:#x}", REF_SIGNAL_SIGNALLED),
                             observed: format!("{:#x}", pkt.observed_bits),
                         }));
+                    }
+                    if !pkt.periodic {
+                        let pos = ref_unread_oneshots
+                            .iter()
+                            .position(|&(c, r, k)| c == cpu && r == region && k == pkt.key)
+                            .ok_or_else(|| {
+                                Box::new(Nuc10Divergence {
+                                    case: "nuc10-timer-ports-diff",
+                                    seed,
+                                    step,
+                                    op: format!("consume_oneshot(cpu={cpu}, region={region})"),
+                                    expected: "unread one-shot entry present".into(),
+                                    observed: format!("spurious key={}", pkt.key),
+                                })
+                            })?;
+                        ref_unread_oneshots.remove(pos);
+                        expected_delivered_oneshots.push(pkt.key);
                     }
                     stats.packets_delivered += 1;
                     if pkt.periodic {
@@ -991,6 +1009,23 @@ pub fn run_nuc10_timer_ports_differential(
                     }
                     match nuc_pkt {
                         Some(pkt) => {
+                            if !pkt.periodic {
+                                let pos = ref_unread_oneshots
+                                    .iter()
+                                    .position(|&(pc, pr, pk)| pc == c && pr == r && pk == pkt.key)
+                                    .ok_or_else(|| {
+                                        Box::new(Nuc10Divergence {
+                                            case: "nuc10-timer-ports-diff",
+                                            seed,
+                                            step: TIMER_PORTS_STEPS_PER_SEED + 1,
+                                            op: format!("drain_oneshot(cpu={c}, region={r})"),
+                                            expected: "unread one-shot entry present".into(),
+                                            observed: format!("spurious key={}", pkt.key),
+                                        })
+                                    })?;
+                                ref_unread_oneshots.remove(pos);
+                                expected_delivered_oneshots.push(pkt.key);
+                            }
                             stats.packets_delivered += 1;
                             if pkt.periodic {
                                 stats.periodic_edges_delivered += pkt.edge_count;
@@ -1003,21 +1038,32 @@ pub fn run_nuc10_timer_ports_differential(
             }
         }
 
-        let expected_keys: Vec<u64> = expected_oneshots_per_cpu_reg
-            .iter()
-            .map(|&(_, _, key)| key)
-            .collect();
-        if let Err(fault) = check_once_per_expiry(&expected_keys, &delivered_packets_all) {
+        if !ref_unread_oneshots.is_empty() {
+            return Err(Box::new(Nuc10Divergence {
+                case: "nuc10-timer-ports-diff",
+                seed,
+                step: TIMER_PORTS_STEPS_PER_SEED + 2,
+                op: "drain_completeness".into(),
+                expected: "zero unread one-shot expiries remaining".into(),
+                observed: format!("{ref_unread_oneshots:?}"),
+            }));
+        }
+        if let Err(fault) =
+            check_once_per_expiry(&expected_delivered_oneshots, &delivered_packets_all)
+        {
             return Err(Box::new(Nuc10Divergence {
                 case: "nuc10-timer-ports-diff",
                 seed,
                 step: TIMER_PORTS_STEPS_PER_SEED + 2,
                 op: "check_once_per_expiry".into(),
-                expected: format!("exact 1x delivery for {} one-shots", expected_keys.len()),
+                expected: format!(
+                    "exact 1x delivery for {} one-shots",
+                    expected_delivered_oneshots.len()
+                ),
                 observed: format!("Err({fault:?})"),
             }));
         }
-        stats.oneshot_once_verified += expected_keys.len() as u64;
+        stats.oneshot_once_verified += expected_delivered_oneshots.len() as u64;
 
         // Cancel all regions 0..4 and confirm tickless idle `None` on both CPUs!
         for r in 0..4 {
