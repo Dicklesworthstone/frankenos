@@ -834,7 +834,151 @@ fn verify_durable_swarm_retries() {
             assert!(server.shutdown().unwrap());
             assert_eq!(fs::read(cold.join("witness.log")).unwrap(), altered);
             assert_eq!(fs::read(&shared).unwrap(), b"later change");
+
+            // A tampered inner carve amount, edit principal, or undo target that
+            // still passes projection replay with a hash-valid final receipt must
+            // fail closed as OUTCOME_UNKNOWN.
+            for (label, mutate) in [
+                (
+                    "carve-amount",
+                    Box::new(|rec: &mut hosted_plane::witness::WitnessRecord| {
+                        if rec.kind == WitnessKind::OpCommit
+                            && rec.payload.get("method").and_then(JsonValue::as_str)
+                                == Some("budget.carve")
+                            && let JsonValue::Object(fields) = &mut rec.payload
+                            && let Some(JsonValue::Object(receipt)) = fields.get_mut("receipt")
+                            && receipt.get("child").and_then(JsonValue::as_str)
+                                == Some("demo-agent-1")
+                        {
+                            receipt.insert("amount".into(), JsonValue::Int(12));
+                        }
+                    })
+                        as Box<dyn Fn(&mut hosted_plane::witness::WitnessRecord)>,
+                ),
+                (
+                    "edit-principal",
+                    Box::new(|rec: &mut hosted_plane::witness::WitnessRecord| {
+                        if matches!(rec.kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
+                            && rec.payload.get("method").and_then(JsonValue::as_str)
+                                == Some("workspace.edit")
+                            && rec.principal == "demo-agent-1"
+                        {
+                            rec.principal = "demo-agent-2".into();
+                        }
+                    }),
+                ),
+                (
+                    "undo-target",
+                    Box::new(|rec: &mut hosted_plane::witness::WitnessRecord| {
+                        if rec.kind == WitnessKind::OpCommit
+                            && rec.payload.get("method").and_then(JsonValue::as_str)
+                                == Some("workspace.undo")
+                            && let JsonValue::Object(fields) = &mut rec.payload
+                            && let Some(JsonValue::Object(receipt)) = fields.get_mut("receipt")
+                        {
+                            receipt.insert(
+                                "undone_edit_op_id".into(),
+                                JsonValue::str_val("op-wrong-edit"),
+                            );
+                        }
+                    }),
+                ),
+            ] {
+                let bad_dir = root.0.join(format!("tamper-{label}"));
+                let bad_jail = ProfileJail::open(&bad_dir).unwrap();
+                let mut bad_log = HostedWitness::open(&bad_jail, "witness.log").unwrap();
+                for orig in &records {
+                    let mut rec = orig.clone();
+                    mutate(&mut rec);
+                    bad_log
+                        .append(&rec.op_id, &rec.principal, rec.kind, rec.payload)
+                        .unwrap();
+                }
+                let bad_bytes = fs::read(bad_dir.join("witness.log")).unwrap();
+                let srv = launch(&bad_dir);
+                let mut cli = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+                for (method, request) in
+                    [(status, &key), (run, &args), ("op.reconcile", &reconcile)]
+                {
+                    let reply = cli
+                        .call("alice", true, label, method, request.clone())
+                        .unwrap();
+                    assert_eq!(
+                        code(&reply),
+                        JsonValue::str_val("OUTCOME_UNKNOWN"),
+                        "tamper {label} via {method}: {reply:?}"
+                    );
+                }
+                assert!(srv.shutdown().unwrap());
+                assert_eq!(fs::read(bad_dir.join("witness.log")).unwrap(), bad_bytes);
+            }
         }
+    }
+
+    // Blocked ws/swarm (file) and symlinked ws/swarm or ws/swarm/<id> must fail before intent.
+    let anc_profile = root.0.join("anc-prof");
+    let anc_ws = root.0.join("anc-ws");
+    fs::create_dir(&anc_ws).unwrap();
+    fs::write(anc_ws.join("swarm"), b"file-blocks-swarm-dir").unwrap();
+    workspace_init(&anc_profile, &anc_ws, 100, 10, 10).unwrap();
+    let anc_before = fs::read(anc_profile.join("witness.log")).unwrap();
+    let anc_srv = HostedServer::start_with_workspace(
+        ProfileJail::open(&anc_profile).unwrap(),
+        anc_ws.clone(),
+    )
+    .unwrap();
+    let mut anc_cli = FosUnixClient::new(anc_srv.nerve_socket().to_path_buf());
+    let blocked_root = anc_cli
+        .call(
+            "alice",
+            true,
+            "anc-file",
+            run,
+            parse_json(r#"{"run_id":"f1","agents":2}"#).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(code(&blocked_root), JsonValue::str_val("LEASE_CONFLICT"));
+    assert_eq!(
+        fs::read(anc_profile.join("witness.log")).unwrap(),
+        anc_before
+    );
+    assert!(anc_srv.shutdown().unwrap());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = root.0.join("outside-dir");
+        fs::create_dir(&outside).unwrap();
+        let sym_profile = root.0.join("sym-prof");
+        let sym_ws = root.0.join("sym-ws");
+        fs::create_dir_all(sym_ws.join("swarm")).unwrap();
+        symlink(&outside, sym_ws.join("swarm/linked")).unwrap();
+        workspace_init(&sym_profile, &sym_ws, 100, 10, 10).unwrap();
+        let sym_before = fs::read(sym_profile.join("witness.log")).unwrap();
+        let sym_srv = HostedServer::start_with_workspace(
+            ProfileJail::open(&sym_profile).unwrap(),
+            sym_ws.clone(),
+        )
+        .unwrap();
+        let mut sym_cli = FosUnixClient::new(sym_srv.nerve_socket().to_path_buf());
+        let sym_refused = sym_cli
+            .call(
+                "alice",
+                true,
+                "anc-sym",
+                run,
+                parse_json(r#"{"run_id":"linked","agents":2}"#).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            code(&sym_refused),
+            JsonValue::str_val("WORKSPACE_ESCAPE_REFUSED")
+        );
+        assert_eq!(
+            fs::read(sym_profile.join("witness.log")).unwrap(),
+            sym_before
+        );
+        assert!(sym_srv.shutdown().unwrap());
     }
 }
 
@@ -842,8 +986,9 @@ fn verify_durable_swarm_retries() {
 // contents of the file can establish that a particular edit committed.
 fn verify_durable_edit_retries() {
     use hosted_plane::workflow::{
-        WorkspaceProfile, WorkspaceProjection, workspace_budget_carve, workspace_edit, workspace_edit_status,
-        workspace_init, workspace_lease_acquire, workspace_lease_release, workspace_undo,
+        WorkspaceProfile, WorkspaceProjection, workspace_budget_carve, workspace_edit,
+        workspace_edit_status, workspace_init, workspace_lease_acquire, workspace_lease_release,
+        workspace_undo,
     };
 
     let root = CleanupDir(temp_profile_dir("retry"));
@@ -944,6 +1089,80 @@ fn verify_durable_edit_retries() {
     let missing = root.0.join("missing");
     assert_eq!(status(&missing, "one").0, 11);
     assert!(!missing.exists());
+    // A nonexistent live host path or dangling symlink must fail closed with
+    // LIVE_PATH_FORBIDDEN rather than OUTCOME_UNKNOWN.
+    let live_err = workspace_edit_status(
+        Path::new("/etc/frankenos-nonexistent-profile"),
+        &ws,
+        "alice",
+        "one",
+    )
+    .unwrap_err();
+    assert_eq!(live_err.code, "LIVE_PATH_FORBIDDEN");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let dangling = root.0.join("dangling-profile");
+        symlink("/etc/frankenos-nonexistent-profile", &dangling).unwrap();
+        let sym_err = workspace_edit_status(&dangling, &ws, "alice", "one").unwrap_err();
+        assert_eq!(sym_err.code, "LIVE_PATH_FORBIDDEN");
+    }
+
+    // Generic op.reconcile must enforce caller scope and active-lease disclosure
+    // for workspace.edit just like workspace.edit.status.
+    let edit_op_id = data.get("op_id").unwrap().clone();
+    let rec_args = JsonValue::obj(vec![("op_id", edit_op_id.clone())]);
+    {
+        let srv =
+            HostedServer::start_with_workspace(ProfileJail::open(&profile).unwrap(), ws.clone())
+                .unwrap();
+        let mut cli = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+        let bob_probe = cli
+            .call("bob", true, "rec-bob", "op.reconcile", rec_args.clone())
+            .unwrap();
+        assert_eq!(
+            bob_probe.get("data").and_then(|d| d.get("status")),
+            Some(&JsonValue::str_val("NotFound"))
+        );
+        let alice_ok = cli
+            .call("alice", true, "rec-alice", "op.reconcile", rec_args.clone())
+            .unwrap();
+        assert_eq!(
+            alice_ok.get("data").and_then(|d| d.get("status")),
+            Some(&JsonValue::str_val("Committed"))
+        );
+        assert_eq!(
+            alice_ok
+                .get("data")
+                .and_then(|d| d.get("receipt"))
+                .and_then(|r| r.get("path")),
+            Some(&JsonValue::str_val("first"))
+        );
+        assert!(srv.shutdown().unwrap());
+    }
+
+    // Reject flag-like values passed to hosted-plane workspace-edit metadata options.
+    let flag_val_rc = Command::new(env!("CARGO_BIN_EXE_hosted-plane"))
+        .args(["workspace-edit", "--profile"])
+        .arg(&profile)
+        .arg("--workspace")
+        .arg(&ws)
+        .args([
+            "--agent",
+            "alice",
+            "--path",
+            "first",
+            "--content",
+            "B",
+            "--idempotency-key",
+            "--cost",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .code();
+    assert_eq!(flag_val_rc, Some(2));
+    assert_eq!(fs::read(&journal).unwrap(), cut);
 
     // Replay the actual durable prefix through the last intent in a fresh
     // profile. The target already contains B, which cannot prove commitment.
@@ -1085,7 +1304,47 @@ fn verify_durable_edit_retries() {
     let withheld = workspace_edit_status(&profile, &ws, "alice", "one").unwrap_err();
     assert_eq!(withheld.code, "LEASE_REQUIRED");
     assert_eq!(withheld.details, JsonValue::Null);
+    // Once alice releases her lease, op.reconcile must also withhold the receipt.
+    {
+        let srv =
+            HostedServer::start_with_workspace(ProfileJail::open(&profile).unwrap(), ws.clone())
+                .unwrap();
+        let mut cli = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+        let alice_withheld = cli
+            .call(
+                "alice",
+                true,
+                "rec-after-rel",
+                "op.reconcile",
+                rec_args.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            alice_withheld
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("LEASE_REQUIRED")
+        );
+        assert!(!alice_withheld.to_canonical_string().contains("post_digest"));
+        assert!(srv.shutdown().unwrap());
+    }
     workspace_lease_acquire(&profile, &ws, "bob", "first", "new owner").unwrap();
+    // Even after bob holds the lease on `first`, op.reconcile must not expose alice's edit.
+    {
+        let srv =
+            HostedServer::start_with_workspace(ProfileJail::open(&profile).unwrap(), ws.clone())
+                .unwrap();
+        let mut cli = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+        let bob_after_acq = cli
+            .call("bob", true, "rec-bob-acq", "op.reconcile", rec_args)
+            .unwrap();
+        assert_eq!(
+            bob_after_acq.get("data").and_then(|d| d.get("status")),
+            Some(&JsonValue::str_val("NotFound"))
+        );
+        assert!(srv.shutdown().unwrap());
+    }
     workspace_edit(
         WorkspaceProfile::offline(&profile),
         &ws,

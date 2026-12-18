@@ -136,9 +136,22 @@ impl ProfileJail {
         Self::open_profile(root, false)
     }
 
-    fn open_profile(root: &Path, initialize: bool) -> Result<Self, PlaneError> {
+    /// Validate `root` against the live-host jail before distinguishing a
+    /// legitimately absent scratch profile (`Ok(None)`) from a forbidden path.
+    pub(crate) fn open_existing_optional(root: &Path) -> Result<Option<Self>, PlaneError> {
+        Self::validate_root_path(root)?;
+        match fs::symlink_metadata(root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(PlaneError::Io(e.to_string())),
+            Ok(_) => Self::open_profile(root, false).map(Some),
+        }
+    }
+
+    fn validate_root_path(root: &Path) -> Result<(), PlaneError> {
         if root.as_os_str().is_empty() || root.to_string_lossy().contains('\0') {
-            return Err(PlaneError::LivePathForbidden("empty or nul profile root".into()));
+            return Err(PlaneError::LivePathForbidden(
+                "empty or nul profile root".into(),
+            ));
         }
         for comp in root.components() {
             if matches!(comp, Component::ParentDir) {
@@ -161,6 +174,11 @@ impl ProfileJail {
                 pre_resolved.display()
             )));
         }
+        Ok(())
+    }
+
+    fn open_profile(root: &Path, initialize: bool) -> Result<Self, PlaneError> {
+        Self::validate_root_path(root)?;
         if initialize {
             fs::create_dir_all(root).map_err(|e| PlaneError::Io(e.to_string()))?;
             fs::set_permissions(root, fs::Permissions::from_mode(0o700))

@@ -371,11 +371,24 @@ fn main() -> ExitCode {
             let mut i = 0;
             while i < rest.len() {
                 let flag = rest[i].as_str();
-                if !seen.insert(flag) || rest.get(i + 1).is_none() {
+                let Some(next_val) = rest.get(i + 1) else {
+                    eprintln!("expected each edit option exactly once with a value");
+                    return ExitCode::from(2);
+                };
+                if !seen.insert(flag) {
                     eprintln!("expected each edit option exactly once with a value");
                     return ExitCode::from(2);
                 }
-                if status_only && !matches!(flag, "--profile" | "--workspace" | "--agent" | "--idempotency-key") {
+                if flag != "--content" && next_val.starts_with("--") {
+                    eprintln!("option `{flag}` requires a value, not option `{next_val}`");
+                    return ExitCode::from(2);
+                }
+                if status_only
+                    && !matches!(
+                        flag,
+                        "--profile" | "--workspace" | "--agent" | "--idempotency-key"
+                    )
+                {
                     eprintln!("workspace-edit-status accepts no mutation arguments");
                     return ExitCode::from(2);
                 }

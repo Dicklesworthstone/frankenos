@@ -35,11 +35,11 @@ use crate::secrets::{
 };
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use crate::workflow::{
-    WorkflowError, WorkspaceJail, WorkspaceProfile, live_swarm, query_workspace_records,
-    swarm_receipt, workspace_budget_carve, workspace_compare, workspace_discard, workspace_edit,
-    workspace_edit_status, workspace_fork, workspace_fork_edit, workspace_lease_acquire,
-    workspace_lease_list, workspace_lease_release, workspace_promote, workspace_situation,
-    workspace_undo,
+    WorkflowError, WorkspaceJail, WorkspaceProfile, WorkspaceProjection, live_swarm,
+    query_workspace_records, swarm_receipt, workspace_budget_carve, workspace_compare,
+    workspace_discard, workspace_edit, workspace_edit_status, workspace_fork, workspace_fork_edit,
+    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_promote,
+    workspace_situation, workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -991,20 +991,67 @@ impl HostedState {
                     }
                 };
                 match self.atlas.operations.get(target_op).filter(|op| {
-                    op.method != "workspace.swarm.run" || op.principal == principal
+                    !matches!(op.method.as_str(), "workspace.swarm.run" | "workspace.edit")
+                        || op.principal == principal
                 }) {
                     Some(op) => {
+                        if op.method == "workspace.edit" {
+                            let target_path = op
+                                .receipt
+                                .as_ref()
+                                .and_then(|r| r.get("path"))
+                                .and_then(JsonValue::as_str)
+                                .or_else(|| {
+                                    self.witness.records().iter().find_map(|r| {
+                                        (r.op_id == op.op_id && r.kind == WitnessKind::OpIntent)
+                                            .then(|| {
+                                                r.payload.get("path").and_then(JsonValue::as_str)
+                                            })
+                                            .flatten()
+                                    })
+                                });
+                            let lease_ok = target_path.is_some_and(|path| {
+                                WorkspaceProjection::replay(self.witness.records()).is_ok_and(
+                                    |proj| {
+                                        proj.active_leases
+                                            .get(path)
+                                            .is_some_and(|lease| lease.holder == principal)
+                                    },
+                                )
+                            });
+                            if !lease_ok {
+                                return DispatchOutcome::Reply(Self::err_envelope(
+                                    request_id,
+                                    posture,
+                                    surface,
+                                    "LEASE_REQUIRED",
+                                    "a current lease is required to disclose this edit",
+                                    JsonValue::Null,
+                                ));
+                            }
+                        }
                         let receipt = if op.method == "workspace.swarm.run"
                             && op.state == OpLifecycle::Committed
                         {
-                            let saved = op.receipt.as_ref()
+                            let saved = op
+                                .receipt
+                                .as_ref()
                                 .and_then(|r| r.get("swarm_run_id"))
                                 .and_then(JsonValue::as_str)
-                                .and_then(|id| swarm_receipt(&self.witness, principal, id, None).ok().flatten())
-                                .filter(|r| r.get("op_id").and_then(JsonValue::as_str) == Some(target_op));
+                                .and_then(|id| {
+                                    swarm_receipt(&self.witness, principal, id, None)
+                                        .ok()
+                                        .flatten()
+                                })
+                                .filter(|r| {
+                                    r.get("op_id").and_then(JsonValue::as_str) == Some(target_op)
+                                });
                             let Some(receipt) = saved else {
                                 return DispatchOutcome::Reply(Self::err_envelope(
-                                    request_id, posture, surface, "OUTCOME_UNKNOWN",
+                                    request_id,
+                                    posture,
+                                    surface,
+                                    "OUTCOME_UNKNOWN",
                                     "could not confirm swarm receipt against Witness",
                                     JsonValue::obj(vec![
                                         ("wrote", JsonValue::str_val("unknown")),
@@ -1203,6 +1250,11 @@ impl HostedState {
                     root: &prof_root,
                     vault: Some(&self.vault),
                 };
+                let witness_path = self.jail.resolve_rel(WITNESS_FILE).ok();
+                let witness_len_before = witness_path
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len());
                 let res: Result<JsonValue, WorkflowError> = match method {
                     "workspace.situation" => workspace_situation(&prof_root, &ws_root),
                     "workspace.atlas" => {
@@ -1365,14 +1417,34 @@ impl HostedState {
                 };
                 // Reload persists Atlas. A status lookup must stay read-only.
                 // A refused lock means another writer may be mid-append.
-                // Never rebuild or publish its partial Atlas projection.
+                // A pure replay or refusal that appended zero bytes to Witness
+                // must not rewrite Atlas either.
+                let witness_len_after = witness_path
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len());
+                let unchanged_readonly = matches!(method, "workspace.swarm.run" | "workspace.edit")
+                    && witness_len_before.is_some()
+                    && witness_len_before == witness_len_after
+                    && (res
+                        .as_ref()
+                        .ok()
+                        .and_then(|env| env.get("data"))
+                        .and_then(|d| d.get("replayed"))
+                        .and_then(JsonValue::as_bool)
+                        == Some(true)
+                        || res.is_err());
                 if !matches!(method, "workspace.edit.status" | "workspace.swarm.status")
                     && !matches!(&res, Err(e) if e.code == "WORKSPACE_BUSY")
+                    && !unchanged_readonly
                     && let Err(e) = self.reload_from_disk()
                 {
                     if method == "workspace.swarm.run" {
                         return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id, posture, surface, "OUTCOME_UNKNOWN",
+                            request_id,
+                            posture,
+                            surface,
+                            "OUTCOME_UNKNOWN",
                             "could not refresh swarm state. Query workspace.swarm.status with the saved run ID",
                             JsonValue::obj(vec![
                                 ("wrote", JsonValue::str_val("unknown")),

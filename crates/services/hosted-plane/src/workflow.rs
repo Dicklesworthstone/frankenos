@@ -1668,10 +1668,11 @@ pub fn workspace_edit_status(
     validate_agent_name(agent)?;
     validate_edit_key(key)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    if !profile_root.is_dir() {
+    let Some(jail) =
+        ProfileJail::open_existing_optional(profile_root).map_err(WorkflowError::from_plane)?
+    else {
         return Err(edit_unknown(None));
-    }
-    let jail = ProfileJail::open_existing(profile_root).map_err(WorkflowError::from_plane)?;
+    };
     let _guard = workspace_guard(&jail)?;
     let records = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE)
         .map_err(WorkflowError::from_plane)?;
@@ -2243,13 +2244,14 @@ fn swarm_decision(intent: &WitnessRecord, steps: &[WitnessRecord]) -> Option<Jso
     let undo = request.get("undo")?.as_bool()?;
     if !(2..=12).contains(&agents)
         || budget < 4
-        || intent.seq <= 1
+        || intent.seq <= 2
         || intent.op_id != format!("op-swarm-{id}-{}", intent.seq)
     {
         return None;
     }
     let files = swarm_files(id, agents);
     let shared = files[0].as_str();
+    let agent_names: Vec<String> = (1..=agents).map(|i| format!("{id}-agent-{i}")).collect();
     let mut handoff = steps.iter().filter(|r| {
         matches!(
             r.kind,
@@ -2264,8 +2266,8 @@ fn swarm_decision(intent: &WitnessRecord, steps: &[WitnessRecord]) -> Option<Jso
         || conflict.kind != WitnessKind::LeaseConflict
         || second.kind != WitnessKind::LeaseAcquire
         || handoff.next().is_some()
-        || first.principal != format!("{id}-agent-1")
-        || second.principal != format!("{id}-agent-2")
+        || first.principal != agent_names[0]
+        || second.principal != agent_names[1]
         || conflict.principal != second.principal
         || token(first)? == 0
         || token(first)? != token(conflict)?
@@ -2279,11 +2281,106 @@ fn swarm_decision(intent: &WitnessRecord, steps: &[WitnessRecord]) -> Option<Jso
                 && r.payload.get("method").and_then(JsonValue::as_str) == Some(method)
         })
     };
-    let paths = commits("workspace.edit").map(|r| r.payload.get("receipt")?.get("path")?.as_str());
-    if paths.ne(std::iter::once(Some(shared)).chain(files.iter().map(|s| Some(s.as_str()))))
-        || commits("budget.carve").count() != agents as usize
-        || commits("workspace.undo").count() != if undo { files.len() + 1 } else { 0 }
-    {
+    let mut expected_carves = agent_names.iter().map(|name| (name.as_str(), budget));
+    for carve in commits("budget.carve") {
+        let (expected_child, expected_amount) = expected_carves.next()?;
+        let receipt = carve.payload.get("receipt")?;
+        if receipt.get("child").and_then(JsonValue::as_str) != Some(expected_child)
+            || receipt.get("amount").and_then(JsonValue::as_i64) != Some(expected_amount)
+            || receipt.get("cleanup_reserve").and_then(JsonValue::as_i64) != Some(1)
+            || receipt
+                .get("final_turn_reserve")
+                .and_then(JsonValue::as_i64)
+                != Some(1)
+        {
+            return None;
+        }
+    }
+    if expected_carves.next().is_some() {
+        return None;
+    }
+    let mut expected_edits = [
+        (agent_names[0].as_str(), shared),
+        (agent_names[1].as_str(), shared),
+    ]
+    .into_iter()
+    .chain(
+        agent_names
+            .iter()
+            .zip(&files[1..])
+            .map(|(name, path)| (name.as_str(), path.as_str())),
+    );
+    let mut edit_ops: Vec<(&str, &str)> = Vec::with_capacity(files.len() + 1);
+    for edit in commits("workspace.edit") {
+        let (expected_principal, expected_path) = expected_edits.next()?;
+        let receipt = edit.payload.get("receipt")?;
+        if edit.principal != expected_principal
+            || receipt.get("path").and_then(JsonValue::as_str) != Some(expected_path)
+            || receipt.get("cost").and_then(JsonValue::as_i64) != Some(1)
+        {
+            return None;
+        }
+        edit_ops.push((edit.op_id.as_str(), expected_path));
+    }
+    if expected_edits.next().is_some() {
+        return None;
+    }
+    let mut expected_releases: Vec<(&str, &str, u64)> = vec![
+        (agent_names[0].as_str(), shared, token(first)?),
+        (agent_names[1].as_str(), shared, token(second)?),
+    ];
+    let mut worker_acquires = steps.iter().filter(|r| {
+        r.kind == WitnessKind::LeaseAcquire
+            && r.payload.get("path").and_then(JsonValue::as_str) != Some(shared)
+    });
+    for (name, path) in agent_names.iter().zip(&files[1..]) {
+        let acq = worker_acquires.next()?;
+        let tok = token(acq)?;
+        if acq.principal != name.as_str()
+            || acq.payload.get("path").and_then(JsonValue::as_str) != Some(path.as_str())
+            || tok == 0
+        {
+            return None;
+        }
+        expected_releases.push((name.as_str(), path.as_str(), tok));
+    }
+    if worker_acquires.next().is_some() {
+        return None;
+    }
+    let releases = steps.iter().filter(|r| {
+        r.kind == WitnessKind::SessionEvent
+            && r.payload.get("event").and_then(JsonValue::as_str) == Some("lease.release")
+    });
+    let mut expected_rel_iter = expected_releases.into_iter();
+    for rel in releases {
+        let (expected_principal, expected_path, expected_tok) = expected_rel_iter.next()?;
+        if rel.principal != expected_principal
+            || rel.payload.get("path").and_then(JsonValue::as_str) != Some(expected_path)
+            || token(rel)? != expected_tok
+        {
+            return None;
+        }
+    }
+    if expected_rel_iter.next().is_some() {
+        return None;
+    }
+    if undo {
+        let mut expected_undos = edit_ops.iter().rev().copied();
+        for undo_rec in commits("workspace.undo") {
+            let (expected_edit_op, expected_path) = expected_undos.next()?;
+            let receipt = undo_rec.payload.get("receipt")?;
+            if undo_rec.principal != intent.principal
+                || receipt.get("undone_edit_op_id").and_then(JsonValue::as_str)
+                    != Some(expected_edit_op)
+                || receipt.get("path").and_then(JsonValue::as_str) != Some(expected_path)
+            {
+                return None;
+            }
+        }
+        if expected_undos.next().is_some() {
+            return None;
+        }
+    } else if commits("workspace.undo").next().is_some() {
         return None;
     }
     Some(JsonValue::obj(vec![
@@ -2298,7 +2395,7 @@ fn swarm_decision(intent: &WitnessRecord, steps: &[WitnessRecord]) -> Option<Jso
         ("fence_token_2", JsonValue::Int(token(second)? as i64)),
         (
             "files_written",
-            JsonValue::Array(files.into_iter().map(JsonValue::str_val).collect()),
+            JsonValue::Array(files.iter().map(JsonValue::str_val).collect()),
         ),
         ("undone", JsonValue::Bool(undo)),
         (
