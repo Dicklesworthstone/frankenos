@@ -117,6 +117,8 @@ class Trace(unittest.TestCase):
         self.exercise("generation-skip", [*h[:7], dict(h[7], gen=3), *h[8:]], 8)
         self.exercise("stale-read", numbered(h[:8] + [dict(kind="ReadHandle", slot=2, gen=1)] + h[8:]), 9)
         self.exercise("current-as-stale", [*h[:8], dict(h[8], attempted_gen=2), *h[9:]], 9)
+        # A token issued without READ cannot be the stale read the kernel refused.
+        self.exercise("stale-without-read", [*h[:4], dict(h[4], rights=16), dict(h[5], rights=16), *h[6:]], 9)
 
     def test_observed_cost_projection(self):
         h = refine.canonical_valid_history()

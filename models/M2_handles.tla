@@ -32,7 +32,10 @@ VARIABLES
     slotObj,      \* [Slots -> Objects]
     slotRights,   \* [Slots -> SUBSET RightsSet]
     maxGranted,   \* [Slots -> SUBSET RightsSet] (monotone upper bound for this generation)
-    issuedLog,    \* Set of <<slot, gen, obj, rights>> ever observed by callers
+    issuedLog,    \* Set of <<slot, gen>> tokens ever handed to callers. Access
+                  \* checks a token against the slot's current state, so the
+                  \* object and rights at issue are not kept: they would
+                  \* multiply the state space (~1e9 at MaxGen = 3) unread.
     badAccess     \* BOOLEAN (set TRUE iff a stale or revoked handle succeeded)
 
 vars == <<objLive, objRevoked, objHome, slotLive, slotGen, slotOwner,
@@ -64,7 +67,7 @@ Create(r, o, s) ==
           /\ slotObj'    = [slotObj EXCEPT ![s] = o]
           /\ slotRights' = [slotRights EXCEPT ![s] = RightsSet]
           /\ maxGranted' = [maxGranted EXCEPT ![s] = RightsSet]
-          /\ issuedLog'  = issuedLog \union {<<s, g, o, RightsSet>>}
+          /\ issuedLog'  = issuedLog \union {<<s, g>>}
           /\ UNCHANGED badAccess
 
 Duplicate(src, dst, mask) ==
@@ -81,7 +84,7 @@ Duplicate(src, dst, mask) ==
           /\ slotObj'    = [slotObj EXCEPT ![dst] = o]
           /\ slotRights' = [slotRights EXCEPT ![dst] = mask]
           /\ maxGranted' = [maxGranted EXCEPT ![dst] = mask]
-          /\ issuedLog'  = issuedLog \union {<<dst, g, o, mask>>}
+          /\ issuedLog'  = issuedLog \union {<<dst, g>>}
           /\ UNCHANGED <<objLive, objRevoked, objHome, badAccess>>
 
 Transfer(src, dst, target) ==
@@ -98,7 +101,7 @@ Transfer(src, dst, target) ==
           /\ slotObj'    = [slotObj EXCEPT ![dst] = o]
           /\ slotRights' = [slotRights EXCEPT ![dst] = rts]
           /\ maxGranted' = [maxGranted EXCEPT ![dst] = rts]
-          /\ issuedLog'  = issuedLog \union {<<dst, g, o, rts>>}
+          /\ issuedLog'  = issuedLog \union {<<dst, g>>}
           /\ UNCHANGED <<objLive, objRevoked, objHome, badAccess>>
 
 \* Tier 1 revocation: local handle entry release (does not revoke sibling aliases).

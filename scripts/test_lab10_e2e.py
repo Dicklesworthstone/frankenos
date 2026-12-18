@@ -300,7 +300,7 @@ TRACE_CASES = {
     "forced-finalize": None, "overdraw": 1, "outstanding-ticket": 13,
     "duplicate-commit": 13, "active-guest": 14, "revoke-transferred": None,
     "revoked-read": 9, "amplified-transfer": 6, "generation-skip": 8,
-    "stale-read": 9, "current-as-stale": 9, "observed-cost": None,
+    "stale-read": 9, "current-as-stale": 9, "stale-without-read": 9, "observed-cost": None,
     "false-refusal": 2, "missing-escrow": 6, "double-refund": 18, "hand-worked": None,
     "lt0-clean": None, "lt0-rights": 5, "lt0-stale": 9,
     "spent-root": None, "root-escrow": 2, "released-all": None, "retired-all": None,

@@ -66,13 +66,15 @@ DOMAINS = {
 
 # Instantiate the actual modules. A projection stutters while its peer
 # executes. The cursor participates in state identity even on a yield.
+# M2 keeps only <<slot, gen>> tokens. Record notes the rights each token
+# was issued with on every step, whatever term caused the issuance.
 HEADER = r"""---- MODULE Refine ----
 EXTENDS Integers, TLC
 CONSTANTS Challenge, MaxObject
 VARIABLES cursor, phase, parent, freeCost, spentCost, escrowCost, cleanupLeft,
           oblState, oblOwner, oblCost, oblSettleCount, activeGuests,
           objLive, objRevoked, objHome, slotLive, slotGen, slotOwner,
-          slotObj, slotRights, maxGranted, issuedLog, badAccess
+          slotObj, slotRights, maxGranted, issuedLog, badAccess, granted
 RV == <<phase, parent, freeCost, spentCost, escrowCost, cleanupLeft,
         oblState, oblOwner, oblCost, oblSettleCount, activeGuests>>
 HV == <<objLive, objRevoked, objHome, slotLive, slotGen, slotOwner,
@@ -81,12 +83,14 @@ R == INSTANCE M1_regions WITH Regions <- {0,1,2}, Obligations <- {0,1},
                               RootBudget <- 12, CleanupReserve <- 2
 H == INSTANCE M2_handles WITH Regions <- {1,2}, Slots <- {0,1,2},
                               Objects <- 0..MaxObject, MaxGen <- 3
-Start == cursor = 0 /\ R!Init /\ H!Init /\ PrintT(Challenge)
+Start == cursor = 0 /\ R!Init /\ H!Init /\ granted = {} /\ PrintT(Challenge)
 Lifetime == R!TypeOK /\ R!InvQuiescenceAtClose /\ R!InvObligationLinearity
             /\ R!InvBudgetConservation /\ R!InvCleanupBounded
 Handles == H!TypeOK /\ H!InvRightsNeverGrow /\ H!InvNoStaleOrRevokedAccess
 Issued(s, g) == {h \in issuedLog : h[1] = s /\ h[2] = g}
 Readable(s, g) == \E h \in Issued(s, g) : ENABLED H!Access(h, "READ")
+Record == granted' = granted \union {<<s, slotGen'[s], slotRights'[s]>> :
+                                      s \in {t \in DOMAIN slotGen : slotGen'[t] # slotGen[t]}}
 """
 CONFIG = "INIT Start\nNEXT Advance\nINVARIANTS Lifetime Handles\n"
 
@@ -132,7 +136,7 @@ def action(op, args):
     elif op == "RejectStaleAccess":
         s, prior, live = args
         term = (rf"slotLive[{s}] /\ slotGen[{s}] = {live} /\ {prior} < {live} "
-                rf'/\ (\E h \in Issued({s}, {prior}) : "READ" \in h[4]) '
+                rf'/\ (\E h \in granted : h[1] = {s} /\ h[2] = {prior} /\ "READ" \in h[3]) '
                 rf"/\ Readable({s}, {live}) /\ ~Readable({s}, {prior}) /\ UNCHANGED HV")
     else:
         s, gen = args
@@ -187,8 +191,8 @@ def query(history):
 def module(actions):
     lines = [HEADER, "Advance =="]
     for i, term in enumerate(actions, 1):
-        lines.append(rf"  \/ cursor = {i-1} /\ {term} /\ cursor' = {i}")
-    lines.append(rf"  \/ cursor = {len(actions)} /\ UNCHANGED <<cursor, RV, HV>>")
+        lines.append(rf"  \/ cursor = {i-1} /\ {term} /\ Record /\ cursor' = {i}")
+    lines.append(rf"  \/ cursor = {len(actions)} /\ UNCHANGED <<cursor, RV, HV, granted>>")
     return "\n".join(lines) + "\n====\n"
 
 
