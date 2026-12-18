@@ -77,6 +77,31 @@ pub const MAX_MODEL_LEN: usize = 24;
 /// Maximum GPT partition entries scanned in the bounded bring-up probe.
 const MAX_GPT_ENTRIES: u32 = 1024;
 
+/// Maximum sanitized ASCII `ID=` bytes emitted on the `FOS_NVME:fs` marker line.
+pub const MAX_OS_ID_LEN: usize = 24;
+
+/// Upper bound on file bytes read during bring-up filesystem verification (`BOOT.CFG` / `/etc/os-release`).
+const MAX_NVME_FILE_READ: u32 = 65_536;
+
+/// Hard step cap when following FAT cluster chains (prevents cycles/hangs).
+const MAX_FAT_CHAIN_STEPS: usize = 256;
+
+/// Hard cap on ext4 directory blocks scanned per directory lookup (32 * 4 KiB = 128 KiB).
+const MAX_EXT4_DIR_BLOCKS: u32 = 32;
+
+/// Maximum symlink hops resolved when following `/etc/os-release`.
+const MAX_EXT4_SYMLINK_HOPS: usize = 2;
+
+const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+const EXT4_ROOT_INO: u32 = 2;
+const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+const EXT4_EXTENT_MAGIC: u16 = 0xF30A;
+const EXT4_S_IFMT: u16 = 0xF000;
+const EXT4_S_IFDIR: u16 = 0x4000;
+const EXT4_S_IFREG: u16 = 0x8000;
+const EXT4_S_IFLNK: u16 = 0xA000;
+
 // GPT partition type GUIDs in UEFI mixed-endian byte layout (`uuid.bytes_le`).
 /// EFI System Partition (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
 pub const GPT_TYPE_ESP: [u8; 16] = [
@@ -113,9 +138,60 @@ pub struct NvmeGptSummary {
     pub ext4_block_size: u32,
 }
 
+/// Verified read-only FAT16/FAT32 ESP and multi-group ext2/3/4 file inspection
+/// summary discovered directly through PCIe NVMe I/O Read queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmeFsSummary {
+    /// Detected FAT width on the ESP (`0` = absent/invalid, `12`, `16`, or `32`).
+    pub fat_bits: u8,
+    /// Size in bytes of `/EFI/FOS/BOOT.CFG` (or `/EFI/BOOT/BOOT.CFG` fallback).
+    pub cfg_bytes: Option<u32>,
+    /// FNV-1a-64 digest of `BOOT.CFG` (capped at `MAX_NVME_FILE_READ`).
+    pub cfg_digest: Option<u64>,
+    /// Size in bytes of `/EFI/FOS/FOS-BOOT.EFI`, `/EFI/BOOT/BOOTX64.EFI`, or `/EFI/BOOT/BOOTAA64.EFI`.
+    pub efi_bytes: Option<u32>,
+    /// Resolved regular-file inode number of `/etc/os-release` (or `/usr/lib/os-release`).
+    pub ext4_ino: Option<u32>,
+    /// Size in bytes of `/etc/os-release`.
+    pub osrel_bytes: Option<u32>,
+    /// FNV-1a-64 digest of `/etc/os-release` (capped at `MAX_NVME_FILE_READ`).
+    pub osrel_digest: Option<u64>,
+    /// Sanitized ASCII `ID=` value extracted from `/etc/os-release`.
+    pub os_id: [u8; MAX_OS_ID_LEN],
+    pub os_id_len: u8,
+    /// First non-fatal filesystem validation failure (`fat_*` or `ext4_*`), if any.
+    pub error: Option<&'static str>,
+}
+
+impl NvmeFsSummary {
+    /// Empty initial summary.
+    pub const EMPTY: Self = Self {
+        fat_bits: 0,
+        cfg_bytes: None,
+        cfg_digest: None,
+        efi_bytes: None,
+        ext4_ino: None,
+        osrel_bytes: None,
+        osrel_digest: None,
+        os_id: [0; MAX_OS_ID_LEN],
+        os_id_len: 0,
+        error: None,
+    };
+
+    /// Sanitized single-token ASCII `ID=` value (or `"none"` if absent).
+    pub fn os_id_str(&self) -> &str {
+        let len = usize::from(self.os_id_len).min(MAX_OS_ID_LEN);
+        match core::str::from_utf8(&self.os_id[..len]) {
+            Ok(s) if !s.is_empty() => s,
+            _ => "none",
+        }
+    }
+}
+
 /// Summary returned by [`probe_readonly`] after completing Identify Controller,
-/// Identify Namespace 1, I/O queue setup, a strictly read-only LBA 0 read, and
-/// CRC32-verified GPT / ESP / Linux ext4 superblock inspection.
+/// Identify Namespace 1, I/O queue setup, a strictly read-only LBA 0 read,
+/// CRC32-verified GPT / ESP / Linux ext4 superblock inspection, and read-only
+/// FAT16/FAT32 + ext2/3/4 file inspection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NvmeProbe {
     pub ver_major: u16,
@@ -128,6 +204,7 @@ pub struct NvmeProbe {
     pub mbr_sig: bool,
     pub sector0_digest: u64,
     pub gpt: Result<Option<NvmeGptSummary>, &'static str>,
+    pub fs: Option<NvmeFsSummary>,
 }
 
 impl NvmeProbe {
@@ -608,6 +685,14 @@ fn run_enabled_probe<P: Port>(
         &mut io, loan, bar0, stride, poll_limit, data_pa, sectors, lba_bytes,
     );
 
+    // 7. Strictly read-only FAT16/FAT32 ESP and multi-group ext2/3/4 file inspection.
+    let fs = match gpt {
+        Ok(Some(summary)) => Some(inspect_fs_readonly(
+            &mut io, loan, bar0, stride, poll_limit, data_pa, sectors, lba_bytes, &summary,
+        )),
+        _ => None,
+    };
+
     Ok(NvmeProbe {
         ver_major,
         ver_minor,
@@ -619,6 +704,7 @@ fn run_enabled_probe<P: Port>(
         mbr_sig,
         sector0_digest: digest,
         gpt,
+        fs,
     })
 }
 
@@ -913,6 +999,1216 @@ fn fnv1a64_extend(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+/// Strictly read-only byte-addressable partition window backed by the single
+/// lent 4 KiB DMA page (`data_pa`), caching the last-read NVMe LBA so small
+/// sequential structure reads do not re-issue duplicate DMA commands.
+struct NvmePartReader<'a, P: Port> {
+    io: &'a mut QueuePair,
+    loan: &'a mut LentNvme<P>,
+    bar0: u64,
+    stride: u64,
+    poll_limit: u32,
+    data_pa: u64,
+    sectors: u64,
+    lba_bytes: u32,
+    cached_lba: Option<u64>,
+}
+
+impl<'a, P: Port> NvmePartReader<'a, P> {
+    fn read_bytes(
+        &mut self,
+        part_first: u64,
+        part_blocks: u64,
+        byte_off: u64,
+        dst: &mut [u8],
+        bounds_err: &'static str,
+    ) -> Result<(), &'static str> {
+        let lba_u64 = u64::from(self.lba_bytes);
+        let part_bytes = part_blocks.checked_mul(lba_u64).ok_or(bounds_err)?;
+        let end = byte_off.checked_add(dst.len() as u64).ok_or(bounds_err)?;
+        if end > part_bytes {
+            return Err(bounds_err);
+        }
+        let mut written = 0usize;
+        while written < dst.len() {
+            let cur = byte_off + written as u64;
+            let rel_lba = cur / lba_u64;
+            let lba_off = cur % lba_u64;
+            let abs_lba = part_first.checked_add(rel_lba).ok_or(bounds_err)?;
+            if self.cached_lba != Some(abs_lba) {
+                self.cached_lba = None;
+                read_lba_into_data_page(
+                    self.io,
+                    self.loan,
+                    self.bar0,
+                    self.stride,
+                    self.poll_limit,
+                    self.data_pa,
+                    abs_lba,
+                    self.sectors,
+                )?;
+                self.cached_lba = Some(abs_lba);
+            }
+            let take = (lba_u64 - lba_off).min((dst.len() - written) as u64) as usize;
+            self.loan
+                .page_read(self.data_pa + lba_off, &mut dst[written..written + take])
+                .ok_or("nvme_dma_read")?;
+            written += take;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FatLayout {
+    part_first: u64,
+    part_blocks: u64,
+    fat_bits: u8,
+    bytes_per_sec: u64,
+    sec_per_clus: u64,
+    rsvd_sec_cnt: u64,
+    fat_byte_len: u64,
+    root_ent_cnt: u32,
+    root_dir_byte_off: u64,
+    first_data_byte_off: u64,
+    count_of_clusters: u64,
+    root_clus: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FatEntry {
+    is_dir: bool,
+    first_clus: u32,
+    size: u32,
+}
+
+impl FatLayout {
+    fn cluster_byte_off(&self, clus: u32) -> Result<u64, &'static str> {
+        let c = u64::from(clus);
+        if c < 2 || c >= self.count_of_clusters.saturating_add(2) {
+            return Err("fat_bounds");
+        }
+        let clus_bytes = self
+            .sec_per_clus
+            .checked_mul(self.bytes_per_sec)
+            .ok_or("fat_bounds")?;
+        (c - 2)
+            .checked_mul(clus_bytes)
+            .and_then(|rel| self.first_data_byte_off.checked_add(rel))
+            .ok_or("fat_bounds")
+    }
+
+    fn cluster_bytes(&self) -> Result<u64, &'static str> {
+        self.sec_per_clus
+            .checked_mul(self.bytes_per_sec)
+            .ok_or("fat_bounds")
+    }
+}
+
+fn fat_parse_bpb<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    part_first: u64,
+    part_blocks: u64,
+) -> Result<Option<FatLayout>, &'static str> {
+    let mut bpb = [0u8; 64];
+    reader.read_bytes(part_first, part_blocks, 0, &mut bpb, "fat_bounds")?;
+    let mut sig = [0u8; 2];
+    reader.read_bytes(part_first, part_blocks, 510, &mut sig, "fat_bounds")?;
+    if sig != [0x55, 0xAA] {
+        return Ok(None);
+    }
+
+    let bytes_per_sec = u16::from_le_bytes([bpb[11], bpb[12]]);
+    let sec_per_clus = bpb[13];
+    let rsvd_sec_cnt = u16::from_le_bytes([bpb[14], bpb[15]]);
+    let num_fats = bpb[16];
+    let root_ent_cnt = u16::from_le_bytes([bpb[17], bpb[18]]);
+    let tot_sec_16 = u16::from_le_bytes([bpb[19], bpb[20]]);
+    let fat_sz_16 = u16::from_le_bytes([bpb[22], bpb[23]]);
+    let tot_sec_32 = u32::from_le_bytes([bpb[32], bpb[33], bpb[34], bpb[35]]);
+    let fat_sz_32 = u32::from_le_bytes([bpb[36], bpb[37], bpb[38], bpb[39]]);
+    let root_clus = u32::from_le_bytes([bpb[44], bpb[45], bpb[46], bpb[47]]) & 0x0FFF_FFFF;
+
+    if !matches!(bytes_per_sec, 512 | 1024 | 2048 | 4096)
+        || sec_per_clus == 0
+        || !sec_per_clus.is_power_of_two()
+        || rsvd_sec_cnt == 0
+        || !(1..=4).contains(&num_fats)
+    {
+        return Ok(None);
+    }
+
+    let bps = u64::from(bytes_per_sec);
+    let spc = u64::from(sec_per_clus);
+    let rsvd = u64::from(rsvd_sec_cnt);
+    let tot_sec = if tot_sec_16 != 0 {
+        u64::from(tot_sec_16)
+    } else {
+        u64::from(tot_sec_32)
+    };
+    let fat_sz = if fat_sz_16 != 0 {
+        u64::from(fat_sz_16)
+    } else {
+        u64::from(fat_sz_32)
+    };
+    let part_bytes = part_blocks
+        .checked_mul(u64::from(reader.lba_bytes))
+        .ok_or("fat_bounds")?;
+    if tot_sec == 0 || fat_sz == 0 || tot_sec.checked_mul(bps).is_none_or(|b| b > part_bytes) {
+        return Ok(None);
+    }
+
+    let root_dir_secs = (u64::from(root_ent_cnt) * 32).div_ceil(bps);
+    let fats_secs = u64::from(num_fats)
+        .checked_mul(fat_sz)
+        .ok_or("fat_bounds")?;
+    let root_dir_sec = rsvd.checked_add(fats_secs).ok_or("fat_bounds")?;
+    let first_data_sec = root_dir_sec
+        .checked_add(root_dir_secs)
+        .ok_or("fat_bounds")?;
+    if first_data_sec >= tot_sec {
+        return Ok(None);
+    }
+    let count_of_clusters = (tot_sec - first_data_sec) / spc;
+    let fat_bits = if count_of_clusters < 4085 {
+        12
+    } else if count_of_clusters < 65_525 {
+        if root_ent_cnt == 0 || fat_sz_16 == 0 {
+            return Ok(None);
+        }
+        16
+    } else {
+        if root_ent_cnt != 0
+            || fat_sz_16 != 0
+            || root_clus < 2
+            || u64::from(root_clus) >= count_of_clusters.saturating_add(2)
+        {
+            return Ok(None);
+        }
+        32
+    };
+
+    Ok(Some(FatLayout {
+        part_first,
+        part_blocks,
+        fat_bits,
+        bytes_per_sec: bps,
+        sec_per_clus: spc,
+        rsvd_sec_cnt: rsvd,
+        fat_byte_len: fat_sz.checked_mul(bps).ok_or("fat_bounds")?,
+        root_ent_cnt: u32::from(root_ent_cnt),
+        root_dir_byte_off: root_dir_sec.checked_mul(bps).ok_or("fat_bounds")?,
+        first_data_byte_off: first_data_sec.checked_mul(bps).ok_or("fat_bounds")?,
+        count_of_clusters,
+        root_clus,
+    }))
+}
+
+fn fat_next_cluster<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    fat: &FatLayout,
+    clus: u32,
+) -> Result<Option<u32>, &'static str> {
+    let c = u64::from(clus);
+    if c < 2 || c >= fat.count_of_clusters.saturating_add(2) {
+        return Err("fat_bounds");
+    }
+    let fat_base = fat
+        .rsvd_sec_cnt
+        .checked_mul(fat.bytes_per_sec)
+        .ok_or("fat_bounds")?;
+    let next = match fat.fat_bits {
+        16 => {
+            let rel = c.checked_mul(2).ok_or("fat_bounds")?;
+            if rel.checked_add(2).is_none_or(|end| end > fat.fat_byte_len) {
+                return Err("fat_bounds");
+            }
+            let mut raw = [0u8; 2];
+            reader.read_bytes(
+                fat.part_first,
+                fat.part_blocks,
+                fat_base + rel,
+                &mut raw,
+                "fat_bounds",
+            )?;
+            let v = u16::from_le_bytes(raw);
+            if v >= 0xFFF8 {
+                return Ok(None);
+            }
+            if v == 0xFFF7 || v < 2 {
+                return Err("fat_chain");
+            }
+            u32::from(v)
+        }
+        32 => {
+            let rel = c.checked_mul(4).ok_or("fat_bounds")?;
+            if rel.checked_add(4).is_none_or(|end| end > fat.fat_byte_len) {
+                return Err("fat_bounds");
+            }
+            let mut raw = [0u8; 4];
+            reader.read_bytes(
+                fat.part_first,
+                fat.part_blocks,
+                fat_base + rel,
+                &mut raw,
+                "fat_bounds",
+            )?;
+            let v = u32::from_le_bytes(raw) & 0x0FFF_FFFF;
+            if v >= 0x0FFF_FFF8 {
+                return Ok(None);
+            }
+            if v == 0x0FFF_FFF7 || v < 2 {
+                return Err("fat_chain");
+            }
+            v
+        }
+        _ => return Ok(None),
+    };
+    if next == clus {
+        return Err("fat_loop");
+    }
+    if u64::from(next) >= fat.count_of_clusters.saturating_add(2) {
+        return Err("fat_bounds");
+    }
+    Ok(Some(next))
+}
+
+fn fat_name83_eq(entry_name: &[u8; 11], want_upper: &[u8; 11]) -> bool {
+    let mut i = 0usize;
+    while i < 11 {
+        if entry_name[i].to_ascii_uppercase() != want_upper[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn fat_scan_dir_span<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    fat: &FatLayout,
+    base_off: u64,
+    byte_len: u64,
+    want: &[u8; 11],
+) -> Result<(Option<FatEntry>, bool), &'static str> {
+    let entries = byte_len / 32;
+    let mut ent = [0u8; 32];
+    for idx in 0..entries {
+        reader.read_bytes(
+            fat.part_first,
+            fat.part_blocks,
+            base_off + idx * 32,
+            &mut ent,
+            "fat_bounds",
+        )?;
+        if ent[0] == 0x00 {
+            return Ok((None, true));
+        }
+        if ent[0] == 0xE5 {
+            continue;
+        }
+        let attr = ent[11];
+        if (attr & 0x0F) == 0x0F || (attr & 0x08) != 0 {
+            continue;
+        }
+        let mut name = [0u8; 11];
+        name.copy_from_slice(&ent[0..11]);
+        if fat_name83_eq(&name, want) {
+            let hi = u16::from_le_bytes([ent[20], ent[21]]);
+            let lo = u16::from_le_bytes([ent[26], ent[27]]);
+            let first_clus = if fat.fat_bits == 32 {
+                ((u32::from(hi) << 16) | u32::from(lo)) & 0x0FFF_FFFF
+            } else {
+                u32::from(lo)
+            };
+            let size = u32::from_le_bytes([ent[28], ent[29], ent[30], ent[31]]);
+            return Ok((
+                Some(FatEntry {
+                    is_dir: (attr & 0x10) != 0,
+                    first_clus,
+                    size,
+                }),
+                true,
+            ));
+        }
+    }
+    Ok((None, false))
+}
+
+fn fat_lookup_root<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    fat: &FatLayout,
+    want: &[u8; 11],
+) -> Result<Option<FatEntry>, &'static str> {
+    if fat.fat_bits == 16 {
+        let len = u64::from(fat.root_ent_cnt) * 32;
+        let (found, _) = fat_scan_dir_span(reader, fat, fat.root_dir_byte_off, len, want)?;
+        Ok(found)
+    } else {
+        fat_lookup_dir_cluster(reader, fat, fat.root_clus, want)
+    }
+}
+
+fn fat_lookup_dir_cluster<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    fat: &FatLayout,
+    start_clus: u32,
+    want: &[u8; 11],
+) -> Result<Option<FatEntry>, &'static str> {
+    let clus_bytes = fat.cluster_bytes()?;
+    let mut clus = start_clus;
+    for _ in 0..MAX_FAT_CHAIN_STEPS {
+        let base = fat.cluster_byte_off(clus)?;
+        let (found, ended) = fat_scan_dir_span(reader, fat, base, clus_bytes, want)?;
+        if found.is_some() || ended {
+            return Ok(found);
+        }
+        match fat_next_cluster(reader, fat, clus)? {
+            Some(next) => clus = next,
+            None => return Ok(None),
+        }
+    }
+    Err("fat_loop")
+}
+
+fn fat_digest_file<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    fat: &FatLayout,
+    entry: FatEntry,
+) -> Result<(u32, u64), &'static str> {
+    let capped = entry.size.min(MAX_NVME_FILE_READ);
+    let mut digest = 0xCBF2_9CE4_8422_2325u64;
+    if capped == 0 {
+        return Ok((entry.size, digest));
+    }
+    let clus_bytes = fat.cluster_bytes()?;
+    let mut rem = u64::from(capped);
+    let mut clus = entry.first_clus;
+    let mut buf = [0u8; 64];
+    for _ in 0..MAX_FAT_CHAIN_STEPS {
+        let base = fat.cluster_byte_off(clus)?;
+        let take_clus = rem.min(clus_bytes);
+        let mut off = 0u64;
+        while off < take_clus {
+            let chunk = (take_clus - off).min(64) as usize;
+            reader.read_bytes(
+                fat.part_first,
+                fat.part_blocks,
+                base + off,
+                &mut buf[..chunk],
+                "fat_bounds",
+            )?;
+            digest = fnv1a64_extend(digest, &buf[..chunk]);
+            off += chunk as u64;
+        }
+        rem -= take_clus;
+        if rem == 0 {
+            return Ok((entry.size, digest));
+        }
+        match fat_next_cluster(reader, fat, clus)? {
+            Some(next) => clus = next,
+            None => return Err("fat_chain"),
+        }
+    }
+    Err("fat_loop")
+}
+
+#[inline(never)]
+fn inspect_fat_esp_readonly<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    esp_first: u64,
+    esp_blocks: u64,
+    out: &mut NvmeFsSummary,
+) -> Result<(), &'static str> {
+    let Some(fat) = fat_parse_bpb(reader, esp_first, esp_blocks)? else {
+        return Ok(());
+    };
+    out.fat_bits = fat.fat_bits;
+    if fat.fat_bits != 16 && fat.fat_bits != 32 {
+        return Ok(());
+    }
+
+    let Some(efi_dir) = fat_lookup_root(reader, &fat, b"EFI        ")? else {
+        return Ok(());
+    };
+    if !efi_dir.is_dir || efi_dir.first_clus < 2 {
+        return Ok(());
+    }
+
+    if let Some(fos_dir) = fat_lookup_dir_cluster(reader, &fat, efi_dir.first_clus, b"FOS        ")?
+        && fos_dir.is_dir
+        && fos_dir.first_clus >= 2
+    {
+        if let Some(cfg) = fat_lookup_dir_cluster(reader, &fat, fos_dir.first_clus, b"BOOT    CFG")?
+            && !cfg.is_dir
+        {
+            let (sz, dg) = fat_digest_file(reader, &fat, cfg)?;
+            out.cfg_bytes = Some(sz);
+            out.cfg_digest = Some(dg);
+        }
+        if let Some(efi) = fat_lookup_dir_cluster(reader, &fat, fos_dir.first_clus, b"FOS-BOOTEFI")?
+            && !efi.is_dir
+        {
+            out.efi_bytes = Some(efi.size);
+        }
+    }
+
+    if (out.cfg_bytes.is_none() || out.efi_bytes.is_none())
+        && let Some(boot_dir) =
+            fat_lookup_dir_cluster(reader, &fat, efi_dir.first_clus, b"BOOT       ")?
+        && boot_dir.is_dir
+        && boot_dir.first_clus >= 2
+    {
+        if out.cfg_bytes.is_none()
+            && let Some(cfg) =
+                fat_lookup_dir_cluster(reader, &fat, boot_dir.first_clus, b"BOOT    CFG")?
+            && !cfg.is_dir
+        {
+            let (sz, dg) = fat_digest_file(reader, &fat, cfg)?;
+            out.cfg_bytes = Some(sz);
+            out.cfg_digest = Some(dg);
+        }
+        if out.efi_bytes.is_none() {
+            if let Some(efi) =
+                fat_lookup_dir_cluster(reader, &fat, boot_dir.first_clus, b"BOOTX64 EFI")?
+                && !efi.is_dir
+            {
+                out.efi_bytes = Some(efi.size);
+            } else if let Some(efi) =
+                fat_lookup_dir_cluster(reader, &fat, boot_dir.first_clus, b"BOOTAA64EFI")?
+                && !efi.is_dir
+            {
+                out.efi_bytes = Some(efi.size);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Ext4Layout {
+    part_first: u64,
+    part_blocks: u64,
+    inodes_count: u32,
+    total_blocks: u64,
+    first_data_block: u32,
+    block_size: u32,
+    blocks_per_group: u32,
+    inodes_per_group: u32,
+    inode_size: u16,
+    desc_size: u16,
+    is_64bit: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Ext4Inode {
+    ino: u32,
+    mode: u16,
+    size: u64,
+    flags: u32,
+    i_block: [u8; 60],
+}
+
+impl Ext4Layout {
+    fn bgdt_byte_off(&self) -> u64 {
+        if self.block_size == 1024 {
+            2048
+        } else {
+            u64::from(self.block_size)
+        }
+    }
+
+    fn group_count(&self) -> u64 {
+        self.total_blocks
+            .saturating_sub(u64::from(self.first_data_block))
+            .div_ceil(u64::from(self.blocks_per_group))
+    }
+}
+
+fn ext4_parse_super<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    part_first: u64,
+    part_blocks: u64,
+) -> Result<Option<Ext4Layout>, &'static str> {
+    let mut sb0 = [0u8; 104];
+    reader.read_bytes(part_first, part_blocks, 1024, &mut sb0, "ext4_bounds")?;
+    let magic = u16::from_le_bytes([sb0[56], sb0[57]]);
+    if magic != EXT4_SUPER_MAGIC {
+        return Ok(None);
+    }
+
+    let inodes_count = u32::from_le_bytes([sb0[0], sb0[1], sb0[2], sb0[3]]);
+    let blocks_lo = u32::from_le_bytes([sb0[4], sb0[5], sb0[6], sb0[7]]);
+    let first_data_block = u32::from_le_bytes([sb0[20], sb0[21], sb0[22], sb0[23]]);
+    let log_bs = u32::from_le_bytes([sb0[24], sb0[25], sb0[26], sb0[27]]);
+    let blocks_per_group = u32::from_le_bytes([sb0[32], sb0[33], sb0[34], sb0[35]]);
+    let inodes_per_group = u32::from_le_bytes([sb0[40], sb0[41], sb0[42], sb0[43]]);
+    let rev_level = u32::from_le_bytes([sb0[76], sb0[77], sb0[78], sb0[79]]);
+    let raw_inode_size = u16::from_le_bytes([sb0[88], sb0[89]]);
+    let incompat = u32::from_le_bytes([sb0[96], sb0[97], sb0[98], sb0[99]]);
+
+    // Minimal superblock-only stub (no formatted inode/group tables): skip file scan cleanly.
+    if inodes_count == 0 || blocks_per_group == 0 || inodes_per_group == 0 {
+        return Ok(None);
+    }
+    if log_bs > 2 || inodes_count < EXT4_ROOT_INO {
+        return Err("ext4_super");
+    }
+    let block_size = 1024u32 << log_bs;
+    let inode_size = if rev_level == 0 {
+        128
+    } else {
+        if !(128..=4096).contains(&raw_inode_size) || !raw_inode_size.is_power_of_two() {
+            return Err("ext4_super");
+        }
+        raw_inode_size
+    };
+
+    let is_64bit = (incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0;
+    let mut desc_size = 32u16;
+    let mut blocks_hi = 0u32;
+    if is_64bit {
+        let mut ds = [0u8; 2];
+        reader.read_bytes(part_first, part_blocks, 1024 + 0xFE, &mut ds, "ext4_bounds")?;
+        let raw_ds = u16::from_le_bytes(ds);
+        if (64..=1024).contains(&raw_ds) && raw_ds.is_power_of_two() {
+            desc_size = raw_ds;
+        }
+        let mut bhi = [0u8; 4];
+        reader.read_bytes(
+            part_first,
+            part_blocks,
+            1024 + 0x150,
+            &mut bhi,
+            "ext4_bounds",
+        )?;
+        blocks_hi = u32::from_le_bytes(bhi);
+    }
+
+    let total_blocks = u64::from(blocks_lo) | (u64::from(blocks_hi) << 32);
+    let part_bytes = part_blocks
+        .checked_mul(u64::from(reader.lba_bytes))
+        .ok_or("ext4_bounds")?;
+    if total_blocks == 0
+        || total_blocks
+            .checked_mul(u64::from(block_size))
+            .is_none_or(|b| b > part_bytes)
+    {
+        return Err("ext4_bounds");
+    }
+
+    Ok(Some(Ext4Layout {
+        part_first,
+        part_blocks,
+        inodes_count,
+        total_blocks,
+        first_data_block,
+        block_size,
+        blocks_per_group,
+        inodes_per_group,
+        inode_size,
+        desc_size,
+        is_64bit,
+    }))
+}
+
+fn ext4_read_inode<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    fs: &Ext4Layout,
+    ino: u32,
+) -> Result<Ext4Inode, &'static str> {
+    if ino == 0 || ino > fs.inodes_count {
+        return Err("ext4_bounds");
+    }
+    let group = (ino - 1) / fs.inodes_per_group;
+    let idx = (ino - 1) % fs.inodes_per_group;
+    if u64::from(group) >= fs.group_count() {
+        return Err("ext4_bounds");
+    }
+
+    let bg_off = fs
+        .bgdt_byte_off()
+        .checked_add(u64::from(group) * u64::from(fs.desc_size))
+        .ok_or("ext4_bounds")?;
+    let mut lo_bytes = [0u8; 4];
+    reader.read_bytes(
+        fs.part_first,
+        fs.part_blocks,
+        bg_off + 8,
+        &mut lo_bytes,
+        "ext4_bounds",
+    )?;
+    let mut inode_table_blk = u64::from(u32::from_le_bytes(lo_bytes));
+    if fs.is_64bit && fs.desc_size >= 64 {
+        let mut hi_bytes = [0u8; 4];
+        reader.read_bytes(
+            fs.part_first,
+            fs.part_blocks,
+            bg_off + 40,
+            &mut hi_bytes,
+            "ext4_bounds",
+        )?;
+        inode_table_blk |= u64::from(u32::from_le_bytes(hi_bytes)) << 32;
+    }
+    if inode_table_blk >= fs.total_blocks {
+        return Err("ext4_bounds");
+    }
+
+    let inode_off = inode_table_blk
+        .checked_mul(u64::from(fs.block_size))
+        .and_then(|base| base.checked_add(u64::from(idx) * u64::from(fs.inode_size)))
+        .ok_or("ext4_bounds")?;
+    let mut raw = [0u8; 128];
+    reader.read_bytes(
+        fs.part_first,
+        fs.part_blocks,
+        inode_off,
+        &mut raw,
+        "ext4_bounds",
+    )?;
+    let mode = u16::from_le_bytes([raw[0], raw[1]]);
+    let size_lo = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let size_hi = if (mode & EXT4_S_IFMT) == EXT4_S_IFREG {
+        u32::from_le_bytes([raw[0x6C], raw[0x6D], raw[0x6E], raw[0x6F]])
+    } else {
+        0
+    };
+    let flags = u32::from_le_bytes([raw[0x20], raw[0x21], raw[0x22], raw[0x23]]);
+    let mut i_block = [0u8; 60];
+    i_block.copy_from_slice(&raw[0x28..0x64]);
+    Ok(Ext4Inode {
+        ino,
+        mode,
+        size: u64::from(size_lo) | (u64::from(size_hi) << 32),
+        flags,
+        i_block,
+    })
+}
+
+fn ext4_map_logical_block<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    fs: &Ext4Layout,
+    inode: &Ext4Inode,
+    lblock: u32,
+) -> Result<Option<u64>, &'static str> {
+    if (inode.flags & EXT4_EXTENTS_FL) == 0 {
+        if lblock < 12 {
+            let off = (lblock as usize) * 4;
+            let pb = u32::from_le_bytes([
+                inode.i_block[off],
+                inode.i_block[off + 1],
+                inode.i_block[off + 2],
+                inode.i_block[off + 3],
+            ]);
+            if pb == 0 {
+                return Ok(None);
+            }
+            if u64::from(pb) >= fs.total_blocks {
+                return Err("ext4_bounds");
+            }
+            return Ok(Some(u64::from(pb)));
+        }
+        let ptrs_per_blk = fs.block_size / 4;
+        if lblock - 12 < ptrs_per_blk {
+            let ind = u32::from_le_bytes([
+                inode.i_block[48],
+                inode.i_block[49],
+                inode.i_block[50],
+                inode.i_block[51],
+            ]);
+            if ind == 0 {
+                return Ok(None);
+            }
+            if u64::from(ind) >= fs.total_blocks {
+                return Err("ext4_bounds");
+            }
+            let off = u64::from(ind) * u64::from(fs.block_size) + u64::from(lblock - 12) * 4;
+            let mut raw = [0u8; 4];
+            reader.read_bytes(fs.part_first, fs.part_blocks, off, &mut raw, "ext4_bounds")?;
+            let pb = u32::from_le_bytes(raw);
+            if pb == 0 {
+                return Ok(None);
+            }
+            if u64::from(pb) >= fs.total_blocks {
+                return Err("ext4_bounds");
+            }
+            return Ok(Some(u64::from(pb)));
+        }
+        return Ok(None);
+    }
+
+    // Iterative extent-tree descent (depth 0..=5, zero recursion).
+    let mut node_blk: Option<u64> = None;
+    let mut expected_depth: Option<u16> = None;
+
+    for _ in 0..=5 {
+        let mut hdr = [0u8; 12];
+        let max_entries: u16;
+        if let Some(blk) = node_blk {
+            reader.read_bytes(
+                fs.part_first,
+                fs.part_blocks,
+                blk * u64::from(fs.block_size),
+                &mut hdr,
+                "ext4_bounds",
+            )?;
+            max_entries = ((fs.block_size - 12) / 12) as u16;
+        } else {
+            hdr.copy_from_slice(&inode.i_block[0..12]);
+            max_entries = 4;
+        }
+        let magic = u16::from_le_bytes([hdr[0], hdr[1]]);
+        let entries = u16::from_le_bytes([hdr[2], hdr[3]]);
+        let eh_max = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let depth = u16::from_le_bytes([hdr[6], hdr[7]]);
+        if magic != EXT4_EXTENT_MAGIC || entries > eh_max || entries > max_entries || depth > 5 {
+            return Err("ext4_extent");
+        }
+        if let Some(want_depth) = expected_depth
+            && depth != want_depth
+        {
+            return Err("ext4_extent");
+        }
+
+        if depth == 0 {
+            let mut ent = [0u8; 12];
+            for idx in 0..entries {
+                let rel = 12 + usize::from(idx) * 12;
+                if let Some(blk) = node_blk {
+                    reader.read_bytes(
+                        fs.part_first,
+                        fs.part_blocks,
+                        blk * u64::from(fs.block_size) + rel as u64,
+                        &mut ent,
+                        "ext4_bounds",
+                    )?;
+                } else {
+                    ent.copy_from_slice(&inode.i_block[rel..rel + 12]);
+                }
+                let ee_block = u32::from_le_bytes([ent[0], ent[1], ent[2], ent[3]]);
+                let ee_len_raw = u16::from_le_bytes([ent[4], ent[5]]);
+                let ee_start_hi = u16::from_le_bytes([ent[6], ent[7]]);
+                let ee_start_lo = u32::from_le_bytes([ent[8], ent[9], ent[10], ent[11]]);
+                let unwritten = ee_len_raw > 32_768;
+                let ee_len = if unwritten {
+                    ee_len_raw - 32_768
+                } else {
+                    ee_len_raw
+                };
+                if ee_len == 0 {
+                    return Err("ext4_extent");
+                }
+                let pstart = u64::from(ee_start_lo) | (u64::from(ee_start_hi) << 32);
+                if pstart
+                    .checked_add(u64::from(ee_len))
+                    .is_none_or(|end| end > fs.total_blocks)
+                {
+                    return Err("ext4_bounds");
+                }
+                if lblock >= ee_block && lblock < ee_block.saturating_add(u32::from(ee_len)) {
+                    return if unwritten {
+                        Ok(None)
+                    } else {
+                        Ok(Some(pstart + u64::from(lblock - ee_block)))
+                    };
+                }
+            }
+            return Ok(None);
+        }
+
+        // Internal index node: pick last child with ei_block <= lblock.
+        let mut chosen: Option<u64> = None;
+        let mut ent = [0u8; 12];
+        for idx in 0..entries {
+            let rel = 12 + usize::from(idx) * 12;
+            if let Some(blk) = node_blk {
+                reader.read_bytes(
+                    fs.part_first,
+                    fs.part_blocks,
+                    blk * u64::from(fs.block_size) + rel as u64,
+                    &mut ent,
+                    "ext4_bounds",
+                )?;
+            } else {
+                ent.copy_from_slice(&inode.i_block[rel..rel + 12]);
+            }
+            let ei_block = u32::from_le_bytes([ent[0], ent[1], ent[2], ent[3]]);
+            let ei_leaf_lo = u32::from_le_bytes([ent[4], ent[5], ent[6], ent[7]]);
+            let ei_leaf_hi = u16::from_le_bytes([ent[8], ent[9]]);
+            let leaf = u64::from(ei_leaf_lo) | (u64::from(ei_leaf_hi) << 32);
+            if leaf >= fs.total_blocks {
+                return Err("ext4_bounds");
+            }
+            if ei_block <= lblock {
+                chosen = Some(leaf);
+            } else {
+                break;
+            }
+        }
+        let Some(next_blk) = chosen else {
+            return Ok(None);
+        };
+        node_blk = Some(next_blk);
+        expected_depth = Some(depth - 1);
+    }
+
+    Err("ext4_extent")
+}
+
+fn ext4_lookup_dir<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    fs: &Ext4Layout,
+    dir: &Ext4Inode,
+    want: &[u8],
+) -> Result<Option<u32>, &'static str> {
+    if (dir.mode & EXT4_S_IFMT) != EXT4_S_IFDIR || want.is_empty() || want.len() > 64 {
+        return Ok(None);
+    }
+    let bs = u64::from(fs.block_size);
+    let nblocks = dir.size.div_ceil(bs).min(u64::from(MAX_EXT4_DIR_BLOCKS)) as u32;
+    let mut hdr = [0u8; 8];
+    let mut name_buf = [0u8; 64];
+
+    for lb in 0..nblocks {
+        let Some(pb) = ext4_map_logical_block(reader, fs, dir, lb)? else {
+            continue;
+        };
+        let blk_base = pb.checked_mul(bs).ok_or("ext4_bounds")?;
+        let mut off = 0u64;
+        while off < bs {
+            if bs - off < 8 {
+                return Err("ext4_dir");
+            }
+            reader.read_bytes(
+                fs.part_first,
+                fs.part_blocks,
+                blk_base + off,
+                &mut hdr,
+                "ext4_bounds",
+            )?;
+            let ino = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let rec_len = u16::from_le_bytes([hdr[4], hdr[5]]);
+            let name_len = usize::from(hdr[6]);
+            if rec_len < 8 || (rec_len & 3) != 0 || off + u64::from(rec_len) > bs {
+                return Err("ext4_dir");
+            }
+            if ino != 0 && name_len == want.len() && 8 + name_len <= usize::from(rec_len) {
+                reader.read_bytes(
+                    fs.part_first,
+                    fs.part_blocks,
+                    blk_base + off + 8,
+                    &mut name_buf[..name_len],
+                    "ext4_bounds",
+                )?;
+                if &name_buf[..name_len] == want {
+                    return Ok(Some(ino));
+                }
+            }
+            off += u64::from(rec_len);
+        }
+    }
+    Ok(None)
+}
+
+fn normalize_posix_path(base_dir: &[u8], target: &[u8], out: &mut [u8; 128]) -> Option<usize> {
+    let mut spans: [(usize, usize); 12] = [(0, 0); 12];
+    let mut depth = 0usize;
+    let mut buf = [0u8; 128];
+    let mut used = 0usize;
+
+    let sources: [&[u8]; 2] = if target.first() == Some(&b'/') {
+        [b"", target]
+    } else {
+        [base_dir, target]
+    };
+
+    for src in sources {
+        for comp in src.split(|&b| b == b'/') {
+            if comp.is_empty() || comp == b"." {
+                continue;
+            }
+            if comp == b".." {
+                if depth > 0 {
+                    depth -= 1;
+                    used = spans[depth].0;
+                }
+                continue;
+            }
+            if depth >= spans.len() || used + 1 + comp.len() > buf.len() {
+                return None;
+            }
+            let start = used;
+            buf[used] = b'/';
+            used += 1;
+            buf[used..used + comp.len()].copy_from_slice(comp);
+            used += comp.len();
+            spans[depth] = (start, used);
+            depth += 1;
+        }
+    }
+    if used == 0 {
+        return None;
+    }
+    out[..used].copy_from_slice(&buf[..used]);
+    Some(used)
+}
+
+fn ext4_resolve_path<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    fs: &Ext4Layout,
+    initial_path: &[u8],
+) -> Result<Option<Ext4Inode>, &'static str> {
+    let mut path_buf = [0u8; 128];
+    if initial_path.len() > path_buf.len() {
+        return Ok(None);
+    }
+    let mut path_len = initial_path.len();
+    path_buf[..path_len].copy_from_slice(initial_path);
+
+    for hops in 0..=MAX_EXT4_SYMLINK_HOPS {
+        let mut cur = ext4_read_inode(reader, fs, EXT4_ROOT_INO)?;
+        let mut parent_end = 0usize;
+        let mut pos = 0usize;
+        let mut missing = false;
+        while pos < path_len {
+            while pos < path_len && path_buf[pos] == b'/' {
+                pos += 1;
+            }
+            if pos >= path_len {
+                break;
+            }
+            let start = pos;
+            while pos < path_len && path_buf[pos] != b'/' {
+                pos += 1;
+            }
+            parent_end = start;
+            let comp = &path_buf[start..pos];
+            let Some(next_ino) = ext4_lookup_dir(reader, fs, &cur, comp)? else {
+                missing = true;
+                break;
+            };
+            cur = ext4_read_inode(reader, fs, next_ino)?;
+        }
+        if missing {
+            return Ok(None);
+        }
+        let kind = cur.mode & EXT4_S_IFMT;
+        if kind == EXT4_S_IFREG {
+            return Ok(Some(cur));
+        }
+        if kind == EXT4_S_IFLNK {
+            if hops == MAX_EXT4_SYMLINK_HOPS {
+                return Err("ext4_symlink_loop");
+            }
+            let link_len = usize::try_from(cur.size).unwrap_or(usize::MAX);
+            if link_len == 0 || link_len > 120 {
+                return Ok(None);
+            }
+            let mut link_buf = [0u8; 120];
+            if link_len <= 60 && (cur.flags & EXT4_EXTENTS_FL) == 0 {
+                link_buf[..link_len].copy_from_slice(&cur.i_block[..link_len]);
+            } else {
+                let Some(pb) = ext4_map_logical_block(reader, fs, &cur, 0)? else {
+                    return Ok(None);
+                };
+                reader.read_bytes(
+                    fs.part_first,
+                    fs.part_blocks,
+                    pb * u64::from(fs.block_size),
+                    &mut link_buf[..link_len],
+                    "ext4_bounds",
+                )?;
+            }
+            let mut next_path = [0u8; 128];
+            let Some(next_len) = normalize_posix_path(
+                &path_buf[..parent_end],
+                &link_buf[..link_len],
+                &mut next_path,
+            ) else {
+                return Ok(None);
+            };
+            path_buf = next_path;
+            path_len = next_len;
+            continue;
+        }
+        return Ok(None);
+    }
+    Err("ext4_symlink_loop")
+}
+
+/// Streaming single-pass parser extracting the first `ID=<value>` token from
+/// `/etc/os-release` without allocating or buffering the file.
+struct OsIdScanner {
+    state: u8, // 0=line start, 1=saw I, 2=saw ID, 3=value start, 4=reading val, 5=skip line, 6=done
+    quote: u8,
+    id: [u8; MAX_OS_ID_LEN],
+    len: u8,
+}
+
+impl OsIdScanner {
+    const fn new() -> Self {
+        Self {
+            state: 0,
+            quote: 0,
+            id: [0; MAX_OS_ID_LEN],
+            len: 0,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.state == 6 {
+                return;
+            }
+            if b == b'\n' || b == b'\r' {
+                if self.state == 4 && self.len > 0 {
+                    self.state = 6;
+                } else {
+                    self.state = 0;
+                    self.quote = 0;
+                    self.len = 0;
+                }
+                continue;
+            }
+            match self.state {
+                0 => self.state = if b == b'I' { 1 } else { 5 },
+                1 => self.state = if b == b'D' { 2 } else { 5 },
+                2 => self.state = if b == b'=' { 3 } else { 5 },
+                3 => {
+                    if b == b'"' || b == b'\'' {
+                        self.quote = b;
+                        self.state = 4;
+                    } else if Self::valid_id_byte(b) {
+                        self.id[0] = b;
+                        self.len = 1;
+                        self.state = 4;
+                    } else {
+                        self.state = 5;
+                    }
+                }
+                4 => {
+                    if self.quote != 0 && b == self.quote {
+                        self.state = if self.len > 0 { 6 } else { 5 };
+                    } else if Self::valid_id_byte(b) {
+                        if usize::from(self.len) < MAX_OS_ID_LEN {
+                            self.id[usize::from(self.len)] = b;
+                            self.len += 1;
+                        }
+                    } else {
+                        self.state = if self.len > 0 { 6 } else { 5 };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    const fn valid_id_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+    }
+}
+
+#[inline(never)]
+fn inspect_ext4_root_readonly<P: Port>(
+    reader: &mut NvmePartReader<'_, P>,
+    lx_first: u64,
+    lx_blocks: u64,
+    out: &mut NvmeFsSummary,
+) -> Result<(), &'static str> {
+    let Some(fs) = ext4_parse_super(reader, lx_first, lx_blocks)? else {
+        return Ok(());
+    };
+    let file = match ext4_resolve_path(reader, &fs, b"/etc/os-release")? {
+        Some(ino) => ino,
+        None => match ext4_resolve_path(reader, &fs, b"/usr/lib/os-release")? {
+            Some(ino) => ino,
+            None => return Ok(()),
+        },
+    };
+
+    let capped = file.size.min(u64::from(MAX_NVME_FILE_READ)) as u32;
+    let bs = u64::from(fs.block_size);
+    let mut rem = u64::from(capped);
+    let mut lb = 0u32;
+    let mut digest = 0xCBF2_9CE4_8422_2325u64;
+    let mut scanner = OsIdScanner::new();
+    let mut buf = [0u8; 64];
+    let zeros = [0u8; 64];
+
+    while rem > 0 {
+        let take_blk = rem.min(bs);
+        let pb = ext4_map_logical_block(reader, &fs, &file, lb)?;
+        let mut off = 0u64;
+        while off < take_blk {
+            let chunk = (take_blk - off).min(64) as usize;
+            if let Some(pblk) = pb {
+                reader.read_bytes(
+                    fs.part_first,
+                    fs.part_blocks,
+                    pblk * bs + off,
+                    &mut buf[..chunk],
+                    "ext4_bounds",
+                )?;
+                digest = fnv1a64_extend(digest, &buf[..chunk]);
+                scanner.feed(&buf[..chunk]);
+            } else {
+                digest = fnv1a64_extend(digest, &zeros[..chunk]);
+                scanner.feed(&zeros[..chunk]);
+            }
+            off += chunk as u64;
+        }
+        rem -= take_blk;
+        lb += 1;
+    }
+
+    out.ext4_ino = Some(file.ino);
+    out.osrel_bytes = Some(file.size.min(u64::from(u32::MAX)) as u32);
+    out.osrel_digest = Some(digest);
+    out.os_id = scanner.id;
+    out.os_id_len = scanner.len;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn inspect_fs_readonly<P: Port>(
+    io: &mut QueuePair,
+    loan: &mut LentNvme<P>,
+    bar0: u64,
+    stride: u64,
+    poll_limit: u32,
+    data_pa: u64,
+    sectors: u64,
+    lba_bytes: u32,
+    gpt: &NvmeGptSummary,
+) -> NvmeFsSummary {
+    let mut reader = NvmePartReader {
+        io,
+        loan,
+        bar0,
+        stride,
+        poll_limit,
+        data_pa,
+        sectors,
+        lba_bytes,
+        cached_lba: None,
+    };
+    let mut out = NvmeFsSummary::EMPTY;
+    if let Some((esp_first, esp_blocks)) = gpt.esp
+        && let Err(e) = inspect_fat_esp_readonly(&mut reader, esp_first, esp_blocks, &mut out)
+    {
+        out.error.get_or_insert(e);
+    }
+    if gpt.ext4_magic
+        && let Some((lx_first, lx_blocks)) = gpt.linux
+        && let Err(e) = inspect_ext4_root_readonly(&mut reader, lx_first, lx_blocks, &mut out)
+    {
+        out.error.get_or_insert(e);
+    }
+    out
+}
+
 /// Format a dedicated `FOS_NVME:probe` marker line (separate from `FOS_PCI:` so
 /// existing positional `FOS_PCI:` sequence checks stay untouched).
 pub fn write_nvme_probe(
@@ -997,6 +2293,61 @@ pub fn write_nvme_gpt(
             )
         }
         Err(reason) => writeln!(out, "reason={reason} fail"),
+    }
+}
+
+/// Format a dedicated `FOS_NVME:fs` marker line reporting read-only FAT16/FAT32
+/// ESP (`BOOT.CFG` / EFI binary) and multi-group ext2/3/4 (`/etc/os-release`)
+/// file inspection performed directly over PCIe NVMe I/O Read queues.
+pub fn write_nvme_fs(
+    out: &mut impl fmt::Write,
+    arch: &str,
+    attempt: &str,
+    claim: &Claim,
+    fs: NvmeFsSummary,
+) -> fmt::Result {
+    if !valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    let f = claim.function.at;
+    write!(
+        out,
+        "FOS_NVME:fs arch={arch} attempt={attempt} at={:04x}:{:02x}:{:02x}.{} ",
+        claim.ecam.segment, f.bus, f.device, f.function,
+    )?;
+    if fs.fat_bits != 0 {
+        write!(out, "fat={} ", fs.fat_bits)?;
+    } else {
+        out.write_str("fat=none ")?;
+    }
+    match fs.cfg_bytes {
+        Some(n) => write!(out, "cfg_bytes={n} ")?,
+        None => out.write_str("cfg_bytes=none ")?,
+    }
+    match fs.cfg_digest {
+        Some(d) => write!(out, "cfg_fnv1a64={d:016x} ")?,
+        None => out.write_str("cfg_fnv1a64=none ")?,
+    }
+    match fs.efi_bytes {
+        Some(n) => write!(out, "efi_bytes={n} ")?,
+        None => out.write_str("efi_bytes=none ")?,
+    }
+    match fs.ext4_ino {
+        Some(ino) => write!(out, "ext4_ino={ino} ")?,
+        None => out.write_str("ext4_ino=none ")?,
+    }
+    match fs.osrel_bytes {
+        Some(n) => write!(out, "osrel_bytes={n} ")?,
+        None => out.write_str("osrel_bytes=none ")?,
+    }
+    match fs.osrel_digest {
+        Some(d) => write!(out, "osrel_fnv1a64={d:016x} ")?,
+        None => out.write_str("osrel_fnv1a64=none ")?,
+    }
+    write!(out, "os_id={} ", fs.os_id_str())?;
+    match fs.error {
+        Some(reason) => writeln!(out, "reason={reason} fail"),
+        None => writeln!(out, "ok"),
     }
 }
 

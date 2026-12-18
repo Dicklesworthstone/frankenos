@@ -381,6 +381,18 @@ pub fn nvme_gpt_line(
     Ok(out)
 }
 
+/// The dedicated `FOS_NVME:fs` line emitted after `FOS_NVME:gpt` when a
+/// verified GPT was discovered and inspected read-only.
+pub fn nvme_fs_line(
+    attempt: &str,
+    claim: &Claim,
+    fs: fos_frame_pci::nvme::NvmeFsSummary,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::nvme::write_nvme_fs(&mut out, "x86_64", attempt, claim, fs)?;
+    Ok(out)
+}
+
 /// Failure line emitted when a matched PCIe NVMe controller could not be claimed.
 pub fn nvme_claim_fail_line(attempt: &str, reason: &str) -> Result<MarkerBuf, fmt::Error> {
     let mut out = MarkerBuf::new();

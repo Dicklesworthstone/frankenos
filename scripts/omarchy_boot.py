@@ -145,9 +145,80 @@ def verify_nvme_gpt_line(
     return ok, {"fields": kv, "expected_esp_fnv1a64": expected_hex}
 
 
+def verify_nvme_fs_line(
+    line: str,
+    attempt: str,
+    *,
+    arch: str = "x86_64",
+    expected_fat: int = 16,
+    expected_cfg_bytes: int,
+    expected_cfg_fnv: int,
+    expected_efi_bytes: int,
+    expected_ext4_ino: int,
+    expected_osrel_bytes: int,
+    expected_osrel_fnv: int,
+    expected_os_id: str,
+) -> tuple[bool, dict[str, object]]:
+    """Validate a `FOS_NVME:fs` marker line against host-computed FAT + ext4 file expectations."""
+    stripped = line.strip()
+    if not stripped.startswith("FOS_NVME:fs ") or not stripped.endswith(" ok"):
+        return False, {"reason": "missing_ok_marker", "line": stripped}
+    kv = _parse_kv_fields(stripped)
+    expected_cfg_hex = f"{expected_cfg_fnv:016x}"
+    expected_osrel_hex = f"{expected_osrel_fnv:016x}"
+    ok = (
+        kv.get("arch") == arch
+        and kv.get("attempt") == attempt
+        and kv.get("fat") == str(expected_fat)
+        and kv.get("cfg_bytes") == str(expected_cfg_bytes)
+        and kv.get("cfg_fnv1a64") == expected_cfg_hex
+        and kv.get("efi_bytes") == str(expected_efi_bytes)
+        and kv.get("ext4_ino") == str(expected_ext4_ino)
+        and kv.get("osrel_bytes") == str(expected_osrel_bytes)
+        and kv.get("osrel_fnv1a64") == expected_osrel_hex
+        and kv.get("os_id") == expected_os_id
+    )
+    return ok, {
+        "fields": kv,
+        "expected_cfg_fnv1a64": expected_cfg_hex,
+        "expected_osrel_fnv1a64": expected_osrel_hex,
+    }
+
+
+def _pack_ext4_dir_block(entries: list[tuple[int, int, bytes]]) -> bytes:
+    blk = bytearray(4096)
+    off = 0
+    for idx, (ino, ftype, name) in enumerate(entries):
+        raw_len = ((8 + len(name) + 3) // 4) * 4
+        rec_len = (4096 - off) if (idx + 1 == len(entries)) else raw_len
+        struct.pack_into("<IHBB", blk, off, ino, rec_len, len(name), ftype)
+        blk[off + 8 : off + 8 + len(name)] = name
+        off += rec_len
+    return bytes(blk)
+
+
+def _pack_ext4_inode(mode: int, size: int, flags: int, i_block: bytes) -> bytes:
+    if len(i_block) > 60:
+        raise ValueError("i_block exceeds 60 bytes")
+    ino = bytearray(256)
+    struct.pack_into("<H", ino, 0x00, mode)
+    struct.pack_into("<I", ino, 0x04, size)
+    struct.pack_into("<I", ino, 0x20, flags)
+    ino[0x28 : 0x28 + len(i_block)] = i_block
+    return bytes(ino)
+
+
+def _pack_ext4_inline_extent(phys_block: int, length: int = 1) -> bytes:
+    buf = bytearray(60)
+    struct.pack_into("<HHHH", buf, 0, 0xF30A, 1, 4, 0)
+    struct.pack_into("<IHHI", buf, 12, 0, length, (phys_block >> 32) & 0xFFFF, phys_block & 0xFFFFFFFF)
+    return bytes(buf)
+
+
 def append_linux_ext4_partition(img_path: Path) -> dict[str, object]:
-    """Add a 3rd GPT partition (Linux Root x86-64) with a minimal ext4 superblock (`0xEF53`,
-    4096 B blocks) and recompute valid primary + backup GPT CRC32 headers in place."""
+    """Add a 3rd GPT partition (Linux Root x86-64) formatted as a real 4 KiB-block 64-bit ext4
+    volume containing `/etc/os-release` (fast symlink -> `../usr/lib/os-release`) and
+    `/usr/lib/os-release` (`0xF30A` extent tree), and recompute primary + backup GPT CRC32s."""
     raw = bytearray(img_path.read_bytes())
     sector = 512
     total_sectors = len(raw) // sector
@@ -181,7 +252,7 @@ def append_linux_ext4_partition(img_path: Path) -> dict[str, object]:
         elif guid == frm02.DATA_TYPE and data_span == "none":
             data_span = f"{p_first}+{p_blocks}"
 
-    if free_slot is None or max_used_last + 16 > last_usable:
+    if free_slot is None or max_used_last + 160 > last_usable:
         raise ValueError("no room for synthetic Linux ext4 GPT partition")
     lx_first = max_used_last + 1
     lx_last = last_usable
@@ -191,10 +262,56 @@ def append_linux_ext4_partition(img_path: Path) -> dict[str, object]:
     struct.pack_into("<16s16sQQQ", arr, off, LINUX_ROOT_X64_TYPE, lx_guid, lx_first, lx_last, 0)
     arr[off + 56 : off + 128] = "LINUX".encode("utf-16-le").ljust(72, b"\0")
 
-    # Write minimal valid ext4 superblock at partition byte offset 1024 (LBA lx_first + 2).
-    sb_off = lx_first * sector + 1024
+    # Format real 4 KiB-block 64-bit ext4 volume inside the Linux partition.
+    lx_base = lx_first * sector
+    fs_blocks = min(120, (lx_blocks * sector) // 4096)
+    if fs_blocks < 20:
+        raise ValueError("Linux partition too small for ext4 filesystem")
+    sb_off = lx_base + 1024
+    struct.pack_into("<I", raw, sb_off + 0, 128)  # s_inodes_count
+    struct.pack_into("<I", raw, sb_off + 4, fs_blocks)  # s_blocks_count_lo
+    struct.pack_into("<I", raw, sb_off + 20, 0)  # s_first_data_block
     struct.pack_into("<I", raw, sb_off + 24, 2)  # s_log_block_size = 2 -> 4096 B
+    struct.pack_into("<I", raw, sb_off + 32, 32768)  # s_blocks_per_group
+    struct.pack_into("<I", raw, sb_off + 40, 128)  # s_inodes_per_group
     struct.pack_into("<H", raw, sb_off + 56, 0xEF53)  # s_magic = EXT4_SUPER_MAGIC
+    struct.pack_into("<I", raw, sb_off + 76, 1)  # s_rev_level = EXT4_DYNAMIC_REV
+    struct.pack_into("<H", raw, sb_off + 88, 256)  # s_inode_size = 256
+    struct.pack_into("<I", raw, sb_off + 96, 0x0002 | 0x0040 | 0x0080)  # FILETYPE|EXTENTS|64BIT
+    struct.pack_into("<H", raw, sb_off + 0xFE, 64)  # s_desc_size = 64
+
+    # Block Group Descriptor 0 at block 1: inode table starts at block 4 (8 blocks = 128 inodes).
+    bgdt_off = lx_base + 4096
+    struct.pack_into("<III", raw, bgdt_off, 2, 3, 4)
+
+    def put_inode(ino: int, blob: bytes) -> None:
+        ioff = lx_base + 4 * 4096 + (ino - 1) * 256
+        raw[ioff : ioff + 256] = blob
+
+    osrel_bytes = b'NAME="FrankenOS NVMe"\nID=frankenos-nvme\nVERSION_ID="0.1"\n'
+    ext_fl = 0x0008_0000
+    # Inode 2 = `/` (block 12), 12 = `/etc` (block 13), 13 = `/etc/os-release` fast symlink,
+    # 14 = `/usr` (block 14), 15 = `/usr/lib` (block 15), 16 = `/usr/lib/os-release` (block 16).
+    put_inode(2, _pack_ext4_inode(0x41ED, 4096, ext_fl, _pack_ext4_inline_extent(12)))
+    raw[lx_base + 12 * 4096 : lx_base + 13 * 4096] = _pack_ext4_dir_block(
+        [(2, 2, b"."), (2, 2, b".."), (12, 2, b"etc"), (14, 2, b"usr")]
+    )
+    put_inode(12, _pack_ext4_inode(0x41ED, 4096, ext_fl, _pack_ext4_inline_extent(13)))
+    raw[lx_base + 13 * 4096 : lx_base + 14 * 4096] = _pack_ext4_dir_block(
+        [(12, 2, b"."), (2, 2, b".."), (13, 7, b"os-release")]
+    )
+    sym_target = b"../usr/lib/os-release"
+    put_inode(13, _pack_ext4_inode(0xA1FF, len(sym_target), 0, sym_target))
+    put_inode(14, _pack_ext4_inode(0x41ED, 4096, ext_fl, _pack_ext4_inline_extent(14)))
+    raw[lx_base + 14 * 4096 : lx_base + 15 * 4096] = _pack_ext4_dir_block(
+        [(14, 2, b"."), (2, 2, b".."), (15, 2, b"lib")]
+    )
+    put_inode(15, _pack_ext4_inode(0x41ED, 4096, ext_fl, _pack_ext4_inline_extent(15)))
+    raw[lx_base + 15 * 4096 : lx_base + 16 * 4096] = _pack_ext4_dir_block(
+        [(15, 2, b"."), (14, 2, b".."), (16, 1, b"os-release")]
+    )
+    put_inode(16, _pack_ext4_inode(0x81A4, len(osrel_bytes), ext_fl, _pack_ext4_inline_extent(16)))
+    raw[lx_base + 16 * 4096 : lx_base + 16 * 4096 + len(osrel_bytes)] = osrel_bytes
 
     arr_crc = zlib.crc32(arr) & 0xFFFFFFFF
     raw[arr_off : arr_off + arr_len] = arr
@@ -227,6 +344,10 @@ def append_linux_ext4_partition(img_path: Path) -> dict[str, object]:
         "parts": 3,
         "ext4": 1,
         "ext4_bs": 4096,
+        "ext4_ino": 16,
+        "osrel_bytes": len(osrel_bytes),
+        "osrel_fnv1a64": fnv1a64(osrel_bytes),
+        "os_id": "frankenos-nvme",
         "sha256": hashlib.sha256(raw).hexdigest(),
     }
 
@@ -859,10 +980,13 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             readonly_unchanged = bool(nvme_meta.get("sha256")) and nvme_sha_after == nvme_meta["sha256"]
             probe_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:probe ")]
             gpt_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:gpt ")]
+            fs_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:fs ")]
             probe_ok = False
             gpt_ok = False
+            fs_ok = False
             probe_detail: dict[str, object] = {}
             gpt_detail: dict[str, object] = {}
+            fs_detail: dict[str, object] = {}
             if len(probe_lines) == 1:
                 probe_ok, probe_detail = verify_nvme_probe_line(
                     probe_lines[0],
@@ -882,15 +1006,31 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
                     expected_ext4=int(nvme_meta["ext4"]),
                     expected_ext4_bs=int(nvme_meta["ext4_bs"]),
                 )
-            nvme_ok = probe_ok and gpt_ok and readonly_unchanged
+            if len(fs_lines) == 1:
+                fs_ok, fs_detail = verify_nvme_fs_line(
+                    fs_lines[0],
+                    attempt,
+                    arch="x86_64",
+                    expected_fat=16,
+                    expected_cfg_bytes=len(cfg_bytes),
+                    expected_cfg_fnv=fnv1a64(cfg_bytes),
+                    expected_efi_bytes=len(efi_bytes),
+                    expected_ext4_ino=int(nvme_meta["ext4_ino"]),
+                    expected_osrel_bytes=int(nvme_meta["osrel_bytes"]),
+                    expected_osrel_fnv=int(nvme_meta["osrel_fnv1a64"]),
+                    expected_os_id=str(nvme_meta["os_id"]),
+                )
+            nvme_ok = probe_ok and gpt_ok and fs_ok and readonly_unchanged
             nvme_report.update(
                 {
                     "ok": nvme_ok,
                     "probe_ok": probe_ok,
                     "gpt_ok": gpt_ok,
+                    "fs_ok": fs_ok,
                     "readonly_sha256_unchanged": readonly_unchanged,
                     "probe_detail": probe_detail,
                     "gpt_detail": gpt_detail,
+                    "fs_detail": fs_detail,
                 }
             )
         else:
@@ -1012,6 +1152,7 @@ def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
         nvme_lines = [ln for ln in lines if ln.lstrip(" \t").startswith("FOS_NVME:")]
         probe_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:probe ")]
         gpt_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:gpt ")]
+        fs_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:fs ")]
         probe_ok, probe_detail = (
             verify_nvme_probe_line(
                 probe_lines[0],
@@ -1038,9 +1179,26 @@ def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
             if len(gpt_lines) == 1
             else (False, {"reason": "missing_gpt_line"})
         )
+        fs_ok, fs_detail = (
+            verify_nvme_fs_line(
+                fs_lines[0],
+                attempt,
+                arch="aarch64",
+                expected_fat=16,
+                expected_cfg_bytes=len(cfg_bytes),
+                expected_cfg_fnv=fnv1a64(cfg_bytes),
+                expected_efi_bytes=len(efi_bytes),
+                expected_ext4_ino=int(nvme_meta["ext4_ino"]),
+                expected_osrel_bytes=int(nvme_meta["osrel_bytes"]),
+                expected_osrel_fnv=int(nvme_meta["osrel_fnv1a64"]),
+                expected_os_id=str(nvme_meta["os_id"]),
+            )
+            if len(fs_lines) == 1
+            else (False, {"reason": "missing_fs_line"})
+        )
         sha_after = hashlib.sha256(nvme_img.read_bytes()).hexdigest()
         readonly_unchanged = sha_after == nvme_meta["sha256"]
-        ok = stages_ok and probe_ok and gpt_ok and readonly_unchanged
+        ok = stages_ok and probe_ok and gpt_ok and fs_ok and readonly_unchanged
         print(
             json.dumps(
                 {
@@ -1051,13 +1209,15 @@ def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
                     "stack_budget": frame_evidence.STACK_BUDGET,
                     "stages_ok": stages_ok,
                     "nvme": {
-                        "ok": probe_ok and gpt_ok and readonly_unchanged,
+                        "ok": probe_ok and gpt_ok and fs_ok and readonly_unchanged,
                         "probe_ok": probe_ok,
                         "gpt_ok": gpt_ok,
+                        "fs_ok": fs_ok,
                         "readonly_sha256_unchanged": readonly_unchanged,
                         "lines": nvme_lines,
                         "probe_detail": probe_detail,
                         "gpt_detail": gpt_detail,
+                        "fs_detail": fs_detail,
                     },
                     "marker_lines": marker_lines,
                     "qemu_rc": res.returncode,
@@ -1281,7 +1441,59 @@ def cmd_unit() -> int:
     )
     assert not bad_gpt_ext4
 
-    print(json.dumps({"status": "passed", "mode": "unit", "checks": 14}, indent=2))
+    # 6. NVMe FAT + ext4 FS marker verification (positive + digest & os_id mismatch controls).
+    sample_cfg = b"attempt=nv1\n"
+    sample_osrel = b'NAME="FrankenOS NVMe"\nID=frankenos-nvme\n'
+    good_fs = (
+        f"FOS_NVME:fs arch=x86_64 attempt=nv1 at=0000:01:00.0 fat=16 "
+        f"cfg_bytes={len(sample_cfg)} cfg_fnv1a64={fnv1a64(sample_cfg):016x} "
+        f"efi_bytes=949248 ext4_ino=16 osrel_bytes={len(sample_osrel)} "
+        f"osrel_fnv1a64={fnv1a64(sample_osrel):016x} os_id=frankenos-nvme ok"
+    )
+    ok_fs, det_fs = verify_nvme_fs_line(
+        good_fs,
+        "nv1",
+        arch="x86_64",
+        expected_fat=16,
+        expected_cfg_bytes=len(sample_cfg),
+        expected_cfg_fnv=fnv1a64(sample_cfg),
+        expected_efi_bytes=949248,
+        expected_ext4_ino=16,
+        expected_osrel_bytes=len(sample_osrel),
+        expected_osrel_fnv=fnv1a64(sample_osrel),
+        expected_os_id="frankenos-nvme",
+    )
+    assert ok_fs, det_fs
+    bad_fs_cfg, _ = verify_nvme_fs_line(
+        good_fs,
+        "nv1",
+        arch="x86_64",
+        expected_fat=16,
+        expected_cfg_bytes=len(sample_cfg),
+        expected_cfg_fnv=fnv1a64(sample_cfg) ^ 1,
+        expected_efi_bytes=949248,
+        expected_ext4_ino=16,
+        expected_osrel_bytes=len(sample_osrel),
+        expected_osrel_fnv=fnv1a64(sample_osrel),
+        expected_os_id="frankenos-nvme",
+    )
+    assert not bad_fs_cfg
+    bad_fs_id, _ = verify_nvme_fs_line(
+        good_fs,
+        "nv1",
+        arch="x86_64",
+        expected_fat=16,
+        expected_cfg_bytes=len(sample_cfg),
+        expected_cfg_fnv=fnv1a64(sample_cfg),
+        expected_efi_bytes=949248,
+        expected_ext4_ino=16,
+        expected_osrel_bytes=len(sample_osrel),
+        expected_osrel_fnv=fnv1a64(sample_osrel),
+        expected_os_id="arch",
+    )
+    assert not bad_fs_id
+
+    print(json.dumps({"status": "passed", "mode": "unit", "checks": 17}, indent=2))
     return 0
 
 

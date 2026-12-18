@@ -2348,10 +2348,15 @@ fn probe_nvme_if_present(
             if let Ok(line) = crate::ecam::nvme_line(attempt, &nc.claim, outcome) {
                 pl011_write_str(line.as_str());
             }
-            if let Ok(probe) = outcome
-                && let Ok(line) = crate::ecam::nvme_gpt_line(attempt, &nc.claim, probe.gpt)
-            {
-                pl011_write_str(line.as_str());
+            if let Ok(probe) = outcome {
+                if let Ok(line) = crate::ecam::nvme_gpt_line(attempt, &nc.claim, probe.gpt) {
+                    pl011_write_str(line.as_str());
+                }
+                if let Some(fs) = probe.fs
+                    && let Ok(line) = crate::ecam::nvme_fs_line(attempt, &nc.claim, fs)
+                {
+                    pl011_write_str(line.as_str());
+                }
             }
         }
         Err(crate::ecam::ScanError::Claim(err))

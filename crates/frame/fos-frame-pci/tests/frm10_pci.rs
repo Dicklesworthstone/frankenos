@@ -3778,9 +3778,9 @@ impl Port for FakeNvme<'_> {
 
 fn verify_nvme_simulator_and_fault_controls() {
     use fos_frame_pci::nvme::{
-        GPT_TYPE_ESP, GPT_TYPE_FOS_DATA, GPT_TYPE_LINUX_ROOT_X64, NVME_PAGES, NvmeGptSummary,
-        NvmeProbe, crc32_ieee, digest_matches_fnv1a64, probe_readonly, probe_readonly_bounded,
-        write_nvme_gpt, write_nvme_probe,
+        GPT_TYPE_ESP, GPT_TYPE_FOS_DATA, GPT_TYPE_LINUX_ROOT_X64, MAX_OS_ID_LEN, NVME_PAGES,
+        NvmeFsSummary, NvmeGptSummary, NvmeProbe, crc32_ieee, digest_matches_fnv1a64,
+        probe_readonly, probe_readonly_bounded, write_nvme_fs, write_nvme_gpt, write_nvme_probe,
     };
     use fos_frame_pci::{LentNvme, NVME_CLASS, claim_nvme};
 
@@ -3926,6 +3926,7 @@ fn verify_nvme_simulator_and_fault_controls() {
             mbr_sig: true,
             sector0_digest: u64::MAX,
             gpt: Ok(None),
+            fs: None,
         };
         write_nvme_probe(
             &mut widest,
@@ -3957,6 +3958,28 @@ fn verify_nvme_simulator_and_fault_controls() {
         )
         .unwrap();
         assert!(widest_gpt.len() <= 384, "{}", widest_gpt.len());
+        let mut widest_fs = String::new();
+        let wide_fs = NvmeFsSummary {
+            fat_bits: 32,
+            cfg_bytes: Some(u32::MAX),
+            cfg_digest: Some(u64::MAX),
+            efi_bytes: Some(u32::MAX),
+            ext4_ino: Some(u32::MAX),
+            osrel_bytes: Some(u32::MAX),
+            osrel_digest: Some(u64::MAX),
+            os_id: [b'z'; MAX_OS_ID_LEN],
+            os_id_len: MAX_OS_ID_LEN as u8,
+            error: Some("ext4_symlink_loop"),
+        };
+        write_nvme_fs(
+            &mut widest_fs,
+            "aarch64",
+            &"y".repeat(64),
+            &nc.claim,
+            wide_fs,
+        )
+        .unwrap();
+        assert!(widest_fs.len() <= 384, "{}", widest_fs.len());
     }
 
     // 2. Behind a PCIe Root Port (00:1c.0 -> 01:00.0) with 4096-byte LBA, pre-enabled
@@ -4359,5 +4382,624 @@ fn verify_nvme_simulator_and_fault_controls() {
         let probe = probe_readonly(&mut loan).unwrap();
         assert_eq!(loan.close(), Ok(probe));
         assert_eq!(probe.gpt, want, "case {case}");
+    }
+
+    // 6. Full read-only NVMe FAT16/FAT32 ESP + multi-group 64-bit ext4 (depth-1 extent
+    //    tree + Arch/Omarchy fast symlink + classic ext2 direct blocks) + 6 seeded
+    //    filesystem corruption controls across 512 B and 4096 B native LBAs.
+    let write_part_bytes = |disk: &mut BTreeMap<u64, Vec<u8>>,
+                            lba_bytes: usize,
+                            part_first: u64,
+                            byte_off: u64,
+                            data: &[u8]| {
+        let mut written = 0usize;
+        while written < data.len() {
+            let cur = byte_off + written as u64;
+            let lba = part_first + cur / (lba_bytes as u64);
+            let off = (cur % (lba_bytes as u64)) as usize;
+            let take = (lba_bytes - off).min(data.len() - written);
+            let blk = disk.entry(lba).or_insert_with(|| vec![0u8; lba_bytes]);
+            blk[off..off + take].copy_from_slice(&data[written..written + take]);
+            written += take;
+        }
+    };
+
+    let fat_dir_entry = |name83: &[u8; 11], attr: u8, first_clus: u32, size: u32| -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[0..11].copy_from_slice(name83);
+        e[11] = attr;
+        e[20..22].copy_from_slice(&((first_clus >> 16) as u16).to_le_bytes());
+        e[26..28].copy_from_slice(&(first_clus as u16).to_le_bytes());
+        e[28..32].copy_from_slice(&size.to_le_bytes());
+        e
+    };
+
+    let ext4_dir_block = |entries: &[(u32, u8, &[u8])]| -> Vec<u8> {
+        let mut blk = vec![0u8; 4096];
+        let mut off = 0usize;
+        for (i, &(ino, ftype, name)) in entries.iter().enumerate() {
+            let raw_len = (8 + name.len()).div_ceil(4) * 4;
+            let rec_len = if i + 1 == entries.len() {
+                4096 - off
+            } else {
+                raw_len
+            };
+            blk[off..off + 4].copy_from_slice(&ino.to_le_bytes());
+            blk[off + 4..off + 6].copy_from_slice(&(rec_len as u16).to_le_bytes());
+            blk[off + 6] = name.len() as u8;
+            blk[off + 7] = ftype;
+            blk[off + 8..off + 8 + name.len()].copy_from_slice(name);
+            off += rec_len;
+        }
+        blk
+    };
+
+    let make_ext4_inode = |mode: u16, size: u32, flags: u32, i_block: &[u8; 60]| -> [u8; 256] {
+        let mut raw = [0u8; 256];
+        raw[0..2].copy_from_slice(&mode.to_le_bytes());
+        raw[4..8].copy_from_slice(&size.to_le_bytes());
+        raw[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+        raw[0x28..0x64].copy_from_slice(i_block);
+        raw
+    };
+
+    let inline_extent_leaf = |entries: &[(u32, u16, u64)]| -> [u8; 60] {
+        let mut b = [0u8; 60];
+        b[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+        b[2..4].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        b[4..6].copy_from_slice(&4u16.to_le_bytes());
+        b[6..8].copy_from_slice(&0u16.to_le_bytes());
+        for (i, &(ee_block, ee_len, pstart)) in entries.iter().enumerate() {
+            let o = 12 + i * 12;
+            b[o..o + 4].copy_from_slice(&ee_block.to_le_bytes());
+            b[o + 4..o + 6].copy_from_slice(&ee_len.to_le_bytes());
+            b[o + 6..o + 8].copy_from_slice(&((pstart >> 32) as u16).to_le_bytes());
+            b[o + 8..o + 12].copy_from_slice(&(pstart as u32).to_le_bytes());
+        }
+        b
+    };
+
+    // 6a. FAT16 ESP (multi-cluster BOOT.CFG + FOS-BOOT.EFI) + multi-group 64-bit ext4
+    //     with depth-1 extent tree and Arch/Omarchy fast symlink `/etc/os-release -> ../usr/lib/os-release`,
+    //     verified across BOTH 512 B and 4096 B native NVMe LBAs.
+    let cfg_payload: Vec<u8> = b"attempt=omarchy-native-1\n# multi-cluster padding "
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(b'X', 600))
+        .chain(b"\n".iter().copied())
+        .collect();
+    let osrel_payload = b"NAME=\"Omarchy Linux\"\nID_LIKE=arch\nID=omarchy\nVERSION_ID=2026\n";
+    let expected_cfg_digest = fnv1a64(&cfg_payload);
+    let expected_osrel_digest = fnv1a64(osrel_payload);
+
+    let build_full_fs_disk = |lba_bytes: usize| -> BTreeMap<u64, Vec<u8>> {
+        let esp_first = 2048u64;
+        let esp_blocks = if lba_bytes == 512 { 6144u64 } else { 768u64 }; // 3 MiB
+        let lx_first = esp_first + esp_blocks;
+        let lx_blocks = if lba_bytes == 512 { 1024u64 } else { 128u64 }; // 512 KiB = 128 * 4 KiB blocks
+        let total_sectors = lx_first + lx_blocks + 64;
+        let (mut disk, _) = build_gpt_disk(
+            lba_bytes,
+            total_sectors,
+            &[
+                (GPT_TYPE_ESP, esp_first, esp_first + esp_blocks - 1),
+                (GPT_TYPE_LINUX_ROOT_X64, lx_first, lx_first + lx_blocks - 1),
+            ],
+            0xEF53,
+            false,
+            false,
+        );
+
+        // Populate valid FAT16 BPB (6144 * 512 B sectors = 6063 clusters in FAT16 range).
+        let mut bpb = [0u8; 512];
+        bpb[11..13].copy_from_slice(&512u16.to_le_bytes()); // bytes_per_sec
+        bpb[13] = 1; // sec_per_clus
+        bpb[14..16].copy_from_slice(&1u16.to_le_bytes()); // rsvd_sec_cnt
+        bpb[16] = 2; // num_fats
+        bpb[17..19].copy_from_slice(&512u16.to_le_bytes()); // root_ent_cnt -> 32 secs
+        bpb[19..21].copy_from_slice(&6144u16.to_le_bytes()); // tot_sec_16
+        bpb[22..24].copy_from_slice(&24u16.to_le_bytes()); // fat_sz_16
+        bpb[510] = 0x55;
+        bpb[511] = 0xAA;
+        write_part_bytes(&mut disk, lba_bytes, esp_first, 0, &bpb);
+
+        // FAT16 table at byte offset 512: clusters 2=/EFI, 3=/EFI/FOS, 4->5=BOOT.CFG, 6=FOS-BOOT.EFI.
+        let mut fat_entries = [0u16; 16];
+        fat_entries[0] = 0xFFF8;
+        fat_entries[1] = 0xFFFF;
+        fat_entries[2] = 0xFFFF;
+        fat_entries[3] = 0xFFFF;
+        fat_entries[4] = 5;
+        fat_entries[5] = 0xFFFF;
+        fat_entries[6] = 0xFFFF;
+        let fat_raw: Vec<u8> = fat_entries.iter().flat_map(|v| v.to_le_bytes()).collect();
+        write_part_bytes(&mut disk, lba_bytes, esp_first, 512, &fat_raw);
+
+        let root_off = (1 + 2 * 24) * 512u64;
+        let data_off = (1 + 2 * 24 + 32) * 512u64;
+        write_part_bytes(
+            &mut disk,
+            lba_bytes,
+            esp_first,
+            root_off,
+            &fat_dir_entry(b"EFI        ", 0x10, 2, 0),
+        );
+        let mut efi_dir = Vec::new();
+        efi_dir.extend_from_slice(&fat_dir_entry(b"FOS        ", 0x10, 3, 0));
+        write_part_bytes(&mut disk, lba_bytes, esp_first, data_off, &efi_dir);
+
+        let mut fos_dir = Vec::new();
+        fos_dir.extend_from_slice(&fat_dir_entry(
+            b"BOOT    CFG",
+            0x20,
+            4,
+            cfg_payload.len() as u32,
+        ));
+        fos_dir.extend_from_slice(&fat_dir_entry(b"FOS-BOOTEFI", 0x20, 6, 949_248));
+        write_part_bytes(&mut disk, lba_bytes, esp_first, data_off + 512, &fos_dir);
+        write_part_bytes(
+            &mut disk,
+            lba_bytes,
+            esp_first,
+            data_off + 2 * 512,
+            &cfg_payload[..512],
+        );
+        write_part_bytes(
+            &mut disk,
+            lba_bytes,
+            esp_first,
+            data_off + 3 * 512,
+            &cfg_payload[512..],
+        );
+
+        // Populate 2-group 64-bit ext4 (128 * 4 KiB blocks, 64 blocks/group, 32 inodes/group, desc_size=64).
+        let mut sb = [0u8; 512];
+        sb[0..4].copy_from_slice(&64u32.to_le_bytes()); // s_inodes_count
+        sb[4..8].copy_from_slice(&128u32.to_le_bytes()); // s_blocks_count_lo
+        sb[20..24].copy_from_slice(&0u32.to_le_bytes()); // s_first_data_block
+        sb[24..28].copy_from_slice(&2u32.to_le_bytes()); // s_log_block_size = 2 -> 4096 B
+        sb[32..36].copy_from_slice(&64u32.to_le_bytes()); // s_blocks_per_group
+        sb[40..44].copy_from_slice(&32u32.to_le_bytes()); // s_inodes_per_group
+        sb[56..58].copy_from_slice(&0xEF53u16.to_le_bytes()); // s_magic
+        sb[76..80].copy_from_slice(&1u32.to_le_bytes()); // s_rev_level = 1
+        sb[88..90].copy_from_slice(&256u16.to_le_bytes()); // s_inode_size = 256
+        sb[96..100].copy_from_slice(&(0x0002u32 | 0x0040 | 0x0080).to_le_bytes()); // FILETYPE|EXTENTS|64BIT
+        sb[0xFE..0x100].copy_from_slice(&64u16.to_le_bytes()); // s_desc_size = 64
+        write_part_bytes(&mut disk, lba_bytes, lx_first, 1024, &sb);
+
+        // BGDT at block 1: Group 0 inode table at block 4, Group 1 inode table at block 68.
+        let mut bgdt = [0u8; 128];
+        bgdt[8..12].copy_from_slice(&4u32.to_le_bytes());
+        bgdt[64 + 8..64 + 12].copy_from_slice(&68u32.to_le_bytes());
+        write_part_bytes(&mut disk, lba_bytes, lx_first, 4096, &bgdt);
+
+        let write_inode = |disk: &mut BTreeMap<u64, Vec<u8>>, ino: u32, raw: &[u8; 256]| {
+            let group = (ino - 1) / 32;
+            let idx = (ino - 1) % 32;
+            let tbl_blk = if group == 0 { 4u64 } else { 68u64 };
+            let off = tbl_blk * 4096 + u64::from(idx) * 256;
+            write_part_bytes(disk, lba_bytes, lx_first, off, raw);
+        };
+
+        // Group 0: inode 2 = `/` (block 10), inode 12 = `/etc` (block 11), inode 13 = fast symlink `/etc/os-release`.
+        write_inode(
+            &mut disk,
+            2,
+            &make_ext4_inode(
+                0x41ED,
+                4096,
+                0x0008_0000,
+                &inline_extent_leaf(&[(0, 1, 10)]),
+            ),
+        );
+        write_part_bytes(
+            &mut disk,
+            lba_bytes,
+            lx_first,
+            10 * 4096,
+            &ext4_dir_block(&[
+                (2, 2, b"."),
+                (2, 2, b".."),
+                (12, 2, b"etc"),
+                (33, 2, b"usr"),
+            ]),
+        );
+
+        write_inode(
+            &mut disk,
+            12,
+            &make_ext4_inode(
+                0x41ED,
+                4096,
+                0x0008_0000,
+                &inline_extent_leaf(&[(0, 1, 11)]),
+            ),
+        );
+        write_part_bytes(
+            &mut disk,
+            lba_bytes,
+            lx_first,
+            11 * 4096,
+            &ext4_dir_block(&[(12, 2, b"."), (2, 2, b".."), (13, 7, b"os-release")]),
+        );
+
+        let mut sym_block = [0u8; 60];
+        let sym_target = b"../usr/lib/os-release";
+        sym_block[..sym_target.len()].copy_from_slice(sym_target);
+        write_inode(
+            &mut disk,
+            13,
+            &make_ext4_inode(0xA1FF, sym_target.len() as u32, 0, &sym_block),
+        );
+
+        // Group 1: inode 33 = `/usr` (block 74), inode 34 = `/usr/lib` (block 75),
+        //          inode 35 = `/usr/lib/os-release` using DEPTH-1 extent tree (index -> block 76 -> data block 77).
+        write_inode(
+            &mut disk,
+            33,
+            &make_ext4_inode(
+                0x41ED,
+                4096,
+                0x0008_0000,
+                &inline_extent_leaf(&[(0, 1, 74)]),
+            ),
+        );
+        write_part_bytes(
+            &mut disk,
+            lba_bytes,
+            lx_first,
+            74 * 4096,
+            &ext4_dir_block(&[(33, 2, b"."), (2, 2, b".."), (34, 2, b"lib")]),
+        );
+
+        write_inode(
+            &mut disk,
+            34,
+            &make_ext4_inode(
+                0x41ED,
+                4096,
+                0x0008_0000,
+                &inline_extent_leaf(&[(0, 1, 75)]),
+            ),
+        );
+        write_part_bytes(
+            &mut disk,
+            lba_bytes,
+            lx_first,
+            75 * 4096,
+            &ext4_dir_block(&[(34, 2, b"."), (33, 2, b".."), (35, 1, b"os-release")]),
+        );
+
+        let mut depth1_root = [0u8; 60];
+        depth1_root[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+        depth1_root[2..4].copy_from_slice(&1u16.to_le_bytes()); // eh_entries = 1
+        depth1_root[4..6].copy_from_slice(&4u16.to_le_bytes()); // eh_max = 4
+        depth1_root[6..8].copy_from_slice(&1u16.to_le_bytes()); // eh_depth = 1
+        depth1_root[12..16].copy_from_slice(&0u32.to_le_bytes()); // ei_block = 0
+        depth1_root[16..20].copy_from_slice(&76u32.to_le_bytes()); // ei_leaf_lo = 76
+        write_inode(
+            &mut disk,
+            35,
+            &make_ext4_inode(
+                0x81A4,
+                osrel_payload.len() as u32,
+                0x0008_0000,
+                &depth1_root,
+            ),
+        );
+
+        // External leaf extent node at block 76 pointing to data block 77.
+        let mut ext_leaf_blk = [0u8; 64];
+        ext_leaf_blk[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+        ext_leaf_blk[2..4].copy_from_slice(&1u16.to_le_bytes());
+        ext_leaf_blk[4..6].copy_from_slice(&340u16.to_le_bytes());
+        ext_leaf_blk[6..8].copy_from_slice(&0u16.to_le_bytes());
+        ext_leaf_blk[12..16].copy_from_slice(&0u32.to_le_bytes());
+        ext_leaf_blk[16..18].copy_from_slice(&1u16.to_le_bytes());
+        ext_leaf_blk[20..24].copy_from_slice(&77u32.to_le_bytes());
+        write_part_bytes(&mut disk, lba_bytes, lx_first, 76 * 4096, &ext_leaf_blk);
+        write_part_bytes(&mut disk, lba_bytes, lx_first, 77 * 4096, osrel_payload);
+        disk
+    };
+
+    for (lbads, lba_bytes) in [(9u8, 512usize), (12u8, 4096usize)] {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(true, true);
+        let root_port = at(0, 0x1C, 0);
+        let disk = build_full_fs_disk(lba_bytes);
+        let total_sectors = if lba_bytes == 512 {
+            2048 + 6144 + 1024 + 64
+        } else {
+            2048 + 768 + 128 + 64
+        };
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![root_port],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            lbads,
+            disk[&0].clone(),
+        );
+        sim.sectors = total_sectors;
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("FS summary present");
+        assert_eq!(fs.fat_bits, 16, "lba={lba_bytes}");
+        assert_eq!(fs.cfg_bytes, Some(cfg_payload.len() as u32));
+        assert_eq!(fs.cfg_digest, Some(expected_cfg_digest));
+        assert_eq!(fs.efi_bytes, Some(949_248));
+        assert_eq!(fs.ext4_ino, Some(35));
+        assert_eq!(fs.osrel_bytes, Some(osrel_payload.len() as u32));
+        assert_eq!(fs.osrel_digest, Some(expected_osrel_digest));
+        assert_eq!(fs.os_id_str(), "omarchy");
+        assert_eq!(fs.error, None);
+
+        let mut fs_line = String::new();
+        write_nvme_fs(&mut fs_line, "x86_64", "g1", &nc.claim, fs).unwrap();
+        assert_eq!(
+            fs_line,
+            format!(
+                "FOS_NVME:fs arch=x86_64 attempt=g1 at=0000:01:00.0 fat=16 \
+                 cfg_bytes={} cfg_fnv1a64={expected_cfg_digest:016x} efi_bytes=949248 \
+                 ext4_ino=35 osrel_bytes={} osrel_fnv1a64={expected_osrel_digest:016x} \
+                 os_id=omarchy ok\n",
+                cfg_payload.len(),
+                osrel_payload.len()
+            )
+        );
+    }
+
+    // 6b. FAT32 ESP (66,000 clusters, cluster-chained root dir -> /EFI/BOOT/BOOTX64.EFI + BOOT.CFG)
+    //     + classic ext2 direct-block /etc/os-release (quoted `ID="arch"`).
+    {
+        let esp_first = 2048u64;
+        let esp_blocks = 70_000u64;
+        let lx_first = esp_first + esp_blocks;
+        let lx_blocks = 512u64;
+        let total_sectors = lx_first + lx_blocks + 64;
+        let (mut disk, _) = build_gpt_disk(
+            512,
+            total_sectors,
+            &[
+                (GPT_TYPE_ESP, esp_first, esp_first + esp_blocks - 1),
+                (GPT_TYPE_LINUX_ROOT_X64, lx_first, lx_first + lx_blocks - 1),
+            ],
+            0xEF53,
+            false,
+            false,
+        );
+        // FAT32 BPB: rsvd=32, num_fats=2, fat_sz_32=560 -> first_data=1152, clusters=68848 >= 65525.
+        let mut bpb = [0u8; 512];
+        bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+        bpb[13] = 1;
+        bpb[14..16].copy_from_slice(&32u16.to_le_bytes());
+        bpb[16] = 2;
+        bpb[32..36].copy_from_slice(&(esp_blocks as u32).to_le_bytes());
+        bpb[36..40].copy_from_slice(&560u32.to_le_bytes());
+        bpb[44..48].copy_from_slice(&2u32.to_le_bytes()); // root_clus = 2
+        bpb[510] = 0x55;
+        bpb[511] = 0xAA;
+        write_part_bytes(&mut disk, 512, esp_first, 0, &bpb);
+
+        let fat_base = 32 * 512u64;
+        let data_base = (32 + 2 * 560) * 512u64;
+        // Root dir cluster 2 -> 3 (so lookup traverses a FAT32 chain), 4=/EFI, 5=/EFI/BOOT, 6=BOOT.CFG.
+        for (c, val) in [
+            (2u64, 3u32),
+            (3, 0x0FFF_FFFF),
+            (4, 0x0FFF_FFFF),
+            (5, 0x0FFF_FFFF),
+            (6, 0x0FFF_FFFF),
+        ] {
+            write_part_bytes(
+                &mut disk,
+                512,
+                esp_first,
+                fat_base + c * 4,
+                &val.to_le_bytes(),
+            );
+        }
+        // Fill cluster 2 with deleted entries so lookup must follow cluster 2 -> cluster 3!
+        let mut del_clus = [0u8; 512];
+        for slot in 0..16 {
+            del_clus[slot * 32] = 0xE5;
+        }
+        write_part_bytes(&mut disk, 512, esp_first, data_base, &del_clus);
+        write_part_bytes(
+            &mut disk,
+            512,
+            esp_first,
+            data_base + 512,
+            &fat_dir_entry(b"EFI        ", 0x10, 4, 0),
+        );
+        write_part_bytes(
+            &mut disk,
+            512,
+            esp_first,
+            data_base + 2 * 512,
+            &fat_dir_entry(b"BOOT       ", 0x10, 5, 0),
+        );
+        let fat32_cfg = b"attempt=fat32-test\n";
+        let mut boot_dir = Vec::new();
+        boot_dir.extend_from_slice(&fat_dir_entry(b"BOOTX64 EFI", 0x20, 7, 777_777));
+        boot_dir.extend_from_slice(&fat_dir_entry(
+            b"BOOT    CFG",
+            0x20,
+            6,
+            fat32_cfg.len() as u32,
+        ));
+        write_part_bytes(&mut disk, 512, esp_first, data_base + 3 * 512, &boot_dir);
+        write_part_bytes(&mut disk, 512, esp_first, data_base + 4 * 512, fat32_cfg);
+
+        // Classic ext2 rev-0 (128 B inodes, direct i_block[0] without EXTENTS_FL).
+        let mut sb = [0u8; 128];
+        sb[0..4].copy_from_slice(&32u32.to_le_bytes());
+        sb[4..8].copy_from_slice(&64u32.to_le_bytes());
+        sb[24..28].copy_from_slice(&2u32.to_le_bytes());
+        sb[32..36].copy_from_slice(&64u32.to_le_bytes());
+        sb[40..44].copy_from_slice(&32u32.to_le_bytes());
+        sb[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
+        write_part_bytes(&mut disk, 512, lx_first, 1024, &sb);
+        let mut bgd = [0u8; 32];
+        bgd[8..12].copy_from_slice(&4u32.to_le_bytes());
+        write_part_bytes(&mut disk, 512, lx_first, 4096, &bgd);
+
+        let ext2_direct = |blk: u32| -> [u8; 60] {
+            let mut b = [0u8; 60];
+            b[0..4].copy_from_slice(&blk.to_le_bytes());
+            b
+        };
+        let arch_osrel = b"ID=\"arch\"\n";
+        write_part_bytes(
+            &mut disk,
+            512,
+            lx_first,
+            4 * 4096 + 128,
+            &make_ext4_inode(0x41ED, 4096, 0, &ext2_direct(10))[..128],
+        );
+        write_part_bytes(
+            &mut disk,
+            512,
+            lx_first,
+            10 * 4096,
+            &ext4_dir_block(&[(2, 2, b"."), (12, 2, b"etc")]),
+        );
+        write_part_bytes(
+            &mut disk,
+            512,
+            lx_first,
+            4 * 4096 + 11 * 128,
+            &make_ext4_inode(0x41ED, 4096, 0, &ext2_direct(11))[..128],
+        );
+        write_part_bytes(
+            &mut disk,
+            512,
+            lx_first,
+            11 * 4096,
+            &ext4_dir_block(&[(12, 2, b"."), (13, 1, b"os-release")]),
+        );
+        write_part_bytes(
+            &mut disk,
+            512,
+            lx_first,
+            4 * 4096 + 12 * 128,
+            &make_ext4_inode(0x81A4, arch_osrel.len() as u32, 0, &ext2_direct(12))[..128],
+        );
+        write_part_bytes(&mut disk, 512, lx_first, 12 * 4096, arch_osrel);
+
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            disk[&0].clone(),
+        );
+        sim.sectors = total_sectors;
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("FAT32+ext2 summary");
+        assert_eq!(fs.fat_bits, 32);
+        assert_eq!(fs.cfg_bytes, Some(fat32_cfg.len() as u32));
+        assert_eq!(fs.cfg_digest, Some(fnv1a64(fat32_cfg)));
+        assert_eq!(fs.efi_bytes, Some(777_777));
+        assert_eq!(fs.ext4_ino, Some(13));
+        assert_eq!(fs.os_id_str(), "arch");
+        assert_eq!(fs.error, None);
+    }
+
+    // 6c. Six seeded filesystem corruption & security controls (all fail closed).
+    for (label, mutate, expected_err) in [
+        (
+            "fat_loop",
+            (|disk: &mut BTreeMap<u64, Vec<u8>>| {
+                // Self-loop FAT16 cluster 4 -> 4 on multi-cluster BOOT.CFG.
+                let blk = disk.get_mut(&(2048 + 1)).unwrap();
+                blk[8..10].copy_from_slice(&4u16.to_le_bytes());
+            }) as fn(&mut BTreeMap<u64, Vec<u8>>),
+            "fat_loop",
+        ),
+        (
+            "fat_bounds",
+            |disk| {
+                // Out-of-range cluster pointer 0x7FFF on BOOT.CFG.
+                let blk = disk.get_mut(&(2048 + 1)).unwrap();
+                blk[8..10].copy_from_slice(&0x7FFFu16.to_le_bytes());
+            },
+            "fat_bounds",
+        ),
+        (
+            "ext4_extent",
+            |disk| {
+                // Corrupt external extent leaf magic at block 76 (`0xF30A` -> `0xF30B`).
+                let lx_first = 2048 + 6144;
+                let blk = disk.get_mut(&(lx_first + 76 * 8)).unwrap();
+                blk[0] ^= 0x01;
+            },
+            "ext4_extent",
+        ),
+        (
+            "ext4_bounds",
+            |disk| {
+                // Corrupt external extent leaf physical start block 77 -> 9999 (>= total_blocks 128).
+                let lx_first = 2048 + 6144;
+                let blk = disk.get_mut(&(lx_first + 76 * 8)).unwrap();
+                blk[20..24].copy_from_slice(&9999u32.to_le_bytes());
+            },
+            "ext4_bounds",
+        ),
+        (
+            "ext4_dir",
+            |disk| {
+                // Malicious rec_len = 0 in root directory block 10 (must not loop).
+                let lx_first = 2048 + 6144;
+                let blk = disk.get_mut(&(lx_first + 10 * 8)).unwrap();
+                blk[4..6].copy_from_slice(&0u16.to_le_bytes());
+            },
+            "ext4_dir",
+        ),
+        (
+            "ext4_symlink_loop",
+            |disk| {
+                // Self-referential symlink `/etc/os-release -> /etc/os-release`.
+                let lx_first = 2048 + 6144;
+                // Inode 13 is index 12 in Group 0 inode table (block 4), offset 12 * 256 = 3072 = 6 * 512.
+                let lba = lx_first + 4 * 8 + 6;
+                let blk = disk.get_mut(&lba).unwrap();
+                let target = b"/etc/os-release";
+                blk[4..8].copy_from_slice(&(target.len() as u32).to_le_bytes());
+                blk[0x28..0x28 + target.len()].copy_from_slice(target);
+            },
+            "ext4_symlink_loop",
+        ),
+    ] {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        let mut disk = build_full_fs_disk(512);
+        mutate(&mut disk);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            disk[&0].clone(),
+        );
+        sim.sectors = 2048 + 6144 + 1024 + 64;
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("FS summary present");
+        assert_eq!(fs.error, Some(expected_err), "case {label}");
     }
 }
