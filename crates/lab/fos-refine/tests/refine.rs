@@ -118,6 +118,7 @@ fn fos_we21_guest_transitions_agree_with_reference_and_forged_zeros_are_caught()
             "Err(Closing)",
             "Err(Closing)",
             "Ok(Done)",
+            "Ok(Exited { leaked: 0 })",
             "Err(Busy)",
             "Err(Busy)",
             "Ok(Done)",

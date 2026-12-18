@@ -1194,7 +1194,8 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
 /// only enter a child of the region it is in, a member away cannot spend at home,
 /// closing a region refuses new guests but keeps the way out for every guest already
 /// inside (innermost first, each exactly once), and closing it leaves the members of
-/// unrelated regions at home. While guests are inside, three forged states must each
+/// unrelated regions at home. A guest left inside when the region's last member exits
+/// still blocks finalization. While guests are inside, three forged states must each
 /// be named by the oracle: a guest dropped without leaving (an early zero), a guest
 /// moved to another home, and a guest counted into a finalizing region. Returns the
 /// replies in order.
@@ -1231,7 +1232,8 @@ pub fn run_guest_transitions_differential(page_size: u32) -> Result<Vec<String>,
             home: ROOT,
             region: r,
         },
-        RefOp::Drain(c),
+        RefOp::DrainUntil(c, 10),
+        RefOp::ExitMember(c),
         RefOp::Finalize(c),
         RefOp::LeaveGuest(RefGuestId(0)),
         RefOp::LeaveGuest(RefGuestId(1)),
@@ -1263,8 +1265,8 @@ pub fn run_guest_transitions_differential(page_size: u32) -> Result<Vec<String>,
             .step_checked(2_100, idx + 1, op, false)
             .map_err(|d| format!("{d:?}"))?;
         replies.push(format!("{op:?} -> {reply:?}"));
-        // After `Drain(c)`, guests 0 (a in r), 1 (a in c) and 2 (u in r) are inside.
-        if op == RefOp::Drain(c) {
+        // After c's member exits, guests 0 (a in r), 1 (a in c) and 2 (u in r) are inside.
+        if op == RefOp::ExitMember(c) {
             let after = project_state(&pair.nucleus);
             let mut early_zero = after.clone();
             early_zero.guests[1].active = false;

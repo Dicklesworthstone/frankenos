@@ -507,7 +507,12 @@ fn fos_we21_closing_refuses_new_guests_and_keeps_each_way_out() {
         rt.step(enter(ROOT_REGION, r), &mut b),
         Err(RegionError::Closing)
     );
-    rt.step(RegionOp::Drain(c), &mut b).unwrap();
+    rt.step(RegionOp::DrainUntil(c, 10), &mut b).unwrap();
+    // c's last member leaves; a stays as an adopted guest and still blocks finalization.
+    assert_eq!(
+        rt.step(RegionOp::ExitMember(c), &mut b),
+        Ok(RegionReply::Exited { leaked: 0 })
+    );
     assert_eq!(
         rt.step(RegionOp::Finalize(c), &mut b),
         Err(RegionError::Busy)
