@@ -1518,6 +1518,36 @@ def check_mcp(
             raise ValueError(
                 f"fos mcp serve without --profile must fail closed with exit 2, got {missing_prof.returncode}"
             )
+        conflict_flags = subprocess.run(
+            [
+                str(fos_sh.resolve()), "mcp", "serve",
+                "--profile", str(profile),
+                "--nerve-sock", str(profile / "nerve.sock"),
+                "--hosted-plane", str(plane.resolve()),
+            ],
+            input="", text=True, capture_output=True, timeout=10, env=bad_env,
+        )
+        if conflict_flags.returncode != 2:
+            raise ValueError(
+                f"fos mcp serve with conflicting --profile and --nerve-sock must fail closed with exit 2, got {conflict_flags.returncode}"
+            )
+        # Explicit --nerve-sock must beat ambient FOS_PLANE_PROFILE env var.
+        override_env = dict(bad_env)
+        override_env["FOS_PLANE_PROFILE"] = str(profile / "does-not-exist")
+        cli_wins = subprocess.run(
+            [
+                str(fos_sh.resolve()),
+                "--nerve-sock", str(profile / "nerve.sock"),
+                "mcp", "serve",
+                "--hosted-plane", str(plane.resolve()),
+            ],
+            input=wire, text=True, capture_output=True, timeout=10, env=override_env,
+        )
+        cli_wins_replies = [json.loads(line) for line in cli_wins.stdout.splitlines()]
+        if cli_wins.returncode != 0 or cli_wins_replies != replies:
+            raise ValueError(
+                f"fos mcp serve explicit --nerve-sock did not beat ambient FOS_PLANE_PROFILE (rc={cli_wins.returncode})"
+            )
         observed["fos_mcp_serve"] = "passed"
     if nervec is not None:
         bundle = profile.parent / "generated"
