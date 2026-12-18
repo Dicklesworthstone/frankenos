@@ -20468,14 +20468,16 @@ mod tests {
         };
         let ((result, ..), log) = boot(&[yields, yields, yields, exit], true);
         assert_eq!(result, Ok(()));
-        let field = |line: &str, key: &str| -> u64 {
+        let lines: std::vec::Vec<&str> = log.lines().collect();
+        let field = |event: &str, key: &str| -> u64 {
+            let line = lines.iter().find(|line| line.starts_with(event)).unwrap();
             let value = line.split(' ').find_map(|f| f.strip_prefix(key));
             value.unwrap().parse().unwrap()
         };
-        let lines: std::vec::Vec<&str> = log.lines().collect();
-        let closed = field(lines[4], "tick=");
-        let granted = field(lines[6], "tick=");
-        let (first, second) = (field(lines[0], "region="), field(lines[6], "region="));
+        let closed = field("FOS_SVC:closed", "tick=");
+        let granted = field("FOS_SVC:grant", "tick=");
+        let first = field("FOS_SVC:start", "region=");
+        let second = field("FOS_SVC:grant", "region=");
         assert_eq!(closed, 4 * DEFAULT_TIMESLICE_NS);
         // One slice of back-off and under a quarter of it in jitter.
         assert!((DEFAULT_TIMESLICE_NS..DEFAULT_TIMESLICE_NS * 5 / 4).contains(&(granted - closed)));
@@ -20521,6 +20523,7 @@ mod tests {
         const REFUSED: &str = "reason=loaded_supervise";
         let mut budget = AllocBudget::unlimited();
         let grant = Budget {
+            cpu: 16,
             memory_guarantee: 64,
             memory_limit: 64,
             ..Budget::cost(64)

@@ -147,6 +147,7 @@ def parse_and_judge_markers(
     *,
     frame_profile: bool = False,
     gicv2_compat: bool = False,
+    supervised: bool = False,
 ) -> dict[str, object]:
     seen_stages: list[str] = []
 
@@ -244,6 +245,9 @@ def parse_and_judge_markers(
             fields = COMMON_FIELDS.get(stage, {}) | FRAME_FIELDS[expected_arch].get(stage, {})
             if stage == "ready" and signed_probe:
                 fields.update(elf="1", bootfs="1", file="1")
+            if stage == "ready" and supervised:
+                # fos-u1uu5: one more delivery ends the supervisor's back-off.
+                fields.update(ticks="5")
             if gicv2_compat and expected_arch == "aarch64":
                 # Only the explicitly selected legacy virt fixture uses GICv2.
                 fields.update({"handoff": {"gic": "2"}, "mmu": {"gicr": "0"},

@@ -81,7 +81,12 @@ def script(arch):
     return f"scripts/test_{PREFIX[arch]}_e2e.py"
 
 
-def stages(arch, machine, cpu):
+# fos-u1uu5: a supervised restart waits out its back-off on one more timer delivery.
+SUPERVISED = {"fos-lbmwn-x86_64-kill-restart", "fos-lbmwn-aarch64-kill-restart"}
+
+
+def stages(arch, machine, cpu, case=None):
+    ticks = 5 if case in SUPERVISED else 4
     yield "loader", ("slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 "
                      "probe_signature=1 probe_chain=1 probe_journal=1")
     if arch == "x86_64":
@@ -108,7 +113,7 @@ def stages(arch, machine, cpu):
     yield "ready", (r"granule=4096 status=brought_up frames=([1-9][0-9]{0,5}) restored=\1 passes=2 "
                     r"elf=1 bootfs=1 file=1 root=1 workers=2 turns=4 resumes=2 idle=1 "
                     r"user=1 isolated=1 table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 "
-                    r"heap=64 slab=1 reclaimed=64 ticks=4 guards=2")
+                    rf"heap=64 slab=1 reclaimed=64 ticks={ticks} guards=2")
 
 
 def observation(row, manifest, arch, step):
@@ -129,14 +134,14 @@ def observation(row, manifest, arch, step):
         digest = row[key]
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
             raise ValueError(key)
-    marker_stream(row["marker_lines"], arch, machine, cpu, attempt, refusal, MEBIBYTES.get(case, 128))
+    marker_stream(row["marker_lines"], arch, machine, cpu, attempt, refusal, MEBIBYTES.get(case, 128), case)
 
 
-def marker_stream(lines, arch, machine, cpu, attempt, refusal, mebibytes):
+def marker_stream(lines, arch, machine, cpu, attempt, refusal, mebibytes, case=None):
     """Every stage in order, each line exactly its fields, ending at ready or the planned refusal."""
     if not isinstance(lines, list):
         raise ValueError("marker stream")
-    for i, (stage, fields) in enumerate(stages(arch, machine, cpu)):
+    for i, (stage, fields) in enumerate(stages(arch, machine, cpu, case)):
         prefix = f"FOS_BOOT:{stage} arch={arch} attempt={attempt} "
         if i >= len(lines) or not isinstance(lines[i], str) or not lines[i].startswith(prefix):
             raise ValueError(stage + " identity")

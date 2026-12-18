@@ -716,6 +716,8 @@ ISOLATED = {
                 "nucleus::tests::loaded_program_refuses_foreign_or_unsafe_images_before_running",
                 "nucleus::tests::loaded_program_runs_after_the_fixed_one_and_retires",
                 "nucleus::tests::supervisor_kills_the_first_instance_at_a_yield_and_restarts_it",
+                "nucleus::tests::init_supervisor_orders_the_native_restart",
+                "nucleus::tests::init_supervisor_refuses_overlap_and_a_second_restart",
             ],
             "fos-boot": [
                 "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",

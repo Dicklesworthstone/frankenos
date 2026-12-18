@@ -349,7 +349,7 @@ def build_frame_log(manifest, arch, efi_digest):
     for step, (case, suffix, machine, cpu, refusal) in enumerate(gate.frame.CASES[arch], 1):
         attempt = f"{gate.frame.PREFIX[arch]}-{suffix}-{run_id}"
         markers = []
-        for stage, fields in gate.frame.stages(arch, machine, cpu):
+        for stage, fields in gate.frame.stages(arch, machine, cpu, case):
             prefix = f"FOS_BOOT:{stage} arch={arch} attempt={attempt} "
             if refusal and stage == refusal[0]:
                 markers.append(prefix + refusal[1] + " fail")

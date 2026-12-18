@@ -494,6 +494,7 @@ def run_qemu_case(
     *,
     cap_s: float = 120.0,
     rel01_selector: bytes | None = None,
+    supervised: bool = False,
 ) -> dict[str, object]:
     """Boot one case. The guest fails once its serial stream stays silent for timeout_s, or at cap_s
     in all (fos-t9jbc): a loaded host stretches a TCG guest's run, not the silences of a healthy one."""
@@ -534,7 +535,8 @@ def run_qemu_case(
     clean_out = lab06.serial_text(raw_out)
     # Judge the original framing, before filtering firmware noise for the log.
     judged = lab06.parse_and_judge_markers(clean_out, arch, attempt, frame_profile=True,
-                                           gicv2_compat=arch == "aarch64" and machine == "virt")
+                                           gicv2_compat=arch == "aarch64" and machine == "virt",
+                                           supervised=supervised)
     marker_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                     if ln.lstrip(" \t").startswith("FOS_BOOT:")]
     pci_lines = [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
@@ -560,6 +562,8 @@ def run_qemu_case(
         "acpi_lines": acpi_lines,
         "topology_lines": topology_lines,
         "proc_lines": proc_lines,
+        "svc_lines": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                      if ln.lstrip(" \t").startswith("FOS_SVC:")],
         "smp": smp_observations(raw_out),
         "console": printed,
         "judged": judged,
@@ -1008,6 +1012,34 @@ def loaded_divergence(lines: list[str], arch: str, attempt: str, killed: bool = 
     return None
 
 
+# fos-u1uu5: init's supervisor decides that restart, and the guest prints each audit record it makes.
+# Logical time stands at the end of the fourth 4 ms worker slice until the back-off's interrupt.
+SUPERVISION = ("start", "ready", "fault", "closed", "grant", "restart", "ready", "stop")
+SLICE_NS = 4_000_000
+SVC_LINE = re.compile(r"FOS_SVC:([a-z]+) arch=(\S+) attempt=(\S+) seq=(\d+) tick=(\d+) service=3 region=(\d+) "
+                      r"pool=ordinary ok")
+
+
+def supervision_divergence(lines: list[str], arch: str, attempt: str, restarted: bool) -> str | None:
+    """A supervised boot reports exactly these eight records in order. The replacement runs in another
+    region, at least one slice of back-off and less than a quarter slice of jitter after the first
+    instance's region closed. Any other boot reports none. Names the first record that differs."""
+    if not restarted:
+        return "supervision record in an unsupervised boot" if lines else None
+    closed = 4 * SLICE_NS
+    rows = [SVC_LINE.fullmatch(line) for line in lines]
+    first, second = (rows[n][6] if len(rows) > n and rows[n] else None for n in (0, 4))
+    granted = int(rows[4][5]) if len(rows) > 4 and rows[4] else 0
+    if not SLICE_NS <= granted - closed < SLICE_NS * 5 // 4 or first == second:
+        granted = None
+    for n, event in enumerate(SUPERVISION):
+        region, tick = (first, closed) if n < 4 else (second, granted)
+        if (n >= len(rows) or rows[n] is None or tick is None
+                or rows[n].groups() != (event, arch, attempt, str(n + 1), str(tick), region)):
+            return f"supervision record {n + 1} ({event}) missing or different"
+    return None if len(rows) == len(SUPERVISION) else "extra supervision record"
+
+
 def acpi_divergence(lines: list[str], arch: str, attempt: str, argv: list[str]) -> str | None:
     """On x86_64 the guest reports the MADT, FADT and HPET as QEMU describes the configured
     machine, once each and in that order; on aarch64 it prints no such line."""
@@ -1147,10 +1179,13 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
                                             argv_mac(argv), res.get("console"), argv_vectors(argv))
                        or acpi_divergence(res.get("acpi_lines", []), arch, attempt, argv)
                        or topology_divergence(res.get("topology_lines", []), arch, attempt, argv)
-                       or loaded_divergence(res.get("proc_lines", []), arch, attempt, mode == "restart"))
+                       or loaded_divergence(res.get("proc_lines", []), arch, attempt, mode == "restart")
+                       or supervision_divergence(res.get("svc_lines", []), arch, attempt, mode == "restart"))
             if problem:
                 return problem
         return smp_divergence(res.get("smp", []), arch, attempt, argv)
+    if res.get("svc_lines"):
+        return "supervision record in an unsupervised boot"
     if mode == "loaded":
         if len(required) != 2:
             return "invalid expectation"
@@ -1446,7 +1481,8 @@ def main() -> int:
         )
         before = img.read_bytes()
         res = run_qemu_case(
-            "x86_64", "q35", qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout
+            "x86_64", "q35", qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout,
+            supervised=mode == "restart",
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
@@ -1478,6 +1514,7 @@ def main() -> int:
                 "acpi_lines": res["acpi_lines"] if div is None else [],
                 "topology_lines": res["topology_lines"] if div is None else [],
                 "proc_lines": res["proc_lines"] if div is None else [],
+                "svc_lines": res["svc_lines"] if div is None else [],
                 "smp_lines": [line for _, line in res["smp"]] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),

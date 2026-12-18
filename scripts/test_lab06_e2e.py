@@ -913,6 +913,11 @@ class Lab06UnitTests(unittest.TestCase):
         acpi_good = [f"FOS_ACPI:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.Q35_ACPI]
         topo_good = [f"FOS_TOPO:{name} arch=x86_64 attempt=one {facts}" for name, facts in x86.Q35_TOPOLOGY]
         proc_good = [f"FOS_PROC:exit arch=x86_64 attempt=one {x86.LOADED_FACTS}"]
+        svc_good = [f"FOS_SVC:{event} arch=x86_64 attempt=one seq={seq} tick={tick} service=3 region={region} "
+                    "pool=ordinary ok" for seq, (event, tick, region) in enumerate((
+                        ("start", 16000000, 2), ("ready", 16000000, 2), ("fault", 16000000, 2),
+                        ("closed", 16000000, 2), ("grant", 20999999, 3), ("restart", 20999999, 3),
+                        ("ready", 20999999, 3), ("stop", 20999999, 3)), 1)]
         one_cpu = "FOS_SMP:start arch=x86_64 attempt=one listed=1 started=0 online=1 ok"
         twelve_cpus = "FOS_SMP:start arch=x86_64 attempt=one listed=12 started=11 online=12 ok"
         smp_good = [("FOS_BOOT:timer", one_cpu)]
@@ -930,8 +935,9 @@ class Lab06UnitTests(unittest.TestCase):
                   disk: tuple | None = (sector, volume, part), qemu: list[str] | None = None,
                   console: bytes | None = console_file, acpi: list[str] | None = None,
                   topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None,
-                  proc: list[str] | None = None, mode: str = "pass") -> str | None:
+                  proc: list[str] | None = None, mode: str = "pass", svc: list[str] | None = None) -> str | None:
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
+                          svc_lines=(svc_good if mode == "restart" else []) if svc is None else svc,
                           acpi_lines=acpi_good if acpi is None else acpi,
                           topology_lines=topo_good if topo is None else topo,
                           proc_lines=proc_good if proc is None else proc,
@@ -1106,6 +1112,32 @@ class Lab06UnitTests(unittest.TestCase):
                     [kill.replace(":kill", ":exit"), *proc_good], [kill + " extra", *proc_good]):
             self.assertEqual(judge(good, proc=bad, mode="restart"), "loaded program line missing, repeated or different")
         self.assertEqual(judge(good, proc=[kill, *proc_good]), "loaded program line missing, repeated or different")
+        # fos-u1uu5: its supervisor's eight records, in order, with the back-off between the two regions;
+        # the judge names the first that differs. Any other boot reports none.
+        def supervised(svc: list[str]) -> str | None:
+            return judge(good, proc=[kill, *proc_good], mode="restart", svc=svc)
+
+        def changed(old: str, new: str, *rows: int) -> list[str]:
+            return [line.replace(old, new) if n in rows else line for n, line in enumerate(svc_good)]
+
+        self.assertIsNone(supervised(changed("tick=20999999", "tick=20000000", 4, 5, 6, 7)))
+        for svc, first in (
+            ([], "1 (start)"), (svc_good[1:], "1 (start)"), (svc_good[:-1], "8 (stop)"),
+            # No ready, no closure, the replacement before the closure.
+            ([*svc_good[:1], *svc_good[2:]], "2 (ready)"), ([*svc_good[:3], *svc_good[4:]], "4 (closed)"),
+            ([*svc_good[:3], svc_good[4], svc_good[3], *svc_good[5:]], "4 (closed)"),
+            # No back-off, one too long, and a replacement in the same region.
+            (changed("tick=20999999", "tick=19999999", 4, 5, 6, 7), "5 (grant)"),
+            (changed("tick=20999999", "tick=21000000", 4, 5, 6, 7), "5 (grant)"),
+            (changed("region=3", "region=2", 4, 5, 6, 7), "5 (grant)"),
+            (changed("region=3", "region=4", 6), "7 (ready)"), (changed("region=2", "region=none", 0), "1 (start)"),
+            (changed("tick=16000000", "tick=16000001", 3), "4 (closed)"), (changed("seq=6", "seq=5", 5), "6 (restart)"),
+            (changed("attempt=one", "attempt=old", 2), "3 (fault)"), (changed("x86_64", "aarch64", 7), "8 (stop)"),
+            (changed("pool=ordinary", "pool=reserve", 6), "7 (ready)"), (changed("service=3", "service=2", 1), "2 (ready)"),
+        ):
+            self.assertEqual(supervised(svc), f"supervision record {first} missing or different")
+        self.assertEqual(supervised([*svc_good, svc_good[-1]]), "extra supervision record")
+        self.assertEqual(judge(good, svc=svc_good[:1]), "supervision record in an unsupervised boot")
         # Its kill line is judged with the inventory, so a restart case without one is refused.
         self.assertEqual(judge(good, proc=[kill, *proc_good], mode="restart", inventory=None), "invalid expectation")
         # The q35 expectation holds only for the machine it describes.
@@ -1760,6 +1792,12 @@ class Lab06UnitTests(unittest.TestCase):
             stream = "\n".join(f"FOS_BOOT:{stage} arch={arch} attempt=profile {data} ok"
                                for stage, data in zip(stages, fields, strict=True))
             self.assertEqual(judge(stream)["verdict"], "passed")
+            # fos-u1uu5: only a supervised boot takes a fifth delivery, and it must take one.
+            for text, supervised in ((stream, False), (stream.replace("ticks=4", "ticks=5"), True)):
+                for flag in (False, True):
+                    self.assertEqual(lab06.parse_and_judge_markers(
+                        text, arch, "profile", frame_profile=True, supervised=flag)["verdict"],
+                        "passed" if flag == supervised else "failed")
             for bad in ("calls=4 closed=1", "calls=6 dup=1 closed=2", "calls=8 dup=0 replace=1 closed=2",
                         "calls=8 dup=1 replace=0 closed=2", "calls=8 dup=1 replace=1 closed=1"):
                 self.assertEqual(judge(stream.replace("calls=8 dup=1 replace=1 closed=2", bad))["verdict"], "failed")

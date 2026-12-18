@@ -297,7 +297,8 @@ def main() -> int:
         )
         before = img.read_bytes()
         res = run_qemu_case(
-            "aarch64", mach, qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout
+            "aarch64", mach, qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout,
+            supervised=mode == "restart",
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
@@ -327,6 +328,7 @@ def main() -> int:
                 "marker_lines": markers if div is None else [],
                 "pci_lines": res["pci_lines"] if div is None else [],
                 "proc_lines": res["proc_lines"] if div is None else [],
+                "svc_lines": res["svc_lines"] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
