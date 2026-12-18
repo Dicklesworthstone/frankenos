@@ -558,6 +558,27 @@ class Lab06UnitTests(unittest.TestCase):
             ("b", [sub_rsp(0x50), ret]),
         )
         self.assertEqual(frame.stack_depth_x86(through)[0], 16 + 16 + 8 + 0x50)
+        # A function whose length is a multiple of 16 bytes ending in UD2 leaves zero INT3
+        # padding before an adjacent unreached function (e.g., panic_fmt followed by
+        # panic_bounds_check calling panic_fmt); scanning stops at UD2 when no interior
+        # branch or indirect jump reaches past it, while a real branch or indirect jump
+        # past the terminator is still scanned and catches recursion.
+        ud2 = b"\x0F\x0B"
+        zero_pad_adjacent = link(
+            ("entry", [push_rbp, (call, "leaf"), pop_rbp, ret]),
+            ("leaf", [push_rbx, pop_rbx, ud2, None]),
+            ("unreached", [push_rbx, (call, "leaf"), ud2]),
+        )
+        self.assertEqual(frame.stack_depth_x86(zero_pad_adjacent), (16 + 16, [(0x1000, 16), (0x1010, 16)]))
+        branch_past_ud2 = link(
+            ("entry", [push_rbp, (call, "loop"), pop_rbp, ret]),
+            ("loop", [b"\x75\x02", ud2, (call, "loop"), ret]),
+        )
+        indirect_past_ret = link(
+            ("entry", [push_rbp, (call, "ind"), pop_rbp, ret]),
+            ("ind", [b"\xFF\xE0", ret, None]),
+            ("table_target", [(call, "ind"), ret]),
+        )
         # What the bound cannot cover is refused, never undercounted.
         for image, message in (
             (program([push_rbx, b"\x48\x29\xCC"]), "unbounded"),  # SUB RSP, RCX
@@ -567,6 +588,8 @@ class Lab06UnitTests(unittest.TestCase):
             (program([b"\x48\x8D\x65\x08"]), "unbounded"),  # LEA RSP, [RBP + 8] with no frame pointer
             (program([b"\xC5\xF8\x77"]), "unknown opcode"),  # VZEROUPPER (VEX)
             (link(("entry", [push_rbp, (call, "entry"), pop_rbp, ret])), "recursion"),
+            (branch_past_ud2, "recursion"),
+            (indirect_past_ret, "recursion"),
             (pe(b"\xE8\x00\x00\x10\x00\xC3"), "outside the image's code"),
             (pe(b"\xE8\xFD\xFF\xFF\xFF\xC3"), "runs into"),  # a call into its own middle
             (pe(b"\x48\x81\xEC\x00"), "cut short"),
