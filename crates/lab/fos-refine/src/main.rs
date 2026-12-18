@@ -5,8 +5,8 @@ use std::env;
 use std::process::ExitCode;
 
 use fos_refine::{
-    OBJECTS_V1_SEEDS, run_funded_guests_grace_differential, run_hand_worked_and_seeded_faults,
-    run_objects_v1_differential,
+    OBJECTS_V1_SEEDS, minimal_objects_v1_divergence, run_funded_guests_grace_differential,
+    run_hand_worked_and_seeded_faults, run_objects_v1_differential,
 };
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -47,7 +47,19 @@ fn run(args: &[String]) -> Result<(), String> {
                         stats.receiver_first_stale
                     );
                 })
-                .map_err(|d| format!("divergence at seed={} step={} op={:?}: {}", d.seed, d.step, d.op, d.detail))
+                .map_err(|d| {
+                    // Replay the shrunk input that still diverges (`fos-93u`).
+                    let minimal = minimal_objects_v1_divergence(d.seed, page_size)
+                        .map(|(ops, m)| format!("{} ops {ops:?} first differing at step {} op={:?}", ops.len(), m.step, m.op));
+                    format!(
+                        "divergence at seed={} step={} op={:?}: {}; minimal replay: {}",
+                        d.seed,
+                        d.step,
+                        d.op,
+                        d.detail,
+                        minimal.unwrap_or_else(|| "did not reproduce".into())
+                    )
+                })
         }
         _ => Err(
             "usage: fos-refine <hand-worked|funded-guests-grace|objects-v1 [seeds] [page_size]>"

@@ -4,6 +4,7 @@
 #[cfg(not(miri))]
 use fos_refine::OBJECTS_V1_SEEDS;
 use fos_refine::{
+    minimal_objects_v1_divergence, minimize, run_close_with_held_guest_differential,
     run_funded_guests_grace_differential, run_hand_worked_and_seeded_faults,
     run_objects_v1_differential,
 };
@@ -25,9 +26,70 @@ fn nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab0
 
 #[test]
 fn nuc01_nuc02_objects_v1_differential_campaign_matches_reference_and_passes_lab04() {
-    let stats = run_objects_v1_differential(TEST_SEEDS, 4096).unwrap();
+    let stats = run_objects_v1_differential(TEST_SEEDS, 4096).unwrap_or_else(|d| {
+        panic!(
+            "{d:?}\nminimal replay: {:?}",
+            minimal_objects_v1_divergence(d.seed, 4096)
+        )
+    });
     assert_eq!(stats.seeds, TEST_SEEDS);
     assert_eq!(stats.total_steps, TEST_SEEDS * 64);
     assert!(stats.commits > 0 && stats.aborts > 0);
     assert!(stats.home_first_revoked > 0 && stats.receiver_first_stale > 0);
+}
+
+/// `fos-93u`: the shrinker keeps only what the failure needs, so removing any
+/// one remaining element makes it pass; a passing input yields nothing, and
+/// clean `objects-v1` seeds have no divergence to shrink.
+#[test]
+fn fos_93u_minimizer_returns_a_one_minimal_failing_input() {
+    // Fails when a 3 is followed later by a 7: the 1-minimal input is [3, 7].
+    let fails = |ops: &[u8]| {
+        ops.iter()
+            .position(|&x| x == 3)
+            .is_some_and(|i| ops[i + 1..].contains(&7))
+    };
+    assert_eq!(minimize(&[1, 3, 5, 3, 9, 7, 2, 7], fails), Some(vec![3, 7]));
+    assert_eq!(minimize(&[7, 3, 1], fails), None);
+    for seed in 0..4 {
+        assert!(minimal_objects_v1_divergence(seed, 4096).is_none());
+    }
+}
+
+/// `fos-8s40`: the close path agrees with `fos-reference` at both granules, and the
+/// replies are the ones the spec requires: cleanup read, write and revoke succeed in
+/// Draining, admission stays fenced, the live ticket holds cleanup until the abort
+/// during drain settles it once, and the guest alone then holds finalization.
+#[test]
+fn fos_8s40_close_with_held_guest_agrees_with_reference_at_both_granules() {
+    let small = run_close_with_held_guest_differential(4096).unwrap();
+    assert_eq!(
+        small,
+        run_close_with_held_guest_differential(16384).unwrap()
+    );
+    let reply = |prefix: &str| -> Vec<&str> {
+        small
+            .iter()
+            .filter(|line| line.starts_with(prefix))
+            .map(|line| line.split(" -> ").nth(1).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        reply("Read("),
+        [
+            "Ok(Value(41))",
+            "Ok(Value(42))",
+            "Err(Revoked)",
+            "Err(Stale)"
+        ]
+    );
+    assert_eq!(reply("Write("), ["Ok(Done)"]);
+    assert_eq!(reply("Revoke("), ["Ok(Done)"]);
+    assert_eq!(reply("Carve("), ["Err(Closing)", "Err(Closing)"]);
+    assert_eq!(reply("Commit("), ["Err(Closing)"]);
+    assert_eq!(reply("Finalize("), ["Err(Busy)", "Err(Busy)", "Ok(Done)"]);
+    assert_eq!(reply("FinishCleanup("), ["Err(Busy)", "Ok(Done)"]);
+    assert_eq!(reply("LeaveGuest("), ["Ok(Done)"]);
+    assert_eq!(reply("Abort("), ["Ok(Done)", "Err(Settled)"]);
+    assert_eq!(reply("Close("), ["Ok(Done)"]);
 }

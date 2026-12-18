@@ -586,6 +586,56 @@ pub struct CampaignStats {
     pub receiver_first_stale: u64,
 }
 
+/// Shrinks a failing input to a 1-minimal subsequence (`fos-93u`): `fails`
+/// holds for the result, and removing any single remaining element makes it
+/// pass. Returns `None` when the whole input does not fail.
+pub fn minimize<T: Clone>(input: &[T], fails: impl Fn(&[T]) -> bool) -> Option<Vec<T>> {
+    if !fails(input) {
+        return None;
+    }
+    let mut current = input.to_vec();
+    let mut index = 0;
+    while index < current.len() {
+        let mut candidate = current.clone();
+        candidate.remove(index);
+        if fails(&candidate) {
+            current = candidate;
+        } else {
+            index += 1;
+        }
+    }
+    Some(current)
+}
+
+/// Replays `ops` from a fresh `objects-v1` pair and returns the first divergence.
+pub fn replay_objects_v1(seed: u64, ops: &[RefOp], page_size: u32) -> Result<(), Box<Divergence>> {
+    let mut pair = DifferentialPair::new_cost(32, page_size).map_err(|detail| {
+        Box::new(Divergence {
+            seed,
+            step: 0,
+            op: RefOp::AdvanceTo(0),
+            detail,
+        })
+    })?;
+    for (idx, &op) in ops.iter().enumerate() {
+        // A refusal both sides agree on is a legal step, not a divergence.
+        let _reply = pair.step_checked(seed, idx + 1, op, false)?;
+    }
+    Ok(())
+}
+
+/// The minimal differing input for a diverging `objects-v1` seed, replayed:
+/// the shrunk operations and the divergence they reproduce (`fos-93u`).
+pub fn minimal_objects_v1_divergence(
+    seed: u64,
+    page_size: u32,
+) -> Option<(Vec<RefOp>, Box<Divergence>)> {
+    let ops = objects_v1_schedule(seed);
+    let minimal = minimize(&ops, |ops| replay_objects_v1(seed, ops, page_size).is_err())?;
+    let divergence = replay_objects_v1(seed, &minimal, page_size).err()?;
+    Some((minimal, divergence))
+}
+
 /// Run the exact `objects-v1` schedule across `seed_count` seeds (16,384 => 1,048,576 steps!)
 /// comparing real `fos-nucleus-object` + `fos-nucleus-region` vs `fos-reference::Model`
 /// and running `fos-lab::oracle::check` on EVERY step.
@@ -1124,6 +1174,89 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
 
 /// Differential verification of funded-close, guest scopes, metered grace, deadlines,
 /// service turns, memory guarantees, and leak detection (`ObligationLeaked`) against `fos-reference`.
+/// `fos-8s40`: cooperative close with a live ticket and a held guest, compared with
+/// `fos-reference` and checked by the LAB.04 oracle at every step. Cleanup read, write
+/// and revoke work in Draining while admission (carve, reserve, commit) stays fenced.
+/// The live ticket holds cleanup until it is aborted during drain, which settles it
+/// once; the guest then holds finalization alone until it leaves. Protected funds pay
+/// the cleanup. Returns the replies in order.
+pub fn run_close_with_held_guest_differential(page_size: u32) -> Result<Vec<String>, String> {
+    let root = RefBudget {
+        cost: 20,
+        cpu: 12,
+        traffic: RefTraffic {
+            io_bytes: 100,
+            io_ops: 10,
+            network_bytes: 0,
+            audit_bytes: 0,
+        },
+        memory_guarantee: 8,
+        memory_limit: 8,
+        priority_ceiling: 4,
+        deadline: 100,
+    };
+    let grant = RefBudget {
+        cost: 8,
+        cpu: 8,
+        traffic: RefTraffic {
+            io_bytes: 10,
+            io_ops: 1,
+            network_bytes: 0,
+            audit_bytes: 0,
+        },
+        memory_guarantee: 2,
+        memory_limit: 8,
+        priority_ceiling: 4,
+        deadline: 100,
+    };
+    let h = RefHandle {
+        slot: 0,
+        generation: 1,
+    };
+    let c = 1;
+    let ops = [
+        RefOp::CarveWithGrace(ROOT, grant, 2),
+        RefOp::Create(c, 41),
+        RefOp::Reserve(c, 1),
+        RefOp::EnterGuest {
+            home: ROOT,
+            region: c,
+        },
+        RefOp::Cancel(c),
+        RefOp::Drain(c),
+        RefOp::DrainUntil(c, 50),
+        RefOp::Carve(c, 1),
+        RefOp::Read(h),
+        RefOp::Write(h, 42),
+        RefOp::Read(h),
+        RefOp::Reserve(c, 1),
+        RefOp::Commit(0),
+        RefOp::SpendCleanup(c, 1),
+        RefOp::Finalize(c),
+        RefOp::FinishCleanup(c),
+        RefOp::Revoke(h),
+        RefOp::Read(h),
+        RefOp::Abort(0),
+        RefOp::FinishCleanup(c),
+        RefOp::Finalize(c),
+        RefOp::LeaveGuest(RefGuestId(0)),
+        RefOp::Finalize(c),
+        RefOp::Abort(0),
+        RefOp::Close(c),
+        RefOp::Read(h),
+        RefOp::Carve(c, 1),
+    ];
+    let mut pair = DifferentialPair::with_budget(root, true, page_size)?;
+    let mut replies = Vec::new();
+    for (idx, op) in ops.into_iter().enumerate() {
+        let reply = pair
+            .step_checked(8_840, idx + 1, op, false)
+            .map_err(|d| format!("{d:?}"))?;
+        replies.push(format!("{op:?} -> {reply:?}"));
+    }
+    Ok(replies)
+}
+
 pub fn run_funded_guests_grace_differential() -> Result<(), String> {
     let root_b = RefBudget {
         cost: 24,
