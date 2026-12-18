@@ -7,8 +7,8 @@
 schema = 1
 
 # ============================================================================
-# fos-boot / bin / fos-boot (crates/frame/fos-boot/src/main.rs) — 29 sites
-# Source inventory: 27 on x86_64-unknown-uefi, 27 on aarch64-unknown-uefi (union: 29)
+# fos-boot / bin / fos-boot (crates/frame/fos-boot/src/main.rs) — 30 sites
+# Source inventory: 28 on x86_64-unknown-uefi, 27 on aarch64-unknown-uefi (union: 30)
 # ============================================================================
 
 [[sites]]
@@ -194,8 +194,8 @@ fallback = "Refuse any residual byte or overlap with the bootstrap free pool"
 no_claim = "Loader input scratch only. No journal key, TPM custody, cache or register erasure claim"
 
 # ============================================================================
-# fos-frame-x86_64 / lib / fos_frame_x86_64 (crates/frame/fos-frame-x86_64/src/hw.rs) — 53 sites
-# Source inventory: 53 on x86_64-unknown-uefi, 0 on aarch64-unknown-uefi (union: 53)
+# fos-frame-x86_64 / lib / fos_frame_x86_64 (crates/frame/fos-frame-x86_64/src/hw.rs) — 55 sites
+# Source inventory: 55 on x86_64-unknown-uefi, 0 on aarch64-unknown-uefi (union: 55)
 # ============================================================================
 
 [[sites]]
@@ -297,7 +297,7 @@ target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
 line = 817
 invariant = "FOS-INV-01"
-safety_invariant = "Privileged ring-0 port byte write (out dx, al) targeting only COM1 serial I/O ports during early bring-up"
+safety_invariant = "Privileged ring-0 port byte write (out dx, al) targeting only COM1 serial I/O ports and legacy 8259A PIC IMR ports (0x21, 0xA1) during early bring-up"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check"
 fallback = "none (x86_64 port I/O instruction)"
 no_claim = "Does not verify external UART hardware availability; QEMU execution is separate from C1 proof"
@@ -349,7 +349,7 @@ target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
 line = 878
 invariant = "FOS-INV-01"
-safety_invariant = "Privileged ring-0 wrmsr writes only verified IA32_EFER.NXE, IA32_APIC_BASE x2APIC enable, and x2APIC timer/EOI MSRs"
+safety_invariant = "Privileged ring-0 wrmsr writes only verified IA32_EFER.NXE, IA32_APIC_BASE x2APIC enable, and x2APIC TPR/SVR/timer/EOI MSRs"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check"
 fallback = "none (x86_64 architectural MSR write)"
 no_claim = "Does not verify APIC delivery timing beyond architectural register contracts; QEMU execution is separate from C1 proof"
@@ -1710,3 +1710,42 @@ safety_invariant = "A shared read of the BSP-owned early tables that ends before
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly;FRM.03:proc"
 fallback = "Refuse the entry when any leaf differs (reason=loaded_root)"
 no_claim = "No claim about mappings outside the loaded image"
+
+[[sites]]
+id = "SITE-BOOT-030"
+package = "fos-boot"
+target_kind = "bin"
+target_name = "fos-boot"
+path = "crates/frame/fos-boot/src/main.rs"
+line = 2315
+invariant = "FOS-INV-01"
+safety_invariant = "LocateProtocol returned EFI_SUCCESS with a non-null EFI_GRAPHICS_OUTPUT_PROTOCOL pointer before ExitBootServices; mode and mode.info are checked non-null with size_of_info >= size_of::<EfiGopModeInfo>() before reading scalar geometry fields, and no firmware pointer escapes"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;FRM.02:gop"
+fallback = "Returns None on headless guests, PixelBltOnly, or invalid geometry so boot proceeds on COM1 alone"
+no_claim = "Does not call GOP Blt or SetMode and does not verify firmware driver correctness; QEMU execution is separate from C1 proof"
+
+[[sites]]
+id = "SITE-X86-054"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw.rs"
+line = 2634
+invariant = "FOS-INV-01"
+safety_invariant = "FB_BUSY atomic compare-exchange guarantees sole exclusive BSP access to FB_CONSOLE and prevents aliased mutable borrows if a trap logs re-entrantly mid-draw"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap;FRM.02:gop"
+fallback = "Returns None if already borrowed so COM1 still emits the line without aliasing"
+no_claim = "Single-core BSP bring-up only; no SMP console serialization"
+
+[[sites]]
+id = "SITE-X86-055"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw.rs"
+line = 2664
+invariant = "FOS-INV-01"
+safety_invariant = "MmioSink is constructed only from a ValidatedFb identity-mapped writable and non-executable (under UEFI before CR3 load, and verified by EarlyPageTables::maps_framebuffer plus BootFrames::excludes_boot_span before CR3 switch); every write_span checks 4-byte alignment and byte_offset + count * 4 <= size before volatile u64/u32 stores"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap;FRM.02:gop"
+fallback = "prepare_fb_for_cr3 clears FB_CONSOLE to None before CR3 switch if mapping or RAM-exclusion fails, leaving COM1 untouched"
+no_claim = "Write-only linear 32bpp GOP aperture; does not configure display modes, PAT/MTRR, or GPU drivers"
