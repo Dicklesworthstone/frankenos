@@ -327,7 +327,8 @@ def run_e2e() -> int:
     tree = scenario_tree("scripts/test_gov07_e2e.py", "scripts/gen_linux_abi.py", "AGENTS.md",
                          "registries/linux_abi.toml", "registries/linux_abi_observations.json",
                          "scripts/probe_linux_abi.py", "registries/linux_abi_layouts.json",
-                         "scripts/probe_linux_layouts.py", "registries/linux_abi_constants.json",
+                         "scripts/probe_linux_layouts.py", "scripts/probe_linux_stat_raw.c",
+                         "registries/linux_abi_constants.json",
                          "scripts/probe_linux_constants.py", "rust-toolchain.toml")
     run_id = str(uuid.uuid4())
     canary = uuid.uuid4().hex

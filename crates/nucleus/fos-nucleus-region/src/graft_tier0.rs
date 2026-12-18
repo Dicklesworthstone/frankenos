@@ -37,7 +37,9 @@ pub use linux_abi::common::errno::{
 /// TTY ioctl requests.
 pub use linux_abi::common::ioctl::{TCGETS as IOCTL_TCGETS, TIOCGWINSZ as IOCTL_TIOCGWINSZ};
 /// `openat(2)` flags.
-pub use linux_abi::common::open::{O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
+pub use linux_abi::common::open::{
+    O_ACCMODE, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+};
 /// poll and epoll readiness bits.
 pub use linux_abi::common::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 /// `lseek(2)` whence values.
@@ -356,8 +358,26 @@ impl GraftTier0Runtime {
             Some(Tier0Call::Getppid) => Ok(p.ppid as i64),
             Some(Tier0Call::Getuid | Tier0Call::Geteuid) => Ok(i64::from(p.uid)),
             Some(Tier0Call::Getgid | Tier0Call::Getegid) => Ok(i64::from(p.gid)),
-            // Process exit is never a raw trap here; it stays a recorded gap.
-            Some(Tier0Call::Exit | Tier0Call::ExitGroup) | None => {
+            Some(
+                Tier0Call::Uname
+                | Tier0Call::Getcwd
+                | Tier0Call::MemfdCreate
+                | Tier0Call::Write
+                | Tier0Call::Pwrite64
+                | Tier0Call::Pread64
+                | Tier0Call::Lseek
+                | Tier0Call::Read
+                | Tier0Call::Ftruncate
+                | Tier0Call::Fsync
+                | Tier0Call::Fdatasync
+                | Tier0Call::Openat
+                | Tier0Call::Close
+                | Tier0Call::Pipe2
+                | Tier0Call::Writev
+                | Tier0Call::Readv,
+            ) => Ok(0),
+            // Process exit and non-Tier-0 calls stay recorded gaps here.
+            _ => {
                 self.gap_records
                     .try_push(
                         UnsupportedCallGapRecord {
@@ -371,7 +391,6 @@ impl GraftTier0Runtime {
                     .map_err(|_| GraftError::OutOfMemory)?;
                 Ok(-ENOSYS)
             }
-            Some(_) => Ok(0),
         }
     }
 
@@ -1997,9 +2016,48 @@ impl<'a> ZoneProcIo<'a> {
                 .map_err(GraftExecFault::Graft),
 
             Tier0Call::Uname => {
-                // POSIX `struct utsname`: 5 x 65-byte NUL-padded fields (325 bytes; Linux adds 65-byte domainname = 390).
+                // Probed `struct utsname` layout from generated `linux_abi` tables (`fos-zfp6a`).
+                const UTSNAME_CAP: usize = if linux_abi::x86_64::layout::utsname::STRIDE
+                    >= linux_abi::aarch64::layout::utsname::STRIDE
+                {
+                    linux_abi::x86_64::layout::utsname::STRIDE
+                } else {
+                    linux_abi::aarch64::layout::utsname::STRIDE
+                };
                 let uts_ptr = args[0];
-                let mut buf = [0u8; 390];
+                let (stride, offsets) = match self.isa {
+                    TargetIsa::X86_64 => {
+                        use linux_abi::x86_64::layout::utsname as u;
+                        (
+                            u::STRIDE,
+                            [
+                                u::SYSNAME_OFFSET,
+                                u::NODENAME_OFFSET,
+                                u::RELEASE_OFFSET,
+                                u::VERSION_OFFSET,
+                                u::MACHINE_OFFSET,
+                                u::DOMAINNAME_OFFSET,
+                            ],
+                        )
+                    }
+                    TargetIsa::Aarch64 => {
+                        use linux_abi::aarch64::layout::utsname as u;
+                        (
+                            u::STRIDE,
+                            [
+                                u::SYSNAME_OFFSET,
+                                u::NODENAME_OFFSET,
+                                u::RELEASE_OFFSET,
+                                u::VERSION_OFFSET,
+                                u::MACHINE_OFFSET,
+                                u::DOMAINNAME_OFFSET,
+                            ],
+                        )
+                    }
+                };
+                let field_width = offsets[1] - offsets[0];
+                let max_payload = field_width - 1;
+                let mut buf = [0u8; UTSNAME_CAP];
                 let machine: &[u8] = match self.isa {
                     TargetIsa::X86_64 => b"x86_64",
                     TargetIsa::Aarch64 => b"aarch64",
@@ -2012,12 +2070,11 @@ impl<'a> ZoneProcIo<'a> {
                     machine,
                     b"(none)",
                 ];
-                for (idx, field) in fields.iter().enumerate() {
-                    let start = idx * 65;
-                    let n = field.len().min(64);
+                for (&start, field) in offsets.iter().zip(fields.iter()) {
+                    let n = field.len().min(max_payload);
                     buf[start..start + n].copy_from_slice(&field[..n]);
                 }
-                if mem.write_bytes(uts_ptr, &buf).is_err() {
+                if mem.write_bytes(uts_ptr, &buf[..stride]).is_err() {
                     return Ok(-EFAULT);
                 }
                 Ok(0)
@@ -2049,7 +2106,7 @@ impl<'a> ZoneProcIo<'a> {
                 if rel.is_empty() {
                     return Ok(-EINVAL);
                 }
-                let accmode = flags & 3;
+                let accmode = flags & O_ACCMODE;
                 let want_read = accmode == O_RDONLY || accmode == O_RDWR;
                 let want_write = accmode == O_WRONLY || accmode == O_RDWR;
                 let want_creat = (flags & O_CREAT) != 0;
@@ -2212,13 +2269,24 @@ impl<'a> ZoneProcIo<'a> {
                 if iovcnt > 64 {
                     return Ok(-EINVAL);
                 }
+                let (iov_stride, iov_base_off, iov_len_off) = match self.isa {
+                    TargetIsa::X86_64 => {
+                        use linux_abi::x86_64::layout::iovec as v;
+                        (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
+                    }
+                    TargetIsa::Aarch64 => {
+                        use linux_abi::aarch64::layout::iovec as v;
+                        (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
+                    }
+                };
                 let mut total = 0i64;
                 for i in 0..iovcnt {
-                    let entry_va = iov_ptr.wrapping_add((i * 16) as u64);
-                    let Ok(base) = mem.read_u64_le(entry_va) else {
+                    let entry_va = iov_ptr.wrapping_add((i * iov_stride) as u64);
+                    let Ok(base) = mem.read_u64_le(entry_va.wrapping_add(iov_base_off as u64))
+                    else {
                         return Ok(-EFAULT);
                     };
-                    let Ok(len) = mem.read_u64_le(entry_va.wrapping_add(8)) else {
+                    let Ok(len) = mem.read_u64_le(entry_va.wrapping_add(iov_len_off as u64)) else {
                         return Ok(-EFAULT);
                     };
                     let want = (len as usize).min(VFS_FILE_MAX_BYTES);
@@ -2248,13 +2316,24 @@ impl<'a> ZoneProcIo<'a> {
                 if iovcnt > 64 {
                     return Ok(-EINVAL);
                 }
+                let (iov_stride, iov_base_off, iov_len_off) = match self.isa {
+                    TargetIsa::X86_64 => {
+                        use linux_abi::x86_64::layout::iovec as v;
+                        (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
+                    }
+                    TargetIsa::Aarch64 => {
+                        use linux_abi::aarch64::layout::iovec as v;
+                        (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
+                    }
+                };
                 let mut total = 0i64;
                 for i in 0..iovcnt {
-                    let entry_va = iov_ptr.wrapping_add((i * 16) as u64);
-                    let Ok(base) = mem.read_u64_le(entry_va) else {
+                    let entry_va = iov_ptr.wrapping_add((i * iov_stride) as u64);
+                    let Ok(base) = mem.read_u64_le(entry_va.wrapping_add(iov_base_off as u64))
+                    else {
                         return Ok(-EFAULT);
                     };
-                    let Ok(len) = mem.read_u64_le(entry_va.wrapping_add(8)) else {
+                    let Ok(len) = mem.read_u64_le(entry_va.wrapping_add(iov_len_off as u64)) else {
                         return Ok(-EFAULT);
                     };
                     let want = (len as usize).min(VFS_FILE_MAX_BYTES);
@@ -2434,10 +2513,30 @@ impl<'a> ZoneProcIo<'a> {
                     let _ = graft.sys_close(self.pid, gw);
                     return Ok(-ENOMEM);
                 }
-                let mut pair_bytes = [0u8; 8];
-                pair_bytes[0..4].copy_from_slice(&r_fd.to_le_bytes());
-                pair_bytes[4..8].copy_from_slice(&w_fd.to_le_bytes());
-                if mem.write_bytes(fds_ptr, &pair_bytes).is_err() {
+                const PIPE_PAIR_CAP: usize = if linux_abi::x86_64::layout::pipefd_pair::STRIDE
+                    >= linux_abi::aarch64::layout::pipefd_pair::STRIDE
+                {
+                    linux_abi::x86_64::layout::pipefd_pair::STRIDE
+                } else {
+                    linux_abi::aarch64::layout::pipefd_pair::STRIDE
+                };
+                let (pair_stride, read_fd_off, write_fd_off) = match self.isa {
+                    TargetIsa::X86_64 => {
+                        use linux_abi::x86_64::layout::pipefd_pair as p;
+                        (p::STRIDE, p::READ_FD_OFFSET, p::WRITE_FD_OFFSET)
+                    }
+                    TargetIsa::Aarch64 => {
+                        use linux_abi::aarch64::layout::pipefd_pair as p;
+                        (p::STRIDE, p::READ_FD_OFFSET, p::WRITE_FD_OFFSET)
+                    }
+                };
+                let fd_width = write_fd_off - read_fd_off;
+                let mut pair_bytes = [0u8; PIPE_PAIR_CAP];
+                pair_bytes[read_fd_off..read_fd_off + fd_width]
+                    .copy_from_slice(&r_fd.to_le_bytes());
+                pair_bytes[write_fd_off..write_fd_off + fd_width]
+                    .copy_from_slice(&w_fd.to_le_bytes());
+                if mem.write_bytes(fds_ptr, &pair_bytes[..pair_stride]).is_err() {
                     let _ = self.fds.pop();
                     let _ = self.fds.pop();
                     let _ = graft.sys_close(self.pid, gr);
@@ -2472,6 +2571,10 @@ impl<'a> ZoneProcIo<'a> {
                 }
                 Ok(i64::from(fd))
             }
+
+            _ => graft
+                .dispatch_raw_trap(self.pid, nr, budget)
+                .map_err(GraftExecFault::Graft),
         }
     }
 }
@@ -3897,5 +4000,229 @@ impl GraftZoneExec {
             .verify_invariants()
             .map_err(GraftExecFault::Zone)?;
         Ok(self.zones)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn syscall_nr(isa: TargetIsa, target: Tier0Call) -> u64 {
+        for nr in 0..512u64 {
+            if decode_probed_syscall(isa, nr) == Some(target) {
+                return nr;
+            }
+        }
+        panic!("missing syscall number for {isa:?} {target:?}");
+    }
+
+    #[test]
+    fn fos_zfp6a_generated_layouts_and_accmode_dispatch_both_isas() {
+        let mut budget = AllocBudget::unlimited();
+        let rw = PagePerm {
+            read: true,
+            write: true,
+            exec: false,
+        };
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut exec = GraftZoneExec::try_new_confined_zone(
+                Rights::READ,
+                50,
+                10_000,
+                &mut budget,
+            )
+            .expect("zone");
+            exec.seed_file("hello.txt", b"hi", 0o644, &mut budget)
+                .expect("seed");
+            let pid = exec
+                .graft
+                .spawn_process(0, isa, ProcessPersona::PureLinux, 0x40_1000, &mut budget)
+                .expect("pid");
+            let mut io = ZoneProcIo::try_new(
+                pid,
+                isa,
+                exec.zone_id.0 as u64,
+                exec.zone_root_rights,
+                exec.zone_root_dir_handle,
+                exec.zone_root_key,
+                exec.next_inode_id,
+                &[],
+                &mut budget,
+            )
+            .expect("io");
+            let mut mem = UserAddressSpace::new();
+            let page_va = 0x2000_0000u64;
+            mem.map_page(page_va, rw, &mut budget).expect("map");
+
+            // 1. Uname: verify exact generated utsname offsets and NUL-padded field width.
+            let uts_va = page_va;
+            let rc = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Uname),
+                    [uts_va, 0, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("uname");
+            assert_eq!(rc, 0);
+            let (uts_stride, sys_off, node_off, mach_off, dom_off) = match isa {
+                TargetIsa::X86_64 => {
+                    use linux_abi::x86_64::layout::utsname as u;
+                    (
+                        u::STRIDE,
+                        u::SYSNAME_OFFSET,
+                        u::NODENAME_OFFSET,
+                        u::MACHINE_OFFSET,
+                        u::DOMAINNAME_OFFSET,
+                    )
+                }
+                TargetIsa::Aarch64 => {
+                    use linux_abi::aarch64::layout::utsname as u;
+                    (
+                        u::STRIDE,
+                        u::SYSNAME_OFFSET,
+                        u::NODENAME_OFFSET,
+                        u::MACHINE_OFFSET,
+                        u::DOMAINNAME_OFFSET,
+                    )
+                }
+            };
+            let mut uts_out = [0xAAu8; linux_abi::x86_64::layout::utsname::STRIDE];
+            mem.read_bytes(uts_va, &mut uts_out[..uts_stride])
+                .expect("read uts");
+            assert!(uts_out[sys_off..].starts_with(b"Linux\0"));
+            assert!(uts_out[node_off..].starts_with(b"frankenos-zone\0"));
+            let want_mach: &[u8] = match isa {
+                TargetIsa::X86_64 => b"x86_64\0",
+                TargetIsa::Aarch64 => b"aarch64\0",
+            };
+            assert!(uts_out[mach_off..].starts_with(want_mach));
+            assert!(uts_out[dom_off..].starts_with(b"(none)\0"));
+
+            // 2. Openat: verify O_ACCMODE masking separates read-only (allowed) from write (EACCES).
+            let path_va = page_va + 0x400;
+            mem.write_bytes(path_va, b"/hello.txt\0").expect("path");
+            let fd_ro = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Openat),
+                    [0, path_va, O_RDONLY | O_CLOEXEC, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("openat ro");
+            assert!(fd_ro >= 3);
+            let denied = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Openat),
+                    [0, path_va, O_WRONLY | O_CREAT | O_CLOEXEC, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("openat wr");
+            assert_eq!(denied, -EACCES);
+
+            // 3. Pipe2 + Writev + Readv: verify generated pipefd_pair and iovec layouts.
+            let pipe_va = page_va + 0x500;
+            let prc = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Pipe2),
+                    [pipe_va, O_CLOEXEC, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("pipe2");
+            assert_eq!(prc, 0);
+            let (read_fd_off, write_fd_off) = match isa {
+                TargetIsa::X86_64 => {
+                    use linux_abi::x86_64::layout::pipefd_pair as p;
+                    (p::READ_FD_OFFSET, p::WRITE_FD_OFFSET)
+                }
+                TargetIsa::Aarch64 => {
+                    use linux_abi::aarch64::layout::pipefd_pair as p;
+                    (p::READ_FD_OFFSET, p::WRITE_FD_OFFSET)
+                }
+            };
+            let r_fd = mem
+                .read_u32_le(pipe_va + read_fd_off as u64)
+                .expect("r_fd") as i32;
+            let w_fd = mem
+                .read_u32_le(pipe_va + write_fd_off as u64)
+                .expect("w_fd") as i32;
+            assert_ne!(r_fd, w_fd);
+
+            let (iov_stride, iov_base_off, iov_len_off) = match isa {
+                TargetIsa::X86_64 => {
+                    use linux_abi::x86_64::layout::iovec as v;
+                    (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
+                }
+                TargetIsa::Aarch64 => {
+                    use linux_abi::aarch64::layout::iovec as v;
+                    (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
+                }
+            };
+            let s1_va = page_va + 0x600;
+            let s2_va = page_va + 0x610;
+            let d1_va = page_va + 0x620;
+            let d2_va = page_va + 0x630;
+            let iov_w_va = page_va + 0x700;
+            let iov_r_va = page_va + 0x740;
+            mem.write_bytes(s1_va, b"FOS").expect("s1");
+            mem.write_bytes(s2_va, b"ZFP6A!").expect("s2");
+            for (idx, (base_va, len)) in [(s1_va, 3u64), (s2_va, 6u64)].into_iter().enumerate() {
+                let slot = iov_w_va + (idx * iov_stride) as u64;
+                mem.write_u64_le(slot + iov_base_off as u64, base_va)
+                    .expect("w base");
+                mem.write_u64_le(slot + iov_len_off as u64, len)
+                    .expect("w len");
+            }
+            let wn = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Writev),
+                    [w_fd as u64, iov_w_va, 2, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("writev");
+            assert_eq!(wn, 9);
+
+            for (idx, (base_va, len)) in [(d1_va, 3u64), (d2_va, 6u64)].into_iter().enumerate() {
+                let slot = iov_r_va + (idx * iov_stride) as u64;
+                mem.write_u64_le(slot + iov_base_off as u64, base_va)
+                    .expect("r base");
+                mem.write_u64_le(slot + iov_len_off as u64, len)
+                    .expect("r len");
+            }
+            let rn = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Readv),
+                    [r_fd as u64, iov_r_va, 2, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("readv");
+            assert_eq!(rn, 9);
+            let mut got1 = [0u8; 3];
+            let mut got2 = [0u8; 6];
+            mem.read_bytes(d1_va, &mut got1).expect("got1");
+            mem.read_bytes(d2_va, &mut got2).expect("got2");
+            assert_eq!(&got1, b"FOS");
+            assert_eq!(&got2, b"ZFP6A!");
+
+            io.close_all(&mut exec.vfs, &mut exec.graft);
+            let _ = exec.graft.sys_exit(pid, 0);
+            let _ = exec.close(&mut budget).expect("close");
+        }
     }
 }

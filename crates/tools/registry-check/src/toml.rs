@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 pub enum Value {
     Str(String),
     Int(u64),
+    SignedInt(i64),
     Bool(bool),
     Array(Vec<String>),
 }
@@ -35,6 +36,14 @@ impl Table {
     pub fn get_int(&self, key: &str) -> Option<u64> {
         match self.fields.get(key) {
             Some((_, Value::Int(n))) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        match self.fields.get(key) {
+            Some((_, Value::Int(n))) => i64::try_from(*n).ok(),
+            Some((_, Value::SignedInt(n))) => Some(*n),
             _ => None,
         }
     }
@@ -206,6 +215,17 @@ fn parse_value(raw: &str, line: usize) -> Result<Value, ParseError> {
     }
     if trimmed == "false" {
         return Ok(Value::Bool(false));
+    }
+    if let Some(rest) = trimmed.strip_prefix('-')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && !rest.starts_with('0')
+    {
+        let n = trimmed.parse::<i64>().map_err(|_| ParseError {
+            line,
+            kind: ParseErrorKind::InvalidValue,
+        })?;
+        return Ok(Value::SignedInt(n));
     }
     if trimmed.bytes().all(|b| b.is_ascii_digit()) && (trimmed == "0" || !trimmed.starts_with('0'))
     {

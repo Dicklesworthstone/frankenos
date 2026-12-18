@@ -26,14 +26,90 @@ LAYOUTS = ROOT / "registries/linux_abi_layouts.json"
 CONSTANTS = ROOT / "registries/linux_abi_constants.json"
 TIER0 = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0.rs"
 CONSUMER = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs"
-# The observed groups, read from the probe rather than the generator, and their Graft types.
-CONSTANT_FLAGS = {"errno": tuple(n for n, _ in constant_probe.ERRNO), "open": constant_probe.OPEN,
-                  "seek": constant_probe.SEEK, "poll": constant_probe.POLL, "ioctl": constant_probe.IOCTL}
-CONSTANT_TYPES = {"errno": "i64", "open": "u64", "seek": "u64", "poll": "u32", "ioctl": "u64"}
-ABI_NAME = re.compile(r"^(?:E[A-Z0-9]+|O_\w+|SEEK_\w+|POLL\w+|IOCTL_\w+|SYS_\w+|AT_\w+|TC\w+|TIOC\w+)$")
+BOOT_SRC = ROOT / "crates/frame/fos-boot/src"
+BOOT_NUCLEUS = BOOT_SRC / "nucleus.rs"
+# The observed groups, read from the probe rather than the generator, and their Graft/fos-boot types.
+def constant_flags(isa):
+    return {
+        "errno": tuple(n for n, _ in constant_probe.ERRNO),
+        "open": constant_probe.OPEN,
+        "dirfd": constant_probe.DIRFD,
+        "at": constant_probe.AT,
+        "seek": constant_probe.SEEK,
+        "poll": constant_probe.POLL,
+        "ioctl": constant_probe.IOCTL,
+        "af": constant_probe.AF,
+        "sock": constant_probe.SOCK,
+        "epoll": constant_probe.EPOLL,
+        "eventfd": constant_probe.EVENTFD,
+        "clock": constant_probe.CLOCK,
+        "prctl": constant_probe.PRCTL,
+        "seccomp": constant_probe.SECCOMP,
+        "seccomp_flag": constant_probe.SECCOMP_FLAG,
+        "audit": constant_probe.AUDIT,
+        "landlock_flag": constant_probe.LANDLOCK_FLAG,
+        "landlock_rule": constant_probe.LANDLOCK_RULE,
+        "dirent": constant_probe.DIRENT,
+        "fcntl": constant_probe.FCNTL,
+        "arch_prctl": constant_probe.expected_arch_prctl(isa),
+        "prot": constant_probe.PROT,
+        "map": constant_probe.MAP,
+    }
+
+
+CONSTANT_TYPES = {
+    "errno": "i64",
+    "dirfd": "i32",
+    "open": "u64",
+    "at": "u64",
+    "seek": "u64",
+    "poll": "u32",
+    "ioctl": "u64",
+    "af": "u16",
+    "sock": "u64",
+    "epoll": "u64",
+    "eventfd": "u64",
+    "clock": "u64",
+    "prctl": "u64",
+    "seccomp": "u64",
+    "seccomp_flag": "u64",
+    "audit": "u32",
+    "landlock_flag": "u64",
+    "landlock_rule": "u64",
+    "dirent": "u8",
+    "fcntl": "u64",
+    "arch_prctl": "u64",
+    "prot": "u64",
+    "map": "u64",
+}
+ABI_NAME = re.compile(
+    r"^(?:LINUX_\w+|E(?:PERM|NOENT|SRCH|INTR|IO|NXIO|2BIG|NOEXEC|BADF|CHILD|AGAIN|NOMEM|ACCES|FAULT|"
+    r"BUSY|EXIST|XDEV|NODEV|NOTDIR|ISDIR|INVAL|NFILE|MFILE|NOTTY|FBIG|NOSPC|SPIPE|ROFS|MLINK|PIPE|"
+    r"DOM|RANGE|DEADLK|NAMETOOLONG|NOLCK|NOSYS|NOTEMPTY|LOOP|WOULDBLOCK|NOTSOCK|DESTADDRREQ|"
+    r"MSGSIZE|PROTOTYPE|NOPROTOOPT|PROTONOSUPPORT|SOCKTNOSUPPORT|OPNOTSUPP|AFNOSUPPORT|ADDRINUSE|"
+    r"ADDRNOTAVAIL|NETDOWN|NETUNREACH|CONNRESET|NOBUFS|ISCONN|NOTCONN|TIMEDOUT|CONNREFUSED|"
+    r"HOSTUNREACH|ALREADY|INPROGRESS)|O_\w+|SEEK_\w+|POLL\w+|IOCTL_\w+|SYS_\w+|AT_\w+|"
+    r"TC(?:GET|SET)\w+|TIOC\w+|AF_(?:UNIX|LOCAL|INET\w*)|SOCK_\w+|EPOLL_\w+|EFD_\w+|"
+    r"CLOCK_\w+|PR_(?:GET|SET)_\w+|SECCOMP_(?:MODE|SET|FILTER)\w*|AUDIT_ARCH\w*|"
+    r"LANDLOCK_\w+|DT_(?:UNKNOWN|FIFO|CHR|DIR|BLK|REG|LNK|SOCK|WHT)|"
+    r"F_(?:DUPFD\w*|GETFD|SETFD|GETFL|SETFL)|ARCH_(?:SET|GET)_\w+|PROT_\w+|"
+    r"MAP_(?:SHARED\w*|PRIVATE|FIXED\w*|ANONYMOUS|ANON|NORESERVE|POPULATE|STACK|LOCKED|"
+    r"GROWSDOWN|DENYWRITE|EXECUTABLE|FILE|HUGETLB|SYNC))$"
+)
 # Independent expectations from open(2), NOTES, File access mode.
 ACCESS = ("O_RDONLY", "O_WRONLY", "O_RDWR")
+ACCESS_PUBLISHED = ("O_RDONLY", "O_WRONLY", "O_RDWR", "O_ACCMODE")
 SOURCE = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
+ABSENT_SYSCALL_SOURCE = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+ABSENT_ARCH_PRCTL_SOURCE = "https://man7.org/linux/man-pages/man2/arch_prctl.2.html#CONFORMING_TO"
+LAYOUT_SPECS = {
+    "stat": layout_probe.FIELDS,
+    "epoll_event": layout_probe.EPOLL_FIELDS,
+    "utsname": layout_probe.UTSNAME_FIELDS,
+    "iovec": layout_probe.IOVEC_FIELDS,
+    "pipefd_pair": layout_probe.PIPEFD_PAIR_FIELDS,
+}
+DIVERGENT_LAYOUTS = ("stat", "epoll_event")
 
 
 def check_registry(rows):
@@ -41,19 +117,23 @@ def check_registry(rows):
             or type(rows["schema"]) is not int or rows["schema"] != 1 or rows["reference"] != "graft-v1"):
         raise ValueError("unsupported ABI registry")
     numbered = [r for r in rows["syscalls"] if r.get("x86_64_source") == "probe:graft-v1-x86_64"]
+    allowed_syscall_keys = {
+        frozenset({"name", "status", "x86_64_nr", "x86_64_source", "aarch64_nr", "aarch64_source"}),
+        frozenset({"name", "status", "x86_64_nr", "x86_64_source", "aarch64_source"}),
+    }
     if (len(numbered) != 22 or {r["name"] for r in numbered} != set(probe.CALLS)
-            or any(r["status"] != "absent" or set(r) != {
-                "name", "status", "x86_64_nr", "x86_64_source", "aarch64_nr", "aarch64_source",
-            } for r in rows["syscalls"])):
+            or any(r["status"] != "absent" or frozenset(r) not in allowed_syscall_keys
+                   for r in rows["syscalls"])):
         raise ValueError("wrong syscall inventory")
     observed = json.loads(CONSTANTS.read_text())
     check_constant_rows([r for r in rows["syscalls"] if r not in numbered], observed, "syscalls",
-                        {"syscalls": constant_probe.SYSCALLS})
-    flags = [r for r in rows["flags"] if r.get("group") == "open" and r.get("name") in ACCESS]
-    check_constant_rows([r for r in rows["flags"] if r not in flags], observed, "flags", CONSTANT_FLAGS)
-    if not isinstance(flags, list) or len(flags) != len(ACCESS):
+                        {"syscalls": constant_probe.expected_syscalls("x86_64")})
+    flags = [r for r in rows["flags"] if r.get("group") == "open" and r.get("name") in ACCESS_PUBLISHED]
+    check_constant_rows([r for r in rows["flags"] if r not in flags], observed, "flags",
+                        constant_flags("x86_64"))
+    if not isinstance(flags, list) or len(flags) != len(ACCESS_PUBLISHED):
         raise ValueError("wrong access mode inventory")
-    for value, name in enumerate(ACCESS):
+    for value, name in enumerate(ACCESS_PUBLISHED):
         expected = {"group": "open", "name": name}
         for isa in ARCHES:
             expected.update({f"{isa}_value": value, f"{isa}_source": SOURCE})
@@ -90,8 +170,16 @@ def check_constant_rows(rows, observed, section, groups):
     for group, name in wanted:
         expected = {"name": name, **({"status": "absent"} if section == "syscalls" else {"group": group})}
         for isa in ARCHES:
-            expected.update({f"{isa}_{key}": observed[isa][group][name],
-                             f"{isa}_source": f"probe:constants-v1-{isa}"})
+            isa_group = observed[isa][group]
+            if name in isa_group:
+                expected.update({f"{isa}_{key}": isa_group[name],
+                                 f"{isa}_source": f"probe:constants-v1-{isa}"})
+            elif isa == "aarch64" and section == "syscalls" and name in constant_probe.SYSCALLS_X86_ONLY:
+                expected[f"{isa}_source"] = ABSENT_SYSCALL_SOURCE
+            elif isa == "aarch64" and section == "flags" and group == "arch_prctl":
+                expected[f"{isa}_source"] = ABSENT_ARCH_PRCTL_SOURCE
+            else:
+                raise ValueError(f"wrong constant {group}.{name}")
         if sum(row == expected for row in rows) != 1:
             raise ValueError(f"wrong constant {group}.{name}")
 
@@ -101,62 +189,155 @@ def camel(name):
 
 
 def check_consumer(module, rows):
-    """Parse the consumed module independently: every row decodes on its ISA and every flag is typed."""
+    """Parse the consumed module independently: every row decodes on its ISA and every flag/layout is typed."""
     variants = re.findall(r"^    (\w+),$", module.split("pub enum Syscall {", 1)[-1].split("}", 1)[0], re.M)
     if sorted(variants) != sorted(camel(r["name"]) for r in rows["syscalls"]):
         raise ValueError("wrong call set")
+    common = module.split("\npub mod common {\n", 1)[-1]
+    consts = re.findall(r"^        pub const (\w+): (\w+) = (-?\d+);$", common, re.M)
+    expected_common = []
+    expected_per_isa = {isa: [] for isa in ARCHES}
+    for row in rows["flags"]:
+        present = {isa: row[f"{isa}_value"] for isa in ARCHES if f"{isa}_value" in row}
+        kind = CONSTANT_TYPES.get(row["group"], "u64")
+        if len(present) == len(ARCHES) and len(set(present.values())) == 1:
+            expected_common.append((row["name"], kind, str(next(iter(present.values())))))
+        else:
+            for isa, val in present.items():
+                expected_per_isa[isa].append((row["name"], kind, str(val)))
+    if sorted(consts) != sorted(expected_common):
+        raise ValueError("common flags differ from the registry")
     for isa in ARCHES:
         block = module.split(f"\npub mod {isa} {{\n", 1)[-1].split("\n}\n", 1)[0]
         arms = re.findall(r"^            (\d+) => Some\(Syscall::(\w+)\),$", block, re.M)
-        expected = sorted((str(r[f"{isa}_nr"]), camel(r["name"])) for r in rows["syscalls"])
+        expected = sorted(
+            (str(r[f"{isa}_nr"]), camel(r["name"]))
+            for r in rows["syscalls"]
+            if f"{isa}_nr" in r
+        )
         if sorted(arms) != expected or block.count("_ => None,") != 1:
             raise ValueError(f"{isa} lookup does not cover its rows")
-    common = module.split("\npub mod common {\n", 1)[-1]
-    consts = re.findall(r"^        pub const (\w+): (\w+) = (\d+);$", common, re.M)
-    expected = []
-    for row in rows["flags"]:
-        values = {row[f"{isa}_value"] for isa in ARCHES}
-        if len(values) == 1:
-            expected.append((row["name"], CONSTANT_TYPES.get(row["group"], "u64"), str(values.pop())))
-    if sorted(consts) != sorted(expected):
-        raise ValueError("common flags differ from the registry")
+        isa_consts = re.findall(r"^        pub const (\w+): (\w+) = (-?\d+);$", block, re.M)
+        if sorted(isa_consts) != sorted(expected_per_isa[isa]):
+            raise ValueError(f"{isa} flags differ from the registry")
+        layout_block = block.split("\n    pub mod layout {\n", 1)[-1]
+        for lname in LAYOUT_SPECS:
+            sub = layout_block.split(f"        pub mod {lname} {{\n", 1)[-1].split("\n        }", 1)[0]
+            lconsts = dict(re.findall(r"^            pub const (\w+): usize = (\d+);$", sub, re.M))
+            lrows = [r for r in rows["layouts"] if r["name"] == lname]
+            want = {
+                "STRIDE": str(lrows[0][f"{isa}_stride"]),
+                "ALIGN": str(lrows[0][f"{isa}_align"]),
+                **{f"{r['field'].upper()}_OFFSET": str(r[f"{isa}_offset"]) for r in lrows},
+            }
+            if lconsts != want:
+                raise ValueError(f"{isa} layout {lname} differs from the registry")
 
 
 def consumer_bypasses(text):
-    """Every way Tier 0 could hold an ABI value outside the generated tables."""
+    """Every way Tier 0 could hold an ABI value, mask, or record layout outside the generated tables."""
     found = [f"line {i}: {m[1]}" for i, line in enumerate(text.splitlines(), 1)
              if (m := re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(\w+)\s*:", line)) and ABI_NAME.match(m[1])]
     found += [f"line {i}: numbered dispatch" for i, line in enumerate(text.splitlines(), 1)
               if re.search(r"TargetIsa::(?:X86_64|Aarch64)\s*,\s*\d", line)]
+    inline_layout_patterns = (
+        (r"\bflags\s*&\s*(?:3|0x3|0o3)\b", "inline O_ACCMODE mask"),
+        (r"\[\s*0u8\s*;\s*390\s*\]", "inline utsname buffer size"),
+        (r"\bidx\s*\*\s*65\b", "inline utsname field stride"),
+        (r"\bi\s*\*\s*16\b", "inline iovec stride multiply"),
+        (r"\bentry_va\.wrapping_add\(\s*8\s*\)", "inline iovec iov_len offset"),
+        (r"\bpair_bytes\s*=\s*\[\s*0u8\s*;\s*8\s*\]", "inline pipefd_pair buffer size"),
+        (r"\bpair_bytes\[\s*(?:0\.\.4|4\.\.8)\s*\]", "inline pipefd_pair slice"),
+    )
+    for i, line in enumerate(text.splitlines(), 1):
+        code = line.split("//", 1)[0]
+        for pattern, label in inline_layout_patterns:
+            if re.search(pattern, code):
+                found.append(f"line {i}: {label}")
     for needle in ("pub mod linux_abi;", "linux_abi::x86_64::lookup(nr)", "linux_abi::aarch64::lookup(nr)",
-                   "pub use linux_abi::Syscall as Tier0Call;"):
+                   "pub use linux_abi::Syscall as Tier0Call;",
+                   "O_ACCMODE",
+                   "linux_abi::x86_64::layout::utsname", "linux_abi::aarch64::layout::utsname",
+                   "linux_abi::x86_64::layout::iovec", "linux_abi::aarch64::layout::iovec",
+                   "linux_abi::x86_64::layout::pipefd_pair", "linux_abi::aarch64::layout::pipefd_pair"):
         if needle not in text:
             found.append(f"missing {needle}")
     return found
 
 
+def boot_file_bypasses(label, text):
+    """Scan one fos-boot source file for handwritten Linux ABI constants or numbered syscall tables."""
+    found = [
+        f"{label}:{i}: {m[1]}"
+        for i, line in enumerate(text.splitlines(), 1)
+        if (m := re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(\w+)\s*:", line)) and ABI_NAME.match(m[1])
+    ]
+    found += [
+        f"{label}:{i}: numbered dispatch"
+        for i, line in enumerate(text.splitlines(), 1)
+        if re.search(r"TargetIsa::(?:X86_64|Aarch64)\s*,\s*\d", line)
+    ]
+    found += [
+        f"{label}:{i}: handwritten LinuxSyscall enum"
+        for i, line in enumerate(text.splitlines(), 1)
+        if re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+LinuxSyscall\b", line)
+    ]
+    return found
+
+
+def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
+    """Every way fos-boot could hold a Linux ABI constant, layout, or dispatch outside linux_abi."""
+    found = []
+    for path in sorted(src_dir.rglob("*.rs")):
+        text = nucleus_override if (nucleus_override is not None and path == BOOT_NUCLEUS) else path.read_text()
+        found.extend(boot_file_bypasses(path.relative_to(src_dir).as_posix(), text))
+    nucleus_text = nucleus_override if nucleus_override is not None else BOOT_NUCLEUS.read_text()
+    for needle in (
+        "fos_nucleus_region::graft_tier0::linux_abi",
+        "linux_abi::x86_64::lookup(nr)",
+        "linux_abi::aarch64::lookup(nr)",
+        "linux_abi::x86_64::open::O_DIRECTORY",
+        "linux_abi::aarch64::open::O_DIRECTORY",
+        "linux_abi::x86_64::layout::epoll_event::STRIDE",
+        "linux_abi::aarch64::layout::epoll_event::STRIDE",
+        "linux_abi::x86_64::layout::stat",
+        "linux_abi::aarch64::layout::stat",
+        "linux_abi::x86_64::audit::AUDIT_ARCH",
+        "linux_abi::aarch64::audit::AUDIT_ARCH",
+    ):
+        if needle not in nucleus_text:
+            found.append(f"missing {needle}")
+    return found
+
+
 def check_layout_rows(rows, observed):
-    """One row per observed stat field, each ISA bound to its own sentinel observation."""
-    if not isinstance(rows, list) or len(rows) != len(layout_probe.FIELDS):
+    """One row per observed stat and epoll_event field, each ISA bound to its own sentinel observation."""
+    total_fields = sum(len(fields) for fields in LAYOUT_SPECS.values())
+    if not isinstance(rows, list) or len(rows) != total_fields:
         raise ValueError("wrong layout inventory")
-    for name in layout_probe.FIELDS:
-        expected = {"name": "stat", "field": name}
-        for isa in ARCHES:
-            record = observed[isa]["layouts"]["stat"]
-            expected.update({f"{isa}_offset": record["fields"][name]["offset"], f"{isa}_stride": record["stride"],
-                             f"{isa}_align": record["align"], f"{isa}_source": f"probe:sentinel-v1-{isa}"})
-        if sum(row == expected for row in rows) != 1:
-            raise ValueError(f"wrong layout stat.{name}")
+    for lname, fields in LAYOUT_SPECS.items():
+        for name in fields:
+            expected = {"name": lname, "field": name}
+            for isa in ARCHES:
+                record = observed[isa]["layouts"][lname]
+                expected.update({f"{isa}_offset": record["fields"][name]["offset"], f"{isa}_stride": record["stride"],
+                                 f"{isa}_align": record["align"], f"{isa}_source": f"probe:sentinel-v1-{isa}"})
+            if sum(row == expected for row in rows) != 1:
+                raise ValueError(f"wrong layout {lname}.{name}")
 
 
-def generated_layouts(module, isa, layout):
-    """Read the emitted offset constants back and compare them with one observation."""
-    constants = dict(re.findall(r"^pub const LAYOUT_STAT_(\w+)_OFFSET: usize = (\d+);$", module, re.M))
-    strides = set(re.findall(r"^pub const LAYOUT_STAT_\w+_STRIDE: usize = (\d+);$", module, re.M))
-    expected = {name.upper(): str(field["offset"]) for name, field in layout["fields"].items()}
-    if constants != expected or strides != {str(layout["stride"])}:
-        raise ValueError(f"{isa}: wrong generated layout")
-    return len(constants)
+def generated_layouts(module, isa, layouts):
+    """Read the emitted offset constants back and compare them with one observation (all layouts)."""
+    total = 0
+    for lname, layout in layouts.items():
+        prefix = lname.upper()
+        constants = dict(re.findall(rf"^pub const LAYOUT_{prefix}_(\w+)_OFFSET: usize = (\d+);$", module, re.M))
+        strides = set(re.findall(rf"^pub const LAYOUT_{prefix}_\w+_STRIDE: usize = (\d+);$", module, re.M))
+        expected = {name.upper(): str(field["offset"]) for name, field in layout["fields"].items()}
+        if constants != expected or strides != {str(layout["stride"])}:
+            raise ValueError(f"{isa}: wrong generated layout")
+        total += len(constants)
+    return total
 
 
 def generated_modes(module, isa, digest):
@@ -164,13 +345,13 @@ def generated_modes(module, isa, digest):
         if module.splitlines().count(f'pub const {key}: &str = "{value}";') != 1:
             raise ValueError(f"{isa}: wrong {key}")
     constants = [(k, v) for k, v in re.findall(r"^pub const FLAG_(\w+): u64 = (\d+);$", module, re.M)
-                 if k.removeprefix("OPEN_") in ACCESS]
-    if sorted(constants) != sorted((f"OPEN_{name}", str(i)) for i, name in enumerate(ACCESS)):
+                 if k.removeprefix("OPEN_") in ACCESS_PUBLISHED]
+    if sorted(constants) != sorted((f"OPEN_{name}", str(i)) for i, name in enumerate(ACCESS_PUBLISHED)):
         raise ValueError(f"{isa}: wrong generated constants")
     entries = [line.strip() for line in module.splitlines() if line.strip().startswith("FlagEntry {")
                and f'source: "{SOURCE}"' in line]
     expected = [f'FlagEntry {{ group: "open", name: "{name}", value: {i}, source: "{SOURCE}" }},'
-                for i, name in enumerate(ACCESS)]
+                for i, name in enumerate(ACCESS_PUBLISHED)]
     if sorted(entries) != sorted(expected):
         raise ValueError(f"{isa}: wrong generated flag entries")
     return {key.removeprefix("OPEN_"): int(value) for key, value in constants}
@@ -179,11 +360,13 @@ def generated_modes(module, isa, digest):
 def check_dispatch(module, isa, reference):
     """Walk the emitted number -> index -> entry chain, independently of extraction."""
     constants = re.findall(r"^pub const SYS_(\w+): u64 = (\d+);$", module, re.M)
-    entries = re.findall(
-        r'^    SyscallEntry \{ name: "(\w+)", tier: None, status: "absent", number: Some\((\d+)\), '
+    all_entries = re.findall(
+        r'^    SyscallEntry \{ name: "(\w+)", tier: None, status: "absent", number: (Some\(\d+\)|None), '
         r'handler: "", probe: None, source: "([^"]+)" \},$', module, re.M)
     arms = re.findall(r"^        SYS_(\w+) => SYSCALLS.get\((\d+)\),$", module, re.M)
-    if (not len(constants) == len(arms) == len(entries) == len(reference) == 24
+    expected_total = 22 + len(constant_probe.expected_syscalls("x86_64"))
+    if (not len(constants) == len(arms) == len(reference)
+            or len(all_entries) != expected_total
             or len(dict(arms)) != len(arms) or len(dict(constants)) != len(constants)
             or module.count("_ => None,") != 1):
         raise ValueError("incomplete generated dispatch")
@@ -191,70 +374,134 @@ def check_dispatch(module, isa, reference):
     values = dict(constants)
     for name, (number, source) in reference.items():
         symbol = name.upper()
-        index = int(lookup.get(symbol, len(entries)))
-        if (values.get(symbol) != str(number) or index >= len(entries)
-                or entries[index] != (name, str(number), source)):
+        index = int(lookup.get(symbol, len(all_entries)))
+        if (values.get(symbol) != str(number) or index >= len(all_entries)
+                or all_entries[index] != (name, f"Some({number})", source)):
             raise ValueError(f"wrong dispatch for {isa} {name}")
+    absent_entries = [name for name, nr, _ in all_entries if nr == "None"]
+    expected_absent = list(constant_probe.SYSCALLS_X86_ONLY) if isa == "aarch64" else []
+    if sorted(absent_entries) != sorted(expected_absent):
+        raise ValueError(f"wrong absent syscalls for {isa}")
 
 
 def dispatch_reference(isa, numbers):
-    """The 22 traced numbers plus the retained exit numbers, each with the source that proves it."""
-    exits = json.loads(CONSTANTS.read_text())[isa]["syscalls"]
+    """The 22 traced numbers plus the retained constants-probe syscall numbers for this ISA."""
+    extra = json.loads(CONSTANTS.read_text())[isa]["syscalls"]
     return {**{n: (v, f"probe:graft-v1-{isa}") for n, v in numbers.items()},
-            **{n: (v, f"probe:constants-v1-{isa}") for n, v in exits.items()}}
+            **{n: (v, f"probe:constants-v1-{isa}") for n, v in extra.items()}}
 
 
 def probe_dispatch():
+    expected_count = 0
     try:
         observation = probe.observe()
         isa = observation["isa"]
         rows, digest = gen.load_toml_strict(REGISTRY)
         check_registry(rows)
         module = gen.render_rust_module(gen.validate_and_extract(rows, isa), digest)
-        check_dispatch(module, isa, dispatch_reference(isa, probe.numbers(observation["events"])))
+        ref = dispatch_reference(isa, probe.numbers(observation["events"]))
+        expected_count = len(ref)
+        check_dispatch(module, isa, ref)
     except (OSError, subprocess.TimeoutExpired):
-        print(json.dumps(dict(status="unavailable", expected=24, verified=0)))
+        print(json.dumps(dict(status="unavailable", expected=expected_count, verified=0)))
         return 2
     except (ValueError, gen.ValidationError, KeyError, TypeError):
-        print(json.dumps(dict(status="failed", expected=24, verified=0)))
+        print(json.dumps(dict(status="failed", expected=expected_count, verified=0)))
         return 1
-    print(json.dumps(dict(observation, status="passed", expected=24, verified=24,
+    print(json.dumps(dict(observation, status="passed", expected=expected_count, verified=expected_count,
                           registry_sha256=digest, module_sha256=hashlib.sha256(module.encode()).hexdigest())))
     return 0
 
 
+PROBE_C = ROOT / "scripts/probe_linux_stat_raw.c"
+ALLOWED_PROBE_C_INCLUDES = frozenset({"<stddef.h>", "<stdint.h>", "<stdlib.h>", "<string.h>"})
+
+
+def compiled_probe_violations(source_text):
+    """Audit the compiled stat probe for clean-room compliance: no composite types, ISO C11 headers only."""
+    # Strip C block and line comments before scanning code tokens.
+    stripped = re.sub(r"/\*.*?\*/", " ", source_text, flags=re.S)
+    stripped = re.sub(r"//[^\n]*", " ", stripped)
+    found = []
+    if re.search(r"\b(?:struct|union)\b", stripped):
+        found.append("composite_type_forbidden")
+    includes = re.findall(r"^\s*#\s*include\s*(\S+)", stripped, re.M)
+    if not includes:
+        found.append("missing_includes")
+    for inc in includes:
+        if inc not in ALLOWED_PROBE_C_INCLUDES:
+            found.append(f"forbidden_include:{inc}")
+    for forbidden in ("sys/stat", "sys/syscall", "fcntl.h", "unistd.h", "linux/", "asm/"):
+        if forbidden in stripped:
+            found.append(f"forbidden_ref:{forbidden}")
+    return found
+
+
 def probe_layouts():
-    """Observe struct stat afresh on this Linux ISA and compare it with the generated table."""
+    """Observe struct stat and struct epoll_event afresh on this Linux ISA and compare with generated."""
+    total_fields = sum(len(fields) for fields in LAYOUT_SPECS.values())
     try:
         observation = layout_probe.observe()
         isa = observation["isa"]
         rows, digest = gen.load_toml_strict(REGISTRY)
         check_registry(rows)
         module = gen.render_rust_module(gen.validate_and_extract(rows, isa), digest)
-        verified = generated_layouts(module, isa, observation["layouts"]["stat"])
+        verified = generated_layouts(module, isa, observation["layouts"])
         retained = json.loads(LAYOUTS.read_text())[isa]
-        first = next((key for key in sorted(retained) if retained[key] != observation[key]), None)
+        first = None
+        for key in ("source", "isa", "embedding", "observer_sha256", "probe_c_sha256",
+                    "alignments", "sentinels", "variants", "layouts"):
+            if retained[key] != observation[key]:
+                first = key
+                break
+        if first is None:
+            libc = observation["libc"]
+            cc = retained["cross_checks"].get(libc)
+            if cc is None:
+                first = f"cross_checks.{libc}"
+            elif cc["call"] != observation["call"]:
+                first = f"cross_checks.{libc}.call"
+            elif cc["events"] != observation["events"]:
+                first = f"cross_checks.{libc}.events"
+            else:
+                for cname in layout_probe.REQUIRED_COMPILERS:
+                    exp_c = cc["compilers"][cname]
+                    obs_c = observation["compilers"][cname]
+                    if obs_c["byte_identical"] is not True:
+                        first = f"cross_checks.{libc}.compilers.{cname}.byte_identical"
+                        break
+                    if exp_c["events"] != obs_c["events"]:
+                        first = f"cross_checks.{libc}.compilers.{cname}.events"
+                        break
+                    if exp_c["stat"] != obs_c["stat"]:
+                        first = f"cross_checks.{libc}.compilers.{cname}.stat"
+                        break
     except (OSError, subprocess.TimeoutExpired):
-        print(json.dumps(dict(status="unavailable", expected=len(layout_probe.FIELDS), verified=0)))
+        print(json.dumps(dict(status="unavailable", expected=total_fields, verified=0)))
         return 2
     except (ValueError, gen.ValidationError, KeyError, TypeError) as error:
-        print(json.dumps(dict(status="failed", expected=len(layout_probe.FIELDS), verified=0,
+        print(json.dumps(dict(status="failed", expected=total_fields, verified=0,
                               reason=str(error).split(" ")[-1])))
         return 1
     print(json.dumps(dict(isa=isa, source=observation["source"], registry_sha256=digest,
                           observer_sha256=observation["observer_sha256"],
+                          probe_c_sha256=observation["probe_c_sha256"],
+                          libc=observation["libc"], libc_version=observation["libc_version"],
+                          call=observation["call"],
+                          compilers={k: v["version"] for k, v in observation["compilers"].items()},
                           status="passed" if first is None else "failed", first_difference=first,
-                          expected=len(layout_probe.FIELDS), verified=verified,
+                          expected=total_fields, verified=verified,
                           module_sha256=hashlib.sha256(module.encode()).hexdigest())))
     return 0 if first is None else 1
 
 
 def probe_constants():
     """Observe every consumed constant afresh on this Linux ISA; compare with retained and generated."""
-    total = sum(len(v) for v in CONSTANT_FLAGS.values()) + len(constant_probe.SYSCALLS)
+    total = 0
     try:
         observation = constant_probe.observe()
         isa = observation["isa"]
+        total = sum(len(v) for v in constant_flags(isa).values()) + len(constant_probe.expected_syscalls(isa))
         rows, digest = gen.load_toml_strict(REGISTRY)
         check_registry(rows)
         extracted = {target: gen.validate_and_extract(rows, target) for target in ARCHES}
@@ -362,45 +609,71 @@ class GraftSpec(unittest.TestCase):
 
     def test_layout_rows_trace_to_their_own_isa_observation(self):
         observed = json.loads(LAYOUTS.read_text())
+        total_layouts = sum(len(fields) for fields in LAYOUT_SPECS.values())
         for isa, other in (("x86_64", "aarch64"), ("aarch64", "x86_64")):
-            self.assertEqual(len(gen.validate_and_extract(self.rows, isa)["layouts"]), 9)
+            self.assertEqual(len(gen.validate_and_extract(self.rows, isa)["layouts"]), total_layouts)
             for index, row in enumerate(self.rows["layouts"]):
+                lname = row["name"]
                 field = row["field"]
-                mine = observed[isa]["layouts"]["stat"]["fields"][field]["offset"]
-                theirs = observed[other]["layouts"]["stat"]["fields"][field]["offset"]
-                # An untraceable offset: the other ISA's where they diverge, else the next slot.
-                for key, value, reason in ((f"{isa}_offset", theirs if theirs != mine else mine + 8,
-                                            "UntraceableLayout"),
+                mine = observed[isa]["layouts"][lname]["fields"][field]["offset"]
+                theirs = observed[other]["layouts"][lname]["fields"][field]["offset"]
+                stride = observed[isa]["layouts"][lname]["stride"]
+                alt = theirs if theirs != mine else (mine + 4 if mine + 4 < stride else 0)
+                if alt == mine:
+                    alt = 1
+                # An untraceable offset: the other ISA's where they diverge, else another in-bounds slot.
+                for key, value, reason in ((f"{isa}_offset", alt, "UntraceableLayout"),
                                            (f"{isa}_source", f"probe:sentinel-v2-{isa}", "UntraceableLayout"),
                                            (f"{isa}_source", f"probe:sentinel-v1-{other}", "UnsupportedAbiSource"),
                                            (f"{isa}_source", "man:stat(3type)", "UnsupportedAbiSource")):
                     rows = copy.deepcopy(self.rows)
                     rows["layouts"][index][key] = value
-                    with self.assertRaisesRegex(gen.ValidationError, f"layouts.stat.{field} .*{reason}"):
+                    with self.assertRaisesRegex(gen.ValidationError, f"layouts.{lname}.{field} .*{reason}"):
                         gen.validate_and_extract(rows, isa)
-                    with self.assertRaisesRegex(ValueError, f"wrong layout stat.{field}"):
+                    with self.assertRaisesRegex(ValueError, f"wrong layout {lname}.{field}"):
                         check_registry(rows)
-                    self.assertEqual(len(gen.validate_and_extract(rows, other)["layouts"]), 9)
+                    self.assertEqual(len(gen.validate_and_extract(rows, other)["layouts"]), total_layouts)
                 rows = copy.deepcopy(self.rows)
                 del rows["layouts"][index]
-                with self.assertRaisesRegex(gen.ValidationError, f"layouts.stat.{field} .*MissingLayoutField"):
+                with self.assertRaisesRegex(gen.ValidationError, f"layouts.{lname}.{field} .*MissingLayoutField"):
                     gen.validate_and_extract(rows, isa)
                 with self.assertRaisesRegex(ValueError, "wrong layout inventory"):
                     check_registry(rows)
+            # fos-zfp6a seeded control: changed iovec stride (16 -> 24) on all iovec rows fails admission.
+            bad_iov = copy.deepcopy(self.rows)
+            for row in bad_iov["layouts"]:
+                if row["name"] == "iovec":
+                    row[f"{isa}_stride"] = 24
+            with self.assertRaisesRegex(gen.ValidationError, "layouts.iovec.iov_base .*UntraceableLayout"):
+                gen.validate_and_extract(bad_iov, isa)
+            with self.assertRaisesRegex(ValueError, "wrong layout iovec.iov_base"):
+                check_registry(bad_iov)
+            # fos-zfp6a seeded control: changed utsname field width (65 -> 64, stride 384) fails admission.
+            bad_uts = copy.deepcopy(self.rows)
+            for idx_u, row in enumerate(r for r in bad_uts["layouts"] if r["name"] == "utsname"):
+                row[f"{isa}_offset"] = idx_u * 64
+                row[f"{isa}_stride"] = 384
+            with self.assertRaisesRegex(gen.ValidationError, "layouts.utsname.sysname .*UntraceableLayout"):
+                gen.validate_and_extract(bad_uts, isa)
+            with self.assertRaisesRegex(ValueError, "wrong layout utsname.sysname"):
+                check_registry(bad_uts)
 
     def test_layouts_diverge_and_generated_offsets_match_each_observation(self):
         observed = json.loads(LAYOUTS.read_text())
-        strides = {isa: observed[isa]["layouts"]["stat"]["stride"] for isa in ARCHES}
-        self.assertNotEqual(strides["x86_64"], strides["aarch64"])
+        total_layouts = sum(len(fields) for fields in LAYOUT_SPECS.values())
+        for lname in DIVERGENT_LAYOUTS:
+            strides = {isa: observed[isa]["layouts"][lname]["stride"] for isa in ARCHES}
+            self.assertNotEqual(strides["x86_64"], strides["aarch64"], lname)
         for isa, other in (("x86_64", "aarch64"), ("aarch64", "x86_64")):
             module = gen.render_rust_module(gen.validate_and_extract(self.rows, isa), self.digest)
-            self.assertEqual(generated_layouts(module, isa, observed[isa]["layouts"]["stat"]), 9)
+            self.assertEqual(generated_layouts(module, isa, observed[isa]["layouts"]), total_layouts)
             with self.assertRaisesRegex(ValueError, f"{isa}: wrong generated layout"):
-                generated_layouts(module, isa, observed[other]["layouts"]["stat"])
+                generated_layouts(module, isa, observed[other]["layouts"])
 
     def test_layout_observation_rechecks_its_own_derivation(self):
         import tempfile
         original = json.loads(LAYOUTS.read_text())
+        total_layouts = sum(len(fields) for fields in LAYOUT_SPECS.values())
 
         def corrupt(edit):
             data = copy.deepcopy(original)
@@ -414,11 +687,34 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: fields(d)["st_uid"].update(offset=fields(d)["st_uid"]["offset"] + 1)),
             corrupt(lambda d: d["aarch64"]["layouts"]["stat"].update(align=4)),
             corrupt(lambda d: d["aarch64"]["layouts"]["stat"].update(stride=124)),
+            corrupt(lambda d: d["aarch64"]["layouts"]["epoll_event"].update(align=4)),
+            corrupt(lambda d: d["aarch64"]["layouts"]["epoll_event"]["fields"]["data"].update(offset=4)),
+            # fos-zfp6a negative controls: changed utsname field width, iovec stride, pipefd_pair offset.
+            corrupt(lambda d: d["aarch64"]["layouts"]["utsname"]["fields"]["nodename"].update(span=64)),
+            corrupt(lambda d: d["aarch64"]["layouts"]["utsname"]["fields"]["nodename"].update(offset=64)),
+            corrupt(lambda d: d["aarch64"]["layouts"]["utsname"].update(stride=384)),
+            corrupt(lambda d: d["aarch64"]["layouts"]["iovec"].update(stride=20)),
+            corrupt(lambda d: d["aarch64"]["layouts"]["iovec"]["fields"]["iov_len"].update(offset=4)),
+            corrupt(lambda d: d["aarch64"]["layouts"]["pipefd_pair"].update(stride=10)),
+            corrupt(lambda d: d["aarch64"]["layouts"]["pipefd_pair"]["fields"]["write_fd"].update(offset=2)),
             corrupt(lambda d: fields(d).pop("st_gid")),
             corrupt(lambda d: d["aarch64"].update(observer_sha256="0" * 64)),
+            corrupt(lambda d: d["aarch64"].update(probe_c_sha256="0" * 64)),
             corrupt(lambda d: d["aarch64"].update(source="probe:sentinel-v1-x86_64")),
             corrupt(lambda d: d["aarch64"].update(alignments=[0])),
-            corrupt(lambda d: d["aarch64"]["events"].pop()),
+            # fos-rmv01 negative controls: single library, single compiler, non-identical bytes,
+            # cross-library or cross-compiler offset/stride divergence, or mismatched trace calls.
+            corrupt(lambda d: d["aarch64"]["cross_checks"].pop("glibc")),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["musl"]["compilers"].pop("clang")),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["glibc"]["compilers"]["gcc"].update(byte_identical=False)),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["glibc"]["compilers"]["gcc"].update(byte_identical=1)),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["glibc"]["compilers"]["clang"]["stat"]["fields"]["st_mode"].update(offset=24)),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["musl"]["compilers"]["gcc"]["stat"].update(stride=136)),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["glibc"]["events"].pop()),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["glibc"]["compilers"]["gcc"]["events"].pop()),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["glibc"]["compilers"]["clang"].update(
+                events=[["fstat", 80]] * layout_probe.COMPILED_EVENTS)),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["musl"].update(call="newfstatat")),
             corrupt(lambda d: d.pop("x86_64")),
             json.dumps(original)[:-1] + ', "aarch64": {}}',
         )
@@ -432,7 +728,7 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "layout_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["layouts"]), 9)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["layouts"]), total_layouts)
             finally:
                 gen.LAYOUT_OBSERVATIONS = saved
 
@@ -468,24 +764,85 @@ class GraftSpec(unittest.TestCase):
             layout_probe.analyze(synthetic_runs(shifted, stride))
 
     def test_layout_trace_names_one_call_and_number(self):
-        events = json.loads(LAYOUTS.read_text())["aarch64"]["events"]
-        number = layout_probe.numbers(events)
-        self.assertEqual(len(events), layout_probe.EVENTS)
-        for bad in (events[:-1], events + events[:1], [["newfstatat", number], *events[1:]],
-                    [*events[:-1], ["fstat", number + 1]], [["fstat", -1]] * len(events)):
-            with self.assertRaises(ValueError):
-                layout_probe.numbers(bad)
+        retained = json.loads(LAYOUTS.read_text())["aarch64"]["cross_checks"]
+        for libc_name, expected_call in (("musl", "fstat"), ("glibc", "newfstatat")):
+            events = retained[libc_name]["events"]
+            call_name, number = layout_probe.call_from_events(events)
+            self.assertEqual(call_name, expected_call)
+            self.assertEqual(layout_probe.numbers(events), number)
+            self.assertEqual(len(events), layout_probe.EVENTS)
+            other_call = "newfstatat" if call_name == "fstat" else "fstat"
+            for bad in (events[:-1], events + events[:1], [[other_call, number], *events[1:]],
+                        [["lstat", number]] * len(events), [["statx", number]] * len(events),
+                        [*events[:-1], [call_name, number + 1]], [[call_name, -1]] * len(events)):
+                with self.assertRaises(ValueError):
+                    layout_probe.numbers(bad)
+            for cname in layout_probe.REQUIRED_COMPILERS:
+                c_events = retained[libc_name]["compilers"][cname]["events"]
+                self.assertEqual(
+                    layout_probe.call_from_events(c_events, expected_count=layout_probe.COMPILED_EVENTS),
+                    (call_name, number),
+                )
+
+    def test_compiled_probe_is_clean_room_and_struct_free(self):
+        """fos-rmv01: compiled probe declares no composite type and includes only ISO C11 headers."""
+        source = PROBE_C.read_text(encoding="utf-8")
+        self.assertEqual(compiled_probe_violations(source), [])
+        for injected, needle in (
+            ("\nstruct stat s;\n", "composite_type_forbidden"),
+            ("\nunion u { int x; };\n", "composite_type_forbidden"),
+            ("\n#include <sys/stat.h>\n", "forbidden_include:<sys/stat.h>"),
+            ("\n#include <sys/syscall.h>\n", "forbidden_include:<sys/syscall.h>"),
+            ("\n#include <linux/stat.h>\n", "forbidden_include:<linux/stat.h>"),
+        ):
+            hits = compiled_probe_violations(source + injected)
+            self.assertTrue(any(needle in h for h in hits), (needle, hits))
+
+    def test_layout_probe_blocks_compiler_buffer_and_cross_libc_divergence(self):
+        """fos-rmv01: any byte difference between compilers or layout shift between libcs fails closed."""
+        observed = json.loads(LAYOUTS.read_text())["x86_64"]
+        stat_layout = observed["layouts"]["stat"]
+        offsets = {name: (field["offset"], layout_probe.natural(field["span"]))
+                   for name, field in stat_layout["fields"].items()}
+        runs = synthetic_runs(offsets, stat_layout["stride"])
+        py_bufs = runs[0][1]
+        comp_bufs = dict(py_bufs)
+        layout_probe.compare_compiler_buffers(py_bufs, comp_bufs, "clang")
+        flipped = bytearray(comp_bufs[0, 0xA5])
+        flipped[12] ^= 0x01
+        comp_bufs[0, 0xA5] = bytes(flipped)
+        with self.assertRaisesRegex(ValueError, "^compiler_record_mismatch_clang$"):
+            layout_probe.compare_compiler_buffers(py_bufs, comp_bufs, "clang")
+
+        def synth_obs(libc_name):
+            cc = observed["cross_checks"][libc_name]
+            return dict(
+                source=observed["source"], isa=observed["isa"], embedding=observed["embedding"],
+                observer_sha256=observed["observer_sha256"], probe_c_sha256=observed["probe_c_sha256"],
+                alignments=observed["alignments"], sentinels=observed["sentinels"], variants=observed["variants"],
+                libc=libc_name, libc_version=cc["libc_version"], call=cc["call"], events=cc["events"],
+                compilers=copy.deepcopy(cc["compilers"]), layouts=copy.deepcopy(observed["layouts"]),
+            )
+
+        musl_obs, glibc_obs = synth_obs("musl"), synth_obs("glibc")
+        self.assertEqual(layout_probe.combine_isa_observations([musl_obs, glibc_obs]), observed)
+        with self.assertRaisesRegex(ValueError, "^missing_required_libc$"):
+            layout_probe.combine_isa_observations([musl_obs])
+        bad_glibc = copy.deepcopy(glibc_obs)
+        bad_glibc["layouts"]["stat"]["fields"]["st_mode"]["offset"] = 16
+        with self.assertRaisesRegex(ValueError, "^cross_libc_mismatch_layouts$"):
+            layout_probe.combine_isa_observations([musl_obs, bad_glibc])
 
     def test_access_mode_sources_and_values_are_per_isa(self):
         check_registry(self.rows)
-        self.assertEqual([r["name"] for r in self.rows["flags"][:3]], list(ACCESS))
-        for index in range(len(ACCESS)):
+        self.assertEqual([r["name"] for r in self.rows["flags"][:len(ACCESS_PUBLISHED)]], list(ACCESS_PUBLISHED))
+        for index in range(len(ACCESS_PUBLISHED)):
             rows = copy.deepcopy(self.rows)
             del rows["flags"][index]
             with self.assertRaisesRegex(ValueError, "inventory"):
                 check_registry(rows)
             for isa in ARCHES:
-                for key, replacement in (("source", "man:unrelated"), ("value", False), ("value", 3)):
+                for key, replacement in (("source", "man:unrelated"), ("value", False), ("value", 4)):
                     rows = copy.deepcopy(self.rows)
                     rows["flags"][index][f"{isa}_{key}"] = replacement
                     with self.assertRaisesRegex(ValueError, "wrong access mode"):
@@ -494,7 +851,7 @@ class GraftSpec(unittest.TestCase):
     def test_generated_modes_on_both_architectures(self):
         for isa in ARCHES:
             module = gen.render_rust_module(gen.validate_and_extract(self.rows, isa), self.digest)
-            self.assertEqual(len(generated_modes(module, isa, self.digest)), 3)
+            self.assertEqual(len(generated_modes(module, isa, self.digest)), len(ACCESS_PUBLISHED))
             for needle in ("pub const FLAG_OPEN_O_RDWR:", 'FlagEntry { group: "open", name: "O_WRONLY"'):
                 omitted = "\n".join(line for line in module.splitlines() if needle not in line)
                 with self.assertRaisesRegex(ValueError, f"{isa}: wrong generated"):
@@ -612,7 +969,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 30)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 91)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 93)
             finally:
                 gen.CONSTANT_OBSERVATIONS = saved
 
@@ -633,6 +991,11 @@ class GraftSpec(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "common flags differ"):
             check_consumer(edited, self.rows)
         # A flag that diverges between ISAs leaves common, so a consumer of common stops compiling.
+        self.assertNotIn("O_DIRECTORY", module.split("pub mod common {", 1)[1])
+        self.assertIn("pub const O_DIRECTORY: u64 = 65536;", module.split("pub mod x86_64 {", 1)[1].split("\n}\n", 1)[0])
+        self.assertIn("pub const O_DIRECTORY: u64 = 16384;", module.split("pub mod aarch64 {", 1)[1].split("\n}\n", 1)[0])
+        self.assertNotIn("ARCH_SET_FS", module.split("pub mod aarch64 {", 1)[1].split("\n}\n", 1)[0])
+        self.assertNotIn("ARCH_SET_FS", module.split("pub mod common {", 1)[1])
         rows = copy.deepcopy(self.rows)
         poll = next(r for r in rows["flags"] if r["name"] == "POLLIN")
         poll["aarch64_value"] = 2
@@ -650,15 +1013,49 @@ class GraftSpec(unittest.TestCase):
         for injected, needle in (("\npub const EPERM: i64 = 1;\n", "EPERM"),
                                  ("\nconst SYS_EXIT_AARCH64: u64 = 93;\n", "SYS_EXIT_AARCH64"),
                                  ("\npub(crate) const POLLRDNORM: u32 = 0x40;\n", "POLLRDNORM"),
-                                 ("\n// (TargetIsa::Aarch64, 94) => exit\n", "numbered dispatch")):
+                                 ("\n// (TargetIsa::Aarch64, 94) => exit\n", "numbered dispatch"),
+                                 # fos-zfp6a seeded controls: inline O_ACCMODE mask, utsname/iovec/pipefd literals.
+                                 ("\nlet accmode = flags & 3;\n", "inline O_ACCMODE mask"),
+                                 ("\nlet mut buf = [0u8; 390];\n", "inline utsname buffer size"),
+                                 ("\nlet start = idx * 65;\n", "inline utsname field stride"),
+                                 ("\nlet entry_va = iov_ptr.wrapping_add((i * 16) as u64);\n", "inline iovec stride multiply"),
+                                 ("\nlet len = mem.read_u64_le(entry_va.wrapping_add(8));\n", "inline iovec iov_len offset"),
+                                 ("\nlet mut pair_bytes = [0u8; 8];\n", "inline pipefd_pair buffer size"),
+                                 ("\npair_bytes[4..8].copy_from_slice(&w_fd.to_le_bytes());\n", "inline pipefd_pair slice")):
             self.assertTrue(any(needle in f for f in consumer_bypasses(text + injected)), needle)
-        bypass = text.replace("linux_abi::aarch64::lookup(nr)", "None")
-        self.assertIn("missing linux_abi::aarch64::lookup(nr)", consumer_bypasses(bypass))
+        for removed in ("linux_abi::aarch64::lookup(nr)", "O_ACCMODE",
+                        "linux_abi::aarch64::layout::utsname", "linux_abi::aarch64::layout::iovec",
+                        "linux_abi::aarch64::layout::pipefd_pair"):
+            bypass = text.replace(removed, "/* removed */")
+            self.assertIn(f"missing {removed}", consumer_bypasses(bypass))
         # A status change is a registry fact the inventory check refuses.
         rows = copy.deepcopy(self.rows)
         next(r for r in rows["syscalls"] if r["name"] == "exit_group").update(status="refused", tier=4)
         with self.assertRaisesRegex(ValueError, "wrong syscall inventory"):
             check_registry(rows)
+
+    def test_fos_boot_consumes_only_generated_tables(self):
+        """fos-58ky4: fos-boot holds zero handwritten Linux ABI constants, layouts, or syscall tables."""
+        self.assertEqual(boot_consumer_bypasses(), [])
+        text = BOOT_NUCLEUS.read_text()
+        for injected, needle in (
+            ("\nconst LINUX_EPERM: i64 = 1;\n", "LINUX_EPERM"),
+            ("\nconst LINUX_O_DIRECTORY: u64 = 0x10000;\n", "LINUX_O_DIRECTORY"),
+            ("\nconst ARCH_SET_FS: u64 = 0x1002;\n", "ARCH_SET_FS"),
+            ("\nconst EBADF: i64 = 9;\n", "EBADF"),
+            ("\nenum LinuxSyscall { Read }\n", "handwritten LinuxSyscall enum"),
+            ("\n// (TargetIsa::X86_64, 257) => openat\n", "numbered dispatch"),
+        ):
+            hits = boot_consumer_bypasses(nucleus_override=text + injected)
+            self.assertTrue(any(needle in h for h in hits), (needle, hits))
+        for removed in (
+            "linux_abi::x86_64::lookup(nr)",
+            "linux_abi::aarch64::lookup(nr)",
+            "linux_abi::aarch64::open::O_DIRECTORY",
+            "linux_abi::aarch64::layout::epoll_event::STRIDE",
+        ):
+            hits = boot_consumer_bypasses(nucleus_override=text.replace(removed, "0"))
+            self.assertIn(f"missing {removed}", hits)
 
     def test_constants_probe_parses_only_a_complete_trace(self):
         lines = [

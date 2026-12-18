@@ -948,14 +948,54 @@ aarch64_source = "probe:other-aarch64"
             format!("{}{to}{}", &text[..at], &text[at + from.len()..])
         };
         let st_mode = "\"st_mode\": {\n            \"offset\": 16,";
+        let aarch64_start = live
+            .linux_layouts
+            .find("\n  \"aarch64\": {")
+            .expect("aarch64 section");
+        let consistent_aarch64_shift = format!(
+            "{}{}",
+            &live.linux_layouts[..aarch64_start],
+            live.linux_layouts[aarch64_start..].replace("\"offset\": 16,", "\"offset\": 24,")
+        );
+        let probe_c_at = live
+            .linux_layouts
+            .rfind("\"probe_c_sha256\": \"")
+            .expect("probe_c_sha256")
+            + 19;
+        let mismatched_probe_c = format!(
+            "{}{}{}",
+            &live.linux_layouts[..probe_c_at],
+            "0".repeat(64),
+            &live.linux_layouts[probe_c_at + 64..]
+        );
         let layout_cases = [
+            // Consistent shift across musl, glibc, gcc, clang, and canonical layout still fails against linux_abi.toml.
             (
-                last(&live.linux_layouts, st_mode, &st_mode.replace("16", "24")),
+                consistent_aarch64_shift,
                 "stat.st_mode:aarch64",
                 UnsupportedAbiSource,
             ),
+            // Disagreement between canonical layout and cross_checks blocks admission.
+            (
+                last(&live.linux_layouts, st_mode, &st_mode.replace("16", "24")),
+                "layout_reference",
+                ParseError,
+            ),
+            // Disagreement between compilers / libraries (one cross_check offset shifted) blocks admission.
+            (
+                live.linux_layouts
+                    .replacen("\"offset\": 16,", "\"offset\": 24,", 1),
+                "layout_reference",
+                ParseError,
+            ),
             (
                 last(&live.linux_layouts, st_mode, &st_mode.replace("16", "17")),
+                "layout_reference",
+                ParseError,
+            ),
+            (
+                live.linux_layouts
+                    .replacen("\"byte_identical\": true", "\"byte_identical\": false", 1),
                 "layout_reference",
                 ParseError,
             ),
@@ -964,6 +1004,41 @@ aarch64_source = "probe:other-aarch64"
                 "layout_reference",
                 ParseError,
             ),
+            (
+                live.linux_layouts.replacen("\"glibc\"", "\"dietlibc\"", 1),
+                "layout_reference",
+                ParseError,
+            ),
+            (
+                live.linux_layouts.replacen("\"clang\"", "\"tcc\"", 1),
+                "layout_reference",
+                ParseError,
+            ),
+            // fos-zfp6a: changed utsname field width and changed iovec stride block admission.
+            (
+                last(&live.linux_layouts, "\"span\": 65", "\"span\": 64"),
+                "layout_reference",
+                ParseError,
+            ),
+            (
+                last(
+                    &live.linux_layouts,
+                    "\"iovec\": {\n        \"stride\": 16,",
+                    "\"iovec\": {\n        \"stride\": 24,",
+                ),
+                "iovec.iov_base:aarch64",
+                UnsupportedAbiSource,
+            ),
+            (
+                last(
+                    &live.linux_layouts,
+                    "\"iovec\": {\n        \"stride\": 16,",
+                    "\"iovec\": {\n        \"stride\": 20,",
+                ),
+                "layout_reference",
+                ParseError,
+            ),
+            (mismatched_probe_c, "layout_reference", ParseError),
             (
                 live.linux_layouts.replacen(
                     "probe:sentinel-v1-aarch64",

@@ -58,37 +58,58 @@ version and its ISA. Check the registry and generated lookup against every
 observed pair, including number zero. The initial rows are all absent in
 Graft. Linux observations grant no implementation, decoder or tier credit.
 
-The first layout is `struct stat` as the `fstat` call writes it. The two ISAs
+The first layout is `struct stat` as the host C library's file-status call writes it
+(`fstat` on musl, `newfstatat` with discovered `AT_EMPTY_PATH` on glibc). The two ISAs
 diverge: the order of mode and link count differs, as does the stride.
-`scripts/probe_linux_layouts.py` runs as root on Linux. The tracer
-names the call and its number from one library `fstat`. A child then sets two
+`scripts/probe_linux_layouts.py` runs as root on Linux. The tracer first
+discovers which call and number the host library uses for `os.fstat` (and, for
+`newfstatat`, its raw flag argument). A parent then sets two
 controlled variants of a private file: size, mode, link count, owner, group,
-access and modification times. It calls that number raw into caller-owned
-buffers prefilled with two sentinel bytes, at four start alignments. Every byte
-up to the stride must be written, nothing before the start may change and
-the record must repeat exactly. A field is admitted only where the library's
-value for it appears in every raw result, at exactly one position aligned to
-its span. A missing, duplicated or misaligned value rejects the whole record.
-The trace must name the same call and number for all 18 events. The probe
-keeps offsets, spans, stride, the derived alignment and the ordered call names
-and numbers. It never keeps inode, device or clock values, paths or descriptors.
-`registries/linux_abi_layouts.json` retains one observation per ISA, bound to
-the probe's digest. Layout rows in a registry that names its `reference` are
-admitted only as their own ISA's retained observation (`probe:sentinel-v1-<isa>`).
-Each observed field needs a row, and the generator recomputes each derivation
-check. An untraceable offset, another probe version, a missing row and a
-substituted ISA are each rejected. Spans are lower bounds, not field widths.
-Inode, device, block and change-time fields stay unobserved until a probe can
-control them. Every observation so far identifies fields through one library
-(musl 1.2.5 under CPython) and involves no compiler. `registry-check` applies
-the same binding to layouts and constants, independently of the generator. It
-rechecks each retained observation's own derivation: one traced call, field
-alignment within the stride, distinct values, and single bits for open and
-poll. An ISA-mismatched value or another probe version is `UnsupportedAbiSource`.
-An observed fact without a row is `MissingAbiSource`. A malformed observation is
-a `ParseError` on `layout_reference` or `constant_reference`. The second-library
-and compiler repeat (`fos-rmv01`) blocks GFT.01. Until then these rows are Hosted
-observations and grant no Graft implementation credit.
+access and modification times. For each variant it runs CPython's `os.fstat`
+plus raw `libc.syscall` into caller-owned buffers prefilled with two sentinel
+bytes at four start alignments, and runs `scripts/probe_linux_stat_raw.c`
+(which declares no composite type and includes only ISO C11 headers) compiled
+independently with both `gcc` and `clang` against the same open descriptor and
+discovered call. Every byte up to the stride must be written, nothing before
+the start may change, every compiler's raw buffers must match Python's raw
+buffers byte for byte and the record must repeat exactly. A field is admitted
+only where the library's value for it appears in every raw result, at exactly
+one position aligned to its span. A missing, duplicated, misaligned or
+cross-compiler/cross-library diverging value rejects the whole record.
+The trace must name the same discovered call and number for all 18 Python
+events and all 16 events per compiled probe. The probe
+keeps offsets, spans, stride, the derived alignment, library and compiler
+identities, probe source digests, `byte_identical` status and the ordered call
+names and numbers. It never keeps raw bytes, inode, device or clock values,
+paths, addresses or descriptors.
+`registries/linux_abi_layouts.json` retains the combined dual-library
+(`musl 1.2.5` on Alpine 3.22 and `glibc 2.36` on Debian 12) and dual-compiler
+(`gcc` and `clang`) observation per ISA, bound to the digests of both
+`scripts/probe_linux_layouts.py` and `scripts/probe_linux_stat_raw.c`. Layout
+rows in a registry that names its `reference` are admitted only as their own
+ISA's retained observation (`probe:sentinel-v1-<isa>`). Each observed field
+needs a row, and the generator recomputes every derivation and cross-library /
+cross-compiler equality check. An untraceable offset, another probe version, a
+missing library or compiler, a non-identical buffer flag, a cross-library or
+cross-compiler mismatch, a missing row and a substituted ISA are each rejected.
+Spans are lower bounds, not field widths. Inode, device, block and change-time
+fields stay unobserved until a probe can control them. `registry-check` applies
+the same binding and multi-library/multi-compiler verification to layouts and
+constants, independently of the generator. It rechecks each retained
+observation's own derivation: one traced call per library across Python and
+both compilers, identical `stat` records across `musl` and `glibc` and across
+`gcc` and `clang`, `byte_identical == true`, field alignment within the stride,
+distinct values, and single bits for open and poll. An ISA-mismatched value or
+another probe version is `UnsupportedAbiSource`. An observed fact without a row
+is `MissingAbiSource`. A malformed or disagreeing observation is a `ParseError`
+on `layout_reference` or `constant_reference`. `scripts/probe_linux_layouts.py` also sentinel-probes `struct epoll_event`
+(packed 12-byte stride on x86_64, 16-byte stride on aarch64), `struct utsname`
+(six 65-byte NUL-padded slots, stride 390, align 1), `struct iovec` (`iov_base`
+and `iov_len`, stride 16, align 8) and the `pipe2` descriptor pair (`read_fd`
+and `write_fd`, stride 8, align 4) across both C libraries and both ISAs, with
+Tier 0 handlers consuming only generated layout and `O_ACCMODE` constants
+(`fos-zfp6a`). These remain Hosted Linux observations and grant no Graft
+implementation credit.
 
 Tier 0 consumes 27 more flag values and two more call numbers. These are 15
 errno values, the create, truncate and close-on-exec open flags, three whence
@@ -123,8 +144,9 @@ the other ISA's value. Tier 0 re-exports the generated names and defines no
 ABI constant or numbered dispatch of its own. The GFT.01 suite regenerates the
 module and requires it byte for byte. It rejects a hand edit, a lookup missing
 one Arm row, a handwritten constant in Tier 0 and a changed call status.
-`fos-boot` keeps its own Linux constants for now (`fos-58ky4`). It must move
-to the same generated module before GFT.01 can close.
+`fos-boot` consumes the same generated `linux_abi` module (`fos-58ky4`,
+enforced by `scripts/test_graft_spec.py`), with zero handwritten Linux ABI
+constants, layouts or numbered dispatch tables.
 
 Capture the raw entry including architecture, instruction pointer, call
 number and six full-width arguments. Run the inherited filter stack first,

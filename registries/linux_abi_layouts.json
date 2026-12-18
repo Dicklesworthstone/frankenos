@@ -3,7 +3,8 @@
     "source": "probe:sentinel-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "f44075060cb78412e46113734d32d594f53c9ea321d67d1f7daaaef0c00d785f",
+    "observer_sha256": "fb0b2f3d9e1253fa45790fce7170267db3138969cd417441f8ccab06cc60f3d2",
+    "probe_c_sha256": "9950bdc49765514ac20201861528bfcd7468ce2d0f1cc31be594ccc6ee7e0e10",
     "alignments": [
       0,
       1,
@@ -15,80 +16,616 @@
       90
     ],
     "variants": 2,
-    "events": [
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ],
-      [
-        "fstat",
-        5
-      ]
-    ],
+    "cross_checks": {
+      "musl": {
+        "libc_version": "1.2.5",
+        "call": "fstat",
+        "events": [
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ],
+          [
+            "fstat",
+            5
+          ]
+        ],
+        "compilers": {
+          "gcc": {
+            "version": "14.2.0",
+            "events": [
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ]
+            ],
+            "byte_identical": true,
+            "stat": {
+              "stride": 144,
+              "align": 8,
+              "fields": {
+                "st_size": {
+                  "offset": 48,
+                  "span": 5
+                },
+                "st_mode": {
+                  "offset": 24,
+                  "span": 2
+                },
+                "st_nlink": {
+                  "offset": 16,
+                  "span": 2
+                },
+                "st_uid": {
+                  "offset": 28,
+                  "span": 4
+                },
+                "st_gid": {
+                  "offset": 32,
+                  "span": 4
+                },
+                "st_atime": {
+                  "offset": 72,
+                  "span": 5
+                },
+                "st_atime_nsec": {
+                  "offset": 80,
+                  "span": 4
+                },
+                "st_mtime": {
+                  "offset": 88,
+                  "span": 5
+                },
+                "st_mtime_nsec": {
+                  "offset": 96,
+                  "span": 4
+                }
+              }
+            }
+          },
+          "clang": {
+            "version": "20.1.8",
+            "events": [
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ],
+              [
+                "fstat",
+                5
+              ]
+            ],
+            "byte_identical": true,
+            "stat": {
+              "stride": 144,
+              "align": 8,
+              "fields": {
+                "st_size": {
+                  "offset": 48,
+                  "span": 5
+                },
+                "st_mode": {
+                  "offset": 24,
+                  "span": 2
+                },
+                "st_nlink": {
+                  "offset": 16,
+                  "span": 2
+                },
+                "st_uid": {
+                  "offset": 28,
+                  "span": 4
+                },
+                "st_gid": {
+                  "offset": 32,
+                  "span": 4
+                },
+                "st_atime": {
+                  "offset": 72,
+                  "span": 5
+                },
+                "st_atime_nsec": {
+                  "offset": 80,
+                  "span": 4
+                },
+                "st_mtime": {
+                  "offset": 88,
+                  "span": 5
+                },
+                "st_mtime_nsec": {
+                  "offset": 96,
+                  "span": 4
+                }
+              }
+            }
+          }
+        }
+      },
+      "glibc": {
+        "libc_version": "2.36",
+        "call": "newfstatat",
+        "events": [
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ],
+          [
+            "newfstatat",
+            262
+          ]
+        ],
+        "compilers": {
+          "gcc": {
+            "version": "12.2.0",
+            "events": [
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ]
+            ],
+            "byte_identical": true,
+            "stat": {
+              "stride": 144,
+              "align": 8,
+              "fields": {
+                "st_size": {
+                  "offset": 48,
+                  "span": 5
+                },
+                "st_mode": {
+                  "offset": 24,
+                  "span": 2
+                },
+                "st_nlink": {
+                  "offset": 16,
+                  "span": 2
+                },
+                "st_uid": {
+                  "offset": 28,
+                  "span": 4
+                },
+                "st_gid": {
+                  "offset": 32,
+                  "span": 4
+                },
+                "st_atime": {
+                  "offset": 72,
+                  "span": 5
+                },
+                "st_atime_nsec": {
+                  "offset": 80,
+                  "span": 4
+                },
+                "st_mtime": {
+                  "offset": 88,
+                  "span": 5
+                },
+                "st_mtime_nsec": {
+                  "offset": 96,
+                  "span": 4
+                }
+              }
+            }
+          },
+          "clang": {
+            "version": "14.0.6",
+            "events": [
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ],
+              [
+                "newfstatat",
+                262
+              ]
+            ],
+            "byte_identical": true,
+            "stat": {
+              "stride": 144,
+              "align": 8,
+              "fields": {
+                "st_size": {
+                  "offset": 48,
+                  "span": 5
+                },
+                "st_mode": {
+                  "offset": 24,
+                  "span": 2
+                },
+                "st_nlink": {
+                  "offset": 16,
+                  "span": 2
+                },
+                "st_uid": {
+                  "offset": 28,
+                  "span": 4
+                },
+                "st_gid": {
+                  "offset": 32,
+                  "span": 4
+                },
+                "st_atime": {
+                  "offset": 72,
+                  "span": 5
+                },
+                "st_atime_nsec": {
+                  "offset": 80,
+                  "span": 4
+                },
+                "st_mtime": {
+                  "offset": 88,
+                  "span": 5
+                },
+                "st_mtime_nsec": {
+                  "offset": 96,
+                  "span": 4
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "layouts": {
       "stat": {
         "stride": 144,
@@ -131,6 +668,78 @@
             "span": 4
           }
         }
+      },
+      "epoll_event": {
+        "stride": 12,
+        "align": 4,
+        "fields": {
+          "events": {
+            "offset": 0,
+            "span": 4
+          },
+          "data": {
+            "offset": 4,
+            "span": 8
+          }
+        }
+      },
+      "utsname": {
+        "stride": 390,
+        "align": 1,
+        "fields": {
+          "sysname": {
+            "offset": 0,
+            "span": 65
+          },
+          "nodename": {
+            "offset": 65,
+            "span": 65
+          },
+          "release": {
+            "offset": 130,
+            "span": 65
+          },
+          "version": {
+            "offset": 195,
+            "span": 65
+          },
+          "machine": {
+            "offset": 260,
+            "span": 65
+          },
+          "domainname": {
+            "offset": 325,
+            "span": 65
+          }
+        }
+      },
+      "iovec": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "iov_base": {
+            "offset": 0,
+            "span": 8
+          },
+          "iov_len": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "pipefd_pair": {
+        "stride": 8,
+        "align": 4,
+        "fields": {
+          "read_fd": {
+            "offset": 0,
+            "span": 4
+          },
+          "write_fd": {
+            "offset": 4,
+            "span": 4
+          }
+        }
       }
     }
   },
@@ -138,7 +747,8 @@
     "source": "probe:sentinel-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "f44075060cb78412e46113734d32d594f53c9ea321d67d1f7daaaef0c00d785f",
+    "observer_sha256": "fb0b2f3d9e1253fa45790fce7170267db3138969cd417441f8ccab06cc60f3d2",
+    "probe_c_sha256": "9950bdc49765514ac20201861528bfcd7468ce2d0f1cc31be594ccc6ee7e0e10",
     "alignments": [
       0,
       1,
@@ -150,80 +760,616 @@
       90
     ],
     "variants": 2,
-    "events": [
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ],
-      [
-        "fstat",
-        80
-      ]
-    ],
+    "cross_checks": {
+      "musl": {
+        "libc_version": "1.2.5",
+        "call": "fstat",
+        "events": [
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ],
+          [
+            "fstat",
+            80
+          ]
+        ],
+        "compilers": {
+          "gcc": {
+            "version": "14.2.0",
+            "events": [
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ]
+            ],
+            "byte_identical": true,
+            "stat": {
+              "stride": 128,
+              "align": 8,
+              "fields": {
+                "st_size": {
+                  "offset": 48,
+                  "span": 5
+                },
+                "st_mode": {
+                  "offset": 16,
+                  "span": 2
+                },
+                "st_nlink": {
+                  "offset": 20,
+                  "span": 2
+                },
+                "st_uid": {
+                  "offset": 24,
+                  "span": 4
+                },
+                "st_gid": {
+                  "offset": 28,
+                  "span": 4
+                },
+                "st_atime": {
+                  "offset": 72,
+                  "span": 5
+                },
+                "st_atime_nsec": {
+                  "offset": 80,
+                  "span": 4
+                },
+                "st_mtime": {
+                  "offset": 88,
+                  "span": 5
+                },
+                "st_mtime_nsec": {
+                  "offset": 96,
+                  "span": 4
+                }
+              }
+            }
+          },
+          "clang": {
+            "version": "20.1.8",
+            "events": [
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ],
+              [
+                "fstat",
+                80
+              ]
+            ],
+            "byte_identical": true,
+            "stat": {
+              "stride": 128,
+              "align": 8,
+              "fields": {
+                "st_size": {
+                  "offset": 48,
+                  "span": 5
+                },
+                "st_mode": {
+                  "offset": 16,
+                  "span": 2
+                },
+                "st_nlink": {
+                  "offset": 20,
+                  "span": 2
+                },
+                "st_uid": {
+                  "offset": 24,
+                  "span": 4
+                },
+                "st_gid": {
+                  "offset": 28,
+                  "span": 4
+                },
+                "st_atime": {
+                  "offset": 72,
+                  "span": 5
+                },
+                "st_atime_nsec": {
+                  "offset": 80,
+                  "span": 4
+                },
+                "st_mtime": {
+                  "offset": 88,
+                  "span": 5
+                },
+                "st_mtime_nsec": {
+                  "offset": 96,
+                  "span": 4
+                }
+              }
+            }
+          }
+        }
+      },
+      "glibc": {
+        "libc_version": "2.36",
+        "call": "newfstatat",
+        "events": [
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ],
+          [
+            "newfstatat",
+            79
+          ]
+        ],
+        "compilers": {
+          "gcc": {
+            "version": "12.2.0",
+            "events": [
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ]
+            ],
+            "byte_identical": true,
+            "stat": {
+              "stride": 128,
+              "align": 8,
+              "fields": {
+                "st_size": {
+                  "offset": 48,
+                  "span": 5
+                },
+                "st_mode": {
+                  "offset": 16,
+                  "span": 2
+                },
+                "st_nlink": {
+                  "offset": 20,
+                  "span": 2
+                },
+                "st_uid": {
+                  "offset": 24,
+                  "span": 4
+                },
+                "st_gid": {
+                  "offset": 28,
+                  "span": 4
+                },
+                "st_atime": {
+                  "offset": 72,
+                  "span": 5
+                },
+                "st_atime_nsec": {
+                  "offset": 80,
+                  "span": 4
+                },
+                "st_mtime": {
+                  "offset": 88,
+                  "span": 5
+                },
+                "st_mtime_nsec": {
+                  "offset": 96,
+                  "span": 4
+                }
+              }
+            }
+          },
+          "clang": {
+            "version": "14.0.6",
+            "events": [
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ],
+              [
+                "newfstatat",
+                79
+              ]
+            ],
+            "byte_identical": true,
+            "stat": {
+              "stride": 128,
+              "align": 8,
+              "fields": {
+                "st_size": {
+                  "offset": 48,
+                  "span": 5
+                },
+                "st_mode": {
+                  "offset": 16,
+                  "span": 2
+                },
+                "st_nlink": {
+                  "offset": 20,
+                  "span": 2
+                },
+                "st_uid": {
+                  "offset": 24,
+                  "span": 4
+                },
+                "st_gid": {
+                  "offset": 28,
+                  "span": 4
+                },
+                "st_atime": {
+                  "offset": 72,
+                  "span": 5
+                },
+                "st_atime_nsec": {
+                  "offset": 80,
+                  "span": 4
+                },
+                "st_mtime": {
+                  "offset": 88,
+                  "span": 5
+                },
+                "st_mtime_nsec": {
+                  "offset": 96,
+                  "span": 4
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "layouts": {
       "stat": {
         "stride": 128,
@@ -263,6 +1409,78 @@
           },
           "st_mtime_nsec": {
             "offset": 96,
+            "span": 4
+          }
+        }
+      },
+      "epoll_event": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "events": {
+            "offset": 0,
+            "span": 4
+          },
+          "data": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "utsname": {
+        "stride": 390,
+        "align": 1,
+        "fields": {
+          "sysname": {
+            "offset": 0,
+            "span": 65
+          },
+          "nodename": {
+            "offset": 65,
+            "span": 65
+          },
+          "release": {
+            "offset": 130,
+            "span": 65
+          },
+          "version": {
+            "offset": 195,
+            "span": 65
+          },
+          "machine": {
+            "offset": 260,
+            "span": 65
+          },
+          "domainname": {
+            "offset": 325,
+            "span": 65
+          }
+        }
+      },
+      "iovec": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "iov_base": {
+            "offset": 0,
+            "span": 8
+          },
+          "iov_len": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "pipefd_pair": {
+        "stride": 8,
+        "align": 4,
+        "fields": {
+          "read_fd": {
+            "offset": 0,
+            "span": 4
+          },
+          "write_fd": {
+            "offset": 4,
             "span": 4
           }
         }

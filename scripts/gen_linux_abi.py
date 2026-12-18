@@ -29,20 +29,62 @@ import probe_linux_layouts as layout_probe
 ARCHES = ("x86_64", "aarch64")
 OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_observations.json"
 LAYOUT_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_layouts.json"
-LAYOUT_KEYS = {"source", "isa", "embedding", "observer_sha256", "alignments", "sentinels", "variants",
-               "events", "layouts"}
+LAYOUT_KEYS = {"source", "isa", "embedding", "observer_sha256", "probe_c_sha256", "alignments",
+               "sentinels", "variants", "cross_checks", "layouts"}
 CONSTANT_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_constants.json"
-CONSTANT_GROUPS = {
-    "syscalls": constant_probe.SYSCALLS,
-    "errno": tuple(name for name, _ in constant_probe.ERRNO),
-    "open": constant_probe.OPEN,
-    "seek": constant_probe.SEEK,
-    "poll": constant_probe.POLL,
-    "ioctl": constant_probe.IOCTL,
+SINGLE_BIT_GROUPS = frozenset({
+    "open",
+    "at",
+    "poll",
+    "eventfd",
+    "seccomp_flag",
+    "landlock_flag",
+    "prot",
+    "map",
+})
+SIGNED_FLAG_GROUPS = frozenset({"dirfd"})
+OPTIONAL_ISA_FLAGS = frozenset({("aarch64", "arch_prctl")})
+
+
+def constant_groups(target: str) -> dict[str, tuple[str, ...]]:
+    return {
+        "syscalls": constant_probe.expected_syscalls(target),
+        "errno": tuple(name for name, _ in constant_probe.ERRNO),
+        "open": constant_probe.OPEN,
+        "dirfd": constant_probe.DIRFD,
+        "at": constant_probe.AT,
+        "seek": constant_probe.SEEK,
+        "poll": constant_probe.POLL,
+        "ioctl": constant_probe.IOCTL,
+        "af": constant_probe.AF,
+        "sock": constant_probe.SOCK,
+        "epoll": constant_probe.EPOLL,
+        "eventfd": constant_probe.EVENTFD,
+        "clock": constant_probe.CLOCK,
+        "prctl": constant_probe.PRCTL,
+        "seccomp": constant_probe.SECCOMP,
+        "seccomp_flag": constant_probe.SECCOMP_FLAG,
+        "audit": constant_probe.AUDIT,
+        "landlock_flag": constant_probe.LANDLOCK_FLAG,
+        "landlock_rule": constant_probe.LANDLOCK_RULE,
+        "dirent": constant_probe.DIRENT,
+        "fcntl": constant_probe.FCNTL,
+        "arch_prctl": constant_probe.expected_arch_prctl(target),
+        "prot": constant_probe.PROT,
+        "map": constant_probe.MAP,
+    }
+
+
+CONSTANT_KEYS = {"source", "isa", "embedding", "observer_sha256", *constant_groups("x86_64")}
+# The C type each flag group has at the Graft/fos-boot boundary.
+CONSUMER_TYPES = {
+    "errno": "i64",
+    "dirfd": "i32",
+    "poll": "u32",
+    "af": "u16",
+    "audit": "u32",
+    "dirent": "u8",
 }
-CONSTANT_KEYS = {"source", "isa", "embedding", "observer_sha256", *CONSTANT_GROUPS}
-# The C type each flag group has at the Graft boundary: errno is a negated return, poll bits a short.
-CONSUMER_TYPES = {"errno": "i64", "poll": "u32"}
 PROC_SOURCE = "crates/tools/registry-check/tests/graft.rs#proc_"
 PROC_TIERS = {"status": 0, "limits": 1, "statm": 2, "uid_map": 3}
 GRAFT_POLICY = dict(unknown_after_filter="absent:ENOSYS", missing_path="absent:ENOENT",
@@ -166,8 +208,48 @@ def reference_numbers(target: str) -> dict[str, int]:
         raise ValidationError(target, "reference", "InvalidObservation") from error
 
 
+def _validate_layout_record(
+    record: dict, expected_fields: tuple[str, ...], mode: str,
+) -> dict[str, tuple[int, int, int, int]]:
+    """Recheck sentinel derivation for one layout record; return `{field: (offset, span, stride, align)}`."""
+    stride, align, fields = record["stride"], record["align"], record["fields"]
+    if (set(record) != {"stride", "align", "fields"} or set(fields) != set(expected_fields)
+            or type(stride) is not int or type(align) is not int
+            or stride <= 0 or align <= 0 or (align & (align - 1)) or stride % align):
+        raise ValueError("wrong record")
+    widths = []
+    parsed: dict[str, tuple[int, int, int, int]] = {}
+    slot_span = None
+    for idx, name in enumerate(expected_fields):
+        field = fields[name]
+        offset, width = field["offset"], field["span"]
+        if (set(field) != {"offset", "span"} or type(offset) is not int or type(width) is not int
+                or offset < 0 or width < 1 or offset + width > stride):
+            raise ValueError("wrong field")
+        if mode == "byte_array":
+            if slot_span is None:
+                slot_span = width
+            if width != slot_span or offset != idx * slot_span:
+                raise ValueError("wrong byte_array slot")
+        else:
+            nat = layout_probe.natural(width)
+            req_align = min(align, nat) if mode == "packed" else nat
+            if offset % req_align:
+                raise ValueError("wrong field")
+            widths.append(nat)
+        parsed[name] = (offset, width, stride, align)
+    if mode == "byte_array":
+        if align != 1 or slot_span is None or slot_span * len(expected_fields) != stride:
+            raise ValueError("wrong byte_array alignment")
+    else:
+        expected_align = min(max(widths), stride & -stride) if mode == "packed" else max(widths)
+        if align != expected_align:
+            raise ValueError("wrong alignment")
+    return parsed
+
+
 def reference_layouts(target: str) -> dict[tuple[str, str], tuple[int, int, int]]:
-    """Resolve the retained sentinel observation for this ISA, rechecking its derivation."""
+    """Resolve the retained sentinel observation for this ISA, rechecking multi-libc/compiler agreement."""
     try:
         observations = json.loads(LAYOUT_OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
         row = observations[target]
@@ -175,29 +257,65 @@ def reference_layouts(target: str) -> dict[tuple[str, str], tuple[int, int, int]
                 or row["isa"] != target or row["embedding"] != "Hosted"
                 or row["source"] != f"probe:sentinel-v1-{target}"
                 or row["observer_sha256"] != hashlib.sha256(Path(layout_probe.__file__).read_bytes()).hexdigest()
+                or row["probe_c_sha256"] != hashlib.sha256(layout_probe.PROBE_C.read_bytes()).hexdigest()
                 or row["alignments"] != list(layout_probe.ALIGNMENTS)
                 or row["sentinels"] != list(layout_probe.SENTINELS)
                 or row["variants"] != len(layout_probe.VARIANTS)):
             raise ValueError("wrong observation")
-        layout_probe.numbers(row["events"])
-        if set(row["layouts"]) != {"stat"}:
+        expected_layouts = {
+            "stat": (layout_probe.FIELDS, "natural"),
+            "epoll_event": (layout_probe.EPOLL_FIELDS, "packed"),
+            "utsname": (layout_probe.UTSNAME_FIELDS, "byte_array"),
+            "iovec": (layout_probe.IOVEC_FIELDS, "natural"),
+            "pipefd_pair": (layout_probe.PIPEFD_PAIR_FIELDS, "natural"),
+        }
+        if set(row["layouts"]) != set(expected_layouts):
             raise ValueError("unexpected layout")
-        record = row["layouts"]["stat"]
-        stride, align, fields = record["stride"], record["align"], record["fields"]
-        if (set(record) != {"stride", "align", "fields"} or set(fields) != set(layout_probe.FIELDS)
-                or type(stride) is not int or type(align) is not int or stride <= 0 or stride % align):
-            raise ValueError("wrong record")
-        widths = []
-        for field in fields.values():
-            offset, width = field["offset"], field["span"]
-            if (set(field) != {"offset", "span"} or type(offset) is not int or type(width) is not int
-                    or offset < 0 or width < 1 or offset + width > stride
-                    or offset % layout_probe.natural(width)):
-                raise ValueError("wrong field")
-            widths.append(layout_probe.natural(width))
-        if align != max(widths):
-            raise ValueError("wrong alignment")
-        return {("stat", name): (field["offset"], stride, align) for name, field in fields.items()}
+        result: dict[tuple[str, str], tuple[int, int, int]] = {}
+        canonical_stat = None
+        for layout_name, (expected_fields, mode) in expected_layouts.items():
+            parsed = _validate_layout_record(row["layouts"][layout_name], expected_fields, mode)
+            if layout_name == "stat":
+                canonical_stat = parsed
+            for name, (offset, _span, stride, align) in parsed.items():
+                result[(layout_name, name)] = (offset, stride, align)
+
+        cross_checks = row["cross_checks"]
+        if not isinstance(cross_checks, dict) or set(cross_checks) != set(layout_probe.REQUIRED_LIBCS):
+            raise ValueError("missing cross_checks")
+        for libc_name in layout_probe.REQUIRED_LIBCS:
+            cc = cross_checks[libc_name]
+            if (not isinstance(cc, dict)
+                    or set(cc) != {"libc_version", "call", "events", "compilers"}
+                    or not isinstance(cc["libc_version"], str)
+                    or not layout_probe.VERSION_RE.fullmatch(cc["libc_version"])
+                    or cc["call"] not in layout_probe.SUPPORTED_CALLS):
+                raise ValueError(f"invalid cross_check {libc_name}")
+            traced_call, traced_nr = layout_probe.call_from_events(
+                cc["events"], expected_count=layout_probe.EVENTS,
+            )
+            if traced_call != cc["call"]:
+                raise ValueError(f"mismatched call {libc_name}")
+            compilers = cc["compilers"]
+            if not isinstance(compilers, dict) or set(compilers) != set(layout_probe.REQUIRED_COMPILERS):
+                raise ValueError(f"missing compilers {libc_name}")
+            for cname in layout_probe.REQUIRED_COMPILERS:
+                comp = compilers[cname]
+                if (not isinstance(comp, dict)
+                        or set(comp) != {"version", "events", "byte_identical", "stat"}
+                        or not isinstance(comp["version"], str)
+                        or not layout_probe.VERSION_RE.fullmatch(comp["version"])
+                        or comp["byte_identical"] is not True):
+                    raise ValueError(f"invalid compiler {libc_name}.{cname}")
+                c_call, c_nr = layout_probe.call_from_events(
+                    comp["events"], expected_count=layout_probe.COMPILED_EVENTS,
+                )
+                if (c_call, c_nr) != (traced_call, traced_nr):
+                    raise ValueError(f"mismatched compiler call {libc_name}.{cname}")
+                comp_stat = _validate_layout_record(comp["stat"], layout_probe.FIELDS, "natural")
+                if comp_stat != canonical_stat:
+                    raise ValueError(f"mismatched compiler stat {libc_name}.{cname}")
+        return result
     except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError) as error:
         raise ValidationError(target, "layout_reference", "InvalidObservation") from error
 
@@ -213,12 +331,17 @@ def reference_constants(target: str) -> dict[tuple[str, str], int]:
                 or row["observer_sha256"] != hashlib.sha256(Path(constant_probe.__file__).read_bytes()).hexdigest()):
             raise ValueError("wrong observation")
         found = {}
-        for group, names in CONSTANT_GROUPS.items():
+        for group, names in constant_groups(target).items():
             values = row[group]
-            if (list(values) != list(names) or any(type(v) is not int or not 0 <= v < 2**64 for v in values.values())
-                    or len(set(values.values())) != len(values)):
+            if list(values) != list(names) or len(set(values.values())) != len(values):
                 raise ValueError(f"wrong group {group}")
-            if group in ("open", "poll") and any(v & (v - 1) or not v for v in values.values()):
+            if group in SIGNED_FLAG_GROUPS:
+                if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in values.values()):
+                    raise ValueError(f"wrong signed group {group}")
+            else:
+                if any(type(v) is not int or not 0 <= v < 2**64 for v in values.values()):
+                    raise ValueError(f"wrong group {group}")
+            if group in SINGLE_BIT_GROUPS and any(v & (v - 1) or not v for v in values.values()):
                 raise ValueError(f"not one bit in {group}")
             found.update({(group, name): value for name, value in values.items()})
         return found
@@ -349,8 +472,16 @@ def validate_and_extract(data: dict, target: str) -> dict:
         src = fact_source(row, target, f"flags.{group}.{name}")
         if src.startswith("probe:graft-v1-"):
             raise ValidationError(target, f"flags.{group}.{name}", "WrongObservation")
-        val = row.get(f"{target}_value")
-        if type(val) is not int or not 0 <= val < 2**64:
+        val_key = f"{target}_value"
+        if val_key not in row and (target, group) in OPTIONAL_ISA_FLAGS:
+            if src.startswith("probe:constants-"):
+                raise ValidationError(target, f"flags.{group}.{name}", "UntraceableConstant")
+            continue
+        val = row.get(val_key)
+        if group in SIGNED_FLAG_GROUPS:
+            if type(val) is not int or not -(2**31) <= val < 2**31:
+                raise ValidationError(target, f"flags.{group}.{name}", "InvalidFlagValue")
+        elif type(val) is not int or not 0 <= val < 2**64:
             raise ValidationError(target, f"flags.{group}.{name}", "InvalidFlagValue")
         if observed_constants is not None and src.startswith("probe:constants-") and (
                 src != constant_source or observed_constants.get(key) != val):
@@ -511,14 +642,39 @@ def render_rust_module(extracted: dict, registry_sha256: str) -> str:
             "pub const FLAGS: &[FlagEntry] = &[",
         ]
     )
-    for group, name, val, src in extracted["flags"]:
+    unsigned_flags = [(g, n, v, s) for g, n, v, s in extracted["flags"] if g not in SIGNED_FLAG_GROUPS]
+    signed_flags = [(g, n, v, s) for g, n, v, s in extracted["flags"] if g in SIGNED_FLAG_GROUPS]
+    for group, name, val, src in unsigned_flags:
         lines.append(
             f"    FlagEntry {{ group: {rust_str(group)}, name: {rust_str(name)}, "
             f"value: {val}, source: {rust_str(src)} }},"
         )
     lines.append("];")
-    for group, name, val, _ in extracted["flags"]:
+    for group, name, val, _ in unsigned_flags:
         lines.append(f"pub const FLAG_{group.upper()}_{name.upper()}: u64 = {val};")
+
+    lines.extend(
+        [
+            "",
+            "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+            "pub struct SignedFlagEntry {",
+            "    pub group: &'static str,",
+            "    pub name: &'static str,",
+            "    pub value: i64,",
+            "    pub source: &'static str,",
+            "}",
+            "",
+            "pub const SIGNED_FLAGS: &[SignedFlagEntry] = &[",
+        ]
+    )
+    for group, name, val, src in signed_flags:
+        lines.append(
+            f"    SignedFlagEntry {{ group: {rust_str(group)}, name: {rust_str(name)}, "
+            f"value: {val}, source: {rust_str(src)} }},"
+        )
+    lines.append("];")
+    for group, name, val, _ in signed_flags:
+        lines.append(f"pub const FLAG_{group.upper()}_{name.upper()}: i64 = {val};")
 
     lines.extend(
         [
@@ -589,6 +745,28 @@ def render_consumer_module(extracted: dict[str, dict], registry_sha256: str) -> 
             out.append(f"{indent}}}")
         return out
 
+    def layout_mods(layout_rows: list[tuple[str, str, int, int, int, str]], indent: str) -> list[str]:
+        if not layout_rows:
+            return []
+        by_name: dict[str, tuple[int, int, list[tuple[str, int]]]] = {}
+        for name, field, offset, stride, align, _ in layout_rows:
+            entry = by_name.setdefault(name, (stride, align, []))
+            entry[2].append((field, offset))
+        out = ["", f"{indent}pub mod layout {{"]
+        for idx_l, (name, (stride, align, fields)) in enumerate(by_name.items()):
+            if idx_l:
+                out.append("")
+            out += [
+                f"{indent}    pub mod {name} {{",
+                f"{indent}        pub const STRIDE: usize = {stride};",
+                f"{indent}        pub const ALIGN: usize = {align};",
+                *[f"{indent}        pub const {field.upper()}_OFFSET: usize = {offset};"
+                  for field, offset in fields],
+                f"{indent}    }}",
+            ]
+        out.append(f"{indent}}}")
+        return out
+
     for target in ARCHES:
         numbered = sorted((nr, name) for name, _, _, nr, *_ in extracted[target]["syscalls"] if nr is not None)
         lines += [
@@ -604,6 +782,7 @@ def render_consumer_module(extracted: dict[str, dict], registry_sha256: str) -> 
             "        }",
             "    }",
             *groups({k: v for k, v in flags[target].items() if k not in shared}, "    "),
+            *layout_mods(extracted[target]["layouts"], "    "),
             "}",
         ]
     lines += ["", "/// Flags every ISA observes with the same value.", "pub mod common {"]
@@ -636,7 +815,7 @@ def main() -> int:
             rendered.append((target, render_rust_module(extracted, digest), extracted))
     except OSError as error:
         row = "AGENTS.md" if error.filename == str(args.check_agents) else "registry"
-        if error.filename in (str(OBSERVATIONS), str(LAYOUT_OBSERVATIONS)):
+        if error.filename in (str(OBSERVATIONS), str(LAYOUT_OBSERVATIONS), str(layout_probe.PROBE_C)):
             row = "reference"
         print(f"gen-linux-abi status=unavailable target=all row={row} reason=MissingFile", file=sys.stderr)
         return 2

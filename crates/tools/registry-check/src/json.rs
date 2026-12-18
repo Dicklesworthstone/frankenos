@@ -47,6 +47,13 @@ impl Value {
             _ => None,
         }
     }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
 }
 
 pub fn parse_object(input: &str) -> Result<BTreeMap<String, Value>, &'static str> {

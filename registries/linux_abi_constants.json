@@ -3,15 +3,77 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "0553da5946df1b536b4afe07e8abca34da69626cb59ce5598fe7082accf69a96",
+    "observer_sha256": "13e2a057225d60ca3a0e3a24f3bc02ae4038feeedd24040607a763d695b719df",
     "syscalls": {
       "exit": 60,
-      "exit_group": 231
+      "exit_group": 231,
+      "fstat": 5,
+      "mmap": 9,
+      "munmap": 11,
+      "brk": 12,
+      "rt_sigaction": 13,
+      "rt_sigprocmask": 14,
+      "ioctl": 16,
+      "sched_yield": 24,
+      "dup": 32,
+      "socket": 41,
+      "connect": 42,
+      "accept": 43,
+      "sendto": 44,
+      "recvfrom": 45,
+      "shutdown": 48,
+      "bind": 49,
+      "listen": 50,
+      "getsockname": 51,
+      "getpeername": 52,
+      "socketpair": 53,
+      "setsockopt": 54,
+      "getsockopt": 55,
+      "fcntl": 72,
+      "chdir": 80,
+      "prctl": 157,
+      "getdents64": 217,
+      "set_tid_address": 218,
+      "clock_gettime": 228,
+      "epoll_ctl": 233,
+      "mkdirat": 258,
+      "newfstatat": 262,
+      "unlinkat": 263,
+      "renameat": 264,
+      "faccessat": 269,
+      "ppoll": 271,
+      "epoll_pwait": 281,
+      "timerfd_create": 283,
+      "timerfd_settime": 286,
+      "timerfd_gettime": 287,
+      "accept4": 288,
+      "eventfd2": 290,
+      "epoll_create1": 291,
+      "dup3": 292,
+      "renameat2": 316,
+      "seccomp": 317,
+      "getrandom": 318,
+      "landlock_create_ruleset": 444,
+      "landlock_add_rule": 445,
+      "landlock_restrict_self": 446,
+      "stat": 4,
+      "lstat": 6,
+      "poll": 7,
+      "pipe": 22,
+      "dup2": 33,
+      "rename": 82,
+      "mkdir": 83,
+      "rmdir": 84,
+      "unlink": 87,
+      "arch_prctl": 158,
+      "epoll_wait": 232,
+      "eventfd": 284
     },
     "errno": {
       "EPERM": 1,
       "ENOENT": 2,
       "EINTR": 4,
+      "EIO": 5,
       "EBADF": 9,
       "ECHILD": 10,
       "EAGAIN": 11,
@@ -19,16 +81,42 @@
       "EACCES": 13,
       "EFAULT": 14,
       "EEXIST": 17,
+      "ENOTDIR": 20,
+      "EISDIR": 21,
       "EINVAL": 22,
+      "EMFILE": 24,
       "ENOTTY": 25,
+      "ENOSPC": 28,
       "ESPIPE": 29,
+      "EROFS": 30,
+      "EPIPE": 32,
       "ERANGE": 34,
-      "ENOSYS": 38
+      "ENOSYS": 38,
+      "ENOTEMPTY": 39,
+      "ENOTSOCK": 88,
+      "EDESTADDRREQ": 89,
+      "EPROTONOSUPPORT": 93,
+      "EOPNOTSUPP": 95,
+      "EAFNOSUPPORT": 97,
+      "EADDRINUSE": 98,
+      "EISCONN": 106,
+      "ENOTCONN": 107,
+      "ECONNREFUSED": 111
     },
     "open": {
       "O_CREAT": 64,
       "O_TRUNC": 512,
+      "O_APPEND": 1024,
+      "O_NONBLOCK": 2048,
+      "O_DIRECTORY": 65536,
       "O_CLOEXEC": 524288
+    },
+    "dirfd": {
+      "AT_FDCWD": -100
+    },
+    "at": {
+      "AT_REMOVEDIR": 512,
+      "AT_EMPTY_PATH": 4096
     },
     "seek": {
       "SEEK_SET": 0,
@@ -39,26 +127,147 @@
       "POLLIN": 1,
       "POLLOUT": 4,
       "POLLERR": 8,
-      "POLLHUP": 16
+      "POLLHUP": 16,
+      "POLLNVAL": 32
     },
     "ioctl": {
       "TCGETS": 21505,
       "TIOCGWINSZ": 21523
+    },
+    "af": {
+      "AF_UNIX": 1,
+      "AF_INET": 2
+    },
+    "sock": {
+      "SOCK_STREAM": 1,
+      "SOCK_DGRAM": 2
+    },
+    "epoll": {
+      "EPOLL_CTL_ADD": 1,
+      "EPOLL_CTL_DEL": 2,
+      "EPOLL_CTL_MOD": 3
+    },
+    "eventfd": {
+      "EFD_SEMAPHORE": 1
+    },
+    "clock": {
+      "CLOCK_REALTIME": 0,
+      "CLOCK_MONOTONIC": 1
+    },
+    "prctl": {
+      "PR_GET_SECCOMP": 21,
+      "PR_SET_SECCOMP": 22,
+      "PR_SET_NO_NEW_PRIVS": 38,
+      "PR_GET_NO_NEW_PRIVS": 39
+    },
+    "seccomp": {
+      "SECCOMP_SET_MODE_FILTER": 1,
+      "SECCOMP_MODE_FILTER": 2
+    },
+    "seccomp_flag": {
+      "SECCOMP_FILTER_FLAG_TSYNC": 1
+    },
+    "audit": {
+      "AUDIT_ARCH": 3221225534
+    },
+    "landlock_flag": {
+      "LANDLOCK_CREATE_RULESET_VERSION": 1
+    },
+    "landlock_rule": {
+      "LANDLOCK_RULE_PATH_BENEATH": 1,
+      "LANDLOCK_RULE_NET_PORT": 2
+    },
+    "dirent": {
+      "DT_CHR": 2,
+      "DT_DIR": 4,
+      "DT_REG": 8
+    },
+    "fcntl": {
+      "F_DUPFD": 0,
+      "F_GETFD": 1,
+      "F_SETFD": 2,
+      "F_GETFL": 3,
+      "F_SETFL": 4,
+      "F_DUPFD_CLOEXEC": 1030
+    },
+    "arch_prctl": {
+      "ARCH_SET_FS": 4098,
+      "ARCH_GET_FS": 4099
+    },
+    "prot": {
+      "PROT_READ": 1,
+      "PROT_WRITE": 2,
+      "PROT_EXEC": 4
+    },
+    "map": {
+      "MAP_PRIVATE": 2,
+      "MAP_FIXED": 16,
+      "MAP_ANONYMOUS": 32
     }
   },
   "aarch64": {
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "0553da5946df1b536b4afe07e8abca34da69626cb59ce5598fe7082accf69a96",
+    "observer_sha256": "13e2a057225d60ca3a0e3a24f3bc02ae4038feeedd24040607a763d695b719df",
     "syscalls": {
       "exit": 93,
-      "exit_group": 94
+      "exit_group": 94,
+      "fstat": 80,
+      "mmap": 222,
+      "munmap": 215,
+      "brk": 214,
+      "rt_sigaction": 134,
+      "rt_sigprocmask": 135,
+      "ioctl": 29,
+      "sched_yield": 124,
+      "dup": 23,
+      "socket": 198,
+      "connect": 203,
+      "accept": 202,
+      "sendto": 206,
+      "recvfrom": 207,
+      "shutdown": 210,
+      "bind": 200,
+      "listen": 201,
+      "getsockname": 204,
+      "getpeername": 205,
+      "socketpair": 199,
+      "setsockopt": 208,
+      "getsockopt": 209,
+      "fcntl": 25,
+      "chdir": 49,
+      "prctl": 167,
+      "getdents64": 61,
+      "set_tid_address": 96,
+      "clock_gettime": 113,
+      "epoll_ctl": 21,
+      "mkdirat": 34,
+      "newfstatat": 79,
+      "unlinkat": 35,
+      "renameat": 38,
+      "faccessat": 48,
+      "ppoll": 73,
+      "epoll_pwait": 22,
+      "timerfd_create": 85,
+      "timerfd_settime": 86,
+      "timerfd_gettime": 87,
+      "accept4": 242,
+      "eventfd2": 19,
+      "epoll_create1": 20,
+      "dup3": 24,
+      "renameat2": 276,
+      "seccomp": 277,
+      "getrandom": 278,
+      "landlock_create_ruleset": 444,
+      "landlock_add_rule": 445,
+      "landlock_restrict_self": 446
     },
     "errno": {
       "EPERM": 1,
       "ENOENT": 2,
       "EINTR": 4,
+      "EIO": 5,
       "EBADF": 9,
       "ECHILD": 10,
       "EAGAIN": 11,
@@ -66,16 +275,42 @@
       "EACCES": 13,
       "EFAULT": 14,
       "EEXIST": 17,
+      "ENOTDIR": 20,
+      "EISDIR": 21,
       "EINVAL": 22,
+      "EMFILE": 24,
       "ENOTTY": 25,
+      "ENOSPC": 28,
       "ESPIPE": 29,
+      "EROFS": 30,
+      "EPIPE": 32,
       "ERANGE": 34,
-      "ENOSYS": 38
+      "ENOSYS": 38,
+      "ENOTEMPTY": 39,
+      "ENOTSOCK": 88,
+      "EDESTADDRREQ": 89,
+      "EPROTONOSUPPORT": 93,
+      "EOPNOTSUPP": 95,
+      "EAFNOSUPPORT": 97,
+      "EADDRINUSE": 98,
+      "EISCONN": 106,
+      "ENOTCONN": 107,
+      "ECONNREFUSED": 111
     },
     "open": {
       "O_CREAT": 64,
       "O_TRUNC": 512,
+      "O_APPEND": 1024,
+      "O_NONBLOCK": 2048,
+      "O_DIRECTORY": 16384,
       "O_CLOEXEC": 524288
+    },
+    "dirfd": {
+      "AT_FDCWD": -100
+    },
+    "at": {
+      "AT_REMOVEDIR": 512,
+      "AT_EMPTY_PATH": 4096
     },
     "seek": {
       "SEEK_SET": 0,
@@ -86,11 +321,79 @@
       "POLLIN": 1,
       "POLLOUT": 4,
       "POLLERR": 8,
-      "POLLHUP": 16
+      "POLLHUP": 16,
+      "POLLNVAL": 32
     },
     "ioctl": {
       "TCGETS": 21505,
       "TIOCGWINSZ": 21523
+    },
+    "af": {
+      "AF_UNIX": 1,
+      "AF_INET": 2
+    },
+    "sock": {
+      "SOCK_STREAM": 1,
+      "SOCK_DGRAM": 2
+    },
+    "epoll": {
+      "EPOLL_CTL_ADD": 1,
+      "EPOLL_CTL_DEL": 2,
+      "EPOLL_CTL_MOD": 3
+    },
+    "eventfd": {
+      "EFD_SEMAPHORE": 1
+    },
+    "clock": {
+      "CLOCK_REALTIME": 0,
+      "CLOCK_MONOTONIC": 1
+    },
+    "prctl": {
+      "PR_GET_SECCOMP": 21,
+      "PR_SET_SECCOMP": 22,
+      "PR_SET_NO_NEW_PRIVS": 38,
+      "PR_GET_NO_NEW_PRIVS": 39
+    },
+    "seccomp": {
+      "SECCOMP_SET_MODE_FILTER": 1,
+      "SECCOMP_MODE_FILTER": 2
+    },
+    "seccomp_flag": {
+      "SECCOMP_FILTER_FLAG_TSYNC": 1
+    },
+    "audit": {
+      "AUDIT_ARCH": 3221225655
+    },
+    "landlock_flag": {
+      "LANDLOCK_CREATE_RULESET_VERSION": 1
+    },
+    "landlock_rule": {
+      "LANDLOCK_RULE_PATH_BENEATH": 1,
+      "LANDLOCK_RULE_NET_PORT": 2
+    },
+    "dirent": {
+      "DT_CHR": 2,
+      "DT_DIR": 4,
+      "DT_REG": 8
+    },
+    "fcntl": {
+      "F_DUPFD": 0,
+      "F_GETFD": 1,
+      "F_SETFD": 2,
+      "F_GETFL": 3,
+      "F_SETFL": 4,
+      "F_DUPFD_CLOEXEC": 1030
+    },
+    "arch_prctl": {},
+    "prot": {
+      "PROT_READ": 1,
+      "PROT_WRITE": 2,
+      "PROT_EXEC": 4
+    },
+    "map": {
+      "MAP_PRIVATE": 2,
+      "MAP_FIXED": 16,
+      "MAP_ANONYMOUS": 32
     }
   }
 }

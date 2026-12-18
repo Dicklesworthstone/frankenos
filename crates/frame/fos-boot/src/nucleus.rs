@@ -8067,73 +8067,83 @@ fn run_instance<I: LoadedIo>(
     })
 }
 
-const LINUX_EPERM: i64 = 1;
-const LINUX_ENOENT: i64 = 2;
-const LINUX_EIO: i64 = 5;
-const LINUX_EBADF: i64 = 9;
-const LINUX_EAGAIN: i64 = 11;
-const LINUX_ENOMEM: i64 = 12;
-const LINUX_EACCES: i64 = 13;
-const LINUX_EFAULT: i64 = 14;
-const LINUX_EEXIST: i64 = 17;
-const LINUX_ENOTDIR: i64 = 20;
-const LINUX_EISDIR: i64 = 21;
-const LINUX_EINVAL: i64 = 22;
-const LINUX_EMFILE: i64 = 24;
-const LINUX_ENOTTY: i64 = 25;
-const LINUX_ENOSPC: i64 = 28;
-const LINUX_ESPIPE: i64 = 29;
-const LINUX_EROFS: i64 = 30;
-const LINUX_EPIPE: i64 = 32;
-const LINUX_ERANGE: i64 = 34;
-const LINUX_ENOSYS: i64 = 38;
-const LINUX_ENOTEMPTY: i64 = 39;
-const LINUX_ENOTSOCK: i64 = 88;
-const LINUX_EDESTADDRREQ: i64 = 89;
-const LINUX_EPROTONOSUPPORT: i64 = 93;
-const LINUX_EOPNOTSUPP: i64 = 95;
-const LINUX_EAFNOSUPPORT: i64 = 97;
-const LINUX_EADDRINUSE: i64 = 98;
-const LINUX_EISCONN: i64 = 106;
-const LINUX_ENOTCONN: i64 = 107;
-const LINUX_ECONNREFUSED: i64 = 111;
+use fos_nucleus_region::graft_tier0::linux_abi::{
+    self, Syscall as LinuxSyscall,
+    common::{
+        af::{AF_INET as LINUX_AF_INET, AF_UNIX as LINUX_AF_UNIX},
+        at::{AT_EMPTY_PATH as LINUX_AT_EMPTY_PATH, AT_REMOVEDIR as LINUX_AT_REMOVEDIR},
+        clock::{CLOCK_MONOTONIC as LINUX_CLOCK_MONOTONIC, CLOCK_REALTIME as LINUX_CLOCK_REALTIME},
+        dirfd::AT_FDCWD as LINUX_AT_FDCWD,
+        dirent::{DT_CHR as LINUX_DT_CHR, DT_DIR as LINUX_DT_DIR, DT_REG as LINUX_DT_REG},
+        epoll::{
+            EPOLL_CTL_ADD as LINUX_EPOLL_CTL_ADD, EPOLL_CTL_DEL as LINUX_EPOLL_CTL_DEL,
+            EPOLL_CTL_MOD as LINUX_EPOLL_CTL_MOD,
+        },
+        errno::{
+            EACCES as LINUX_EACCES, EADDRINUSE as LINUX_EADDRINUSE,
+            EAFNOSUPPORT as LINUX_EAFNOSUPPORT, EAGAIN as LINUX_EAGAIN, EBADF as LINUX_EBADF,
+            ECONNREFUSED as LINUX_ECONNREFUSED, EDESTADDRREQ as LINUX_EDESTADDRREQ,
+            EEXIST as LINUX_EEXIST, EFAULT as LINUX_EFAULT, EINVAL as LINUX_EINVAL,
+            EIO as LINUX_EIO, EISCONN as LINUX_EISCONN, EISDIR as LINUX_EISDIR,
+            EMFILE as LINUX_EMFILE, ENOENT as LINUX_ENOENT, ENOMEM as LINUX_ENOMEM,
+            ENOSPC as LINUX_ENOSPC, ENOSYS as LINUX_ENOSYS, ENOTCONN as LINUX_ENOTCONN,
+            ENOTDIR as LINUX_ENOTDIR, ENOTEMPTY as LINUX_ENOTEMPTY, ENOTSOCK as LINUX_ENOTSOCK,
+            ENOTTY as LINUX_ENOTTY, EOPNOTSUPP as LINUX_EOPNOTSUPP, EPERM as LINUX_EPERM,
+            EPIPE as LINUX_EPIPE, EPROTONOSUPPORT as LINUX_EPROTONOSUPPORT, ERANGE as LINUX_ERANGE,
+            EROFS as LINUX_EROFS, ESPIPE as LINUX_ESPIPE,
+        },
+        eventfd::EFD_SEMAPHORE as LINUX_EFD_SEMAPHORE,
+        fcntl::{
+            F_DUPFD as LINUX_F_DUPFD, F_DUPFD_CLOEXEC as LINUX_F_DUPFD_CLOEXEC,
+            F_GETFD as LINUX_F_GETFD, F_GETFL as LINUX_F_GETFL, F_SETFD as LINUX_F_SETFD,
+            F_SETFL as LINUX_F_SETFL,
+        },
+        landlock_flag::LANDLOCK_CREATE_RULESET_VERSION as LINUX_LANDLOCK_CREATE_RULESET_VERSION,
+        landlock_rule::{
+            LANDLOCK_RULE_NET_PORT as LINUX_LANDLOCK_RULE_NET_PORT,
+            LANDLOCK_RULE_PATH_BENEATH as LINUX_LANDLOCK_RULE_PATH_BENEATH,
+        },
+        map::{
+            MAP_ANONYMOUS as LINUX_MAP_ANONYMOUS, MAP_FIXED as LINUX_MAP_FIXED,
+            MAP_PRIVATE as LINUX_MAP_PRIVATE,
+        },
+        open::{
+            O_ACCMODE as LINUX_O_ACCMODE, O_APPEND as LINUX_O_APPEND, O_CLOEXEC as LINUX_O_CLOEXEC,
+            O_CREAT as LINUX_O_CREAT, O_NONBLOCK as LINUX_O_NONBLOCK, O_RDWR as LINUX_O_RDWR,
+            O_TRUNC as LINUX_O_TRUNC, O_WRONLY as LINUX_O_WRONLY,
+        },
+        poll::{
+            POLLERR as LINUX_POLLERR, POLLHUP as LINUX_POLLHUP, POLLIN as LINUX_POLLIN,
+            POLLNVAL as LINUX_POLLNVAL, POLLOUT as LINUX_POLLOUT,
+        },
+        prctl::{
+            PR_GET_NO_NEW_PRIVS as LINUX_PR_GET_NO_NEW_PRIVS,
+            PR_GET_SECCOMP as LINUX_PR_GET_SECCOMP,
+            PR_SET_NO_NEW_PRIVS as LINUX_PR_SET_NO_NEW_PRIVS,
+            PR_SET_SECCOMP as LINUX_PR_SET_SECCOMP,
+        },
+        prot::{
+            PROT_EXEC as LINUX_PROT_EXEC, PROT_READ as LINUX_PROT_READ,
+            PROT_WRITE as LINUX_PROT_WRITE,
+        },
+        seccomp::{
+            SECCOMP_MODE_FILTER as LINUX_SECCOMP_MODE_FILTER,
+            SECCOMP_SET_MODE_FILTER as LINUX_SECCOMP_SET_MODE_FILTER,
+        },
+        seccomp_flag::SECCOMP_FILTER_FLAG_TSYNC as LINUX_SECCOMP_FILTER_FLAG_TSYNC,
+        seek::{SEEK_CUR as LINUX_SEEK_CUR, SEEK_END as LINUX_SEEK_END, SEEK_SET as LINUX_SEEK_SET},
+        sock::{SOCK_DGRAM as LINUX_SOCK_DGRAM, SOCK_STREAM as LINUX_SOCK_STREAM},
+    },
+};
 
-const LINUX_AT_FDCWD: i32 = -100;
-const LINUX_AT_REMOVEDIR: u64 = 0x200;
-const LINUX_AT_EMPTY_PATH: u64 = 0x1000;
-const LINUX_O_ACCMODE: u64 = 0x3;
-const LINUX_O_WRONLY: u64 = 1;
-const LINUX_O_RDWR: u64 = 2;
-const LINUX_O_CREAT: u64 = 0x40;
-const LINUX_O_TRUNC: u64 = 0x200;
-const LINUX_O_APPEND: u64 = 0x400;
-const LINUX_O_NONBLOCK: u64 = 0x800;
-const LINUX_O_DIRECTORY: u64 = 0x10000;
-const LINUX_O_CLOEXEC: u64 = 0x80000;
-const LINUX_AF_UNIX: u16 = 1;
-const LINUX_AF_INET: u16 = 2;
-const LINUX_SOCK_STREAM: u64 = 1;
-const LINUX_SOCK_DGRAM: u64 = 2;
-const LINUX_MAX_FDS: usize = 16;
-const LINUX_MAX_PIPES: usize = 8;
-const LINUX_MAX_EPOLLS: usize = 2;
-const LINUX_EPOLL_MAX_ENTRIES: usize = 8;
-const LINUX_PIPE_CAP: usize = 2048;
-const LINUX_SERVER_TX_MAX: usize = 16_384;
-const LINUX_SERVER_RX_MAX: usize = 2048;
-const LINUX_UDP_MAX: usize = 1400;
-
-const LINUX_POLLIN: u32 = 0x0001;
-const LINUX_POLLOUT: u32 = 0x0004;
-const LINUX_POLLERR: u32 = 0x0008;
-const LINUX_POLLHUP: u32 = 0x0010;
-const LINUX_POLLNVAL: u32 = 0x0020;
-const LINUX_EPOLL_CTL_ADD: u64 = 1;
-const LINUX_EPOLL_CTL_DEL: u64 = 2;
-const LINUX_EPOLL_CTL_MOD: u64 = 3;
-const LINUX_EFD_SEMAPHORE: u64 = 1;
-const LINUX_CLOCK_REALTIME: u64 = 0;
-const LINUX_CLOCK_MONOTONIC: u64 = 1;
+const BOOT_MAX_FDS: usize = 16;
+const BOOT_MAX_PIPES: usize = 8;
+const BOOT_MAX_EPOLLS: usize = 2;
+const BOOT_EPOLL_MAX_ENTRIES: usize = 8;
+const BOOT_PIPE_CAP: usize = 2048;
+const BOOT_SERVER_TX_MAX: usize = 16_384;
+const BOOT_SERVER_RX_MAX: usize = 2048;
+const BOOT_UDP_MAX: usize = 1400;
 
 const WARDEN_BROKER_NET_ANY: u64 = 1;
 const WARDEN_BROKER_FS: u64 = 2;
@@ -8146,217 +8156,13 @@ const LABEL_SINK_NET: u64 = 1;
 const LABEL_SINK_FS_PROTECTED: u64 = 2;
 const LABEL_SINK_FS_GENERAL: u64 = 3;
 
-const LINUX_PR_GET_SECCOMP: u64 = 21;
-const LINUX_PR_SET_SECCOMP: u64 = 22;
-const LINUX_PR_SET_NO_NEW_PRIVS: u64 = 38;
-const LINUX_PR_GET_NO_NEW_PRIVS: u64 = 39;
-const LINUX_SECCOMP_MODE_FILTER: u64 = 2;
-const LINUX_SECCOMP_SET_MODE_FILTER: u64 = 1;
-const LINUX_SECCOMP_FILTER_FLAG_TSYNC: u64 = 1;
-const LINUX_SECCOMP_MAX_INSNS: usize = 64;
-const LINUX_LANDLOCK_CREATE_RULESET_VERSION: u64 = 1;
-const LINUX_LANDLOCK_RULE_PATH_BENEATH: u64 = 1;
-const LINUX_LANDLOCK_RULE_NET_PORT: u64 = 2;
-const LINUX_LANDLOCK_ABI_VERSION: i64 = 3;
-const LINUX_AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
-const LINUX_AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+const BOOT_SECCOMP_MAX_INSNS: usize = 64;
+const BOOT_LANDLOCK_ABI_VERSION: i64 = 3;
 
-const LINUX_DT_CHR: u8 = 2;
-const LINUX_DT_DIR: u8 = 4;
-const LINUX_DT_REG: u8 = 8;
-
-const LINUX_F_DUPFD: u64 = 0;
-const LINUX_F_GETFD: u64 = 1;
-const LINUX_F_SETFD: u64 = 2;
-const LINUX_F_GETFL: u64 = 3;
-const LINUX_F_SETFL: u64 = 4;
-const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
-
-const LINUX_ARCH_SET_FS: u64 = 0x1002;
-const LINUX_ARCH_GET_FS: u64 = 0x1003;
-
-const LINUX_PROT_READ: u64 = 0x1;
-const LINUX_PROT_WRITE: u64 = 0x2;
-const LINUX_PROT_EXEC: u64 = 0x4;
-const LINUX_MAP_PRIVATE: u64 = 0x02;
-const LINUX_MAP_FIXED: u64 = 0x10;
-const LINUX_MAP_ANONYMOUS: u64 = 0x20;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinuxSyscall {
-    Read,
-    Write,
-    Close,
-    Stat,
-    Fstat,
-    Lstat,
-    Poll,
-    Lseek,
-    Mmap,
-    Munmap,
-    Brk,
-    RtSigaction,
-    RtSigprocmask,
-    Ioctl,
-    Pread64,
-    Pwrite64,
-    Readv,
-    Writev,
-    Pipe,
-    SchedYield,
-    Dup,
-    Dup2,
-    Getpid,
-    Socket,
-    Connect,
-    Accept,
-    Sendto,
-    Recvfrom,
-    Shutdown,
-    Bind,
-    Listen,
-    Getsockname,
-    Getpeername,
-    Socketpair,
-    Setsockopt,
-    Getsockopt,
-    Exit,
-    Uname,
-    Fcntl,
-    Fsync,
-    Fdatasync,
-    Ftruncate,
-    Getcwd,
-    Chdir,
-    Rename,
-    Mkdir,
-    Rmdir,
-    Unlink,
-    Getuid,
-    Getgid,
-    Geteuid,
-    Getegid,
-    Getppid,
-    Prctl,
-    ArchPrctl,
-    Getdents64,
-    SetTidAddress,
-    ClockGettime,
-    ExitGroup,
-    EpollWait,
-    EpollCtl,
-    Openat,
-    Mkdirat,
-    Newfstatat,
-    Unlinkat,
-    Renameat,
-    Faccessat,
-    Ppoll,
-    EpollPwait,
-    TimerfdCreate,
-    Eventfd,
-    TimerfdSettime,
-    TimerfdGettime,
-    Accept4,
-    Eventfd2,
-    EpollCreate1,
-    Dup3,
-    Pipe2,
-    Renameat2,
-    Seccomp,
-    Getrandom,
-    LandlockCreateRuleset,
-    LandlockAddRule,
-    LandlockRestrictSelf,
-}
-
-const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
-    match (isa, nr) {
-        (TargetIsa::X86_64, 0) | (TargetIsa::Aarch64, 63) => Some(LinuxSyscall::Read),
-        (TargetIsa::X86_64, 1) | (TargetIsa::Aarch64, 64) => Some(LinuxSyscall::Write),
-        (TargetIsa::X86_64, 3) | (TargetIsa::Aarch64, 57) => Some(LinuxSyscall::Close),
-        (TargetIsa::X86_64, 4) => Some(LinuxSyscall::Stat),
-        (TargetIsa::X86_64, 5) | (TargetIsa::Aarch64, 80) => Some(LinuxSyscall::Fstat),
-        (TargetIsa::X86_64, 6) => Some(LinuxSyscall::Lstat),
-        (TargetIsa::X86_64, 7) => Some(LinuxSyscall::Poll),
-        (TargetIsa::X86_64, 8) | (TargetIsa::Aarch64, 62) => Some(LinuxSyscall::Lseek),
-        (TargetIsa::X86_64, 9) | (TargetIsa::Aarch64, 222) => Some(LinuxSyscall::Mmap),
-        (TargetIsa::X86_64, 11) | (TargetIsa::Aarch64, 215) => Some(LinuxSyscall::Munmap),
-        (TargetIsa::X86_64, 12) | (TargetIsa::Aarch64, 214) => Some(LinuxSyscall::Brk),
-        (TargetIsa::X86_64, 13) | (TargetIsa::Aarch64, 134) => Some(LinuxSyscall::RtSigaction),
-        (TargetIsa::X86_64, 14) | (TargetIsa::Aarch64, 135) => Some(LinuxSyscall::RtSigprocmask),
-        (TargetIsa::X86_64, 16) | (TargetIsa::Aarch64, 29) => Some(LinuxSyscall::Ioctl),
-        (TargetIsa::X86_64, 17) | (TargetIsa::Aarch64, 67) => Some(LinuxSyscall::Pread64),
-        (TargetIsa::X86_64, 18) | (TargetIsa::Aarch64, 68) => Some(LinuxSyscall::Pwrite64),
-        (TargetIsa::X86_64, 19) | (TargetIsa::Aarch64, 65) => Some(LinuxSyscall::Readv),
-        (TargetIsa::X86_64, 20) | (TargetIsa::Aarch64, 66) => Some(LinuxSyscall::Writev),
-        (TargetIsa::X86_64, 22) => Some(LinuxSyscall::Pipe),
-        (TargetIsa::X86_64, 24) | (TargetIsa::Aarch64, 124) => Some(LinuxSyscall::SchedYield),
-        (TargetIsa::X86_64, 32) | (TargetIsa::Aarch64, 23) => Some(LinuxSyscall::Dup),
-        (TargetIsa::X86_64, 33) => Some(LinuxSyscall::Dup2),
-        (TargetIsa::X86_64, 39) | (TargetIsa::Aarch64, 172) => Some(LinuxSyscall::Getpid),
-        (TargetIsa::X86_64, 41) | (TargetIsa::Aarch64, 198) => Some(LinuxSyscall::Socket),
-        (TargetIsa::X86_64, 42) | (TargetIsa::Aarch64, 203) => Some(LinuxSyscall::Connect),
-        (TargetIsa::X86_64, 43) | (TargetIsa::Aarch64, 202) => Some(LinuxSyscall::Accept),
-        (TargetIsa::X86_64, 44) | (TargetIsa::Aarch64, 206) => Some(LinuxSyscall::Sendto),
-        (TargetIsa::X86_64, 45) | (TargetIsa::Aarch64, 207) => Some(LinuxSyscall::Recvfrom),
-        (TargetIsa::X86_64, 48) | (TargetIsa::Aarch64, 210) => Some(LinuxSyscall::Shutdown),
-        (TargetIsa::X86_64, 49) | (TargetIsa::Aarch64, 200) => Some(LinuxSyscall::Bind),
-        (TargetIsa::X86_64, 50) | (TargetIsa::Aarch64, 201) => Some(LinuxSyscall::Listen),
-        (TargetIsa::X86_64, 51) | (TargetIsa::Aarch64, 204) => Some(LinuxSyscall::Getsockname),
-        (TargetIsa::X86_64, 52) | (TargetIsa::Aarch64, 205) => Some(LinuxSyscall::Getpeername),
-        (TargetIsa::X86_64, 53) | (TargetIsa::Aarch64, 199) => Some(LinuxSyscall::Socketpair),
-        (TargetIsa::X86_64, 54) | (TargetIsa::Aarch64, 208) => Some(LinuxSyscall::Setsockopt),
-        (TargetIsa::X86_64, 55) | (TargetIsa::Aarch64, 209) => Some(LinuxSyscall::Getsockopt),
-        (TargetIsa::X86_64, 60) | (TargetIsa::Aarch64, 93) => Some(LinuxSyscall::Exit),
-        (TargetIsa::X86_64, 63) | (TargetIsa::Aarch64, 160) => Some(LinuxSyscall::Uname),
-        (TargetIsa::X86_64, 72) | (TargetIsa::Aarch64, 25) => Some(LinuxSyscall::Fcntl),
-        (TargetIsa::X86_64, 74) | (TargetIsa::Aarch64, 82) => Some(LinuxSyscall::Fsync),
-        (TargetIsa::X86_64, 75) | (TargetIsa::Aarch64, 83) => Some(LinuxSyscall::Fdatasync),
-        (TargetIsa::X86_64, 77) | (TargetIsa::Aarch64, 46) => Some(LinuxSyscall::Ftruncate),
-        (TargetIsa::X86_64, 79) | (TargetIsa::Aarch64, 17) => Some(LinuxSyscall::Getcwd),
-        (TargetIsa::X86_64, 80) | (TargetIsa::Aarch64, 49) => Some(LinuxSyscall::Chdir),
-        (TargetIsa::X86_64, 82) => Some(LinuxSyscall::Rename),
-        (TargetIsa::X86_64, 83) => Some(LinuxSyscall::Mkdir),
-        (TargetIsa::X86_64, 84) => Some(LinuxSyscall::Rmdir),
-        (TargetIsa::X86_64, 87) => Some(LinuxSyscall::Unlink),
-        (TargetIsa::X86_64, 102) | (TargetIsa::Aarch64, 174) => Some(LinuxSyscall::Getuid),
-        (TargetIsa::X86_64, 104) | (TargetIsa::Aarch64, 176) => Some(LinuxSyscall::Getgid),
-        (TargetIsa::X86_64, 107) | (TargetIsa::Aarch64, 175) => Some(LinuxSyscall::Geteuid),
-        (TargetIsa::X86_64, 108) | (TargetIsa::Aarch64, 177) => Some(LinuxSyscall::Getegid),
-        (TargetIsa::X86_64, 110) | (TargetIsa::Aarch64, 173) => Some(LinuxSyscall::Getppid),
-        (TargetIsa::X86_64, 157) | (TargetIsa::Aarch64, 167) => Some(LinuxSyscall::Prctl),
-        (TargetIsa::X86_64, 158) => Some(LinuxSyscall::ArchPrctl),
-        (TargetIsa::X86_64, 217) | (TargetIsa::Aarch64, 61) => Some(LinuxSyscall::Getdents64),
-        (TargetIsa::X86_64, 218) | (TargetIsa::Aarch64, 96) => Some(LinuxSyscall::SetTidAddress),
-        (TargetIsa::X86_64, 228) | (TargetIsa::Aarch64, 113) => Some(LinuxSyscall::ClockGettime),
-        (TargetIsa::X86_64, 231) | (TargetIsa::Aarch64, 94) => Some(LinuxSyscall::ExitGroup),
-        (TargetIsa::X86_64, 232) => Some(LinuxSyscall::EpollWait),
-        (TargetIsa::X86_64, 233) | (TargetIsa::Aarch64, 21) => Some(LinuxSyscall::EpollCtl),
-        (TargetIsa::X86_64, 257) | (TargetIsa::Aarch64, 56) => Some(LinuxSyscall::Openat),
-        (TargetIsa::X86_64, 258) | (TargetIsa::Aarch64, 34) => Some(LinuxSyscall::Mkdirat),
-        (TargetIsa::X86_64, 262) | (TargetIsa::Aarch64, 79) => Some(LinuxSyscall::Newfstatat),
-        (TargetIsa::X86_64, 263) | (TargetIsa::Aarch64, 35) => Some(LinuxSyscall::Unlinkat),
-        (TargetIsa::X86_64, 264) | (TargetIsa::Aarch64, 38) => Some(LinuxSyscall::Renameat),
-        (TargetIsa::X86_64, 269) | (TargetIsa::Aarch64, 48) => Some(LinuxSyscall::Faccessat),
-        (TargetIsa::X86_64, 271) | (TargetIsa::Aarch64, 73) => Some(LinuxSyscall::Ppoll),
-        (TargetIsa::X86_64, 281) | (TargetIsa::Aarch64, 22) => Some(LinuxSyscall::EpollPwait),
-        (TargetIsa::X86_64, 283) | (TargetIsa::Aarch64, 85) => Some(LinuxSyscall::TimerfdCreate),
-        (TargetIsa::X86_64, 284) => Some(LinuxSyscall::Eventfd),
-        (TargetIsa::X86_64, 286) | (TargetIsa::Aarch64, 86) => Some(LinuxSyscall::TimerfdSettime),
-        (TargetIsa::X86_64, 287) | (TargetIsa::Aarch64, 87) => Some(LinuxSyscall::TimerfdGettime),
-        (TargetIsa::X86_64, 288) | (TargetIsa::Aarch64, 242) => Some(LinuxSyscall::Accept4),
-        (TargetIsa::X86_64, 290) | (TargetIsa::Aarch64, 19) => Some(LinuxSyscall::Eventfd2),
-        (TargetIsa::X86_64, 291) | (TargetIsa::Aarch64, 20) => Some(LinuxSyscall::EpollCreate1),
-        (TargetIsa::X86_64, 292) | (TargetIsa::Aarch64, 24) => Some(LinuxSyscall::Dup3),
-        (TargetIsa::X86_64, 293) | (TargetIsa::Aarch64, 59) => Some(LinuxSyscall::Pipe2),
-        (TargetIsa::X86_64, 316) | (TargetIsa::Aarch64, 276) => Some(LinuxSyscall::Renameat2),
-        (TargetIsa::X86_64, 317) | (TargetIsa::Aarch64, 277) => Some(LinuxSyscall::Seccomp),
-        (TargetIsa::X86_64, 318) | (TargetIsa::Aarch64, 278) => Some(LinuxSyscall::Getrandom),
-        (TargetIsa::X86_64 | TargetIsa::Aarch64, 444) => Some(LinuxSyscall::LandlockCreateRuleset),
-        (TargetIsa::X86_64 | TargetIsa::Aarch64, 445) => Some(LinuxSyscall::LandlockAddRule),
-        (TargetIsa::X86_64 | TargetIsa::Aarch64, 446) => Some(LinuxSyscall::LandlockRestrictSelf),
-        _ => None,
+fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
+    match isa {
+        TargetIsa::X86_64 => linux_abi::x86_64::lookup(nr),
+        TargetIsa::Aarch64 => linux_abi::aarch64::lookup(nr),
     }
 }
 
@@ -9579,13 +9385,13 @@ struct LinuxEpollEntry {
 
 #[derive(Clone, Copy)]
 struct LinuxEpollTable {
-    entries: [Option<LinuxEpollEntry>; LINUX_EPOLL_MAX_ENTRIES],
+    entries: [Option<LinuxEpollEntry>; BOOT_EPOLL_MAX_ENTRIES],
 }
 
 impl LinuxEpollTable {
     const fn new() -> Self {
         Self {
-            entries: [None; LINUX_EPOLL_MAX_ENTRIES],
+            entries: [None; BOOT_EPOLL_MAX_ENTRIES],
         }
     }
 }
@@ -9696,9 +9502,9 @@ struct LinuxProcState {
     warden: KernelWarden,
     sandbox: KernelSandbox,
     agent: KernelAgentPlane,
-    fds: [Option<LinuxFd>; LINUX_MAX_FDS],
-    pipes: [Option<LinuxPipe>; LINUX_MAX_PIPES],
-    epolls: [Option<LinuxEpollTable>; LINUX_MAX_EPOLLS],
+    fds: [Option<LinuxFd>; BOOT_MAX_FDS],
+    pipes: [Option<LinuxPipe>; BOOT_MAX_PIPES],
+    epolls: [Option<LinuxEpollTable>; BOOT_MAX_EPOLLS],
 }
 
 impl LinuxProcState {
@@ -9797,7 +9603,7 @@ fn alloc_linux_proc_state(
     let mut slot = Vec::new();
     slot.try_reserve_exact(1)
         .map_err(|_| "reason=loaded_memory")?;
-    let fds: [Option<LinuxFd>; LINUX_MAX_FDS] = [
+    let fds: [Option<LinuxFd>; BOOT_MAX_FDS] = [
         Some(LinuxFd::ConsoleIn),
         Some(LinuxFd::Console),
         Some(LinuxFd::Console),
@@ -9815,8 +9621,8 @@ fn alloc_linux_proc_state(
         None,
         None,
     ];
-    let pipes: [Option<LinuxPipe>; LINUX_MAX_PIPES] = [None, None, None, None, None, None, None, None];
-    let epolls: [Option<LinuxEpollTable>; LINUX_MAX_EPOLLS] = [None, None];
+    let pipes: [Option<LinuxPipe>; BOOT_MAX_PIPES] = [None, None, None, None, None, None, None, None];
+    let epolls: [Option<LinuxEpollTable>; BOOT_MAX_EPOLLS] = [None, None];
     slot.push(LinuxProcState {
         pid,
         brk_base,
@@ -10232,31 +10038,43 @@ fn linux_encode_stat(
     stat_va: u64,
     st: Ext4Stat,
 ) -> Result<i64, &'static str> {
-    let mut buf = [0u8; 144];
+    let mut buf = [0u8; linux_abi::x86_64::layout::stat::STRIDE];
     let len = match isa {
         TargetIsa::X86_64 => {
+            use linux_abi::x86_64::layout::stat as lay;
             buf[0..8].copy_from_slice(&1u64.to_le_bytes());
             buf[8..16].copy_from_slice(&u64::from(st.ino).to_le_bytes());
-            buf[16..24].copy_from_slice(&u64::from(st.nlink).to_le_bytes());
-            buf[24..28].copy_from_slice(&u32::from(st.mode).to_le_bytes());
-            buf[28..32].copy_from_slice(&1000u32.to_le_bytes());
-            buf[32..36].copy_from_slice(&1000u32.to_le_bytes());
-            buf[48..56].copy_from_slice(&i64::from(st.size).to_le_bytes());
+            buf[lay::ST_NLINK_OFFSET..lay::ST_NLINK_OFFSET + 8]
+                .copy_from_slice(&u64::from(st.nlink).to_le_bytes());
+            buf[lay::ST_MODE_OFFSET..lay::ST_MODE_OFFSET + 4]
+                .copy_from_slice(&u32::from(st.mode).to_le_bytes());
+            buf[lay::ST_UID_OFFSET..lay::ST_UID_OFFSET + 4]
+                .copy_from_slice(&1000u32.to_le_bytes());
+            buf[lay::ST_GID_OFFSET..lay::ST_GID_OFFSET + 4]
+                .copy_from_slice(&1000u32.to_le_bytes());
+            buf[lay::ST_SIZE_OFFSET..lay::ST_SIZE_OFFSET + 8]
+                .copy_from_slice(&i64::from(st.size).to_le_bytes());
             buf[56..64].copy_from_slice(&4096i64.to_le_bytes());
             buf[64..72].copy_from_slice(&i64::from(st.blocks_512).to_le_bytes());
-            144
+            lay::STRIDE
         }
         TargetIsa::Aarch64 => {
+            use linux_abi::aarch64::layout::stat as lay;
             buf[0..8].copy_from_slice(&1u64.to_le_bytes());
             buf[8..16].copy_from_slice(&u64::from(st.ino).to_le_bytes());
-            buf[16..20].copy_from_slice(&u32::from(st.mode).to_le_bytes());
-            buf[20..24].copy_from_slice(&u32::from(st.nlink).to_le_bytes());
-            buf[24..28].copy_from_slice(&1000u32.to_le_bytes());
-            buf[28..32].copy_from_slice(&1000u32.to_le_bytes());
-            buf[48..56].copy_from_slice(&i64::from(st.size).to_le_bytes());
+            buf[lay::ST_MODE_OFFSET..lay::ST_MODE_OFFSET + 4]
+                .copy_from_slice(&u32::from(st.mode).to_le_bytes());
+            buf[lay::ST_NLINK_OFFSET..lay::ST_NLINK_OFFSET + 4]
+                .copy_from_slice(&u32::from(st.nlink).to_le_bytes());
+            buf[lay::ST_UID_OFFSET..lay::ST_UID_OFFSET + 4]
+                .copy_from_slice(&1000u32.to_le_bytes());
+            buf[lay::ST_GID_OFFSET..lay::ST_GID_OFFSET + 4]
+                .copy_from_slice(&1000u32.to_le_bytes());
+            buf[lay::ST_SIZE_OFFSET..lay::ST_SIZE_OFFSET + 8]
+                .copy_from_slice(&i64::from(st.size).to_le_bytes());
             buf[56..60].copy_from_slice(&4096i32.to_le_bytes());
             buf[64..72].copy_from_slice(&i64::from(st.blocks_512).to_le_bytes());
-            128
+            lay::STRIDE
         }
     };
     match linux_write_user(enter, stat_va, &buf[..len])? {
@@ -10500,6 +10318,7 @@ fn linux_openat<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     mut services: Option<&mut I>,
+    isa: TargetIsa,
     dirfd: u64,
     path_va: u64,
     flags: u64,
@@ -10546,7 +10365,11 @@ fn linux_openat<I: LoadedIo>(
     let creat = (flags & LINUX_O_CREAT) != 0;
     let trunc = (flags & LINUX_O_TRUNC) != 0;
     let append = (flags & LINUX_O_APPEND) != 0;
-    let want_dir = (flags & LINUX_O_DIRECTORY) != 0;
+    let o_directory = match isa {
+        TargetIsa::X86_64 => linux_abi::x86_64::open::O_DIRECTORY,
+        TargetIsa::Aarch64 => linux_abi::aarch64::open::O_DIRECTORY,
+    };
+    let want_dir = (flags & o_directory) != 0;
 
     if let Some((stat, entries)) = match linux_virtual_dir(norm, budget) {
         Ok(v) => v,
@@ -11290,7 +11113,7 @@ fn linux_read_fd<I: LoadedIo>(
         .unwrap_or(EXT4_MAX_FILE_BYTES)
         .min(EXT4_MAX_FILE_BYTES);
     let idx = match usize::try_from(fd) {
-        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
     let read_pipe_idx = match proc.fds[idx] {
@@ -11626,7 +11449,7 @@ fn linux_write_fd<I: LoadedIo>(
         .unwrap_or(EXT4_MAX_FILE_BYTES)
         .min(EXT4_MAX_FILE_BYTES);
     let idx = match usize::try_from(fd) {
-        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
     let write_pipe_idx = match proc.fds[idx] {
@@ -11654,7 +11477,7 @@ fn linux_write_fd<I: LoadedIo>(
             return Ok(-LINUX_EPIPE);
         }
         let unread = pipe.buf.len().saturating_sub(pipe.pos);
-        let avail = LINUX_PIPE_CAP.saturating_sub(unread);
+        let avail = BOOT_PIPE_CAP.saturating_sub(unread);
         if avail == 0 {
             return Ok(-LINUX_EAGAIN);
         }
@@ -11871,7 +11694,7 @@ fn linux_write_fd<I: LoadedIo>(
             if *replied {
                 return Ok(-LINUX_EPIPE);
             }
-            let avail = LINUX_SERVER_TX_MAX.saturating_sub(tx_buf.len());
+            let avail = BOOT_SERVER_TX_MAX.saturating_sub(tx_buf.len());
             if avail == 0 {
                 return Ok(-LINUX_ENOSPC);
             }
@@ -11978,7 +11801,7 @@ fn linux_connect<I: LoadedIo>(
     }
     let ip = [sa[4], sa[5], sa[6], sa[7]];
     let idx = match usize::try_from(fd) {
-        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
     if let Some(LinuxFd::UdpSocket {
@@ -12084,7 +11907,7 @@ fn linux_bind<I: LoadedIo>(
         return Ok(-LINUX_EACCES);
     }
     let idx = match usize::try_from(fd) {
-        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
     let in_use = proc.fds.iter().enumerate().any(|(other, slot)| {
@@ -12147,7 +11970,7 @@ fn linux_accept<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     }
     let idx = match usize::try_from(fd) {
-        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
     let (port, seq) = match proc.fds[idx].as_mut() {
@@ -12169,7 +11992,7 @@ fn linux_accept<I: LoadedIo>(
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
     }
-    let Some(mut req_buf) = alloc_zeroed_buf(LINUX_SERVER_RX_MAX, budget) else {
+    let Some(mut req_buf) = alloc_zeroed_buf(BOOT_SERVER_RX_MAX, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
     let (conn, req_len) = match svc.net_tcp_accept(port, seq, req_buf.as_mut_slice()) {
@@ -12222,7 +12045,7 @@ fn linux_sendto<I: LoadedIo>(
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
     let idx = match usize::try_from(fd) {
-        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
     if !matches!(proc.fds[idx], Some(LinuxFd::UdpSocket { .. })) {
@@ -12275,7 +12098,7 @@ fn linux_udp_sendto<I: LoadedIo>(
         return Ok(-LINUX_EDESTADDRREQ);
     };
     let take = match usize::try_from(len) {
-        Ok(n) if n > 0 && n <= LINUX_UDP_MAX => n,
+        Ok(n) if n > 0 && n <= BOOT_UDP_MAX => n,
         _ => return Ok(-LINUX_EINVAL),
     };
     let Some(mut payload) = alloc_zeroed_buf(take, budget) else {
@@ -12323,7 +12146,7 @@ fn linux_udp_sendto<I: LoadedIo>(
     ) {
         return Ok(e);
     }
-    let Some(mut reply) = alloc_zeroed_buf(LINUX_UDP_MAX, budget) else {
+    let Some(mut reply) = alloc_zeroed_buf(BOOT_UDP_MAX, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
     let res = svc.net_udp(ip, port, payload.as_slice(), reply.as_mut_slice());
@@ -12366,7 +12189,7 @@ fn linux_recvfrom<I: LoadedIo>(
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
     let idx = match usize::try_from(fd) {
-        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
     let peer = match proc.fds[idx].as_ref() {
@@ -12404,7 +12227,7 @@ fn linux_getsock_or_peer_name<I: LoadedIo>(
     peer: bool,
 ) -> Result<i64, &'static str> {
     let idx = match usize::try_from(fd) {
-        Ok(i) if i < LINUX_MAX_FDS => i,
+        Ok(i) if i < BOOT_MAX_FDS => i,
         _ => return Ok(-LINUX_EBADF),
     };
     let guest_ip = services
@@ -12527,7 +12350,7 @@ fn linux_fsync<I: LoadedIo>(
     budget: &mut AllocBudget,
 ) -> i64 {
     let idx = match usize::try_from(fd) {
-        Ok(i) if i < LINUX_MAX_FDS => i,
+        Ok(i) if i < BOOT_MAX_FDS => i,
         _ => return -LINUX_EBADF,
     };
     let LinuxProcState { fds, warden, .. } = proc;
@@ -13264,14 +13087,14 @@ fn linux_dup_fd(
     let Ok(old_idx) = usize::try_from(oldfd) else {
         return -LINUX_EBADF;
     };
-    if old_idx >= LINUX_MAX_FDS || proc.fds[old_idx].is_none() {
+    if old_idx >= BOOT_MAX_FDS || proc.fds[old_idx].is_none() {
         return -LINUX_EBADF;
     }
     if let Some(newfd) = target_opt {
         let Ok(new_idx) = usize::try_from(newfd) else {
             return -LINUX_EBADF;
         };
-        if new_idx >= LINUX_MAX_FDS {
+        if new_idx >= BOOT_MAX_FDS {
             return -LINUX_EBADF;
         }
         if old_idx == new_idx {
@@ -13346,7 +13169,7 @@ fn linux_fcntl(
             let Ok(min_fd) = usize::try_from(arg) else {
                 return -LINUX_EINVAL;
             };
-            if min_fd >= LINUX_MAX_FDS {
+            if min_fd >= BOOT_MAX_FDS {
                 return -LINUX_EMFILE;
             }
             linux_dup_fd(proc, fd, None, min_fd, false, budget)
@@ -13451,11 +13274,11 @@ fn linux_arch_prctl(
     addr: u64,
 ) -> Result<i64, &'static str> {
     match code {
-        LINUX_ARCH_SET_FS => {
+        linux_abi::x86_64::arch_prctl::ARCH_SET_FS => {
             proc.fs_base = addr;
             Ok(0)
         }
-        LINUX_ARCH_GET_FS => {
+        linux_abi::x86_64::arch_prctl::ARCH_GET_FS => {
             let wire = proc.fs_base.to_le_bytes();
             match linux_write_user(enter, addr, &wire)? {
                 Ok(()) => Ok(0),
@@ -13487,7 +13310,7 @@ fn linux_install_seccomp_filter<I: LoadedIo>(
     let filter_va = u64::from_le_bytes([
         fprog[8], fprog[9], fprog[10], fprog[11], fprog[12], fprog[13], fprog[14], fprog[15],
     ]);
-    if count == 0 || count > LINUX_SECCOMP_MAX_INSNS || filter_va == 0 {
+    if count == 0 || count > BOOT_SECCOMP_MAX_INSNS || filter_va == 0 {
         return Ok(-LINUX_EINVAL);
     }
     let byte_len = count * 8;
@@ -13607,7 +13430,7 @@ fn linux_landlock_create_ruleset(
         if attr_va != 0 || size != 0 {
             return Ok(-LINUX_EINVAL);
         }
-        return Ok(LINUX_LANDLOCK_ABI_VERSION);
+        return Ok(BOOT_LANDLOCK_ABI_VERSION);
     }
     if flags != 0 || attr_va == 0 || !(8..=64).contains(&size) {
         return Ok(-LINUX_EINVAL);
@@ -14023,7 +13846,7 @@ fn linux_fd_poll_mask(proc: &LinuxProcState, idx: usize) -> u32 {
             };
             if pipe.readers == 0 {
                 LINUX_POLLERR
-            } else if pipe.buf.len().saturating_sub(pipe.pos) < LINUX_PIPE_CAP {
+            } else if pipe.buf.len().saturating_sub(pipe.pos) < BOOT_PIPE_CAP {
                 LINUX_POLLOUT
             } else {
                 0
@@ -14046,7 +13869,7 @@ fn linux_fd_poll_mask(proc: &LinuxProcState, idx: usize) -> u32 {
             if !*shutdown_wr
                 && let Some(tx) = proc.pipes.get(*tx_pipe).and_then(Option::as_ref)
                 && tx.readers > 0
-                && tx.buf.len().saturating_sub(tx.pos) < LINUX_PIPE_CAP
+                && tx.buf.len().saturating_sub(tx.pos) < BOOT_PIPE_CAP
             {
                 m |= LINUX_POLLOUT;
             }
@@ -14163,13 +13986,13 @@ fn linux_poll(
     let Ok(n) = usize::try_from(nfds) else {
         return Ok(-LINUX_EINVAL);
     };
-    if n > LINUX_MAX_FDS {
+    if n > BOOT_MAX_FDS {
         return Ok(-LINUX_EINVAL);
     }
     if n == 0 {
         return Ok(0);
     }
-    let mut entries = [(0i32, 0u16, 0u16); LINUX_MAX_FDS];
+    let mut entries = [(0i32, 0u16, 0u16); BOOT_MAX_FDS];
     for (i, slot) in entries.iter_mut().take(n).enumerate() {
         let Some(ptr) = fds_va.checked_add((i * 8) as u64) else {
             return Ok(-LINUX_EFAULT);
@@ -14494,7 +14317,7 @@ fn linux_epoll_ctl(
         return Ok(-LINUX_EBADF);
     };
     let Some(&LinuxFd::Epoll(ep_slot)) = proc.fds.get(ep_idx).and_then(Option::as_ref) else {
-        return Ok(if ep_idx < LINUX_MAX_FDS && proc.fds[ep_idx].is_some() {
+        return Ok(if ep_idx < BOOT_MAX_FDS && proc.fds[ep_idx].is_some() {
             -LINUX_EINVAL
         } else {
             -LINUX_EBADF
@@ -14503,7 +14326,7 @@ fn linux_epoll_ctl(
     let Ok(t_idx) = usize::try_from(target_fd) else {
         return Ok(-LINUX_EBADF);
     };
-    if t_idx >= LINUX_MAX_FDS || proc.fds[t_idx].is_none() {
+    if t_idx >= BOOT_MAX_FDS || proc.fds[t_idx].is_none() {
         return Ok(-LINUX_EBADF);
     }
     if t_idx == ep_idx {
@@ -14513,17 +14336,28 @@ fn linux_epoll_ctl(
         if event_va == 0 {
             return Ok(-LINUX_EFAULT);
         }
-        // Clean-room ABI (§32.7): `struct epoll_event` is packed 12 B on x86_64
-        // (events@0, data@4) and naturally aligned 16 B on aarch64 (events@0, data@8).
-        let (ev_size, data_off) = match isa {
-            TargetIsa::X86_64 => (12usize, 4usize),
-            TargetIsa::Aarch64 => (16usize, 8usize),
+        let (ev_size, ev_off, data_off) = match isa {
+            TargetIsa::X86_64 => (
+                linux_abi::x86_64::layout::epoll_event::STRIDE,
+                linux_abi::x86_64::layout::epoll_event::EVENTS_OFFSET,
+                linux_abi::x86_64::layout::epoll_event::DATA_OFFSET,
+            ),
+            TargetIsa::Aarch64 => (
+                linux_abi::aarch64::layout::epoll_event::STRIDE,
+                linux_abi::aarch64::layout::epoll_event::EVENTS_OFFSET,
+                linux_abi::aarch64::layout::epoll_event::DATA_OFFSET,
+            ),
         };
-        let mut raw = [0u8; 16];
+        let mut raw = [0u8; linux_abi::aarch64::layout::epoll_event::STRIDE];
         if let Err(errno) = linux_read_user(enter, event_va, &mut raw[..ev_size])? {
             return Ok(errno);
         }
-        let events = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let events = u32::from_le_bytes([
+            raw[ev_off],
+            raw[ev_off + 1],
+            raw[ev_off + 2],
+            raw[ev_off + 3],
+        ]);
         let data = u64::from_le_bytes([
             raw[data_off],
             raw[data_off + 1],
@@ -14598,14 +14432,14 @@ fn linux_epoll_wait(
     let Ok(max_ev) = usize::try_from(maxevents) else {
         return Ok(-LINUX_EINVAL);
     };
-    if max_ev == 0 || max_ev > LINUX_EPOLL_MAX_ENTRIES {
+    if max_ev == 0 || max_ev > BOOT_EPOLL_MAX_ENTRIES {
         return Ok(-LINUX_EINVAL);
     }
     let Ok(ep_idx) = usize::try_from(epfd) else {
         return Ok(-LINUX_EBADF);
     };
     let Some(&LinuxFd::Epoll(ep_slot)) = proc.fds.get(ep_idx).and_then(Option::as_ref) else {
-        return Ok(if ep_idx < LINUX_MAX_FDS && proc.fds[ep_idx].is_some() {
+        return Ok(if ep_idx < BOOT_MAX_FDS && proc.fds[ep_idx].is_some() {
             -LINUX_EINVAL
         } else {
             -LINUX_EBADF
@@ -14614,7 +14448,7 @@ fn linux_epoll_wait(
     let Some(table) = proc.epolls.get(ep_slot).and_then(Option::as_ref).copied() else {
         return Ok(-LINUX_EINVAL);
     };
-    let mut ready = [(0u32, 0u64); LINUX_EPOLL_MAX_ENTRIES];
+    let mut ready = [(0u32, 0u64); BOOT_EPOLL_MAX_ENTRIES];
     let mut count = 0usize;
     for pass in 0..2 {
         count = 0;
@@ -14637,16 +14471,24 @@ fn linux_epoll_wait(
             break;
         }
     }
-    let (ev_size, data_off) = match isa {
-        TargetIsa::X86_64 => (12usize, 4usize),
-        TargetIsa::Aarch64 => (16usize, 8usize),
+    let (ev_size, ev_off, data_off) = match isa {
+        TargetIsa::X86_64 => (
+            linux_abi::x86_64::layout::epoll_event::STRIDE,
+            linux_abi::x86_64::layout::epoll_event::EVENTS_OFFSET,
+            linux_abi::x86_64::layout::epoll_event::DATA_OFFSET,
+        ),
+        TargetIsa::Aarch64 => (
+            linux_abi::aarch64::layout::epoll_event::STRIDE,
+            linux_abi::aarch64::layout::epoll_event::EVENTS_OFFSET,
+            linux_abi::aarch64::layout::epoll_event::DATA_OFFSET,
+        ),
     };
     for (i, &(events, data)) in ready.iter().take(count).enumerate() {
         let Some(ptr) = events_va.checked_add((i * ev_size) as u64) else {
             return Ok(-LINUX_EFAULT);
         };
-        let mut raw = [0u8; 16];
-        raw[0..4].copy_from_slice(&events.to_le_bytes());
+        let mut raw = [0u8; linux_abi::aarch64::layout::epoll_event::STRIDE];
+        raw[ev_off..ev_off + 4].copy_from_slice(&events.to_le_bytes());
         raw[data_off..data_off + 8].copy_from_slice(&data.to_le_bytes());
         if let Err(errno) = linux_write_user(enter, ptr, &raw[..ev_size])? {
             return Ok(errno);
@@ -14713,7 +14555,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             }
         }
         LinuxSyscall::Openat => {
-            linux_openat(enter, proc, services, args[0], args[1], args[2], budget)
+            linux_openat(enter, proc, services, isa, args[0], args[1], args[2], budget)
         }
         LinuxSyscall::Close => {
             let Ok(idx) = usize::try_from(args[0]) else {
@@ -14971,9 +14813,9 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                 _ => return Ok(-LINUX_ESPIPE),
             };
             let base = match args[2] {
-                0 => 0i64,
-                1 => *cur as i64,
-                2 => len as i64,
+                LINUX_SEEK_SET => 0i64,
+                LINUX_SEEK_CUR => *cur as i64,
+                LINUX_SEEK_END => len as i64,
                 _ => return Ok(-LINUX_EINVAL),
             };
             let Some(next) = base.checked_add(args[1] as i64) else {
@@ -15180,6 +15022,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             }
         }
         LinuxSyscall::SchedYield | LinuxSyscall::Exit | LinuxSyscall::ExitGroup => Ok(0),
+        LinuxSyscall::MemfdCreate => Ok(-LINUX_ENOSYS),
     }
 }
 
@@ -15370,8 +15213,8 @@ fn run_linux_instance<I: LoadedIo>(
             && !proc_state.sandbox.seccomp_filters.is_empty()
         {
             let arch = match isa {
-                TargetIsa::X86_64 => LINUX_AUDIT_ARCH_X86_64,
-                TargetIsa::Aarch64 => LINUX_AUDIT_ARCH_AARCH64,
+                TargetIsa::X86_64 => linux_abi::x86_64::audit::AUDIT_ARCH,
+                TargetIsa::Aarch64 => linux_abi::aarch64::audit::AUDIT_ARCH,
             };
             let sdata = SeccompData {
                 nr: nr as u32,
@@ -17864,7 +17707,7 @@ mod tests {
             lsys(0, [3, va_dst2k, 2000, 0, 0, 0], None, false),
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
             // openat("/data/sub", O_RDONLY|O_DIRECTORY) -> fd 3; getdents64; close
-            lsys(257, [at_fdcwd, p_sub, LINUX_O_DIRECTORY, 0, 0, 0], None, false),
+            lsys(257, [at_fdcwd, p_sub, linux_abi::x86_64::open::O_DIRECTORY, 0, 0, 0], None, false),
             lsys(217, [3, va_dents, 512, 0, 0, 0], None, false),
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
             // faccessat("/data/sub/fin.bin", R_OK|W_OK=6) -> 0
@@ -17884,8 +17727,8 @@ mod tests {
             lsys(16, [1, 0x5401, 0, 0, 0, 0], None, false),
             lsys(228, [1, va_ts1, 0, 0, 0, 0], None, false),
             lsys(228, [1, va_ts2, 0, 0, 0, 0], None, false),
-            lsys(158, [LINUX_ARCH_SET_FS, p_fs_val, 0, 0, 0, 0], None, false),
-            lsys(158, [LINUX_ARCH_GET_FS, va_fs, 0, 0, 0, 0], None, false),
+            lsys(158, [linux_abi::x86_64::arch_prctl::ARCH_SET_FS, p_fs_val, 0, 0, 0, 0], None, false),
+            lsys(158, [linux_abi::x86_64::arch_prctl::ARCH_GET_FS, va_fs, 0, 0, 0, 0], None, false),
             // unlinkat("/data/sub/fin.bin", 0) -> 0 (Witness record #4)
             lsys(263, [at_fdcwd, p_fin, 0, 0, 0, 0], None, false),
             // openat("/proc/self/witness", O_RDONLY) -> fd 3; read; close
@@ -18479,8 +18322,8 @@ mod tests {
                 //    add rules + port 8080, restrict_self!
                 lsys(444, [0, 0, LINUX_LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0], None, false),
                 lsys(444, [i_ll_attr, 16, 0, 0, 0, 0], None, false), // fd 3
-                lsys(257, [at_fdcwd, ip_sandbox, LINUX_O_DIRECTORY, 0, 0, 0], None, false), // fd 4
-                lsys(257, [at_fdcwd, ip_proc_self, LINUX_O_DIRECTORY, 0, 0, 0], None, false), // fd 5
+                lsys(257, [at_fdcwd, ip_sandbox, linux_abi::x86_64::open::O_DIRECTORY, 0, 0, 0], None, false), // fd 4
+                lsys(257, [at_fdcwd, ip_proc_self, linux_abi::x86_64::open::O_DIRECTORY, 0, 0, 0], None, false), // fd 5
                 lsys(445, [3, LINUX_LANDLOCK_RULE_PATH_BENEATH, i_ll_path_sb, 0, 0, 0], None, false),
                 lsys(445, [3, LINUX_LANDLOCK_RULE_PATH_BENEATH, i_ll_path_proc, 0, 0, 0], None, false),
                 lsys(445, [3, LINUX_LANDLOCK_RULE_NET_PORT, i_ll_port_8080, 0, 0, 0], None, false),
@@ -18572,7 +18415,7 @@ mod tests {
                 Seen::Linux(0),
                 Seen::Linux((-LINUX_EPERM) as u64),
                 Seen::Linux(4),
-                Seen::Linux(LINUX_LANDLOCK_ABI_VERSION as u64),
+                Seen::Linux(BOOT_LANDLOCK_ABI_VERSION as u64),
                 Seen::Retire,
             ]
         );
@@ -18836,7 +18679,14 @@ mod tests {
                 lsys(21, [3, LINUX_EPOLL_CTL_ADD, 4, j_ep_ev_arm, 0, 0], None, false),
                 lsys(22, [3, j_ep_out, 4, 10, 0, 0], None, false), // epoll_pwait -> 1
                 lsys(73, [j_pollfds, 2, 0, 0, 0, 0], None, false), // ppoll -> 2 ready (fd4+fd5)
-                lsys(199, [1, LINUX_SOCK_STREAM, 0, j_sv_buf, 0, 0], None, false), // socketpair -> 0
+                lsys(199, [1, LINUX_SOCK_STREAM, 0, j_sv_buf, 0, 0], None, false), // socketpair -> 0 (fds 6, 7)
+                // Clean-room ISA divergence checks (fos-58ky4):
+                // aarch64 O_DIRECTORY is 0x4000 (-> -ENOTDIR on /dev/mcp), while x86_64's 0x10000 is not!
+                lsys(56, [at_fdcwd, jp_dev_mcp, linux_abi::aarch64::open::O_DIRECTORY, 0, 0, 0], None, false),
+                lsys(56, [at_fdcwd, jp_dev_mcp, linux_abi::x86_64::open::O_DIRECTORY, 0, 0, 0], None, false),
+                lsys(57, [8, 0, 0, 0, 0, 0], None, false),
+                // x86_64-only arch_prctl (158) has no aarch64 row -> -ENOSYS!
+                lsys(158, [0; 6], None, false),
                 lsys(94, [0; 6], Some(0), false),
             ],
             false,
@@ -18856,6 +18706,10 @@ mod tests {
                 Seen::Linux(1),
                 Seen::Linux(2),
                 Seen::Linux(0),
+                Seen::Linux((-LINUX_ENOTDIR) as u64),
+                Seen::Linux(8),
+                Seen::Linux(0),
+                Seen::Linux((-LINUX_ENOSYS) as u64),
                 Seen::Retire,
             ]
         );

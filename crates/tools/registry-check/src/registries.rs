@@ -446,8 +446,11 @@ fn check_linux_observations(doc: &Document, text: &str) -> Result<(), RegistryFi
 }
 
 /// `scripts/probe_linux_layouts.py` (`probe:sentinel-v1`), frozen here independently of it:
-/// one traced call, four buffer alignments, two sentinel bytes and two controlled variants.
-const SENTINEL_CALL: &str = "fstat";
+/// four buffer alignments, two sentinel bytes, two controlled variants, two C libraries
+/// (`musl` and `glibc`), and two independent compilers (`gcc` and `clang`) on a struct-free C probe.
+const SENTINEL_CALLS: [&str; 2] = ["fstat", "newfstatat"];
+const SENTINEL_LIBCS: [&str; 2] = ["musl", "glibc"];
+const SENTINEL_COMPILERS: [&str; 2] = ["gcc", "clang"];
 const SENTINEL_ALIGNMENTS: [u64; 4] = [0, 1, 3, 8];
 const SENTINEL_BYTES: [u64; 2] = [0xA5, 0x5A];
 const SENTINEL_VARIANTS: u64 = 2;
@@ -462,20 +465,58 @@ const SENTINEL_FIELDS: [&str; 9] = [
     "st_mtime",
     "st_mtime_nsec",
 ];
-const LAYOUT_KEYS: [&str; 9] = [
+const SENTINEL_EPOLL_FIELDS: [&str; 2] = ["events", "data"];
+const SENTINEL_UTSNAME_FIELDS: [&str; 6] = [
+    "sysname",
+    "nodename",
+    "release",
+    "version",
+    "machine",
+    "domainname",
+];
+const SENTINEL_IOVEC_FIELDS: [&str; 2] = ["iov_base", "iov_len"];
+const SENTINEL_PIPEFD_PAIR_FIELDS: [&str; 2] = ["read_fd", "write_fd"];
+const LAYOUT_KEYS: [&str; 10] = [
     "source",
     "isa",
     "embedding",
     "observer_sha256",
+    "probe_c_sha256",
     "alignments",
     "sentinels",
     "variants",
-    "events",
+    "cross_checks",
     "layouts",
 ];
-/// `scripts/probe_linux_constants.py` (`probe:constants-v1`): open and poll values are single bits.
-const CONSTANT_GROUPS: [&str; 6] = ["syscalls", "errno", "open", "seek", "poll", "ioctl"];
-const CONSTANT_KEYS: [&str; 10] = [
+/// `scripts/probe_linux_constants.py` (`probe:constants-v1`): single-bit groups enforce powers of two,
+/// `dirfd` carries signed `i32` values (`AT_FDCWD`), and `arch_prctl` is present only on `x86_64`.
+const CONSTANT_GROUPS: [&str; 24] = [
+    "syscalls",
+    "errno",
+    "open",
+    "dirfd",
+    "at",
+    "seek",
+    "poll",
+    "ioctl",
+    "af",
+    "sock",
+    "epoll",
+    "eventfd",
+    "clock",
+    "prctl",
+    "seccomp",
+    "seccomp_flag",
+    "audit",
+    "landlock_flag",
+    "landlock_rule",
+    "dirent",
+    "fcntl",
+    "arch_prctl",
+    "prot",
+    "map",
+];
+const CONSTANT_KEYS: [&str; 28] = [
     "source",
     "isa",
     "embedding",
@@ -483,10 +524,45 @@ const CONSTANT_KEYS: [&str; 10] = [
     "syscalls",
     "errno",
     "open",
+    "dirfd",
+    "at",
     "seek",
     "poll",
     "ioctl",
+    "af",
+    "sock",
+    "epoll",
+    "eventfd",
+    "clock",
+    "prctl",
+    "seccomp",
+    "seccomp_flag",
+    "audit",
+    "landlock_flag",
+    "landlock_rule",
+    "dirent",
+    "fcntl",
+    "arch_prctl",
+    "prot",
+    "map",
 ];
+const SINGLE_BIT_GROUPS: [&str; 8] = [
+    "open",
+    "at",
+    "poll",
+    "eventfd",
+    "seccomp_flag",
+    "landlock_flag",
+    "prot",
+    "map",
+];
+const SIGNED_FLAG_GROUPS: [&str; 1] = ["dirfd"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum ObservedValue {
+    Unsigned(u64),
+    Signed(i64),
+}
 
 type Observation = BTreeMap<String, json::Value>;
 
@@ -522,8 +598,117 @@ fn retained_observations<'a>(
     Some(records)
 }
 
-/// Recheck the sentinel derivation: one call throughout, every field inside the stride at a
-/// position aligned to its span, and the record aligned to its widest field.
+fn is_dotted_version(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    (parts.len() == 2 || parts.len() == 3)
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn sentinel_events_call(
+    events: &[json::Value],
+    expected_len: usize,
+) -> Option<(&str, u64)> {
+    if events.len() != expected_len {
+        return None;
+    }
+    let first = events.first()?.as_arr()?;
+    if first.len() != 2 {
+        return None;
+    }
+    let call = first[0].as_str()?;
+    let nr = first[1].as_u64()?;
+    if !SENTINEL_CALLS.contains(&call) || events.iter().any(|event| event != &events[0]) {
+        return None;
+    }
+    Some((call, nr))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LayoutMode {
+    Natural,
+    Packed,
+    ByteArray,
+}
+
+type ValidatedLayout = (u64, u64, BTreeMap<&'static str, (u64, u64)>);
+
+fn validate_layout_record(
+    entry: &Observation,
+    expected_fields: &[&'static str],
+    mode: LayoutMode,
+) -> Option<ValidatedLayout> {
+    let stride = entry.get("stride")?.as_u64()?;
+    let align = entry.get("align")?.as_u64()?;
+    let fields = entry.get("fields")?.as_obj()?;
+    if entry.len() != 3
+        || align == 0
+        || !align.is_power_of_two()
+        || stride == 0
+        || !stride.is_multiple_of(align)
+        || fields.len() != expected_fields.len()
+    {
+        return None;
+    }
+    let mut widest = 0u64;
+    let mut slot_span = None;
+    let mut parsed = BTreeMap::new();
+    for (idx, &name) in expected_fields.iter().enumerate() {
+        let field = fields.get(name)?.as_obj()?;
+        let offset = field.get("offset")?.as_u64()?;
+        let span = field.get("span")?.as_u64()?;
+        if field.len() != 2 || span == 0 || offset.checked_add(span)? > stride {
+            return None;
+        }
+        match mode {
+            LayoutMode::ByteArray => {
+                let expected_span = *slot_span.get_or_insert(span);
+                let expected_offset = (idx as u64).checked_mul(expected_span)?;
+                if span != expected_span || offset != expected_offset {
+                    return None;
+                }
+            }
+            LayoutMode::Natural | LayoutMode::Packed => {
+                let natural = span.checked_next_power_of_two()?;
+                let req_align = if mode == LayoutMode::Packed {
+                    align.min(natural)
+                } else {
+                    natural
+                };
+                if !offset.is_multiple_of(req_align) {
+                    return None;
+                }
+                widest = widest.max(natural);
+            }
+        }
+        parsed.insert(name, (offset, span));
+    }
+    match mode {
+        LayoutMode::ByteArray => {
+            let expected_stride = slot_span?.checked_mul(expected_fields.len() as u64)?;
+            if align != 1 || stride != expected_stride {
+                return None;
+            }
+        }
+        LayoutMode::Natural | LayoutMode::Packed => {
+            let stride_pow2 = 1u64 << stride.trailing_zeros();
+            let expected_align = if mode == LayoutMode::Packed {
+                widest.min(stride_pow2)
+            } else {
+                widest
+            };
+            if align != expected_align {
+                return None;
+            }
+        }
+    }
+    Some((stride, align, parsed))
+}
+
+/// Recheck the sentinel derivation and multi-library / dual-compiler agreement:
+/// both `musl` and `glibc`, each with both `gcc` and `clang`, `byte_identical == true`,
+/// consistent traced calls per library, and identical `stat` offsets/spans/stride/align.
 fn sentinel_layout(
     record: &Observation,
 ) -> Option<BTreeMap<(&'static str, &'static str), [u64; 3]>> {
@@ -535,52 +720,87 @@ fn sentinel_layout(
             .map(json::Value::as_u64)
             .collect()
     };
-    let events = record.get("events")?.as_arr()?;
-    let first = events.first()?.as_arr()?;
-    let expected = 2 * (1 + SENTINEL_ALIGNMENTS.len() * SENTINEL_BYTES.len());
+    let probe_c_digest = record
+        .get("probe_c_sha256")
+        .and_then(json::Value::as_str)
+        .filter(|s| is_valid_hex64(s))?;
+    let _ = probe_c_digest;
     if ints("alignments")? != SENTINEL_ALIGNMENTS
         || ints("sentinels")? != SENTINEL_BYTES
         || record.get("variants")?.as_u64()? != SENTINEL_VARIANTS
-        || events.len() != expected
-        || first.len() != 2
-        || first[0].as_str() != Some(SENTINEL_CALL)
-        || first[1].as_u64().is_none()
-        || events.iter().any(|event| event != &events[0])
     {
         return None;
     }
     let layouts = record.get("layouts")?.as_obj()?;
-    let stat = layouts.get("stat")?.as_obj()?;
-    let stride = stat.get("stride")?.as_u64()?;
-    let align = stat.get("align")?.as_u64()?;
-    let fields = stat.get("fields")?.as_obj()?;
-    if layouts.len() != 1
-        || stat.len() != 3
-        || align == 0
-        || stride == 0
-        || !stride.is_multiple_of(align)
-        || fields.len() != SENTINEL_FIELDS.len()
-    {
+    let specs: [(&'static str, &[&'static str], LayoutMode); 5] = [
+        ("stat", &SENTINEL_FIELDS, LayoutMode::Natural),
+        ("epoll_event", &SENTINEL_EPOLL_FIELDS, LayoutMode::Packed),
+        ("utsname", &SENTINEL_UTSNAME_FIELDS, LayoutMode::ByteArray),
+        ("iovec", &SENTINEL_IOVEC_FIELDS, LayoutMode::Natural),
+        ("pipefd_pair", &SENTINEL_PIPEFD_PAIR_FIELDS, LayoutMode::Natural),
+    ];
+    if layouts.len() != specs.len() {
         return None;
     }
-    let mut widest = 0;
     let mut found = BTreeMap::new();
-    for name in SENTINEL_FIELDS {
-        let field = fields.get(name)?.as_obj()?;
-        let offset = field.get("offset")?.as_u64()?;
-        let span = field.get("span")?.as_u64()?;
-        let natural = span.checked_next_power_of_two()?;
-        if field.len() != 2
-            || span == 0
-            || offset.checked_add(span)? > stride
-            || !offset.is_multiple_of(natural)
+    let mut canonical_stat = None;
+    for (layout_name, expected_fields, mode) in specs {
+        let entry = layouts.get(layout_name)?.as_obj()?;
+        let validated = validate_layout_record(entry, expected_fields, mode)?;
+        for (&name, &(offset, _span)) in &validated.2 {
+            found.insert((layout_name, name), [offset, validated.0, validated.1]);
+        }
+        if layout_name == "stat" {
+            canonical_stat = Some(validated);
+        }
+    }
+    let canonical_stat = canonical_stat?;
+
+    let runs_per_variant = SENTINEL_ALIGNMENTS.len() * SENTINEL_BYTES.len();
+    let expected_py_events = (SENTINEL_VARIANTS as usize) * (1 + runs_per_variant);
+    let expected_c_events = (SENTINEL_VARIANTS as usize) * runs_per_variant;
+    let cross_checks = record.get("cross_checks")?.as_obj()?;
+    if cross_checks.len() != SENTINEL_LIBCS.len() {
+        return None;
+    }
+    for libc_name in SENTINEL_LIBCS {
+        let cc = cross_checks.get(libc_name)?.as_obj()?;
+        let libc_version = cc.get("libc_version").and_then(json::Value::as_str)?;
+        let call = cc.get("call").and_then(json::Value::as_str)?;
+        let events = cc.get("events")?.as_arr()?;
+        let compilers = cc.get("compilers")?.as_obj()?;
+        if cc.len() != 4
+            || !is_dotted_version(libc_version)
+            || !SENTINEL_CALLS.contains(&call)
+            || compilers.len() != SENTINEL_COMPILERS.len()
         {
             return None;
         }
-        widest = widest.max(natural);
-        found.insert(("stat", name), [offset, stride, align]);
+        let (traced_call, traced_nr) = sentinel_events_call(events, expected_py_events)?;
+        if traced_call != call {
+            return None;
+        }
+        for cname in SENTINEL_COMPILERS {
+            let comp = compilers.get(cname)?.as_obj()?;
+            let version = comp.get("version").and_then(json::Value::as_str)?;
+            let c_events = comp.get("events")?.as_arr()?;
+            let byte_identical = matches!(comp.get("byte_identical"), Some(json::Value::Bool(true)));
+            let comp_stat_obj = comp.get("stat")?.as_obj()?;
+            if comp.len() != 4 || !is_dotted_version(version) || !byte_identical {
+                return None;
+            }
+            let (c_call, c_nr) = sentinel_events_call(c_events, expected_c_events)?;
+            if c_call != traced_call || c_nr != traced_nr {
+                return None;
+            }
+            let comp_stat =
+                validate_layout_record(comp_stat_obj, &SENTINEL_FIELDS, LayoutMode::Natural)?;
+            if comp_stat != canonical_stat {
+                return None;
+            }
+        }
     }
-    (align == widest).then_some(found)
+    Some(found)
 }
 
 /// Every layout row is its own ISA's retained sentinel observation, and every observed field has a row.
@@ -596,6 +816,17 @@ fn check_linux_layouts(doc: &Document, text: &str) -> Result<(), RegistryFinding
     let observations = json::parse_object(text).map_err(|_| invalid())?;
     let records =
         retained_observations(&observations, "sentinel-v1", &LAYOUT_KEYS).ok_or_else(invalid)?;
+    let mut probe_c = None;
+    for (_, record) in &records {
+        let digest = record
+            .get("probe_c_sha256")
+            .and_then(json::Value::as_str)
+            .filter(|s| is_valid_hex64(s))
+            .ok_or_else(invalid)?;
+        if probe_c.replace(digest).is_some_and(|other| other != digest) {
+            return Err(invalid());
+        }
+    }
     let rows = doc
         .arrays
         .get("layouts")
@@ -637,23 +868,41 @@ fn check_linux_layouts(doc: &Document, text: &str) -> Result<(), RegistryFinding
     Ok(())
 }
 
-/// Recheck what the constants probe enforced: distinct values per group, single bits for open and poll.
-fn observed_constants(record: &Observation) -> Option<BTreeMap<(&'static str, &str), u64>> {
+/// Recheck what the constants probe enforced: distinct values per group, single bits for bitmask groups,
+/// signed `i32` for `dirfd`, and empty `arch_prctl` only on `aarch64`.
+fn observed_constants<'a>(
+    arch: &str,
+    record: &'a Observation,
+) -> Option<BTreeMap<(&'static str, &'a str), ObservedValue>> {
     let mut found = BTreeMap::new();
     for group in CONSTANT_GROUPS {
         let values = record.get(group)?.as_obj()?;
         let mut distinct = BTreeSet::new();
+        let is_signed = SIGNED_FLAG_GROUPS.contains(&group);
         for (name, value) in values {
-            let value = value.as_u64()?;
-            if !abi_ident(name)
-                || !distinct.insert(value)
-                || (matches!(group, "open" | "poll") && !value.is_power_of_two())
-            {
+            let parsed = if is_signed {
+                let v = value.as_i64()?;
+                if !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v) {
+                    return None;
+                }
+                ObservedValue::Signed(v)
+            } else {
+                let v = value.as_u64()?;
+                if SINGLE_BIT_GROUPS.contains(&group) && !v.is_power_of_two() {
+                    return None;
+                }
+                ObservedValue::Unsigned(v)
+            };
+            if !abi_ident(name) || !distinct.insert(parsed) {
                 return None;
             }
-            found.insert((group, name.as_str()), value);
+            found.insert((group, name.as_str()), parsed);
         }
-        if values.is_empty() {
+        let allow_empty = arch == "aarch64" && group == "arch_prctl";
+        if values.is_empty() && !allow_empty {
+            return None;
+        }
+        if allow_empty && !values.is_empty() {
             return None;
         }
     }
@@ -674,7 +923,7 @@ fn check_linux_constants(doc: &Document, text: &str) -> Result<(), RegistryFindi
     let records =
         retained_observations(&observations, "constants-v1", &CONSTANT_KEYS).ok_or_else(invalid)?;
     for (arch, record) in records {
-        let observed = observed_constants(record).ok_or_else(invalid)?;
+        let observed = observed_constants(arch, record).ok_or_else(invalid)?;
         let source = format!("probe:constants-v1-{arch}");
         let mut bound = BTreeSet::new();
         for (section, value_key) in [("syscalls", "nr"), ("flags", "value")] {
@@ -695,7 +944,13 @@ fn check_linux_constants(doc: &Document, text: &str) -> Result<(), RegistryFindi
                     _ => row.get_str("group").unwrap_or_default(),
                 };
                 let name = row.get_str("name").unwrap_or_default();
-                let value = row.get_int(&format!("{arch}_{value_key}"));
+                let value = if SIGNED_FLAG_GROUPS.contains(&group) {
+                    row.get_i64(&format!("{arch}_{value_key}"))
+                        .map(ObservedValue::Signed)
+                } else {
+                    row.get_int(&format!("{arch}_{value_key}"))
+                        .map(ObservedValue::Unsigned)
+                };
                 let matched = observed
                     .get(&(group, name))
                     .is_some_and(|observed| value == Some(*observed));
@@ -1899,7 +2154,27 @@ pub fn check_registry_texts(
                 let int = |key| table.get_int(&format!("{arch}_{key}")).ok_or_else(invalid);
                 match section.as_str() {
                     "flags" => {
-                        int("value")?;
+                        let val_key = format!("{arch}_value");
+                        if arch == "aarch64"
+                            && subkey == "arch_prctl"
+                            && !table.fields.contains_key(&val_key)
+                        {
+                            if table
+                                .get_str(&format!("{arch}_source"))
+                                .is_some_and(|s| s.starts_with("probe:constants-"))
+                            {
+                                return Err(fail(RegistryReason::UnsupportedAbiSource));
+                            }
+                            continue;
+                        }
+                        if SIGNED_FLAG_GROUPS.contains(&subkey) {
+                            let v = table.get_i64(&val_key).ok_or_else(invalid)?;
+                            if !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v) {
+                                return Err(invalid());
+                            }
+                        } else {
+                            int("value")?;
+                        }
                     }
                     "layouts" => {
                         let offset = int("offset")?;

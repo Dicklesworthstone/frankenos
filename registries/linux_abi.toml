@@ -55,8 +55,16 @@ x86_64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
 aarch64_value = 2
 aarch64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
 
+[[flags]]
+group = "open"
+name = "O_ACCMODE"
+x86_64_value = 3
+x86_64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
+aarch64_value = 3
+aarch64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
+
 # Observed by scripts/probe_linux_constants.py (linux_abi_constants.json), each value by
-# behaviour and confirmed by the C library's name or the trace recorder. No Graft credit.
+# behaviour and confirmed by the C library's name, trace recorder, or cBPF readback. No Graft credit.
 
 [[flags]]
 group = "errno"
@@ -80,6 +88,14 @@ name = "EINTR"
 x86_64_value = 4
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EIO"
+x86_64_value = 5
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 5
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -140,10 +156,34 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "errno"
+name = "ENOTDIR"
+x86_64_value = 20
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 20
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EISDIR"
+x86_64_value = 21
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 21
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
 name = "EINVAL"
 x86_64_value = 22
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 22
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EMFILE"
+x86_64_value = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 24
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -156,10 +196,34 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "errno"
+name = "ENOSPC"
+x86_64_value = 28
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 28
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
 name = "ESPIPE"
 x86_64_value = 29
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 29
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EROFS"
+x86_64_value = 30
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 30
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EPIPE"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -176,6 +240,86 @@ name = "ENOSYS"
 x86_64_value = 38
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 38
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOTEMPTY"
+x86_64_value = 39
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 39
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOTSOCK"
+x86_64_value = 88
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 88
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EDESTADDRREQ"
+x86_64_value = 89
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 89
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EPROTONOSUPPORT"
+x86_64_value = 93
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 93
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EOPNOTSUPP"
+x86_64_value = 95
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 95
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EAFNOSUPPORT"
+x86_64_value = 97
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 97
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EADDRINUSE"
+x86_64_value = 98
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 98
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EISCONN"
+x86_64_value = 106
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 106
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOTCONN"
+x86_64_value = 107
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 107
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ECONNREFUSED"
+x86_64_value = 111
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 111
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -196,10 +340,58 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "open"
+name = "O_APPEND"
+x86_64_value = 1024
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1024
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_NONBLOCK"
+x86_64_value = 2048
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2048
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_DIRECTORY"
+x86_64_value = 65536
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16384
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
 name = "O_CLOEXEC"
 x86_64_value = 524288
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 524288
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "dirfd"
+name = "AT_FDCWD"
+x86_64_value = -100
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = -100
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "at"
+name = "AT_REMOVEDIR"
+x86_64_value = 512
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 512
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "at"
+name = "AT_EMPTY_PATH"
+x86_64_value = 4096
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4096
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -259,6 +451,14 @@ aarch64_value = 16
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "poll"
+name = "POLLNVAL"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "ioctl"
 name = "TCGETS"
 x86_64_value = 21505
@@ -272,6 +472,308 @@ name = "TIOCGWINSZ"
 x86_64_value = 21523
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 21523
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "af"
+name = "AF_UNIX"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "af"
+name = "AF_INET"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sock"
+name = "SOCK_STREAM"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sock"
+name = "SOCK_DGRAM"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "epoll"
+name = "EPOLL_CTL_ADD"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "epoll"
+name = "EPOLL_CTL_DEL"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "epoll"
+name = "EPOLL_CTL_MOD"
+x86_64_value = 3
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "eventfd"
+name = "EFD_SEMAPHORE"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clock"
+name = "CLOCK_REALTIME"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clock"
+name = "CLOCK_MONOTONIC"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "prctl"
+name = "PR_GET_SECCOMP"
+x86_64_value = 21
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 21
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "prctl"
+name = "PR_SET_SECCOMP"
+x86_64_value = 22
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 22
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "prctl"
+name = "PR_SET_NO_NEW_PRIVS"
+x86_64_value = 38
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 38
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "prctl"
+name = "PR_GET_NO_NEW_PRIVS"
+x86_64_value = 39
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 39
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seccomp"
+name = "SECCOMP_SET_MODE_FILTER"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seccomp"
+name = "SECCOMP_MODE_FILTER"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seccomp_flag"
+name = "SECCOMP_FILTER_FLAG_TSYNC"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "audit"
+name = "AUDIT_ARCH"
+x86_64_value = 3221225534
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3221225655
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_flag"
+name = "LANDLOCK_CREATE_RULESET_VERSION"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_rule"
+name = "LANDLOCK_RULE_PATH_BENEATH"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_rule"
+name = "LANDLOCK_RULE_NET_PORT"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "dirent"
+name = "DT_CHR"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "dirent"
+name = "DT_DIR"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "dirent"
+name = "DT_REG"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fcntl"
+name = "F_DUPFD"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fcntl"
+name = "F_GETFD"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fcntl"
+name = "F_SETFD"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fcntl"
+name = "F_GETFL"
+x86_64_value = 3
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fcntl"
+name = "F_SETFL"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fcntl"
+name = "F_DUPFD_CLOEXEC"
+x86_64_value = 1030
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1030
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "arch_prctl"
+name = "ARCH_SET_FS"
+x86_64_value = 4098
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/arch_prctl.2.html#CONFORMING_TO"
+
+[[flags]]
+group = "arch_prctl"
+name = "ARCH_GET_FS"
+x86_64_value = 4099
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/arch_prctl.2.html#CONFORMING_TO"
+
+[[flags]]
+group = "prot"
+name = "PROT_READ"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "prot"
+name = "PROT_WRITE"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "prot"
+name = "PROT_EXEC"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "map"
+name = "MAP_PRIVATE"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "map"
+name = "MAP_FIXED"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "map"
+name = "MAP_ANONYMOUS"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
 aarch64_source = "probe:constants-v1-aarch64"
 
 # Number facts only. scripts/probe_linux_abi.py produced the paired observations
@@ -452,8 +954,8 @@ x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 65
 aarch64_source = "probe:graft-v1-aarch64"
 
-# Thread exit and process exit numbers, named by the trace recorder in
-# scripts/probe_linux_constants.py (linux_abi_constants.json). Absent until Graft qualifies.
+# Additional syscall numbers observed by scripts/probe_linux_constants.py (linux_abi_constants.json).
+# Absent until Graft qualifies each call; x86_64-only legacy calls omit aarch64_nr per syscalls(2).
 
 [[syscalls]]
 name = "exit"
@@ -471,8 +973,484 @@ x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 94
 aarch64_source = "probe:constants-v1-aarch64"
 
-# struct stat as the fstat call writes it, per ISA. scripts/probe_linux_layouts.py produced
-# the retained sentinel observations in linux_abi_layouts.json. Offsets only; no widths.
+[[syscalls]]
+name = "fstat"
+status = "absent"
+x86_64_nr = 5
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 80
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "mmap"
+status = "absent"
+x86_64_nr = 9
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 222
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "munmap"
+status = "absent"
+x86_64_nr = 11
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 215
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "brk"
+status = "absent"
+x86_64_nr = 12
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 214
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "rt_sigaction"
+status = "absent"
+x86_64_nr = 13
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 134
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "rt_sigprocmask"
+status = "absent"
+x86_64_nr = 14
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 135
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "ioctl"
+status = "absent"
+x86_64_nr = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 29
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "sched_yield"
+status = "absent"
+x86_64_nr = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 124
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "dup"
+status = "absent"
+x86_64_nr = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 23
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "socket"
+status = "absent"
+x86_64_nr = 41
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 198
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "connect"
+status = "absent"
+x86_64_nr = 42
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 203
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "accept"
+status = "absent"
+x86_64_nr = 43
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 202
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "sendto"
+status = "absent"
+x86_64_nr = 44
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 206
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "recvfrom"
+status = "absent"
+x86_64_nr = 45
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 207
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "shutdown"
+status = "absent"
+x86_64_nr = 48
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 210
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "bind"
+status = "absent"
+x86_64_nr = 49
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 200
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "listen"
+status = "absent"
+x86_64_nr = 50
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 201
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "getsockname"
+status = "absent"
+x86_64_nr = 51
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 204
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "getpeername"
+status = "absent"
+x86_64_nr = 52
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 205
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "socketpair"
+status = "absent"
+x86_64_nr = 53
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 199
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "setsockopt"
+status = "absent"
+x86_64_nr = 54
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 208
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "getsockopt"
+status = "absent"
+x86_64_nr = 55
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 209
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "fcntl"
+status = "absent"
+x86_64_nr = 72
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 25
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "chdir"
+status = "absent"
+x86_64_nr = 80
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 49
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "prctl"
+status = "absent"
+x86_64_nr = 157
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 167
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "getdents64"
+status = "absent"
+x86_64_nr = 217
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 61
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "set_tid_address"
+status = "absent"
+x86_64_nr = 218
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 96
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "clock_gettime"
+status = "absent"
+x86_64_nr = 228
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 113
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "epoll_ctl"
+status = "absent"
+x86_64_nr = 233
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 21
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "mkdirat"
+status = "absent"
+x86_64_nr = 258
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 34
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "newfstatat"
+status = "absent"
+x86_64_nr = 262
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 79
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "unlinkat"
+status = "absent"
+x86_64_nr = 263
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 35
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "renameat"
+status = "absent"
+x86_64_nr = 264
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 38
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "faccessat"
+status = "absent"
+x86_64_nr = 269
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 48
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "ppoll"
+status = "absent"
+x86_64_nr = 271
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 73
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "epoll_pwait"
+status = "absent"
+x86_64_nr = 281
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 22
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "timerfd_create"
+status = "absent"
+x86_64_nr = 283
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 85
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "timerfd_settime"
+status = "absent"
+x86_64_nr = 286
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 86
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "timerfd_gettime"
+status = "absent"
+x86_64_nr = 287
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 87
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "accept4"
+status = "absent"
+x86_64_nr = 288
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 242
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "eventfd2"
+status = "absent"
+x86_64_nr = 290
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 19
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "epoll_create1"
+status = "absent"
+x86_64_nr = 291
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 20
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "dup3"
+status = "absent"
+x86_64_nr = 292
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 24
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "renameat2"
+status = "absent"
+x86_64_nr = 316
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 276
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "seccomp"
+status = "absent"
+x86_64_nr = 317
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 277
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "getrandom"
+status = "absent"
+x86_64_nr = 318
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 278
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "landlock_create_ruleset"
+status = "absent"
+x86_64_nr = 444
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 444
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "landlock_add_rule"
+status = "absent"
+x86_64_nr = 445
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 445
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "landlock_restrict_self"
+status = "absent"
+x86_64_nr = 446
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 446
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "stat"
+status = "absent"
+x86_64_nr = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "lstat"
+status = "absent"
+x86_64_nr = 6
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "poll"
+status = "absent"
+x86_64_nr = 7
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "pipe"
+status = "absent"
+x86_64_nr = 22
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "dup2"
+status = "absent"
+x86_64_nr = 33
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "rename"
+status = "absent"
+x86_64_nr = 82
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "mkdir"
+status = "absent"
+x86_64_nr = 83
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "rmdir"
+status = "absent"
+x86_64_nr = 84
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "unlink"
+status = "absent"
+x86_64_nr = 87
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "arch_prctl"
+status = "absent"
+x86_64_nr = 158
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "epoll_wait"
+status = "absent"
+x86_64_nr = 232
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "eventfd"
+status = "absent"
+x86_64_nr = 284
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+# struct stat, struct epoll_event, struct utsname, struct iovec and pipefd_pair layouts per ISA.
+# scripts/probe_linux_layouts.py produced the retained sentinel observations in linux_abi_layouts.json.
 
 [[layouts]]
 name = "stat"
@@ -580,4 +1558,148 @@ x86_64_source = "probe:sentinel-v1-x86_64"
 aarch64_offset = 96
 aarch64_stride = 128
 aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "epoll_event"
+field = "events"
+x86_64_offset = 0
+x86_64_stride = 12
+x86_64_align = 4
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "epoll_event"
+field = "data"
+x86_64_offset = 4
+x86_64_stride = 12
+x86_64_align = 4
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 8
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "utsname"
+field = "sysname"
+x86_64_offset = 0
+x86_64_stride = 390
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 390
+aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "utsname"
+field = "nodename"
+x86_64_offset = 65
+x86_64_stride = 390
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 65
+aarch64_stride = 390
+aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "utsname"
+field = "release"
+x86_64_offset = 130
+x86_64_stride = 390
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 130
+aarch64_stride = 390
+aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "utsname"
+field = "version"
+x86_64_offset = 195
+x86_64_stride = 390
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 195
+aarch64_stride = 390
+aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "utsname"
+field = "machine"
+x86_64_offset = 260
+x86_64_stride = 390
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 260
+aarch64_stride = 390
+aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "utsname"
+field = "domainname"
+x86_64_offset = 325
+x86_64_stride = 390
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 325
+aarch64_stride = 390
+aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "iovec"
+field = "iov_base"
+x86_64_offset = 0
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "iovec"
+field = "iov_len"
+x86_64_offset = 8
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 8
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "pipefd_pair"
+field = "read_fd"
+x86_64_offset = 0
+x86_64_stride = 8
+x86_64_align = 4
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 8
+aarch64_align = 4
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "pipefd_pair"
+field = "write_fd"
+x86_64_offset = 4
+x86_64_stride = 8
+x86_64_align = 4
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 4
+aarch64_stride = 8
+aarch64_align = 4
 aarch64_source = "probe:sentinel-v1-aarch64"
