@@ -3383,6 +3383,7 @@ struct FakeNvme<'a> {
 }
 
 impl<'a> FakeNvme<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ecam: Ecam,
         nvme_fn: Function,
@@ -3691,10 +3692,9 @@ impl Port for FakeNvme<'_> {
                     self.csts = (self.csts & !(0b11 << 2)) | (0b10 << 2);
                 } else if (v & 1) == 0 {
                     // Disable/reset request.
-                    if self.fault == NvmeFault::StuckInitialReset && prev_en {
-                        self.csts |= 1;
-                    } else if self.fault == NvmeFault::StuckTeardownReset
-                        && self.commands_handled > 0
+                    if (self.fault == NvmeFault::StuckInitialReset && prev_en)
+                        || (self.fault == NvmeFault::StuckTeardownReset
+                            && self.commands_handled > 0)
                     {
                         self.csts |= 1;
                     } else {
@@ -3737,7 +3737,7 @@ impl Port for FakeNvme<'_> {
                 self.acq = (self.acq & 0xFFFF_FFFF) | (u64::from(v) << 32);
                 0
             }
-            (o, Some(v)) if o == 0x1000 => {
+            (0x1000, Some(v)) => {
                 self.process_admin(v as u16);
                 0
             }

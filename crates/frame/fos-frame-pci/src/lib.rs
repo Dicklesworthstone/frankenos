@@ -808,7 +808,7 @@ pub fn claim(
         write,
         map,
     )
-    .map(|found| found.map(|(claim, _)| claim))
+    .map(|found| found.map(|nc| nc.claim))
 }
 
 /// Claim the first PCIe NVMe controller (`class == NVME_CLASS`) in window and
@@ -823,7 +823,6 @@ pub fn claim_nvme(
     map: impl FnMut(&Bar) -> Option<u64>,
 ) -> Result<Option<NvmeClaim>, ClaimError> {
     claim_matching(windows, |p| p.class == NVME_CLASS, read, write, map)
-        .map(|found| found.map(|(claim, bridges)| NvmeClaim { claim, bridges }))
 }
 
 fn upstream_bridges(
@@ -866,7 +865,7 @@ fn claim_matching(
     mut read: impl FnMut(u64) -> u32,
     mut write: impl FnMut(u64, u32),
     mut map: impl FnMut(&Bar) -> Option<u64>,
-) -> Result<Option<(Claim, [Option<Function>; nvme::MAX_BRIDGES])>, ClaimError> {
+) -> Result<Option<NvmeClaim>, ClaimError> {
     for ecam in windows.iter().flatten() {
         let mut list = [None; MAX_FUNCTIONS];
         let mut cfg = Writable {
@@ -911,8 +910,8 @@ fn claim_matching(
                 return Err(ClaimError::Capabilities(e));
             }
         };
-        return Ok(Some((
-            Claim {
+        return Ok(Some(NvmeClaim {
+            claim: Claim {
                 ecam: *ecam,
                 function,
                 bars,
@@ -923,7 +922,7 @@ fn claim_matching(
                 msix,
             },
             bridges,
-        )));
+        }));
     }
     Ok(None)
 }
@@ -1569,8 +1568,7 @@ impl<P: Port> LentNvme<P> {
         let ecam = self.claim.ecam;
         let bridges = self.records.bridges;
         let mut enabled = [None; nvme::MAX_BRIDGES];
-        let mut n = 0usize;
-        for bridge in bridges.into_iter().rev().flatten() {
+        for (n, bridge) in bridges.into_iter().rev().flatten().enumerate() {
             let mut cfg = Config {
                 ecam,
                 port: &mut self.port,
@@ -1586,7 +1584,6 @@ impl<P: Port> LentNvme<P> {
                 return Err(err);
             }
             enabled[n] = Some(bridge);
-            n += 1;
         }
         Ok(())
     }
