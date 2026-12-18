@@ -18481,8 +18481,10 @@ mod tests {
                 next.next().copied().ok_or("reason=script_ended")
             };
             let mut records = 0;
+            let mut last = None;
             let mut audit = |line: &SerialAuditLine, region: Option<RegionId>| {
                 records += 1;
+                last = Some(line.event_kind);
                 assert!(line.seq == records && region.is_some(), "{line:?}");
                 Ok(())
             };
@@ -18509,8 +18511,10 @@ mod tests {
                 }),
             );
             drop(loaded);
-            // A complete supervised boot makes eight records, any other none.
-            assert!(result.is_err() || records == 8 * u64::from(restart));
+            // A complete supervised boot's last record is the stop. A program
+            // that exits without yielding was never ready, so it has seven.
+            let stop = restart.then_some(AuditEventKind::ServiceShutdown);
+            assert!(result.is_err() || last == stop, "{last:?}");
             (result, seen, marker)
         };
 

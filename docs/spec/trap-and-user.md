@@ -154,6 +154,24 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   image pages and the stack. Without a complete record (exit with a status,
   then retirement, with no refused stop), the ready line fails with
   `reason=loaded_missing`.
+* Under `supervise=restart`, `init`'s supervisor (`InitSupervisor`, RTM.07)
+  decides both starts (`fos-u1uu5`). The program is service 3 under a
+  manifest bound to its ELF's digest. Each instance gets only the rights
+  that manifest names. An instance is ready at its first yield, where the
+  first one is faulted and killed. The supervisor hears of a closure only
+  after the region's tombstone is checked and no handle the instance held
+  still works. It refuses a replacement before that
+  (`reason=loaded_supervise`), before the back-off has passed, and after one
+  restart. The back-off is one 4 ms slice plus under a quarter of jitter,
+  in logical time. One root one-shot and one real timer interrupt end it,
+  on the idle CPU; Frame fails the boot (`reason=worker_irq_count`) unless a
+  killed boot took exactly that one more.
+* Each supervisor record is printed when it is made, as `FOS_SVC:<event>
+  arch=<isa> attempt=<attempt> seq=<n> tick=<ns> service=<id>
+  region=<n|none> pool=<ordinary|reserve> ok`. It holds metadata only. The
+  supervised boot prints start, ready, fault, closed, grant, restart, ready
+  and stop, in that order. No Witness drains these records yet, so they do
+  not survive a reboot (`audit-volatile`).
 
 1. **Validated user execution context (`UserContext`, `UserReturnPlan`).**
    * *Owner:* Active thread record (entered by Frame `UserContext::enter()`).

@@ -218,6 +218,7 @@ The one-shot must have its deadline as key, the next sequence number and one
 edge. Reject any remaining packet. On the fourth turn check that the next
 half-slice wake is visible, then cancel it. Count a turn only after these checks. Thus
 `turns=4` counts confirmed worker turns while `ticks=4` counts Frame deliveries.
+A supervised restart takes one more, so it alone reports `ticks=5` (`fos-u1uu5`).
 Require two turns per worker, correct object readback, balanced charges and
 an idle queue without a pending deadline after both exits. Refuse a lost or
 duplicate tick, a missing, extra or misidentified packet, lost stack state,
