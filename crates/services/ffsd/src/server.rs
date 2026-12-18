@@ -986,7 +986,10 @@ impl Ext4SocketServer {
                             "LEASE_CONFLICT",
                             &format!(
                                 "lease on `{prefix}` conflicts with active lease {} ({}) held by `{}` on `{}`",
-                                existing.lease_id, existing.token, existing.client_id, existing.prefix
+                                existing.lease_id,
+                                existing.token,
+                                existing.client_id,
+                                existing.prefix
                             ),
                             self.mount_gen,
                             self.durable_seq,

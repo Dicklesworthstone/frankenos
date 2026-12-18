@@ -1826,15 +1826,24 @@ impl ShellState {
 
     fn builtin_fos(&mut self, args: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
         if self.zone_jail_root.is_some() {
-            stderr.push_str(
-                "PERMISSION_DENIED: host control plane unavailable inside confined zone\n",
-            );
-            return 1;
+            // Confined zones may use jail-scoped filesystem watches and subtree path leases
+            // under their own zone-scoped `ffsd` activation (`FOS-INV-10`, `FOS-INV-18`,
+            // `FOS-INV-50`), while every host control-plane subcommand stays fail-closed.
+            return match args.first().map(String::as_str) {
+                Some("watch") => self.builtin_fos_watch(&args[1..], stdout, stderr),
+                Some("fs-lease") => self.builtin_fos_fs_lease(&args[1..], stdout, stderr),
+                _ => {
+                    stderr.push_str(
+                        "PERMISSION_DENIED: host control plane unavailable inside confined zone\n",
+                    );
+                    1
+                }
+            };
         }
         self.reload_services_if_mounted();
         let Some((sub, rest)) = args.split_first() else {
             stderr.push_str(
-                "usage: fos <situation|doctor|confinement|config|fsck|sync|service|zone|image|approval|secret|atlas|budget|lease|edit|edit-status|undo|swarm|fork|fork-edit|compare|promote|discard> ...\n",
+                "usage: fos <situation|doctor|confinement|config|fsck|sync|service|zone|watch|fs-lease|mcp|image|approval|secret|atlas|budget|lease|edit|edit-status|undo|swarm|fork|fork-edit|compare|promote|discard> ...\n",
             );
             return 2;
         };
@@ -2268,6 +2277,7 @@ impl ShellState {
             }
             "zone" => self.builtin_fos_zone(rest, stdout, stderr),
             "watch" => self.builtin_fos_watch(rest, stdout, stderr),
+            "fs-lease" => self.builtin_fos_fs_lease(rest, stdout, stderr),
             "mcp" => {
                 if rest.first().map(String::as_str) == Some("serve") {
                     stderr.push_str(
@@ -2289,6 +2299,23 @@ impl ShellState {
                 2
             }
         }
+    }
+
+    fn map_physical_to_zone_logical(&self, physical: &str) -> Result<String, String> {
+        let Some(ref jail) = self.zone_jail_root else {
+            return Ok(physical.to_owned());
+        };
+        if physical == jail {
+            return Ok("/".to_owned());
+        }
+        if let Some(rest) = physical.strip_prefix(jail.as_str())
+            && rest.starts_with('/')
+        {
+            return Ok(rest.to_owned());
+        }
+        Err(format!(
+            "PERMISSION_DENIED: path `{physical}` lies outside zone jail `{jail}`"
+        ))
     }
 
     fn builtin_fos_watch(&self, rest: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
@@ -2366,8 +2393,21 @@ impl ShellState {
                     );
                     return 2;
                 };
-                match client.watch_register(&raw_path, recursive, capacity) {
+                // Enforce confined zone jail (`FOS-INV-10` / Doctrine C12) and resolve against cwd.
+                let (logical, physical) = match self.resolve_logical_and_physical(&raw_path) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        stderr.push_str(&format!("fos watch register: {e}\n"));
+                        return 1;
+                    }
+                };
+                match client.watch_register(&physical, recursive, capacity) {
                     Ok(reg) => {
+                        let display_path = if self.zone_jail_root.is_some() {
+                            logical
+                        } else {
+                            reg.path
+                        };
                         if want_json {
                             let payload = JsonVal::obj(vec![
                                 ("ok", JsonVal::Bool(true)),
@@ -2375,7 +2415,7 @@ impl ShellState {
                                 ("mount_gen", JsonVal::Int(reg.mount_gen as i64)),
                                 ("durable_seq", JsonVal::Int(reg.durable_seq as i64)),
                                 ("watch_id", JsonVal::Int(reg.watch_id as i64)),
-                                ("path", JsonVal::s(&reg.path)),
+                                ("path", JsonVal::s(&display_path)),
                                 ("recursive", JsonVal::Bool(reg.recursive)),
                                 ("capacity", JsonVal::Int(reg.capacity as i64)),
                                 ("head_seq", JsonVal::Int(reg.head_seq as i64)),
@@ -2386,7 +2426,7 @@ impl ShellState {
                             stdout.push_str(&format!(
                                 "watch_id={} path={} recursive={} capacity={} head_seq={} mount_gen={}\n",
                                 reg.watch_id,
-                                reg.path,
+                                display_path,
                                 reg.recursive,
                                 reg.capacity,
                                 reg.head_seq,
@@ -2460,7 +2500,40 @@ impl ShellState {
                     return 2;
                 };
                 match client.watch_poll(wid, max_events) {
-                    Ok(poll) => {
+                    Ok(mut poll) => {
+                        if self.zone_jail_root.is_some()
+                            && let FfsdWatchDelivery::Events { ref mut events, .. } = poll.delivery
+                        {
+                            for ev in events.iter_mut() {
+                                if let Some(ref mut p) = ev.path {
+                                    match self.map_physical_to_zone_logical(p) {
+                                        Ok(mapped) => *p = mapped,
+                                        Err(e) => {
+                                            stderr.push_str(&format!("fos watch poll: {e}\n"));
+                                            return 1;
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut op) = ev.old_path {
+                                    match self.map_physical_to_zone_logical(op) {
+                                        Ok(mapped) => *op = mapped,
+                                        Err(e) => {
+                                            stderr.push_str(&format!("fos watch poll: {e}\n"));
+                                            return 1;
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut np) = ev.new_path {
+                                    match self.map_physical_to_zone_logical(np) {
+                                        Ok(mapped) => *np = mapped,
+                                        Err(e) => {
+                                            stderr.push_str(&format!("fos watch poll: {e}\n"));
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if want_json {
                             let payload = match poll.delivery {
                                 FfsdWatchDelivery::RescanRequired {
@@ -2645,6 +2718,280 @@ impl ShellState {
             }
             other => {
                 stderr.push_str(&format!("fos watch: unknown action `{other}`\n{usage}"));
+                2
+            }
+        }
+    }
+
+    fn builtin_fos_fs_lease(
+        &self,
+        rest: &[String],
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
+        let usage = "usage: fos fs-lease <acquire <path> [--reason <text>] | release <lease_id> | list [path]> [--json]\n";
+        let Some((action, tail)) = rest.split_first() else {
+            stderr.push_str(usage);
+            return 2;
+        };
+        let Some(client) = &self.ffsd_client else {
+            stderr.push_str("fos fs-lease: requires live --ffsd-sock backend\n");
+            return 1;
+        };
+        match action.as_str() {
+            "acquire" => {
+                let mut path: Option<String> = None;
+                let mut reason: Option<String> = None;
+                let mut want_json = false;
+                let mut i = 0;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--reason" => {
+                            if reason.is_some() {
+                                stderr.push_str("fos fs-lease acquire: duplicate --reason\n");
+                                return 2;
+                            }
+                            i += 1;
+                            let Some(r) = tail.get(i) else {
+                                stderr.push_str("fos fs-lease acquire: --reason requires text\n");
+                                return 2;
+                            };
+                            reason = Some(r.clone());
+                        }
+                        "--json" => {
+                            if want_json {
+                                stderr.push_str("fos fs-lease acquire: duplicate --json\n");
+                                return 2;
+                            }
+                            want_json = true;
+                        }
+                        other if other.starts_with('-') => {
+                            stderr.push_str(&format!(
+                                "fos fs-lease acquire: unknown option `{other}`\n"
+                            ));
+                            return 2;
+                        }
+                        other => {
+                            if path.is_some() {
+                                stderr.push_str(&format!(
+                                    "fos fs-lease acquire: unexpected argument `{other}`\n"
+                                ));
+                                return 2;
+                            }
+                            path = Some(other.to_owned());
+                        }
+                    }
+                    i += 1;
+                }
+                let Some(raw_path) = path else {
+                    stderr.push_str(
+                        "usage: fos fs-lease acquire <path> [--reason <text>] [--json]\n",
+                    );
+                    return 2;
+                };
+                if let Err(e) = self.check_zone_writable() {
+                    stderr.push_str(&format!("fos fs-lease acquire: {e}\n"));
+                    return 1;
+                }
+                let (logical, physical) = match self.resolve_logical_and_physical(&raw_path) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        stderr.push_str(&format!("fos fs-lease acquire: {e}\n"));
+                        return 1;
+                    }
+                };
+                match client.lease_acquire(&physical, reason.as_deref()) {
+                    Ok(lease) => {
+                        let display_path = if self.zone_jail_root.is_some() {
+                            logical
+                        } else {
+                            lease.path
+                        };
+                        if want_json {
+                            let payload = JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("lease_acquire")),
+                                ("mount_gen", JsonVal::Int(lease.mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(lease.durable_seq as i64)),
+                                ("lease_id", JsonVal::Int(lease.lease_id as i64)),
+                                ("token", JsonVal::s(&lease.token)),
+                                ("holder", JsonVal::s(&lease.holder)),
+                                ("path", JsonVal::s(&display_path)),
+                                ("reason", JsonVal::s(&lease.reason)),
+                            ]);
+                            stdout.push_str(&payload.to_json_string());
+                            stdout.push('\n');
+                        } else {
+                            stdout.push_str(&format!(
+                                "lease_id={} token={} holder={} path={} mount_gen={}\n",
+                                lease.lease_id,
+                                lease.token,
+                                lease.holder,
+                                display_path,
+                                lease.mount_gen
+                            ));
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("fos fs-lease acquire: {e}\n"));
+                        1
+                    }
+                }
+            }
+            "release" => {
+                let mut lease_id: Option<u64> = None;
+                let mut want_json = false;
+                for tok in tail {
+                    match tok.as_str() {
+                        "--json" => {
+                            if want_json {
+                                stderr.push_str("fos fs-lease release: duplicate --json\n");
+                                return 2;
+                            }
+                            want_json = true;
+                        }
+                        other if other.starts_with('-') => {
+                            stderr.push_str(&format!(
+                                "fos fs-lease release: unknown option `{other}`\n"
+                            ));
+                            return 2;
+                        }
+                        other => {
+                            if lease_id.is_some() {
+                                stderr.push_str(&format!(
+                                    "fos fs-lease release: unexpected argument `{other}`\n"
+                                ));
+                                return 2;
+                            }
+                            let Some(lid) = other.parse::<u64>().ok().filter(|v| *v > 0) else {
+                                stderr.push_str(&format!(
+                                    "fos fs-lease release: invalid lease_id `{other}`\n"
+                                ));
+                                return 2;
+                            };
+                            lease_id = Some(lid);
+                        }
+                    }
+                }
+                let Some(lid) = lease_id else {
+                    stderr.push_str("usage: fos fs-lease release <lease_id> [--json]\n");
+                    return 2;
+                };
+                match client.lease_release(lid) {
+                    Ok(()) => {
+                        if want_json {
+                            let payload = JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("lease_release")),
+                                ("lease_id", JsonVal::Int(lid as i64)),
+                                ("released", JsonVal::Bool(true)),
+                            ]);
+                            stdout.push_str(&payload.to_json_string());
+                            stdout.push('\n');
+                        } else {
+                            stdout.push_str(&format!("lease_id={lid} released=true\n"));
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("fos fs-lease release: {e}\n"));
+                        1
+                    }
+                }
+            }
+            "list" => {
+                let mut path: Option<String> = None;
+                let mut want_json = false;
+                for tok in tail {
+                    match tok.as_str() {
+                        "--json" => {
+                            if want_json {
+                                stderr.push_str("fos fs-lease list: duplicate --json\n");
+                                return 2;
+                            }
+                            want_json = true;
+                        }
+                        other if other.starts_with('-') => {
+                            stderr.push_str(&format!(
+                                "fos fs-lease list: unknown option `{other}`\n"
+                            ));
+                            return 2;
+                        }
+                        other => {
+                            if path.is_some() {
+                                stderr.push_str(&format!(
+                                    "fos fs-lease list: unexpected argument `{other}`\n"
+                                ));
+                                return 2;
+                            }
+                            path = Some(other.to_owned());
+                        }
+                    }
+                }
+                let filter_phys = if let Some(raw) = path {
+                    match self.resolve_logical_and_physical(&raw) {
+                        Ok((_, phys)) => Some(phys),
+                        Err(e) => {
+                            stderr.push_str(&format!("fos fs-lease list: {e}\n"));
+                            return 1;
+                        }
+                    }
+                } else {
+                    self.zone_jail_root.clone()
+                };
+                match client.lease_list(filter_phys.as_deref()) {
+                    Ok(leases) => {
+                        let mut scoped = Vec::with_capacity(leases.len());
+                        for mut l in leases {
+                            if self.zone_jail_root.is_some() {
+                                if let Ok(mapped) = self.map_physical_to_zone_logical(&l.path) {
+                                    l.path = mapped;
+                                    scoped.push(l);
+                                }
+                            } else {
+                                scoped.push(l);
+                            }
+                        }
+                        if want_json {
+                            let items = scoped
+                                .iter()
+                                .map(|l| {
+                                    JsonVal::obj(vec![
+                                        ("lease_id", JsonVal::Int(l.lease_id as i64)),
+                                        ("token", JsonVal::s(&l.token)),
+                                        ("holder", JsonVal::s(&l.holder)),
+                                        ("path", JsonVal::s(&l.path)),
+                                        ("reason", JsonVal::s(&l.reason)),
+                                    ])
+                                })
+                                .collect();
+                            let payload = JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("lease_list")),
+                                ("leases", JsonVal::Arr(items)),
+                            ]);
+                            stdout.push_str(&payload.to_json_string());
+                            stdout.push('\n');
+                        } else {
+                            stdout.push_str(&format!("leases={}\n", scoped.len()));
+                            for l in scoped {
+                                stdout.push_str(&format!(
+                                    "lease_id={} token={} holder={} path={}\n",
+                                    l.lease_id, l.token, l.holder, l.path
+                                ));
+                            }
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("fos fs-lease list: {e}\n"));
+                        1
+                    }
+                }
+            }
+            other => {
+                stderr.push_str(&format!("fos fs-lease: unknown action `{other}`\n{usage}"));
                 2
             }
         }
@@ -7472,11 +7819,31 @@ impl ShellState {
                     stderr.push_str("usage: fos zone destroy <name>\n");
                     return 2;
                 };
+                let (old_region, old_gen) = {
+                    let Some(rec) = self.zones.zones.get(name) else {
+                        stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
+                        return 1;
+                    };
+                    (rec.region_id, rec.generation)
+                };
+                if old_region > 0
+                    && let Some(ref client) = self.ffsd_client
+                {
+                    let zone_cid = format!(
+                        "{}:zone:{name}:r{old_region}:g{old_gen}",
+                        client.client_id()
+                    );
+                    if let Err(e) = client.cancel_client(&zone_cid) {
+                        stderr.push_str(&format!(
+                            "fos zone destroy: ffsd cancel_client failed: {e}\n"
+                        ));
+                        return 1;
+                    }
+                }
                 let Some(rec) = self.zones.zones.get_mut(name) else {
                     stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
                     return 1;
                 };
-                let old_region = rec.region_id;
                 let retired = rec.active_token.take();
                 rec.state = "closed".into();
                 rec.region_id = 0;
@@ -7505,7 +7872,12 @@ impl ShellState {
     fn make_confined_zone_shell(&self, rec: &ZoneRecord) -> Self {
         let mut child = Self::new();
         child.ext4_root_path = self.ext4_root_path.clone();
-        child.ffsd_client = self.ffsd_client.clone();
+        child.ffsd_client = self.ffsd_client.as_ref().map(|c| {
+            c.with_scoped_client_id(&format!(
+                "zone:{}:r{}:g{}",
+                rec.name, rec.region_id, rec.generation
+            ))
+        });
         child.zone_jail_root = Some(rec.root_path.clone());
         child.zone_host_root = rec.host_root.as_ref().map(PathBuf::from);
         child.zone_read_only = rec.rights == "ro";

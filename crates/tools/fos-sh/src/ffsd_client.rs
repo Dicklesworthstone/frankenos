@@ -102,6 +102,18 @@ pub struct FfsdWatchPoll {
     pub delivery: FfsdWatchDelivery,
 }
 
+/// Active exclusive subtree path lease on `ffsd serve` (`STO.14` / `FOS-INV-18`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FfsdLease {
+    pub mount_gen: u64,
+    pub durable_seq: u64,
+    pub lease_id: u64,
+    pub token: String,
+    pub holder: String,
+    pub path: String,
+    pub reason: String,
+}
+
 impl FfsdClient {
     /// Connect to a live `ffsd serve` Unix socket, perform an authenticated `ping`, and pin
     /// the mount generation for all subsequent operations in this session.
@@ -163,6 +175,19 @@ impl FfsdClient {
 
     pub fn mount_gen(&self) -> u64 {
         self.mount_gen
+    }
+
+    /// Derive a zone-scoped client activation on the same pinned `mount_gen` so a
+    /// confined zone cannot access or release host watches or path leases (`FOS-INV-10`, `FOS-INV-50`).
+    /// Shares `op_seq` with the parent client so repeated `fos zone exec` invocations never collide
+    /// on `op_id` (`IDEMPOTENCY_CONFLICT`).
+    pub fn with_scoped_client_id(&self, scope: &str) -> Self {
+        Self {
+            sock_path: self.sock_path.clone(),
+            client_id: format!("{}:{scope}", self.client_id),
+            mount_gen: self.mount_gen,
+            op_seq: Arc::clone(&self.op_seq),
+        }
     }
 
     fn next_op_id(&self, op: &str) -> String {
@@ -438,6 +463,12 @@ impl FfsdClient {
             ));
         }
         let reply = self.call_checked("watch_poll", &JsonVal::obj(fields))?;
+        let got_wid = json_u64(&reply, "watch_id")?;
+        if got_wid != watch_id {
+            return Err(format!(
+                "PROTOCOL_MISMATCH: expected watch_id={watch_id}, got {got_wid}"
+            ));
+        }
         let mode = reply
             .get("delivery")
             .and_then(JsonVal::as_str)
@@ -455,6 +486,13 @@ impl FfsdClient {
                     .ok_or_else(|| "ffsd watch_poll reply missing `events` array".to_string())?;
                 let mut events = Vec::with_capacity(arr.len());
                 for item in arr {
+                    let ev_gen = json_u64(item, "mount_gen")?;
+                    if ev_gen != self.mount_gen {
+                        return Err(format!(
+                            "STALE_MOUNT_GEN: watch event mount_gen={ev_gen} != pinned {}",
+                            self.mount_gen
+                        ));
+                    }
                     let kind = item
                         .get("kind")
                         .and_then(JsonVal::as_str)
@@ -462,7 +500,7 @@ impl FfsdClient {
                         .to_string();
                     events.push(FfsdChangeEvent {
                         seq: json_u64(item, "seq")?,
-                        mount_gen: json_u64(item, "mount_gen")?,
+                        mount_gen: ev_gen,
                         inode: json_u64(item, "inode")?,
                         kind,
                         path: item
@@ -498,7 +536,7 @@ impl FfsdClient {
         Ok(FfsdWatchPoll {
             mount_gen: json_u64(&reply, "mount_gen")?,
             durable_seq: json_u64(&reply, "durable_seq")?,
-            watch_id: json_u64(&reply, "watch_id")?,
+            watch_id: got_wid,
             delivery,
         })
     }
@@ -509,8 +547,127 @@ impl FfsdClient {
             "watch_id",
             JsonVal::Int(i64::try_from(watch_id).map_err(|_| "watch_id overflow".to_string())?),
         ));
-        let _ = self.call_checked("watch_close", &JsonVal::obj(fields))?;
+        let reply = self.call_checked("watch_close", &JsonVal::obj(fields))?;
+        let got_wid = json_u64(&reply, "watch_id")?;
+        if got_wid != watch_id {
+            return Err(format!(
+                "PROTOCOL_MISMATCH: watch_close expected watch_id={watch_id}, got {got_wid}"
+            ));
+        }
+        if reply.get("closed").and_then(JsonVal::as_bool) != Some(true) {
+            return Err("PROTOCOL_MISMATCH: watch_close missing closed=true".into());
+        }
         Ok(())
+    }
+
+    pub fn lease_acquire(&self, path: &str, reason: Option<&str>) -> Result<FfsdLease, String> {
+        let mut fields = self.base_fields("lease_acquire", true)?;
+        fields.push(("path", JsonVal::s(path)));
+        if let Some(r) = reason {
+            fields.push(("reason", JsonVal::s(r)));
+        }
+        let reply = self.call_checked("lease_acquire", &JsonVal::obj(fields))?;
+        let token = reply
+            .get("token")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "ffsd lease_acquire reply missing `token`".to_string())?
+            .to_string();
+        let holder = reply
+            .get("holder")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "ffsd lease_acquire reply missing `holder`".to_string())?
+            .to_string();
+        if holder != self.client_id {
+            return Err(format!(
+                "PROTOCOL_MISMATCH: lease_acquire holder `{holder}` != client `{}`",
+                self.client_id
+            ));
+        }
+        let norm_path = reply
+            .get("path")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "ffsd lease_acquire reply missing `path`".to_string())?
+            .to_string();
+        let rsn = reply
+            .get("reason")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok(FfsdLease {
+            mount_gen: json_u64(&reply, "mount_gen")?,
+            durable_seq: json_u64(&reply, "durable_seq")?,
+            lease_id: json_u64(&reply, "lease_id")?,
+            token,
+            holder,
+            path: norm_path,
+            reason: rsn,
+        })
+    }
+
+    pub fn lease_release(&self, lease_id: u64) -> Result<(), String> {
+        let mut fields = self.base_fields("lease_release", false)?;
+        fields.push((
+            "lease_id",
+            JsonVal::Int(i64::try_from(lease_id).map_err(|_| "lease_id overflow".to_string())?),
+        ));
+        let reply = self.call_checked("lease_release", &JsonVal::obj(fields))?;
+        let got_lid = json_u64(&reply, "lease_id")?;
+        if got_lid != lease_id {
+            return Err(format!(
+                "PROTOCOL_MISMATCH: lease_release expected lease_id={lease_id}, got {got_lid}"
+            ));
+        }
+        if reply.get("released").and_then(JsonVal::as_bool) != Some(true) {
+            return Err("PROTOCOL_MISMATCH: lease_release missing released=true".into());
+        }
+        Ok(())
+    }
+
+    pub fn lease_list(&self, path: Option<&str>) -> Result<Vec<FfsdLease>, String> {
+        let mut fields = self.base_fields("lease_list", false)?;
+        if let Some(p) = path {
+            fields.push(("path", JsonVal::s(p)));
+        }
+        let reply = self.call_checked("lease_list", &JsonVal::obj(fields))?;
+        let mount_gen = json_u64(&reply, "mount_gen")?;
+        let durable_seq = json_u64(&reply, "durable_seq")?;
+        let arr = reply
+            .get("leases")
+            .and_then(JsonVal::as_array)
+            .ok_or_else(|| "ffsd lease_list reply missing `leases` array".to_string())?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let token = item
+                .get("token")
+                .and_then(JsonVal::as_str)
+                .ok_or_else(|| "ffsd lease entry missing `token`".to_string())?
+                .to_string();
+            let holder = item
+                .get("holder")
+                .and_then(JsonVal::as_str)
+                .ok_or_else(|| "ffsd lease entry missing `holder`".to_string())?
+                .to_string();
+            let norm_path = item
+                .get("path")
+                .and_then(JsonVal::as_str)
+                .ok_or_else(|| "ffsd lease entry missing `path`".to_string())?
+                .to_string();
+            let reason = item
+                .get("reason")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string();
+            out.push(FfsdLease {
+                mount_gen,
+                durable_seq,
+                lease_id: json_u64(item, "lease_id")?,
+                token,
+                holder,
+                path: norm_path,
+                reason,
+            });
+        }
+        Ok(out)
     }
 
     pub fn cancel_client(&self, target_client: &str) -> Result<(), String> {

@@ -708,7 +708,117 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         "path-aliased write evaded watch: {p_alias}"
     );
 
-    // Close watch 3 cleanly; watch 2 (owned by c2) is retired automatically on cancel_client(c2).
+    // Self-rename of a missing path MUST fail closed (`FS_ERROR`, zero watch event).
+    let mv_missing = srv.handle_line(
+        "{\"op\":\"mv\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/missing.txt\",\"dst\":\"/home/agent/missing.txt\"}",
+    );
+    assert!(mv_missing.contains("FS_ERROR"), "{mv_missing}");
+    // Self-rename of an existing file succeeds as a no-op with zero spurious Renamed event.
+    let mv_self = srv.handle_line(
+        "{\"op\":\"mv\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/alias.txt\",\"dst\":\"/home/agent/./alias.txt\"}",
+    );
+    assert!(mv_self.contains("\"ok\":true"), "{mv_self}");
+    let p_noop = srv.handle_line(
+        "{\"op\":\"watch_poll\",\"client_id\":\"watcher\",\"mount_gen\":3,\"watch_id\":1}",
+    );
+    assert!(
+        p_noop.contains("\"events\":[]"),
+        "no-op rename leaked event: {p_noop}"
+    );
+
+    // Live STO.14 path-lease writer fencing (`FOS-INV-18`):
+    // c2 acquires exclusive lease on /home/agent/sub with idempotent op_id.
+    let l_acq = srv.handle_line(
+        "{\"op\":\"lease_acquire\",\"client_id\":\"c2\",\"mount_gen\":3,\"op_id\":\"la-1\",\"path\":\"/home/agent/sub\",\"reason\":\"edit-sub\"}",
+    );
+    assert!(
+        l_acq.contains("\"ok\":true")
+            && l_acq.contains("\"lease_id\":1")
+            && l_acq.contains("\"token\":\"e1:g3:s1\"")
+            && l_acq.contains("\"replayed\":false"),
+        "{l_acq}"
+    );
+    assert_eq!(srv.active_lease_count(), 1);
+    // Exact op_id replay returns the same lease without double-acquiring; changed path fails with IDEMPOTENCY_CONFLICT.
+    let l_dup = srv.handle_line(
+        "{\"op\":\"lease_acquire\",\"client_id\":\"c2\",\"mount_gen\":3,\"op_id\":\"la-1\",\"path\":\"/home/agent/sub\",\"reason\":\"edit-sub\"}",
+    );
+    assert!(
+        l_dup.contains("\"replayed\":true") && l_dup.contains("\"token\":\"e1:g3:s1\""),
+        "{l_dup}"
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"lease_acquire\",\"client_id\":\"c2\",\"mount_gen\":3,\"op_id\":\"la-1\",\"path\":\"/home/agent/other\",\"reason\":\"edit-sub\"}"
+        )
+        .contains("IDEMPOTENCY_CONFLICT")
+    );
+    // Foreign client `watcher` is fenced on direct write, `..`-aliased write, ancestor rename,
+    // move into leased subtree, overlapping ancestor lease, and foreign release!
+    assert!(
+        srv.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent/sub/intrude.txt\",\"data_hex\":\"{}\"}}",
+            encode_hex(b"bad")
+        ))
+        .contains("LEASE_CONFLICT")
+    );
+    assert!(
+        srv.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/other/../home/agent/sub/alias_intrude.txt\",\"data_hex\":\"{}\"}}",
+            encode_hex(b"bad")
+        ))
+        .contains("LEASE_CONFLICT")
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"mv\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent\",\"dst\":\"/home/agent_stolen\"}"
+        )
+        .contains("LEASE_CONFLICT")
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"mv\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent/alias.txt\",\"dst\":\"/home/agent/sub/moved_in.txt\"}"
+        )
+        .contains("LEASE_CONFLICT")
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"lease_acquire\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent\"}"
+        )
+        .contains("LEASE_CONFLICT")
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"lease_release\",\"client_id\":\"watcher\",\"mount_gen\":3,\"lease_id\":1}"
+        )
+        .contains("PERMISSION_DENIED")
+    );
+    // Sibling prefix `/home/agent/sub2` does NOT false-positive overlap `/home/agent/sub`!
+    assert!(
+        srv.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent/sub2\",\"data_hex\":\"{}\"}}",
+            encode_hex(b"sibling-ok")
+        ))
+        .contains("\"ok\":true")
+    );
+    // Drain the single sibling event and confirm zero fenced mutations emitted events!
+    let p_fenced = srv.handle_line(
+        "{\"op\":\"watch_poll\",\"client_id\":\"watcher\",\"mount_gen\":3,\"watch_id\":1}",
+    );
+    assert!(
+        p_fenced.contains("/home/agent/sub2") && !p_fenced.contains("intrude"),
+        "{p_fenced}"
+    );
+    // Lease holder c2 writes cleanly inside its leased subtree.
+    assert!(
+        srv.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/sub/owner.txt\",\"data_hex\":\"{}\"}}",
+            encode_hex(b"owner-ok")
+        ))
+        .contains("\"ok\":true")
+    );
+
+    // Close watch 3 cleanly; watch 2 AND lease 1 (both owned by c2) are retired automatically on cancel_client(c2).
     assert!(
         srv.handle_line(
             "{\"op\":\"watch_close\",\"client_id\":\"watcher\",\"mount_gen\":3,\"watch_id\":3}"
@@ -720,10 +830,28 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         "{\"op\":\"cancel_client\",\"client_id\":\"admin\",\"mount_gen\":3,\"target_client\":\"c2\"}",
     );
     assert!(
-        can.contains("\"ok\":true") && can.contains("\"watches_retired\":1"),
+        can.contains("\"ok\":true")
+            && can.contains("\"watches_retired\":1")
+            && can.contains("\"leases_released\":1"),
         "{can}"
     );
     assert_eq!(srv.active_watch_count(), 1);
+    assert_eq!(srv.active_lease_count(), 0);
+    // Successor `watcher` can now acquire `/home/agent/sub` and release it cleanly!
+    let l_succ = srv.handle_line(
+        "{\"op\":\"lease_acquire\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent/sub\",\"reason\":\"takeover\"}",
+    );
+    assert!(
+        l_succ.contains("\"ok\":true") && l_succ.contains("\"lease_id\":2"),
+        "{l_succ}"
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"lease_release\",\"client_id\":\"watcher\",\"mount_gen\":3,\"lease_id\":2}"
+        )
+        .contains("\"released\":true")
+    );
+    assert_eq!(srv.active_lease_count(), 0);
     let refused = srv.handle_line("{\"op\":\"ping\",\"client_id\":\"c2\",\"mount_gen\":3}");
     assert!(refused.contains("ACTIVATION_CANCELLED"), "{refused}");
     drop(srv);
@@ -852,6 +980,41 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         assert!(
             ok_cls && out_cls.contains("\"closed\":true"),
             "watch-close: out={out_cls} err={err_cls}"
+        );
+        // Live multi-process STO.14 path-lease fencing via `ffsd client`:
+        let (ok_la, out_la, err_la) = run_cli(&[
+            "--client",
+            "cli-holder",
+            "--reason",
+            "live-lock",
+            "lease-acquire",
+            "/home/agent/sub",
+        ]);
+        assert!(
+            ok_la && out_la.contains("\"lease_id\":1") && out_la.contains("\"token\":\"e1:g7:s1\""),
+            "lease-acquire: out={out_la} err={err_la}"
+        );
+        let (ok_ll, out_ll, _) = run_cli(&["--client", "cli-holder", "lease-list"]);
+        assert!(
+            ok_ll && out_ll.contains("\"holder\":\"cli-holder\""),
+            "lease-list: {out_ll}"
+        );
+        let (ok_fen, out_fen, _) = run_cli(&[
+            "--client",
+            "cli-writer",
+            "--data",
+            "fenced\n",
+            "write",
+            "/home/agent/sub/blocked.txt",
+        ]);
+        assert!(
+            !ok_fen && out_fen.contains("LEASE_CONFLICT"),
+            "foreign write must be fenced: {out_fen}"
+        );
+        let (ok_lr, out_lr, err_lr) = run_cli(&["--client", "cli-holder", "lease-release", "1"]);
+        assert!(
+            ok_lr && out_lr.contains("\"released\":true"),
+            "lease-release: out={out_lr} err={err_lr}"
         );
         let (ok_sd, out_sd, err_sd) = run_cli(&["--client", "admin", "shutdown"]);
         assert!(ok_sd, "shutdown: out={out_sd} err={err_sd}");

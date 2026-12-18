@@ -3127,11 +3127,11 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
             || evs.len() != 4
             || evs[0].get("kind").and_then(JsonVal::as_str) != Some("created")
             || evs[1].get("kind").and_then(JsonVal::as_str) != Some("modified")
-            || evs[1]
+            || !evs[1]
                 .get("content_digest")
                 .and_then(JsonVal::as_str)
-                .map(str::len)
-                != Some(64)
+                .and_then(|s| s.strip_prefix("blake3:"))
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             || evs[2].get("kind").and_then(JsonVal::as_str) != Some("renamed")
             || evs[3].get("kind").and_then(JsonVal::as_str) != Some("removed")
         {
@@ -3195,8 +3195,7 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
                 "T08c lease acquire failed: rc={rc_la} out={out_la:?} err={err_la}"
             ));
         }
-        let (rc_fw, _, err_fw) =
-            eval_cmd(&mut sh_b, "echo intruder > /home/agent/locked/bad.txt")?;
+        let (rc_fw, _, err_fw) = eval_cmd(&mut sh_b, "echo intruder > /home/agent/locked/bad.txt")?;
         if rc_fw == 0 || !err_fw.contains("LEASE_CONFLICT") {
             return Err(format!(
                 "T08c foreign write inside leased subtree was not fenced: rc={rc_fw} err={err_fw}"
@@ -3215,11 +3214,78 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
                 "T08c foreign lease release was not refused: rc={rc_frel} err={err_frel}"
             ));
         }
+        // Confined zone inherits a distinct zone-scoped activation and MUST NOT close
+        // host watches or release host leases (`FOS-INV-10` / `FOS-INV-50`).
+        let (rc_zrel, _, err_zrel) = eval_cmd(
+            &mut sh,
+            &format!("fos zone exec dev -- fos fs-lease release {lease_id}"),
+        )?;
+        if rc_zrel == 0 || !err_zrel.contains("PERMISSION_DENIED") {
+            return Err(format!(
+                "T08c confined zone was able to release host lease: rc={rc_zrel} err={err_zrel}"
+            ));
+        }
+        let (rc_zwc, _, err_zwc) = eval_cmd(
+            &mut sh,
+            &format!("fos zone exec dev -- fos watch close {small_wid}"),
+        )?;
+        if rc_zwc == 0 || !err_zwc.contains("PERMISSION_DENIED") {
+            return Err(format!(
+                "T08c confined zone was able to close host watch: rc={rc_zwc} err={err_zwc}"
+            ));
+        }
         let (rc_own, _, err_own) =
             eval_cmd(&mut sh, "echo holder-ok > /home/agent/locked/good.txt")?;
         if rc_own != 0 {
             return Err(format!(
                 "T08c holder write inside own lease failed: rc={rc_own} err={err_own}"
+            ));
+        }
+        // Host control-plane subcommands MUST still fail closed inside a confined zone.
+        let (rc_zctrl, _, err_zctrl) =
+            eval_cmd(&mut sh, "fos zone exec dev -- fos service fault example")?;
+        if rc_zctrl == 0 || !err_zctrl.contains("host control plane unavailable") {
+            return Err(format!(
+                "T08c confined zone accessed host control plane: rc={rc_zctrl} err={err_zctrl}"
+            ));
+        }
+        // Repeated writes inside a confined zone must not collide on op_id, a zone-local lease
+        // must report zone-logical paths and fence foreign writes, and `fos zone destroy` must
+        // retire the zone's ffsd activation!
+        let (rc_zseq, out_zseq, err_zseq) = eval_cmd(
+            &mut sh,
+            "fos zone create ephem --image alpine:3.20 && fos zone exec ephem -- sh -c 'mkdir -p /home/agent/zlock && echo z1 > /home/agent/zlock/a.txt' && fos zone exec ephem -- sh -c 'echo z2 > /home/agent/zlock/b.txt' && fos zone exec ephem -- fos fs-lease acquire /home/agent/zlock --reason zone-lock --json",
+        )?;
+        if rc_zseq != 0
+            || !out_zseq.contains("\"path\":\"/home/agent/zlock\"")
+            || out_zseq.contains("/zones/ephem/home/agent/zlock")
+        {
+            return Err(format!(
+                "T08c zone repeated writes / lease acquire failed: rc={rc_zseq} out={out_zseq:?} err={err_zseq}"
+            ));
+        }
+        let (rc_zfen, _, err_zfen) = eval_cmd(
+            &mut sh_b,
+            "echo bad > /zones/ephem/home/agent/zlock/fenced.txt",
+        )?;
+        if rc_zfen == 0 || !err_zfen.contains("LEASE_CONFLICT") {
+            return Err(format!(
+                "T08c zone lease did not fence foreign host write: rc={rc_zfen} err={err_zfen}"
+            ));
+        }
+        let (rc_zd, _, err_zd) = eval_cmd(&mut sh, "fos zone destroy ephem")?;
+        if rc_zd != 0 {
+            return Err(format!(
+                "T08c fos zone destroy ephem failed: rc={rc_zd} err={err_zd}"
+            ));
+        }
+        let (rc_zpost, _, err_zpost) = eval_cmd(
+            &mut sh_b,
+            "echo released-ok > /zones/ephem/home/agent/zlock/after_destroy.txt",
+        )?;
+        if rc_zpost != 0 {
+            return Err(format!(
+                "T08c zone destroy did not release zone ffsd lease: rc={rc_zpost} err={err_zpost}"
             ));
         }
 
@@ -3311,13 +3377,22 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
     if rc_old_tok == 0 || !out_old_tok.contains("REVOKED_AUTHORITY") {
         return Err("T11 revoked service token resurrected after reboot".into());
     }
-    // Verify neither blocked.txt (cancelled shell-a) nor stale.txt (fenced gen-1 shell) persisted!
+    // Verify neither blocked.txt (cancelled shell-a), stale.txt (fenced gen-1 shell),
+    // nor locked/bad.txt (lease-fenced write) persisted, while locked/good.txt preserved takeover-ok!
     let (rc_blk, _, _) = eval_cmd(
         &mut sh2,
-        "[ -e /home/agent/blocked.txt ] || [ -e /home/agent/stale.txt ]",
+        "[ -e /home/agent/blocked.txt ] || [ -e /home/agent/stale.txt ] || [ -e /home/agent/locked/bad.txt ]",
     )?;
     if rc_blk == 0 {
-        return Err("T11 cancelled or stale-gen write unexpectedly persisted".into());
+        return Err(
+            "T11 cancelled, stale-gen, or lease-fenced write unexpectedly persisted".into(),
+        );
+    }
+    let (rc_good, out_good, err_good) = eval_cmd(&mut sh2, "cat /home/agent/locked/good.txt")?;
+    if rc_good != 0 || out_good != "takeover-ok\n" {
+        return Err(format!(
+            "T11 leased file takeover-ok did not persist across reboot: rc={rc_good} out={out_good:?} err={err_good}"
+        ));
     }
 
     // Also verify invoking the actual `fos-sh` CLI binary with `--ffsd-sock` works end-to-end!

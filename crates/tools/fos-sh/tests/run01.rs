@@ -357,6 +357,44 @@ fn fos_x1v6_python_e2e_harness_passes() {
     // Reality Check §8 interactive REPL + standard ext4 persistence + reboot + service recovery +
     // permanently dead predecessor authority proof!
     verify_interactive_repl_ext4_and_service_demo(&bin);
+
+    // Live multi-process `fos-sh --ffsd-self-test --ffsd <ffsd>`: exercises real spawned
+    // `ffsd serve` ext4 daemon, cross-shell STO.07 watches, STO.14 path-lease writer fencing,
+    // confined zone jail enforcement, reboot persistence, and `e2fsck -fn`!
+    let ffsd_manifest = repo_root.join("crates/services/ffsd/Cargo.toml");
+    if ffsd_manifest.is_file() {
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo_root.join("crates/services/ffsd/target"));
+        let ffsd_bin = target_dir.join("debug/ffsd");
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--manifest-path"])
+            .arg(&ffsd_manifest)
+            .args(["--locked", "--offline", "-j", "1"])
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(&repo_root)
+            .output()
+            .expect("build ffsd for --ffsd-self-test");
+        assert!(
+            build.status.success(),
+            "cargo build ffsd failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let ffsd_out = std::process::Command::new(&bin)
+            .args(["--ffsd-self-test", "--ffsd"])
+            .arg(&ffsd_bin)
+            .current_dir(&repo_root)
+            .output()
+            .expect("invoke fos-sh --ffsd-self-test");
+        let ffsd_stdout = String::from_utf8_lossy(&ffsd_out.stdout);
+        let ffsd_stderr = String::from_utf8_lossy(&ffsd_out.stderr);
+        assert!(
+            ffsd_out.status.success() && ffsd_stdout.contains("\"all_passed\":true"),
+            "fos-sh --ffsd-self-test failed (rc={:?}):\nstdout:\n{ffsd_stdout}\nstderr:\n{ffsd_stderr}",
+            ffsd_out.status.code()
+        );
+    }
 }
 
 fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
@@ -1066,20 +1104,39 @@ fn verify_ffsd_unix_socket_backend() {
     assert!(r.stdout.contains("ext4_sync=ok backend=ffsd mount_gen=1"));
     assert!(r.stdout.contains("ZONE=\"dev\""));
 
-    // Escape refusal inside confined zone over ffsd
+    // Escape refusal inside confined zone over ffsd (files, watches, and path leases)
     let esc = sh1
         .eval_script("fos zone exec dev -- cat /../../etc/os-release")
         .expect("escape test");
     assert_ne!(esc.exit_code, 0);
     assert!(esc.stderr.contains("PERMISSION_DENIED"));
+    let esc_watch = sh1
+        .eval_script("fos zone exec dev -- fos watch register /../../etc")
+        .expect("watch escape test");
+    assert_ne!(esc_watch.exit_code, 0);
+    assert!(esc_watch.stderr.contains("PERMISSION_DENIED"));
+    let esc_lease = sh1
+        .eval_script("fos zone exec dev -- fos fs-lease acquire /../../etc")
+        .expect("lease escape test");
+    assert_ne!(esc_lease.exit_code, 0);
+    assert!(esc_lease.stderr.contains("PERMISSION_DENIED"));
 
-    // Fail-closed controls for `fos watch` without ffsd and `fos mcp serve` inside eval_script.
+    // Fail-closed controls for `fos watch` & `fos fs-lease` without ffsd and `fos mcp serve` inside eval_script.
     let mut plain_sh = ShellState::new();
     let no_ffsd = plain_sh
         .eval_script("fos watch register /home/agent")
         .expect("no-ffsd watch");
     assert_eq!(no_ffsd.exit_code, 1);
     assert!(no_ffsd.stderr.contains("requires live --ffsd-sock backend"));
+    let no_ffsd_lease = plain_sh
+        .eval_script("fos fs-lease acquire /home/agent")
+        .expect("no-ffsd lease");
+    assert_eq!(no_ffsd_lease.exit_code, 1);
+    assert!(
+        no_ffsd_lease
+            .stderr
+            .contains("requires live --ffsd-sock backend")
+    );
     let buffered_mcp = plain_sh
         .eval_script("fos mcp serve --profile /tmp/nope")
         .expect("buffered mcp");
