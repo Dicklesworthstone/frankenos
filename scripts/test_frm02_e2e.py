@@ -1161,7 +1161,9 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         if mode == "restart" and inventory is None:
             return "invalid expectation"
         if judged["verdict"] != "passed":
-            return f"{judged['error_code']} at line {judged['first_bad_line']}"
+            # A guest that stops itself names the reason in its own line.
+            said = next((": " + line for line in lines if line.endswith(" fail")), "")
+            return f"{judged['error_code']} at line {judged['first_bad_line']}{said}"
         for token in required:
             # General Frame observations were checked at their own stages.
             # These additional case-specific constraints belong to handoff.

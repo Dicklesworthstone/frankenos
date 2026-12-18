@@ -1138,6 +1138,12 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(supervised(svc), f"supervision record {first} missing or different")
         self.assertEqual(supervised([*svc_good, svc_good[-1]]), "extra supervision record")
         self.assertEqual(judge(good, svc=svc_good[:1]), "supervision record in an unsupervised boot")
+        # A boot that stops itself is reported with its own reason, not only a line number.
+        refusal = "FOS_BOOT:ready arch=x86_64 attempt=one reason=loaded_supervise fail"
+        stopped = dict(timed_out=False, returncode=0, marker_lines=[refusal], judged=dict(
+            verdict="failed", error_code="BootStageFailed", first_bad_line=40, stages_passed=[]))
+        self.assertEqual(x86.case_divergence(stopped, "x86_64", "one", "pass", ()),
+                         "BootStageFailed at line 40: " + refusal)
         # Its kill line is judged with the inventory, so a restart case without one is refused.
         self.assertEqual(judge(good, proc=[kill, *proc_good], mode="restart", inventory=None), "invalid expectation")
         # The q35 expectation holds only for the machine it describes.
