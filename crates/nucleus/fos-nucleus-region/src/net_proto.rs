@@ -2574,3 +2574,158 @@ where
         peer_closed: ep.state == TcpState::Closed,
     })
 }
+
+/// Decoded RFC 1035 IPv4 `A` resource record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsARecord {
+    pub ip: [u8; 4],
+    pub ttl: u32,
+}
+
+/// Encode a standard recursive RFC 1035 DNS `A` (`IN`) query for `host` into `out`.
+pub fn encode_dns_a_query(txid: u16, host: &[u8], out: &mut [u8]) -> Result<usize, NetError> {
+    let trimmed = host.strip_suffix(b".").unwrap_or(host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let mut pos = 12usize;
+    // Compute exact QNAME length and validate every label before writing.
+    for label in trimmed.split(|&b| b == b'.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(NetError::InvalidIpHeader);
+        }
+        if !label
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(NetError::InvalidIpHeader);
+        }
+        pos = pos
+            .checked_add(1 + label.len())
+            .ok_or(NetError::OversizedLength)?;
+    }
+    let total = pos.checked_add(5).ok_or(NetError::OversizedLength)?;
+    if total > out.len() {
+        return Err(NetError::BufferFull);
+    }
+    // 12-byte RFC 1035 header: QR=0, OPCODE=0, RD=1 (0x0100), QDCOUNT=1.
+    out[0..2].copy_from_slice(&txid.to_be_bytes());
+    out[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+    out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out[6..12].fill(0);
+    let mut w = 12usize;
+    for label in trimmed.split(|&b| b == b'.') {
+        out[w] = label.len() as u8;
+        w += 1;
+        out[w..w + label.len()].copy_from_slice(label);
+        w += label.len();
+    }
+    out[w] = 0; // root terminator
+    w += 1;
+    out[w..w + 2].copy_from_slice(&1u16.to_be_bytes()); // QTYPE = A (1)
+    out[w + 2..w + 4].copy_from_slice(&1u16.to_be_bytes()); // QCLASS = IN (1)
+    Ok(w + 4)
+}
+
+fn skip_dns_name(packet: &[u8], start: usize) -> Result<usize, NetError> {
+    let mut pos = start;
+    let mut steps = 0usize;
+    while pos < packet.len() && steps < 128 {
+        steps += 1;
+        let len = packet[pos];
+        if len == 0 {
+            return Ok(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            // Compression pointer consumes 2 bytes at current position and terminates the name.
+            if pos + 2 > packet.len() {
+                return Err(NetError::TruncatedPacket);
+            }
+            return Ok(pos + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return Err(NetError::InvalidIpHeader);
+        }
+        let next = pos + 1 + usize::from(len);
+        if next > packet.len() {
+            return Err(NetError::TruncatedPacket);
+        }
+        pos = next;
+    }
+    Err(NetError::InvalidIpHeader)
+}
+
+/// Decode the first `IN` `A` record from an RFC 1035 DNS response matching `expected_txid`.
+pub fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Result<DnsARecord, NetError> {
+    if packet.len() < 12 {
+        return Err(NetError::TruncatedPacket);
+    }
+    let txid = u16::from_be_bytes([packet[0], packet[1]]);
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+    if txid != expected_txid || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return Err(NetError::NoMatchingFlow);
+    }
+    if ancount == 0 {
+        return Err(NetError::NoMatchingFlow);
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_dns_name(packet, pos)?;
+        if pos + 4 > packet.len() {
+            return Err(NetError::TruncatedPacket);
+        }
+        pos += 4; // QTYPE + QCLASS
+    }
+    for _ in 0..ancount {
+        pos = skip_dns_name(packet, pos)?;
+        if pos + 10 > packet.len() {
+            return Err(NetError::TruncatedPacket);
+        }
+        let rtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let rclass = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+        let ttl = u32::from_be_bytes([
+            packet[pos + 4],
+            packet[pos + 5],
+            packet[pos + 6],
+            packet[pos + 7],
+        ]);
+        let rdlen = usize::from(u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]));
+        pos += 10;
+        if pos + rdlen > packet.len() {
+            return Err(NetError::TruncatedPacket);
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            return Ok(DnsARecord {
+                ip: [
+                    packet[pos],
+                    packet[pos + 1],
+                    packet[pos + 2],
+                    packet[pos + 3],
+                ],
+                ttl,
+            });
+        }
+        pos += rdlen;
+    }
+    Err(NetError::NoMatchingFlow)
+}
+
+/// Perform a real wire-format RFC 1035 DNS `A` lookup over L2 Ethernet/IPv4/UDP.
+pub fn dns_l2_resolve_a<F>(
+    cfg: L2TcpConfig,
+    txid: u16,
+    host: &[u8],
+    max_steps: usize,
+    transport: F,
+    budget: &mut AllocBudget,
+) -> Result<DnsARecord, NetError>
+where
+    F: FnMut(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError>,
+{
+    let mut qbuf = [0u8; 300];
+    let qlen = encode_dns_a_query(txid, host, &mut qbuf)?;
+    let report = udp_l2_request_response(cfg, &qbuf[..qlen], max_steps, transport, budget)?;
+    decode_dns_a_response(report.response.as_slice(), txid)
+}

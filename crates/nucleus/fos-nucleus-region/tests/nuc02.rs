@@ -5381,3 +5381,138 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     let closed_zones = zone.close(&mut alloc).expect("close main zone cleanly");
     assert_eq!(closed_zones.witness_log().len(), 3);
 }
+
+#[test]
+fn track_i_rfc1035_dns_l2_resolver_and_controls() {
+    use fos_nucleus_region::net_proto::{
+        DnsARecord, L2TcpConfig, NetError, decode_dns_a_response, decode_udp_eth_frame,
+        dns_l2_resolve_a, encode_arp_eth_frame, encode_dns_a_query, encode_udp_eth_frame,
+    };
+
+    let mut qbuf = [0u8; 300];
+    let qlen = encode_dns_a_query(0x4242, b"api.frankenos.local.", &mut qbuf)
+        .expect("encode valid DNS query");
+    assert_eq!(&qbuf[0..2], &[0x42, 0x42]);
+    assert_eq!(&qbuf[2..4], &[0x01, 0x00]); // RD=1
+    assert_eq!(&qbuf[4..6], &[0x00, 0x01]); // QDCOUNT=1
+    assert_eq!(qbuf[12], 3);
+    assert_eq!(&qbuf[13..16], b"api");
+    assert_eq!(qbuf[16], 9);
+    assert_eq!(&qbuf[17..26], b"frankenos");
+    assert_eq!(qbuf[26], 5);
+    assert_eq!(&qbuf[27..32], b"local");
+    assert_eq!(qbuf[32], 0);
+    assert_eq!(&qbuf[33..37], &[0, 1, 0, 1]); // QTYPE=A, QCLASS=IN
+    assert_eq!(qlen, 37);
+
+    // Negative controls for encoder.
+    assert_eq!(encode_dns_a_query(1, b"", &mut qbuf), Err(NetError::InvalidIpHeader));
+    assert_eq!(encode_dns_a_query(1, b"a..b", &mut qbuf), Err(NetError::InvalidIpHeader));
+    assert_eq!(encode_dns_a_query(1, b"bad host", &mut qbuf), Err(NetError::InvalidIpHeader));
+    let mut tiny = [0u8; 16];
+    assert_eq!(encode_dns_a_query(1, b"a.b", &mut tiny), Err(NetError::BufferFull));
+
+    // Build a realistic DNS response with CNAME + compressed A record (0xC0 0x0C).
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&0x4242u16.to_be_bytes());
+    resp.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1, RD=1, RA=1, RCODE=0
+    resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    resp.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2 (CNAME + A)
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&qbuf[12..qlen]); // echoed question
+    // Answer 1: CNAME (TYPE=5, CLASS=1, TTL=60, RDATA = compression ptr 0xC0 0x0C)
+    resp.extend_from_slice(&[0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 0x0C]);
+    // Answer 2: A (TYPE=1, CLASS=1, TTL=300, IP=93.184.216.34)
+    resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 93, 184, 216, 34]);
+
+    assert_eq!(
+        decode_dns_a_response(&resp, 0x4242),
+        Ok(DnsARecord {
+            ip: [93, 184, 216, 34],
+            ttl: 300,
+        })
+    );
+    // Negative controls for decoder: wrong txid, NXDOMAIN, truncated.
+    assert_eq!(decode_dns_a_response(&resp, 0x9999), Err(NetError::NoMatchingFlow));
+    let mut nxdomain = resp.clone();
+    nxdomain[3] = 0x83; // RCODE=3 (NXDOMAIN)
+    assert_eq!(decode_dns_a_response(&nxdomain, 0x4242), Err(NetError::NoMatchingFlow));
+    assert_eq!(decode_dns_a_response(&resp[..10], 0x4242), Err(NetError::TruncatedPacket));
+
+    // Full L2 ARP + IPv4/UDP DNS exchange through `dns_l2_resolve_a`.
+    let local_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    let gw_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x03];
+    let local_ip = [10, 0, 2, 15];
+    let dns_ip = [10, 0, 2, 3];
+    let cfg = L2TcpConfig {
+        local_mac,
+        gateway_mac: gw_mac,
+        local_ip,
+        remote_ip: dns_ip,
+        local_port: 49200,
+        remote_port: 53,
+        seed: 7,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut arp_sent = false;
+    let mut arp_answered = false;
+    let mut pending_reply: Option<Vec<u8>> = None;
+    let mut step_budget = AllocBudget::unlimited();
+    let rec = dns_l2_resolve_a(
+        cfg,
+        0x4242,
+        b"api.frankenos.local",
+        64,
+        |tx, rx| {
+            if let Some(frame) = tx {
+                if frame.len() >= 14 && frame[12..14] == [0x08, 0x06] {
+                    arp_answered = true;
+                } else if let Ok((_eth, ip, sport, dport, payload)) = decode_udp_eth_frame(frame)
+                    && ip.dst == dns_ip
+                    && dport == 53
+                {
+                    assert_eq!(sport, 49200);
+                    assert_eq!(&payload[0..2], &[0x42, 0x42]);
+                    let mut reply = vec![0u8; 512];
+                    let n = encode_udp_eth_frame(
+                        gw_mac,
+                        local_mac,
+                        dns_ip,
+                        local_ip,
+                        1,
+                        53,
+                        sport,
+                        &resp,
+                        &mut reply,
+                        &mut step_budget,
+                    )?;
+                    reply.truncate(n);
+                    pending_reply = Some(reply);
+                }
+            }
+            if !arp_sent {
+                arp_sent = true;
+                let n = encode_arp_eth_frame(gw_mac, [0xFF; 6], 1, gw_mac, dns_ip, [0; 6], local_ip, rx)?;
+                return Ok(Some(n));
+            }
+            if arp_answered
+                && let Some(reply) = pending_reply.take()
+            {
+                rx[..reply.len()].copy_from_slice(&reply);
+                return Ok(Some(reply.len()));
+            }
+            Ok(None)
+        },
+        &mut alloc,
+    )
+    .expect("L2 DNS lookup resolves A record after answering ARP");
+    assert!(arp_answered);
+    assert_eq!(
+        rec,
+        DnsARecord {
+            ip: [93, 184, 216, 34],
+            ttl: 300,
+        }
+    );
+}
