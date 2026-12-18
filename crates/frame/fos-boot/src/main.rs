@@ -2058,7 +2058,7 @@ fn enter_nucleus(
             Some(None) => Err("reason=loaded_probe"),
         };
         let result = {
-            let mut native_io = if slot_os_release.is_some() {
+            let mut native_io = if slot_os_release.is_some() || cfg.linux_personality {
                 Some(fos_boot::nucleus::NativeLoadedIo {
                     os_release: slot_os_release.as_deref(),
                     slot: slot_summary,
@@ -2084,6 +2084,7 @@ fn enter_nucleus(
                         fos_boot::nucleus::TargetIsa::X86_64
                     },
                     restart: cfg.supervise_restart,
+                    linux_personality: cfg.linux_personality,
                     services: native_io.as_mut(),
                 });
                 fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded)

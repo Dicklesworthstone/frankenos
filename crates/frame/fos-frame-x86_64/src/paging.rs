@@ -406,11 +406,18 @@ impl EarlyPageTables {
     }
 
     /// The leaves a loaded program needs (`fos-jotdz`): each image page with
-    /// its own access, the stack RW+NX and the call gateway RX, all user and
-    /// non-global, beside the supervisor identity leaf each one replaces.
+    /// its own access, the stack RW+NX and (for `Native` only) the call gateway
+    /// RX, all user and non-global, beside the supervisor identity leaf each
+    /// one replaces. Under `Personality::Linux` (`gateway == 0`), the native
+    /// gateway page is never mapped for Ring 3 (`FOS-INV-11`).
     fn loaded_leaves(image: &LoadedImage) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
         let user = PTE_PRESENT | PTE_USER;
         let data = PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE;
+        let gateway = (image.gateway != 0).then_some((
+            image.gateway,
+            image.gateway | PTE_PRESENT,
+            image.gateway | user,
+        ));
         image
             .image_pages()
             .map(move |page| {
@@ -421,18 +428,12 @@ impl EarlyPageTables {
                 };
                 (page.base, page.base | data, page.base | user | access)
             })
-            .chain([
-                (
-                    image.stack,
-                    image.stack | data,
-                    image.stack | user | PTE_WRITABLE | PTE_NO_EXECUTE,
-                ),
-                (
-                    image.gateway,
-                    image.gateway | PTE_PRESENT,
-                    image.gateway | user,
-                ),
-            ])
+            .chain(core::iter::once((
+                image.stack,
+                image.stack | data,
+                image.stack | user | PTE_WRITABLE | PTE_NO_EXECUTE,
+            )))
+            .chain(gateway)
     }
 
     /// Write one user or supervisor leaf of the user data or text windows

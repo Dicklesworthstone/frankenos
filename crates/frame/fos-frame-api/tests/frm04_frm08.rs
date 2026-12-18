@@ -1405,6 +1405,7 @@ fn fos_jotdz_loaded_image_layout_and_call_sites() {
         gateway: GATEWAY,
         entry: 0x10_1040,
         sp: 0x10_8FB0,
+        personality: Personality::Native,
         initial_handle: 0,
         service_handle: 0,
     };
@@ -1547,6 +1548,45 @@ fn fos_jotdz_loaded_image_layout_and_call_sites() {
     assert_eq!(good.user_slice_offset(win, 0x10_2FF0, 32, false), None); // Straddles RW -> unmapped
     assert_eq!(good.user_slice_offset(win, 0x10_2000, MAX_LOADED_IO + 1, true), None);
     assert_eq!(good.user_slice_offset(win, u64::MAX - 8, 16, false), None);
+
+    // FOS-INV-11: Personality::Linux requires gateway=0 and zero native handles;
+    // any mapped gateway or native call_at lookup is refused.
+    let linux_good = LoadedImage {
+        personality: Personality::Linux,
+        gateway: 0,
+        ..good
+    };
+    assert!(linux_good.is_linux());
+    assert_eq!(check(linux_good), Ok(()));
+    assert_eq!(linux_good.call_at(GATEWAY), None);
+    assert_eq!(
+        check(LoadedImage {
+            gateway: GATEWAY,
+            ..linux_good
+        }),
+        Err(LoadedError::Gateway(GATEWAY))
+    );
+    assert_eq!(
+        check(LoadedImage {
+            initial_handle: 1 << 32,
+            ..linux_good
+        }),
+        Err(LoadedError::Gateway(0))
+    );
+    assert_eq!(
+        check(LoadedImage {
+            service_handle: 1 << 32,
+            ..linux_good
+        }),
+        Err(LoadedError::Gateway(0))
+    );
+    assert_eq!(
+        check(LoadedImage {
+            personality: Personality::Hybrid,
+            ..good
+        }),
+        Err(LoadedError::Gateway(GATEWAY))
+    );
 }
 
 /// `fos-jotdz`: Frame's record accepts only start, yields, one exit and one
@@ -1577,6 +1617,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
         gateway: 0x18_0000,
         entry: 0x10_1000,
         sp: 0x10_8FB0,
+        personality: Personality::Native,
         initial_handle: 0,
         service_handle: 0,
     };
@@ -1842,6 +1883,36 @@ fn fos_jotdz_loaded_record_order_and_line() {
         record.apply(LoadedStep::Kill, call(THREAD_YIELD_ID, 0)),
         Err("reason=loaded_order")
     );
+
+    // Linux personality lifecycle: syscalls -> sched_yield -> kill -> restart -> exit_group(0).
+    let linux_image = LoadedImage {
+        personality: Personality::Linux,
+        gateway: 0,
+        ..image
+    };
+    let lsys = |nr: u64, exit_status: Option<u64>, is_yield: bool| LoadedStop::LinuxSyscall {
+        root: 0x9000,
+        instruction: 0x10_1004,
+        nr,
+        args: [exit_status.unwrap_or(0), 0, 0, 0, 0, 0],
+        exit_status,
+        is_yield,
+    };
+    let mut lrec = LoadedRecord::default();
+    lrec.apply(LoadedStep::Start(linux_image, &[]), lsys(39, None, false))
+        .unwrap();
+    lrec.apply(LoadedStep::AfterLinuxSyscall(1), lsys(24, None, true))
+        .unwrap();
+    lrec.apply(LoadedStep::Kill, LoadedStop::Retired).unwrap();
+    assert_eq!(lrec.killed, Some((4, 1)));
+    lrec.apply(LoadedStep::Start(linux_image, &[]), lsys(231, Some(0), false))
+        .unwrap();
+    lrec.apply(LoadedStep::Retire, LoadedStop::Retired).unwrap();
+    assert!(lrec.complete());
+    assert_eq!(
+        line(&lrec).unwrap(),
+        "FOS_PROC:exit arch=x86_64 attempt=a-1 pages=4 yields=0 status=0 ok\n"
+    );
 }
 
 /// `fos-jotdz`: Frame copies composed pages into its window only for an
@@ -1874,6 +1945,7 @@ fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
         gateway: window.gateway,
         entry: 0x20_1000,
         sp: 0x20_8FF0,
+        personality: Personality::Native,
         initial_handle: 0,
         service_handle: 0,
     };

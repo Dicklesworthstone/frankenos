@@ -323,7 +323,9 @@ impl EarlyArmTables {
             data(image.stack),
             image.stack | user | DESC_UXN,
         );
-        let gateway = (
+        // FOS-INV-11: Personality::Linux (`gateway == 0`) never maps the native
+        // call gateway page for EL0.
+        let gateway = (image.gateway != 0).then_some((
             image.gateway,
             image.gateway
                 | DESC_VALID
@@ -334,8 +336,11 @@ impl EarlyArmTables {
                 | DESC_SH_INNER
                 | DESC_AP_RO_EL1,
             image.gateway | user | DESC_AP_RO_EL1,
-        );
-        for (slot, leaf) in leaves.iter_mut().zip(pages.chain([stack, gateway])) {
+        ));
+        for (slot, leaf) in leaves
+            .iter_mut()
+            .zip(pages.chain(core::iter::once(stack)).chain(gateway))
+        {
             *slot = Some(leaf);
         }
         leaves

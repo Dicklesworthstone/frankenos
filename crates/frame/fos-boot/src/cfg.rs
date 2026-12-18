@@ -25,6 +25,9 @@ pub struct BootCfg {
     /// `supervise=restart` (`fos-lbmwn`): kill the loaded program at its
     /// first yield, check its authority died, then start it again.
     pub supervise_restart: bool,
+    /// `personality=linux` (Bet B3 / `FOS-INV-11`): run the loaded ELF under
+    /// the contained Linux syscall personality (no native gateway mapped).
+    pub linux_personality: bool,
     /// Optional TCP echo target port on QEMU SLIRP gateway (`10.0.2.2`, NET.01/DRV.04).
     pub net_tcp_port: Option<u16>,
     /// Optional HTTP/1.0 GET target port on QEMU SLIRP gateway (`10.0.2.2`, NET.01/DRV.04).
@@ -63,6 +66,7 @@ impl BootCfg {
             probe_boot_info: false,
             probe_loaded: None,
             supervise_restart: false,
+            linux_personality: false,
             net_tcp_port: None,
             net_http_port: None,
         }
@@ -165,6 +169,14 @@ impl BootCfg {
                     }
                     cfg.supervise_restart = true;
                     1 << 10
+                }
+                "personality" => {
+                    match val {
+                        "native" => cfg.linux_personality = false,
+                        "linux" => cfg.linux_personality = true,
+                        _ => return Err(BootCfgError::InvalidFlag),
+                    }
+                    1 << 11
                 }
                 _ => return Err(BootCfgError::UnknownKey),
             };
@@ -437,6 +449,21 @@ mod tests {
         }
         assert_eq!(
             BootCfg::parse(b"supervise=restart\nsupervise=restart", false),
+            Err(BootCfgError::DuplicateKey)
+        );
+        assert!(!BootCfg::parse(b"", false).unwrap().linux_personality);
+        for is_aarch64 in [false, true] {
+            assert!(!BootCfg::parse(b"personality=native\n", is_aarch64).unwrap().linux_personality);
+            assert!(BootCfg::parse(b"personality = linux\n", is_aarch64).unwrap().linux_personality);
+        }
+        for input in ["personality=", "personality=hybrid", "personality=LINUX"] {
+            assert_eq!(
+                BootCfg::parse(input.as_bytes(), false),
+                Err(BootCfgError::InvalidFlag)
+            );
+        }
+        assert_eq!(
+            BootCfg::parse(b"personality=linux\npersonality=native", false),
             Err(BootCfgError::DuplicateKey)
         );
         let mut buf = [0u8; MAX_CFG_BYTES + 1];

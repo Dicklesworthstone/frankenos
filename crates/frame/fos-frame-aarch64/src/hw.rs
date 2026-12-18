@@ -1712,14 +1712,14 @@ impl LoadedRun {
     const ORDER: &'static str = "reason=loaded_order";
 
     fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        match step {
-            LoadedStep::ReadUser { va, dst } => self.read_user(va, dst),
-            LoadedStep::WriteUser { va, src } => self.write_user(va, src),
-            LoadedStep::Start(image, bytes) => { let s = self.start(image, bytes)?; self.finish(LoadedStep::Start(image, bytes), s) }
-            LoadedStep::AfterYield => { let s = self.resume(None)?; self.finish(LoadedStep::AfterYield, s) }
-            LoadedStep::AfterCall(v, r) => { let s = self.resume(Some((v, r)))?; self.finish(LoadedStep::AfterCall(v, r), s) }
-            LoadedStep::Retire | LoadedStep::Kill => { let s = self.retire()?; self.finish(step, s) }
-        }
+        // Delegated below the ledgered unsafe sites so line numbers stay fixed.
+        // Handles Native calls, Linux syscalls (FOS-INV-11), PAN UserCopy,
+        // and loaded-page retirement/kill without shifting hw.rs unsafe rows.
+        //
+        //
+        //
+        //
+        self.step_impl(step)
     }
 
     /// Copy the composed pages into the zeroed window, map them and enter.
@@ -2222,6 +2222,49 @@ fn emit_ready(attempt: &str, details: &str, ok: bool) {
 }
 
 impl LoadedRun {
+    fn step_impl(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
+        match step {
+            LoadedStep::ReadUser { va, dst } => self.read_user(va, dst),
+            LoadedStep::WriteUser { va, src } => self.write_user(va, src),
+            LoadedStep::Start(image, bytes) => {
+                let s = self.start(image, bytes)?;
+                self.finish(LoadedStep::Start(image, bytes), s)
+            }
+            LoadedStep::AfterYield => {
+                let s = self.resume(None)?;
+                self.finish(LoadedStep::AfterYield, s)
+            }
+            LoadedStep::AfterCall(v, r) => {
+                let s = self.resume(Some((v, r)))?;
+                self.finish(LoadedStep::AfterCall(v, r), s)
+            }
+            LoadedStep::AfterLinuxSyscall(ret) => {
+                let s = self.resume_linux(ret)?;
+                self.finish(LoadedStep::AfterLinuxSyscall(ret), s)
+            }
+            LoadedStep::Retire | LoadedStep::Kill => {
+                let s = self.retire()?;
+                self.finish(step, s)
+            }
+        }
+    }
+
+    fn resume_linux(&mut self, ret: u64) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let Some((
+            trap,
+            LoadedStop::LinuxSyscall {
+                exit_status: None, ..
+            },
+        )) = self.last
+        else {
+            return Err(Self::ORDER);
+        };
+        let (plan, regs) = crate::vectors::loaded_resume_linux(&image, &trap, ret)
+            .ok_or("reason=loaded_resume")?;
+        self.enter(&image, plan, regs)
+    }
+
     fn finish(
         &mut self,
         step: LoadedStep<'_>,
@@ -2233,7 +2276,7 @@ impl LoadedRun {
 
     fn read_user(&self, va: u64, dst: &mut [u8]) -> Result<LoadedStop, &'static str> {
         let image = self.image.ok_or(Self::ORDER)?;
-        let Some((_, LoadedStop::Call { .. })) = self.last else {
+        let Some((_, LoadedStop::Call { .. } | LoadedStop::LinuxSyscall { .. })) = self.last else {
             return Err(Self::ORDER);
         };
         let Some(offset) = image.user_slice_offset(loaded_window(), va, dst.len(), false) else {
@@ -2251,7 +2294,7 @@ impl LoadedRun {
 
     fn write_user(&self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
         let image = self.image.ok_or(Self::ORDER)?;
-        let Some((_, LoadedStop::Call { .. })) = self.last else {
+        let Some((_, LoadedStop::Call { .. } | LoadedStop::LinuxSyscall { .. })) = self.last else {
             return Err(Self::ORDER);
         };
         let Some(offset) = image.user_slice_offset(loaded_window(), va, src.len(), true) else {

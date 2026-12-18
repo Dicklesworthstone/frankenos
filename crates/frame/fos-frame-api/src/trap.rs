@@ -434,8 +434,10 @@ impl LoadedWindow {
 }
 
 /// A static program Nucleus staged in the loaded window, mapped identity:
-/// its image pages, one stack page and Frame's call gateway, whose stubs are
-/// `SYSCALL; RET` or `SVC #0; RET` at the ABI v0 offsets.
+/// its image pages, one stack page and (for [`Personality::Native`] only)
+/// Frame's call gateway, whose stubs are `SYSCALL; RET` or `SVC #0; RET` at
+/// the ABI v0 offsets. Under [`Personality::Linux`], `gateway` MUST be `0`
+/// and the native gateway page is never mapped (`FOS-INV-11`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadedImage {
     pub pages: [Option<LoadedPage>; LOADED_PAGES],
@@ -443,11 +445,13 @@ pub struct LoadedImage {
     pub gateway: u64,
     pub entry: u64,
     pub sp: u64,
+    /// Address-space syscall personality (`Native` vs `Linux`, `FOS-INV-11`).
+    pub personality: Personality,
     /// Initial capability handle delivered in `RSI` (x86_64) or `X1` (aarch64)
-    /// at entry (`0` when no initial handle is granted).
+    /// at entry (`0` when no initial handle is granted or under `Linux`).
     pub initial_handle: u64,
     /// Optional bootstrap IPC service channel handle delivered in `R8` (x86_64)
-    /// or `X2` (aarch64) at entry (`0` when no service channel is attached).
+    /// or `X2` (aarch64) at entry (`0` when no service channel is attached or under `Linux`).
     pub service_handle: u64,
 }
 
@@ -506,7 +510,33 @@ pub const fn loaded_call_resumes(id: u16) -> bool {
     )
 }
 
+/// Published Linux `_exit(2)` / `exit_group(2)` exit status decoder per ISA
+/// (clean-room §32.7: man2/_exit.2, man2/exit_group.2, System V AMD64 & AAPCS64 Linux ABI).
+pub const fn linux_exit_status(isa: Isa, nr: u64, arg0: u64) -> Option<u64> {
+    match (isa, nr) {
+        (Isa::X86_64, 60 | 231) | (Isa::Aarch64, 93 | 94) => Some(arg0),
+        _ => None,
+    }
+}
+
+/// Published Linux `sched_yield(2)` recognizer per ISA
+/// (clean-room §32.7: man2/sched_yield.2, System V AMD64 & AAPCS64 Linux ABI).
+pub const fn linux_is_yield(isa: Isa, nr: u64) -> bool {
+    matches!((isa, nr), (Isa::X86_64, 24) | (Isa::Aarch64, 124))
+}
+
 impl LoadedImage {
+    /// Whether this loaded image runs under the contained Linux personality (`FOS-INV-11`).
+    pub const fn is_linux(&self) -> bool {
+        matches!(self.personality, Personality::Linux)
+    }
+
+    /// Whether `addr` falls inside a mapped executable (`ReadExecute`) image page.
+    pub fn exec_contains(&self, addr: u64) -> bool {
+        self.image_pages()
+            .any(|p| p.access == PageAccess::ReadExecute && (p.base..p.base + PAGE).contains(&addr))
+    }
+
     /// The image pages in use, in the order given.
     pub fn image_pages(&self) -> impl Iterator<Item = LoadedPage> + '_ {
         self.pages.iter().flatten().copied()
@@ -514,7 +544,8 @@ impl LoadedImage {
 
     /// Check the layout before anything is mapped: the image and stack pages
     /// page-aligned, distinct and inside `window`, the gateway exactly
-    /// `gateway`, the entry in an executable page and the initial SP 16-byte
+    /// `gateway` for `Native` or strictly `0` (unmapped, `FOS-INV-11`) for
+    /// `Linux`, the entry in an executable page and the initial SP 16-byte
     /// aligned inside the stack page, its top included.
     pub fn validate(&self, window: core::ops::Range<u64>, gateway: u64) -> Result<(), LoadedError> {
         if self.image_pages().next().is_none() {
@@ -536,13 +567,22 @@ impl LoadedImage {
             }
             seen[i] = base;
         }
-        if self.gateway != gateway {
-            return Err(LoadedError::Gateway(self.gateway));
+        match self.personality {
+            Personality::Native => {
+                if self.gateway != gateway {
+                    return Err(LoadedError::Gateway(self.gateway));
+                }
+            }
+            Personality::Linux => {
+                // FOS-INV-11: a Linux-personality space NEVER maps the native
+                // syscall gateway and receives zero native capability handles.
+                if self.gateway != 0 || self.initial_handle != 0 || self.service_handle != 0 {
+                    return Err(LoadedError::Gateway(self.gateway));
+                }
+            }
+            Personality::Hybrid => return Err(LoadedError::Gateway(self.gateway)),
         }
-        let executable = self.image_pages().any(|p| {
-            p.access == PageAccess::ReadExecute && (p.base..p.base + PAGE).contains(&self.entry)
-        });
-        if !executable {
+        if !self.exec_contains(self.entry) {
             return Err(LoadedError::Entry(self.entry));
         }
         if !self.sp.is_multiple_of(16) || !(self.stack + 16..=self.stack + PAGE).contains(&self.sp)
@@ -572,8 +612,11 @@ impl LoadedImage {
     }
 
     /// The call a trap at this instruction makes, if it is an exact stub of
-    /// the call gateway. Any other site is not a call.
+    /// the call gateway. Any other site or any non-Native personality is not a call.
     pub fn call_at(&self, instruction: u64) -> Option<u16> {
+        if self.personality != Personality::Native {
+            return None;
+        }
         match route_syscall(
             Personality::Native,
             Some(&self.call_gateway()),
@@ -639,6 +682,9 @@ pub enum LoadedStep<'a> {
     /// Resume from an accepted non-yield call returning `(value, status)` in
     /// `(RAX, RDX)` on x86_64 or `(X0, X1)` on aarch64.
     AfterCall(u64, u64),
+    /// Resume a [`Personality::Linux`] loaded program from a non-exiting
+    /// [`LoadedStop::LinuxSyscall`] returning `ret` in `RAX` (x86_64) or `X0` (aarch64).
+    AfterLinuxSyscall(u64),
     /// Copy `dst.len()` bytes out of the live loaded program's mapped user
     /// memory at `va` (without altering `LoadedRecord`).
     ReadUser { va: u64, dst: &'a mut [u8] },
@@ -667,6 +713,16 @@ pub enum LoadedStop {
         argument: u64,
         mask: u64,
         args: [u64; 4],
+    },
+    /// An accepted `SYSCALL` (x86_64) or `SVC #0` (aarch64) executed from an RX
+    /// code page of a [`Personality::Linux`] image (no native gateway mapped).
+    LinuxSyscall {
+        root: u64,
+        instruction: u64,
+        nr: u64,
+        args: [u64; 6],
+        exit_status: Option<u64>,
+        is_yield: bool,
     },
     /// Completed [`LoadedStep::ReadUser`] or [`LoadedStep::WriteUser`].
     MemoryOk(usize),
@@ -711,14 +767,21 @@ impl LoadedRecord {
         const ORDER: &str = "reason=loaded_order";
         let open = self.pages != 0 && !self.refused && self.status.is_none() && !self.retired;
         match (step, stop) {
-            (LoadedStep::Start(image, _), LoadedStop::Call { .. } | LoadedStop::Refused { .. })
-                if self.startable() =>
-            {
+            (
+                LoadedStep::Start(image, _),
+                LoadedStop::Call { .. }
+                | LoadedStop::LinuxSyscall { .. }
+                | LoadedStop::Refused { .. },
+            ) if self.startable() => {
                 self.pages = image.image_pages().count() + 1;
             }
             (
                 LoadedStep::AfterYield | LoadedStep::AfterCall(_, _),
                 LoadedStop::Call { .. } | LoadedStop::Refused { .. },
+            ) if open => {}
+            (
+                LoadedStep::AfterLinuxSyscall(_),
+                LoadedStop::LinuxSyscall { .. } | LoadedStop::Refused { .. },
             ) if open => {}
             (LoadedStep::Retire, LoadedStop::Retired) if self.pages != 0 && !self.retired => {
                 self.retired = true;
@@ -740,6 +803,21 @@ impl LoadedRecord {
             LoadedStop::Call { id, .. } if loaded_call_resumes(id) => {}
             LoadedStop::Call { id, argument, .. } if id == THREAD_EXIT_ID => {
                 self.status = Some(argument);
+            }
+            LoadedStop::LinuxSyscall {
+                exit_status: Some(code),
+                ..
+            } => {
+                self.status = Some(code);
+            }
+            LoadedStop::LinuxSyscall {
+                exit_status: None,
+                is_yield,
+                ..
+            } => {
+                if is_yield {
+                    self.yields += 1;
+                }
             }
             _ => self.refused = true,
         }

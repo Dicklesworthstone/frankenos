@@ -5545,7 +5545,7 @@ fn fos_w4qs_x86_smp_line_reports_counts_missing_and_refusals() {
 /// access only where the exact supervisor leaf stands, and retire back to it.
 #[test]
 fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
-    use fos_frame_api::trap::{LOADED_PAGES, LoadedImage, LoadedPage, PageAccess};
+    use fos_frame_api::trap::{LOADED_PAGES, LoadedImage, LoadedPage, PageAccess, Personality};
     let root = 0x000f_f000;
     // BootInfo clear of the window, which follows the fixed program's three pages.
     let user_data = 0x0620_b000;
@@ -5574,6 +5574,7 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
         gateway,
         entry: base + PAGE_SIZE_4K,
         sp: base + 9 * PAGE_SIZE_4K - 0x50,
+        personality: Personality::Native,
         initial_handle: 0,
         service_handle: 0,
     };
@@ -5691,6 +5692,18 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
         tables.install_loaded(root, &twice),
         Err(PagingError::WritableAndExecutable)
     );
+    // FOS-INV-11: Personality::Linux never maps the native gateway page for Ring 3.
+    let mut tables_linux = EarlyPageTables::empty();
+    build_with(&mut tables_linux, 0x0622_0000, user_data).unwrap();
+    let linux_img = LoadedImage {
+        personality: Personality::Linux,
+        gateway: 0,
+        ..image
+    };
+    assert_eq!(tables_linux.install_loaded(root, &linux_img), Ok(()));
+    assert!(tables_linux.maps_loaded(root, &linux_img));
+    assert_eq!(leaf(&tables_linux, gateway) & PTE_USER, 0);
+    assert_eq!(tables_linux.retire_loaded(root, &linux_img), Ok(()));
 }
 
 /// `fos-jotdz`: the loaded program enters at its entry with only RDI set,
@@ -5701,10 +5714,10 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
     use fos_frame_api::trap::{
         ABI_QUERY_ID, CHANNEL_CREATE_ID, CHANNEL_RECEIVE_ID, CHANNEL_SEND_ID, HANDLE_CLOSE_ID,
         HANDLE_DUPLICATE_ID, HANDLE_REPLACE_ID, HANDLE_REVOKE_ID, LOADED_PAGES, LoadedImage,
-        LoadedPage, LoadedStop, PageAccess, REGION_CLOSE_ID, REGION_OPEN_ID, THREAD_EXIT_ID,
-        THREAD_YIELD_ID,
+        LoadedPage, LoadedStop, PageAccess, Personality, REGION_CLOSE_ID, REGION_OPEN_ID,
+        THREAD_EXIT_ID, THREAD_YIELD_ID,
     };
-    use user::{R8, R9, R11, RAX, RCX, RDI, RDX, RSI, RSP};
+    use user::{R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI, RSP};
     let base = 0x0620_e000;
     let gateway = 0x0620_3000;
     let mut pages = [None; LOADED_PAGES];
@@ -5718,6 +5731,7 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
         gateway,
         entry: base + 0x1010,
         sp: base + 0x8FB0,
+        personality: Personality::Native,
         initial_handle: 0,
         service_handle: 0,
     };
@@ -5901,4 +5915,67 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
         );
         assert_eq!(user::loaded_resume(&image, &trap), None, "{trap:?}");
     }
+    // FOS-INV-11 + Linux System V AMD64 syscall trap decoding & resume.
+    let linux_img = LoadedImage {
+        personality: Personality::Linux,
+        gateway: 0,
+        ..image
+    };
+    let (_, lstart_regs) = user::loaded_start(&linux_img).unwrap();
+    assert_eq!(lstart_regs, [0u64; 16]);
+    let mut lregs = saved;
+    lregs[RAX] = 1; // write(1, buf, len)
+    let ltrap = UserTrap {
+        pc: base + 0x1020 + 2,
+        regs: lregs,
+        ..yielded
+    };
+    assert_eq!(
+        user::loaded_stop(&linux_img, &ltrap, root),
+        LoadedStop::LinuxSyscall {
+            root,
+            instruction: base + 0x1020,
+            nr: 1,
+            args: [
+                lregs[RDI],
+                lregs[RSI],
+                lregs[RDX],
+                lregs[R10],
+                lregs[R8],
+                lregs[R9],
+            ],
+            exit_status: None,
+            is_yield: false,
+        }
+    );
+    let (lplan, lret) = user::loaded_resume_linux(&linux_img, &ltrap, 12).unwrap();
+    assert_eq!(lplan.transfer, UserReturnPlan::Sysret);
+    assert_eq!(lplan.pc, base + 0x1022);
+    assert_eq!(lret[RAX], 12);
+    assert_eq!(lret[RDX], lregs[RDX]);
+    assert_eq!(lret[R10], lregs[R10]);
+    // SYSCALL from unmapped gateway under Linux is refused; exit_group(0) cannot resume.
+    let bad_site = UserTrap {
+        pc: gateway + 2,
+        regs: lregs,
+        ..yielded
+    };
+    assert_eq!(user::loaded_stop(&linux_img, &bad_site, root), refused(bad_site));
+    let mut lexit_regs = lregs;
+    lexit_regs[RAX] = 231;
+    lexit_regs[RDI] = 7;
+    let lexit = UserTrap {
+        pc: base + 0x1030 + 2,
+        regs: lexit_regs,
+        ..yielded
+    };
+    assert!(matches!(
+        user::loaded_stop(&linux_img, &lexit, root),
+        LoadedStop::LinuxSyscall {
+            nr: 231,
+            exit_status: Some(7),
+            ..
+        }
+    ));
+    assert_eq!(user::loaded_resume_linux(&linux_img, &lexit, 0), None);
 }

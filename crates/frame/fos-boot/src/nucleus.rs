@@ -18,8 +18,9 @@ use fos_frame_api::trap::{
     CHANNEL_RECEIVE_ID, CHANNEL_RECEIVE_OFFSET, CHANNEL_SEND_ID, CHANNEL_SEND_OFFSET,
     HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_ID, HANDLE_DUPLICATE_OFFSET,
     HANDLE_REPLACE_ID, HANDLE_REPLACE_OFFSET, HANDLE_REVOKE_ID, HANDLE_REVOKE_OFFSET,
-    MAILBOX_READ_MASK, MAX_LOADED_IO, REGION_CLOSE_ID, REGION_CLOSE_OFFSET, REGION_OPEN_ID,
-    REGION_OPEN_OFFSET, THREAD_EXIT_ID, THREAD_EXIT_OFFSET, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
+    MAILBOX_READ_MASK, MAX_LOADED_IO, Personality as TrapPersonality, REGION_CLOSE_ID,
+    REGION_CLOSE_OFFSET, REGION_OPEN_ID, REGION_OPEN_OFFSET, THREAD_EXIT_ID, THREAD_EXIT_OFFSET,
+    THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
 };
 pub use fos_frame_api::trap::{
     LOADED_PAGES, LOADED_WINDOW, LoadedEntry, LoadedImage, LoadedPage, LoadedStep, LoadedStop,
@@ -2141,6 +2142,635 @@ fn commit_trial_on_disk(
     })
 }
 
+/// Starting sector offset of the 4 KiB-aligned ext4 volume inside the verified
+/// GPT Data partition (reserving sector `0` for `FOS-DATA-PROBE1` and sectors
+/// `1..8` for raw Native `BLK:*` tests).
+pub const EXT4_DATA_OFFSET_SECTORS: u64 = 8;
+/// Standard 4 KiB ext4 block size (`s_log_block_size == 2`).
+pub const EXT4_BLOCK_BYTES: usize = 4096;
+const EXT4_SECTORS_PER_BLOCK: u64 = (EXT4_BLOCK_BYTES / SECTOR) as u64;
+const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+const EXT4_EXTENT_MAGIC: u16 = 0xF30A;
+const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+const EXT4_RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
+const EXT4_ROOT_INO: u32 = 2;
+const EXT4_FT_REG_FILE: u8 = 1;
+
+fn ext4_u16(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn ext4_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn ext4_put_u16(buf: &mut [u8], off: usize, val: u16) {
+    buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+}
+
+fn ext4_put_u32(buf: &mut [u8], off: usize, val: u32) {
+    buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+}
+
+/// Validate a safe single-component filename inside the ext4 root directory.
+fn valid_ext4_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[derive(Clone, Copy)]
+struct Ext4Super {
+    inodes_count: u32,
+    blocks_count: u32,
+    free_blocks: u32,
+    free_inodes: u32,
+    first_ino: u32,
+    inode_size: u16,
+    ro_compat: u32,
+    gd_block_bitmap: u32,
+    gd_inode_bitmap: u32,
+    gd_inode_table: u32,
+    gd_free_blocks: u16,
+    gd_free_inodes: u16,
+}
+
+impl Ext4Super {
+    fn inode_table_blocks(self) -> u32 {
+        let total_bytes = u64::from(self.inodes_count) * u64::from(self.inode_size);
+        total_bytes.div_ceil(EXT4_BLOCK_BYTES as u64) as u32
+    }
+
+    fn parse(sb_block: &[u8], gd_block: &[u8], vol_blocks: u64) -> Result<Self, &'static str> {
+        if sb_block.len() != EXT4_BLOCK_BYTES || gd_block.len() != EXT4_BLOCK_BYTES {
+            return Err("ext4_io");
+        }
+        let sb = &sb_block[1024..2048];
+        let magic = ext4_u16(sb, 56);
+        let log_bs = ext4_u32(sb, 24);
+        let first_data = ext4_u32(sb, 20);
+        if magic != EXT4_SUPER_MAGIC || log_bs != 2 || first_data != 0 {
+            return Err("ext4_super");
+        }
+        let inodes_count = ext4_u32(sb, 0);
+        let blocks_count = ext4_u32(sb, 4);
+        let free_blocks = ext4_u32(sb, 12);
+        let free_inodes = ext4_u32(sb, 16);
+        let first_ino = ext4_u32(sb, 84);
+        let inode_size = ext4_u16(sb, 88);
+        let ro_compat = ext4_u32(sb, 100);
+        let gd_block_bitmap = ext4_u32(gd_block, 0);
+        let gd_inode_bitmap = ext4_u32(gd_block, 4);
+        let gd_inode_table = ext4_u32(gd_block, 8);
+        let gd_free_blocks = ext4_u16(gd_block, 12);
+        let gd_free_inodes = ext4_u16(gd_block, 14);
+        if inodes_count < 16
+            || blocks_count < 16
+            || u64::from(blocks_count) > vol_blocks
+            || !(inode_size == 128 || inode_size == 256)
+            || first_ino < 11
+            || first_ino > inodes_count
+            || gd_block_bitmap >= blocks_count
+            || gd_inode_bitmap >= blocks_count
+            || gd_inode_table >= blocks_count
+        {
+            return Err("ext4_super");
+        }
+        let parsed = Self {
+            inodes_count,
+            blocks_count,
+            free_blocks,
+            free_inodes,
+            first_ino,
+            inode_size,
+            ro_compat,
+            gd_block_bitmap,
+            gd_inode_bitmap,
+            gd_inode_table,
+            gd_free_blocks,
+            gd_free_inodes,
+        };
+        if gd_inode_table
+            .checked_add(parsed.inode_table_blocks())
+            .is_none_or(|end| end >= blocks_count)
+        {
+            return Err("ext4_super");
+        }
+        Ok(parsed)
+    }
+}
+
+fn ext4_slice_extent(data_first_lba: u64, data_blocks: u64) -> Result<(u64, u64, u64), &'static str> {
+    if data_blocks < EXT4_DATA_OFFSET_SECTORS + 16 * EXT4_SECTORS_PER_BLOCK {
+        return Err("ext4_no_dev");
+    }
+    let first = data_first_lba
+        .checked_add(EXT4_DATA_OFFSET_SECTORS)
+        .ok_or("ext4_no_dev")?;
+    let usable_sectors = data_blocks - EXT4_DATA_OFFSET_SECTORS;
+    let vol_blocks = usable_sectors / EXT4_SECTORS_PER_BLOCK;
+    Ok((first, vol_blocks * EXT4_SECTORS_PER_BLOCK, vol_blocks))
+}
+
+#[inline(never)]
+fn ext4_read_block<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    ext4_first_lba: u64,
+    ext4_sectors: u64,
+    blk_idx: u32,
+    dst: &mut [u8],
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    if dst.len() != EXT4_BLOCK_BYTES {
+        return Err("ext4_io");
+    }
+    let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
+        .map_err(|_| "ext4_io")?;
+    let volume = blockd
+        .mint_or_replace_volume(0, ext4_first_lba, ext4_sectors, VOL_RIGHT_READ, None, budget)
+        .map_err(|_| "ext4_io")?;
+    let sqe = BlockSqe {
+        op: BlockOp::Read,
+        flags: 0,
+        priority: IoPriority::Normal,
+        volume_slot: volume.slot_index,
+        volume_gen: volume.volume_gen,
+        lba: u64::from(blk_idx) * EXT4_SECTORS_PER_BLOCK,
+        blocks: EXT4_SECTORS_PER_BLOCK as u32,
+        region_id: 0,
+        trace_id: 0,
+        user_data: 1,
+    };
+    let read = blockd
+        .submit_read(0, sqe, dst, budget)
+        .map_err(|_| "ext4_io")?;
+    if read.status != BlockStatus::Ok || read.bytes_transferred != EXT4_BLOCK_BYTES as u32 {
+        return Err("ext4_io");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn ext4_write_block_fua<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    ext4_first_lba: u64,
+    ext4_sectors: u64,
+    blk_idx: u32,
+    src: &[u8],
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    if src.len() != EXT4_BLOCK_BYTES {
+        return Err("ext4_io");
+    }
+    let base_lba = u64::from(blk_idx) * EXT4_SECTORS_PER_BLOCK;
+    let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+    for sec in 0..EXT4_SECTORS_PER_BLOCK {
+        let mut record = [0u8; SECTOR];
+        let off = sec as usize * SECTOR;
+        record.copy_from_slice(&src[off..off + SECTOR]);
+        let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
+            .map_err(|_| "ext4_io")?;
+        let volume = blockd
+            .mint_or_replace_volume(0, ext4_first_lba, ext4_sectors, rights, Some(1), budget)
+            .map_err(|_| "ext4_io")?;
+        let sqe = |op, flags, user_data| BlockSqe {
+            op,
+            flags,
+            priority: IoPriority::Normal,
+            volume_slot: volume.slot_index,
+            volume_gen: volume.volume_gen,
+            lba: base_lba + sec,
+            blocks: 1,
+            region_id: 0,
+            trace_id: 0,
+            user_data,
+        };
+        let (Some(transfer), None) = blockd
+            .submit_write_block(
+                0,
+                sqe(BlockOp::Write, SQE_FLAG_FUA, 1),
+                record,
+                true,
+                false,
+                budget,
+            )
+            .map_err(|_| "ext4_io")?
+        else {
+            return Err("ext4_io");
+        };
+        blockd
+            .submit_flush(0, sqe(BlockOp::Flush, 0, 2), budget)
+            .map_err(|_| "ext4_io")?;
+        blockd
+            .confirm_shard_persistence(transfer, budget)
+            .map_err(|_| "ext4_io")?;
+        let ok_order = blockd
+            .completions()
+            .iter()
+            .map(|c| (c.user_data, c.status, c.bytes_transferred))
+            .eq([(1, BlockStatus::Ok, SECTOR as u32), (2, BlockStatus::Ok, 0)]);
+        if !ok_order {
+            return Err("ext4_io");
+        }
+        let mut back = [0u8; SECTOR];
+        let readback = blockd
+            .submit_read(0, sqe(BlockOp::Read, 0, 3), &mut back, budget)
+            .map_err(|_| "ext4_io")?;
+        if (readback.status, readback.bytes_transferred) != (BlockStatus::Ok, SECTOR as u32)
+            || back != record
+        {
+            return Err("ext4_io");
+        }
+    }
+    Ok(())
+}
+
+fn ext4_inode_loc(sb: Ext4Super, ino: u32) -> Result<(u32, usize), &'static str> {
+    if ino == 0 || ino > sb.inodes_count {
+        return Err("ext4_ino");
+    }
+    let byte_off = (ino as usize - 1) * usize::from(sb.inode_size);
+    let blk = sb
+        .gd_inode_table
+        .checked_add((byte_off / EXT4_BLOCK_BYTES) as u32)
+        .ok_or("ext4_ino")?;
+    if blk >= sb.blocks_count {
+        return Err("ext4_ino");
+    }
+    Ok((blk, byte_off % EXT4_BLOCK_BYTES))
+}
+
+fn ext4_inode_first_block(inode: &[u8], blocks_count: u32) -> Option<u32> {
+    let flags = ext4_u32(inode, 32);
+    let blk = if flags & EXT4_EXTENTS_FL != 0 {
+        let eh_magic = ext4_u16(inode, 40);
+        let eh_entries = ext4_u16(inode, 42);
+        let eh_depth = ext4_u16(inode, 46);
+        if eh_magic != EXT4_EXTENT_MAGIC || eh_depth != 0 || eh_entries == 0 {
+            return None;
+        }
+        let ee_start_hi = ext4_u16(inode, 58);
+        if ee_start_hi != 0 {
+            return None;
+        }
+        ext4_u32(inode, 60)
+    } else {
+        ext4_u32(inode, 40)
+    };
+    (blk > 0 && blk < blocks_count).then_some(blk)
+}
+
+fn ext4_find_in_dir(dir_block: &[u8], name: &[u8]) -> Option<u32> {
+    let mut pos = 0usize;
+    while pos + 8 <= dir_block.len() {
+        let ino = ext4_u32(dir_block, pos);
+        let rec_len = usize::from(ext4_u16(dir_block, pos + 4));
+        let name_len = usize::from(dir_block[pos + 6]);
+        if rec_len < 8 || !rec_len.is_multiple_of(4) || pos + rec_len > dir_block.len() {
+            return None;
+        }
+        if ino != 0 && 8 + name_len <= rec_len && &dir_block[pos + 8..pos + 8 + name_len] == name {
+            return Some(ino);
+        }
+        pos += rec_len;
+    }
+    None
+}
+
+fn ext4_append_dir_entry(dir_block: &mut [u8], ino: u32, name: &[u8]) -> Result<(), &'static str> {
+    let need = (8 + name.len() + 3) & !3;
+    let mut pos = 0usize;
+    while pos + 8 <= dir_block.len() {
+        let cur_ino = ext4_u32(dir_block, pos);
+        let rec_len = usize::from(ext4_u16(dir_block, pos + 4));
+        let cur_name_len = usize::from(dir_block[pos + 6]);
+        if rec_len < 8 || !rec_len.is_multiple_of(4) || pos + rec_len > dir_block.len() {
+            return Err("ext4_dir");
+        }
+        let used = if cur_ino == 0 {
+            0
+        } else {
+            (8 + cur_name_len + 3) & !3
+        };
+        if rec_len >= used + need {
+            let new_pos = pos + used;
+            let new_rec_len = rec_len - used;
+            if used > 0 {
+                ext4_put_u16(dir_block, pos + 4, used as u16);
+            }
+            ext4_put_u32(dir_block, new_pos, ino);
+            ext4_put_u16(dir_block, new_pos + 4, new_rec_len as u16);
+            dir_block[new_pos + 6] = name.len() as u8;
+            dir_block[new_pos + 7] = EXT4_FT_REG_FILE;
+            dir_block[new_pos + 8..new_pos + 8 + name.len()].copy_from_slice(name);
+            return Ok(());
+        }
+        pos += rec_len;
+    }
+    Err("ext4_nospc")
+}
+
+fn ext4_alloc_bit(bitmap: &mut [u8], start: u32, end_excl: u32) -> Option<u32> {
+    for bit in start..end_excl {
+        let byte = (bit / 8) as usize;
+        let mask = 1u8 << (bit % 8);
+        if byte < bitmap.len() && (bitmap[byte] & mask) == 0 {
+            bitmap[byte] |= mask;
+            return Some(bit);
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn ext4_probe_backend<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    data_first_lba: u64,
+    data_blocks: u64,
+    budget: &mut AllocBudget,
+) -> Result<bool, &'static str> {
+    let Ok((first, sectors, vol_blocks)) = ext4_slice_extent(data_first_lba, data_blocks) else {
+        return Ok(false);
+    };
+    let Some(mut sb_blk) = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget) else {
+        return Err("ext4_mem");
+    };
+    let Some(mut gd_blk) = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget) else {
+        return Err("ext4_mem");
+    };
+    if ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget).is_err()
+        || ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget).is_err()
+    {
+        return Ok(false);
+    }
+    Ok(Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks).is_ok())
+}
+
+#[inline(never)]
+fn ext4_read_file_backend<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    data_first_lba: u64,
+    data_blocks: u64,
+    name: &str,
+    out: &mut [u8],
+    budget: &mut AllocBudget,
+) -> Result<usize, &'static str> {
+    if !valid_ext4_name(name) {
+        return Err("bad_arg");
+    }
+    let (first, sectors, vol_blocks) = ext4_slice_extent(data_first_lba, data_blocks)?;
+    let mut sb_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    let mut gd_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget)?;
+    ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget)?;
+    let sb = Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks)?;
+    drop(sb_blk);
+    drop(gd_blk);
+
+    let mut blk_buf = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    let (root_ino_blk, root_ino_off) = ext4_inode_loc(sb, EXT4_ROOT_INO)?;
+    ext4_read_block(backend, first, sectors, root_ino_blk, &mut blk_buf, budget)?;
+    let root_dir_blk = ext4_inode_first_block(
+        &blk_buf[root_ino_off..root_ino_off + usize::from(sb.inode_size)],
+        sb.blocks_count,
+    )
+    .ok_or("ext4_dir")?;
+    ext4_read_block(backend, first, sectors, root_dir_blk, &mut blk_buf, budget)?;
+    let target_ino = ext4_find_in_dir(&blk_buf, name.as_bytes()).ok_or("enoent")?;
+
+    let (ino_blk, ino_off) = ext4_inode_loc(sb, target_ino)?;
+    ext4_read_block(backend, first, sectors, ino_blk, &mut blk_buf, budget)?;
+    let inode = &blk_buf[ino_off..ino_off + usize::from(sb.inode_size)];
+    let mode = ext4_u16(inode, 0);
+    if (mode & 0xF000) != 0x8000 {
+        return Err("ext4_type");
+    }
+    let size = (ext4_u32(inode, 4) as usize).min(EXT4_BLOCK_BYTES);
+    if size == 0 {
+        return Ok(0);
+    }
+    let data_blk = ext4_inode_first_block(inode, sb.blocks_count).ok_or("ext4_extent")?;
+    ext4_read_block(backend, first, sectors, data_blk, &mut blk_buf, budget)?;
+    let take = size.min(out.len());
+    out[..take].copy_from_slice(&blk_buf[..take]);
+    Ok(take)
+}
+
+#[inline(never)]
+fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    data_first_lba: u64,
+    data_blocks: u64,
+    name: &str,
+    data: &[u8],
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    if !valid_ext4_name(name) || data.len() > EXT4_BLOCK_BYTES {
+        return Err("bad_arg");
+    }
+    let (first, sectors, vol_blocks) = ext4_slice_extent(data_first_lba, data_blocks)?;
+    let mut sb_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    let mut gd_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget)?;
+    ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget)?;
+    let mut sb = Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks)?;
+    if (sb.ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0 {
+        return Err("ext4_csum");
+    }
+
+    let mut dir_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    let (root_ino_blk, root_ino_off) = ext4_inode_loc(sb, EXT4_ROOT_INO)?;
+    ext4_read_block(backend, first, sectors, root_ino_blk, &mut dir_blk, budget)?;
+    let root_dir_blk_nr = ext4_inode_first_block(
+        &dir_blk[root_ino_off..root_ino_off + usize::from(sb.inode_size)],
+        sb.blocks_count,
+    )
+    .ok_or("ext4_dir")?;
+    ext4_read_block(backend, first, sectors, root_dir_blk_nr, &mut dir_blk, budget)?;
+    let existing = ext4_find_in_dir(&dir_blk, name.as_bytes());
+
+    let mut work_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    let alloc_new_block = |backend: &mut B, sb: &mut Ext4Super, budget: &mut AllocBudget| -> Result<u32, &'static str> {
+        let mut bmp = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+        ext4_read_block(backend, first, sectors, sb.gd_block_bitmap, &mut bmp, budget)?;
+        let start = sb.gd_inode_table + sb.inode_table_blocks();
+        let blk = ext4_alloc_bit(&mut bmp, start, sb.blocks_count).ok_or("ext4_nospc")?;
+        ext4_write_block_fua(backend, first, sectors, sb.gd_block_bitmap, &bmp, budget)?;
+        sb.free_blocks = sb.free_blocks.saturating_sub(1);
+        sb.gd_free_blocks = sb.gd_free_blocks.saturating_sub(1);
+        Ok(blk)
+    };
+
+    if let Some(ino) = existing {
+        let (ino_blk_nr, ino_off) = ext4_inode_loc(sb, ino)?;
+        ext4_read_block(backend, first, sectors, ino_blk_nr, &mut work_blk, budget)?;
+        let inode_sz = usize::from(sb.inode_size);
+        if (ext4_u16(&work_blk[ino_off..ino_off + inode_sz], 0) & 0xF000) != 0x8000 {
+            return Err("ext4_type");
+        }
+        let mut data_blk_nr =
+            ext4_inode_first_block(&work_blk[ino_off..ino_off + inode_sz], sb.blocks_count);
+        let mut sb_dirty = false;
+        if data_blk_nr.is_none() && !data.is_empty() {
+            data_blk_nr = Some(alloc_new_block(backend, &mut sb, budget)?);
+            sb_dirty = true;
+        }
+        if let Some(blk_nr) = data_blk_nr {
+            let mut file_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+            file_blk[..data.len()].copy_from_slice(data);
+            ext4_write_block_fua(backend, first, sectors, blk_nr, &file_blk, budget)?;
+            let inode = &mut work_blk[ino_off..ino_off + inode_sz];
+            ext4_put_u32(inode, 4, data.len() as u32);
+            ext4_put_u32(inode, 28, EXT4_SECTORS_PER_BLOCK as u32);
+            ext4_put_u32(inode, 32, EXT4_EXTENTS_FL);
+            ext4_put_u16(inode, 40, EXT4_EXTENT_MAGIC);
+            ext4_put_u16(inode, 42, 1);
+            ext4_put_u16(inode, 44, 4);
+            ext4_put_u16(inode, 46, 0);
+            ext4_put_u32(inode, 52, 0);
+            ext4_put_u16(inode, 56, 1);
+            ext4_put_u16(inode, 58, 0);
+            ext4_put_u32(inode, 60, blk_nr);
+        } else {
+            let inode = &mut work_blk[ino_off..ino_off + inode_sz];
+            ext4_put_u32(inode, 4, 0);
+        }
+        ext4_write_block_fua(backend, first, sectors, ino_blk_nr, &work_blk, budget)?;
+        if sb_dirty {
+            ext4_put_u32(&mut sb_blk, 1024 + 12, sb.free_blocks);
+            ext4_put_u16(&mut gd_blk, 12, sb.gd_free_blocks);
+            ext4_write_block_fua(backend, first, sectors, 1, &gd_blk, budget)?;
+            ext4_write_block_fua(backend, first, sectors, 0, &sb_blk, budget)?;
+        }
+        return Ok(());
+    }
+
+    // Create new regular file: allocate inode + data block, write data -> inode -> bitmaps/SB -> dir entry.
+    let mut ibmp = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    ext4_read_block(backend, first, sectors, sb.gd_inode_bitmap, &mut ibmp, budget)?;
+    let bit = ext4_alloc_bit(&mut ibmp, sb.first_ino - 1, sb.inodes_count).ok_or("ext4_nospc")?;
+    let new_ino = bit + 1;
+    let data_blk_nr = alloc_new_block(backend, &mut sb, budget)?;
+
+    // 1. Write file data block durably.
+    let mut file_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    file_blk[..data.len()].copy_from_slice(data);
+    ext4_write_block_fua(backend, first, sectors, data_blk_nr, &file_blk, budget)?;
+    drop(file_blk);
+
+    // 2. Write new regular file inode with valid ext4 extent tree.
+    let (ino_blk_nr, ino_off) = ext4_inode_loc(sb, new_ino)?;
+    ext4_read_block(backend, first, sectors, ino_blk_nr, &mut work_blk, budget)?;
+    let inode_sz = usize::from(sb.inode_size);
+    let inode = &mut work_blk[ino_off..ino_off + inode_sz];
+    inode.fill(0);
+    ext4_put_u16(inode, 0, 0x81A4); // S_IFREG | 0644
+    ext4_put_u32(inode, 4, data.len() as u32);
+    ext4_put_u16(inode, 26, 1); // i_links_count = 1
+    ext4_put_u32(inode, 28, EXT4_SECTORS_PER_BLOCK as u32);
+    ext4_put_u32(inode, 32, EXT4_EXTENTS_FL);
+    ext4_put_u16(inode, 40, EXT4_EXTENT_MAGIC);
+    ext4_put_u16(inode, 42, 1); // eh_entries = 1
+    ext4_put_u16(inode, 44, 4); // eh_max = 4
+    ext4_put_u16(inode, 46, 0); // eh_depth = 0
+    ext4_put_u32(inode, 52, 0); // ee_block = 0
+    ext4_put_u16(inode, 56, 1); // ee_len = 1
+    ext4_put_u16(inode, 58, 0); // ee_start_hi = 0
+    ext4_put_u32(inode, 60, data_blk_nr); // ee_start_lo
+    ext4_write_block_fua(backend, first, sectors, ino_blk_nr, &work_blk, budget)?;
+    drop(work_blk);
+
+    // 3. Persist inode bitmap + updated free counts in GD0 + Superblock.
+    ext4_write_block_fua(backend, first, sectors, sb.gd_inode_bitmap, &ibmp, budget)?;
+    drop(ibmp);
+    sb.free_inodes = sb.free_inodes.saturating_sub(1);
+    sb.gd_free_inodes = sb.gd_free_inodes.saturating_sub(1);
+    ext4_put_u32(&mut sb_blk, 1024 + 12, sb.free_blocks);
+    ext4_put_u32(&mut sb_blk, 1024 + 16, sb.free_inodes);
+    ext4_put_u16(&mut gd_blk, 12, sb.gd_free_blocks);
+    ext4_put_u16(&mut gd_blk, 14, sb.gd_free_inodes);
+    ext4_write_block_fua(backend, first, sectors, 1, &gd_blk, budget)?;
+    ext4_write_block_fua(backend, first, sectors, 0, &sb_blk, budget)?;
+
+    // 4. Publish directory entry last (crash-safe ordering).
+    ext4_append_dir_entry(&mut dir_blk, new_ino, name.as_bytes())?;
+    ext4_write_block_fua(backend, first, sectors, root_dir_blk_nr, &dir_blk, budget)?;
+    Ok(())
+}
+
+struct Ext4ProbeOp {
+    data_first_lba: u64,
+    data_blocks: u64,
+}
+
+impl DiskBackendOp for Ext4ProbeOp {
+    type Output = bool;
+    #[inline(never)]
+    fn run<B: BlockBackend<SECTOR>>(
+        self,
+        backend: &mut B,
+        budget: &mut AllocBudget,
+    ) -> Result<bool, &'static str> {
+        ext4_probe_backend(backend, self.data_first_lba, self.data_blocks, budget)
+    }
+}
+
+struct Ext4ReadOp<'a> {
+    data_first_lba: u64,
+    data_blocks: u64,
+    name: &'a str,
+    out: &'a mut [u8],
+}
+
+impl DiskBackendOp for Ext4ReadOp<'_> {
+    type Output = usize;
+    #[inline(never)]
+    fn run<B: BlockBackend<SECTOR>>(
+        self,
+        backend: &mut B,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, &'static str> {
+        ext4_read_file_backend(
+            backend,
+            self.data_first_lba,
+            self.data_blocks,
+            self.name,
+            self.out,
+            budget,
+        )
+    }
+}
+
+struct Ext4WriteSyncOp<'a> {
+    data_first_lba: u64,
+    data_blocks: u64,
+    name: &'a str,
+    data: &'a [u8],
+}
+
+impl DiskBackendOp for Ext4WriteSyncOp<'_> {
+    type Output = ();
+    #[inline(never)]
+    fn run<B: BlockBackend<SECTOR>>(
+        self,
+        backend: &mut B,
+        budget: &mut AllocBudget,
+    ) -> Result<(), &'static str> {
+        ext4_write_sync_file_backend(
+            backend,
+            self.data_first_lba,
+            self.data_blocks,
+            self.name,
+            self.data,
+            budget,
+        )
+    }
+}
+
 fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -> Session {
     let both = Session::refused;
     let Some((layout, reached)) = claimed_layout(disk.claim()) else {
@@ -2841,6 +3471,9 @@ pub trait LoadedIo {
     fn blk_info(&self) -> Option<(u64, u64)>;
     fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str>;
     fn blk_read(&mut self, rel_sector: u64, out: &mut [u8]) -> Result<usize, &'static str>;
+    fn ext4_available(&mut self) -> bool;
+    fn ext4_read_file(&mut self, name: &str, out: &mut [u8]) -> Result<usize, &'static str>;
+    fn ext4_write_sync_file(&mut self, name: &str, data: &[u8]) -> Result<(), &'static str>;
 }
 
 /// Zero-sized fallback [`LoadedIo`] used when no kernel service channel is attached.
@@ -2898,6 +3531,18 @@ impl LoadedIo for NoLoadedIo {
     }
 
     fn blk_read(&mut self, _rel_sector: u64, _out: &mut [u8]) -> Result<usize, &'static str> {
+        Err("no_dev")
+    }
+
+    fn ext4_available(&mut self) -> bool {
+        false
+    }
+
+    fn ext4_read_file(&mut self, _name: &str, _out: &mut [u8]) -> Result<usize, &'static str> {
+        Err("no_dev")
+    }
+
+    fn ext4_write_sync_file(&mut self, _name: &str, _data: &[u8]) -> Result<(), &'static str> {
         Err("no_dev")
     }
 }
@@ -3056,6 +3701,65 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         };
         user_blk_read_on_disk(disk, first_lba, blocks, rel_sector, out, DISK_POLLS)
     }
+
+    #[inline(never)]
+    fn ext4_available(&mut self) -> bool {
+        let Some(disk) = self.disk.as_deref_mut() else {
+            return false;
+        };
+        let Some((first_lba, blocks)) = self.data_partition else {
+            return false;
+        };
+        with_disk_backend(
+            disk,
+            DISK_POLLS,
+            Ext4ProbeOp {
+                data_first_lba: first_lba,
+                data_blocks: blocks,
+            },
+        )
+        .unwrap_or(false)
+    }
+
+    #[inline(never)]
+    fn ext4_read_file(&mut self, name: &str, out: &mut [u8]) -> Result<usize, &'static str> {
+        let Some(disk) = self.disk.as_deref_mut() else {
+            return Err("no_dev");
+        };
+        let Some((first_lba, blocks)) = self.data_partition else {
+            return Err("no_dev");
+        };
+        with_disk_backend(
+            disk,
+            DISK_POLLS,
+            Ext4ReadOp {
+                data_first_lba: first_lba,
+                data_blocks: blocks,
+                name,
+                out,
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn ext4_write_sync_file(&mut self, name: &str, data: &[u8]) -> Result<(), &'static str> {
+        let Some(disk) = self.disk.as_deref_mut() else {
+            return Err("no_dev");
+        };
+        let Some((first_lba, blocks)) = self.data_partition else {
+            return Err("no_dev");
+        };
+        with_disk_backend(
+            disk,
+            DISK_POLLS,
+            Ext4WriteSyncOp {
+                data_first_lba: first_lba,
+                data_blocks: blocks,
+                name,
+                data,
+            },
+        )
+    }
 }
 
 /// The second process (`fos-jotdz`): one static ELF that is part of the
@@ -3070,9 +3774,13 @@ pub struct LoadedProgram<'a, I: LoadedIo = NoLoadedIo> {
     /// `supervise=restart` (`fos-lbmwn`): kill the first instance at its
     /// first yield, prove its authority dead, then start a fresh one.
     pub restart: bool,
+    /// `personality=linux` (`fos-gmu0o.2` / `FOS-INV-11`): run unmodified
+    /// Linux ELF64 user code with zero native gateway mapping and zero native
+    /// handles, routing `SYSCALL`/`SVC #0` through the clean-room Linux ABI.
+    pub linux_personality: bool,
     /// Optional capability-governed kernel service backend (verified `STO.02`
-    /// bootfs, A/B slot info/commit, and scoped `CON`/`NET`/`BLK` endpoints)
-    /// attached via the bootstrap `NUC.07` IPC channel (`R8` / `X2`).
+    /// bootfs, A/B slot info/commit, and scoped `CON`/`NET`/`BLK`/`ext4`
+    /// endpoints).
     pub services: Option<&'a mut I>,
 }
 
@@ -3217,6 +3925,19 @@ pub fn compose_loaded(
     window: LoadedWindow,
     budget: &mut AllocBudget,
 ) -> Result<(LoadedImage, Vec<u8>), &'static str> {
+    compose_loaded_with_personality(elf, isa, window, false, budget)
+}
+
+/// Same as [`compose_loaded`], selecting `Personality::Linux` when
+/// `linux_personality` is `true` (never mapping the native gateway page or
+/// injecting native handles: `FOS-INV-11`).
+pub fn compose_loaded_with_personality(
+    elf: &[u8],
+    isa: TargetIsa,
+    window: LoadedWindow,
+    linux_personality: bool,
+    budget: &mut AllocBudget,
+) -> Result<(LoadedImage, Vec<u8>), &'static str> {
     const SPAN: &str = "reason=loaded_span";
     const MEMORY: &str = "reason=loaded_memory";
     let mut ledger = LoaderResourceLedger::default();
@@ -3294,11 +4015,16 @@ pub fn compose_loaded(
     let image = LoadedImage {
         pages,
         stack,
-        gateway: window.gateway,
+        gateway: if linux_personality { 0 } else { window.gateway },
         entry: staged.entry_va,
         sp: initial.initial_sp,
         initial_handle: 0,
         service_handle: 0,
+        personality: if linux_personality {
+            TrapPersonality::Linux
+        } else {
+            TrapPersonality::Native
+        },
     };
     elf_loader::release_staged_elf(staged, &mut ledger);
     if ledger.live_images != 0 || ledger.live_staged_pages != 0 {
@@ -3334,36 +4060,65 @@ fn run_loaded<I: LoadedIo>(
         elf,
         isa,
         restart,
+        linux_personality,
         mut services,
     } = program;
     let killed = if restart {
-        let composed = compose_loaded(elf, isa, window, budget)?;
-        Some(run_instance(
-            sched,
-            enter,
-            composed,
-            KILLED_THREAD,
-            None,
-            services.as_deref_mut(),
-            budget,
-        )?)
+        let composed =
+            compose_loaded_with_personality(elf, isa, window, linux_personality, budget)?;
+        let inst = if linux_personality {
+            run_linux_instance(
+                sched,
+                enter,
+                composed,
+                isa,
+                KILLED_THREAD,
+                None,
+                services.as_deref_mut(),
+                budget,
+            )?
+        } else {
+            run_instance(
+                sched,
+                enter,
+                composed,
+                KILLED_THREAD,
+                None,
+                services.as_deref_mut(),
+                budget,
+            )?
+        };
+        Some(inst)
     } else {
         None
     };
-    let composed = compose_loaded(elf, isa, window, budget)?;
+    let composed = compose_loaded_with_personality(elf, isa, window, linux_personality, budget)?;
     let dead = killed.map(|instance| DeadInstance {
         handles: instance.handles,
         extra_handles: instance.extra_handles,
     });
-    let ran = run_instance(
-        sched,
-        enter,
-        composed,
-        LOADED_THREAD,
-        dead,
-        services,
-        budget,
-    )?;
+    let ran = if linux_personality {
+        run_linux_instance(
+            sched,
+            enter,
+            composed,
+            isa,
+            LOADED_THREAD,
+            dead,
+            services,
+            budget,
+        )?
+    } else {
+        run_instance(
+            sched,
+            enter,
+            composed,
+            LOADED_THREAD,
+            dead,
+            services,
+            budget,
+        )?
+    };
     Ok(LoadedRun {
         spent: ran.spent,
         refund: ran.refund,
@@ -4282,6 +5037,49 @@ fn handle_service_send<I: LoadedIo>(
                 } else {
                     reply.push_bytes(b"ERR:BAD_ARG");
                 }
+            } else if let Some(rest) = body.strip_prefix(b"EXT4:WRITE:") {
+                if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Ok(name) = core::str::from_utf8(&rest[..colon])
+                {
+                    let payload = &rest[colon + 1..];
+                    match services.ext4_write_sync_file(name, payload) {
+                        Ok(()) => {
+                            reply.push_bytes(b"OK:");
+                            reply.push_u64(payload.len() as u64);
+                        }
+                        Err("bad_arg") => reply.push_bytes(b"ERR:BAD_ARG"),
+                        Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
+                        Err(r) => {
+                            reply.push_bytes(b"ERR:IO:");
+                            reply.push_bytes(r.as_bytes());
+                        }
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
+            } else if let Some(rest) = body.strip_prefix(b"EXT4:READ:") {
+                if let Ok(name) = core::str::from_utf8(rest) {
+                    let cap = MAX_LOADED_IO.saturating_sub(3);
+                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
+                        match services.ext4_read_file(name, scratch.as_mut_slice()) {
+                            Ok(n) => {
+                                reply.push_bytes(b"OK:");
+                                reply.push_bytes(&scratch[..n.min(cap)]);
+                            }
+                            Err("enoent") => reply.push_bytes(b"ERR:ENOENT"),
+                            Err("bad_arg") => reply.push_bytes(b"ERR:BAD_ARG"),
+                            Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
+                            Err(r) => {
+                                reply.push_bytes(b"ERR:IO:");
+                                reply.push_bytes(r.as_bytes());
+                            }
+                        }
+                    } else {
+                        reply.push_bytes(b"ERR:NOMEM");
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
             } else {
                 reply.push_bytes(b"ERR:BAD_CMD");
             }
@@ -4350,6 +5148,49 @@ fn handle_service_send<I: LoadedIo>(
                             Err("no_dev") => {
                                 reply.push_bytes(b"ERR:NO_DEV");
                             }
+                            Err(r) => {
+                                reply.push_bytes(b"ERR:IO:");
+                                reply.push_bytes(r.as_bytes());
+                            }
+                        }
+                    } else {
+                        reply.push_bytes(b"ERR:NOMEM");
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
+            } else if let Some(rest) = body.strip_prefix(b"EXT4:WRITE:") {
+                if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Ok(name) = core::str::from_utf8(&rest[..colon])
+                {
+                    let payload = &rest[colon + 1..];
+                    match services.ext4_write_sync_file(name, payload) {
+                        Ok(()) => {
+                            reply.push_bytes(b"OK:");
+                            reply.push_u64(payload.len() as u64);
+                        }
+                        Err("bad_arg") => reply.push_bytes(b"ERR:BAD_ARG"),
+                        Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
+                        Err(r) => {
+                            reply.push_bytes(b"ERR:IO:");
+                            reply.push_bytes(r.as_bytes());
+                        }
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
+            } else if let Some(rest) = body.strip_prefix(b"EXT4:READ:") {
+                if let Ok(name) = core::str::from_utf8(rest) {
+                    let cap = MAX_LOADED_IO.saturating_sub(3);
+                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
+                        match services.ext4_read_file(name, scratch.as_mut_slice()) {
+                            Ok(n) => {
+                                reply.push_bytes(b"OK:");
+                                reply.push_bytes(&scratch[..n.min(cap)]);
+                            }
+                            Err("enoent") => reply.push_bytes(b"ERR:ENOENT"),
+                            Err("bad_arg") => reply.push_bytes(b"ERR:BAD_ARG"),
+                            Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
                             Err(r) => {
                                 reply.push_bytes(b"ERR:IO:");
                                 reply.push_bytes(r.as_bytes());
@@ -5156,6 +5997,1372 @@ fn run_instance<I: LoadedIo>(
         subregions_closed,
         handles,
         extra_handles,
+    })
+}
+
+const LINUX_ENOENT: i64 = 2;
+const LINUX_EIO: i64 = 5;
+const LINUX_EBADF: i64 = 9;
+const LINUX_ENOMEM: i64 = 12;
+const LINUX_EACCES: i64 = 13;
+const LINUX_EFAULT: i64 = 14;
+const LINUX_EINVAL: i64 = 22;
+const LINUX_EMFILE: i64 = 24;
+const LINUX_ENOSPC: i64 = 28;
+const LINUX_ESPIPE: i64 = 29;
+const LINUX_EROFS: i64 = 30;
+const LINUX_EPIPE: i64 = 32;
+const LINUX_ERANGE: i64 = 34;
+const LINUX_ENOSYS: i64 = 38;
+const LINUX_EPROTONOSUPPORT: i64 = 93;
+const LINUX_EAFNOSUPPORT: i64 = 97;
+const LINUX_EISCONN: i64 = 106;
+const LINUX_ENOTCONN: i64 = 107;
+const LINUX_ECONNREFUSED: i64 = 111;
+
+const LINUX_AT_FDCWD: i32 = -100;
+const LINUX_O_ACCMODE: u64 = 0x3;
+const LINUX_O_WRONLY: u64 = 1;
+const LINUX_O_RDWR: u64 = 2;
+const LINUX_O_CREAT: u64 = 0x40;
+const LINUX_O_TRUNC: u64 = 0x200;
+const LINUX_O_APPEND: u64 = 0x400;
+const LINUX_AF_INET: u16 = 2;
+const LINUX_SOCK_STREAM: u64 = 1;
+const LINUX_MAX_FDS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxSyscall {
+    Read,
+    Write,
+    Close,
+    Lseek,
+    Brk,
+    Pread64,
+    Pwrite64,
+    Readv,
+    Writev,
+    SchedYield,
+    Getpid,
+    Socket,
+    Connect,
+    Sendto,
+    Recvfrom,
+    Shutdown,
+    Exit,
+    Uname,
+    Fsync,
+    Fdatasync,
+    Ftruncate,
+    Getcwd,
+    Getuid,
+    Getgid,
+    Geteuid,
+    Getegid,
+    Getppid,
+    SetTidAddress,
+    ExitGroup,
+    Openat,
+    Getrandom,
+}
+
+const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
+    match (isa, nr) {
+        (TargetIsa::X86_64, 0) | (TargetIsa::Aarch64, 63) => Some(LinuxSyscall::Read),
+        (TargetIsa::X86_64, 1) | (TargetIsa::Aarch64, 64) => Some(LinuxSyscall::Write),
+        (TargetIsa::X86_64, 3) | (TargetIsa::Aarch64, 57) => Some(LinuxSyscall::Close),
+        (TargetIsa::X86_64, 8) | (TargetIsa::Aarch64, 62) => Some(LinuxSyscall::Lseek),
+        (TargetIsa::X86_64, 12) | (TargetIsa::Aarch64, 214) => Some(LinuxSyscall::Brk),
+        (TargetIsa::X86_64, 17) | (TargetIsa::Aarch64, 67) => Some(LinuxSyscall::Pread64),
+        (TargetIsa::X86_64, 18) | (TargetIsa::Aarch64, 68) => Some(LinuxSyscall::Pwrite64),
+        (TargetIsa::X86_64, 19) | (TargetIsa::Aarch64, 65) => Some(LinuxSyscall::Readv),
+        (TargetIsa::X86_64, 20) | (TargetIsa::Aarch64, 66) => Some(LinuxSyscall::Writev),
+        (TargetIsa::X86_64, 24) | (TargetIsa::Aarch64, 124) => Some(LinuxSyscall::SchedYield),
+        (TargetIsa::X86_64, 39) | (TargetIsa::Aarch64, 172) => Some(LinuxSyscall::Getpid),
+        (TargetIsa::X86_64, 41) | (TargetIsa::Aarch64, 198) => Some(LinuxSyscall::Socket),
+        (TargetIsa::X86_64, 42) | (TargetIsa::Aarch64, 203) => Some(LinuxSyscall::Connect),
+        (TargetIsa::X86_64, 44) | (TargetIsa::Aarch64, 206) => Some(LinuxSyscall::Sendto),
+        (TargetIsa::X86_64, 45) | (TargetIsa::Aarch64, 207) => Some(LinuxSyscall::Recvfrom),
+        (TargetIsa::X86_64, 48) | (TargetIsa::Aarch64, 210) => Some(LinuxSyscall::Shutdown),
+        (TargetIsa::X86_64, 60) | (TargetIsa::Aarch64, 93) => Some(LinuxSyscall::Exit),
+        (TargetIsa::X86_64, 63) | (TargetIsa::Aarch64, 160) => Some(LinuxSyscall::Uname),
+        (TargetIsa::X86_64, 74) | (TargetIsa::Aarch64, 82) => Some(LinuxSyscall::Fsync),
+        (TargetIsa::X86_64, 75) | (TargetIsa::Aarch64, 83) => Some(LinuxSyscall::Fdatasync),
+        (TargetIsa::X86_64, 77) | (TargetIsa::Aarch64, 46) => Some(LinuxSyscall::Ftruncate),
+        (TargetIsa::X86_64, 79) | (TargetIsa::Aarch64, 17) => Some(LinuxSyscall::Getcwd),
+        (TargetIsa::X86_64, 102) | (TargetIsa::Aarch64, 174) => Some(LinuxSyscall::Getuid),
+        (TargetIsa::X86_64, 104) | (TargetIsa::Aarch64, 176) => Some(LinuxSyscall::Getgid),
+        (TargetIsa::X86_64, 107) | (TargetIsa::Aarch64, 175) => Some(LinuxSyscall::Geteuid),
+        (TargetIsa::X86_64, 108) | (TargetIsa::Aarch64, 177) => Some(LinuxSyscall::Getegid),
+        (TargetIsa::X86_64, 110) | (TargetIsa::Aarch64, 173) => Some(LinuxSyscall::Getppid),
+        (TargetIsa::X86_64, 218) | (TargetIsa::Aarch64, 96) => Some(LinuxSyscall::SetTidAddress),
+        (TargetIsa::X86_64, 231) | (TargetIsa::Aarch64, 94) => Some(LinuxSyscall::ExitGroup),
+        (TargetIsa::X86_64, 257) | (TargetIsa::Aarch64, 56) => Some(LinuxSyscall::Openat),
+        (TargetIsa::X86_64, 318) | (TargetIsa::Aarch64, 278) => Some(LinuxSyscall::Getrandom),
+        _ => None,
+    }
+}
+
+enum LinuxFd {
+    DevNull,
+    Console,
+    StaticFile {
+        data: Vec<u8>,
+        pos: usize,
+    },
+    Ext4File {
+        name: [u8; 64],
+        name_len: u8,
+        buf: Vec<u8>,
+        pos: usize,
+        readable: bool,
+        writable: bool,
+        dirty: bool,
+    },
+    TcpSocket {
+        remote_port: u16,
+        connected: bool,
+        tx_buf: Vec<u8>,
+        rx_buf: Vec<u8>,
+        rx_pos: usize,
+        exchanged: bool,
+        shutdown_wr: bool,
+    },
+}
+
+struct LinuxProcState {
+    pid: u64,
+    brk_base: u64,
+    brk_cur: u64,
+    brk_limit: u64,
+    prng_state: u64,
+    ext4_ready: Option<bool>,
+    fds: [Option<LinuxFd>; LINUX_MAX_FDS],
+}
+
+impl LinuxProcState {
+    fn alloc_fd(&mut self, fd: LinuxFd) -> Result<usize, i64> {
+        for (idx, slot) in self.fds.iter_mut().enumerate().skip(3) {
+            if slot.is_none() {
+                *slot = Some(fd);
+                return Ok(idx);
+            }
+        }
+        Err(-LINUX_EMFILE)
+    }
+
+    fn fd_mut(&mut self, fd: u64) -> Result<&mut LinuxFd, i64> {
+        let idx = usize::try_from(fd).map_err(|_| -LINUX_EBADF)?;
+        self.fds
+            .get_mut(idx)
+            .and_then(Option::as_mut)
+            .ok_or(-LINUX_EBADF)
+    }
+}
+
+#[inline(never)]
+fn alloc_linux_proc_state(
+    pid: u64,
+    brk_base: u64,
+    brk_limit: u64,
+    budget: &mut AllocBudget,
+) -> Result<Vec<LinuxProcState>, &'static str> {
+    budget.charge().map_err(|_| "reason=loaded_memory")?;
+    let mut slot = Vec::new();
+    slot.try_reserve_exact(1)
+        .map_err(|_| "reason=loaded_memory")?;
+    let fds: [Option<LinuxFd>; LINUX_MAX_FDS] = [
+        Some(LinuxFd::DevNull),
+        Some(LinuxFd::Console),
+        Some(LinuxFd::Console),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ];
+    slot.push(LinuxProcState {
+        pid,
+        brk_base,
+        brk_cur: brk_base,
+        brk_limit,
+        prng_state: 0xF05B_007E_0000_0001u64 ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        ext4_ready: None,
+        fds,
+    });
+    Ok(slot)
+}
+
+#[inline(never)]
+fn linux_read_user(
+    enter: &mut LoadedEntry<'_>,
+    va: u64,
+    dst: &mut [u8],
+) -> Result<Result<(), i64>, &'static str> {
+    if dst.is_empty() {
+        return Ok(Ok(()));
+    }
+    match enter(LoadedStep::ReadUser { va, dst })? {
+        LoadedStop::MemoryOk(n) if n == dst.len() => Ok(Ok(())),
+        LoadedStop::MemoryDenied => Ok(Err(-LINUX_EFAULT)),
+        _ => Err("reason=loaded_memory"),
+    }
+}
+
+#[inline(never)]
+fn linux_write_user(
+    enter: &mut LoadedEntry<'_>,
+    va: u64,
+    src: &[u8],
+) -> Result<Result<(), i64>, &'static str> {
+    if src.is_empty() {
+        return Ok(Ok(()));
+    }
+    match enter(LoadedStep::WriteUser { va, src })? {
+        LoadedStop::MemoryOk(n) if n == src.len() => Ok(Ok(())),
+        LoadedStop::MemoryDenied => Ok(Err(-LINUX_EFAULT)),
+        _ => Err("reason=loaded_memory"),
+    }
+}
+
+/// Read a NUL-terminated path string from user space one page-bounded chunk at a time
+/// so strings near the end of a mapped page never trigger spurious cross-page faults.
+#[inline(never)]
+fn linux_read_cstr(
+    enter: &mut LoadedEntry<'_>,
+    va: u64,
+    out: &mut [u8],
+) -> Result<Result<usize, i64>, &'static str> {
+    let mut copied = 0usize;
+    while copied < out.len() {
+        let Some(cur) = va.checked_add(copied as u64) else {
+            return Ok(Err(-LINUX_EFAULT));
+        };
+        let to_page_end = (PAGE as u64) - (cur & ((PAGE - 1) as u64));
+        let chunk = (out.len() - copied).min(to_page_end as usize);
+        if let Err(errno) = linux_read_user(enter, cur, &mut out[copied..copied + chunk])? {
+            return Ok(Err(errno));
+        }
+        if let Some(rel) = out[copied..copied + chunk].iter().position(|&b| b == 0) {
+            return Ok(Ok(copied + rel));
+        }
+        copied += chunk;
+    }
+    Ok(Err(-LINUX_EINVAL))
+}
+
+#[inline(never)]
+fn linux_copy_vec(src: &[u8], budget: &mut AllocBudget) -> Result<Vec<u8>, i64> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(mut out) = alloc_zeroed_buf(src.len(), budget) else {
+        return Err(-LINUX_ENOMEM);
+    };
+    out.copy_from_slice(src);
+    Ok(out)
+}
+
+#[inline(never)]
+fn linux_openat<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    dirfd: u64,
+    path_va: u64,
+    flags: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+        Ok(n) => n,
+        Err(errno) => return Ok(errno),
+    };
+    let Ok(raw_path) = core::str::from_utf8(&path_buf[..len]) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    if raw_path.is_empty() || raw_path.contains("..") {
+        return Ok(-LINUX_ENOENT);
+    }
+    let rel_ok = (dirfd as i32) == LINUX_AT_FDCWD;
+    let norm = if let Some(s) = raw_path.strip_prefix('/') {
+        s
+    } else if rel_ok {
+        raw_path
+    } else {
+        return Ok(-LINUX_EBADF);
+    };
+    let acc = flags & LINUX_O_ACCMODE;
+    let readable = acc == 0 || acc == LINUX_O_RDWR;
+    let writable = acc == LINUX_O_WRONLY || acc == LINUX_O_RDWR;
+    let creat = (flags & LINUX_O_CREAT) != 0;
+    let trunc = (flags & LINUX_O_TRUNC) != 0;
+    let append = (flags & LINUX_O_APPEND) != 0;
+
+    if norm == "dev/null" {
+        return Ok(proc.alloc_fd(LinuxFd::DevNull).map_or_else(|e| e, |f| f as i64));
+    }
+    if norm == "etc/os-release" {
+        if writable || creat || trunc {
+            return Ok(-LINUX_EROFS);
+        }
+        let Some(bytes) = services.and_then(|s| s.os_release()) else {
+            return Ok(-LINUX_ENOENT);
+        };
+        let data = match linux_copy_vec(bytes, budget) {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
+        return Ok(proc
+            .alloc_fd(LinuxFd::StaticFile { data, pos: 0 })
+            .map_or_else(|e| e, |f| f as i64));
+    }
+    if norm == "proc/self/status" {
+        if writable || creat || trunc {
+            return Ok(-LINUX_EROFS);
+        }
+        let Some(mut tmp) = alloc_zeroed_buf(160, budget) else {
+            return Ok(-LINUX_ENOMEM);
+        };
+        let mut bs = BoundedSlice::new(&mut tmp);
+        bs.push_bytes(b"Name:\tinit\nPid:\t");
+        bs.push_u64(proc.pid);
+        bs.push_bytes(b"\nPPid:\t1\nUid:\t1000\nGid:\t1000\nPersonality:\tlinux\n");
+        let used = bs.as_slice().len();
+        tmp.truncate(used);
+        return Ok(proc
+            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
+            .map_or_else(|e| e, |f| f as i64));
+    }
+    if let Some(name) = norm.strip_prefix("data/") {
+        if !valid_ext4_name(name) {
+            return Ok(-LINUX_ENOENT);
+        }
+        let Some(svc) = services else {
+            return Ok(-LINUX_ENOENT);
+        };
+        let ext4_ok = match proc.ext4_ready {
+            Some(v) => v,
+            None => {
+                let v = svc.ext4_available();
+                proc.ext4_ready = Some(v);
+                v
+            }
+        };
+        if !ext4_ok {
+            return Ok(-LINUX_ENOENT);
+        }
+        let Some(mut scratch) = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget) else {
+            return Ok(-LINUX_ENOMEM);
+        };
+        let (buf, pos, dirty) = match svc.ext4_read_file(name, &mut scratch) {
+            Ok(n) => {
+                if trunc && writable {
+                    (Vec::new(), 0, true)
+                } else {
+                    scratch.truncate(n);
+                    let pos = if append { n } else { 0 };
+                    (scratch, pos, false)
+                }
+            }
+            Err("enoent") => {
+                if creat && writable {
+                    (Vec::new(), 0, true)
+                } else {
+                    return Ok(-LINUX_ENOENT);
+                }
+            }
+            Err(_) => return Ok(-LINUX_EIO),
+        };
+        let mut name_arr = [0u8; 64];
+        let nb = name.as_bytes();
+        name_arr[..nb.len()].copy_from_slice(nb);
+        return Ok(proc
+            .alloc_fd(LinuxFd::Ext4File {
+                name: name_arr,
+                name_len: nb.len() as u8,
+                buf,
+                pos,
+                readable,
+                writable,
+                dirty,
+            })
+            .map_or_else(|e| e, |f| f as i64));
+    }
+    // Confinement (`FOS-INV-10`): /dev/kvm and every ungranted path fail closed with ENOENT.
+    Ok(-LINUX_ENOENT)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_read_fd<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    fd: u64,
+    buf_va: u64,
+    count: u64,
+    explicit_off: Option<i64>,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    let want = usize::try_from(count).unwrap_or(EXT4_BLOCK_BYTES).min(EXT4_BLOCK_BYTES);
+    let entry = match proc.fd_mut(fd) {
+        Ok(f) => f,
+        Err(e) => return Ok(e),
+    };
+    match entry {
+        LinuxFd::DevNull | LinuxFd::Console => Ok(0),
+        LinuxFd::StaticFile { data, pos } => {
+            let start = match explicit_off {
+                Some(o) if o < 0 => return Ok(-LINUX_EINVAL),
+                Some(o) => o as usize,
+                None => *pos,
+            };
+            if start >= data.len() || want == 0 {
+                return Ok(0);
+            }
+            let take = want.min(data.len() - start);
+            if let Err(errno) = linux_write_user(enter, buf_va, &data[start..start + take])? {
+                return Ok(errno);
+            }
+            if explicit_off.is_none() {
+                *pos = start + take;
+            }
+            Ok(take as i64)
+        }
+        LinuxFd::Ext4File {
+            buf,
+            pos,
+            readable,
+            ..
+        } => {
+            if !*readable {
+                return Ok(-LINUX_EBADF);
+            }
+            let start = match explicit_off {
+                Some(o) if o < 0 => return Ok(-LINUX_EINVAL),
+                Some(o) => o as usize,
+                None => *pos,
+            };
+            if start >= buf.len() || want == 0 {
+                return Ok(0);
+            }
+            let take = want.min(buf.len() - start);
+            if let Err(errno) = linux_write_user(enter, buf_va, &buf[start..start + take])? {
+                return Ok(errno);
+            }
+            if explicit_off.is_none() {
+                *pos = start + take;
+            }
+            Ok(take as i64)
+        }
+        LinuxFd::TcpSocket {
+            remote_port,
+            connected,
+            tx_buf,
+            rx_buf,
+            rx_pos,
+            exchanged,
+            ..
+        } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if !*connected {
+                return Ok(-LINUX_ENOTCONN);
+            }
+            if !*exchanged {
+                if tx_buf.is_empty() {
+                    return Ok(0);
+                }
+                let Some(svc) = services else {
+                    return Ok(-LINUX_EIO);
+                };
+                let Some(mut tmp) = alloc_zeroed_buf(MAX_LOADED_IO, budget) else {
+                    return Ok(-LINUX_ENOMEM);
+                };
+                match svc.net_tcp(*remote_port, tx_buf.as_slice(), tmp.as_mut_slice()) {
+                    Ok(n) => {
+                        tmp.truncate(n);
+                        *rx_buf = tmp;
+                        *rx_pos = 0;
+                        *exchanged = true;
+                    }
+                    Err(_) => return Ok(-LINUX_EIO),
+                }
+            }
+            if *rx_pos >= rx_buf.len() || want == 0 {
+                return Ok(0);
+            }
+            let take = want.min(rx_buf.len() - *rx_pos);
+            if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])?
+            {
+                return Ok(errno);
+            }
+            *rx_pos += take;
+            Ok(take as i64)
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_write_fd<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    fd: u64,
+    buf_va: u64,
+    count: u64,
+    explicit_off: Option<i64>,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    let want = usize::try_from(count).unwrap_or(EXT4_BLOCK_BYTES).min(EXT4_BLOCK_BYTES);
+    let entry = match proc.fd_mut(fd) {
+        Ok(f) => f,
+        Err(e) => return Ok(e),
+    };
+    match entry {
+        LinuxFd::DevNull => {
+            let probe = want.min(MAX_LOADED_IO);
+            if probe > 0 {
+                let Some(mut tmp) = alloc_zeroed_buf(probe, budget) else {
+                    return Ok(-LINUX_ENOMEM);
+                };
+                if let Err(errno) = linux_read_user(enter, buf_va, &mut tmp)? {
+                    return Ok(errno);
+                }
+            }
+            Ok(want as i64)
+        }
+        LinuxFd::Console => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if want == 0 {
+                return Ok(0);
+            }
+            let take = want.min(CONSOLE_LINE);
+            let Some(mut tmp) = alloc_zeroed_buf(take, budget) else {
+                return Ok(-LINUX_ENOMEM);
+            };
+            if let Err(errno) = linux_read_user(enter, buf_va, &mut tmp)? {
+                return Ok(errno);
+            }
+            let Some(svc) = services else {
+                return Ok(-LINUX_EIO);
+            };
+            match svc.console_write(&tmp) {
+                Ok(_) => Ok(take as i64),
+                Err("bad_arg") => Ok(-LINUX_EINVAL),
+                Err(_) => Ok(-LINUX_EIO),
+            }
+        }
+        LinuxFd::StaticFile { .. } => Ok(-LINUX_EBADF),
+        LinuxFd::Ext4File {
+            buf,
+            pos,
+            writable,
+            dirty,
+            ..
+        } => {
+            if !*writable {
+                return Ok(-LINUX_EBADF);
+            }
+            let start = match explicit_off {
+                Some(o) if o < 0 => return Ok(-LINUX_EINVAL),
+                Some(o) => o as usize,
+                None => *pos,
+            };
+            let Some(end) = start.checked_add(want) else {
+                return Ok(-LINUX_ENOSPC);
+            };
+            if end > EXT4_BLOCK_BYTES {
+                return Ok(-LINUX_ENOSPC);
+            }
+            if want == 0 {
+                return Ok(0);
+            }
+            let Some(mut tmp) = alloc_zeroed_buf(want, budget) else {
+                return Ok(-LINUX_ENOMEM);
+            };
+            if let Err(errno) = linux_read_user(enter, buf_va, &mut tmp)? {
+                return Ok(errno);
+            }
+            if end > buf.len() {
+                let Some(mut grown) = alloc_zeroed_buf(end, budget) else {
+                    return Ok(-LINUX_ENOMEM);
+                };
+                grown[..buf.len()].copy_from_slice(buf.as_slice());
+                *buf = grown;
+            }
+            buf[start..end].copy_from_slice(&tmp);
+            *dirty = true;
+            if explicit_off.is_none() {
+                *pos = end;
+            }
+            Ok(want as i64)
+        }
+        LinuxFd::TcpSocket {
+            connected,
+            tx_buf,
+            shutdown_wr,
+            ..
+        } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if !*connected {
+                return Ok(-LINUX_ENOTCONN);
+            }
+            if *shutdown_wr {
+                return Ok(-LINUX_EPIPE);
+            }
+            let avail = MAX_LOADED_IO.saturating_sub(tx_buf.len());
+            if avail == 0 {
+                return Ok(-LINUX_ENOSPC);
+            }
+            let take = want.min(avail);
+            if take == 0 {
+                return Ok(0);
+            }
+            let Some(mut tmp) = alloc_zeroed_buf(take, budget) else {
+                return Ok(-LINUX_ENOMEM);
+            };
+            if let Err(errno) = linux_read_user(enter, buf_va, &mut tmp)? {
+                return Ok(errno);
+            }
+            let new_len = tx_buf.len() + take;
+            let Some(mut grown) = alloc_zeroed_buf(new_len, budget) else {
+                return Ok(-LINUX_ENOMEM);
+            };
+            grown[..tx_buf.len()].copy_from_slice(tx_buf.as_slice());
+            grown[tx_buf.len()..].copy_from_slice(&tmp);
+            *tx_buf = grown;
+            Ok(take as i64)
+        }
+    }
+}
+
+#[inline(never)]
+fn linux_connect<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    fd: u64,
+    addr_va: u64,
+    addr_len: u64,
+) -> Result<i64, &'static str> {
+    if addr_len < 16 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let mut sa = [0u8; 16];
+    if let Err(errno) = linux_read_user(enter, addr_va, &mut sa)? {
+        return Ok(errno);
+    }
+    if u16::from_le_bytes([sa[0], sa[1]]) != LINUX_AF_INET {
+        return Ok(-LINUX_EAFNOSUPPORT);
+    }
+    let port = u16::from_be_bytes([sa[2], sa[3]]);
+    if port == 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let ip = [sa[4], sa[5], sa[6], sa[7]];
+    // Confinement (`FOS-INV-10`): Linux zones may only reach the granted SLIRP peer.
+    if ip != LAB_GATEWAY {
+        return Ok(-LINUX_EACCES);
+    }
+    if services.and_then(|s| s.net_info()).is_none() {
+        return Ok(-LINUX_ECONNREFUSED);
+    }
+    let entry = match proc.fd_mut(fd) {
+        Ok(f) => f,
+        Err(e) => return Ok(e),
+    };
+    let LinuxFd::TcpSocket {
+        remote_port,
+        connected,
+        ..
+    } = entry
+    else {
+        return Ok(-LINUX_EINVAL);
+    };
+    if *connected {
+        return Ok(-LINUX_EISCONN);
+    }
+    *remote_port = port;
+    *connected = true;
+    Ok(0)
+}
+
+#[inline(never)]
+fn linux_uname(
+    enter: &mut LoadedEntry<'_>,
+    isa: TargetIsa,
+    buf_va: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    let Some(mut uts) = alloc_zeroed_buf(6 * 65, budget) else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    let put = |uts: &mut [u8], field: usize, text: &[u8]| {
+        let base = field * 65;
+        let n = text.len().min(64);
+        uts[base..base + n].copy_from_slice(&text[..n]);
+    };
+    put(&mut uts, 0, b"Linux");
+    put(&mut uts, 1, b"frankenos-zone");
+    put(&mut uts, 2, b"6.12.0-frankenos");
+    put(&mut uts, 3, b"#1 FrankenOS Graft");
+    put(
+        &mut uts,
+        4,
+        match isa {
+            TargetIsa::X86_64 => b"x86_64",
+            TargetIsa::Aarch64 => b"aarch64",
+        },
+    );
+    put(&mut uts, 5, b"(none)");
+    match linux_write_user(enter, buf_va, &uts)? {
+        Ok(()) => Ok(0),
+        Err(errno) => Ok(errno),
+    }
+}
+
+#[inline(never)]
+fn linux_fsync<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    fd: u64,
+) -> i64 {
+    let entry = match proc.fd_mut(fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    match entry {
+        LinuxFd::Ext4File {
+            name,
+            name_len,
+            buf,
+            dirty,
+            ..
+        } => {
+            if !*dirty {
+                return 0;
+            }
+            let Ok(name_str) = core::str::from_utf8(&name[..usize::from(*name_len)]) else {
+                return -LINUX_EINVAL;
+            };
+            let Some(svc) = services else {
+                return -LINUX_EIO;
+            };
+            match svc.ext4_write_sync_file(name_str, buf.as_slice()) {
+                Ok(()) => {
+                    *dirty = false;
+                    0
+                }
+                Err("ext4_nospc") => -LINUX_ENOSPC,
+                Err(_) => -LINUX_EIO,
+            }
+        }
+        LinuxFd::StaticFile { .. } => 0,
+        _ => -LINUX_EINVAL,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_dispatch_syscall<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    isa: TargetIsa,
+    nr: u64,
+    args: [u64; 6],
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    let Some(call) = decode_linux_syscall(isa, nr) else {
+        return Ok(-LINUX_ENOSYS);
+    };
+    match call {
+        LinuxSyscall::Getpid | LinuxSyscall::SetTidAddress => Ok(proc.pid as i64),
+        LinuxSyscall::Getppid => Ok(1),
+        LinuxSyscall::Getuid
+        | LinuxSyscall::Geteuid
+        | LinuxSyscall::Getgid
+        | LinuxSyscall::Getegid => Ok(1000),
+        LinuxSyscall::Brk => {
+            let req = args[0];
+            if req != 0 && req >= proc.brk_base && req <= proc.brk_limit {
+                proc.brk_cur = req;
+            }
+            Ok(proc.brk_cur as i64)
+        }
+        LinuxSyscall::Uname => linux_uname(enter, isa, args[0], budget),
+        LinuxSyscall::Getcwd => {
+            if args[1] < 2 {
+                return Ok(-LINUX_ERANGE);
+            }
+            match linux_write_user(enter, args[0], b"/\0")? {
+                Ok(()) => Ok(2),
+                Err(errno) => Ok(errno),
+            }
+        }
+        LinuxSyscall::Getrandom => {
+            let len = usize::try_from(args[1]).unwrap_or(256).min(256);
+            if len == 0 {
+                return Ok(0);
+            }
+            let Some(mut tmp) = alloc_zeroed_buf(len, budget) else {
+                return Ok(-LINUX_ENOMEM);
+            };
+            for byte in tmp.iter_mut() {
+                // Deterministic xorshift64* stream seeded per zone instance.
+                let mut x = proc.prng_state;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                proc.prng_state = x;
+                *byte = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+            }
+            match linux_write_user(enter, args[0], &tmp)? {
+                Ok(()) => Ok(len as i64),
+                Err(errno) => Ok(errno),
+            }
+        }
+        LinuxSyscall::Openat => {
+            linux_openat(enter, proc, services, args[0], args[1], args[2], budget)
+        }
+        LinuxSyscall::Close => {
+            let Ok(idx) = usize::try_from(args[0]) else {
+                return Ok(-LINUX_EBADF);
+            };
+            if idx < LINUX_MAX_FDS && proc.fds[idx].is_some() {
+                proc.fds[idx] = None;
+                Ok(0)
+            } else {
+                Ok(-LINUX_EBADF)
+            }
+        }
+        LinuxSyscall::Read => {
+            linux_read_fd(enter, proc, services, args[0], args[1], args[2], None, budget)
+        }
+        LinuxSyscall::Pread64 => linux_read_fd(
+            enter,
+            proc,
+            services,
+            args[0],
+            args[1],
+            args[2],
+            Some(args[3] as i64),
+            budget,
+        ),
+        LinuxSyscall::Write => {
+            linux_write_fd(enter, proc, services, args[0], args[1], args[2], None, budget)
+        }
+        LinuxSyscall::Pwrite64 => linux_write_fd(
+            enter,
+            proc,
+            services,
+            args[0],
+            args[1],
+            args[2],
+            Some(args[3] as i64),
+            budget,
+        ),
+        LinuxSyscall::Readv | LinuxSyscall::Writev => {
+            let is_write = call == LinuxSyscall::Writev;
+            let Ok(cnt) = usize::try_from(args[2]) else {
+                return Ok(-LINUX_EINVAL);
+            };
+            if cnt > 16 {
+                return Ok(-LINUX_EINVAL);
+            }
+            let mut total = 0i64;
+            for idx in 0..cnt {
+                let mut iov = [0u8; 16];
+                let Some(ptr) = args[1].checked_add((idx * 16) as u64) else {
+                    return Ok(-LINUX_EFAULT);
+                };
+                if let Err(errno) = linux_read_user(enter, ptr, &mut iov)? {
+                    return Ok(if total > 0 { total } else { errno });
+                }
+                let base = u64::from_le_bytes([
+                    iov[0], iov[1], iov[2], iov[3], iov[4], iov[5], iov[6], iov[7],
+                ]);
+                let len = u64::from_le_bytes([
+                    iov[8], iov[9], iov[10], iov[11], iov[12], iov[13], iov[14], iov[15],
+                ]);
+                if len == 0 {
+                    continue;
+                }
+                let res = if is_write {
+                    linux_write_fd(
+                        enter,
+                        proc,
+                        services.as_deref_mut(),
+                        args[0],
+                        base,
+                        len,
+                        None,
+                        budget,
+                    )?
+                } else {
+                    linux_read_fd(
+                        enter,
+                        proc,
+                        services.as_deref_mut(),
+                        args[0],
+                        base,
+                        len,
+                        None,
+                        budget,
+                    )?
+                };
+                if res < 0 {
+                    return Ok(if total > 0 { total } else { res });
+                }
+                total += res;
+                if (res as u64) < len {
+                    break;
+                }
+            }
+            Ok(total)
+        }
+        LinuxSyscall::Lseek => {
+            let entry = match proc.fd_mut(args[0]) {
+                Ok(f) => f,
+                Err(e) => return Ok(e),
+            };
+            let (cur, len) = match entry {
+                LinuxFd::StaticFile { data, pos } => (pos, data.len()),
+                LinuxFd::Ext4File { buf, pos, .. } => (pos, buf.len()),
+                _ => return Ok(-LINUX_ESPIPE),
+            };
+            let base = match args[2] {
+                0 => 0i64,
+                1 => *cur as i64,
+                2 => len as i64,
+                _ => return Ok(-LINUX_EINVAL),
+            };
+            let Some(next) = base.checked_add(args[1] as i64) else {
+                return Ok(-LINUX_EINVAL);
+            };
+            if next < 0 {
+                return Ok(-LINUX_EINVAL);
+            }
+            *cur = next as usize;
+            Ok(next)
+        }
+        LinuxSyscall::Ftruncate => {
+            let new_len = match usize::try_from(args[1]) {
+                Ok(n) if n <= EXT4_BLOCK_BYTES => n,
+                _ => return Ok(-LINUX_EINVAL),
+            };
+            let entry = match proc.fd_mut(args[0]) {
+                Ok(f) => f,
+                Err(e) => return Ok(e),
+            };
+            let LinuxFd::Ext4File {
+                buf,
+                writable,
+                dirty,
+                ..
+            } = entry
+            else {
+                return Ok(-LINUX_EINVAL);
+            };
+            if !*writable {
+                return Ok(-LINUX_EBADF);
+            }
+            if new_len <= buf.len() {
+                buf.truncate(new_len);
+            } else {
+                let Some(mut grown) = alloc_zeroed_buf(new_len, budget) else {
+                    return Ok(-LINUX_ENOMEM);
+                };
+                grown[..buf.len()].copy_from_slice(buf.as_slice());
+                *buf = grown;
+            }
+            *dirty = true;
+            Ok(0)
+        }
+        LinuxSyscall::Fsync | LinuxSyscall::Fdatasync => Ok(linux_fsync(proc, services, args[0])),
+        LinuxSyscall::Socket => {
+            if args[0] != u64::from(LINUX_AF_INET) {
+                return Ok(-LINUX_EAFNOSUPPORT);
+            }
+            if (args[1] & 0xFF) != LINUX_SOCK_STREAM {
+                return Ok(-LINUX_EPROTONOSUPPORT);
+            }
+            if args[2] != 0 && args[2] != 6 {
+                return Ok(-LINUX_EPROTONOSUPPORT);
+            }
+            Ok(proc
+                .alloc_fd(LinuxFd::TcpSocket {
+                    remote_port: 0,
+                    connected: false,
+                    tx_buf: Vec::new(),
+                    rx_buf: Vec::new(),
+                    rx_pos: 0,
+                    exchanged: false,
+                    shutdown_wr: false,
+                })
+                .map_or_else(|e| e, |f| f as i64))
+        }
+        LinuxSyscall::Connect => linux_connect(enter, proc, services, args[0], args[1], args[2]),
+        LinuxSyscall::Sendto => {
+            if args[4] != 0 {
+                return Ok(-LINUX_EISCONN);
+            }
+            linux_write_fd(enter, proc, services, args[0], args[1], args[2], None, budget)
+        }
+        LinuxSyscall::Recvfrom => {
+            linux_read_fd(enter, proc, services, args[0], args[1], args[2], None, budget)
+        }
+        LinuxSyscall::Shutdown => {
+            let entry = match proc.fd_mut(args[0]) {
+                Ok(f) => f,
+                Err(e) => return Ok(e),
+            };
+            let LinuxFd::TcpSocket {
+                connected,
+                shutdown_wr,
+                ..
+            } = entry
+            else {
+                return Ok(-LINUX_EINVAL);
+            };
+            if !*connected {
+                return Ok(-LINUX_ENOTCONN);
+            }
+            match args[1] {
+                0 => Ok(0),
+                1 | 2 => {
+                    *shutdown_wr = true;
+                    Ok(0)
+                }
+                _ => Ok(-LINUX_EINVAL),
+            }
+        }
+        LinuxSyscall::SchedYield | LinuxSyscall::Exit | LinuxSyscall::ExitGroup => Ok(0),
+    }
+}
+
+/// Run one unmodified static Linux ELF64 instance inside a funded child region
+/// under `Personality::Linux` (`FOS-INV-10`, `FOS-INV-11`, `FOS-INV-26`).
+/// The native syscall gateway is never mapped (`image.gateway == 0`), zero
+/// native handles are exposed (`initial_handle == 0`, `service_handle == 0`),
+/// every trap is verified via `GatewayDispatcher` as `RouteToGraft`, and
+/// `supervise=restart` kills at the first `sched_yield`, wiping all unflushed
+/// dirty ext4 buffers with the region before a fresh instance starts.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_linux_instance<I: LoadedIo>(
+    sched: &mut Scheduler<'_>,
+    enter: &mut LoadedEntry<'_>,
+    (image, bytes): (LoadedImage, Vec<u8>),
+    isa: TargetIsa,
+    thread: u64,
+    dead: Option<DeadInstance>,
+    mut services: Option<&mut I>,
+    budget: &mut AllocBudget,
+) -> Result<Instance, &'static str> {
+    const REGION: &str = "reason=loaded_region";
+    const SCHED: &str = "reason=loaded_schedule";
+    const KILL: &str = "reason=loaded_kill";
+    if !image.is_linux()
+        || image.gateway != 0
+        || image.initial_handle != 0
+        || image.service_handle != 0
+    {
+        return Err("reason=loaded_gateway");
+    }
+    let kill = thread == KILLED_THREAD;
+    let (handles, held) = grant_loaded(sched, budget)?;
+    let child = handles.child;
+    if let Some(dead_inst) = dead {
+        let old = dead_inst.handles;
+        let root = sched.regions().map_err(|_| REGION)?;
+        if old.table == handles.table
+            || old.child == child
+            || root
+                .objects
+                .read_value(&root.core, old.table, old.issued)
+                .is_ok()
+            || root
+                .objects
+                .authorize(&root.core, old.table, old.issued, None, Rights::NONE)
+                .is_ok()
+        {
+            return Err(KILL);
+        }
+    }
+    let brk_base = image
+        .image_pages()
+        .filter(|p| p.access == PageAccess::ReadWrite)
+        .map(|p| p.base + PAGE as u64)
+        .max()
+        .unwrap_or(0);
+    let mut proc_box = alloc_linux_proc_state(thread, brk_base, brk_base, budget)?;
+    sched
+        .spawn_thread(
+            ThreadSpec {
+                id: thread,
+                home_region: child,
+                group: 1,
+                base_priority: 4,
+                budget_ceiling: LOADED_GRANT.priority_ceiling,
+                lane: LaneKind::Ready,
+                deadline_ns: None,
+                cancel_severity: 0,
+                initial_cpu: 0,
+                home_node: 0,
+                pinned: true,
+                budget: BudgetMode::Own {
+                    remaining_ns: LOADED_CALL_COUNT,
+                    exhaustion: ExhaustionPolicy::Fail,
+                },
+            },
+            budget,
+            &NoopYield,
+        )
+        .map_err(|_| SCHED)?;
+    let running = |sched: &Scheduler, action: &DispatchAction| {
+        matches!(
+            action,
+            DispatchAction::Switch {
+                to,
+                lane: LaneKind::Ready,
+                ..
+            } if *to == thread
+        ) && sched.thread(thread).is_ok_and(|t| {
+            t.home_region == child && matches!(t.state, ThreadState::Running { cpu: 0, .. })
+        })
+    };
+    let dispatch = sched
+        .dispatch_cpu(0, budget, &NoopYield)
+        .map_err(|_| SCHED)?;
+    if !running(sched, &dispatch) {
+        return Err(SCHED);
+    }
+    let mut stop = enter(LoadedStep::Start(image, bytes.as_slice()))?;
+    drop(bytes);
+    let mut dispatcher = GatewayDispatcher::new();
+    let mut space: Option<ProcessSpace> = None;
+    let mut calls = 0u64;
+    let outcome = loop {
+        let LoadedStop::LinuxSyscall {
+            root,
+            instruction,
+            nr,
+            args,
+            exit_status,
+            is_yield,
+        } = stop
+        else {
+            break Err("reason=loaded_refused");
+        };
+        if !image.exec_contains(instruction) {
+            break Err("reason=loaded_gateway");
+        }
+        let bound_space = match space.as_mut() {
+            Some(s) => {
+                if s.as_id != root {
+                    break Err("reason=loaded_gateway");
+                }
+                s
+            }
+            None => {
+                if root == 0 || !root.is_multiple_of(4096) {
+                    break Err("reason=loaded_gateway");
+                }
+                let Ok(created) = ProcessSpace::new(root, Personality::Linux, None) else {
+                    break Err("reason=loaded_gateway");
+                };
+                space.insert(created)
+            }
+        };
+        if calls >= LOADED_CALL_COUNT
+            || sched
+                .region_step(RegionOp::SpendCpu(child, 1), budget)
+                .is_err()
+        {
+            break Err("reason=loaded_accounting");
+        }
+        calls += 1;
+        let request = TrapRequest {
+            trap_pc: instruction,
+            observed_mapping_id: 0,
+            observed_as_gen: 1,
+            abi_version: 0,
+            call_number: nr as u32,
+            handle: 0,
+            arg_size_bytes: 0,
+            unknown_tail_nonzero: false,
+            reserved_flags: 0,
+            call_deadline_expired: false,
+            cx_deadline_expired: false,
+            audit_degraded: false,
+            ring_gen_operand: None,
+        };
+        if !matches!(
+            dispatcher.dispatch_trap(bound_space, &request),
+            TrapDisposition::RouteToGraft {
+                raw_registers_preserved: true,
+                ..
+            }
+        ) || dispatcher.privileged_dispatches() != 0
+        {
+            break Err("reason=loaded_gateway");
+        }
+        if let Some(code) = exit_status {
+            match sched.exit_current(0, budget, &NoopYield) {
+                Ok(exited) if exited == thread && code == 0 => break Ok(false),
+                Ok(exited) if exited == thread => break Err("reason=loaded_status"),
+                _ => break Err(SCHED),
+            }
+        }
+        if is_yield {
+            if kill {
+                break Ok(true);
+            }
+            match sched.yield_current(0, thread, budget, &NoopYield) {
+                Ok(next) if running(sched, &next) => {}
+                _ => break Err(SCHED),
+            }
+            stop = enter(LoadedStep::AfterLinuxSyscall(0))?;
+            continue;
+        }
+        let Some(proc_state) = proc_box.first_mut() else {
+            break Err("reason=loaded_memory");
+        };
+        let ret = match linux_dispatch_syscall(
+            enter,
+            proc_state,
+            services.as_deref_mut(),
+            isa,
+            nr,
+            args,
+            budget,
+        ) {
+            Ok(v) => v as u64,
+            Err(reason) => break Err(reason),
+        };
+        stop = enter(LoadedStep::AfterLinuxSyscall(ret))?;
+    };
+    // Drop all Linux FD state (wiping any unflushed ext4 buffers) and unmap user pages.
+    drop(proc_box);
+    let step = if outcome == Ok(true) {
+        LoadedStep::Kill
+    } else {
+        LoadedStep::Retire
+    };
+    if enter(step)? != LoadedStop::Retired {
+        return Err("reason=loaded_retire");
+    }
+    let was_killed = outcome?;
+    if was_killed {
+        if sched.region_step(RegionOp::Cancel(child), budget) != Ok(RegionReply::Done)
+            || sched.exit_current(0, budget, &NoopYield) != Ok(thread)
+        {
+            return Err(KILL);
+        }
+    } else if kill {
+        return Err(KILL);
+    }
+    if sched.thread(thread).map_err(|_| SCHED)?.state != ThreadState::Exited
+        || !matches!(
+            sched.dispatch_cpu(0, budget, &NoopYield),
+            Ok(DispatchAction::Idle {
+                next_deadline_ns: None,
+                ..
+            })
+        )
+    {
+        return Err(SCHED);
+    }
+    let (live_entries, before_spent, before_prot, before_free) = {
+        let root = sched.regions().map_err(|_| REGION)?;
+        let acc = root.core.account(child).map_err(|_| REGION)?;
+        (
+            root.objects.owned_entry_count(child) as u64,
+            acc.cpu_spent,
+            acc.cpu_protected.unwrap_or(0),
+            acc.cpu_free,
+        )
+    };
+    if live_entries > LOADED_ENTRIES
+        || before_spent < calls
+        || before_spent
+            .checked_add(before_prot)
+            .and_then(|v| v.checked_add(before_free))
+            != Some(LOADED_GRANT.cpu)
+    {
+        return Err(REGION);
+    }
+    let ops = [
+        RegionOp::Cancel(child),
+        RegionOp::Drain(child),
+        RegionOp::Finalize(child),
+        RegionOp::Close(child),
+    ];
+    for op in &ops[usize::from(kill)..] {
+        if sched.region_step(*op, budget) != Ok(RegionReply::Done) {
+            return Err(REGION);
+        }
+    }
+    let root = sched.regions().map_err(|_| REGION)?;
+    let closed = root.core.account(child).map_err(|_| REGION)?;
+    let tombstone = closed.tombstone.ok_or(REGION)?;
+    let spent = tombstone.final_cpu_spent;
+    let refund = LOADED_GRANT.cpu.checked_sub(spent).ok_or(REGION)?;
+    if closed.phase != RegionPhase::Closed
+        || tombstone.parent != Some(ROOT_REGION)
+        || tombstone.outcome != RegionOutcome::Cancelled(CancelKind::User)
+        || tombstone.historical_grant != LOADED_GRANT
+        || spent != before_spent + before_prot
+        || refund != before_free
+        || tombstone.leaked_obligations != 0
+        || root.objects.owned_entry_count(child) != 0
+    {
+        return Err(REGION);
+    }
+    let UserHandles { table, issued, .. } = handles;
+    if root.objects.read_value(&root.core, table, issued).is_ok()
+        || root
+            .objects
+            .authorize(&root.core, table, issued, None, Rights::NONE)
+            .is_ok()
+    {
+        return Err(if kill { KILL } else { REGION });
+    }
+    let own = root.table_id;
+    if root.objects.read_value(&root.core, own, held) != Ok(LOADED_VALUE)
+        || sched.region_step(RegionOp::Release(held), budget) != Ok(RegionReply::Done)
+    {
+        return Err(REGION);
+    }
+    let root = sched.regions().map_err(|_| REGION)?;
+    if root.objects.read_value(&root.core, own, held) != Err(ObjectError::StaleHandle) {
+        return Err(REGION);
+    }
+    Ok(Instance {
+        spent,
+        refund,
+        subregions_closed: 0,
+        handles,
+        extra_handles: [None; 4],
     })
 }
 
@@ -6080,6 +8287,7 @@ mod tests {
         Start,
         Yield,
         Call(u64, u64),
+        Linux(u64),
         Retire,
         Kill,
     }
@@ -6096,6 +8304,110 @@ mod tests {
         boot_supervised(elf, script, fail_at, false)
     }
 
+    /// Format a deterministic single-group 4 KiB ext4 volume inside a `SimDisk`
+    /// starting at `data_first_lba + EXT4_DATA_OFFSET_SECTORS`, keeping Data
+    /// sector 0 (`FOS-DATA-PROBE1`) untouched.
+    fn format_test_ext4_disk(data_first_lba: u64, data_blocks: u64) -> SimDisk<SECTOR> {
+        let mut alloc = AllocBudget::unlimited();
+        let total = data_first_lba + data_blocks;
+        let mut disk = SimDisk::try_new(total, &mut alloc).unwrap();
+        let mut probe = [0u8; SECTOR];
+        probe[..15].copy_from_slice(b"FOS-DATA-PROBE1");
+        disk.write_blocks(data_first_lba, &[probe]).unwrap();
+
+        let ext4_lba = data_first_lba + EXT4_DATA_OFFSET_SECTORS;
+        let blocks_count: u32 = 160;
+        let inodes_count: u32 = 64;
+        let write_blk = |disk: &mut SimDisk<SECTOR>, blk: u32, bytes: &[u8; EXT4_BLOCK_BYTES]| {
+            let mut secs = [[0u8; SECTOR]; EXT4_SECTORS_PER_BLOCK as usize];
+            for (i, sec) in secs.iter_mut().enumerate() {
+                sec.copy_from_slice(&bytes[i * SECTOR..(i + 1) * SECTOR]);
+            }
+            disk.write_blocks(ext4_lba + u64::from(blk) * EXT4_SECTORS_PER_BLOCK, &secs)
+                .unwrap();
+        };
+
+        // Block 0: Superblock at offset 1024.
+        let mut sb_blk = [0u8; EXT4_BLOCK_BYTES];
+        let sb = &mut sb_blk[1024..2048];
+        ext4_put_u32(sb, 0, inodes_count);
+        ext4_put_u32(sb, 4, blocks_count);
+        ext4_put_u32(sb, 12, blocks_count - 9);
+        ext4_put_u32(sb, 16, inodes_count - 10);
+        ext4_put_u32(sb, 20, 0); // first_data_block
+        ext4_put_u32(sb, 24, 2); // log_block_size (4096)
+        ext4_put_u32(sb, 28, 2);
+        ext4_put_u32(sb, 32, 32768);
+        ext4_put_u32(sb, 36, 32768);
+        ext4_put_u32(sb, 40, inodes_count);
+        ext4_put_u16(sb, 56, EXT4_SUPER_MAGIC);
+        ext4_put_u16(sb, 58, 1);
+        ext4_put_u16(sb, 60, 1);
+        ext4_put_u32(sb, 76, 1); // dynamic rev
+        ext4_put_u32(sb, 84, 11); // first_ino
+        ext4_put_u16(sb, 88, 256); // inode_size
+        ext4_put_u32(sb, 96, 0x0042); // FILETYPE | EXTENTS
+        ext4_put_u32(sb, 100, 0); // ro_compat
+        ext4_put_u16(sb, 254, 32); // desc_size
+        write_blk(&mut disk, 0, &sb_blk);
+
+        // Block 1: Group Descriptor 0.
+        let mut gd_blk = [0u8; EXT4_BLOCK_BYTES];
+        ext4_put_u32(&mut gd_blk, 0, 2); // block bitmap
+        ext4_put_u32(&mut gd_blk, 4, 3); // inode bitmap
+        ext4_put_u32(&mut gd_blk, 8, 4); // inode table (blocks 4..=7)
+        ext4_put_u16(&mut gd_blk, 12, (blocks_count - 9) as u16);
+        ext4_put_u16(&mut gd_blk, 14, (inodes_count - 10) as u16);
+        ext4_put_u16(&mut gd_blk, 16, 1); // used dirs
+        write_blk(&mut disk, 1, &gd_blk);
+
+        // Block 2: Block bitmap (blocks 0..=8 used).
+        let mut bbmp = [0u8; EXT4_BLOCK_BYTES];
+        bbmp[0] = 0xFF;
+        bbmp[1] = 0x01;
+        write_blk(&mut disk, 2, &bbmp);
+
+        // Block 3: Inode bitmap (inodes 1..=10 reserved).
+        let mut ibmp = [0u8; EXT4_BLOCK_BYTES];
+        ibmp[0] = 0xFF;
+        ibmp[1] = 0x03;
+        write_blk(&mut disk, 3, &ibmp);
+
+        // Block 4: Inode table (inode 2 at offset 256 = root dir on block 8).
+        let mut itbl = [0u8; EXT4_BLOCK_BYTES];
+        let root_ino = &mut itbl[256..512];
+        ext4_put_u16(root_ino, 0, 0x41ED); // S_IFDIR | 0755
+        ext4_put_u32(root_ino, 4, EXT4_BLOCK_BYTES as u32);
+        ext4_put_u16(root_ino, 26, 2);
+        ext4_put_u32(root_ino, 28, EXT4_SECTORS_PER_BLOCK as u32);
+        ext4_put_u32(root_ino, 32, EXT4_EXTENTS_FL);
+        ext4_put_u16(root_ino, 40, EXT4_EXTENT_MAGIC);
+        ext4_put_u16(root_ino, 42, 1);
+        ext4_put_u16(root_ino, 44, 4);
+        ext4_put_u16(root_ino, 46, 0);
+        ext4_put_u32(root_ino, 52, 0);
+        ext4_put_u16(root_ino, 56, 1);
+        ext4_put_u16(root_ino, 58, 0);
+        ext4_put_u32(root_ino, 60, 8);
+        write_blk(&mut disk, 4, &itbl);
+
+        // Block 8: Root directory entries "." and "..".
+        let mut rdir = [0u8; EXT4_BLOCK_BYTES];
+        ext4_put_u32(&mut rdir, 0, EXT4_ROOT_INO);
+        ext4_put_u16(&mut rdir, 4, 12);
+        rdir[6] = 1;
+        rdir[7] = 2; // EXT4_FT_DIR
+        rdir[8] = b'.';
+        ext4_put_u32(&mut rdir, 12, EXT4_ROOT_INO);
+        ext4_put_u16(&mut rdir, 16, (EXT4_BLOCK_BYTES - 12) as u16);
+        rdir[18] = 2;
+        rdir[19] = 2;
+        rdir[20] = b'.';
+        rdir[21] = b'.';
+        write_blk(&mut disk, 8, &rdir);
+        disk
+    }
+
     struct SimLoadedIo {
         os_release: Option<&'static [u8]>,
         slot: Option<VerifiedSlotSummary>,
@@ -6106,10 +8418,15 @@ mod tests {
         tcp_seen: Vec<(u16, Vec<u8>)>,
         http_seen: Vec<(u16, std::string::String)>,
         sectors: Vec<[u8; SECTOR]>,
+        ext4_disk: SimDisk<SECTOR>,
+        ext4_first_lba: u64,
+        ext4_data_blocks: u64,
     }
 
     impl SimLoadedIo {
         fn new(os_release: &'static [u8]) -> Self {
+            let ext4_first_lba = 2048;
+            let ext4_data_blocks = 1311;
             Self {
                 os_release: Some(os_release),
                 slot: Some(VerifiedSlotSummary {
@@ -6128,6 +8445,9 @@ mod tests {
                 tcp_seen: Vec::new(),
                 http_seen: Vec::new(),
                 sectors: std::vec![[0u8; SECTOR]; 4],
+                ext4_disk: format_test_ext4_disk(ext4_first_lba, ext4_data_blocks),
+                ext4_first_lba,
+                ext4_data_blocks,
             }
         }
     }
@@ -6247,6 +8567,41 @@ mod tests {
             out.copy_from_slice(&self.sectors[rel_sector as usize][..len]);
             Ok(len)
         }
+
+        fn ext4_available(&mut self) -> bool {
+            let mut alloc = AllocBudget::unlimited();
+            ext4_probe_backend(
+                &mut self.ext4_disk,
+                self.ext4_first_lba,
+                self.ext4_data_blocks,
+                &mut alloc,
+            )
+            .unwrap_or(false)
+        }
+
+        fn ext4_read_file(&mut self, name: &str, out: &mut [u8]) -> Result<usize, &'static str> {
+            let mut alloc = AllocBudget::unlimited();
+            ext4_read_file_backend(
+                &mut self.ext4_disk,
+                self.ext4_first_lba,
+                self.ext4_data_blocks,
+                name,
+                out,
+                &mut alloc,
+            )
+        }
+
+        fn ext4_write_sync_file(&mut self, name: &str, data: &[u8]) -> Result<(), &'static str> {
+            let mut alloc = AllocBudget::unlimited();
+            ext4_write_sync_file_backend(
+                &mut self.ext4_disk,
+                self.ext4_first_lba,
+                self.ext4_data_blocks,
+                name,
+                data,
+                &mut alloc,
+            )
+        }
     }
 
     /// [`boot_loaded`], with `supervise=restart` when `restart` is set.
@@ -6304,6 +8659,7 @@ mod tests {
                 }
                 LoadedStep::AfterYield => seen.push(Seen::Yield),
                 LoadedStep::AfterCall(v, s) => seen.push(Seen::Call(v, s)),
+                LoadedStep::AfterLinuxSyscall(ret) => seen.push(Seen::Linux(ret)),
                 LoadedStep::Retire => {
                     live_image = None;
                     seen.push(Seen::Retire);
@@ -6336,6 +8692,7 @@ mod tests {
                 elf,
                 isa: TargetIsa::X86_64,
                 restart,
+                linux_personality: false,
                 services,
             }),
         );
@@ -6668,6 +9025,322 @@ mod tests {
         assert!(seen.contains(&Seen::Kill));
         let off2 = (reply_va(2) - WINDOW.base) as usize;
         assert_eq!(&restart_ram[off2..off2 + 12], b"OK:NONCE:/r1");
+
+        // Track E (`fos-gmu0o.2` / `FOS-INV-10` / `FOS-INV-11` / `FOS-INV-26`):
+        // 1. Direct on-disk ext4 engine test on `SimDisk` via `BlockDeviceRuntime`:
+        //    create, readback, overwrite, invalid-name refusal, and untouched Data sector 0.
+        let mut ext4_io = SimLoadedIo::new(os_rel);
+        assert!(ext4_io.ext4_available());
+        let mut ebuf = [0u8; 64];
+        assert_eq!(ext4_io.ext4_read_file("missing.txt", &mut ebuf), Err("enoent"));
+        assert_eq!(ext4_io.ext4_write_sync_file("../escape", b"bad"), Err("bad_arg"));
+        assert_eq!(ext4_io.ext4_write_sync_file("seed.txt", b"hello-ext4-v1"), Ok(()));
+        assert_eq!(ext4_io.ext4_read_file("seed.txt", &mut ebuf), Ok(13));
+        assert_eq!(&ebuf[..13], b"hello-ext4-v1");
+        assert_eq!(ext4_io.ext4_write_sync_file("seed.txt", b"overwrite-ok!"), Ok(()));
+        assert_eq!(ext4_io.ext4_read_file("seed.txt", &mut ebuf), Ok(13));
+        assert_eq!(&ebuf[..13], b"overwrite-ok!");
+        let mut sec0 = [[0u8; SECTOR]];
+        ext4_io.ext4_disk.read_blocks(ext4_io.ext4_first_lba, &mut sec0).unwrap();
+        assert_eq!(&sec0[0][..15], b"FOS-DATA-PROBE1");
+
+        // 2. Full `Personality::Linux` execution on BOTH x86_64 and aarch64 syscall tables,
+        //    proving FOS-INV-11 (zero gateway & zero native handles), real on-disk ext4 with
+        //    `fsync` durability cut under `supervise=restart`, confined TCP (`10.0.2.2` OK,
+        //    `1.1.1.1` -> `-EACCES`), `/dev/kvm` -> `-ENOENT`, unknown syscall -> `-ENOSYS`,
+        //    and bad VA -> `-EFAULT` without crashing the kernel.
+        let boot_linux = |elf_bytes: &[u8],
+                          isa: TargetIsa,
+                          script: &[LoadedStop],
+                          restart: bool,
+                          services: Option<&mut SimLoadedIo>,
+                          user_ram: Option<&mut Vec<u8>>|
+         -> Booted {
+            let mut seen = std::vec::Vec::new();
+            let mut marker = std::string::String::new();
+            let mut visits = [0; 2];
+            let mut fixed = fixed_stop;
+            let mut next = script.iter();
+            let mut live_image: Option<LoadedImage> = None;
+            let mut fallback_ram = Vec::new();
+            let ram = user_ram.unwrap_or(&mut fallback_ram);
+            let mut loaded = |step: LoadedStep<'_>| {
+                match step {
+                    LoadedStep::ReadUser { va, dst } => {
+                        let img = live_image.ok_or("reason=loaded_order")?;
+                        let Some(off) = img.user_slice_offset(WINDOW, va, dst.len(), false) else {
+                            return Ok(LoadedStop::MemoryDenied);
+                        };
+                        if !dst.is_empty() {
+                            dst.copy_from_slice(&ram[off..off + dst.len()]);
+                        }
+                        return Ok(LoadedStop::MemoryOk(dst.len()));
+                    }
+                    LoadedStep::WriteUser { va, src } => {
+                        let img = live_image.ok_or("reason=loaded_order")?;
+                        let Some(off) = img.user_slice_offset(WINDOW, va, src.len(), true) else {
+                            return Ok(LoadedStop::MemoryDenied);
+                        };
+                        if !src.is_empty() {
+                            ram[off..off + src.len()].copy_from_slice(src);
+                        }
+                        return Ok(LoadedStop::MemoryOk(src.len()));
+                    }
+                    LoadedStep::Start(image, bytes) => {
+                        // FOS-INV-11: Linux space has ZERO gateway and ZERO native handles!
+                        assert_eq!(WINDOW.accepts(&image, bytes), Ok(()));
+                        assert_eq!(image.personality, TrapPersonality::Linux);
+                        assert_eq!(image.gateway, 0);
+                        assert_eq!(image.initial_handle, 0);
+                        assert_eq!(image.service_handle, 0);
+                        ram.clear();
+                        ram.extend_from_slice(bytes);
+                        live_image = Some(image);
+                        seen.push(Seen::Start);
+                    }
+                    LoadedStep::AfterLinuxSyscall(ret) => seen.push(Seen::Linux(ret)),
+                    LoadedStep::Retire => {
+                        live_image = None;
+                        seen.push(Seen::Retire);
+                        return Ok(LoadedStop::Retired);
+                    }
+                    LoadedStep::Kill => {
+                        live_image = None;
+                        seen.push(Seen::Kill);
+                        return Ok(LoadedStop::Retired);
+                    }
+                    _ => return Err("reason=loaded_order"),
+                }
+                next.next().copied().ok_or("reason=script_ended")
+            };
+            let result = run_programs(
+                HEAP_PAGES,
+                &mut |id| {
+                    visits[id] += 1;
+                    Ok(visits[id])
+                },
+                &mut marker,
+                None,
+                Some(UserProgram {
+                    enter: &mut fixed,
+                    handoff: None,
+                }),
+                Some(LoadedProgram {
+                    enter: &mut loaded,
+                    window: WINDOW,
+                    elf: elf_bytes,
+                    isa,
+                    restart,
+                    linux_personality: true,
+                    services,
+                }),
+            );
+            drop(loaded);
+            (result, seen, marker)
+        };
+
+        let mut linux_elf = svc_elf.clone();
+        linux_elf.resize(0x2000 + 2048, 0);
+        linux_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&2048u64.to_le_bytes());
+        let put_str = |buf: &mut [u8], off: usize, s: &[u8]| -> u64 {
+            buf[0x2000 + off..0x2000 + off + s.len()].copy_from_slice(s);
+            rw_va + off as u64
+        };
+        let p_r1 = put_str(&mut linux_elf, 0x00, b"/data/r1.txt\0");
+        let p_unflushed = put_str(&mut linux_elf, 0x20, b"/data/unflushed.txt\0");
+        let p_osrel = put_str(&mut linux_elf, 0x40, b"/etc/os-release\0");
+        let p_status = put_str(&mut linux_elf, 0x60, b"/proc/self/status\0");
+        let p_kvm = put_str(&mut linux_elf, 0x80, b"/dev/kvm\0");
+        let p_devnull = put_str(&mut linux_elf, 0xA0, b"/dev/null\0");
+        let p_payload = put_str(&mut linux_elf, 0xC0, b"LINUX-R1-DATA");
+        let p_decoy = put_str(&mut linux_elf, 0xE0, b"UNFLUSHED-DECOY");
+        let p_tcp_req = put_str(&mut linux_elf, 0x100, b"PING-LINUX");
+        let p_con_msg = put_str(&mut linux_elf, 0x120, b"LINUX_FIRST_BREATH_OK\n");
+        let p_pwrite = put_str(&mut linux_elf, 0x140, b"V2");
+        // sockaddr_in for 10.0.2.2:18080 (allowed) and 1.1.1.1:80 (refused -> -EACCES).
+        let mut sa_ok = [0u8; 16];
+        sa_ok[0..2].copy_from_slice(&2u16.to_le_bytes());
+        sa_ok[2..4].copy_from_slice(&18080u16.to_be_bytes());
+        sa_ok[4..8].copy_from_slice(&[10, 0, 2, 2]);
+        let p_sa_ok = put_str(&mut linux_elf, 0x160, &sa_ok);
+        let mut sa_bad = [0u8; 16];
+        sa_bad[0..2].copy_from_slice(&2u16.to_le_bytes());
+        sa_bad[2..4].copy_from_slice(&80u16.to_be_bytes());
+        sa_bad[4..8].copy_from_slice(&[1, 1, 1, 1]);
+        let p_sa_bad = put_str(&mut linux_elf, 0x180, &sa_bad);
+        // iovec[1] pointing to p_con_msg (22 bytes) for writev(1, ...).
+        let mut iov = [0u8; 16];
+        iov[0..8].copy_from_slice(&p_con_msg.to_le_bytes());
+        iov[8..16].copy_from_slice(&22u64.to_le_bytes());
+        let p_iov = put_str(&mut linux_elf, 0x1A0, &iov);
+
+        let b_r1 = rw_va + 0x200;
+        let b_tcp = rw_va + 0x280;
+        let b_osrel = rw_va + 0x300;
+        let b_status = rw_va + 0x380;
+        let b_cwd = rw_va + 0x440;
+        let b_rand = rw_va + 0x460;
+        let b_uts = rw_va + 0x480;
+
+        let lsys = |nr: u64, args: [u64; 6], exit_status: Option<u64>, is_yield: bool| {
+            LoadedStop::LinuxSyscall {
+                root: 0x4300_0000,
+                instruction: rx_va + 0x10,
+                nr,
+                args,
+                exit_status,
+                is_yield,
+            }
+        };
+        let at_fdcwd = LINUX_AT_FDCWD as i64 as u64;
+        let linux_script = [
+            // --- Instance #1 (killed on sched_yield) ---
+            // openat("/data/r1.txt", O_CREAT|O_WRONLY|O_TRUNC) -> fd 3
+            lsys(257, [at_fdcwd, p_r1, LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC, 0o644, 0, 0], None, false),
+            // write(3, "LINUX-R1-DATA", 13) -> 13
+            lsys(1, [3, p_payload, 13, 0, 0, 0], None, false),
+            // fsync(3) -> 0 (persists to real SimDisk ext4!)
+            lsys(74, [3, 0, 0, 0, 0, 0], None, false),
+            // close(3) -> 0
+            lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+            // openat("/data/unflushed.txt", O_CREAT|O_WRONLY|O_TRUNC) -> fd 3
+            lsys(257, [at_fdcwd, p_unflushed, LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC, 0o644, 0, 0], None, false),
+            // write(3, "UNFLUSHED-DECOY", 15) -> 15 (NO fsync!)
+            lsys(1, [3, p_decoy, 15, 0, 0, 0], None, false),
+            // close(3) -> 0
+            lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+            // sched_yield() -> supervise=restart KILL!
+            lsys(24, [0; 6], None, true),
+            // --- Instance #2 (fresh region & FD table) ---
+            // getpid() -> 4, getppid() -> 1, getuid() -> 1000
+            lsys(39, [0; 6], None, false),
+            lsys(110, [0; 6], None, false),
+            lsys(102, [0; 6], None, false),
+            // uname(b_uts) -> 0, getcwd(b_cwd, 32) -> 2, getrandom(b_rand, 16, 0) -> 16
+            lsys(63, [b_uts, 0, 0, 0, 0, 0], None, false),
+            lsys(79, [b_cwd, 32, 0, 0, 0, 0], None, false),
+            lsys(318, [b_rand, 16, 0, 0, 0, 0], None, false),
+            // Durability cut check: openat("/data/unflushed.txt", O_RDONLY) -> -ENOENT!
+            lsys(257, [at_fdcwd, p_unflushed, 0, 0, 0, 0], None, false),
+            // Read persisted /data/r1.txt -> fd 3, read 13 bytes, pwrite64("V2"@11), fdatasync, close
+            lsys(257, [at_fdcwd, p_r1, LINUX_O_RDWR, 0, 0, 0], None, false),
+            lsys(0, [3, b_r1, 32, 0, 0, 0], None, false),
+            lsys(18, [3, p_pwrite, 2, 11, 0, 0], None, false),
+            lsys(75, [3, 0, 0, 0, 0, 0], None, false),
+            lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+            // Read /etc/os-release (RO OK, WR -> -EROFS) & /proc/self/status & /dev/null
+            lsys(257, [at_fdcwd, p_osrel, LINUX_O_WRONLY, 0, 0, 0], None, false),
+            lsys(257, [at_fdcwd, p_osrel, 0, 0, 0, 0], None, false),
+            lsys(0, [3, b_osrel, 64, 0, 0, 0], None, false),
+            lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+            lsys(257, [at_fdcwd, p_status, 0, 0, 0, 0], None, false),
+            lsys(0, [3, b_status, 96, 0, 0, 0], None, false),
+            lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+            lsys(257, [at_fdcwd, p_devnull, LINUX_O_RDWR, 0, 0, 0], None, false),
+            lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+            // Confinement: /dev/kvm -> -ENOENT!
+            lsys(257, [at_fdcwd, p_kvm, 0, 0, 0, 0], None, false),
+            // Confined TCP socket: 1.1.1.1 -> -EACCES, 10.0.2.2:18080 -> ACK:PING-LINUX
+            lsys(41, [2, 1, 0, 0, 0, 0], None, false),
+            lsys(42, [3, p_sa_bad, 16, 0, 0, 0], None, false),
+            lsys(42, [3, p_sa_ok, 16, 0, 0, 0], None, false),
+            lsys(44, [3, p_tcp_req, 10, 0, 0, 0], None, false),
+            lsys(45, [3, b_tcp, 32, 0, 0, 0], None, false),
+            lsys(48, [3, 1, 0, 0, 0, 0], None, false),
+            lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+            // writev(1, iov, 1) -> console, unknown syscall 999 -> -ENOSYS, bad VA -> -EFAULT
+            lsys(20, [1, p_iov, 1, 0, 0, 0], None, false),
+            lsys(999, [0; 6], None, false),
+            lsys(257, [at_fdcwd, 0xDEAD_0000, 0, 0, 0, 0], None, false),
+            // exit_group(0) -> clean retire!
+            lsys(231, [0; 6], Some(0), false),
+        ];
+        let mut linux_io = SimLoadedIo::new(os_rel);
+        let mut linux_ram = Vec::new();
+        let (res, lseen, lmarker) = boot_linux(
+            &linux_elf,
+            TargetIsa::X86_64,
+            &linux_script,
+            true,
+            Some(&mut linux_io),
+            Some(&mut linux_ram),
+        );
+        assert_eq!(res, Ok(()));
+        assert!(lmarker.ends_with(" exited=1 retired=1"), "{lmarker}");
+        assert!(lseen.contains(&Seen::Kill));
+        assert!(lseen.contains(&Seen::Linux((-LINUX_ENOENT) as u64)));
+        assert!(lseen.contains(&Seen::Linux((-LINUX_EROFS) as u64)));
+        assert!(lseen.contains(&Seen::Linux((-LINUX_EACCES) as u64)));
+        assert!(lseen.contains(&Seen::Linux((-LINUX_ENOSYS) as u64)));
+        assert!(lseen.contains(&Seen::Linux((-LINUX_EFAULT) as u64)));
+        let ram_slice = |va: u64, len: usize| {
+            let off = (va - WINDOW.base) as usize;
+            &linux_ram[off..off + len]
+        };
+        assert_eq!(ram_slice(b_r1, 13), b"LINUX-R1-DATA");
+        assert_eq!(ram_slice(b_tcp, 14), b"ACK:PING-LINUX");
+        assert_eq!(ram_slice(b_osrel, os_rel.len()), os_rel);
+        assert!(ram_slice(b_status, 64).starts_with(b"Name:\tinit\nPid:\t4\n"));
+        assert_eq!(ram_slice(b_cwd, 2), b"/\0");
+        assert_eq!(ram_slice(b_uts, 6), b"Linux\0");
+        assert_eq!(ram_slice(b_uts + 4 * 65, 7), b"x86_64\0");
+        assert_eq!(
+            linux_io.console_writes,
+            std::vec![b"LINUX_FIRST_BREATH_OK\n".to_vec()]
+        );
+        // Verify on-disk ext4 after shutdown has updated r1.txt ("LINUX-R1-DAV2") and NO unflushed.txt!
+        assert_eq!(linux_io.ext4_read_file("unflushed.txt", &mut ebuf), Err("enoent"));
+        assert_eq!(linux_io.ext4_read_file("r1.txt", &mut ebuf), Ok(13));
+        assert_eq!(&ebuf[..13], b"LINUX-R1-DAV2");
+
+        // Negative controls under Personality::Linux:
+        // (a) Nonzero exit_group(7) -> reason=loaded_status
+        let (bad_exit, _, _) = boot_linux(
+            &linux_elf,
+            TargetIsa::X86_64,
+            &[lsys(231, [7, 0, 0, 0, 0, 0], Some(7), false)],
+            false,
+            None,
+            None,
+        );
+        assert_eq!(bad_exit, Err("reason=loaded_status"));
+        // (b) Unmapped gateway jump / Refused stop -> reason=loaded_refused (FOS-INV-11)
+        let (gw_fault, _, _) = boot_linux(
+            &linux_elf,
+            TargetIsa::X86_64,
+            &[LoadedStop::Refused {
+                pc: WINDOW.gateway,
+                syndrome: 14,
+            }],
+            false,
+            None,
+            None,
+        );
+        assert_eq!(gw_fault, Err("reason=loaded_refused"));
+        // (c) AArch64 Linux syscall table decode sanity check (getpid=172, uname=160, exit_group=94)
+        let mut arm_elf = three_segment_elf(183, 6);
+        arm_elf.resize(0x2000 + 2048, 0);
+        arm_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&2048u64.to_le_bytes());
+        let mut arm_ram = Vec::new();
+        let (arm_res, arm_seen, _) = boot_linux(
+            &arm_elf,
+            TargetIsa::Aarch64,
+            &[
+                lsys(172, [0; 6], None, false), // getpid -> 4
+                lsys(160, [b_uts, 0, 0, 0, 0, 0], None, false), // uname -> aarch64
+                lsys(94, [0; 6], Some(0), false), // exit_group(0)
+            ],
+            false,
+            None,
+            Some(&mut arm_ram),
+        );
+        assert_eq!(arm_res, Ok(()));
+        assert_eq!(
+            arm_seen,
+            [Seen::Start, Seen::Linux(4), Seen::Linux(0), Seen::Retire]
+        );
+        let uts_off = (b_uts - WINDOW.base) as usize;
+        assert_eq!(&arm_ram[uts_off + 4 * 65..uts_off + 4 * 65 + 8], b"aarch64\0");
     }
 
     #[test]

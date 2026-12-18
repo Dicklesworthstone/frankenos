@@ -12,8 +12,8 @@
 
 use fos_frame_api::trap::{
     AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
-    HANDLE_REPLACE_OFFSET, LoadedImage, LoadedStop, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
-    UserReturnPlan, X86UserContext, loaded_call_resumes,
+    HANDLE_REPLACE_OFFSET, Isa, LoadedImage, LoadedStop, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
+    UserReturnPlan, X86UserContext, linux_exit_status, linux_is_yield, loaded_call_resumes,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 
@@ -99,6 +99,7 @@ pub const RSI: usize = 6;
 pub const RDI: usize = 7;
 pub const R8: usize = 8;
 pub const R9: usize = 9;
+pub const R10: usize = 10;
 pub const R11: usize = 11;
 
 /// One validated entry: the privilege-lowering instruction, user RIP, user
@@ -287,13 +288,16 @@ impl UserImage {
 }
 
 /// The first entry of a loaded program (`fos-jotdz`): its entry and initial
-/// SP through checked `IRETQ`, every register zero except RDI (the call
-/// gateway's base) and RSI (the initial capability handle, or zero).
+/// SP through checked `IRETQ`. Under `Native`, every register is zero except
+/// RDI (call gateway), RSI (initial capability handle) and R8 (bootstrap
+/// service channel). Under `Linux`, all GPRs start zeroed (`FOS-INV-11`).
 pub fn loaded_start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 16])> {
     let mut regs = [0; 16];
-    regs[RDI] = image.gateway;
-    regs[RSI] = image.initial_handle;
-    regs[R8] = image.service_handle;
+    if !image.is_linux() {
+        regs[RDI] = image.gateway;
+        regs[RSI] = image.initial_handle;
+        regs[R8] = image.service_handle;
+    }
     let transfer = context(image.entry, image.sp, true)
         .validate(AddrWidth::Bits48)
         .ok()?;
@@ -376,13 +380,84 @@ pub fn loaded_resume_call(
     ))
 }
 
-/// Classify the trap that ended a loaded entry. Only `SYSCALL` at an exact
-/// call-gateway stub, with the program's own flags, is a call; its operands
-/// are RAX (`argument`) and RDX (`mask`). Anything else stops the program.
+/// The return from an accepted `Personality::Linux` `SYSCALL`: `SYSRET` to
+/// the instruction after `SYSCALL` with `ret` in `RAX` and every other saved
+/// register preserved (`RCX`/`R11` owned by `SYSRET`).
+pub fn loaded_resume_linux(
+    image: &LoadedImage,
+    trap: &UserTrap,
+    ret: u64,
+) -> Option<(EntryPlan, [u64; 16])> {
+    if !image.is_linux()
+        || !matches!(
+            loaded_stop(image, trap, 0),
+            LoadedStop::LinuxSyscall {
+                exit_status: None,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let mut regs = trap.regs;
+    regs[RAX] = ret;
+    regs[RCX] = trap.pc;
+    regs[R11] = USER_RFLAGS;
+    regs[RSP] = trap.sp;
+    let transfer = context(trap.pc, trap.sp, false)
+        .validate(AddrWidth::Bits48)
+        .ok()?;
+    (transfer == UserReturnPlan::Sysret).then_some((
+        EntryPlan {
+            transfer,
+            pc: trap.pc,
+            sp: trap.sp,
+            value: ret,
+        },
+        regs,
+    ))
+}
+
+/// Classify the trap that ended a loaded entry. Under `Native`, only `SYSCALL`
+/// at an exact call-gateway stub with clean flags is a call. Under `Linux`,
+/// `SYSCALL` from a mapped `ReadExecute` image page routes to Graft with Linux
+/// System V AMD64 registers (`RAX` nr; `RDI, RSI, RDX, R10, R8, R9` args).
+/// Anything else stops the program.
 pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
-    let call = (trap.syndrome == SYSCALL_SYNDROME
-        && trap.far == 0
-        && trap.status & !ARITHMETIC == USER_RFLAGS)
+    let valid_syscall =
+        trap.syndrome == SYSCALL_SYNDROME && trap.far == 0 && trap.status & !ARITHMETIC == USER_RFLAGS;
+    if image.is_linux() {
+        let site = valid_syscall
+            .then(|| trap.pc.checked_sub(SYSCALL_LEN))
+            .flatten()
+            .filter(|&site| image.exec_contains(site));
+        return match site {
+            Some(instruction) => {
+                let nr = trap.regs[RAX];
+                let args = [
+                    trap.regs[RDI],
+                    trap.regs[RSI],
+                    trap.regs[RDX],
+                    trap.regs[R10],
+                    trap.regs[R8],
+                    trap.regs[R9],
+                ];
+                LoadedStop::LinuxSyscall {
+                    root,
+                    instruction,
+                    nr,
+                    args,
+                    exit_status: linux_exit_status(Isa::X86_64, nr, args[0]),
+                    is_yield: linux_is_yield(Isa::X86_64, nr),
+                }
+            }
+            None => LoadedStop::Refused {
+                pc: trap.pc,
+                syndrome: trap.syndrome,
+            },
+        };
+    }
+    let call = valid_syscall
         .then(|| trap.pc.checked_sub(SYSCALL_LEN))
         .flatten()
         .and_then(|site| image.call_at(site).map(|id| (site, id)));

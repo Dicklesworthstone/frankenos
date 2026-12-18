@@ -6,8 +6,8 @@ pub const EC_DATA_ABORT_SAME_EL: u8 = 0x25;
 pub const EC_BRK64: u8 = 0x3C;
 
 use fos_frame_api::trap::{
-    AddrWidth, Arm64UserContext, LoadedImage, LoadedStop, THREAD_YIELD_ID, UserReturnPlan,
-    UserStep, loaded_call_resumes,
+    AddrWidth, Arm64UserContext, Isa, LoadedImage, LoadedStop, THREAD_YIELD_ID, UserReturnPlan,
+    UserStep, linux_exit_status, linux_is_yield, loaded_call_resumes,
 };
 
 /// `ESR_EL1` for A64 `SVC #0` from EL0: EC 0x15, IL=1, no immediate.
@@ -64,13 +64,16 @@ fn eret_plan(pc: u64, sp: u64, regs: &[u64; 31]) -> Option<EntryPlan> {
 }
 
 /// The first entry of a loaded program (`fos-jotdz`): its entry and initial
-/// SP, every register zero except X0 (the call gateway's base) and X1 (the
-/// initial capability handle, or zero).
+/// SP. Under `Native`, every register is zero except X0 (call gateway), X1
+/// (initial capability handle) and X2 (bootstrap service channel). Under
+/// `Linux`, all 31 GPRs start zeroed (`FOS-INV-11`).
 pub fn loaded_start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 31])> {
     let mut regs = [0; 31];
-    regs[0] = image.gateway;
-    regs[1] = image.initial_handle;
-    regs[2] = image.service_handle;
+    if !image.is_linux() {
+        regs[0] = image.gateway;
+        regs[1] = image.initial_handle;
+        regs[2] = image.service_handle;
+    }
     Some((eret_plan(image.entry, image.sp, &regs)?, regs))
 }
 
@@ -113,12 +116,67 @@ pub fn loaded_resume_call(
     Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
 }
 
-/// Classify the trap that ended a loaded entry. Only `SVC #0` at an exact
-/// call-gateway stub, from EL0t with no mask bit set and only the condition
-/// flags and branch type changed, is a call; its operands are X0 (`argument`)
-/// and X1 (`mask`). Anything else stops the program.
+/// The return from an accepted `Personality::Linux` `SVC #0`: `ERET` to the
+/// instruction after `SVC #0` with `ret` in `X0` and `X1..X30` preserved.
+pub fn loaded_resume_linux(
+    image: &LoadedImage,
+    trap: &UserTrap,
+    ret: u64,
+) -> Option<(EntryPlan, [u64; 31])> {
+    if !image.is_linux()
+        || !matches!(
+            loaded_stop(image, trap, 0),
+            LoadedStop::LinuxSyscall {
+                exit_status: None,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let mut regs = trap.regs;
+    regs[0] = ret;
+    Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
+}
+
+/// Classify the trap that ended a loaded entry. Under `Native`, only `SVC #0`
+/// at an exact call-gateway stub from EL0t is a call. Under `Linux`, `SVC #0`
+/// from a mapped `ReadExecute` image page routes to Graft with AAPCS64 Linux
+/// registers (`X8` nr; `X0..X5` args). Anything else stops the program.
 pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
-    let call = (trap.syndrome == SVC_SYNDROME && trap.status & !(NZCV | BTYPE) == 0)
+    let valid_svc = trap.syndrome == SVC_SYNDROME && trap.status & !(NZCV | BTYPE) == 0;
+    if image.is_linux() {
+        let site = valid_svc
+            .then(|| trap.pc.checked_sub(INSN))
+            .flatten()
+            .filter(|&site| image.exec_contains(site));
+        return match site {
+            Some(instruction) => {
+                let nr = trap.regs[8];
+                let args = [
+                    trap.regs[0],
+                    trap.regs[1],
+                    trap.regs[2],
+                    trap.regs[3],
+                    trap.regs[4],
+                    trap.regs[5],
+                ];
+                LoadedStop::LinuxSyscall {
+                    root,
+                    instruction,
+                    nr,
+                    args,
+                    exit_status: linux_exit_status(Isa::Aarch64, nr, args[0]),
+                    is_yield: linux_is_yield(Isa::Aarch64, nr),
+                }
+            }
+            None => LoadedStop::Refused {
+                pc: trap.pc,
+                syndrome: trap.syndrome,
+            },
+        };
+    }
+    let call = valid_svc
         .then(|| trap.pc.checked_sub(INSN))
         .flatten()
         .and_then(|site| image.call_at(site).map(|id| (site, id)));
