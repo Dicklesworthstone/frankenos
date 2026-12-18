@@ -53,6 +53,55 @@ pub struct FfsdSyncInfo {
     pub dirs: usize,
 }
 
+/// Registration receipt returned by `ffsd` `watch_register` (`STO.07`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FfsdWatchRegistration {
+    pub mount_gen: u64,
+    pub durable_seq: u64,
+    pub watch_id: u64,
+    pub path: String,
+    pub recursive: bool,
+    pub capacity: u64,
+    pub head_seq: u64,
+}
+
+/// One sequenced change event delivered by `ffsd` `watch_poll` (`STO.07`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FfsdChangeEvent {
+    pub seq: u64,
+    pub mount_gen: u64,
+    pub inode: u64,
+    pub kind: String,
+    pub path: Option<String>,
+    pub old_path: Option<String>,
+    pub new_path: Option<String>,
+    pub content_digest: Option<String>,
+}
+
+/// Delivery payload returned by `ffsd` `watch_poll` (`STO.07`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FfsdWatchDelivery {
+    Events {
+        head_seq: u64,
+        remaining: u64,
+        events: Vec<FfsdChangeEvent>,
+    },
+    RescanRequired {
+        from_seq: u64,
+        current_head_seq: u64,
+        dropped_count: u64,
+    },
+}
+
+/// Full reply returned by `ffsd` `watch_poll`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FfsdWatchPoll {
+    pub mount_gen: u64,
+    pub durable_seq: u64,
+    pub watch_id: u64,
+    pub delivery: FfsdWatchDelivery,
+}
+
 impl FfsdClient {
     /// Connect to a live `ffsd serve` Unix socket, perform an authenticated `ping`, and pin
     /// the mount generation for all subsequent operations in this session.
@@ -334,6 +383,136 @@ impl FfsdClient {
         })
     }
 
+    pub fn watch_register(
+        &self,
+        path: &str,
+        recursive: bool,
+        capacity: Option<u64>,
+    ) -> Result<FfsdWatchRegistration, String> {
+        let mut fields = self.base_fields("watch_register", false)?;
+        fields.push(("path", JsonVal::s(path)));
+        if recursive {
+            fields.push(("recursive", JsonVal::Bool(true)));
+        }
+        if let Some(cap) = capacity {
+            fields.push((
+                "capacity",
+                JsonVal::Int(i64::try_from(cap).map_err(|_| "capacity overflow".to_string())?),
+            ));
+        }
+        let reply = self.call_checked("watch_register", &JsonVal::obj(fields))?;
+        let norm_path = reply
+            .get("path")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "ffsd watch_register reply missing `path`".to_string())?
+            .to_string();
+        let rec = reply
+            .get("recursive")
+            .and_then(JsonVal::as_bool)
+            .ok_or_else(|| "ffsd watch_register reply missing `recursive`".to_string())?;
+        Ok(FfsdWatchRegistration {
+            mount_gen: json_u64(&reply, "mount_gen")?,
+            durable_seq: json_u64(&reply, "durable_seq")?,
+            watch_id: json_u64(&reply, "watch_id")?,
+            path: norm_path,
+            recursive: rec,
+            capacity: json_u64(&reply, "capacity")?,
+            head_seq: json_u64(&reply, "head_seq")?,
+        })
+    }
+
+    pub fn watch_poll(
+        &self,
+        watch_id: u64,
+        max_events: Option<u64>,
+    ) -> Result<FfsdWatchPoll, String> {
+        let mut fields = self.base_fields("watch_poll", false)?;
+        fields.push((
+            "watch_id",
+            JsonVal::Int(i64::try_from(watch_id).map_err(|_| "watch_id overflow".to_string())?),
+        ));
+        if let Some(limit) = max_events {
+            fields.push((
+                "max_events",
+                JsonVal::Int(i64::try_from(limit).map_err(|_| "max_events overflow".to_string())?),
+            ));
+        }
+        let reply = self.call_checked("watch_poll", &JsonVal::obj(fields))?;
+        let mode = reply
+            .get("delivery")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "ffsd watch_poll reply missing `delivery`".to_string())?;
+        let delivery = match mode {
+            "rescan_required" => FfsdWatchDelivery::RescanRequired {
+                from_seq: json_u64(&reply, "from_seq")?,
+                current_head_seq: json_u64(&reply, "current_head_seq")?,
+                dropped_count: json_u64(&reply, "dropped_count")?,
+            },
+            "events" => {
+                let arr = reply
+                    .get("events")
+                    .and_then(JsonVal::as_array)
+                    .ok_or_else(|| "ffsd watch_poll reply missing `events` array".to_string())?;
+                let mut events = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let kind = item
+                        .get("kind")
+                        .and_then(JsonVal::as_str)
+                        .ok_or_else(|| "ffsd change event missing `kind`".to_string())?
+                        .to_string();
+                    events.push(FfsdChangeEvent {
+                        seq: json_u64(item, "seq")?,
+                        mount_gen: json_u64(item, "mount_gen")?,
+                        inode: json_u64(item, "inode")?,
+                        kind,
+                        path: item
+                            .get("path")
+                            .and_then(JsonVal::as_str)
+                            .map(str::to_owned),
+                        old_path: item
+                            .get("old_path")
+                            .and_then(JsonVal::as_str)
+                            .map(str::to_owned),
+                        new_path: item
+                            .get("new_path")
+                            .and_then(JsonVal::as_str)
+                            .map(str::to_owned),
+                        content_digest: item
+                            .get("content_digest")
+                            .and_then(JsonVal::as_str)
+                            .map(str::to_owned),
+                    });
+                }
+                FfsdWatchDelivery::Events {
+                    head_seq: json_u64(&reply, "head_seq")?,
+                    remaining: json_u64(&reply, "remaining")?,
+                    events,
+                }
+            }
+            other => {
+                return Err(format!(
+                    "ffsd watch_poll returned unknown delivery `{other}`"
+                ));
+            }
+        };
+        Ok(FfsdWatchPoll {
+            mount_gen: json_u64(&reply, "mount_gen")?,
+            durable_seq: json_u64(&reply, "durable_seq")?,
+            watch_id: json_u64(&reply, "watch_id")?,
+            delivery,
+        })
+    }
+
+    pub fn watch_close(&self, watch_id: u64) -> Result<(), String> {
+        let mut fields = self.base_fields("watch_close", false)?;
+        fields.push((
+            "watch_id",
+            JsonVal::Int(i64::try_from(watch_id).map_err(|_| "watch_id overflow".to_string())?),
+        ));
+        let _ = self.call_checked("watch_close", &JsonVal::obj(fields))?;
+        Ok(())
+    }
+
     pub fn cancel_client(&self, target_client: &str) -> Result<(), String> {
         let mut fields = self.base_fields("cancel_client", false)?;
         fields.push(("target_client", JsonVal::s(target_client)));
@@ -472,6 +651,7 @@ fn send_frame(sock_path: &Path, payload: &JsonVal) -> Result<JsonVal, String> {
                 .unwrap_or("FFSD_ERROR");
             let msg = parsed
                 .get("message")
+                .or_else(|| parsed.get("error"))
                 .and_then(JsonVal::as_str)
                 .unwrap_or("ffsd operation refused");
             Err(format!("{code}: {msg}"))

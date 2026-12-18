@@ -399,6 +399,9 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
     let mut op_id: Option<String> = None;
     let mut json_output = false;
     let mut parents = false;
+    let mut recursive = false;
+    let mut capacity: Option<u64> = None;
+    let mut max_events: Option<u64> = None;
     let mut data_arg: Option<Vec<u8>> = None;
     let mut read_stdin = false;
     let mut positional: Vec<String> = Vec::new();
@@ -429,6 +432,23 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
             }
             "--json" => json_output = true,
             "-p" => parents = true,
+            "--recursive" | "-r" => recursive = true,
+            "--capacity" => {
+                i += 1;
+                let Some(c) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --capacity value");
+                    return ExitCode::from(2);
+                };
+                capacity = Some(c);
+            }
+            "--max-events" => {
+                i += 1;
+                let Some(m) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("invalid --max-events value");
+                    return ExitCode::from(2);
+                };
+                max_events = Some(m);
+            }
             "--data" => {
                 i += 1;
                 data_arg = rest.get(i).map(|s| s.as_bytes().to_vec());
@@ -440,7 +460,7 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
     }
     let Some(sock_path) = sock else {
         eprintln!(
-            "usage: ffsd client --sock <path> [--client <id>] [--mount-gen <N>] [--op-id <key>] [--json] <ping|mkdir|write|append|cat|ls|stat|rm|rmdir|mv|fsync|check|activations|cancel-client|shutdown> ..."
+            "usage: ffsd client --sock <path> [--client <id>] [--mount-gen <N>] [--op-id <key>] [--json] <ping|mkdir|write|append|cat|ls|stat|rm|rmdir|mv|fsync|check|watch-register|watch-poll|watch-close|activations|cancel-client|shutdown> ..."
         );
         return ExitCode::from(2);
     };
@@ -448,6 +468,7 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
         eprintln!("missing client operation");
         return ExitCode::from(2);
     };
+    let mut watch_id: Option<u64> = None;
     let (op, path, dst, data_hex, target_client) = match op_raw.as_str() {
         "ping" | "fsync" | "check" | "activations" | "shutdown" => {
             (op_raw.clone(), None, None, None, None)
@@ -502,6 +523,39 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
                 None,
             )
         }
+        "watch-register" => {
+            let Some(p) = op_args.first() else {
+                eprintln!(
+                    "usage: ffsd client --sock <path> watch-register <path> [--recursive] [--capacity <N>]"
+                );
+                return ExitCode::from(2);
+            };
+            (
+                "watch_register".to_owned(),
+                Some(p.clone()),
+                None,
+                None,
+                None,
+            )
+        }
+        "watch-poll" => {
+            let Some(wid) = op_args.first().and_then(|s| s.parse::<u64>().ok()) else {
+                eprintln!(
+                    "usage: ffsd client --sock <path> watch-poll <watch_id> [--max-events <N>]"
+                );
+                return ExitCode::from(2);
+            };
+            watch_id = Some(wid);
+            ("watch_poll".to_owned(), None, None, None, None)
+        }
+        "watch-close" => {
+            let Some(wid) = op_args.first().and_then(|s| s.parse::<u64>().ok()) else {
+                eprintln!("usage: ffsd client --sock <path> watch-close <watch_id>");
+                return ExitCode::from(2);
+            };
+            watch_id = Some(wid);
+            ("watch_close".to_owned(), None, None, None, None)
+        }
         "cancel-client" => {
             let Some(target) = op_args.first() else {
                 eprintln!("usage: ffsd client --sock <path> cancel-client <client_id>");
@@ -531,6 +585,10 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
         parents,
         data_hex,
         target_client,
+        recursive,
+        capacity,
+        watch_id,
+        max_events,
     };
     let resp = match send_client_request(&sock_path, &req) {
         Ok(r) => r,

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::ext4_volume::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
-use crate::ffsd_client::{Ext4Backend, FfsdClient};
+use crate::ffsd_client::{Ext4Backend, FfsdClient, FfsdWatchDelivery};
 use crate::job_region::{JobBudget, JobRegion, ReversibilityClass, SIGINT_EXIT_CODE, StageSpec};
 use crate::parser::{AndOrOp, Command, RedirectKind, Word, WordPart, parse_script};
 use crate::plane_client::{JsonVal, PlaneClient, PlaneError, PlaneReply};
@@ -2267,6 +2267,17 @@ impl ShellState {
                 }
             }
             "zone" => self.builtin_fos_zone(rest, stdout, stderr),
+            "watch" => self.builtin_fos_watch(rest, stdout, stderr),
+            "mcp" => {
+                if rest.first().map(String::as_str) == Some("serve") {
+                    stderr.push_str(
+                        "fos mcp serve: requires raw stdio transport; run `fos-sh mcp serve --profile <dir>`\n",
+                    );
+                } else {
+                    stderr.push_str("usage: fos mcp serve --profile <dir>\n");
+                }
+                2
+            }
             "doctor" | "confinement" | "config" | "audit" | "crash" | "graph" | "identity"
             | "anchor" | "exposure" | "capsule" | "approval" | "secret" | "image" | "atlas"
             | "budget" | "lease" | "edit" | "edit-status" | "undo" | "swarm" | "fork"
@@ -2275,6 +2286,365 @@ impl ShellState {
             }
             other => {
                 stderr.push_str(&format!("fos: unknown subcommand `{other}`\n"));
+                2
+            }
+        }
+    }
+
+    fn builtin_fos_watch(&self, rest: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
+        let usage = "usage: fos watch <register <path> [--recursive] [--capacity <N>] | poll <watch_id> [--max <N>] | close <watch_id>> [--json]\n";
+        let Some((action, tail)) = rest.split_first() else {
+            stderr.push_str(usage);
+            return 2;
+        };
+        let Some(client) = &self.ffsd_client else {
+            stderr.push_str("fos watch: requires live --ffsd-sock backend\n");
+            return 1;
+        };
+        match action.as_str() {
+            "register" => {
+                let mut path: Option<String> = None;
+                let mut recursive = false;
+                let mut capacity: Option<u64> = None;
+                let mut want_json = false;
+                let mut i = 0;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--recursive" | "-r" => {
+                            if recursive {
+                                stderr.push_str("fos watch register: duplicate --recursive\n");
+                                return 2;
+                            }
+                            recursive = true;
+                        }
+                        "--capacity" => {
+                            if capacity.is_some() {
+                                stderr.push_str("fos watch register: duplicate --capacity\n");
+                                return 2;
+                            }
+                            i += 1;
+                            let Some(val) = tail
+                                .get(i)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .filter(|v| *v > 0)
+                            else {
+                                stderr.push_str(
+                                    "fos watch register: --capacity requires a positive integer\n",
+                                );
+                                return 2;
+                            };
+                            capacity = Some(val);
+                        }
+                        "--json" => {
+                            if want_json {
+                                stderr.push_str("fos watch register: duplicate --json\n");
+                                return 2;
+                            }
+                            want_json = true;
+                        }
+                        other if other.starts_with('-') => {
+                            stderr.push_str(&format!(
+                                "fos watch register: unknown option `{other}`\n"
+                            ));
+                            return 2;
+                        }
+                        other => {
+                            if path.is_some() {
+                                stderr.push_str(&format!(
+                                    "fos watch register: unexpected argument `{other}`\n"
+                                ));
+                                return 2;
+                            }
+                            path = Some(other.to_owned());
+                        }
+                    }
+                    i += 1;
+                }
+                let Some(raw_path) = path else {
+                    stderr.push_str(
+                        "usage: fos watch register <path> [--recursive] [--capacity <N>] [--json]\n",
+                    );
+                    return 2;
+                };
+                match client.watch_register(&raw_path, recursive, capacity) {
+                    Ok(reg) => {
+                        if want_json {
+                            let payload = JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("watch_register")),
+                                ("mount_gen", JsonVal::Int(reg.mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(reg.durable_seq as i64)),
+                                ("watch_id", JsonVal::Int(reg.watch_id as i64)),
+                                ("path", JsonVal::s(&reg.path)),
+                                ("recursive", JsonVal::Bool(reg.recursive)),
+                                ("capacity", JsonVal::Int(reg.capacity as i64)),
+                                ("head_seq", JsonVal::Int(reg.head_seq as i64)),
+                            ]);
+                            stdout.push_str(&payload.to_json_string());
+                            stdout.push('\n');
+                        } else {
+                            stdout.push_str(&format!(
+                                "watch_id={} path={} recursive={} capacity={} head_seq={} mount_gen={}\n",
+                                reg.watch_id,
+                                reg.path,
+                                reg.recursive,
+                                reg.capacity,
+                                reg.head_seq,
+                                reg.mount_gen
+                            ));
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("fos watch register: {e}\n"));
+                        1
+                    }
+                }
+            }
+            "poll" => {
+                let mut watch_id: Option<u64> = None;
+                let mut max_events: Option<u64> = None;
+                let mut want_json = false;
+                let mut i = 0;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--max" | "--max-events" => {
+                            if max_events.is_some() {
+                                stderr.push_str("fos watch poll: duplicate --max\n");
+                                return 2;
+                            }
+                            i += 1;
+                            let Some(val) = tail
+                                .get(i)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .filter(|v| *v > 0)
+                            else {
+                                stderr.push_str(
+                                    "fos watch poll: --max requires a positive integer\n",
+                                );
+                                return 2;
+                            };
+                            max_events = Some(val);
+                        }
+                        "--json" => {
+                            if want_json {
+                                stderr.push_str("fos watch poll: duplicate --json\n");
+                                return 2;
+                            }
+                            want_json = true;
+                        }
+                        other if other.starts_with('-') => {
+                            stderr.push_str(&format!("fos watch poll: unknown option `{other}`\n"));
+                            return 2;
+                        }
+                        other => {
+                            if watch_id.is_some() {
+                                stderr.push_str(&format!(
+                                    "fos watch poll: unexpected argument `{other}`\n"
+                                ));
+                                return 2;
+                            }
+                            let Some(wid) = other.parse::<u64>().ok().filter(|v| *v > 0) else {
+                                stderr.push_str(&format!(
+                                    "fos watch poll: invalid watch_id `{other}`\n"
+                                ));
+                                return 2;
+                            };
+                            watch_id = Some(wid);
+                        }
+                    }
+                    i += 1;
+                }
+                let Some(wid) = watch_id else {
+                    stderr.push_str("usage: fos watch poll <watch_id> [--max <N>] [--json]\n");
+                    return 2;
+                };
+                match client.watch_poll(wid, max_events) {
+                    Ok(poll) => {
+                        if want_json {
+                            let payload = match poll.delivery {
+                                FfsdWatchDelivery::RescanRequired {
+                                    from_seq,
+                                    current_head_seq,
+                                    dropped_count,
+                                } => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("watch_poll")),
+                                    ("mount_gen", JsonVal::Int(poll.mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(poll.durable_seq as i64)),
+                                    ("watch_id", JsonVal::Int(poll.watch_id as i64)),
+                                    ("delivery", JsonVal::s("rescan_required")),
+                                    ("from_seq", JsonVal::Int(from_seq as i64)),
+                                    ("current_head_seq", JsonVal::Int(current_head_seq as i64)),
+                                    ("dropped_count", JsonVal::Int(dropped_count as i64)),
+                                    ("events", JsonVal::Arr(vec![])),
+                                ]),
+                                FfsdWatchDelivery::Events {
+                                    head_seq,
+                                    remaining,
+                                    events,
+                                } => {
+                                    let evs = events
+                                        .into_iter()
+                                        .map(|ev| {
+                                            let mut fields = vec![
+                                                ("seq", JsonVal::Int(ev.seq as i64)),
+                                                ("mount_gen", JsonVal::Int(ev.mount_gen as i64)),
+                                                ("inode", JsonVal::Int(ev.inode as i64)),
+                                                ("kind", JsonVal::s(&ev.kind)),
+                                            ];
+                                            if let Some(p) = &ev.path {
+                                                fields.push(("path", JsonVal::s(p)));
+                                            }
+                                            if let Some(op) = &ev.old_path {
+                                                fields.push(("old_path", JsonVal::s(op)));
+                                            }
+                                            if let Some(np) = &ev.new_path {
+                                                fields.push(("new_path", JsonVal::s(np)));
+                                            }
+                                            if let Some(d) = &ev.content_digest {
+                                                fields.push(("content_digest", JsonVal::s(d)));
+                                            }
+                                            JsonVal::obj(fields)
+                                        })
+                                        .collect();
+                                    JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(true)),
+                                        ("op", JsonVal::s("watch_poll")),
+                                        ("mount_gen", JsonVal::Int(poll.mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(poll.durable_seq as i64)),
+                                        ("watch_id", JsonVal::Int(poll.watch_id as i64)),
+                                        ("delivery", JsonVal::s("events")),
+                                        ("head_seq", JsonVal::Int(head_seq as i64)),
+                                        ("remaining", JsonVal::Int(remaining as i64)),
+                                        ("events", JsonVal::Arr(evs)),
+                                    ])
+                                }
+                            };
+                            stdout.push_str(&payload.to_json_string());
+                            stdout.push('\n');
+                        } else {
+                            match poll.delivery {
+                                FfsdWatchDelivery::RescanRequired {
+                                    from_seq,
+                                    current_head_seq,
+                                    dropped_count,
+                                } => {
+                                    stdout.push_str(&format!(
+                                        "watch_id={} delivery=rescan_required from_seq={} head_seq={} dropped={}\n",
+                                        poll.watch_id, from_seq, current_head_seq, dropped_count
+                                    ));
+                                }
+                                FfsdWatchDelivery::Events {
+                                    head_seq,
+                                    remaining,
+                                    events,
+                                } => {
+                                    stdout.push_str(&format!(
+                                        "watch_id={} delivery=events count={} remaining={} head_seq={}\n",
+                                        poll.watch_id,
+                                        events.len(),
+                                        remaining,
+                                        head_seq
+                                    ));
+                                    for ev in events {
+                                        if let (Some(old_p), Some(new_p)) =
+                                            (&ev.old_path, &ev.new_path)
+                                        {
+                                            stdout.push_str(&format!(
+                                                "seq={} kind={} old={} new={}\n",
+                                                ev.seq, ev.kind, old_p, new_p
+                                            ));
+                                        } else if let Some(d) = &ev.content_digest {
+                                            stdout.push_str(&format!(
+                                                "seq={} kind={} path={} digest={}\n",
+                                                ev.seq,
+                                                ev.kind,
+                                                ev.path.as_deref().unwrap_or(""),
+                                                d
+                                            ));
+                                        } else {
+                                            stdout.push_str(&format!(
+                                                "seq={} kind={} path={}\n",
+                                                ev.seq,
+                                                ev.kind,
+                                                ev.path.as_deref().unwrap_or("")
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("fos watch poll: {e}\n"));
+                        1
+                    }
+                }
+            }
+            "close" => {
+                let mut watch_id: Option<u64> = None;
+                let mut want_json = false;
+                for tok in tail {
+                    match tok.as_str() {
+                        "--json" => {
+                            if want_json {
+                                stderr.push_str("fos watch close: duplicate --json\n");
+                                return 2;
+                            }
+                            want_json = true;
+                        }
+                        other if other.starts_with('-') => {
+                            stderr
+                                .push_str(&format!("fos watch close: unknown option `{other}`\n"));
+                            return 2;
+                        }
+                        other => {
+                            if watch_id.is_some() {
+                                stderr.push_str(&format!(
+                                    "fos watch close: unexpected argument `{other}`\n"
+                                ));
+                                return 2;
+                            }
+                            let Some(wid) = other.parse::<u64>().ok().filter(|v| *v > 0) else {
+                                stderr.push_str(&format!(
+                                    "fos watch close: invalid watch_id `{other}`\n"
+                                ));
+                                return 2;
+                            };
+                            watch_id = Some(wid);
+                        }
+                    }
+                }
+                let Some(wid) = watch_id else {
+                    stderr.push_str("usage: fos watch close <watch_id> [--json]\n");
+                    return 2;
+                };
+                match client.watch_close(wid) {
+                    Ok(()) => {
+                        if want_json {
+                            let payload = JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("watch_close")),
+                                ("watch_id", JsonVal::Int(wid as i64)),
+                                ("closed", JsonVal::Bool(true)),
+                            ]);
+                            stdout.push_str(&payload.to_json_string());
+                            stdout.push('\n');
+                        } else {
+                            stdout.push_str(&format!("watch_id={wid} closed=true\n"));
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("fos watch close: {e}\n"));
+                        1
+                    }
+                }
+            }
+            other => {
+                stderr.push_str(&format!("fos watch: unknown action `{other}`\n{usage}"));
                 2
             }
         }

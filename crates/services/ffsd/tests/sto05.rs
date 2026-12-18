@@ -537,19 +537,328 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
     let dup_key = srv.handle_line("{\"op\":\"ping\",\"op\":\"shutdown\"}");
     assert!(dup_key.contains("BAD_REQUEST"), "{dup_key}");
 
-    // Write + cancel isolation (`FOS-INV-50`).
+    // Write + live STO.07 change-notification watches + cancel isolation (`FOS-INV-50`).
+    let w_reg = srv.handle_line(
+        "{\"op\":\"watch_register\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent\",\"recursive\":true,\"capacity\":8}",
+    );
+    assert!(
+        w_reg.contains("\"ok\":true") && w_reg.contains("\"watch_id\":1"),
+        "{w_reg}"
+    );
+    // Reject invalid watch paths (`..`) and capacity 0 fail-closed.
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"watch_register\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/../etc\",\"recursive\":true}"
+        )
+        .contains("BAD_REQUEST")
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"watch_register\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent\",\"capacity\":0}"
+        )
+        .contains("BAD_REQUEST")
+    );
+    // Bounded watch with capacity=2 to verify zero-silent-loss RescanRequired overflow.
+    let w_small = srv.handle_line(
+        "{\"op\":\"watch_register\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent\",\"recursive\":true,\"capacity\":2}",
+    );
+    assert!(
+        w_small.contains("\"ok\":true") && w_small.contains("\"watch_id\":2"),
+        "{w_small}"
+    );
+    // Non-recursive watch on /home/agent must NOT receive nested subdir file events.
+    let w_shallow = srv.handle_line(
+        "{\"op\":\"watch_register\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent\",\"recursive\":false,\"capacity\":8}",
+    );
+    assert!(
+        w_shallow.contains("\"ok\":true") && w_shallow.contains("\"watch_id\":3"),
+        "{w_shallow}"
+    );
+
     let hex = encode_hex(b"hello\n");
     let wr = srv.handle_line(&format!(
-        "{{\"op\":\"write\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/a.txt\",\"data_hex\":\"{hex}\"}}"
+        "{{\"op\":\"write\",\"client_id\":\"c2\",\"mount_gen\":3,\"op_id\":\"w1\",\"path\":\"/home/agent/a.txt\",\"data_hex\":\"{hex}\"}}"
     ));
     assert!(wr.contains("\"ok\":true"), "{wr}");
+    // Idempotent replay of w1 must NOT emit a duplicate watch event!
+    let wr_dup = srv.handle_line(&format!(
+        "{{\"op\":\"write\",\"client_id\":\"c2\",\"mount_gen\":3,\"op_id\":\"w1\",\"path\":\"/home/agent/a.txt\",\"data_hex\":\"{hex}\"}}"
+    ));
+    assert!(wr_dup.contains("\"replayed\":true"), "{wr_dup}");
+    // Overwrite emits Modified with exact BLAKE3 content digest.
+    let v2 = b"hello-v2\n";
+    let v2_digest = depotd::blake3_hex(v2);
+    let wr2 = srv.handle_line(&format!(
+        "{{\"op\":\"write\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/a.txt\",\"data_hex\":\"{}\"}}",
+        encode_hex(v2)
+    ));
+    assert!(wr2.contains("\"ok\":true"), "{wr2}");
+    // Rename + nested file create + failed rm (must NOT emit event) + real rm.
+    let mv = srv.handle_line(
+        "{\"op\":\"mv\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/a.txt\",\"dst\":\"/home/agent/b.txt\"}",
+    );
+    assert!(mv.contains("\"ok\":true"), "{mv}");
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"mkdir\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/sub\"}"
+        )
+        .contains("\"ok\":true")
+    );
+    assert!(
+        srv.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/sub/deep.txt\",\"data_hex\":\"{}\"}}",
+            encode_hex(b"deep")
+        ))
+        .contains("\"ok\":true")
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"rm\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/does-not-exist\"}"
+        )
+        .contains("FS_ERROR")
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"rm\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/b.txt\"}"
+        )
+        .contains("\"ok\":true")
+    );
+
+    // Foreign client cannot poll or close watcher's watch (`FOS-INV-50`).
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"watch_poll\",\"client_id\":\"c2\",\"mount_gen\":3,\"watch_id\":1}"
+        )
+        .contains("PERMISSION_DENIED")
+    );
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"watch_close\",\"client_id\":\"c2\",\"mount_gen\":3,\"watch_id\":1}"
+        )
+        .contains("PERMISSION_DENIED")
+    );
+
+    // Recursive watch 1 receives exact 6 events: Created a.txt, Modified a.txt (digest),
+    // Renamed a->b, Created sub, Created sub/deep.txt, Removed b.txt (zero dup/phantom events).
+    let p1 = srv.handle_line(
+        "{\"op\":\"watch_poll\",\"client_id\":\"watcher\",\"mount_gen\":3,\"watch_id\":1}",
+    );
+    assert!(p1.contains("\"delivery\":\"events\""), "{p1}");
+    assert!(
+        p1.contains("\"kind\":\"created\",\"path\":\"/home/agent/a.txt\""),
+        "{p1}"
+    );
+    assert!(
+        p1.contains(&format!(
+            "\"kind\":\"modified\",\"path\":\"/home/agent/a.txt\",\"content_digest\":\"{v2_digest}\""
+        )),
+        "{p1}"
+    );
+    assert!(
+        p1.contains("\"kind\":\"renamed\",\"old_path\":\"/home/agent/a.txt\",\"new_path\":\"/home/agent/b.txt\""),
+        "{p1}"
+    );
+    assert!(p1.contains("\"path\":\"/home/agent/sub/deep.txt\""), "{p1}");
+    assert!(
+        p1.contains("\"kind\":\"removed\",\"path\":\"/home/agent/b.txt\""),
+        "{p1}"
+    );
+    assert!(!p1.contains("does-not-exist"), "{p1}");
+    // Second poll is empty once drained.
+    let p1_empty = srv.handle_line(
+        "{\"op\":\"watch_poll\",\"client_id\":\"watcher\",\"mount_gen\":3,\"watch_id\":1}",
+    );
+    assert!(p1_empty.contains("\"events\":[]"), "{p1_empty}");
+
+    // Non-recursive watch 3 sees direct children ONLY (no sub/deep.txt).
+    let p3 = srv.handle_line(
+        "{\"op\":\"watch_poll\",\"client_id\":\"watcher\",\"mount_gen\":3,\"watch_id\":3}",
+    );
+    assert!(p3.contains("\"path\":\"/home/agent/sub\""), "{p3}");
+    assert!(
+        !p3.contains("deep.txt"),
+        "non-recursive watch leaked nested path: {p3}"
+    );
+
+    // Bounded capacity=2 watch 2 overflowed across 6 events (change_seq 3..=8) -> explicit rescan_required!
+    let p2 = srv
+        .handle_line("{\"op\":\"watch_poll\",\"client_id\":\"c2\",\"mount_gen\":3,\"watch_id\":2}");
+    assert!(
+        p2.contains("\"delivery\":\"rescan_required\"")
+            && p2.contains("\"from_seq\":3")
+            && p2.contains("\"current_head_seq\":8")
+            && p2.contains("\"dropped_count\":6"),
+        "{p2}"
+    );
+
+    // Path-aliasing control: writing via `/other/../home/agent/alias.txt` MUST normalize
+    // identically to ext4_fs::split_path and notify watch 1 on `/home/agent`.
+    assert!(
+        srv.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/other/../home/agent/alias.txt\",\"data_hex\":\"{}\"}}",
+            encode_hex(b"aliased")
+        ))
+        .contains("\"ok\":true")
+    );
+    let p_alias = srv.handle_line(
+        "{\"op\":\"watch_poll\",\"client_id\":\"watcher\",\"mount_gen\":3,\"watch_id\":1}",
+    );
+    assert!(
+        p_alias.contains("\"kind\":\"created\",\"path\":\"/home/agent/alias.txt\""),
+        "path-aliased write evaded watch: {p_alias}"
+    );
+
+    // Close watch 3 cleanly; watch 2 (owned by c2) is retired automatically on cancel_client(c2).
+    assert!(
+        srv.handle_line(
+            "{\"op\":\"watch_close\",\"client_id\":\"watcher\",\"mount_gen\":3,\"watch_id\":3}"
+        )
+        .contains("\"closed\":true")
+    );
+    assert_eq!(srv.active_watch_count(), 2);
     let can = srv.handle_line(
         "{\"op\":\"cancel_client\",\"client_id\":\"admin\",\"mount_gen\":3,\"target_client\":\"c2\"}",
     );
-    assert!(can.contains("\"ok\":true"), "{can}");
+    assert!(
+        can.contains("\"ok\":true") && can.contains("\"watches_retired\":1"),
+        "{can}"
+    );
+    assert_eq!(srv.active_watch_count(), 1);
     let refused = srv.handle_line("{\"op\":\"ping\",\"client_id\":\"c2\",\"mount_gen\":3}");
     assert!(refused.contains("ACTIVATION_CANCELLED"), "{refused}");
     drop(srv);
+
+    // Live multi-process Unix-socket daemon check: spawn real `ffsd serve` and run
+    // `ffsd client` watch-register / write / foreign-denial / watch-poll / watch-close / shutdown!
+    {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_path = PathBuf::from("/tmp").join(format!(
+            "ffsd-w-{}-{:08x}.sock",
+            std::process::id(),
+            (nanos & 0xffff_ffff) as u32
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let ffsd_bin = env!("CARGO_BIN_EXE_ffsd");
+        struct FfsdGuard {
+            child: std::process::Child,
+            sock: PathBuf,
+        }
+        impl Drop for FfsdGuard {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = std::fs::remove_file(&self.sock);
+            }
+        }
+        let child = Command::new(ffsd_bin)
+            .args(["serve", "--image"])
+            .arg(&img.0)
+            .arg("--sock")
+            .arg(&sock_path)
+            .args(["--mount-gen", "7"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ffsd serve");
+        let mut guard = FfsdGuard {
+            child,
+            sock: sock_path.clone(),
+        };
+        let mut ready = String::new();
+        {
+            let mut rdr = BufReader::new(guard.child.stdout.take().expect("ffsd stdout"));
+            rdr.read_line(&mut ready).expect("read ffsd ready line");
+        }
+        if !ready.contains("\"status\":\"ready\"") {
+            use std::io::Read;
+            let mut err_buf = String::new();
+            if let Some(mut se) = guard.child.stderr.take() {
+                let _ = se.read_to_string(&mut err_buf);
+            }
+            panic!("ffsd ready={ready:?} stderr={err_buf:?}");
+        }
+
+        let run_cli = |args: &[&str]| {
+            let out = Command::new(ffsd_bin)
+                .arg("client")
+                .arg("--sock")
+                .arg(&sock_path)
+                .args(["--mount-gen", "7"])
+                .args(args)
+                .output()
+                .expect("run ffsd client");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (ok_reg, out_reg, err_reg) = run_cli(&[
+            "--client",
+            "cli-watcher",
+            "watch-register",
+            "/home/agent",
+            "--recursive",
+            "--capacity",
+            "8",
+        ]);
+        assert!(
+            ok_reg && out_reg.contains("\"watch_id\":1"),
+            "watch-register: out={out_reg} err={err_reg}"
+        );
+        let (ok_w1, out_w1, err_w1) = run_cli(&[
+            "--client",
+            "cli-writer",
+            "--data",
+            "live-v1\n",
+            "write",
+            "/home/agent/live.txt",
+        ]);
+        assert!(ok_w1, "write v1: out={out_w1} err={err_w1}");
+        let (ok_w2, out_w2, err_w2) = run_cli(&[
+            "--client",
+            "cli-writer",
+            "--data",
+            "live-v2\n",
+            "write",
+            "/home/agent/live.txt",
+        ]);
+        assert!(ok_w2, "write v2: out={out_w2} err={err_w2}");
+        // Foreign client cannot poll cli-watcher's watch.
+        let (ok_for, out_for, _) = run_cli(&["--client", "cli-writer", "watch-poll", "1"]);
+        assert!(
+            !ok_for && out_for.contains("PERMISSION_DENIED"),
+            "foreign poll: {out_for}"
+        );
+        let (ok_poll, out_poll, err_poll) =
+            run_cli(&["--client", "cli-watcher", "watch-poll", "1"]);
+        let live_v2_digest = depotd::blake3_hex(b"live-v2\n");
+        assert!(
+            ok_poll
+                && out_poll.contains("\"delivery\":\"events\"")
+                && out_poll.contains("\"kind\":\"created\",\"path\":\"/home/agent/live.txt\"")
+                && out_poll.contains(&format!(
+                    "\"kind\":\"modified\",\"path\":\"/home/agent/live.txt\",\"content_digest\":\"{live_v2_digest}\""
+                )),
+            "watch-poll: out={out_poll} err={err_poll}"
+        );
+        let (ok_cls, out_cls, err_cls) = run_cli(&["--client", "cli-watcher", "watch-close", "1"]);
+        assert!(
+            ok_cls && out_cls.contains("\"closed\":true"),
+            "watch-close: out={out_cls} err={err_cls}"
+        );
+        let (ok_sd, out_sd, err_sd) = run_cli(&["--client", "admin", "shutdown"]);
+        assert!(ok_sd, "shutdown: out={out_sd} err={err_sd}");
+        let status = guard.child.wait().expect("wait ffsd serve");
+        assert!(status.success(), "ffsd serve exited with {status:?}");
+        drop(guard);
+    }
 
     // Corrupt superblock magic fails closed on open.
     let mut raw = std::fs::read(&img.0).expect("read img");

@@ -9,9 +9,11 @@
 //! - durable `Ext4Volume::sync()` (`File::sync_all()`) before acknowledging any mutation (`FOS-INV-16`).
 #![forbid(unsafe_code)]
 
+use crate::change_notify::{ChangeEvent, ChangeKind};
 use crate::device::FfsdError;
 use crate::ext4_fs::{EntryKind, Ext4Volume};
-use std::collections::BTreeMap;
+use depotd::blake3_hex;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -20,6 +22,12 @@ use std::time::Duration;
 
 /// Hard upper bound on any single request or response JSON frame (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bounded event queue capacity per registered socket watch (`STO.07`).
+pub const MAX_WATCH_CAPACITY: usize = 4096;
+/// Default bounded event queue capacity when omitted in `watch_register`.
+pub const DEFAULT_WATCH_CAPACITY: usize = 64;
+/// Maximum simultaneous watches owned by a single client activation (`FOS-INV-50`).
+pub const MAX_WATCHES_PER_CLIENT: usize = 64;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +40,180 @@ pub struct ClientActivation {
 }
 
 #[derive(Clone, Debug)]
+struct SocketWatch {
+    watch_id: u64,
+    client_id: String,
+    prefix: String,
+    recursive: bool,
+    capacity: usize,
+    queue: VecDeque<ChangeEvent>,
+    overflowed_from_seq: Option<u64>,
+    dropped_count: u64,
+}
+
+impl SocketWatch {
+    fn matches_path(&self, path: &str) -> bool {
+        if self.prefix.is_empty() || self.prefix == "/" {
+            return if self.recursive {
+                true
+            } else {
+                let rel = path.trim_start_matches('/');
+                !rel.is_empty() && !rel.contains('/')
+            };
+        }
+        let p = self.prefix.trim_end_matches('/');
+        if path == p {
+            return true;
+        }
+        if let Some(rest) = path.strip_prefix(p).and_then(|s| s.strip_prefix('/')) {
+            if self.recursive {
+                true
+            } else {
+                !rest.contains('/')
+            }
+        } else {
+            false
+        }
+    }
+
+    fn matches_event(&self, ev: &ChangeEvent) -> bool {
+        match &ev.kind {
+            ChangeKind::Created { path }
+            | ChangeKind::Modified { path, .. }
+            | ChangeKind::AttrChanged { path, .. }
+            | ChangeKind::Removed { path }
+            | ChangeKind::ServerChanged { path, .. } => self.matches_path(path),
+            ChangeKind::Renamed { old_path, new_path } => {
+                self.matches_path(old_path) || self.matches_path(new_path)
+            }
+        }
+    }
+
+    fn enqueue(&mut self, ev: ChangeEvent) {
+        if self.overflowed_from_seq.is_some() {
+            self.dropped_count = self.dropped_count.saturating_add(1);
+            return;
+        }
+        if self.queue.len() >= self.capacity {
+            let from_seq = self.queue.front().map_or(ev.seq, |oldest| oldest.seq);
+            let cleared = self.queue.len() as u64;
+            self.queue.clear();
+            self.overflowed_from_seq = Some(from_seq);
+            self.dropped_count = self.dropped_count.saturating_add(cleared + 1);
+            return;
+        }
+        self.queue.push_back(ev);
+    }
+}
+
+fn canonicalize_watch_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || !raw.starts_with('/') || raw.contains('\0') {
+        return Err("watch path must be an absolute path without NUL bytes".into());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(format!("watch path must not contain `.` or `..`: `{raw}`"));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        Ok("/".to_owned())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+fn normalize_event_path(raw: &str) -> String {
+    // Match `ext4_fs::split_path` normalization identically so `..` or `.`
+    // segments in a mutation path cannot evade a canonical watch prefix.
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn ancestor_paths(norm: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for seg in norm.split('/').filter(|s| !s.is_empty()) {
+        cur.push('/');
+        cur.push_str(seg);
+        out.push(cur.clone());
+    }
+    out
+}
+
+fn encode_change_event_json(ev: &ChangeEvent) -> String {
+    match &ev.kind {
+        ChangeKind::Created { path } => format!(
+            "{{\"seq\":{},\"mount_gen\":{},\"inode\":{},\"kind\":\"created\",\"path\":\"{}\"}}",
+            ev.seq,
+            ev.mount_generation,
+            ev.inode,
+            json_escape(path)
+        ),
+        ChangeKind::Modified {
+            path,
+            content_digest,
+        } => format!(
+            "{{\"seq\":{},\"mount_gen\":{},\"inode\":{},\"kind\":\"modified\",\"path\":\"{}\",\"content_digest\":\"{}\"}}",
+            ev.seq,
+            ev.mount_generation,
+            ev.inode,
+            json_escape(path),
+            json_escape(content_digest)
+        ),
+        ChangeKind::AttrChanged { path, mode } => format!(
+            "{{\"seq\":{},\"mount_gen\":{},\"inode\":{},\"kind\":\"attr_changed\",\"path\":\"{}\",\"mode\":{}}}",
+            ev.seq,
+            ev.mount_generation,
+            ev.inode,
+            json_escape(path),
+            mode
+        ),
+        ChangeKind::Removed { path } => format!(
+            "{{\"seq\":{},\"mount_gen\":{},\"inode\":{},\"kind\":\"removed\",\"path\":\"{}\"}}",
+            ev.seq,
+            ev.mount_generation,
+            ev.inode,
+            json_escape(path)
+        ),
+        ChangeKind::Renamed { old_path, new_path } => format!(
+            "{{\"seq\":{},\"mount_gen\":{},\"inode\":{},\"kind\":\"renamed\",\"old_path\":\"{}\",\"new_path\":\"{}\"}}",
+            ev.seq,
+            ev.mount_generation,
+            ev.inode,
+            json_escape(old_path),
+            json_escape(new_path)
+        ),
+        ChangeKind::ServerChanged { path, reason } => format!(
+            "{{\"seq\":{},\"mount_gen\":{},\"inode\":{},\"kind\":\"server_changed\",\"path\":\"{}\",\"reason\":\"{}\"}}",
+            ev.seq,
+            ev.mount_generation,
+            ev.inode,
+            json_escape(path),
+            json_escape(reason)
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SocketRequest {
     pub op: String,
     pub client_id: String,
@@ -42,6 +224,10 @@ pub struct SocketRequest {
     pub parents: bool,
     pub data_hex: Option<String>,
     pub target_client: Option<String>,
+    pub recursive: bool,
+    pub capacity: Option<u64>,
+    pub watch_id: Option<u64>,
+    pub max_events: Option<u64>,
 }
 
 /// Stateful in-process handler for the live `ffsd serve` daemon.
@@ -49,8 +235,11 @@ pub struct Ext4SocketServer {
     vol: Ext4Volume,
     mount_gen: u64,
     durable_seq: u64,
+    change_seq: u64,
+    next_watch_id: u64,
     activations: BTreeMap<String, ClientActivation>,
     applied_ops: BTreeMap<String, (String, String)>,
+    watches: BTreeMap<u64, SocketWatch>,
     shutdown_requested: bool,
 }
 
@@ -74,10 +263,33 @@ impl Ext4SocketServer {
             vol,
             mount_gen,
             durable_seq: 0,
+            change_seq: 0,
+            next_watch_id: 1,
             activations: BTreeMap::new(),
             applied_ops: BTreeMap::new(),
+            watches: BTreeMap::new(),
             shutdown_requested: false,
         })
+    }
+
+    fn publish_change(&mut self, inode: u64, kind: ChangeKind) -> u64 {
+        self.change_seq += 1;
+        let ev = ChangeEvent {
+            seq: self.change_seq,
+            mount_generation: self.mount_gen,
+            inode,
+            kind,
+        };
+        for watch in self.watches.values_mut() {
+            if watch.matches_event(&ev) {
+                watch.enqueue(ev.clone());
+            }
+        }
+        self.change_seq
+    }
+
+    pub fn active_watch_count(&self) -> usize {
+        self.watches.len()
     }
 
     pub fn mount_gen(&self) -> u64 {
@@ -191,6 +403,17 @@ impl Ext4SocketServer {
                         self.durable_seq,
                     );
                 };
+                let norm = normalize_event_path(path);
+                let missing_dirs: Vec<String> = if req.parents {
+                    ancestor_paths(&norm)
+                        .into_iter()
+                        .filter(|p| self.vol.stat(p).is_err())
+                        .collect()
+                } else if self.vol.stat(&norm).is_err() {
+                    vec![norm.clone()]
+                } else {
+                    Vec::new()
+                };
                 let res = if req.parents {
                     self.vol.mkdir_p(path)
                 } else {
@@ -199,6 +422,17 @@ impl Ext4SocketServer {
                 match res {
                     Ok(ino) => {
                         self.durable_seq += 1;
+                        for created_path in missing_dirs {
+                            let dir_ino = self
+                                .vol
+                                .stat(&created_path)
+                                .map(|s| u64::from(s.ino))
+                                .unwrap_or_else(|_| u64::from(ino));
+                            self.publish_change(
+                                dir_ino,
+                                ChangeKind::Created { path: created_path },
+                            );
+                        }
                         format!(
                             "{{\"ok\":true,\"op\":\"mkdir\",\"mount_gen\":{},\"durable_seq\":{},\"ino\":{},\"replayed\":false}}",
                             self.mount_gen, self.durable_seq, ino
@@ -232,6 +466,7 @@ impl Ext4SocketServer {
                     },
                     None => Vec::new(),
                 };
+                let existed = self.vol.stat(path).is_ok();
                 let res = if req.op == "append" {
                     self.vol.append_file(path, &data)
                 } else {
@@ -243,6 +478,24 @@ impl Ext4SocketServer {
                         if let Some(a) = self.activations.get_mut(&req.client_id) {
                             a.bytes_written += data.len() as u64;
                         }
+                        let norm = normalize_event_path(path);
+                        let kind = if !existed {
+                            ChangeKind::Created { path: norm }
+                        } else {
+                            let digest = if req.op == "append" {
+                                self.vol
+                                    .read_file(path)
+                                    .map(|full| blake3_hex(&full))
+                                    .unwrap_or_else(|_| blake3_hex(&data))
+                            } else {
+                                blake3_hex(&data)
+                            };
+                            ChangeKind::Modified {
+                                path: norm,
+                                content_digest: digest,
+                            }
+                        };
+                        self.publish_change(u64::from(ino), kind);
                         format!(
                             "{{\"ok\":true,\"op\":\"{}\",\"mount_gen\":{},\"durable_seq\":{},\"ino\":{},\"bytes\":{},\"replayed\":false}}",
                             req.op,
@@ -355,9 +608,16 @@ impl Ext4SocketServer {
                         self.durable_seq,
                     );
                 };
+                let ino = self.vol.stat(path).map(|s| u64::from(s.ino)).unwrap_or(0);
                 match self.vol.unlink(path) {
                     Ok(()) => {
                         self.durable_seq += 1;
+                        self.publish_change(
+                            ino,
+                            ChangeKind::Removed {
+                                path: normalize_event_path(path),
+                            },
+                        );
                         format!(
                             "{{\"ok\":true,\"op\":\"rm\",\"mount_gen\":{},\"durable_seq\":{},\"replayed\":false}}",
                             self.mount_gen, self.durable_seq
@@ -377,9 +637,16 @@ impl Ext4SocketServer {
                         self.durable_seq,
                     );
                 };
+                let ino = self.vol.stat(path).map(|s| u64::from(s.ino)).unwrap_or(0);
                 match self.vol.rmdir(path) {
                     Ok(()) => {
                         self.durable_seq += 1;
+                        self.publish_change(
+                            ino,
+                            ChangeKind::Removed {
+                                path: normalize_event_path(path),
+                            },
+                        );
                         format!(
                             "{{\"ok\":true,\"op\":\"rmdir\",\"mount_gen\":{},\"durable_seq\":{},\"replayed\":false}}",
                             self.mount_gen, self.durable_seq
@@ -399,9 +666,17 @@ impl Ext4SocketServer {
                         self.durable_seq,
                     );
                 };
+                let ino = self.vol.stat(src).map(|s| u64::from(s.ino)).unwrap_or(0);
                 match self.vol.rename(src, dst) {
                     Ok(()) => {
                         self.durable_seq += 1;
+                        self.publish_change(
+                            ino,
+                            ChangeKind::Renamed {
+                                old_path: normalize_event_path(src),
+                                new_path: normalize_event_path(dst),
+                            },
+                        );
                         format!(
                             "{{\"ok\":true,\"op\":\"mv\",\"mount_gen\":{},\"durable_seq\":{},\"replayed\":false}}",
                             self.mount_gen, self.durable_seq
@@ -442,6 +717,189 @@ impl Ext4SocketServer {
                 ),
                 Err(e) => error_json("FS_ERROR", &e.to_string(), self.mount_gen, self.durable_seq),
             },
+            "watch_register" => {
+                let Some(raw_path) = req.path.as_deref() else {
+                    return error_json(
+                        "BAD_REQUEST",
+                        "watch_register requires path",
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                };
+                let prefix = match canonicalize_watch_path(raw_path) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return error_json("BAD_REQUEST", &msg, self.mount_gen, self.durable_seq);
+                    }
+                };
+                let cap_u64 = req.capacity.unwrap_or(DEFAULT_WATCH_CAPACITY as u64);
+                let Ok(capacity) = usize::try_from(cap_u64) else {
+                    return error_json(
+                        "BAD_REQUEST",
+                        "watch capacity out of range",
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                };
+                if capacity == 0 || capacity > MAX_WATCH_CAPACITY {
+                    return error_json(
+                        "BAD_REQUEST",
+                        &format!("watch capacity must be in 1..={MAX_WATCH_CAPACITY}"),
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                }
+                let owned_count = self
+                    .watches
+                    .values()
+                    .filter(|w| w.client_id == req.client_id)
+                    .count();
+                if owned_count >= MAX_WATCHES_PER_CLIENT {
+                    return error_json(
+                        "WATCH_LIMIT_EXCEEDED",
+                        &format!(
+                            "client `{}` reached maximum of {MAX_WATCHES_PER_CLIENT} active watches",
+                            req.client_id
+                        ),
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                }
+                let watch_id = self.next_watch_id;
+                self.next_watch_id += 1;
+                self.watches.insert(
+                    watch_id,
+                    SocketWatch {
+                        watch_id,
+                        client_id: req.client_id.clone(),
+                        prefix: prefix.clone(),
+                        recursive: req.recursive,
+                        capacity,
+                        queue: VecDeque::with_capacity(capacity.min(64)),
+                        overflowed_from_seq: None,
+                        dropped_count: 0,
+                    },
+                );
+                format!(
+                    "{{\"ok\":true,\"op\":\"watch_register\",\"mount_gen\":{},\"durable_seq\":{},\"watch_id\":{},\"path\":\"{}\",\"recursive\":{},\"capacity\":{},\"head_seq\":{}}}",
+                    self.mount_gen,
+                    self.durable_seq,
+                    watch_id,
+                    json_escape(&prefix),
+                    req.recursive,
+                    capacity,
+                    self.change_seq
+                )
+            }
+            "watch_poll" => {
+                let Some(watch_id) = req.watch_id else {
+                    return error_json(
+                        "BAD_REQUEST",
+                        "watch_poll requires watch_id",
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                };
+                if req.max_events == Some(0) {
+                    return error_json(
+                        "BAD_REQUEST",
+                        "max_events must be >= 1",
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                }
+                let Some(watch) = self.watches.get_mut(&watch_id) else {
+                    return error_json(
+                        "WATCH_NOT_FOUND",
+                        &format!("watch {watch_id} does not exist"),
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                };
+                if watch.client_id != req.client_id {
+                    return error_json(
+                        "PERMISSION_DENIED",
+                        &format!(
+                            "watch {watch_id} is not owned by client `{}`",
+                            req.client_id
+                        ),
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                }
+                if let Some(from_seq) = watch.overflowed_from_seq.take() {
+                    let dropped = watch.dropped_count;
+                    watch.dropped_count = 0;
+                    return format!(
+                        "{{\"ok\":true,\"op\":\"watch_poll\",\"mount_gen\":{},\"durable_seq\":{},\"watch_id\":{},\"delivery\":\"rescan_required\",\"from_seq\":{},\"current_head_seq\":{},\"dropped_count\":{},\"remaining\":0,\"events\":[]}}",
+                        self.mount_gen,
+                        self.durable_seq,
+                        watch.watch_id,
+                        from_seq,
+                        self.change_seq,
+                        dropped
+                    );
+                }
+                let limit = req
+                    .max_events
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(usize::MAX);
+                let mut items = String::from("[");
+                let mut count = 0usize;
+                while count < limit {
+                    let Some(ev) = watch.queue.pop_front() else {
+                        break;
+                    };
+                    if count > 0 {
+                        items.push(',');
+                    }
+                    items.push_str(&encode_change_event_json(&ev));
+                    count += 1;
+                }
+                items.push(']');
+                format!(
+                    "{{\"ok\":true,\"op\":\"watch_poll\",\"mount_gen\":{},\"durable_seq\":{},\"watch_id\":{},\"delivery\":\"events\",\"head_seq\":{},\"remaining\":{},\"events\":{items}}}",
+                    self.mount_gen,
+                    self.durable_seq,
+                    watch.watch_id,
+                    self.change_seq,
+                    watch.queue.len()
+                )
+            }
+            "watch_close" => {
+                let Some(watch_id) = req.watch_id else {
+                    return error_json(
+                        "BAD_REQUEST",
+                        "watch_close requires watch_id",
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                };
+                match self.watches.get(&watch_id) {
+                    None => error_json(
+                        "WATCH_NOT_FOUND",
+                        &format!("watch {watch_id} does not exist"),
+                        self.mount_gen,
+                        self.durable_seq,
+                    ),
+                    Some(w) if w.client_id != req.client_id => error_json(
+                        "PERMISSION_DENIED",
+                        &format!(
+                            "watch {watch_id} is not owned by client `{}`",
+                            req.client_id
+                        ),
+                        self.mount_gen,
+                        self.durable_seq,
+                    ),
+                    Some(_) => {
+                        self.watches.remove(&watch_id);
+                        format!(
+                            "{{\"ok\":true,\"op\":\"watch_close\",\"mount_gen\":{},\"durable_seq\":{},\"watch_id\":{},\"closed\":true}}",
+                            self.mount_gen, self.durable_seq, watch_id
+                        )
+                    }
+                }
+            }
             "cancel_client" => {
                 let target = req
                     .target_client
@@ -456,11 +914,15 @@ impl Ext4SocketServer {
                         ..ClientActivation::default()
                     });
                 entry.cancelled = true;
+                let before_watches = self.watches.len();
+                self.watches.retain(|_, w| w.client_id != target);
+                let retired_watches = before_watches - self.watches.len();
                 format!(
-                    "{{\"ok\":true,\"op\":\"cancel_client\",\"mount_gen\":{},\"durable_seq\":{},\"cancelled_client\":\"{}\"}}",
+                    "{{\"ok\":true,\"op\":\"cancel_client\",\"mount_gen\":{},\"durable_seq\":{},\"cancelled_client\":\"{}\",\"watches_retired\":{}}}",
                     self.mount_gen,
                     self.durable_seq,
-                    json_escape(target)
+                    json_escape(target),
+                    retired_watches
                 )
             }
             "activations" => {
@@ -677,6 +1139,18 @@ pub fn encode_request_json(req: &SocketRequest) -> String {
     if let Some(tc) = &req.target_client {
         out.push_str(&format!(",\"target_client\":\"{}\"", json_escape(tc)));
     }
+    if req.recursive {
+        out.push_str(",\"recursive\":true");
+    }
+    if let Some(cap) = req.capacity {
+        out.push_str(&format!(",\"capacity\":{cap}"));
+    }
+    if let Some(wid) = req.watch_id {
+        out.push_str(&format!(",\"watch_id\":{wid}"));
+    }
+    if let Some(me) = req.max_events {
+        out.push_str(&format!(",\"max_events\":{me}"));
+    }
     out.push('}');
     out
 }
@@ -812,6 +1286,26 @@ fn parse_request_json(input: &str) -> Result<SocketRequest, String> {
         None => None,
         _ => return Err("invalid `target_client` string".into()),
     };
+    let recursive = match map.get("recursive") {
+        Some(FlatVal::Bool(b)) => *b,
+        None => false,
+        _ => return Err("invalid `recursive` boolean".into()),
+    };
+    let capacity = match map.get("capacity") {
+        Some(FlatVal::U64(v)) => Some(*v),
+        None => None,
+        _ => return Err("invalid `capacity` integer".into()),
+    };
+    let watch_id = match map.get("watch_id") {
+        Some(FlatVal::U64(v)) => Some(*v),
+        None => None,
+        _ => return Err("invalid `watch_id` integer".into()),
+    };
+    let max_events = match map.get("max_events") {
+        Some(FlatVal::U64(v)) => Some(*v),
+        None => None,
+        _ => return Err("invalid `max_events` integer".into()),
+    };
     for k in map.keys() {
         if !matches!(
             k.as_str(),
@@ -823,6 +1317,10 @@ fn parse_request_json(input: &str) -> Result<SocketRequest, String> {
                 | "parents"
                 | "data_hex"
                 | "target_client"
+                | "recursive"
+                | "capacity"
+                | "watch_id"
+                | "max_events"
         ) {
             return Err(format!("unknown request field `{k}`"));
         }
@@ -837,6 +1335,10 @@ fn parse_request_json(input: &str) -> Result<SocketRequest, String> {
         parents,
         data_hex,
         target_client,
+        recursive,
+        capacity,
+        watch_id,
+        max_events,
     })
 }
 

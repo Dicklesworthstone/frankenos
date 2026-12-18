@@ -1265,12 +1265,81 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
         "scripts/test_agt03_e2e.py failed ({:?}):\nstdout:\n{a3_stdout}\nstderr:\n{a3_stderr}",
         agt03_out.status.code()
     );
-    assert!(
-        a3_stdout.contains("\"cases_total\": 31")
-            && a3_stdout.contains("\"cases_passed\": 31")
-            && a3_stdout.contains("\"cases_failed\": 0"),
-        "AGT.03 G1 summary mismatch:\n{a3_stdout}"
+    let a3_doc =
+        parse_json(a3_stdout.trim()).expect("parse scripts/test_agt03_e2e.py JSON summary");
+    assert_eq!(
+        a3_doc.get("status").and_then(JsonValue::as_str),
+        Some("passed"),
+        "AGT.03 G1 summary not passed:\n{a3_stdout}"
     );
+    assert_eq!(
+        a3_doc.get("cases_total").and_then(JsonValue::as_i64),
+        Some(34),
+        "AGT.03 G1 cases_total mismatch:\n{a3_stdout}"
+    );
+    assert_eq!(
+        a3_doc.get("cases_passed").and_then(JsonValue::as_i64),
+        Some(34),
+        "AGT.03 G1 cases_passed mismatch:\n{a3_stdout}"
+    );
+    assert_eq!(
+        a3_doc.get("cases_failed").and_then(JsonValue::as_i64),
+        Some(0),
+        "AGT.03 G1 cases_failed mismatch:\n{a3_stdout}"
+    );
+    assert_eq!(
+        a3_doc.get("cases_unrun").and_then(JsonValue::as_i64),
+        Some(0),
+        "AGT.03 G1 cases_unrun mismatch:\n{a3_stdout}"
+    );
+    let iface_digests = a3_doc
+        .get("interface_digests")
+        .and_then(JsonValue::as_object)
+        .expect("interface_digests object");
+    for iface in [
+        "fos.lease@1",
+        "fos.workspace@2",
+        "fos.probe@2",
+        "fos.probe@3",
+    ] {
+        assert!(
+            iface_digests
+                .get(iface)
+                .and_then(JsonValue::as_str)
+                .is_some_and(|h| h.len() == 64),
+            "missing sha256 digest for {iface}: {a3_stdout}"
+        );
+    }
+    let cov_cells = a3_doc
+        .get("coverage_by_version_audience")
+        .and_then(JsonValue::as_object)
+        .expect("coverage_by_version_audience object");
+    for cell in [
+        "fos.lease@1/full",
+        "fos.lease@1/narrow",
+        "fos.workspace@2/full",
+        "fos.workspace@2/narrow",
+        "fos.probe@2/full",
+        "fos.probe@2/narrow",
+        "fos.probe@3/full",
+        "fos.probe@3/narrow",
+    ] {
+        let entry = cov_cells
+            .get(cell)
+            .unwrap_or_else(|| panic!("missing coverage cell {cell}"));
+        assert_eq!(
+            entry.get("ok").and_then(JsonValue::as_bool),
+            Some(true),
+            "coverage cell {cell} failed: {entry:?}"
+        );
+        assert!(
+            entry
+                .get("exercised")
+                .and_then(JsonValue::as_i64)
+                .is_some_and(|n| n > 0),
+            "coverage cell {cell} exercised 0 paths: {entry:?}"
+        );
+    }
 
     // 5. Focused state-machine, durable restart, compaction, approval-race,
     //    replay-visibility, generated-IPC compilation, and dual-validator defect checks
@@ -1603,9 +1672,18 @@ fn pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted() {
 /// CLI end to end. Suite A covers a custom interface, a wire peer, the dropped
 /// live mutation and v3 -> v4 evolution. Suite B runs `nerve/workspace.nerve`
 /// against a live `hosted-plane`. Nothing ran it, so it broke at its first
-/// check unnoticed. Require every suite to report, not just exit 0.
+/// check unnoticed. Require every suite to report, not just exit 0, and verify
+/// that a seeded late Suite B failure (a no-op `workspace.undo` that lies `ok`
+/// while leaving `demo.txt` on disk) is caught rather than passing silently.
 #[test]
 fn fos_6s70x_workspace_self_test_runs_both_suites() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
         .arg("fos-workspace-self-test")
         .output()
@@ -1620,6 +1698,7 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
     let report = parse_json(stdout.trim()).expect("self-test prints one JSON report");
     let field = |key: &str| report.get(key).cloned().unwrap_or(JsonValue::Null);
     assert_eq!(field("status").as_str(), Some("passed"), "{stdout}");
+    assert_eq!(field("embedding").as_str(), Some("Hosted"), "{stdout}");
     // Four frames reach the wire peer: snapshot, dry-run reset, the dropped
     // live reset and v4 capture-metrics. Negative controls must send none.
     assert_eq!(
@@ -1643,6 +1722,184 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
     assert_eq!(
         field("suite_b_fork_edit_compare_discard_verified").as_bool(),
         Some(true)
+    );
+
+    // Seeded negative control (fos-6s70x): drive Suite B all the way through B7d
+    // against a controlled peer whose `workspace.undo` returns `ok: true` without
+    // removing `demo.txt`. Proves the suites after A1 are live and fail closed.
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let ctrl_dir = socket_dir("fos-6s70x-ctrl");
+    let _ctrl_guard = CleanupDir(ctrl_dir.clone());
+    let ctrl_sock = ctrl_dir.join("nerve.sock");
+    let ws_record = ctrl_dir.join("ws_dir.txt");
+    let listener = UnixListener::bind(&ctrl_sock).expect("bind seeded control socket");
+    listener
+        .set_nonblocking(true)
+        .expect("set seeded socket nonblocking");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let observed_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop_srv = Arc::clone(&stop);
+    let methods_srv = Arc::clone(&observed_methods);
+    let ws_record_srv = ws_record.clone();
+    let srv = std::thread::spawn(move || {
+        let mut leased = false;
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut line = String::new();
+                    let read_ok = {
+                        let mut reader = BufReader::new(&stream);
+                        reader.read_line(&mut line).unwrap_or(0) > 0
+                    };
+                    if !read_ok {
+                        continue;
+                    }
+                    let Ok(req) = parse_json(line.trim()) else {
+                        continue;
+                    };
+                    let req_id = req
+                        .get("request_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("unknown");
+                    let method = req.get("method").and_then(JsonValue::as_str).unwrap_or("");
+                    if let Ok(mut log) = methods_srv.lock() {
+                        log.push(method.to_string());
+                    }
+                    let reply = match method {
+                        "workspace.edit" if !leased => format!(
+                            "{{\"ok\":false,\"meta\":{{\"request_id\":\"{req_id}\"}},\"error\":{{\"code\":\"LEASE_REQUIRED\",\"message\":\"lease required\"}}}}\n"
+                        ),
+                        "workspace.lease.acquire" => {
+                            leased = true;
+                            format!(
+                                "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_seq\":2}}}}\n"
+                            )
+                        }
+                        "workspace.edit" => {
+                            if let Ok(ws_raw) = fs::read_to_string(&ws_record_srv) {
+                                let ws_path = PathBuf::from(ws_raw.trim());
+                                let rel = req
+                                    .get("args")
+                                    .and_then(|a| a.get("path"))
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("demo.txt");
+                                let content = req
+                                    .get("args")
+                                    .and_then(|a| a.get("content"))
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("");
+                                let _ = fs::write(ws_path.join(rel), content);
+                            }
+                            format!(
+                                "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_seq\":3}}}}\n"
+                            )
+                        }
+                        // Seeded defect: report ok without deleting demo.txt on disk.
+                        "workspace.undo" => format!(
+                            "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_head_seq\":4}}}}\n"
+                        ),
+                        _ => format!(
+                            "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_head_seq\":1,\"witness_seq\":1}}}}\n"
+                        ),
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let shim = ctrl_dir.join("seeded-hosted-plane.sh");
+    let shim_src = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"workspace-init\" ]; then\n\
+           exit 0\n\
+         fi\n\
+         ws=\"\"\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           if [ \"$1\" = \"--workspace\" ]; then\n\
+             shift\n\
+             ws=\"$1\"\n\
+           fi\n\
+           shift\n\
+         done\n\
+         printf '%s\\n' \"$ws\" > '{}'\n\
+         printf '{{\"event\":\"workspace.serve.ready\",\"nerve_sock\":\"{}\"}}\\n'\n\
+         trap 'exit 0' TERM INT\n\
+         exec sleep 60\n",
+        ws_record.display(),
+        ctrl_sock.display()
+    );
+    fs::write(&shim, shim_src).expect("write seeded hosted-plane shim");
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))
+        .expect("chmod seeded hosted-plane shim");
+
+    let ctrl_run = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
+        .args(["fos-workspace-self-test", "--hosted-plane"])
+        .arg(&shim)
+        .output()
+        .expect("run seeded Suite B break control");
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    let ctrl_stdout = String::from_utf8_lossy(&ctrl_run.stdout);
+    let ctrl_stderr = String::from_utf8_lossy(&ctrl_run.stderr);
+    assert_eq!(
+        ctrl_run.status.code(),
+        Some(1),
+        "seeded Suite B break must fail with exit 1: {ctrl_stdout}\n{ctrl_stderr}"
+    );
+    let ctrl_report =
+        parse_json(ctrl_stdout.trim()).expect("seeded control prints one JSON report");
+    assert_eq!(
+        ctrl_report.get("status").and_then(JsonValue::as_str),
+        Some("failed"),
+        "{ctrl_stdout}"
+    );
+    assert_eq!(
+        ctrl_report.get("code").and_then(JsonValue::as_str),
+        Some("FOS_WORKSPACE_SELF_TEST_FAILED"),
+        "{ctrl_stdout}"
+    );
+    let ctrl_msg = ctrl_report
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    assert!(
+        ctrl_msg.contains("Suite B workspace undo failed or left demo.txt"),
+        "expected Suite B undo failure diagnostic, got: {ctrl_msg}"
+    );
+    let seen = observed_methods.lock().expect("observed methods lock");
+    assert_eq!(
+        seen.as_slice(),
+        &[
+            "workspace.situation",
+            "workspace.situation",
+            "workspace.situation",
+            "workspace.atlas",
+            "plane.doctor",
+            "plane.confinement",
+            "workspace.budget.carve",
+            "workspace.edit",
+            "workspace.lease.acquire",
+            "workspace.edit",
+            "workspace.edit.status",
+            "workspace.undo",
+        ],
+        "seeded control must prove Suite B executed all steps through B7d undo"
     );
 }
 

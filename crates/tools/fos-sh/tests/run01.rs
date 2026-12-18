@@ -1073,6 +1073,19 @@ fn verify_ffsd_unix_socket_backend() {
     assert_ne!(esc.exit_code, 0);
     assert!(esc.stderr.contains("PERMISSION_DENIED"));
 
+    // Fail-closed controls for `fos watch` without ffsd and `fos mcp serve` inside eval_script.
+    let mut plain_sh = ShellState::new();
+    let no_ffsd = plain_sh
+        .eval_script("fos watch register /home/agent")
+        .expect("no-ffsd watch");
+    assert_eq!(no_ffsd.exit_code, 1);
+    assert!(no_ffsd.stderr.contains("requires live --ffsd-sock backend"));
+    let buffered_mcp = plain_sh
+        .eval_script("fos mcp serve --profile /tmp/nope")
+        .expect("buffered mcp");
+    assert_eq!(buffered_mcp.exit_code, 2);
+    assert!(buffered_mcp.stderr.contains("requires raw stdio transport"));
+
     // Activation cancellation isolates agent-a without disrupting agent-b
     let mut sh_b = ShellState::with_ffsd_root(sock1.clone(), "agent-b".into(), Some(1))
         .expect("connect agent-b");

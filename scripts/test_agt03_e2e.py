@@ -50,6 +50,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 LEASE_NERVE = ROOT / "nerve" / "lease.nerve"
+WORKSPACE_NERVE = ROOT / "nerve" / "workspace.nerve"
 
 FROZEN_CASES: tuple[str, ...] = (
     "fos-ncc-capabilities-and-noun-catalog",
@@ -83,7 +84,325 @@ FROZEN_CASES: tuple[str, ...] = (
     "fos-g4bbx-real-child-exits-signal9-forged-stdout-and-descendants",
     "fos-g4bbx-wrong-class-receipt-and-unbacked-native-cli-controls",
     "fos-g4bbx-dual-validator-seeded-fault-controls-and-redaction",
+    "fos-qrl56-independent-due-path-walk-and-coverage-accounting",
+    "fos-qrl56-dynamic-interface-version-and-method-mutation",
+    "fos-qrl56-seeded-coverage-defects-and-denominator-controls",
 )
+
+# Independently reviewed due-path inventories (fos-qrl56): never derived from CLI discovery.
+# Tuple format: (cli_path, interface, method, effect, visible_full, held_full, visible_narrow, held_narrow)
+INDEPENDENT_LEASE_DUE: tuple[tuple[str, str, str, str, bool, bool, bool, bool], ...] = (
+    ("fos capabilities", "fos.discovery@1", "capabilities", "R0", True, True, True, True),
+    ("fos robot-docs guide", "fos.discovery@1", "robot_docs_guide", "R0", True, True, True, True),
+    ("fos situation", "fos.situation@1", "show", "R0", True, True, True, True),
+    ("fos memory proof show", "fos.memory@1", "proof_show", "R0", True, True, True, True),
+    ("fos lease acquire", "fos.lease@1", "acquire", "R1", True, True, True, True),
+    ("fos lease list", "fos.lease@1", "list", "R0", True, True, True, True),
+    ("fos lease show", "fos.lease@1", "show", "R0", True, True, True, True),
+    ("fos lease revoke", "fos.lease@1", "revoke", "R2", True, True, True, False),
+    ("fos lease status", "fos.lease@1", "status", "R0", True, True, True, True),
+)
+
+INDEPENDENT_WORKSPACE_METHODS: tuple[tuple[str, str], ...] = (
+    ("situation", "R0"),
+    ("atlas", "R0"),
+    ("carve_budget", "R1"),
+    ("edit", "R1"),
+    ("edit_status", "R0"),
+    ("undo", "R2"),
+    ("swarm_run", "R1"),
+    ("swarm_status", "R0"),
+    ("fork", "R1"),
+    ("fork_edit", "R1"),
+    ("compare", "R0"),
+    ("promote", "R2"),
+    ("discard", "R2"),
+    ("oci_import", "R1"),
+    ("oci_list", "R0"),
+    ("oci_materialize", "R1"),
+    ("service_start", "R1"),
+    ("service_restart", "R2"),
+    ("service_fault", "R2"),
+    ("approval_challenge", "R1"),
+    ("approval_vote", "R2"),
+    ("secret_sign", "R1"),
+    ("secret_rotate", "R2"),
+    ("secret_revoke", "R2"),
+    ("doctor", "R0"),
+    ("confinement", "R0"),
+    ("config_commit", "R2"),
+    ("config_rollback", "R2"),
+    ("config_views", "R0"),
+    ("audit_use_cert", "R0"),
+    ("audit_non_use_cert", "R0"),
+    ("crash_list", "R0"),
+    ("crash_seal_core", "R1"),
+    ("graph_query", "R0"),
+    ("identity_bind_agent", "R1"),
+    ("anchor_as_of", "R0"),
+    ("anchor_export_verify", "R0"),
+    ("exposure_reconcile", "R1"),
+    ("capsule_assemble", "R0"),
+)
+
+INDEPENDENT_WORKSPACE_DUE: tuple[tuple[str, str, str, str, bool, bool, bool, bool], ...] = (
+    ("fos capabilities", "fos.discovery@1", "capabilities", "R0", True, True, True, True),
+    ("fos robot-docs guide", "fos.discovery@1", "robot_docs_guide", "R0", True, True, True, True),
+    *(
+        (
+            f"fos workspace {name.replace('_', '-')}",
+            "fos.workspace@2",
+            name,
+            eff,
+            True,
+            True,
+            eff != "R2",
+            eff != "R2",
+        )
+        for name, eff in INDEPENDENT_WORKSPACE_METHODS
+    ),
+)
+
+
+def evaluate_due_path_coverage(
+    due_spec: tuple[tuple[str, str, str, str, bool, bool, bool, bool], ...],
+    observed_methods: list[dict[str, Any]],
+    observed_steps: list[dict[str, Any]],
+    *,
+    audience: str,
+    noun_catalog_count: int,
+    expected_noun_catalog_count: int = 47,
+    deferred_count: int = 0,
+    unsupported_count: int = 0,
+) -> dict[str, Any]:
+    """Independent fos-qrl56 coverage & defect evaluator shared by live runs and seeded controls."""
+    if not due_spec:
+        return {
+            "audience": audience,
+            "due": 0,
+            "visible": 0,
+            "held": 0,
+            "unreachable": 0,
+            "exercised": 0,
+            "unsupported": unsupported_count,
+            "deferred": deferred_count,
+            "noun_catalog_count": noun_catalog_count,
+            "ok": False,
+            "first_divergence": "empty_denominator",
+        }
+    is_narrow = audience == "narrow"
+    due_by_cli = {
+        cli: {
+            "interface": iface,
+            "method": method,
+            "effect": eff,
+            "expected_visible": vis_n if is_narrow else vis_f,
+            "expected_held": held_n if is_narrow else held_f,
+        }
+        for cli, iface, method, eff, vis_f, held_f, vis_n, held_n in due_spec
+    }
+    first_div: str | None = None
+    if noun_catalog_count != expected_noun_catalog_count:
+        first_div = f"noun_catalog_count_drift:{noun_catalog_count}!={expected_noun_catalog_count}"
+
+    seen_obs: dict[str, dict[str, Any]] = {}
+    for entry in observed_methods:
+        cli = entry.get("cli")
+        if not isinstance(cli, str) or not cli:
+            first_div = first_div or "unbound_method:<missing-cli>"
+            continue
+        if (
+            not isinstance(entry.get("interface"), str)
+            or not entry.get("interface")
+            or not isinstance(entry.get("method"), str)
+            or not entry.get("method")
+            or not isinstance(entry.get("effect"), str)
+            or not entry.get("effect")
+            or not isinstance(entry.get("flags"), list)
+        ):
+            first_div = first_div or f"unbound_method:{cli}"
+            continue
+        if cli in seen_obs:
+            first_div = first_div or f"duplicate_command_path:{cli}"
+            continue
+        seen_obs[cli] = entry
+        if cli not in due_by_cli:
+            first_div = first_div or f"invented_fixed_descriptor:{cli}"
+
+    for cli, spec in due_by_cli.items():
+        obs = seen_obs.get(cli)
+        if spec["expected_visible"]:
+            if obs is None:
+                first_div = first_div or f"missing_due_path:{cli}"
+            else:
+                if (
+                    obs.get("interface") != spec["interface"]
+                    or obs.get("method") != spec["method"]
+                    or obs.get("effect") != spec["effect"]
+                ):
+                    first_div = first_div or f"binding_mismatch:{cli}"
+                elif bool(obs.get("held")) != spec["expected_held"]:
+                    first_div = first_div or f"held_mismatch:{cli}"
+        else:
+            if obs is not None:
+                first_div = first_div or f"hidden_path_disclosed:{cli}"
+
+    if not observed_steps:
+        first_div = first_div or "zero_paths_exercised"
+
+    exercised = 0
+    for step in observed_steps:
+        path = str(step.get("path", "<unknown>"))
+        if step.get("requires_receiver") and not step.get("receiver_observed"):
+            first_div = first_div or f"missing_expected_receiver:{path}"
+            continue
+        if step.get("observed_method") != step.get("expected_method"):
+            tag = "alias_misrouted" if step.get("is_alias") else "method_mismatch"
+            first_div = first_div or f"{tag}:{path}"
+            continue
+        if step.get("observed_effects") != step.get("expected_effects"):
+            first_div = first_div or f"effect_count_mismatch:{path}"
+            continue
+        if step.get("ok") is not True:
+            first_div = first_div or f"step_failed:{path}"
+            continue
+        exercised += 1
+    if exercised == 0:
+        first_div = first_div or "zero_paths_exercised"
+
+    visible_count = len(seen_obs)
+    held_count = sum(1 for m in seen_obs.values() if m.get("held") is True)
+    unreachable_count = sum(1 for spec in due_by_cli.values() if not spec["expected_visible"])
+    return {
+        "audience": audience,
+        "due": len(due_spec),
+        "visible": visible_count,
+        "held": held_count,
+        "unreachable": unreachable_count,
+        "exercised": exercised,
+        "unsupported": unsupported_count,
+        "deferred": deferred_count,
+        "noun_catalog_count": noun_catalog_count,
+        "ok": first_div is None,
+        "first_divergence": first_div,
+    }
+
+
+def run_qrl56_seeded_defect_matrix() -> tuple[bool, list[dict[str, Any]]]:
+    """Run all constant-noun-count seeded coverage defects + denominator/receiver controls."""
+    base_methods = [
+        {
+            "cli": cli,
+            "interface": iface,
+            "method": method,
+            "effect": eff,
+            "held": held_f,
+            "flags": ["--format"],
+        }
+        for cli, iface, method, eff, _vis_f, held_f, _vis_n, _held_n in INDEPENDENT_LEASE_DUE
+    ]
+    base_steps = [
+        {
+            "path": "fos robot-docs",
+            "is_alias": True,
+            "expected_method": "robot_docs_guide",
+            "observed_method": "robot_docs_guide",
+            "expected_effects": 0,
+            "observed_effects": 0,
+            "requires_receiver": False,
+            "receiver_observed": False,
+            "ok": True,
+        },
+        {
+            "path": "fos lease show",
+            "is_alias": False,
+            "expected_method": "show",
+            "observed_method": "show",
+            "expected_effects": 0,
+            "observed_effects": 0,
+            "requires_receiver": True,
+            "receiver_observed": True,
+            "ok": True,
+        },
+    ]
+
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, res: dict[str, Any], expect_ok: bool, expect_div: str | None) -> None:
+        passed = (res["ok"] is expect_ok) and (res["first_divergence"] == expect_div)
+        checks.append({
+            "case": name,
+            "status": "passed" if passed else "failed",
+            "expected": {"ok": expect_ok, "first_divergence": expect_div},
+            "observed": {"ok": res["ok"], "first_divergence": res["first_divergence"]},
+            "noun_catalog_count": res["noun_catalog_count"],
+        })
+
+    # Positive control
+    check(
+        "valid_full_coverage",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, base_methods, base_steps, audience="full", noun_catalog_count=47, deferred_count=42),
+        True,
+        None,
+    )
+    # 1. Hold noun_catalog_count==47 constant while omitting nested leaf `fos memory proof show`
+    omitted = [m for m in base_methods if m["cli"] != "fos memory proof show"]
+    check(
+        "seeded_omit_nested_leaf",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, omitted, base_steps, audience="full", noun_catalog_count=47, deferred_count=42),
+        False,
+        "missing_due_path:fos memory proof show",
+    )
+    # 2. Hold noun_catalog_count==47 constant while routing alias `fos robot-docs` to sibling `capabilities`
+    misrouted = [dict(base_steps[0], observed_method="capabilities"), base_steps[1]]
+    check(
+        "seeded_alias_misrouted_to_sibling",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, base_methods, misrouted, audience="full", noun_catalog_count=47, deferred_count=42),
+        False,
+        "alias_misrouted:fos robot-docs",
+    )
+    # 3. Hold noun_catalog_count==47 constant while adding a new method without a valid binding
+    unbound = [*base_methods, {"cli": "fos lease ghost", "interface": "", "method": "", "effect": "", "held": True, "flags": None}]
+    check(
+        "seeded_unbound_new_method",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, unbound, base_steps, audience="full", noun_catalog_count=47, deferred_count=42),
+        False,
+        "unbound_method:fos lease ghost",
+    )
+    # 4. Hold noun_catalog_count==47 constant while inventing a fixed descriptor outside due interfaces
+    invented = [
+        *base_methods,
+        {"cli": "fos phantom probe", "interface": "fos.phantom@1", "method": "probe", "effect": "R0", "held": True, "flags": []},
+    ]
+    check(
+        "seeded_invented_fixed_descriptor",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, invented, base_steps, audience="full", noun_catalog_count=47, deferred_count=42),
+        False,
+        "invented_fixed_descriptor:fos phantom probe",
+    )
+    # 5. Empty denominator must never pass
+    check(
+        "seeded_empty_denominator",
+        evaluate_due_path_coverage((), [], [], audience="full", noun_catalog_count=47, deferred_count=0),
+        False,
+        "empty_denominator",
+    )
+    # 6. Canned response without expected receiver observation must never pass
+    canned = [base_steps[0], dict(base_steps[1], receiver_observed=False)]
+    check(
+        "seeded_canned_without_receiver",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, base_methods, canned, audience="full", noun_catalog_count=47, deferred_count=42),
+        False,
+        "missing_expected_receiver:fos lease show",
+    )
+    # 7. Zero walked paths must never pass even with valid discovery & noun_catalog_count==47
+    check(
+        "seeded_zero_paths_exercised",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, base_methods, [], audience="full", noun_catalog_count=47, deferred_count=42),
+        False,
+        "zero_paths_exercised",
+    )
+    return all(c["status"] == "passed" for c in checks), checks
 
 
 def run_bin(
@@ -115,15 +434,35 @@ def run_bin(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="AGT.03 G1 fos CLI integrated E2E harness")
-    parser.add_argument("--bin", required=True, help="Path to compiled nervec binary")
+    parser.add_argument("--bin", default=None, help="Path to compiled nervec binary")
     parser.add_argument("--tree", default=os.getenv("FOS_SOURCE_TREE", "unbound"), help="Exported tree id")
+    parser.add_argument("--unit", action="store_true", help="Run standalone fos-qrl56 coverage/seeded-defect unit controls")
     args = parser.parse_args()
+    if args.unit:
+        ok_u, checks_u = run_qrl56_seeded_defect_matrix()
+        print(json.dumps({
+            "evidence_class": "Simulated",
+            "mode": "unit",
+            "status": "passed" if ok_u else "failed",
+            "passed": sum(1 for c in checks_u if c["status"] == "passed"),
+            "failed": sum(1 for c in checks_u if c["status"] != "passed"),
+            "checks": checks_u,
+        }, indent=2, sort_keys=True))
+        return 0 if ok_u else 1
+    if not args.bin:
+        print(json.dumps({"status": "did-not-run", "reason": "missing --bin path"}))
+        return 2
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
         return 2
     runner_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     binary_sha256 = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+    interface_digests: dict[str, str] = {
+        "fos.lease@1": hashlib.sha256(LEASE_NERVE.read_bytes()).hexdigest(),
+        "fos.workspace@2": hashlib.sha256(WORKSPACE_NERVE.read_bytes()).hexdigest(),
+    }
+    coverage_by_version_audience: dict[str, dict[str, Any]] = {}
 
     run_id = f"agt03-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_AGT03_{uuid.uuid4().hex[:10]}"
@@ -1261,6 +1600,652 @@ def main() -> int:
         observed_info={"failures": len(f31), "leaked_secrets": int(leaked31)},
     )
 
+    # 32. `fos-qrl56`: Independent due-path walk, shorthand + documented error-suggestion checks,
+    #     full vs narrow audiences across `fos.lease@1` and `fos.workspace@2`, reviewed TOON/JSON/Human
+    #     goldens with non-TTY stdin, and per-(version, audience) coverage counts!
+    t32 = time.monotonic()
+    f32: list[Any] = []
+    leaked32 = False
+    walk_log: list[dict[str, Any]] = []
+    try:
+        # 32a. `fos.lease@1` full & narrow audiences against INDEPENDENT_LEASE_DUE (never derived from CLI)
+        for aud, extra_flags in (("full", []), ("narrow", ["--narrow-clearance"])):
+            rc_c, out_c, err_c, _, lk_c = run_bin(
+                bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "capabilities", "--format", "json"],
+                stdin_bytes=b"", canary=canary,
+            )
+            leaked32 |= lk_c
+            if rc_c != 0 or err_c:
+                f32.append((f"lease-{aud}-caps", rc_c))
+                continue
+            caps_c = json.loads(out_c)["data"]
+            rc_g, out_g, err_g, _, lk_g = run_bin(
+                bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "robot-docs", "guide", "--format", "json"],
+                stdin_bytes=b"", canary=canary,
+            )
+            leaked32 |= lk_g
+            guide_c = json.loads(out_g)["data"] if rc_g == 0 else {}
+            if rc_g != 0 or err_g or guide_c.get("reads_tty_in_robot_mode") is not False:
+                f32.append((f"lease-{aud}-guide", rc_g))
+
+            # Walk every local due leaf, shorthand, and documented error suggestion for this audience
+            aud_steps: list[dict[str, Any]] = []
+            for label, argv, exp_method, is_alias, exp_rc in (
+                ("fos capabilities", ["capabilities"], "capabilities", False, 0),
+                ("fos capabilitie", ["capabilitie"], "capabilities", True, 0),
+                ("fos robot-docs guide", ["robot-docs", "guide"], "robot_docs_guide", False, 0),
+                ("fos robot-docs", ["robot-docs"], "robot_docs_guide", True, 0),
+                ("fos robot-doc", ["robot-doc"], "robot_docs_guide", True, 0),
+                ("fos situation", ["situation"], "show", False, 0),
+                ("fos memory proof show", ["memory", "proof", "show"], "proof_show", False, 0),
+            ):
+                r_s, o_s, e_s, _, l_s = run_bin(
+                    bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, *argv, "--format", "json"],
+                    stdin_bytes=b"", canary=canary,
+                )
+                leaked32 |= l_s
+                p_s = json.loads(o_s) if o_s.strip() else {}
+                schema = p_s.get("meta", {}).get("schema", "")
+                obs_method = {
+                    "fos.capabilities.v1": "capabilities",
+                    "fos.robot_docs.guide.v1": "robot_docs_guide",
+                    "fos.situation.show.v1": "show",
+                    "fos.memory.proof.show.v1": "proof_show",
+                }.get(schema, schema)
+                step_rec = {
+                    "version": "fos.lease@1",
+                    "caller_class": aud,
+                    "target": label,
+                    "embedding": p_s.get("meta", {}).get("embedding", "unknown"),
+                    "path": label,
+                    "is_alias": is_alias,
+                    "expected_method": exp_method,
+                    "observed_method": obs_method,
+                    "expected_effects": 0,
+                    "observed_effects": 0,
+                    "requires_receiver": False,
+                    "receiver_observed": False,
+                    "ok": r_s == exp_rc and not e_s and p_s.get("ok") is True,
+                }
+                aud_steps.append(step_rec)
+                walk_log.append(step_rec)
+
+            # Independent Unix receiver walking all 5 `fos.lease@1` transport paths:
+            # list, show, acquire, status, and revoke --dry-run (narrow -> exit 5 denied, 0 receiver calls!)
+            q_sock = str(sockets / f"qrl56_lease_{aud}.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as q_srv, ThreadPoolExecutor(max_workers=1) as q_pool:
+                q_srv.bind(q_sock)
+                q_srv.listen(4)
+                q_srv.settimeout(5)
+                q_seen: list[dict[str, Any]] = []
+
+                def q_serve_once(expected_m: str) -> dict[str, Any]:
+                    conn, _ = q_srv.accept()
+                    with conn:
+                        conn.settimeout(5)
+                        with conn.makefile("rb") as reader:
+                            req_obj = json.loads(reader.readline(1 << 20))
+                        q_seen.append(req_obj)
+                        canonical = json.dumps(req_obj, sort_keys=True, separators=(",", ":"))
+                        rdig = hashlib.sha256(("fos.lease@1\n" + canonical).encode()).hexdigest()
+                        narrow_holder = {"state": "Withheld", "how": "requires lease(audit) clearance"}
+                        narrow_foreign = {"state": "Withheld", "how": "requires lease(foreign_text) clearance or ownership"}
+                        ft_path = {"state": "Known", "value": {"label": "foreign-text", "origin": principal, "untrusted": "src/q"}}
+                        ft_reason = {"state": "Known", "value": {"label": "foreign-text", "origin": principal, "untrusted": "qwalk"}}
+                        if expected_m == "list":
+                            data: dict[str, Any] = {"items": [dict(row, holder=narrow_holder if aud == "narrow" else row["holder"])]}
+                        elif expected_m == "show":
+                            data = dict(row, holder=narrow_holder if aud == "narrow" else row["holder"])
+                        elif expected_m == "acquire":
+                            data = {**row, "path": ft_path, "reason": ft_reason}
+                        elif expected_m == "status":
+                            if aud == "narrow":
+                                data = {**row, "holder": narrow_holder, "path": narrow_foreign, "reason": narrow_foreign}
+                            else:
+                                data = {**row, "path": ft_path, "reason": ft_reason}
+                        else:
+                            data = {"lease": "lease-0007", "previous": str(wide_fence), "advanced": str(wide_fence + 2), "handoff": "SyncPending", "dry_run": True}
+                        ddig = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                        meta_obj: dict[str, Any] = {
+                            "schema": f"fos.lease.{expected_m}.v1",
+                            "request_id": f"qrl56-{aud}-{expected_m}",
+                            "anchor": "hosted-live-cut-1",
+                            "embedding": "Hosted",
+                            "surface": req_obj["surface"],
+                            "principal": req_obj["principal"],
+                            "data_hash": ddig,
+                            "request_digest": rdig,
+                            "replayed": expected_m == "status",
+                        }
+                        if expected_m in ("acquire", "status"):
+                            meta_obj["live_binding"] = True
+                        env = {
+                            "ok": True,
+                            "exit_code": 0,
+                            "tool_version": "nervec-hosted-sample/0.1.0",
+                            "data": data,
+                            "warnings": [],
+                            "commands": [],
+                            "meta": meta_obj,
+                        }
+                        conn.sendall((json.dumps(env) + "\n").encode())
+                        return req_obj
+
+                k_q = f"qrl56-k-{aud}-{secrets.token_hex(4)}"
+                exp_list_args = {"withhold_holder": True} if aud == "narrow" else {}
+                exp_show_args = {"id": "lease-0007", "withhold_holder": True} if aud == "narrow" else {"id": "lease-0007"}
+                exp_acq_args = {"dir": "workspace", "rel_path": "src/q", "reason": "qwalk", "ttl": "30m", "idempotency_key": k_q, "dry_run": False}
+                exp_st_args = (
+                    {"operation": "acquire", "idempotency_key": k_q, "withhold_holder": True, "clearance": False}
+                    if aud == "narrow"
+                    else {"operation": "acquire", "idempotency_key": k_q}
+                )
+                for path_lbl, cli_argv, exp_m, exp_args, exp_eff in (
+                    ("fos lease list", ["lease", "list", "--socket", q_sock], "list", exp_list_args, 0),
+                    ("fos lease show", ["lease", "show", "lease-0007", "--socket", q_sock], "show", exp_show_args, 0),
+                    ("fos lease acquire", ["lease", "acquire", "src/q", "--reason", "qwalk", "--idempotency-key", k_q, "--socket", q_sock], "acquire", exp_acq_args, 1),
+                    ("fos lease status", ["lease", "status", "--idempotency-key", k_q, "--socket", q_sock], "status", exp_st_args, 0),
+                ):
+                    fut = q_pool.submit(q_serve_once, exp_m)
+                    r_w, o_w, e_w, _, l_w = run_bin(
+                        bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, *cli_argv, "--format", "json"],
+                        stdin_bytes=b"", canary=canary,
+                    )
+                    leaked32 |= l_w
+                    obs_req = fut.result(timeout=10)
+                    p_w = json.loads(o_w) if o_w.strip() else {}
+                    step_rec = {
+                        "version": "fos.lease@1",
+                        "caller_class": aud,
+                        "target": path_lbl,
+                        "embedding": p_w.get("meta", {}).get("embedding", "unknown"),
+                        "path": path_lbl,
+                        "is_alias": False,
+                        "expected_method": exp_m,
+                        "observed_method": obs_req.get("method"),
+                        "expected_effects": exp_eff,
+                        "observed_effects": 1 if obs_req.get("method") == "acquire" and not obs_req.get("args", {}).get("dry_run") else 0,
+                        "requires_receiver": True,
+                        "receiver_observed": True,
+                        "ok": (
+                            r_w == 0
+                            and not e_w
+                            and p_w.get("ok") is True
+                            and p_w.get("meta", {}).get("embedding") == "Hosted"
+                            and obs_req.get("args") == exp_args
+                        ),
+                    }
+                    aud_steps.append(step_rec)
+                    walk_log.append(step_rec)
+
+                # `fos lease revoke --dry-run`: full dispatches to receiver (0 effects); narrow denies locally (exit 5, 0 receiver calls)
+                rev_argv = ["lease", "revoke", "lease-0007", "--expected-token", str(wide_fence), "--reason", "qrev", "--dry-run", "--socket", q_sock]
+                exp_rev_args = {"lease": "lease-0007", "expected_token": str(wide_fence), "reason": "qrev", "dry_run": True}
+                if aud == "full":
+                    fut = q_pool.submit(q_serve_once, "revoke")
+                    r_rv, o_rv, e_rv, _, l_rv = run_bin(
+                        bin_path, ["fos", "--nerve", str(LEASE_NERVE), *rev_argv, "--format", "json"],
+                        stdin_bytes=b"", canary=canary,
+                    )
+                    leaked32 |= l_rv
+                    obs_req = fut.result(timeout=10)
+                    p_rv = json.loads(o_rv) if o_rv.strip() else {}
+                    step_rec = {
+                        "version": "fos.lease@1",
+                        "caller_class": aud,
+                        "target": "fos lease revoke",
+                        "embedding": p_rv.get("meta", {}).get("embedding", "unknown"),
+                        "path": "fos lease revoke",
+                        "is_alias": False,
+                        "expected_method": "revoke",
+                        "observed_method": obs_req.get("method"),
+                        "expected_effects": 0,
+                        "observed_effects": 0 if obs_req.get("args", {}).get("dry_run") is True else 1,
+                        "requires_receiver": True,
+                        "receiver_observed": True,
+                        "ok": r_rv == 0 and not e_rv and p_rv.get("ok") is True and obs_req.get("args") == exp_rev_args,
+                    }
+                else:
+                    before_n = len(q_seen)
+                    r_rv, o_rv, e_rv, _, l_rv = run_bin(
+                        bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, *rev_argv, "--format", "json"],
+                        stdin_bytes=b"", canary=canary,
+                    )
+                    leaked32 |= l_rv
+                    p_rv = json.loads(o_rv) if o_rv.strip() else {}
+                    step_rec = {
+                        "version": "fos.lease@1",
+                        "caller_class": aud,
+                        "target": "fos lease revoke",
+                        "embedding": p_rv.get("meta", {}).get("embedding", "unknown"),
+                        "path": "fos lease revoke",
+                        "is_alias": False,
+                        "expected_method": "denied_before_dispatch",
+                        "observed_method": "denied_before_dispatch" if len(q_seen) == before_n else "dispatched",
+                        "expected_effects": 0,
+                        "observed_effects": len(q_seen) - before_n,
+                        "requires_receiver": False,
+                        "receiver_observed": False,
+                        "ok": r_rv == 5 and not e_rv and p_rv.get("ok") is False and p_rv.get("error", {}).get("wrote") == "none",
+                    }
+                aud_steps.append(step_rec)
+                walk_log.append(step_rec)
+
+            # Verify documented error suggestions (`error.fix`) actually resolve without unintended mutation
+            for err_probe in (
+                ["nonexistent-cmd"],
+                ["lease", "status", "--idempotency-key", "k-doc-fix", "--stale-authority"],
+                ["lease", "acquire", "src/lost", "--reason", "docfix", "--idempotency-key", "k-doc-lost", "--simulate-lost-reply"],
+            ):
+                r_ep, o_ep, _, _, l_ep = run_bin(
+                    bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, *err_probe, "--format", "json"],
+                    stdin_bytes=b"", canary=canary,
+                )
+                leaked32 |= l_ep
+                fix_txt = json.loads(o_ep).get("error", {}).get("fix", "")
+                if "fos capabilities" in fix_txt:
+                    r_fx, o_fx, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "capabilities", "--format", "json"], stdin_bytes=b"")
+                    if r_fx != 0 or json.loads(o_fx).get("ok") is not True:
+                        f32.append((f"fix-failed-{aud}", fix_txt))
+                elif "fos robot-docs guide" in fix_txt:
+                    r_fx, o_fx, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "robot-docs", "guide", "--format", "json"], stdin_bytes=b"")
+                    if r_fx != 0 or json.loads(o_fx).get("ok") is not True:
+                        f32.append((f"fix-failed-{aud}", fix_txt))
+                elif fix_txt.startswith("fos lease status ") and "acquire" not in fix_txt:
+                    # Must reference the real due `fos lease status` path and never advise resend
+                    if not any(d[0] == "fos lease status" for d in INDEPENDENT_LEASE_DUE):
+                        f32.append((f"fix-not-due-{aud}", fix_txt))
+                else:
+                    f32.append((f"unexpected-fix-{aud}", r_ep, fix_txt))
+
+            cov = evaluate_due_path_coverage(
+                INDEPENDENT_LEASE_DUE,
+                caps_c["methods"],
+                aud_steps,
+                audience=aud,
+                noun_catalog_count=int(caps_c["noun_catalog_count"]),
+                deferred_count=42,
+                unsupported_count=0,
+            )
+            coverage_by_version_audience[f"fos.lease@1/{aud}"] = cov
+            if not cov["ok"]:
+                f32.append((f"lease-cov-{aud}", cov["first_divergence"]))
+
+        # 32b. `fos.workspace@2` full & narrow audiences against INDEPENDENT_WORKSPACE_DUE (41 paths)
+        for aud, extra_flags in (("full", []), ("narrow", ["--narrow-clearance"])):
+            rc_w, out_w, err_w, _, lk_w = run_bin(
+                bin_path, ["fos", "--nerve", str(WORKSPACE_NERVE), *extra_flags, "capabilities", "--format", "json"],
+                stdin_bytes=b"", canary=canary,
+            )
+            leaked32 |= lk_w
+            if rc_w != 0 or err_w:
+                f32.append((f"workspace-{aud}-caps", rc_w))
+                continue
+            caps_w = json.loads(out_w)["data"]
+            ws_steps: list[dict[str, Any]] = []
+            ws_sock = str(sockets / f"qrl56_ws_{aud}.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as w_srv, ThreadPoolExecutor(max_workers=1) as w_pool:
+                w_srv.bind(ws_sock)
+                w_srv.listen(4)
+                w_srv.settimeout(5)
+                w_seen: list[dict[str, Any]] = []
+
+                def w_serve_once() -> dict[str, Any]:
+                    conn, _ = w_srv.accept()
+                    with conn:
+                        conn.settimeout(5)
+                        with conn.makefile("rb") as reader:
+                            req_obj = json.loads(reader.readline(1 << 20))
+                        w_seen.append(req_obj)
+                        reply = {
+                            "ok": True,
+                            "meta": {"request_id": req_obj["request_id"]},
+                            "data": {"witness_seq": 1, "witness_head_seq": 1},
+                        }
+                        conn.sendall((json.dumps(reply) + "\n").encode())
+                        return req_obj
+
+                for path_lbl, argv, exp_m, exp_wargs, exp_eff in (
+                    ("fos workspace situation", ["workspace", "situation", "--plane-socket", ws_sock], "workspace.situation", {}, 0),
+                    ("fos workspace edit", ["workspace", "edit", "--path", "a.rs", "--content", "ok", "--cost", "2", "--idempotency-key", "k-ws-1", "--plane-socket", ws_sock], "workspace.edit", {"path": "a.rs", "content": "ok", "cost": 2, "idempotency_key": "k-ws-1"}, 1),
+                    ("fos workspace edit-status", ["workspace", "edit-status", "--idempotency-key", "k-ws-1", "--plane-socket", ws_sock], "workspace.edit.status", {"idempotency_key": "k-ws-1"}, 0),
+                ):
+                    fut = w_pool.submit(w_serve_once)
+                    r_d, o_d, e_d, _, l_d = run_bin(
+                        bin_path, ["fos", "--nerve", str(WORKSPACE_NERVE), *extra_flags, *argv, "--format", "json"],
+                        stdin_bytes=b"", canary=canary,
+                    )
+                    leaked32 |= l_d
+                    obs_req = fut.result(timeout=10)
+                    p_d = json.loads(o_d) if o_d.strip() else {}
+                    obs_m = obs_req.get("method")
+                    obs_eff = 1 if obs_m == "workspace.edit" and not obs_req.get("args", {}).get("dry_run") else 0
+                    step_rec = {
+                        "version": "fos.workspace@2",
+                        "caller_class": aud,
+                        "target": path_lbl,
+                        "embedding": p_d.get("meta", {}).get("embedding", "unknown"),
+                        "path": path_lbl,
+                        "is_alias": False,
+                        "expected_method": exp_m,
+                        "observed_method": obs_m,
+                        "expected_effects": exp_eff,
+                        "observed_effects": obs_eff,
+                        "requires_receiver": True,
+                        "receiver_observed": True,
+                        "ok": (
+                            r_d == 0
+                            and not e_d
+                            and p_d.get("ok") is True
+                            and p_d.get("meta", {}).get("embedding") == "Hosted"
+                            and obs_req.get("args") == exp_wargs
+                        ),
+                    }
+                    ws_steps.append(step_rec)
+                    walk_log.append(step_rec)
+
+                # Under narrow clearance, R2 `workspace undo` must be invisible (exit 2, 0 receiver calls) AND zero typo disclosure on `workspace und`!
+                if aud == "narrow":
+                    before_w = len(w_seen)
+                    r_u, o_u, _, _, _ = run_bin(
+                        bin_path, ["fos", "--nerve", str(WORKSPACE_NERVE), "--narrow-clearance", "workspace", "undo", "--plane-socket", ws_sock, "--format", "json"],
+                        stdin_bytes=b"", canary=canary,
+                    )
+                    r_ut, o_ut, _, _, _ = run_bin(
+                        bin_path, ["fos", "--nerve", str(WORKSPACE_NERVE), "--narrow-clearance", "workspace", "und", "--format", "json"],
+                        stdin_bytes=b"", canary=canary,
+                    )
+                    if r_u != 2 or len(w_seen) != before_w or r_ut != 2 or "workspace undo" in o_ut:
+                        f32.append(("workspace-narrow-r2-leak", r_u, r_ut, len(w_seen) - before_w))
+
+            cov_w = evaluate_due_path_coverage(
+                INDEPENDENT_WORKSPACE_DUE,
+                caps_w["methods"],
+                ws_steps,
+                audience=aud,
+                noun_catalog_count=int(caps_w["noun_catalog_count"]),
+                deferred_count=44,
+                unsupported_count=0,
+            )
+            coverage_by_version_audience[f"fos.workspace@2/{aud}"] = cov_w
+            if not cov_w["ok"]:
+                f32.append((f"workspace-cov-{aud}", cov_w["first_divergence"]))
+
+        # 32c. Reviewed TOON + JSON + Human golden check on exact same value (wide integer preserved, zero ANSI in robot modes)
+        rc_gt, out_gt, _, _, _ = run_bin(bin_path, [*sample_list, "--format", "toon"], stdin_bytes=b"")
+        rc_gj, out_gj, _, _, _ = run_bin(bin_path, [*sample_list, "--format", "json"], stdin_bytes=b"")
+        rc_gh, out_gh, _, _, _ = run_bin(bin_path, [*sample_list, "--format", "human"], stdin_bytes=b"")
+        pj_g = json.loads(out_gj)
+        golden_rows = [(r["id"], r["token"]) for r in pj_g["data"]["leases"]]
+        if (
+            rc_gt != 0 or rc_gj != 0 or rc_gh != 0
+            or golden_rows != [("ls_7f3a", "41"), ("ls_7f41", "12"), ("ls_7f55", "9007199254740993")]
+            or 'ls_7f55,obj_31,Known,agent/AmberRidge,"9007199254740993","2027-03-02T11:00:00Z"' not in out_gt
+            or "ls_7f55" not in out_gh or "9007199254740993" not in out_gh
+            or "\x1b" in out_gt or "\x1b" in out_gj
+        ):
+            f32.append(("golden-three-renderers", rc_gt, rc_gj, rc_gh, golden_rows))
+    except Exception as exc:
+        f32.append(str(exc))
+    record(
+        "fos-qrl56-independent-due-path-walk-and-coverage-accounting",
+        not f32 and not leaked32,
+        str(f32),
+        int((time.monotonic() - t32) * 1000),
+        leaked32,
+        "scripts/test_agt03_e2e.py --bin <nervec>",
+        surface="cli+receiver",
+        expected_info={"version_audience_cells": 4, "all_due_paths_accounted": True},
+        observed_info={"cells": sorted(coverage_by_version_audience.keys()), "steps_walked": len(walk_log), "failures": len(f32)},
+    )
+
+    # 33. `fos-qrl56`: Exercise a DIFFERENT interface version (`fos.probe@2` -> `fos.probe@3`) and mutate
+    #     a method WITHOUT changing the CLI source; observe wire frames at an independent Unix receiver!
+    t33 = time.monotonic()
+    f33: list[Any] = []
+    leaked33 = False
+    try:
+        probe_v2_src = """interface fos.probe@2;
+
+record ProbeReply {
+  ok: bool,
+}
+
+service Probe {
+  /// Check a target under version 2.
+  method ping(target: Text, depth: u64 = 1) -> ProbeReply {
+    effect R0;
+    tier core;
+  }
+
+  /// Apply a reversible label.
+  method tag(target: Text, label: Text) -> ProbeReply {
+    effect R1;
+    idempotency key;
+    dry_run;
+    tier core;
+  }
+
+  /// Purge state (hidden under narrow clearance).
+  method purge(target: Text) -> ProbeReply {
+    effect R2;
+    idempotency key;
+    dry_run;
+    tier core;
+  }
+}
+"""
+        probe_v3_src = """interface fos.probe@3;
+
+record ProbeReply {
+  ok: bool,
+}
+
+service Probe {
+  /// Renamed and upgraded method under version 3 without editing CLI source.
+  method inspect_v3(scope: Text, strict: bool = true) -> ProbeReply {
+    effect R0;
+    tier core;
+  }
+
+  /// Added method under version 3.
+  method pulse(scope: Text) -> ProbeReply {
+    effect R0;
+    tier core;
+  }
+
+  /// Apply a reversible label.
+  method tag(target: Text, label: Text) -> ProbeReply {
+    effect R1;
+    idempotency key;
+    dry_run;
+    tier core;
+  }
+
+  /// Purge state (hidden under narrow clearance).
+  method purge(target: Text) -> ProbeReply {
+    effect R2;
+    idempotency key;
+    dry_run;
+    tier core;
+  }
+}
+"""
+        p_v2 = scratch / "probe_v2.nerve"
+        p_v3 = scratch / "probe_v3.nerve"
+        p_v2.write_text(probe_v2_src, encoding="utf-8")
+        p_v3.write_text(probe_v3_src, encoding="utf-8")
+        interface_digests["fos.probe@2"] = hashlib.sha256(probe_v2_src.encode("utf-8")).hexdigest()
+        interface_digests["fos.probe@3"] = hashlib.sha256(probe_v3_src.encode("utf-8")).hexdigest()
+
+        due_v2: tuple[tuple[str, str, str, str, bool, bool, bool, bool], ...] = (
+            ("fos capabilities", "fos.discovery@1", "capabilities", "R0", True, True, True, True),
+            ("fos robot-docs guide", "fos.discovery@1", "robot_docs_guide", "R0", True, True, True, True),
+            ("fos probe ping", "fos.probe@2", "ping", "R0", True, True, True, True),
+            ("fos probe tag", "fos.probe@2", "tag", "R1", True, True, True, True),
+            ("fos probe purge", "fos.probe@2", "purge", "R2", True, True, False, False),
+        )
+        due_v3: tuple[tuple[str, str, str, str, bool, bool, bool, bool], ...] = (
+            ("fos capabilities", "fos.discovery@1", "capabilities", "R0", True, True, True, True),
+            ("fos robot-docs guide", "fos.discovery@1", "robot_docs_guide", "R0", True, True, True, True),
+            ("fos probe inspect-v3", "fos.probe@3", "inspect_v3", "R0", True, True, True, True),
+            ("fos probe pulse", "fos.probe@3", "pulse", "R0", True, True, True, True),
+            ("fos probe tag", "fos.probe@3", "tag", "R1", True, True, True, True),
+            ("fos probe purge", "fos.probe@3", "purge", "R2", True, True, False, False),
+        )
+
+        p_sock = str(sockets / "qrl56_probe.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as p_srv, ThreadPoolExecutor(max_workers=1) as p_pool:
+            p_srv.bind(p_sock)
+            p_srv.listen(4)
+            p_srv.settimeout(5)
+            p_seen: list[dict[str, Any]] = []
+
+            def p_serve_once() -> dict[str, Any]:
+                conn, _ = p_srv.accept()
+                with conn:
+                    conn.settimeout(5)
+                    with conn.makefile("rb") as reader:
+                        req_obj = json.loads(reader.readline(1 << 20))
+                    p_seen.append(req_obj)
+                    reply = {"ok": True, "meta": {"request_id": req_obj["request_id"]}, "data": {"ok": True}}
+                    conn.sendall((json.dumps(reply) + "\n").encode())
+                    return req_obj
+
+            # v2 full & narrow discovery + live calls
+            for aud, flg in (("full", []), ("narrow", ["--narrow-clearance"])):
+                rc_c2, o_c2, _, _, lk_c2 = run_bin(bin_path, ["fos", "--nerve", str(p_v2), *flg, "capabilities", "--format", "json"], stdin_bytes=b"", canary=canary)
+                leaked33 |= lk_c2
+                caps2 = json.loads(o_c2)["data"] if rc_c2 == 0 else {"methods": [], "noun_catalog_count": 0}
+                steps2: list[dict[str, Any]] = []
+                for lbl, argv, exp_m, exp_args, exp_eff in (
+                    ("fos probe ping", ["probe", "ping", "--target", "node-a", "--depth", "7", "--socket", p_sock], "probe.ping", {"target": "node-a", "depth": 7}, 0),
+                    ("fos probe tag", ["probe", "tag", "--target", "node-a", "--label", "blue", "--idempotency-key", f"k-p2-{aud}", "--socket", p_sock], "probe.tag", {"target": "node-a", "label": "blue", "idempotency_key": f"k-p2-{aud}"}, 1),
+                ):
+                    fut = p_pool.submit(p_serve_once)
+                    rc_x, o_x, e_x, _, l_x = run_bin(bin_path, ["fos", "--nerve", str(p_v2), *flg, *argv, "--format", "json"], stdin_bytes=b"", canary=canary)
+                    leaked33 |= l_x
+                    obs_req = fut.result(timeout=10)
+                    obs_pm = obs_req.get("method")
+                    obs_peff = 1 if obs_pm == "probe.tag" and not obs_req.get("args", {}).get("dry_run") else 0
+                    steps2.append({
+                        "path": lbl,
+                        "is_alias": False,
+                        "expected_method": exp_m,
+                        "observed_method": obs_pm,
+                        "expected_effects": exp_eff,
+                        "observed_effects": obs_peff,
+                        "requires_receiver": True,
+                        "receiver_observed": True,
+                        "ok": rc_x == 0 and not e_x and obs_req.get("interface") == "fos.probe@2" and obs_req.get("args") == exp_args,
+                    })
+                if aud == "narrow":
+                    # Hidden R2 `probe purge` typo must NOT disclose `probe purge` and must NOT dispatch!
+                    before_p = len(p_seen)
+                    rc_tp, o_tp, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(p_v2), "--narrow-clearance", "probe", "purg", "--format", "json"], stdin_bytes=b"")
+                    if rc_tp != 2 or "probe purge" in o_tp or len(p_seen) != before_p:
+                        f33.append(("v2-narrow-typo-disclosure", rc_tp, o_tp))
+                cov2 = evaluate_due_path_coverage(due_v2, caps2["methods"], steps2, audience=aud, noun_catalog_count=int(caps2["noun_catalog_count"]))
+                coverage_by_version_audience[f"fos.probe@2/{aud}"] = cov2
+                if not cov2["ok"]:
+                    f33.append((f"v2-cov-{aud}", cov2["first_divergence"]))
+
+            # v3 full & narrow discovery + renamed method `inspect-v3` + new method `pulse` + old `ping` rejected with 0 dispatches!
+            for aud, flg in (("full", []), ("narrow", ["--narrow-clearance"])):
+                rc_c3, o_c3, _, _, lk_c3 = run_bin(bin_path, ["fos", "--nerve", str(p_v3), *flg, "capabilities", "--format", "json"], stdin_bytes=b"", canary=canary)
+                leaked33 |= lk_c3
+                caps3 = json.loads(o_c3)["data"] if rc_c3 == 0 else {"methods": [], "noun_catalog_count": 0}
+                steps3: list[dict[str, Any]] = []
+                for lbl, argv, exp_m, exp_args in (
+                    ("fos probe inspect-v3", ["probe", "inspect-v3", "--scope", "zone-a", "--strict", "false", "--socket", p_sock], "probe.inspect_v3", {"scope": "zone-a", "strict": False}),
+                    ("fos probe pulse", ["probe", "pulse", "--scope", "zone-a", "--socket", p_sock], "probe.pulse", {"scope": "zone-a"}),
+                ):
+                    fut = p_pool.submit(p_serve_once)
+                    rc_x, o_x, e_x, _, l_x = run_bin(bin_path, ["fos", "--nerve", str(p_v3), *flg, *argv, "--format", "json"], stdin_bytes=b"", canary=canary)
+                    leaked33 |= l_x
+                    obs_req = fut.result(timeout=10)
+                    obs_pm3 = obs_req.get("method")
+                    obs_peff3 = 1 if obs_pm3 in ("probe.tag", "probe.purge") and not obs_req.get("args", {}).get("dry_run") else 0
+                    steps3.append({
+                        "path": lbl,
+                        "is_alias": False,
+                        "expected_method": exp_m,
+                        "observed_method": obs_pm3,
+                        "expected_effects": 0,
+                        "observed_effects": obs_peff3,
+                        "requires_receiver": True,
+                        "receiver_observed": True,
+                        "ok": rc_x == 0 and not e_x and obs_req.get("interface") == "fos.probe@3" and obs_req.get("args") == exp_args,
+                    })
+                if aud == "narrow":
+                    before_p3 = len(p_seen)
+                    rc_tp3, o_tp3, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(p_v3), "--narrow-clearance", "probe", "purg", "--format", "json"], stdin_bytes=b"")
+                    if rc_tp3 != 2 or "probe purge" in o_tp3 or len(p_seen) != before_p3:
+                        f33.append(("v3-narrow-typo-disclosure", rc_tp3, o_tp3))
+                before_old = len(p_seen)
+                rc_old, o_old, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(p_v3), *flg, "probe", "ping", "--target", "node-a", "--socket", p_sock, "--format", "json"], stdin_bytes=b"")
+                if rc_old != 2 or len(p_seen) != before_old or json.loads(o_old)["error"]["wrote"] != "none":
+                    f33.append((f"v3-old-ping-accepted-{aud}", rc_old, len(p_seen) - before_old))
+                cov3 = evaluate_due_path_coverage(due_v3, caps3["methods"], steps3, audience=aud, noun_catalog_count=int(caps3["noun_catalog_count"]))
+                coverage_by_version_audience[f"fos.probe@3/{aud}"] = cov3
+                if not cov3["ok"]:
+                    f33.append((f"v3-cov-{aud}", cov3["first_divergence"]))
+    except Exception as exc:
+        f33.append(str(exc))
+    record(
+        "fos-qrl56-dynamic-interface-version-and-method-mutation",
+        not f33 and not leaked33,
+        str(f33),
+        int((time.monotonic() - t33) * 1000),
+        leaked33,
+        "nervec fos --nerve <probe_v3.nerve> probe inspect-v3 --scope zone-a --socket <sock> --format json",
+        surface="cli+dynamic-nerve+receiver",
+        expected_info={"versions": ["fos.probe@2", "fos.probe@3"], "old_method_rejected": True},
+        observed_info={"failures": len(f33)},
+    )
+
+    # 34. `fos-qrl56`: All constant-noun-count seeded coverage defects + denominator/receiver controls
+    #     + live CLI duplicate-path & unbound-method rejection!
+    t34 = time.monotonic()
+    f34: list[Any] = []
+    try:
+        ok_mat, mat_checks = run_qrl56_seeded_defect_matrix()
+        if not ok_mat:
+            f34.append(("seeded-matrix", [c for c in mat_checks if c["status"] != "passed"]))
+        # Live binary control: duplicate command path across two services in dynamic `.nerve` MUST fail closed (exit 2)
+        dup_nerve = scratch / "dup_path.nerve"
+        dup_nerve.write_text(
+            "interface fos.dup@1;\nrecord R { ok: bool, }\n"
+            "service Alpha { method check() -> R { effect R0; tier core; } }\n"
+            "service alpha { method check() -> R { effect R0; tier core; } }\n",
+            encoding="utf-8",
+        )
+        rc_dup, o_dup, err_dup, _, _ = run_bin(bin_path, ["fos", "--nerve", str(dup_nerve), "capabilities", "--format", "json"], stdin_bytes=b"")
+        if rc_dup != 2 or o_dup or not err_dup:
+            f34.append(("live-dup-path-accepted", rc_dup, o_dup, err_dup))
+        # Redaction audit across coverage_by_version_audience + walk_log
+        cov_blob = json.dumps({"coverage": coverage_by_version_audience, "walk": walk_log}, sort_keys=True)
+        for sec in (canary, s28_secret, s28_mac, s28_rev_mac, s28_k_acq, s28_k_rev1, s28_k_rev2, s28_atok, s28_canary, child_canary):
+            if sec and sec in cov_blob:
+                f34.append("secret-leaked-in-coverage-report")
+                break
+    except Exception as exc:
+        f34.append(str(exc))
+    record(
+        "fos-qrl56-seeded-coverage-defects-and-denominator-controls",
+        not f34,
+        str(f34),
+        int((time.monotonic() - t34) * 1000),
+        False,
+        "python3 -IB scripts/test_agt03_e2e.py --unit",
+        surface="evaluator+cli",
+        expected_info={"seeded_defects_caught": 7, "live_duplicate_rejected": True},
+        observed_info={"failures": len(f34)},
+    )
+
+    shutil.rmtree(sockets, ignore_errors=True)
+    shutil.rmtree(scratch, ignore_errors=True)
+
     seen = Counter(e["case"] for e in events)
     passed = sum(1 for e in events if e.get("status") == "passed" and e["first_divergence"] is None and not e["leaked_canary"])
     unrun_cases = sorted(e["case"] for e in events if e.get("status") == "did-not-run")
@@ -1277,6 +2262,8 @@ def main() -> int:
         "runner_sha256": runner_sha256,
         "producer_sha256": runner_sha256,
         "binary_sha256": binary_sha256,
+        "interface_digests": interface_digests,
+        "coverage_by_version_audience": coverage_by_version_audience,
         "embedding": "Simulated+Hosted",
         "cases_total": len(FROZEN_CASES),
         "cases_passed": passed,

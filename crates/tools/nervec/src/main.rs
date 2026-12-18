@@ -2268,6 +2268,8 @@ service Telemetry {
                 "build",
                 "-j",
                 "1",
+                "--locked",
+                "--offline",
                 "--manifest-path",
                 repo_root
                     .join("crates/services/hosted-plane/Cargo.toml")
@@ -2497,6 +2499,9 @@ service Telemetry {
         verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
     }
 
+    // hosted-plane `validate_agent_name` permits ASCII alphanumeric plus `-`, `_`, `.` (no `/`).
+    const SUITE_B_AGENT: &str = "BlueLake";
+
     // B5: Live `workspace carve-budget`
     let (rc, out, _) = run_nervec_fos_cmd(
         &nervec_bin,
@@ -2506,7 +2511,7 @@ service Telemetry {
             "workspace",
             "carve-budget",
             "--agent",
-            "agent/BlueLake",
+            SUITE_B_AGENT,
             "--amount",
             "20",
             "--cleanup-reserve",
@@ -2533,7 +2538,7 @@ service Telemetry {
             "workspace",
             "edit",
             "--principal",
-            "agent/BlueLake",
+            SUITE_B_AGENT,
             "--path",
             "demo.txt",
             "--content",
@@ -2562,7 +2567,7 @@ service Telemetry {
         &jobj(vec![
             ("request_id", jstr("self-test-lease-1")),
             ("surface", jstr("fos")),
-            ("principal", jstr("agent/BlueLake")),
+            ("principal", jstr(SUITE_B_AGENT)),
             ("tool_participating", JsonValue::Bool(true)),
             ("op_id", jstr("op-self-test-lease-1")),
             ("method", jstr("workspace.lease.acquire")),
@@ -2590,7 +2595,7 @@ service Telemetry {
             "workspace",
             "edit",
             "--principal",
-            "agent/BlueLake",
+            SUITE_B_AGENT,
             "--path",
             "demo.txt",
             "--content",
@@ -2625,7 +2630,7 @@ service Telemetry {
             "workspace",
             "edit-status",
             "--principal",
-            "agent/BlueLake",
+            SUITE_B_AGENT,
             "--idempotency-key",
             "k-live-edit-1",
             "--plane-socket",
@@ -2647,7 +2652,7 @@ service Telemetry {
             "workspace",
             "undo",
             "--principal",
-            "agent/BlueLake",
+            SUITE_B_AGENT,
             "--plane-socket",
             &nerve_sock_str,
             "--format",
@@ -2670,7 +2675,7 @@ service Telemetry {
             "workspace",
             "fork",
             "--principal",
-            "agent/BlueLake",
+            SUITE_B_AGENT,
             "--branch",
             "exp-nervec",
             "--plane-socket",
@@ -2692,7 +2697,7 @@ service Telemetry {
             "workspace",
             "fork-edit",
             "--principal",
-            "agent/BlueLake",
+            SUITE_B_AGENT,
             "--branch",
             "exp-nervec",
             "--path",
@@ -2738,7 +2743,7 @@ service Telemetry {
             "workspace",
             "discard",
             "--principal",
-            "agent/BlueLake",
+            SUITE_B_AGENT,
             "--branch",
             "exp-nervec",
             "--plane-socket",

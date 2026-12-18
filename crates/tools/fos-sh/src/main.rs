@@ -1,5 +1,6 @@
 //! `fos-sh` binary entrypoint (`RUN.01 G3`, `plan §26.4`):
 //! supports `-c <script>`, interactive REPL (`fos-sh [--root-image <path> | --ffsd-sock <path>] [--init-root] [--prompt]`),
+//! `fos-sh mcp serve --profile <dir> [--hosted-plane <path>]` (`AGT.04`, `plan §23.5`),
 //! `--run01-self-test [--nerve-dir <dir>]`, `--plane-self-test [--hosted-plane <path>]`,
 //! and `--ffsd-self-test [--ffsd <path>]`.
 #![forbid(unsafe_code)]
@@ -183,9 +184,30 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: fos-sh [--root-image <path> [--init-root] | --ffsd-sock <path> [--ffsd-client-id <id>] [--ffsd-mount-gen <gen>]] [--nerve-sock <path>] [--prompt] [-c <script>] | fos-sh --run01-self-test [--nerve-dir <dir>] | fos-sh --plane-self-test [--hosted-plane <path>] | fos-sh --ffsd-self-test [--ffsd <path>]"
+                    "usage: fos-sh [--root-image <path> [--init-root] | --ffsd-sock <path> [--ffsd-client-id <id>] [--ffsd-mount-gen <gen>]] [--nerve-sock <path>] [--prompt] [-c <script>] | fos-sh mcp serve [--profile <dir>] [--hosted-plane <path>] | fos-sh --run01-self-test [--nerve-dir <dir>] | fos-sh --plane-self-test [--hosted-plane <path>] | fos-sh --ffsd-self-test [--ffsd <path>]"
                 );
                 return ExitCode::SUCCESS;
+            }
+            "mcp" => {
+                if root_image.is_some()
+                    || ffsd_sock.is_some()
+                    || ffsd_client_id.is_some()
+                    || ffsd_mount_gen.is_some()
+                    || init_root
+                    || force_prompt
+                    || script_arg.is_some()
+                    || self_test
+                    || plane_self_test
+                    || ffsd_self_test
+                    || ffsd_bin.is_some()
+                    || nerve_dir.is_some()
+                {
+                    eprintln!(
+                        "fos mcp serve: cannot combine shell/self-test flags with `mcp serve`"
+                    );
+                    return ExitCode::from(2);
+                }
+                return run_mcp_subcommand(&args[i + 1..], hosted_plane_bin, nerve_sock);
             }
             other => {
                 eprintln!("fos-sh: unknown argument `{other}`");
@@ -286,6 +308,155 @@ fn eval_cmd(sh: &mut ShellState, script: &str) -> Result<(i32, String, String), 
     Ok((out.exit_code, out.stdout, out.stderr))
 }
 
+fn resolve_hosted_plane_bin(explicit_bin: Option<&Path>) -> Result<PathBuf, String> {
+    let hosted_bin = if let Some(p) = explicit_bin {
+        p.to_path_buf()
+    } else if let Some(env_p) = env::var_os("FOS_HOSTED_PLANE_BIN").filter(|v| !v.is_empty()) {
+        PathBuf::from(env_p)
+    } else {
+        let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| "current_exe has no parent dir".to_string())?;
+        dir.join("hosted-plane")
+    };
+    if !hosted_bin.is_file() {
+        return Err(format!(
+            "hosted-plane binary not found at {}",
+            hosted_bin.display()
+        ));
+    }
+    Ok(hosted_bin)
+}
+
+/// Direct streaming MCP stdio gateway (`plan §23.5`, `docs/spec/mcp-gateway.md`).
+/// Delegates raw stdin/stdout directly to `hosted-plane mcp-stdio --profile <dir>`
+/// without elevating authority beyond the bound profile's `hosted.observer` channel.
+fn run_mcp_subcommand(
+    rest: &[String],
+    mut hosted_plane_bin: Option<PathBuf>,
+    mut nerve_sock: Option<PathBuf>,
+) -> ExitCode {
+    let usage = "usage: fos-sh mcp serve --profile <dir> [--hosted-plane <path>]";
+    let Some((action, tail)) = rest.split_first() else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    if matches!(action.as_str(), "--help" | "-h") {
+        println!("{usage}");
+        return ExitCode::SUCCESS;
+    }
+    if action != "serve" {
+        eprintln!("fos mcp: unknown subcommand `{action}` ({usage})");
+        return ExitCode::from(2);
+    }
+
+    let mut profile: Option<PathBuf> = None;
+    let mut j = 0;
+    while j < tail.len() {
+        match tail[j].as_str() {
+            "--profile" => {
+                if profile.is_some() {
+                    eprintln!("fos mcp serve: duplicate --profile argument");
+                    return ExitCode::from(2);
+                }
+                j += 1;
+                let Some(p) = tail.get(j).filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+                    eprintln!("fos mcp serve: --profile requires a directory path");
+                    return ExitCode::from(2);
+                };
+                profile = Some(PathBuf::from(p));
+            }
+            "--hosted-plane" => {
+                if hosted_plane_bin.is_some() {
+                    eprintln!("fos mcp serve: duplicate --hosted-plane argument");
+                    return ExitCode::from(2);
+                }
+                j += 1;
+                let Some(p) = tail.get(j).filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+                    eprintln!("fos mcp serve: --hosted-plane requires a binary path");
+                    return ExitCode::from(2);
+                };
+                hosted_plane_bin = Some(PathBuf::from(p));
+            }
+            "--nerve-sock" => {
+                if nerve_sock.is_some() {
+                    eprintln!("fos mcp serve: duplicate --nerve-sock argument");
+                    return ExitCode::from(2);
+                }
+                j += 1;
+                let Some(p) = tail.get(j).filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+                    eprintln!("fos mcp serve: --nerve-sock requires a socket path");
+                    return ExitCode::from(2);
+                };
+                nerve_sock = Some(PathBuf::from(p));
+            }
+            "--help" | "-h" => {
+                println!("{usage}");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("fos mcp serve: unknown argument `{other}` ({usage})");
+                return ExitCode::from(2);
+            }
+        }
+        j += 1;
+    }
+
+    let resolved_profile = profile
+        .or_else(|| {
+            env::var_os("FOS_PLANE_PROFILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            let sock = nerve_sock.or_else(|| {
+                env::var_os("FOS_NERVE_SOCK")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })?;
+            let parent = sock.parent()?.to_path_buf();
+            if fs::symlink_metadata(parent.join("mcp.sock")).is_ok() {
+                Some(parent)
+            } else {
+                None
+            }
+        });
+    let Some(profile_dir) = resolved_profile else {
+        eprintln!("fos mcp serve: missing --profile <dir> (or FOS_PLANE_PROFILE)");
+        return ExitCode::from(2);
+    };
+
+    let hosted_bin = match resolve_hosted_plane_bin(hosted_plane_bin.as_deref()) {
+        Ok(b) => b,
+        Err(msg) => {
+            eprintln!("fos mcp serve: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match Command::new(&hosted_bin)
+        .args(["mcp-stdio", "--profile"])
+        .arg(&profile_dir)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+    {
+        Ok(status) => {
+            let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
+            ExitCode::from(code)
+        }
+        Err(e) => {
+            eprintln!(
+                "fos mcp serve: failed spawning `{}`: {e}",
+                hosted_bin.display()
+            );
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn run_plane_self_test(explicit_bin: Option<&Path>) -> ExitCode {
     match run_plane_self_test_inner(explicit_bin) {
         Ok(report) => {
@@ -300,21 +471,7 @@ fn run_plane_self_test(explicit_bin: Option<&Path>) -> ExitCode {
 }
 
 fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, String> {
-    let hosted_bin = if let Some(p) = explicit_bin {
-        p.to_path_buf()
-    } else {
-        let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let dir = exe
-            .parent()
-            .ok_or_else(|| "current_exe has no parent dir".to_string())?;
-        dir.join("hosted-plane")
-    };
-    if !hosted_bin.is_file() {
-        return Err(format!(
-            "hosted-plane binary not found at {}",
-            hosted_bin.display()
-        ));
-    }
+    let hosted_bin = resolve_hosted_plane_bin(explicit_bin)?;
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2409,8 +2566,104 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
 
+        // 53. Live `fos-sh mcp serve` stdio gateway (AGT.04 / §23.5): observer scoping,
+        // malformed-frame recovery without stream desync, and fail-closed missing-profile refusal.
+        let self_exe = env::current_exe().map_err(|e| format!("T53 current_exe: {e}"))?;
+        let mcp_wire = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fos-sh-self-test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fos_workspace_situation","arguments":{"workspace":"bound","fields":"budget_total"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace.edit","arguments":{}}}"#,
+            "{bad-json",
+            r#"{"jsonrpc":"1.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let mut mcp_child = Command::new(&self_exe)
+            .args(["mcp", "serve", "--profile"])
+            .arg(&profile)
+            .arg("--hosted-plane")
+            .arg(&hosted_bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("T53 spawn fos-sh mcp serve: {e}"))?;
+        if let Some(mut child_in) = mcp_child.stdin.take() {
+            child_in
+                .write_all(mcp_wire.as_bytes())
+                .map_err(|e| format!("T53 write mcp stdin: {e}"))?;
+        }
+        let mcp_out = mcp_child
+            .wait_with_output()
+            .map_err(|e| format!("T53 wait fos-sh mcp serve: {e}"))?;
+        if !mcp_out.status.success() {
+            return Err(format!(
+                "T53 fos-sh mcp serve failed: status={:?} stderr={}",
+                mcp_out.status.code(),
+                String::from_utf8_lossy(&mcp_out.stderr)
+            ));
+        }
+        let mcp_lines: Vec<JsonVal> = String::from_utf8_lossy(&mcp_out.stdout)
+            .lines()
+            .map(parse_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("T53 parse mcp stdout: {e}"))?;
+        if mcp_lines.len() != 7
+            || mcp_lines[0].get("id").and_then(JsonVal::as_i64) != Some(1)
+            || mcp_lines[1]
+                .get("result")
+                .and_then(|r| r.get("tools"))
+                .and_then(JsonVal::as_array)
+                .map(<[_]>::len)
+                != Some(1)
+            || mcp_lines[2]
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("data"))
+                .and_then(|d| d.get("budget_total"))
+                .and_then(JsonVal::as_str)
+                != Some("1000")
+            || mcp_lines[3]
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonVal::as_bool)
+                != Some(true)
+            || mcp_lines[4]
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonVal::as_i64)
+                != Some(-32700)
+            || mcp_lines[5]
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonVal::as_i64)
+                != Some(-32600)
+            || mcp_lines[6].get("id").and_then(JsonVal::as_i64) != Some(5)
+            || mcp_lines[6].get("result").is_none()
+        {
+            return Err(format!(
+                "T53 fos-sh mcp serve replies unexpected: {mcp_lines:?}"
+            ));
+        }
+        let missing_prof = Command::new(&self_exe)
+            .args(["mcp", "serve", "--hosted-plane"])
+            .arg(&hosted_bin)
+            .env_remove("FOS_PLANE_PROFILE")
+            .env_remove("FOS_NERVE_SOCK")
+            .output()
+            .map_err(|e| format!("T53 missing-profile control: {e}"))?;
+        if missing_prof.status.code() != Some(2) {
+            return Err(format!(
+                "T53 fos-sh mcp serve missing profile expected exit 2, got {:?}",
+                missing_prof.status.code()
+            ));
+        }
+
         Ok(format!(
-            "{{\"all_passed\":true,\"embedding\":\"Hosted\",\"cases\":52,\"swarm_agents\":12,\"fence_1\":{f1},\"fence_2\":{f2},\"atlas_matches\":{matches},\"undo_restored_exact\":true,\"oci_whiteout_verified\":true,\"oci_elf_executed\":{elf_executed},\"service_pids\":[{pid_1},{pid_2},{pid_3},{pid_4},{pid_5}],\"approval_gated\":true,\"secrets_rotated_and_revoked\":true,\"canary_leaks\":0,\"config_revisions\":4,\"confinement_level\":\"{conf_lvl}\",\"coreutils_verified\":true,\"audit_certs_verified\":true,\"crashes_captured\":{cr_count},\"crash_egress_bytes\":0,\"graph_non_interference\":true,\"graph_public_fuel\":{g1_fuel},\"identity_witness_enforced\":true,\"anchors_and_restore_verified\":true,\"exposure_conserved\":true,\"capsule_epistemic_verified\":true,\"doctor_reads\":{doc_reads},\"doctor_writes\":{doc2_writes}}}"
+            "{{\"all_passed\":true,\"embedding\":\"Hosted\",\"cases\":53,\"mcp_serve_verified\":true,\"swarm_agents\":12,\"fence_1\":{f1},\"fence_2\":{f2},\"atlas_matches\":{matches},\"undo_restored_exact\":true,\"oci_whiteout_verified\":true,\"oci_elf_executed\":{elf_executed},\"service_pids\":[{pid_1},{pid_2},{pid_3},{pid_4},{pid_5}],\"approval_gated\":true,\"secrets_rotated_and_revoked\":true,\"canary_leaks\":0,\"config_revisions\":4,\"confinement_level\":\"{conf_lvl}\",\"coreutils_verified\":true,\"audit_certs_verified\":true,\"crashes_captured\":{cr_count},\"crash_egress_bytes\":0,\"graph_non_interference\":true,\"graph_public_fuel\":{g1_fuel},\"identity_witness_enforced\":true,\"anchors_and_restore_verified\":true,\"exposure_conserved\":true,\"capsule_epistemic_verified\":true,\"doctor_reads\":{doc_reads},\"doctor_writes\":{doc2_writes}}}"
         ))
     })();
 
@@ -2766,15 +3019,126 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
             ));
         }
 
-        // Per-client activation cancellation isolation (`FOS-INV-50`): cancel shell-a, keep shell-b working!
+        // Per-client activation cancellation isolation (`FOS-INV-50`) + live STO.07
+        // change-notification watches across two shells connected to the live `ffsd serve` daemon!
         let mut sh_b = ShellState::with_ffsd_root(sock1.clone(), "shell-b".into(), Some(1))?;
         let (rc_b1, out_b1, err_b1) = eval_cmd(&mut sh_b, "cat /home/agent/test.txt")?;
         if rc_b1 != 0 || out_b1 != "hello\nworld\n" {
             return Err(format!("T08 shell-b read failed: rc={rc_b1} err={err_b1}"));
         }
+
+        // Live cross-shell STO.07 watches: shell-a watches /home/agent, shell-b mutates it.
+        let (rc_wr, out_wr, err_wr) = eval_cmd(
+            &mut sh,
+            "fos watch register /home/agent --recursive --capacity 8 --json",
+        )?;
+        let wr_doc = parse_json(out_wr.trim())
+            .map_err(|e| format!("T08b watch register json: {e} ({out_wr})"))?;
+        let watch_id = wr_doc
+            .get("watch_id")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if rc_wr != 0 || watch_id <= 0 {
+            return Err(format!(
+                "T08b watch register failed: rc={rc_wr} out={out_wr:?} err={err_wr}"
+            ));
+        }
+        // Register a tight capacity=1 watch on shell-a to verify overflow -> rescan_required
+        // and automatic watch retirement when shell-a is cancelled below.
+        let (rc_wr2, out_wr2, err_wr2) = eval_cmd(
+            &mut sh,
+            "fos watch register /home/agent --recursive --capacity 1 --json",
+        )?;
+        let wr2_doc = parse_json(out_wr2.trim())
+            .map_err(|e| format!("T08b small watch json: {e} ({out_wr2})"))?;
+        let small_wid = wr2_doc
+            .get("watch_id")
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        if rc_wr2 != 0 || small_wid <= 0 || small_wid == watch_id {
+            return Err(format!(
+                "T08b small watch register failed: rc={rc_wr2} out={out_wr2:?} err={err_wr2}"
+            ));
+        }
+        let (rc_mut, _, err_mut) = eval_cmd(
+            &mut sh_b,
+            "echo v1 > /home/agent/watched.txt && echo v2 > /home/agent/watched.txt && mv /home/agent/watched.txt /home/agent/watched2.txt && rm /home/agent/watched2.txt",
+        )?;
+        if rc_mut != 0 {
+            return Err(format!(
+                "T08b shell-b mutations failed: rc={rc_mut} err={err_mut}"
+            ));
+        }
+        // Foreign client shell-b MUST NOT poll or close shell-a's watch (`FOS-INV-50`).
+        let (rc_for, _, err_for) = eval_cmd(&mut sh_b, &format!("fos watch poll {watch_id}"))?;
+        if rc_for == 0 || !err_for.contains("PERMISSION_DENIED") {
+            return Err(format!(
+                "T08b foreign watch poll must fail closed: rc={rc_for} err={err_for}"
+            ));
+        }
+        let (rc_for_close, _, err_for_close) =
+            eval_cmd(&mut sh_b, &format!("fos watch close {watch_id}"))?;
+        if rc_for_close == 0 || !err_for_close.contains("PERMISSION_DENIED") {
+            return Err(format!(
+                "T08b foreign watch close must fail closed: rc={rc_for_close} err={err_for_close}"
+            ));
+        }
+        let (rc_wp, out_wp, err_wp) =
+            eval_cmd(&mut sh, &format!("fos watch poll {watch_id} --json"))?;
+        let wp_doc = parse_json(out_wp.trim())
+            .map_err(|e| format!("T08b watch poll json: {e} ({out_wp})"))?;
+        let evs = wp_doc
+            .get("events")
+            .and_then(JsonVal::as_array)
+            .unwrap_or(&[]);
+        if rc_wp != 0
+            || wp_doc.get("delivery").and_then(JsonVal::as_str) != Some("events")
+            || evs.len() != 4
+            || evs[0].get("kind").and_then(JsonVal::as_str) != Some("created")
+            || evs[1].get("kind").and_then(JsonVal::as_str) != Some("modified")
+            || evs[1]
+                .get("content_digest")
+                .and_then(JsonVal::as_str)
+                .map(str::len)
+                != Some(64)
+            || evs[2].get("kind").and_then(JsonVal::as_str) != Some("renamed")
+            || evs[3].get("kind").and_then(JsonVal::as_str) != Some("removed")
+        {
+            return Err(format!(
+                "T08b watch poll events mismatch: rc={rc_wp} out={out_wp:?} err={err_wp}"
+            ));
+        }
+        let (rc_ov, out_ov, err_ov) =
+            eval_cmd(&mut sh, &format!("fos watch poll {small_wid} --json"))?;
+        let ov_doc = parse_json(out_ov.trim())
+            .map_err(|e| format!("T08b overflow poll json: {e} ({out_ov})"))?;
+        if rc_ov != 0
+            || ov_doc.get("delivery").and_then(JsonVal::as_str) != Some("rescan_required")
+            || ov_doc
+                .get("dropped_count")
+                .and_then(JsonVal::as_i64)
+                .unwrap_or(0)
+                < 4
+        {
+            return Err(format!(
+                "T08b bounded watch overflow did not report rescan_required: rc={rc_ov} out={out_ov:?} err={err_ov}"
+            ));
+        }
+        let (rc_wc, _, err_wc) = eval_cmd(&mut sh, &format!("fos watch close {watch_id} --json"))?;
+        if rc_wc != 0 {
+            return Err(format!("T08b watch close failed: rc={rc_wc} err={err_wc}"));
+        }
+        // Leave small_wid open so cancel_client("shell-a") retires it automatically.
         sh_b.ffsd_client()
             .ok_or("missing ffsd_client")?
             .cancel_client("shell-a")?;
+        // Verify small_wid is now WATCH_NOT_FOUND (proving retirement on cancel_client, not mere PERMISSION_DENIED).
+        let (rc_ret, _, err_ret) = eval_cmd(&mut sh_b, &format!("fos watch poll {small_wid}"))?;
+        if rc_ret == 0 || !err_ret.contains("WATCH_NOT_FOUND") {
+            return Err(format!(
+                "T08b cancelled client's watch was not retired: rc={rc_ret} err={err_ret}"
+            ));
+        }
         let (rc_a_after, _, err_a_after) =
             eval_cmd(&mut sh, "echo blocked > /home/agent/blocked.txt")?;
         if rc_a_after == 0 || !err_a_after.contains("ACTIVATION_CANCELLED") {

@@ -1417,6 +1417,281 @@ fn fos_7gco_python_e2e_harness_passes() {
         String::from_utf8_lossy(&output.stderr)
     );
     verify_operational_workspace_cli_workflow(&bin);
+    verify_fos_plane_e2e_harness(&bin, &repo_root);
+}
+
+/// Cross-surface live E2E verification for `fos-zckc7.2`: drives `scripts/test_fos_plane_e2e.py`
+/// in unit (seeded mutant), direct-only, missing-shell (exit 2 three-state), and full multi-binary
+/// (`hosted-plane` + `fos-sh` + `nervec`) modes against the exact compiled binaries.
+fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
+    let script = repo_root.join("scripts/test_fos_plane_e2e.py");
+
+    // 1. Standalone seeded-mutant & missing-shell exit-code unit controls.
+    let unit_out = Command::new("python3")
+        .arg("-IB")
+        .arg(&script)
+        .arg("--unit")
+        .output()
+        .expect("run test_fos_plane_e2e.py --unit");
+    let unit_stdout = String::from_utf8_lossy(&unit_out.stdout);
+    let unit_stderr = String::from_utf8_lossy(&unit_out.stderr);
+    assert!(
+        unit_out.status.success(),
+        "test_fos_plane_e2e.py --unit failed ({:?}):\nstdout:\n{unit_stdout}\nstderr:\n{unit_stderr}",
+        unit_out.status.code()
+    );
+    let unit_doc = parse_json(unit_stdout.trim()).expect("parse --unit JSON");
+    assert_eq!(
+        unit_doc.get("status").and_then(JsonValue::as_str),
+        Some("passed")
+    );
+    assert_eq!(unit_doc.get("passed").and_then(JsonValue::as_i64), Some(7));
+    assert_eq!(unit_doc.get("failed").and_then(JsonValue::as_i64), Some(0));
+
+    // Build sibling std-only tools (`fos-sh` and `nervec`) into a temp target dir so
+    // the full cross-surface and missing-shell runs exercise real external OS binaries.
+    let build_root = CleanupDir(temp_profile_dir("zckc72-bins"));
+    let target_dir = build_root.0.join("target");
+    for (manifest_rel, bin_name) in [
+        ("crates/tools/fos-sh/Cargo.toml", "fos-sh"),
+        ("crates/tools/nervec/Cargo.toml", "nervec"),
+    ] {
+        let status = Command::new("cargo")
+            .args([
+                "build",
+                "-j",
+                "1",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                repo_root
+                    .join(manifest_rel)
+                    .to_str()
+                    .expect("manifest utf8"),
+                "--bin",
+                bin_name,
+                "--target-dir",
+                target_dir.to_str().expect("target dir utf8"),
+            ])
+            .status()
+            .unwrap_or_else(|e| panic!("build {bin_name}: {e}"));
+        assert!(status.success(), "cargo build {bin_name} failed: {status}");
+    }
+    let fos_sh_bin = target_dir.join("debug/fos-sh");
+    let nervec_bin = target_dir.join("debug/nervec");
+
+    // 2. Direct-only mode (no shell required): direct + live_socket + nervec_fos + mcp pass, cli did-not-run.
+    let direct_out = Command::new("python3")
+        .arg("-IB")
+        .arg(&script)
+        .args(["--hosted-plane", plane_bin, "--nervec"])
+        .arg(&nervec_bin)
+        .arg("--direct-only")
+        .output()
+        .expect("run test_fos_plane_e2e.py --direct-only");
+    let direct_stdout = String::from_utf8_lossy(&direct_out.stdout);
+    let direct_stderr = String::from_utf8_lossy(&direct_out.stderr);
+    assert!(
+        direct_out.status.success(),
+        "test_fos_plane_e2e.py --direct-only failed ({:?}):\nstdout:\n{direct_stdout}\nstderr:\n{direct_stderr}",
+        direct_out.status.code()
+    );
+    let direct_doc = parse_json(direct_stdout.trim()).expect("parse --direct-only JSON");
+    assert_eq!(
+        direct_doc.get("status").and_then(JsonValue::as_str),
+        Some("passed")
+    );
+    let direct_surfaces = direct_doc.get("surfaces").expect("direct surfaces");
+    for key in ["direct", "live_socket", "nervec_fos", "mcp"] {
+        assert_eq!(
+            direct_surfaces
+                .get(key)
+                .and_then(|s| s.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("passed"),
+            "direct-only surface `{key}` did not pass: {direct_stdout}"
+        );
+    }
+    assert_eq!(
+        direct_surfaces
+            .get("cli")
+            .and_then(|s| s.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("did-not-run")
+    );
+
+    // 3. Missing-shell three-state control: runs direct + live_socket + nervec_fos + mcp, exits 2!
+    let missing_sh = build_root.0.join("nonexistent-fos-sh");
+    let miss_out = Command::new("python3")
+        .arg("-IB")
+        .arg(&script)
+        .args(["--hosted-plane", plane_bin, "--nervec"])
+        .arg(&nervec_bin)
+        .arg("--fos-sh")
+        .arg(&missing_sh)
+        .output()
+        .expect("run test_fos_plane_e2e.py missing-shell control");
+    let miss_stdout = String::from_utf8_lossy(&miss_out.stdout);
+    let miss_stderr = String::from_utf8_lossy(&miss_out.stderr);
+    assert_eq!(
+        miss_out.status.code(),
+        Some(2),
+        "missing-shell control must exit 2:\nstdout:\n{miss_stdout}\nstderr:\n{miss_stderr}"
+    );
+    let miss_doc = parse_json(miss_stdout.trim()).expect("parse missing-shell JSON");
+    assert_eq!(
+        miss_doc.get("status").and_then(JsonValue::as_str),
+        Some("did-not-run")
+    );
+    assert_eq!(
+        miss_doc
+            .get("errors")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(0),
+        "missing-shell control had unexpected errors: {miss_stdout}"
+    );
+    let miss_surfaces = miss_doc.get("surfaces").expect("missing-shell surfaces");
+    for key in ["direct", "live_socket", "nervec_fos", "mcp"] {
+        assert_eq!(
+            miss_surfaces
+                .get(key)
+                .and_then(|s| s.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("passed"),
+            "missing-shell control surface `{key}` did not pass: {miss_stdout}"
+        );
+    }
+    assert_eq!(
+        miss_surfaces
+            .get("cli")
+            .and_then(|s| s.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("did-not-run")
+    );
+
+    // 4. Full multi-surface E2E (`hosted-plane` + `fos-sh` + `nervec`): ALL surfaces pass & agree!
+    let full_out = Command::new("python3")
+        .arg("-IB")
+        .arg(&script)
+        .args(["--hosted-plane", plane_bin, "--fos-sh"])
+        .arg(&fos_sh_bin)
+        .arg("--nervec")
+        .arg(&nervec_bin)
+        .output()
+        .expect("run test_fos_plane_e2e.py full");
+    let full_stdout = String::from_utf8_lossy(&full_out.stdout);
+    let full_stderr = String::from_utf8_lossy(&full_out.stderr);
+    assert!(
+        full_out.status.success(),
+        "test_fos_plane_e2e.py full failed ({:?}):\nstdout:\n{full_stdout}\nstderr:\n{full_stderr}",
+        full_out.status.code()
+    );
+    let full_doc = parse_json(full_stdout.trim()).expect("parse full E2E JSON");
+    assert_eq!(
+        full_doc.get("status").and_then(JsonValue::as_str),
+        Some("passed")
+    );
+    assert_eq!(
+        full_doc
+            .get("errors")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(0),
+        "full E2E reported errors: {full_stdout}"
+    );
+    let full_surfaces = full_doc.get("surfaces").expect("full surfaces");
+    for key in ["direct", "live_socket", "cli", "nervec_fos", "mcp"] {
+        assert_eq!(
+            full_surfaces
+                .get(key)
+                .and_then(|s| s.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("passed"),
+            "full E2E surface `{key}` did not pass: {full_stdout}"
+        );
+    }
+    let cross = full_doc
+        .get("results")
+        .and_then(|r| r.get("edit_retry"))
+        .and_then(|e| e.get("cross_surface_agreed"))
+        .expect("cross_surface_agreed in full E2E");
+    let expected_op = cross
+        .get("cli")
+        .and_then(|s| s.get("op_id"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .expect("non-empty cli op_id");
+    let expected_seq = cross
+        .get("cli")
+        .and_then(|s| s.get("witness_seq"))
+        .and_then(JsonValue::as_i64)
+        .filter(|&n| n > 0)
+        .expect("positive cli witness_seq");
+    for key in ["direct", "live_socket", "nervec_fos"] {
+        assert_eq!(
+            cross
+                .get(key)
+                .and_then(|s| s.get("op_id"))
+                .and_then(JsonValue::as_str),
+            Some(expected_op),
+            "cross-surface `{key}` op_id diverged from cli: {full_stdout}"
+        );
+        assert_eq!(
+            cross
+                .get(key)
+                .and_then(|s| s.get("witness_seq"))
+                .and_then(JsonValue::as_i64),
+            Some(expected_seq),
+            "cross-surface `{key}` witness_seq diverged from cli: {full_stdout}"
+        );
+    }
+    assert_eq!(
+        full_surfaces
+            .get("mcp")
+            .and_then(|m| m.get("fos_mcp_serve"))
+            .and_then(JsonValue::as_str),
+        Some("passed"),
+        "full E2E did not verify fos mcp serve: {full_stdout}"
+    );
+    assert_eq!(
+        full_surfaces
+            .get("mcp")
+            .and_then(|m| m.get("stdio_recovery_frames"))
+            .and_then(JsonValue::as_i64),
+        Some(5),
+        "full E2E did not verify MCP stdio malformed-frame recovery: {full_stdout}"
+    );
+    // 5. Run live `fos-sh --plane-self-test --hosted-plane <plane>` exercising T1..T53 including `fos mcp serve`.
+    let pst = Command::new(&fos_sh_bin)
+        .args(["--plane-self-test", "--hosted-plane", plane_bin])
+        .output()
+        .expect("run fos-sh --plane-self-test");
+    let pst_stdout = String::from_utf8_lossy(&pst.stdout);
+    let pst_stderr = String::from_utf8_lossy(&pst.stderr);
+    assert!(
+        pst.status.success(),
+        "fos-sh --plane-self-test failed (rc={:?}):\nstdout:\n{pst_stdout}\nstderr:\n{pst_stderr}",
+        pst.status.code()
+    );
+    let pst_doc = parse_json(pst_stdout.trim()).expect("parse plane-self-test JSON");
+    assert_eq!(
+        pst_doc.get("all_passed").and_then(JsonValue::as_bool),
+        Some(true),
+        "plane-self-test report: {pst_stdout}"
+    );
+    assert_eq!(
+        pst_doc.get("cases").and_then(JsonValue::as_i64),
+        Some(53),
+        "plane-self-test case count: {pst_stdout}"
+    );
+    assert_eq!(
+        pst_doc
+            .get("mcp_serve_verified")
+            .and_then(JsonValue::as_bool),
+        Some(true),
+        "plane-self-test missing mcp_serve_verified: {pst_stdout}"
+    );
 }
 
 fn run_cli_json(bin: &str, args: &[&str]) -> (bool, JsonValue) {
@@ -2821,6 +3096,131 @@ fn verify_scoped_mcp(server: &HostedServer) {
     assert!(!reply.to_canonical_string().contains("child_budgets"));
     drop(first);
     drop(second);
+
+    // Exercise the live `hosted-plane mcp-stdio` adapter directly on the same
+    // profile: malformed JSON (-32700), malformed notifications without stream
+    // desync (-32600), and invalid IDs (-32600) must all return typed protocol
+    // errors while keeping subsequent valid requests aligned; an injected
+    // mismatched response ID must still fail closed.
+    let profile_dir = server.mcp_socket().parent().unwrap();
+    let stdio_script = [
+        INIT,
+        READY,
+        "{not-json",
+        r#"{"jsonrpc":"1.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized","extra":1}"#,
+        r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":42,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"fos_workspace_situation","arguments":{"workspace":"bound","fields":"budget_total"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mut stdio_child = std::process::Command::new(env!("CARGO_BIN_EXE_hosted-plane"))
+        .args(["mcp-stdio", "--profile"])
+        .arg(profile_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn hosted-plane mcp-stdio");
+    stdio_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdio_script.as_bytes())
+        .unwrap();
+    let stdio_out = stdio_child.wait_with_output().unwrap();
+    assert!(
+        stdio_out.status.success(),
+        "mcp-stdio recovery script failed: status={:?} stderr={}",
+        stdio_out.status.code(),
+        String::from_utf8_lossy(&stdio_out.stderr)
+    );
+    let stdio_replies: Vec<JsonValue> = String::from_utf8_lossy(&stdio_out.stdout)
+        .lines()
+        .map(|l| parse_json(l).expect("valid JSON-RPC reply line"))
+        .collect();
+    assert_eq!(
+        stdio_replies.len(),
+        7,
+        "expected 7 replies (1 notification silent): {stdio_replies:?}"
+    );
+    assert_eq!(stdio_replies[0].get("id"), Some(&JsonValue::Int(7)));
+    assert_eq!(stdio_replies[1].get("id"), Some(&JsonValue::Null));
+    assert_eq!(error(&stdio_replies[1]), -32700);
+    assert_eq!(stdio_replies[2].get("id"), Some(&JsonValue::Null));
+    assert_eq!(error(&stdio_replies[2]), -32600);
+    assert_eq!(stdio_replies[3].get("id"), Some(&JsonValue::Null));
+    assert_eq!(error(&stdio_replies[3]), -32600);
+    assert_eq!(stdio_replies[4].get("id"), Some(&JsonValue::Null));
+    assert_eq!(error(&stdio_replies[4]), -32600);
+    assert_eq!(stdio_replies[5].get("id"), Some(&JsonValue::Int(42)));
+    assert!(stdio_replies[5].get("result").is_some());
+    assert_eq!(stdio_replies[6].get("id"), Some(&JsonValue::Int(43)));
+    assert_eq!(
+        stdio_replies[6]
+            .get("result")
+            .unwrap()
+            .get("structuredContent")
+            .unwrap()
+            .get("data")
+            .unwrap()
+            .get("budget_total")
+            .unwrap()
+            .as_str(),
+        Some("200")
+    );
+
+    // Negative control: injected mismatched response ID on a valid request MUST
+    // still fail closed inside `serve_stdio`.
+    server
+        .state()
+        .lock()
+        .unwrap()
+        .faults_mut()
+        .mismatch_next_mcp_req_id = Some("forged-stdio-id".into());
+    let mismatch_wire =
+        format!("{INIT}\n{READY}\n{{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/list\"}}\n");
+    let mut bad_child = std::process::Command::new(env!("CARGO_BIN_EXE_hosted-plane"))
+        .args(["mcp-stdio", "--profile"])
+        .arg(profile_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn hosted-plane mcp-stdio mismatch control");
+    bad_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(mismatch_wire.as_bytes())
+        .unwrap();
+    let bad_out = bad_child.wait_with_output().unwrap();
+    assert!(
+        !bad_out.status.success(),
+        "mcp-stdio must fail closed on mismatched response id"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("MCP channel interrupted"),
+        "expected MCP channel interrupted error in stderr, got: {}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&bad_out.stdout).lines().count(),
+        1,
+        "mismatched tools/list reply must not be forwarded to stdout: {}",
+        String::from_utf8_lossy(&bad_out.stdout)
+    );
+    // Clear fault if not consumed (should have been consumed).
+    assert!(
+        server
+            .state()
+            .lock()
+            .unwrap()
+            .faults_mut()
+            .mismatch_next_mcp_req_id
+            .is_none()
+    );
 
     let empty = CleanupDir(temp_profile_dir("no-grant"));
     let restricted = HostedServer::start(ProfileJail::open(&empty.0).unwrap()).unwrap();

@@ -548,6 +548,24 @@ fn interrupted(reason: impl ToString) -> PlaneError {
     PlaneError::TransportInterrupted(reason.to_string())
 }
 
+fn is_valid_notification(request: &J) -> bool {
+    string(request, "jsonrpc") == Some("2.0")
+        && string(request, "method").is_some()
+        && only(request, &["jsonrpc", "id", "method", "params"])
+        && request.get("id").is_none()
+}
+
+fn expects_null_error_id(request: &J) -> bool {
+    string(request, "jsonrpc") != Some("2.0")
+        || string(request, "method").is_none()
+        || !only(request, &["jsonrpc", "id", "method", "params"])
+        || !matches!(request.get("id"), Some(J::Int(_) | J::Str(_)))
+}
+
+fn jsonrpc_error_code(response: &J) -> Option<i64> {
+    response.get("error")?.get("code")?.as_i64()
+}
+
 /// One child, one existing profile stream. This adapter has no server
 /// handle and cannot elevate a stdio client to the operator surface.
 pub fn serve_stdio(profile: &std::path::Path) -> Result<(), PlaneError> {
@@ -564,15 +582,43 @@ pub fn serve_stdio(profile: &std::path::Path) -> Result<(), PlaneError> {
     let mut output = io::stdout().lock();
     while !input.fill_buf().map_err(interrupted)?.is_empty() {
         let line = frame(&mut input).map_err(interrupted)?;
-        let request = parse_json(&line).map_err(interrupted)?;
-        send(peer.get_mut(), &request).map_err(interrupted)?;
-        if request.get("id").is_none() && string(&request, "method").is_some() {
-            continue;
-        }
-        let response = parse_json(&frame(&mut peer).map_err(interrupted)?).map_err(interrupted)?;
-        if response.get("id") != request.get("id") {
-            return Err(interrupted("MCP response id mismatch"));
-        }
+        let response = match parse_json(&line) {
+            Err(_) => {
+                // Forward the bounded raw line so mcp.sock produces the
+                // authoritative -32700 parse error without desynchronizing
+                // or terminating the stdio session.
+                peer.get_mut()
+                    .write_all(line.as_bytes())
+                    .and_then(|()| peer.get_mut().flush())
+                    .map_err(interrupted)?;
+                let response =
+                    parse_json(&frame(&mut peer).map_err(interrupted)?).map_err(interrupted)?;
+                if response.get("id") != Some(&J::Null)
+                    || jsonrpc_error_code(&response) != Some(-32700)
+                {
+                    return Err(interrupted("MCP parse-error reply mismatch"));
+                }
+                response
+            }
+            Ok(request) => {
+                send(peer.get_mut(), &request).map_err(interrupted)?;
+                if is_valid_notification(&request) {
+                    continue;
+                }
+                let response =
+                    parse_json(&frame(&mut peer).map_err(interrupted)?).map_err(interrupted)?;
+                if expects_null_error_id(&request) {
+                    if response.get("id") != Some(&J::Null)
+                        || jsonrpc_error_code(&response) != Some(-32600)
+                    {
+                        return Err(interrupted("MCP invalid-request reply mismatch"));
+                    }
+                } else if response.get("id") != request.get("id") {
+                    return Err(interrupted("MCP response id mismatch"));
+                }
+                response
+            }
+        };
         send(&mut output, &response).map_err(interrupted)?;
     }
     Ok(())

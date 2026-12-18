@@ -48,11 +48,52 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def file_sha256(path: Path | None) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def send_nerve_rpc(sock_path: Path, req: dict[str, object]) -> dict[str, object]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(8)
+        conn.connect(str(sock_path))
+        conn.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        with conn.makefile("rb") as stream:
+            raw = stream.readline(1048577)
+    if not raw:
+        raise ValueError("nerve.sock closed without reply")
+    return json.loads(raw.decode("utf-8"))
+
+
+def run_plane(plane_bin: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(plane_bin), *args],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
+def classify_missing_shell_exit(
+    *,
+    direct_ok: bool,
+    socket_ok: bool,
+    mcp_ok: bool,
+    nervec_ok: bool,
+    direct_only: bool,
+) -> int:
+    if not (direct_ok and socket_ok and mcp_ok and nervec_ok):
+        return 1
+    return 0 if direct_only else 2
 
 
 def find_bin(explicit: Path | None, candidates: tuple[Path, ...]) -> Path | None:
@@ -176,12 +217,28 @@ def intercept_reply(fos: Path, server: Path, proxy: Path, command: str, *, corru
     return lost, observed[0]["data"]
 
 
-def check_edit_retry(fos: Path, plane: Path, server: Path, profile: Path, workspace: Path) -> dict[str, object]:
+def check_edit_retry(
+    fos: Path,
+    plane: Path,
+    server: Path,
+    profile: Path,
+    workspace: Path,
+    *,
+    nervec: Path | None = None,
+    redactions: list[str] | None = None,
+) -> dict[str, object]:
     """Forward one real request and discard the acknowledged reply before the shell sees it."""
     journal = profile / "witness.log"
     other = "src/peer.rs"
     key = os.urandom(16).hex()
-    edit = "fos edit alice src/app.rs 'pub fn answer() -> u32 { 1 }'"
+    if redactions is not None:
+        redactions.append(key)
+    op_ref = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    before_bytes = (workspace / "src/app.rs").read_bytes()
+    before_digest = hashlib.sha256(before_bytes).hexdigest()
+    edit_payload = "pub fn answer() -> u32 { 1 }"
+    after_digest = hashlib.sha256(edit_payload.encode("utf-8")).hexdigest()
+    edit = f"fos edit alice src/app.rs '{edit_payload}'"
     opts = f" --cost 2 --idem {key}"
     proxy = profile.parent / "drop.sock"
 
@@ -203,6 +260,95 @@ def check_edit_retry(fos: Path, plane: Path, server: Path, profile: Path, worksp
     saved = json.loads(status.stdout)["data"]
     require(saved["op_id"] == original["op_id"] and saved["witness_seq"] == original["witness_seq"]
             and saved["replayed"] is True and saved["charged"] == 0, "receipt identity")
+
+    # Cross-surface agreement on the EXACT SAME stored operation (fos-zckc7.2):
+    # direct CLI, live nerve.sock (workspace.edit.status + op.reconcile), and nervec fos.
+    direct_st = run_plane(
+        plane,
+        [
+            "workspace-edit-status",
+            "--profile", str(profile),
+            "--workspace", str(workspace),
+            "--agent", "alice",
+            "--idempotency-key", key,
+        ],
+    )
+    require(direct_st.returncode == 0 and key not in direct_st.stdout + direct_st.stderr, "direct cross-surface status")
+    direct_saved = json.loads(direct_st.stdout)["data"]
+    require(
+        direct_saved["op_id"] == saved["op_id"]
+        and direct_saved["witness_seq"] == saved["witness_seq"]
+        and direct_saved["post_digest"] == saved["post_digest"]
+        and direct_saved["cost"] == 2
+        and direct_saved["charged"] == 0
+        and direct_saved["replayed"] is True,
+        "direct cross-surface receipt agreement",
+    )
+    sock_st = send_nerve_rpc(
+        server,
+        {
+            "request_id": f"zckc72-sock-status-{op_ref}",
+            "surface": "fos",
+            "principal": "alice",
+            "tool_participating": True,
+            "op_id": f"op-zckc72-sock-status-{op_ref}",
+            "method": "workspace.edit.status",
+            "args": {"idempotency_key": key},
+        },
+    )
+    require(sock_st.get("ok") is True and sock_st["data"] == saved, "live_socket status agreement")
+    sock_rec = send_nerve_rpc(
+        server,
+        {
+            "request_id": f"zckc72-sock-reconcile-{op_ref}",
+            "surface": "fos",
+            "principal": "alice",
+            "tool_participating": True,
+            "op_id": f"op-zckc72-sock-reconcile-{op_ref}",
+            "method": "op.reconcile",
+            "args": {"op_id": saved["op_id"]},
+        },
+    )
+    require(
+        sock_rec.get("ok") is True
+        and sock_rec["data"]["op_id"] == saved["op_id"]
+        and sock_rec["data"]["status"] == "Committed"
+        and sock_rec["data"]["commit_seq"] == saved["witness_seq"]
+        and sock_rec["data"]["execution_count"] == 1
+        and sock_rec["data"]["effect_repeated"] is False,
+        "live_socket op.reconcile agreement",
+    )
+    nervec_surface: dict[str, object]
+    if nervec is not None:
+        nv = subprocess.run(
+            [
+                str(nervec),
+                "fos",
+                "--nerve", str(ROOT / "nerve/workspace.nerve"),
+                "workspace", "edit-status",
+                "--principal", "alice",
+                "--idempotency-key", key,
+                "--plane-socket", str(server),
+                "--format", "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        require(nv.returncode == 0 and key not in nv.stdout + nv.stderr, "nervec_fos status")
+        nv_data = json.loads(nv.stdout)["data"]
+        require(
+            nv_data["op_id"] == saved["op_id"]
+            and nv_data["witness_seq"] == saved["witness_seq"]
+            and nv_data["post_digest"] == saved["post_digest"]
+            and nv_data["charged"] == 0
+            and nv_data["replayed"] is True,
+            "nervec_fos cross-surface receipt agreement",
+        )
+        nervec_surface = {"status": "passed", "op_id": nv_data["op_id"], "witness_seq": nv_data["witness_seq"]}
+    else:
+        nervec_surface = {"status": "did-not-run", "reason": "nervec binary not supplied"}
+    require(journal.read_bytes() == cut, "cross-surface read-only status")
 
     # Start a separate server with only the verified journal. No in-memory
     # state, Atlas file or Depot objects can supply the original receipt.
@@ -315,9 +461,726 @@ def check_edit_retry(fos: Path, plane: Path, server: Path, profile: Path, worksp
         bad_rep, _ = intercept_reply(fos, server, profile.parent / f"edit-{tag}.sock", cmd, corrupt=corruption)
         require(bad_rep.returncode == expect_rc and json.loads(bad_rep.stdout)["error"]["code"] == expect_code,
                 f"corrupted edit receipt {tag}")
-    return {"witness_seq": saved["witness_seq"], "charges": len(commits), "available": budget[0]["available"],
-            "cold_status_reads": done["handled_requests"], "concurrent_commits": len(new_commits),
-            "witness_sha256": hashlib.sha256(cut).hexdigest(), "conflicts": ["target", "cost", "content"]}
+    return {
+        "redacted_op_ref": op_ref,
+        "op_id": saved["op_id"],
+        "witness_seq": saved["witness_seq"],
+        "charges": len(commits),
+        "spend": 2,
+        "available": budget[0]["available"],
+        "before_digest": before_digest,
+        "after_digest": after_digest,
+        "cold_status_reads": done["handled_requests"],
+        "concurrent_commits": len(new_commits),
+        "witness_sha256": hashlib.sha256(cut).hexdigest(),
+        "conflicts": ["target", "cost", "content"],
+        "cross_surface_agreed": {
+            "cli": {"status": "passed", "op_id": saved["op_id"], "witness_seq": saved["witness_seq"]},
+            "direct": {"status": "passed", "op_id": direct_saved["op_id"], "witness_seq": direct_saved["witness_seq"]},
+            "live_socket": {"status": "passed", "op_id": sock_st["data"]["op_id"], "witness_seq": sock_st["data"]["witness_seq"]},
+            "nervec_fos": nervec_surface,
+        },
+        "teardown": "clean",
+    }
+
+
+def check_direct_edit_retry(plane: Path, root: Path, *, redactions: list[str]) -> dict[str, object]:
+    """Direct hosted-plane workspace-edit regression (fos-zckc7.2): runs with zero shell dependency."""
+    def require(ok: bool, step: str) -> None:
+        if not ok:
+            raise ValueError(f"direct edit regression diverged at {step}")
+
+    profile = root / "direct-prof"
+    workspace = root / "direct-ws"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src/app.rs").write_bytes(b"A")
+    (workspace / "src/peer.rs").write_bytes(b"P")
+    (workspace / "src/bob.rs").write_bytes(b"B0")
+    key = os.urandom(16).hex()
+    fresh_key = os.urandom(16).hex()
+    private_b = f"B-private-{os.urandom(8).hex()}"
+    redactions.extend([key, fresh_key, private_b])
+    op_ref = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    before_digest = hashlib.sha256(b"A").hexdigest()
+    after_digest = hashlib.sha256(private_b.encode("utf-8")).hexdigest()
+
+    require(
+        run_plane(plane, ["workspace-init", "--profile", str(profile), "--workspace", str(workspace),
+                          "--budget", "1000", "--cleanup-reserve", "50", "--final-turn-reserve", "50"]).returncode == 0,
+        "workspace-init",
+    )
+    require(
+        run_plane(plane, ["workspace-budget-carve", "--profile", str(profile), "--workspace", str(workspace),
+                          "--agent", "alice", "--amount", "100", "--cleanup-reserve", "5", "--final-turn-reserve", "5"]).returncode == 0,
+        "budget-carve",
+    )
+    for rel in ("src/app.rs", "src/peer.rs"):
+        require(
+            run_plane(plane, ["workspace-lease", "acquire", "--profile", str(profile), "--workspace", str(workspace),
+                              "--agent", "alice", "--path", rel, "--reason", "fos-zckc7.2-direct"]).returncode == 0,
+            f"lease {rel}",
+        )
+
+    first = run_plane(
+        plane,
+        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
+         "--agent", "alice", "--path", "src/app.rs", "--content", private_b, "--cost", "2", "--idempotency-key", key],
+    )
+    require(first.returncode == 0 and key not in first.stdout + first.stderr and private_b not in first.stdout + first.stderr, "first edit")
+    orig = json.loads(first.stdout)["data"]
+    require(
+        orig["charged"] == 2
+        and orig["replayed"] is False
+        and orig["budget_available_after"] == 88
+        and (workspace / "src/app.rs").read_text(encoding="utf-8") == private_b
+        and (workspace / "src/peer.rs").read_bytes() == b"P",
+        "first edit state",
+    )
+    journal = profile / "witness.log"
+    cut = journal.read_bytes()
+    require(key.encode("utf-8") not in cut and private_b.encode("utf-8") not in cut, "key/content non-disclosure")
+
+    status = run_plane(
+        plane,
+        ["workspace-edit-status", "--profile", str(profile), "--workspace", str(workspace),
+         "--agent", "alice", "--idempotency-key", key],
+    )
+    require(
+        status.returncode == 0
+        and key not in status.stdout + status.stderr
+        and private_b not in status.stdout + status.stderr,
+        "status lookup",
+    )
+    saved = json.loads(status.stdout)["data"]
+    require(
+        saved["op_id"] == orig["op_id"]
+        and saved["witness_seq"] == orig["witness_seq"]
+        and saved["post_digest"] == orig["post_digest"]
+        and saved["charged"] == 0
+        and saved["replayed"] is True
+        and journal.read_bytes() == cut,
+        "status read-only agreement",
+    )
+
+    exact = run_plane(
+        plane,
+        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
+         "--agent", "alice", "--path", "src/app.rs", "--content", private_b, "--cost", "2", "--idempotency-key", key],
+    )
+    require(
+        exact.returncode == 0
+        and key not in exact.stdout + exact.stderr
+        and private_b not in exact.stdout + exact.stderr,
+        "exact replay",
+    )
+    exact_d = json.loads(exact.stdout)["data"]
+    require(
+        exact_d["op_id"] == orig["op_id"]
+        and exact_d["witness_seq"] == orig["witness_seq"]
+        and exact_d["charged"] == 0
+        and exact_d["replayed"] is True
+        and journal.read_bytes() == cut,
+        "exact replay zero charge",
+    )
+
+    for label, rel, body, cost in (
+        ("target", "src/peer.rs", private_b, "2"),
+        ("cost", "src/app.rs", private_b, "3"),
+        ("content", "src/app.rs", "changed-body", "2"),
+    ):
+        conf = run_plane(
+            plane,
+            ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
+             "--agent", "alice", "--path", rel, "--content", body, "--cost", cost, "--idempotency-key", key],
+        )
+        require(
+            conf.returncode == 4
+            and key not in conf.stdout + conf.stderr
+            and private_b not in conf.stdout + conf.stderr
+            and json.loads(conf.stdout)["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+            and journal.read_bytes() == cut
+            and (workspace / "src/app.rs").read_text(encoding="utf-8") == private_b
+            and (workspace / "src/peer.rs").read_bytes() == b"P",
+            f"conflict {label}",
+        )
+
+    # Independent Witness balance reconstruction vs Atlas situation
+    rows = [json.loads(line) for line in cut.splitlines()]
+    commits = [r for r in rows if r["kind"] == "OpCommit" and r["payload"].get("method") == "workspace.edit"]
+    require(len(commits) == 1 and commits[0]["op_id"] == orig["op_id"] and commits[0]["seq"] == orig["witness_seq"], "witness commit count")
+    sit = run_plane(plane, ["workspace-situation", "--profile", str(profile), "--workspace", str(workspace)])
+    require(sit.returncode == 0, "workspace-situation")
+    sit_d = json.loads(sit.stdout)["data"]
+    alice_b = [b["budget"] for b in sit_d["child_budgets"] if b["agent"] == "alice"]
+    require(len(alice_b) == 1 and alice_b[0]["spent"] == 2 and alice_b[0]["available"] == 88, "atlas balance reconciliation")
+
+    # Scoped uniqueness on the real binary: distinct principal `bob` may use the exact same key independently
+    require(
+        run_plane(plane, ["workspace-budget-carve", "--profile", str(profile), "--workspace", str(workspace),
+                          "--agent", "bob", "--amount", "50", "--cleanup-reserve", "5", "--final-turn-reserve", "5"]).returncode == 0,
+        "bob budget-carve",
+    )
+    require(
+        run_plane(plane, ["workspace-lease", "acquire", "--profile", str(profile), "--workspace", str(workspace),
+                          "--agent", "bob", "--path", "src/bob.rs", "--reason", "fos-zckc7.2-scoped"]).returncode == 0,
+        "bob lease",
+    )
+    bob_edit = run_plane(
+        plane,
+        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
+         "--agent", "bob", "--path", "src/bob.rs", "--content", "B1", "--cost", "2", "--idempotency-key", key],
+    )
+    require(bob_edit.returncode == 0 and key not in bob_edit.stdout + bob_edit.stderr, "bob scoped same key")
+    bob_d = json.loads(bob_edit.stdout)["data"]
+    require(
+        bob_d["op_id"] != orig["op_id"]
+        and bob_d["charged"] == 2
+        and bob_d["replayed"] is False
+        and bob_d["budget_available_after"] == 38
+        and (workspace / "src/bob.rs").read_bytes() == b"B1"
+        and (workspace / "src/app.rs").read_text(encoding="utf-8") == private_b,
+        "bob scoped key isolation",
+    )
+
+    # Fresh key on second file must still succeed
+    second = run_plane(
+        plane,
+        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
+         "--agent", "alice", "--path", "src/peer.rs", "--content", "Q", "--cost", "2", "--idempotency-key", fresh_key],
+    )
+    require(second.returncode == 0, "fresh key second file")
+    second_d = json.loads(second.stdout)["data"]
+    require(
+        second_d["charged"] == 2
+        and second_d["replayed"] is False
+        and second_d["budget_available_after"] == 86
+        and (workspace / "src/peer.rs").read_bytes() == b"Q",
+        "fresh key second file state",
+    )
+
+    # Malformed/duplicate direct CLI flag controls must fail with exit 2
+    for bad_args in (
+        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace), "--agent", "alice",
+         "--path", "src/peer.rs", "--content", "x", "--idempotency-key", "--cost", "2"],
+        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace), "--agent", "alice",
+         "--path", "src/peer.rs", "--content", "x", "--cost", "1", "--cost", "2"],
+        ["workspace-edit-status", "--profile", str(profile), "--workspace", str(workspace), "--agent", "alice",
+         "--idempotency-key", key, "--content", "nope"],
+    ):
+        require(run_plane(plane, bad_args).returncode == 2, f"malformed direct args {bad_args[0]}")
+
+    return {
+        "status": "passed",
+        "redacted_op_ref": op_ref,
+        "op_id": orig["op_id"],
+        "commit_seq": orig["witness_seq"],
+        "spend": 2,
+        "available_after_first": 88,
+        "available_after_second": 86,
+        "before_digest": before_digest,
+        "after_digest": after_digest,
+        "conflicts": ["target", "cost", "content"],
+        "first_divergence": None,
+        "teardown": "clean",
+    }
+
+
+def check_live_socket_edit_retry(
+    plane: Path,
+    root: Path,
+    nervec: Path | None,
+    *,
+    fastmcp: Path | None = None,
+    redactions: list[str],
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Live nerve.sock + cold-restart + optional nervec_fos regression without requiring fos-sh."""
+    def require(ok: bool, step: str) -> None:
+        if not ok:
+            raise ValueError(f"live_socket edit regression diverged at {step}")
+
+    profile = root / "sock-prof"
+    workspace = root / "sock-ws"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src/app.rs").write_bytes(b"A")
+    (workspace / "src/peer.rs").write_bytes(b"P")
+    (workspace / "src/bob.rs").write_bytes(b"B0")
+    key = os.urandom(16).hex()
+    fresh_key = os.urandom(16).hex()
+    private_b = f"B-sock-{os.urandom(8).hex()}"
+    redactions.extend([key, fresh_key, private_b])
+    op_ref = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+    require(
+        run_plane(plane, ["workspace-init", "--profile", str(profile), "--workspace", str(workspace),
+                          "--budget", "1000", "--cleanup-reserve", "50", "--final-turn-reserve", "50"]).returncode == 0,
+        "init",
+    )
+    require(
+        run_plane(plane, ["workspace-budget-carve", "--profile", str(profile), "--workspace", str(workspace),
+                          "--agent", "alice", "--amount", "100", "--cleanup-reserve", "5", "--final-turn-reserve", "5"]).returncode == 0,
+        "carve",
+    )
+    for rel in ("src/app.rs", "src/peer.rs"):
+        require(
+            run_plane(plane, ["workspace-lease", "acquire", "--profile", str(profile), "--workspace", str(workspace),
+                              "--agent", "alice", "--path", rel, "--reason", "fos-zckc7.2-socket"]).returncode == 0,
+            f"lease {rel}",
+        )
+
+    srv = subprocess.Popen(
+        [str(plane), "workspace-serve", "--profile", str(profile), "--workspace", str(workspace), "--timeout-secs", "30"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    nervec_res: dict[str, object] = {"status": "did-not-run", "reason": "nervec binary not supplied"}
+    try:
+        require(srv.stdout is not None and bool(select.select([srv.stdout], [], [], 8)[0]), "serve ready")
+        ready = json.loads(srv.stdout.readline())
+        require(ready.get("event") == "workspace.serve.ready", "ready event")
+        nerve_sock = Path(ready["nerve_sock"])
+
+        # Drop first reply through a real relay AFTER upstream Witness commit
+        proxy = root / "sock-drop.sock"
+        observed: list[dict[str, object]] = []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.settimeout(5)
+            listener.bind(str(proxy))
+            listener.listen(1)
+
+            def drop_once() -> None:
+                try:
+                    client, _ = listener.accept()
+                    with client, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
+                        client.settimeout(5)
+                        upstream.settimeout(5)
+                        upstream.connect(str(nerve_sock))
+                        with client.makefile("rb") as req_s, upstream.makefile("rb") as rep_s:
+                            upstream.sendall(req_s.readline(65537))
+                            observed.append(json.loads(rep_s.readline(1048577)))
+                except (OSError, ValueError):
+                    return
+
+            t = threading.Thread(target=drop_once)
+            t.start()
+            client_saw_drop = False
+            try:
+                send_nerve_rpc(
+                    proxy,
+                    {
+                        "request_id": f"sock-edit-{op_ref}",
+                        "surface": "fos",
+                        "principal": "alice",
+                        "tool_participating": True,
+                        "op_id": f"op-sock-edit-{op_ref}",
+                        "method": "workspace.edit",
+                        "args": {"path": "src/app.rs", "content": private_b, "cost": 2, "idempotency_key": key},
+                    },
+                )
+            except (OSError, ValueError):
+                client_saw_drop = True
+            finally:
+                t.join(timeout=10)
+        require(client_saw_drop and len(observed) == 1 and observed[0].get("ok") is True, "lost reply drop")
+        orig = observed[0]["data"]
+        assert isinstance(orig, dict)
+        require(orig["charged"] == 2 and orig["replayed"] is False, "first charge")
+
+        journal = profile / "witness.log"
+        cut = journal.read_bytes()
+        require(key.encode("utf-8") not in cut and private_b.encode("utf-8") not in cut, "journal non-disclosure")
+
+        st = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-st-{op_ref}",
+                "surface": "fos",
+                "principal": "alice",
+                "tool_participating": True,
+                "op_id": f"op-sock-st-{op_ref}",
+                "method": "workspace.edit.status",
+                "args": {"idempotency_key": key},
+            },
+        )
+        require(st.get("ok") is True, "status recovery")
+        saved = st["data"]
+        assert isinstance(saved, dict)
+        require(
+            saved["op_id"] == orig["op_id"]
+            and saved["witness_seq"] == orig["witness_seq"]
+            and saved["charged"] == 0
+            and saved["replayed"] is True,
+            "status receipt match",
+        )
+
+        # Reconcile via live op.reconcile on the same socket
+        sock_rec = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-rec-{op_ref}",
+                "surface": "fos",
+                "principal": "alice",
+                "tool_participating": True,
+                "op_id": f"op-sock-rec-{op_ref}",
+                "method": "op.reconcile",
+                "args": {"op_id": saved["op_id"]},
+            },
+        )
+        require(
+            sock_rec.get("ok") is True
+            and sock_rec["data"]["op_id"] == saved["op_id"]
+            and sock_rec["data"]["status"] == "Committed"
+            and sock_rec["data"]["commit_seq"] == saved["witness_seq"]
+            and sock_rec["data"]["execution_count"] == 1
+            and sock_rec["data"]["effect_repeated"] is False,
+            "socket op.reconcile agreement",
+        )
+
+        # Direct hosted-plane agrees with live socket
+        direct_st = run_plane(
+            plane,
+            ["workspace-edit-status", "--profile", str(profile), "--workspace", str(workspace),
+             "--agent", "alice", "--idempotency-key", key],
+        )
+        require(direct_st.returncode == 0 and json.loads(direct_st.stdout)["data"] == saved, "direct vs socket agreement")
+
+        # Optional nervec fos surface agrees on the exact same stored operation
+        if nervec is not None:
+            nv = subprocess.run(
+                [
+                    str(nervec), "fos", "--nerve", str(ROOT / "nerve/workspace.nerve"),
+                    "workspace", "edit-status", "--principal", "alice", "--idempotency-key", key,
+                    "--plane-socket", str(nerve_sock), "--format", "json",
+                ],
+                capture_output=True, text=True, timeout=20,
+            )
+            require(nv.returncode == 0 and key not in nv.stdout + nv.stderr, "nervec_fos status")
+            nv_d = json.loads(nv.stdout)["data"]
+            require(
+                nv_d["op_id"] == saved["op_id"]
+                and nv_d["witness_seq"] == saved["witness_seq"]
+                and nv_d["charged"] == 0
+                and nv_d["replayed"] is True,
+                "nervec_fos receipt agreement",
+            )
+            nervec_res = {"status": "passed", "op_id": nv_d["op_id"], "witness_seq": nv_d["witness_seq"]}
+
+        # Cold restart from witness.log alone (empty Atlas / no Depot)
+        cold_prof = root / "sock-cold"
+        cold_prof.mkdir(mode=0o700)
+        (cold_prof / "witness.log").write_bytes(cut)
+        cold = subprocess.Popen(
+            [str(plane), "workspace-serve", "--profile", str(cold_prof), "--workspace", str(workspace),
+             "--max-requests", "1", "--timeout-secs", "10"],
+            stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            require(cold.stdout is not None and bool(select.select([cold.stdout], [], [], 8)[0]), "cold ready")
+            cold_ready = json.loads(cold.stdout.readline())
+            cold_st = send_nerve_rpc(
+                Path(cold_ready["nerve_sock"]),
+                {
+                    "request_id": f"cold-st-{op_ref}",
+                    "surface": "fos",
+                    "principal": "alice",
+                    "tool_participating": True,
+                    "op_id": f"op-cold-st-{op_ref}",
+                    "method": "workspace.edit.status",
+                    "args": {"idempotency_key": key},
+                },
+            )
+            require(cold_st.get("ok") is True and cold_st["data"] == saved, "cold status agreement")
+            require(cold.wait(timeout=12) == 0 and (cold_prof / "witness.log").read_bytes() == cut, "cold teardown")
+        finally:
+            if cold.poll() is None:
+                cold.kill()
+                cold.wait(timeout=5)
+            if cold.stdout is not None:
+                cold.stdout.close()
+
+        # Exact replay + target/cost/content conflicts + fresh key on second file
+        exact = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-exact-{op_ref}",
+                "surface": "fos",
+                "principal": "alice",
+                "tool_participating": True,
+                "op_id": f"op-sock-exact-{op_ref}",
+                "method": "workspace.edit",
+                "args": {"path": "src/app.rs", "content": private_b, "cost": 2, "idempotency_key": key},
+            },
+        )
+        require(exact.get("ok") is True and exact["data"] == saved and journal.read_bytes() == cut, "exact socket replay")
+
+        for label, rel, body, cost in (
+            ("target", "src/peer.rs", private_b, 2),
+            ("cost", "src/app.rs", private_b, 3),
+            ("content", "src/app.rs", "changed-sock", 2),
+        ):
+            conf = send_nerve_rpc(
+                nerve_sock,
+                {
+                    "request_id": f"sock-conf-{label}-{op_ref}",
+                    "surface": "fos",
+                    "principal": "alice",
+                    "tool_participating": True,
+                    "op_id": f"op-sock-conf-{label}-{op_ref}",
+                    "method": "workspace.edit",
+                    "args": {"path": rel, "content": body, "cost": cost, "idempotency_key": key},
+                },
+            )
+            require(
+                conf.get("ok") is False
+                and conf["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+                and journal.read_bytes() == cut,
+                f"socket conflict {label}",
+            )
+
+        fresh = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-fresh-{op_ref}",
+                "surface": "fos",
+                "principal": "alice",
+                "tool_participating": True,
+                "op_id": f"op-sock-fresh-{op_ref}",
+                "method": "workspace.edit",
+                "args": {"path": "src/peer.rs", "content": "Q", "cost": 2, "idempotency_key": fresh_key},
+            },
+        )
+        require(
+            fresh.get("ok") is True
+            and fresh["data"]["charged"] == 2
+            and fresh["data"]["replayed"] is False
+            and (workspace / "src/peer.rs").read_bytes() == b"Q",
+            "socket fresh key",
+        )
+
+        # Also exercise MCP on this running workspace-serve profile
+        mcp_res = {"status": "passed", **check_mcp(plane, profile, fastmcp, nervec)}
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait(timeout=5)
+        if srv.stdout is not None:
+            srv.stdout.close()
+        if srv.stderr is not None:
+            srv.stderr.close()
+
+    return (
+        {
+            "status": "passed",
+            "redacted_op_ref": op_ref,
+            "op_id": saved["op_id"],
+            "commit_seq": saved["witness_seq"],
+            "spend": 2,
+            "available_after_first": 88,
+            "conflicts": ["target", "cost", "content"],
+            "cold_restart_verified": True,
+            "mcp": mcp_res,
+            "first_divergence": None,
+            "teardown": "clean",
+        },
+        nervec_res,
+    )
+
+
+class _ReferenceEditAdapter:
+    """In-memory model of fos-zckc7.1/fos-zckc7.2 workspace.edit retry contract with injectable mutants."""
+
+    def __init__(self, *, mutant: str | None = None) -> None:
+        self.mutant = mutant
+        self.files: dict[str, bytes] = {"src/app.rs": b"A", "src/peer.rs": b"P"}
+        self.budgets: dict[str, int] = {"alice": 90, "bob": 40}
+        self.seq = 10
+        self.records: dict[tuple[str, ...], dict[str, object]] = {}
+        self.witness: list[str] = []
+
+    def submit(self, agent: str, path: str, content: str, cost: int, key: str) -> dict[str, object]:
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        lookup = (agent, path, key) if self.mutant == "old_agent_path_key_lookup" else (agent, key)
+        existing = self.records.get(lookup)
+        if existing is not None:
+            same_target = existing["path"] == path
+            same_content = existing["post_digest"] == digest
+            same_cost = True if self.mutant == "content_only_comparison" else (existing["cost"] == cost)
+            if not (same_target and same_content and same_cost):
+                return {"ok": False, "error": {"code": "IDEMPOTENCY_CONFLICT"}}
+            charged = cost if self.mutant == "double_charge_on_replay" else 0
+            if charged:
+                self.budgets[agent] -= charged
+            return {
+                "ok": True,
+                "data": {
+                    "op_id": existing["op_id"],
+                    "witness_seq": existing["witness_seq"],
+                    "post_digest": existing["post_digest"],
+                    "cost": existing["cost"],
+                    "charged": charged,
+                    "replayed": True,
+                    "budget_available_after": self.budgets[agent],
+                },
+            }
+        self.seq += 1
+        op_id = f"op-edit-{self.seq}"
+        self.budgets[agent] -= cost
+        self.files[path] = content.encode("utf-8")
+        rec = {
+            "op_id": op_id,
+            "path": path,
+            "post_digest": digest,
+            "cost": cost,
+            "witness_seq": self.seq,
+        }
+        self.records[lookup] = rec
+        log_key = key if self.mutant == "raw_key_disclosure" else hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+        self.witness.append(f"{op_id}:{log_key}")
+        return {
+            "ok": True,
+            "data": {
+                "op_id": op_id,
+                "witness_seq": self.seq,
+                "post_digest": digest,
+                "cost": cost,
+                "charged": cost,
+                "replayed": False,
+                "budget_available_after": self.budgets[agent],
+            },
+        }
+
+    def status(self, agent: str, key: str, *, surface: str = "cli") -> dict[str, object]:
+        matches = [rec for k, rec in self.records.items() if k[0] == agent and k[-1] == key]
+        if not matches:
+            return {"ok": False, "error": {"code": "NOT_FOUND"}}
+        rec = matches[0]
+        op_id = f"{rec['op_id']}-wrong" if (self.mutant == "cross_surface_op_mismatch" and surface != "cli") else rec["op_id"]
+        return {
+            "ok": True,
+            "data": {
+                "op_id": op_id,
+                "witness_seq": rec["witness_seq"],
+                "post_digest": rec["post_digest"],
+                "cost": rec["cost"],
+                "charged": 0,
+                "replayed": True,
+            },
+        }
+
+
+def verify_edit_retry_protocol(adapter: _ReferenceEditAdapter) -> tuple[bool, str | None]:
+    """Independent protocol verifier for fos-zckc7.2; returns (passed, first_divergence)."""
+    key = "k-unit-secret-9f8e7d6c"
+    first = adapter.submit("alice", "src/app.rs", "B", 2, key)
+    if not first.get("ok"):
+        return False, "first_edit"
+    orig = first["data"]
+    assert isinstance(orig, dict)
+    if orig["charged"] != 2 or orig["replayed"] is not False or adapter.budgets["alice"] != 88:
+        return False, "first_charge"
+    if any(key in line for line in adapter.witness):
+        return False, "key_disclosure"
+    cli_st = adapter.status("alice", key, surface="cli")
+    direct_st = adapter.status("alice", key, surface="direct")
+    if not (cli_st.get("ok") and direct_st.get("ok") and cli_st["data"] == direct_st["data"]):
+        return False, "cross_surface_agreement"
+    exact = adapter.submit("alice", "src/app.rs", "B", 2, key)
+    if (
+        not exact.get("ok")
+        or exact["data"]["charged"] != 0
+        or exact["data"]["replayed"] is not True
+        or exact["data"]["op_id"] != orig["op_id"]
+        or adapter.budgets["alice"] != 88
+    ):
+        return False, "exact_replay"
+    target_conf = adapter.submit("alice", "src/peer.rs", "B", 2, key)
+    if (
+        target_conf.get("ok") is not False
+        or target_conf["error"]["code"] != "IDEMPOTENCY_CONFLICT"
+        or adapter.files["src/peer.rs"] != b"P"
+        or adapter.budgets["alice"] != 88
+    ):
+        return False, "target_conflict"
+    cost_conf = adapter.submit("alice", "src/app.rs", "B", 3, key)
+    if (
+        cost_conf.get("ok") is not False
+        or cost_conf["error"]["code"] != "IDEMPOTENCY_CONFLICT"
+        or adapter.budgets["alice"] != 88
+    ):
+        return False, "cost_conflict"
+    content_conf = adapter.submit("alice", "src/app.rs", "C", 2, key)
+    if (
+        content_conf.get("ok") is not False
+        or content_conf["error"]["code"] != "IDEMPOTENCY_CONFLICT"
+        or adapter.files["src/app.rs"] != b"B"
+        or adapter.budgets["alice"] != 88
+    ):
+        return False, "content_conflict"
+    # Scoped uniqueness: distinct principal `bob` may use the same key independently.
+    bob_edit = adapter.submit("bob", "src/peer.rs", "P2", 2, key)
+    if not bob_edit.get("ok") or bob_edit["data"]["charged"] != 2 or adapter.budgets["bob"] != 38:
+        return False, "scoped_uniqueness"
+    # Fresh key for alice on second file still succeeds.
+    fresh = adapter.submit("alice", "src/peer.rs", "Q", 2, "k-unit-fresh-2")
+    if not fresh.get("ok") or fresh["data"]["charged"] != 2 or adapter.files["src/peer.rs"] != b"Q":
+        return False, "fresh_key"
+    return True, None
+
+
+def run_edit_retry_unit_controls() -> int:
+    """Standalone fos-zckc7.2 seeded-mutant + contract unit suite (no binaries required)."""
+    checks: list[dict[str, object]] = []
+
+    def record(name: str, ok: bool, expected: str, observed: str) -> None:
+        checks.append({
+            "case": name,
+            "status": "passed" if ok else "failed",
+            "expected": expected,
+            "observed": observed,
+        })
+
+    ok, div = verify_edit_retry_protocol(_ReferenceEditAdapter())
+    record("valid_reference_protocol", ok and div is None, "passed/None", f"{ok}/{div}")
+
+    for mutant, expected_div in (
+        ("old_agent_path_key_lookup", "target_conflict"),
+        ("content_only_comparison", "cost_conflict"),
+        ("double_charge_on_replay", "exact_replay"),
+        ("raw_key_disclosure", "key_disclosure"),
+        ("cross_surface_op_mismatch", "cross_surface_agreement"),
+    ):
+        m_ok, m_div = verify_edit_retry_protocol(_ReferenceEditAdapter(mutant=mutant))
+        record(
+            f"seeded_{mutant}",
+            (not m_ok) and m_div == expected_div,
+            f"failed/{expected_div}",
+            f"{'passed' if m_ok else 'failed'}/{m_div}",
+        )
+
+    # Missing-shell three-state exit disposition controls (Doctrine C5)
+    rc_missing_ok = classify_missing_shell_exit(direct_ok=True, socket_ok=True, mcp_ok=True, nervec_ok=True, direct_only=False)
+    rc_direct_only = classify_missing_shell_exit(direct_ok=True, socket_ok=True, mcp_ok=True, nervec_ok=True, direct_only=True)
+    rc_direct_fail = classify_missing_shell_exit(direct_ok=False, socket_ok=True, mcp_ok=True, nervec_ok=True, direct_only=False)
+    record(
+        "missing_shell_three_state_exit",
+        (rc_missing_ok, rc_direct_only, rc_direct_fail) == (2, 0, 1),
+        "(2, 0, 1)",
+        str((rc_missing_ok, rc_direct_only, rc_direct_fail)),
+    )
+
+    failed = [c for c in checks if c["status"] != "passed"]
+    print(json.dumps({
+        "evidence_class": "Simulated",
+        "mode": "unit",
+        "status": "passed" if not failed else "failed",
+        "passed": len(checks) - len(failed),
+        "failed": len(failed),
+        "checks": checks,
+    }, indent=2, sort_keys=True))
+    return 0 if not failed else 1
 
 
 def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
@@ -550,8 +1413,14 @@ def run_mismatch_socket_control(fos_bin: Path, scratch: Path) -> tuple[bool, str
     return ok, f"rc={res.returncode} stderr={res.stderr.strip()!r}"
 
 
-def check_mcp(plane: Path, profile: Path, client: Path | None, nervec: Path | None) -> dict:
-    """Exercise a fresh stdio channel, then the supplied stock FastMCP client."""
+def check_mcp(
+    plane: Path,
+    profile: Path,
+    client: Path | None,
+    nervec: Path | None,
+    fos_sh: Path | None = None,
+) -> dict:
+    """Exercise a fresh stdio channel, malformed-frame recovery, fos mcp serve, and stock FastMCP."""
     adapter = [str(plane.resolve()), "mcp-stdio", "--profile", str(profile)]
     tool = "fos_workspace_situation"
     params = {"name": tool, "arguments": {"workspace": "bound", "fields": "budget_total"}}
@@ -581,7 +1450,75 @@ def check_mcp(plane: Path, profile: Path, client: Path | None, nervec: Path | No
         raise ValueError("MCP field projection or wide integer encoding mismatch")
     if not denied["isError"] or denied["structuredContent"]["error"]["code"] != "PERMISSION_DENIED":
         raise ValueError("MCP hidden mutator was not refused")
-    observed = {"stdio_frames": len(replies), "fastmcp": "did-not-run", "schema": "did-not-run"}
+
+    # Verify stdio adapter recovers cleanly from invalid JSON (-32700),
+    # malformed notifications (-32600 without stream desync), and invalid IDs (-32600).
+    recovery_wire = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "e2e-stdio", "version": "1"},
+        }}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        "{not-json",
+        json.dumps({"jsonrpc": "1.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": True, "method": "ping"}),
+        json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"}),
+    ]) + "\n"
+    rec_probe = subprocess.run(adapter, input=recovery_wire, text=True, capture_output=True, timeout=10)
+    rec_replies = [json.loads(line) for line in rec_probe.stdout.splitlines()]
+    if (
+        rec_probe.returncode != 0
+        or len(rec_replies) != 5
+        or rec_replies[0].get("id") != 10
+        or rec_replies[1].get("id") is not None or rec_replies[1].get("error", {}).get("code") != -32700
+        or rec_replies[2].get("id") is not None or rec_replies[2].get("error", {}).get("code") != -32600
+        or rec_replies[3].get("id") is not None or rec_replies[3].get("error", {}).get("code") != -32600
+        or rec_replies[4].get("id") != 11 or "result" not in rec_replies[4]
+    ):
+        raise ValueError(
+            f"MCP stdio malformed-frame recovery mismatch (rc={rec_probe.returncode}): {rec_replies!r}"
+        )
+
+    observed = {
+        "stdio_frames": len(replies),
+        "stdio_recovery_frames": len(rec_replies),
+        "fos_mcp_serve": "did-not-run",
+        "fastmcp": "did-not-run",
+        "schema": "did-not-run",
+    }
+    if fos_sh is not None:
+        fos_adapter = [
+            str(fos_sh.resolve()), "mcp", "serve",
+            "--profile", str(profile),
+            "--hosted-plane", str(plane.resolve()),
+        ]
+        fos_probe = subprocess.run(fos_adapter, input=wire, text=True, capture_output=True, timeout=10)
+        fos_replies = [json.loads(line) for line in fos_probe.stdout.splitlines()]
+        if fos_probe.returncode != 0 or fos_replies != replies:
+            raise ValueError(
+                f"fos mcp serve modern probe diverged from hosted-plane mcp-stdio (rc={fos_probe.returncode})"
+            )
+        fos_rec = subprocess.run(fos_adapter, input=recovery_wire, text=True, capture_output=True, timeout=10)
+        fos_rec_replies = [json.loads(line) for line in fos_rec.stdout.splitlines()]
+        if (
+            fos_rec.returncode != 0
+            or len(fos_rec_replies) != 5
+            or fos_rec_replies[1].get("error", {}).get("code") != -32700
+            or fos_rec_replies[2].get("error", {}).get("code") != -32600
+            or fos_rec_replies[4].get("id") != 11
+        ):
+            raise ValueError(f"fos mcp serve malformed-frame recovery failed (rc={fos_rec.returncode})")
+        bad_env = {k: v for k, v in os.environ.items() if k not in ("FOS_PLANE_PROFILE", "FOS_NERVE_SOCK")}
+        missing_prof = subprocess.run(
+            [str(fos_sh.resolve()), "mcp", "serve", "--hosted-plane", str(plane.resolve())],
+            input="", text=True, capture_output=True, timeout=10, env=bad_env,
+        )
+        if missing_prof.returncode != 2:
+            raise ValueError(
+                f"fos mcp serve without --profile must fail closed with exit 2, got {missing_prof.returncode}"
+            )
+        observed["fos_mcp_serve"] = "passed"
     if nervec is not None:
         bundle = profile.parent / "generated"
         generated = subprocess.run(
@@ -655,7 +1592,20 @@ def main() -> int:
     parser.add_argument("--hosted-plane", type=Path, default=None)
     parser.add_argument("--nervec", type=Path, default=None)
     parser.add_argument("--fastmcp", type=Path, help="Also require a stock FastMCP CLI to inspect and invoke both protocols")
+    parser.add_argument("--tree", default=os.getenv("FOS_SOURCE_TREE", "unbound"), help="Exported source tree identity")
+    parser.add_argument("--direct-only", action="store_true", help="Run direct hosted-plane, live nerve.sock, and MCP checks without requiring fos-sh")
+    parser.add_argument("--unit", action="store_true", help="Run standalone fos-zckc7.2 seeded-mutant and protocol unit controls")
     args = parser.parse_args()
+
+    if args.unit:
+        return run_edit_retry_unit_controls()
+
+    run_id = f"fos-plane-{uuid.uuid4().hex[:10]}"
+    host_info = {
+        "node": platform.node(),
+        "system": platform.system(),
+        "machine": platform.machine(),
+    }
 
     fos_bin = find_bin(args.fos_sh, (
         ROOT / "crates/tools/fos-sh/target/debug/fos-sh",
@@ -676,8 +1626,14 @@ def main() -> int:
         ROOT / "target/release/nervec",
     ))
 
+    binary_digests = {
+        "fos_sh_sha256": file_sha256(fos_bin),
+        "hosted_plane_sha256": file_sha256(plane_bin),
+        "nervec_sha256": file_sha256(nervec_bin),
+    }
+
     missing = []
-    if fos_bin is None:
+    if fos_bin is None and not args.direct_only:
         missing.append("fos-sh binary")
     if plane_bin is None:
         missing.append("hosted-plane binary")
@@ -685,8 +1641,12 @@ def main() -> int:
         missing.append("FastMCP CLI")
     if args.nervec is not None and nervec_bin is None:
         missing.append("nervec binary")
-    if missing:
+    if plane_bin is None or (args.fastmcp is not None and not args.fastmcp.is_file()) or (args.nervec is not None and nervec_bin is None):
         print(json.dumps({
+            "run": run_id,
+            "tree": args.tree,
+            "host": host_info,
+            "binary_digests": binary_digests,
             "status": "did-not-run",
             "evidence_class": "Hosted",
             "missing_prerequisites": missing,
@@ -695,6 +1655,81 @@ def main() -> int:
 
     errors: list[str] = []
     results: dict[str, object] = {}
+    redactions: list[str] = []
+
+    # fos-zckc7.2: even when the shell binary is absent (or --direct-only is passed),
+    # run the direct hosted-plane, live nerve.sock, optional nervec_fos, and MCP regressions
+    # and report each surface separately.
+    if fos_bin is None or args.direct_only:
+        surfaces: dict[str, object] = {
+            "cli": {
+                "status": "did-not-run",
+                "reason": "direct-only mode" if args.direct_only else "missing fos-sh binary",
+            }
+        }
+        with tempfile.TemporaryDirectory(prefix="fos-plane-direct-", dir="/tmp") as tmp:
+            tmp_path = Path(tmp)
+            direct_ok = False
+            socket_ok = False
+            mcp_ok = False
+            nervec_ok = True
+            try:
+                surfaces["direct"] = check_direct_edit_retry(plane_bin, tmp_path, redactions=redactions)
+                direct_ok = True
+            except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
+                surfaces["direct"] = {"status": "failed", "first_divergence": str(exc)}
+                errors.append(f"direct edit regression failed: {exc}")
+            try:
+                sock_res, nv_res = check_live_socket_edit_retry(
+                    plane_bin,
+                    tmp_path,
+                    nervec_bin,
+                    fastmcp=args.fastmcp,
+                    redactions=redactions,
+                )
+                surfaces["live_socket"] = sock_res
+                surfaces["mcp"] = sock_res.get("mcp", {"status": "passed"})
+                surfaces["nervec_fos"] = nv_res
+                socket_ok = True
+                mcp_ok = True
+                nervec_ok = nv_res.get("status") in ("passed", "did-not-run")
+            except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
+                surfaces["live_socket"] = {"status": "failed", "first_divergence": str(exc)}
+                surfaces.setdefault("mcp", {"status": "did-not-run"})
+                surfaces.setdefault("nervec_fos", {"status": "did-not-run"})
+                errors.append(f"live_socket edit regression failed: {exc}")
+        rc = classify_missing_shell_exit(
+            direct_ok=direct_ok,
+            socket_ok=socket_ok,
+            mcp_ok=mcp_ok,
+            nervec_ok=nervec_ok,
+            direct_only=args.direct_only,
+        )
+        report = {
+            "run": run_id,
+            "tree": args.tree,
+            "host": host_info,
+            "evidence_class": "Hosted",
+            "status": "passed" if rc == 0 else ("failed" if rc == 1 else "did-not-run"),
+            "missing_prerequisites": missing,
+            "fos_sh": str(fos_bin) if fos_bin is not None else None,
+            "hosted_plane": str(plane_bin),
+            "binary_digests": binary_digests,
+            "surfaces": surfaces,
+            "results": results,
+            "errors": errors,
+            "teardown": "clean",
+            "replay_cmd": f"python3 -IB scripts/test_fos_plane_e2e.py --hosted-plane {plane_bin} --direct-only",
+        }
+        rendered = json.dumps(report, indent=2, sort_keys=True)
+        if any(secret and secret in rendered for secret in redactions):
+            errors.append("redaction violation: raw key or private edit content appeared in report")
+            report["status"] = "failed"
+            report["errors"] = errors
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 1
+        print(rendered)
+        return rc
 
     # Optional nervec validation of nerve/workspace.nerve if binary present.
     if nervec_bin is not None:
@@ -755,7 +1790,7 @@ def main() -> int:
             nerve_sock = Path(ready_obj["nerve_sock"])
             results["nerve_sock"] = str(nerve_sock)
             try:
-                results["mcp"] = check_mcp(plane_bin, profile, args.fastmcp, nervec_bin)
+                results["mcp"] = check_mcp(plane_bin, profile, args.fastmcp, nervec_bin, fos_sh=fos_bin)
             except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
                 errors.append(f"Hosted MCP channel failed: {exc}")
 
@@ -781,9 +1816,12 @@ def main() -> int:
             if r_conflict.returncode != 1 or "LEASE_CONFLICT" not in r_conflict.stderr:
                 errors.append(f"expected LEASE_CONFLICT for bob, got rc={r_conflict.returncode} err={r_conflict.stderr!r}")
 
-            # 5. Live guarded edit + disk verification
+            # 5. Live guarded edit + disk verification + cross-surface agreement
             try:
-                results["edit_retry"] = check_edit_retry(fos_bin, plane_bin, nerve_sock, profile, workspace)
+                results["edit_retry"] = check_edit_retry(
+                    fos_bin, plane_bin, nerve_sock, profile, workspace,
+                    nervec=nervec_bin, redactions=redactions,
+                )
             except (OSError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired, threading.BrokenBarrierError) as exc:
                 errors.append(f"edit retry incomplete ({type(exc).__name__})")
             except ValueError as exc:
@@ -1141,21 +2179,51 @@ def main() -> int:
                 srv_proc.wait(timeout=5)
 
         try:
+            results["direct_edit_retry"] = check_direct_edit_retry(plane_bin, tmp_path, redactions=redactions)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
+            errors.append(str(exc) if str(exc).startswith("direct edit regression") else f"direct edit regression incomplete ({type(exc).__name__})")
+        try:
             results["swarm_retry"] = check_swarm_retry(fos_bin, plane_bin, tmp_path)
         except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired,
                 threading.BrokenBarrierError) as exc:
             errors.append(str(exc) if str(exc).startswith("swarm recovery") else f"swarm recovery incomplete ({type(exc).__name__})")
         results["hosted_plane_100pct_wired"] = len(errors) == 0
 
+    edit_retry_res = results.get("edit_retry")
+    cross = edit_retry_res.get("cross_surface_agreed", {}) if isinstance(edit_retry_res, dict) else {}
+    mcp_raw = results.get("mcp")
+    mcp_summary = {"status": "passed", **mcp_raw} if isinstance(mcp_raw, dict) else {"status": "failed"}
+    surfaces_summary = {
+        "direct": results.get("direct_edit_retry", {"status": "failed"}),
+        "live_socket": cross.get("live_socket", {"status": "failed"}),
+        "cli": cross.get("cli", {"status": "failed"}),
+        "nervec_fos": cross.get("nervec_fos", {"status": "did-not-run"}),
+        "mcp": mcp_summary,
+    }
     report = {
+        "run": run_id,
+        "tree": args.tree,
+        "host": host_info,
         "evidence_class": "Hosted",
         "status": "passed" if not errors else "failed",
         "fos_sh": str(fos_bin),
         "hosted_plane": str(plane_bin),
+        "binary_digests": binary_digests,
+        "surfaces": surfaces_summary,
         "results": results,
         "errors": errors,
+        "teardown": "clean",
+        "replay_cmd": f"python3 -IB scripts/test_fos_plane_e2e.py --fos-sh {fos_bin} --hosted-plane {plane_bin}"
+        + (f" --nervec {nervec_bin}" if nervec_bin is not None else ""),
     }
-    print(json.dumps(report, indent=2, sort_keys=True))
+    rendered = json.dumps(report, indent=2, sort_keys=True)
+    if any(secret and secret in rendered for secret in redactions):
+        errors.append("redaction violation: raw key or private edit content appeared in report")
+        report["status"] = "failed"
+        report["errors"] = errors
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 1
+    print(rendered)
     return 0 if not errors else 1
 
 
