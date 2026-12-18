@@ -199,7 +199,121 @@ def git_tree_short() -> str:
         return "unbound"
 
 
-def run_cli_case(binary: Path, name: str, args: list[str], timeout_s: int = 180) -> dict:
+def _decode_unique(text: str) -> dict:
+    def _unique(pairs: list[tuple[str, object]]) -> dict:
+        if len(pairs) != len(dict(pairs)):
+            raise ValueError("duplicate JSON key")
+        return dict(pairs)
+
+    decoded = json.loads(text, object_pairs_hook=_unique)
+    if not isinstance(decoded, dict):
+        raise ValueError("expected JSON object")
+    return decoded
+
+
+def validate_cli_payload(name: str, payload: dict, expected_seeds: int) -> str | None:
+    if name == "fos_vn5h_two_granule_hand_worked":
+        if (
+            payload.get("check") != "hand-worked"
+            or payload.get("status") != "passed"
+            or payload.get("page_sizes") != [4096, 16384]
+            or payload.get("root_free") != 10
+            or payload.get("root_spent") != 2
+            or payload.get("tombstones") != 1
+            or payload.get("cost_trace_equal") is not True
+            or payload.get("replayed_profiles") != 2
+        ):
+            return f"unexpected hand-worked region payload: {payload}"
+    elif name == "fos_wcev_integrated_scenario":
+        if (
+            payload.get("check") != "scenario"
+            or payload.get("status") != "passed"
+            or payload.get("c1_closed_tombstone") is not True
+            or payload.get("resurrection_refused") is not True
+            or payload.get("c2_forced_finalization_required") is not True
+        ):
+            return f"unexpected scenario payload: {payload}"
+    elif name == "fos_r8g6_120_order_permit_matrix":
+        if (
+            payload.get("check") != "permit-matrix"
+            or payload.get("status") != "passed"
+            or payload.get("orders") != 120
+            or payload.get("commits") != 24
+            or payload.get("aborts") != 34
+            or payload.get("leaks") != 15
+            or payload.get("cutoff_reserved") != 47
+        ):
+            return f"unexpected permit-matrix payload: {payload}"
+    elif name == "refine_hand_worked_and_seeded_faults":
+        expected_faults = [
+            "RefusalMutated",
+            "Rights",
+            "Settlement",
+            "Budget",
+            "Quiescence",
+            "Ownership",
+            "Authority",
+            "WrongGranule",
+        ]
+        if (
+            payload.get("check") != "hand-worked-diff"
+            or payload.get("status") != "passed"
+            or payload.get("page_sizes") != [4096, 16384]
+            or payload.get("buffer_requests_per_profile") != 8
+            or payload.get("registered_slots") != [3, 5]
+            or payload.get("empty_rights_intersection_verified") is not True
+            or payload.get("seeded_faults_caught") != expected_faults
+        ):
+            return f"unexpected refine hand-worked payload: {payload}"
+    elif name == "refine_funded_guests_grace_and_leak_oracle":
+        if (
+            payload.get("check") != "funded-guests-grace-diff"
+            or payload.get("status") != "passed"
+            or payload.get("oracle_obligation_leaked_verified") is not True
+        ):
+            return f"unexpected funded-guests-grace payload: {payload}"
+    elif name.startswith("refine_objects_v1_"):
+        want_page = 16384 if name.endswith("_16k") else 4096
+        want_seeds = 256 if name.endswith("_16k") else expected_seeds
+        want_steps = want_seeds * 64
+        int_fields = (
+            "page_size",
+            "seeds",
+            "total_steps",
+            "commits",
+            "aborts",
+            "home_first_revoked",
+            "receiver_first_stale",
+            "divergences",
+            "oracle_faults",
+        )
+        if (
+            payload.get("check") != "objects-v1-diff"
+            or payload.get("status") != "passed"
+            or any(type(payload.get(k)) is not int for k in int_fields)
+            or payload["page_size"] != want_page
+            or payload["seeds"] != want_seeds
+            or payload["total_steps"] != want_steps
+            or payload["divergences"] != 0
+            or payload["oracle_faults"] != 0
+            or payload["commits"] <= 0
+            or payload["aborts"] <= 0
+            or payload["home_first_revoked"] <= 0
+            or payload["receiver_first_stale"] <= 0
+            or payload["commits"] + payload["aborts"] != want_seeds
+            or payload["home_first_revoked"] + payload["receiver_first_stale"] != want_seeds
+        ):
+            return f"unexpected objects-v1 payload: {payload}"
+    return None
+
+
+def run_cli_case(
+    binary: Path,
+    name: str,
+    args: list[str],
+    timeout_s: int = 180,
+    expected_seeds: int = 16384,
+) -> dict:
     try:
         proc = subprocess.run(
             [str(binary), *args],
@@ -218,18 +332,31 @@ def run_cli_case(binary: Path, name: str, args: list[str], timeout_s: int = 180)
         }
     ok = proc.returncode == 0
     payload = None
-    if ok and proc.stdout.strip():
-        try:
-            payload = json.loads(proc.stdout.strip().splitlines()[-1])
-        except json.JSONDecodeError as exc:
+    validation_error = None
+    if ok:
+        raw = proc.stdout.strip()
+        if not raw:
             ok = False
-            payload = {"parse_error": str(exc), "stdout": proc.stdout.strip()}
+            validation_error = "empty stdout"
+        else:
+            try:
+                # Require a single JSON object on stdout; preceding error/garbage lines fail closed.
+                payload = _decode_unique(raw)
+                validation_error = validate_cli_payload(name, payload, expected_seeds)
+                if validation_error is not None:
+                    ok = False
+            except (ValueError, RecursionError) as exc:
+                ok = False
+                payload = {"parse_error": str(exc), "stdout": raw}
+    stderr_out = proc.stderr.strip()
+    if validation_error:
+        stderr_out = f"{stderr_out}\n{validation_error}".strip()
     return {
         "case": name,
         "status": "passed" if ok else "failed",
         "returncode": proc.returncode,
         "payload": payload,
-        "stderr": proc.stderr.strip(),
+        "stderr": stderr_out,
     }
 
 
@@ -346,12 +473,14 @@ def main() -> int:
                 f"refine_objects_v1_{args.seeds}_seeds_4k",
                 ["objects-v1", str(args.seeds), "4096"],
                 timeout_s=300,
+                expected_seeds=args.seeds,
             ),
             run_cli_case(
                 args.refine_bin,
                 "refine_objects_v1_256_seeds_16k",
                 ["objects-v1", "256", "16384"],
                 timeout_s=180,
+                expected_seeds=args.seeds,
             ),
         ]
     )

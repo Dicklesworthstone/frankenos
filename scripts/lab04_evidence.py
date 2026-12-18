@@ -145,26 +145,49 @@ def _decode_unique(text: str) -> dict:
 
 
 def _check_cargo_harness(log: str, rc: int | None) -> str:
+    # Any explicit failure, ignored test, failure summary, or duplicate banner/result
+    # must fail closed even when a passing line for TEST also appears in the log.
+    if (
+        re.search(r"(?m)^test .+ \.\.\. (?:FAILED|ignored)\b", log)
+        or re.search(r"(?m)^(?:failures:|error: test failed|test result: FAILED\.)", log)
+        or re.search(r"(?m)^test result:.*?\b[1-9]\d* (?:failed|ignored);", log)
+    ):
+        return "failed"
+    all_banners = re.findall(r"(?m)^\s*Running ", log)
+    all_passes = re.findall(r"(?m)^test .+ \.\.\. ok[ \t]*$", log)
+    all_results = re.findall(r"(?m)^test result:", log)
+    if len(all_banners) > 1 or len(all_passes) > 1 or len(all_results) > 1:
+        return "failed"
     interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
     if rc != 0 and not interrupted:
         return "failed"
     if rc != 0:
         return "did not run"
     has_remote = len(re.findall(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)) == 1
-    has_banner = bool(
-        re.search(r"(?m)^\s*Running tests/lab04_lab11_e2e\.rs \(.*/lab04_lab11_e2e-[0-9a-f]+\)$", log)
+    has_banner = (
+        len(all_banners) == 1
+        and bool(
+            re.search(
+                r"(?m)^\s*Running tests/lab04_lab11_e2e\.rs \(.*/lab04_lab11_e2e-[0-9a-f]+\)$",
+                log,
+            )
+        )
     )
-    has_pass = f"test {TEST} ... ok" in log
-    has_summary = bool(
-        re.search(
-            r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
-            log,
+    has_pass = (
+        len(all_passes) == 1
+        and len(re.findall(rf"(?m)^test {re.escape(TEST)} \.\.\. ok[ \t]*$", log)) == 1
+    )
+    has_summary = (
+        len(all_results) == 1
+        and bool(
+            re.search(
+                r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+                log,
+            )
         )
     )
     if has_remote and has_banner and has_pass and has_summary:
         return "passed"
-    if f"test {TEST} ... FAILED" in log or "test result: FAILED." in log:
-        return "failed"
     return "did not run"
 
 
@@ -449,6 +472,29 @@ class Lab04EvidenceTests(unittest.TestCase):
         # Leaked canary -> failed.
         canary = hashlib.sha256(manifest["run"].encode("utf-8")).hexdigest()
         self.assertEqual(judge(valid_log + canary + "\n", 0, manifest, lane), "failed")
+
+        # Contradictory cargo harness evidence alongside a pass must fail closed.
+        for contradiction in (
+            f"test {TEST} ... FAILED",
+            "test another_case ... FAILED",
+            "test another_case ... ignored",
+            "failures:",
+            "error: test failed, to rerun pass `--test lab04_lab11_e2e`",
+            "test result: FAILED. 0 passed; 1 failed;",
+            f"test {TEST} ... ok",
+            "     Running tests/other.rs (target/debug/deps/other-deadbeef)",
+        ):
+            self.assertEqual(judge(valid_log + contradiction + "\n", 0, manifest, lane), "failed")
+        bad_summary_harness = harness.replace(
+            "1 passed; 0 failed;",
+            "1 passed; 1 failed;",
+        )
+        self.assertEqual(
+            judge(self._render(bad_summary_harness, rows, summary), 0, manifest, lane),
+            "failed",
+        )
+        self.assertEqual(judge(valid_log, 124, manifest, lane), "did not run")
+        self.assertEqual(judge(valid_log + "test another_case ... FAILED\n", 124, manifest, lane), "failed")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -594,7 +594,9 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(frame._x86_decode(code, 0).length, length, code.hex())
 
     def test_frame_case_stopped_before_the_firmware_handoff_did_not_run(self) -> None:
-        """fos-zzfwd: a deadline in firmware leaves the case unrun; any trace of the guest keeps it a failure."""
+        # fos-zzfwd: a deadline in firmware leaves the case unrun; any trace of the guest keeps it a failure.
+        # A comment, not a docstring: `unittest -v` prints a docstring between the method's name and its
+        # status, and boot-judge then cannot read the result (fos-zmhox).
         from unittest import mock
 
         import test_frm02_e2e as x86

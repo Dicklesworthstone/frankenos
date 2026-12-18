@@ -2667,9 +2667,11 @@ impl ShellState {
         stderr: &mut String,
     ) -> Result<PlaneReply, i32> {
         let swarm = matches!(method, "workspace.swarm.run" | "workspace.swarm.status");
+        let edit_op = matches!(method, "workspace.edit" | "workspace.edit.status");
+        let strict_d2 = swarm || edit_op;
         let reply = match self.plane_client.as_mut() {
             Some(client) => client.call(principal, method, args),
-            None if swarm => Err(PlaneError::BeforeDispatch("no hosted connection".into())),
+            None if strict_d2 => Err(PlaneError::BeforeDispatch("no hosted connection".into())),
             None => {
                 stderr.push_str(
                     "PLANE_UNAVAILABLE: connect via `fos-sh --nerve-sock <path>` or FOS_NERVE_SOCK\n",
@@ -2697,23 +2699,25 @@ impl ShellState {
                     stderr.push_str(&format!("{code}: {message}\n"));
                 }
                 Err(match (method, code.as_str()) {
-                    ("workspace.edit", "IDEMPOTENCY_CONFLICT") => 4,
-                    ("workspace.edit" | "workspace.edit.status", "OUTCOME_UNKNOWN") => 11,
-                    (_, "OUTCOME_UNKNOWN") if swarm => 11,
-                    (_, "INVALID_ARGUMENT" | "INVALID_INPUT") if swarm => 2,
-                    (_, "IDEMPOTENCY_CONFLICT" | "LEASE_CONFLICT") if swarm => 4,
-                    (_, "BUDGET_EXCEEDED") if swarm => 6,
+                    (_, "OUTCOME_UNKNOWN") if strict_d2 => 11,
+                    (_, "INVALID_ARGUMENT" | "INVALID_INPUT") if strict_d2 => 2,
+                    (_, "IDEMPOTENCY_CONFLICT" | "LEASE_CONFLICT" | "LEASE_REQUIRED")
+                        if strict_d2 =>
+                    {
+                        4
+                    }
+                    (_, "BUDGET_EXCEEDED") if strict_d2 => 6,
                     (_, "WORKSPACE_BUSY" | "CUSTODY_UNAVAILABLE" | "WORKSPACE_NOT_BOUND")
-                        if swarm =>
+                        if strict_d2 =>
                     {
                         7
                     }
-                    (_, "WITNESS_CHAIN_TAMPERED" | "DEPOT_INTEGRITY_ERROR") if swarm => 14,
+                    (_, "WITNESS_CHAIN_TAMPERED" | "DEPOT_INTEGRITY_ERROR") if strict_d2 => 14,
                     _ if swarm => 16,
                     _ => 1,
                 })
             }
-            Err(e) if swarm || matches!(method, "workspace.edit" | "workspace.edit.status") => {
+            Err(e) if strict_d2 => {
                 let uncertain = matches!(method, "workspace.edit" | "workspace.swarm.run")
                     && !matches!(e, PlaneError::BeforeDispatch(_));
                 let (code, message, wrote, exit) = if uncertain && swarm {
@@ -3241,24 +3245,26 @@ impl ShellState {
                 }
             }
             "edit-status" => {
-                let [agent, flag, key] = filtered.as_slice() else {
-                    stderr.push_str("usage: fos edit-status <agent> --idem <key> [--json]\n");
+                let Some((agent, key, json_out)) = edit_status_request(rest) else {
+                    let usage = "usage: fos edit-status <agent> --idem <key> [--json]";
+                    emit_invalid_plane_arg(
+                        usage,
+                        rest.iter().any(|t| t == "--json"),
+                        stdout,
+                        stderr,
+                    );
                     return 2;
                 };
-                if flag != "--idem" || key.is_empty() {
-                    stderr.push_str("fos edit-status requires a saved --idem key\n");
-                    return 2;
-                }
                 match self.call_hosted_plane(
                     agent,
                     "workspace.edit.status",
                     JsonVal::obj(vec![("idempotency_key", JsonVal::s(key))]),
-                    want_json,
+                    json_out,
                     stdout,
                     stderr,
                 ) {
                     Ok(rep) => {
-                        if !want_json {
+                        if !json_out {
                             let op = rep
                                 .data
                                 .get("op_id")
@@ -3279,67 +3285,34 @@ impl ShellState {
                 }
             }
             "edit" => {
-                if filtered.len() < 3 {
-                    stderr.push_str(
-                        "usage: fos edit <agent> <path> <content> [--cost <n>] [--idem <key>] [--json]\n",
-                    );
+                let Some(req) = edit_request(rest) else {
+                    let usage = "usage: fos edit <agent> <path> <content> [--cost <n>] [--idem <key>] [--json]";
+                    let err_json = if rest.len() >= 3 {
+                        rest[3..].iter().any(|t| t == "--json")
+                    } else {
+                        rest.iter().any(|t| t == "--json")
+                    };
+                    emit_invalid_plane_arg(usage, err_json, stdout, stderr);
                     return 2;
-                }
-                let agent = &filtered[0];
-                let path = &filtered[1];
-                let content = &filtered[2];
-                let mut cost = None;
-                let mut idem: Option<String> = None;
-                let mut i = 3;
-                while i < filtered.len() {
-                    match filtered[i].as_str() {
-                        "--cost" if cost.is_none() => {
-                            i += 1;
-                            let Some(Ok(v)) = filtered.get(i).map(|s| s.parse::<i64>()) else {
-                                stderr.push_str("fos edit: invalid --cost\n");
-                                return 2;
-                            };
-                            if v < 0 {
-                                stderr.push_str("fos edit: --cost must be nonnegative\n");
-                                return 2;
-                            }
-                            cost = Some(v);
-                        }
-                        "--idem" if idem.is_none() => {
-                            i += 1;
-                            let Some(k) = filtered.get(i).filter(|k| !k.is_empty()) else {
-                                stderr.push_str("fos edit: --idem requires a key\n");
-                                return 2;
-                            };
-                            idem = Some(k.clone());
-                        }
-                        other => {
-                            stderr.push_str(&format!(
-                                "fos edit: unexpected or repeated option `{other}`\n"
-                            ));
-                            return 2;
-                        }
-                    }
-                    i += 1;
-                }
+                };
                 let mut fields = vec![
-                    ("path", JsonVal::s(path)),
-                    ("content", JsonVal::s(content)),
-                    ("cost", JsonVal::Int(cost.unwrap_or(1))),
+                    ("path", JsonVal::s(req.path)),
+                    ("content", JsonVal::s(req.content)),
+                    ("cost", JsonVal::Int(req.cost)),
                 ];
-                if let Some(ref k) = idem {
+                if let Some(k) = req.idem {
                     fields.push(("idempotency_key", JsonVal::s(k)));
                 }
                 match self.call_hosted_plane(
-                    agent,
+                    req.agent,
                     "workspace.edit",
                     JsonVal::obj(fields),
-                    want_json,
+                    req.json,
                     stdout,
                     stderr,
                 ) {
                     Ok(rep) => {
-                        if !want_json {
+                        if !req.json {
                             let seq = rep
                                 .data
                                 .get("witness_seq")
@@ -3363,7 +3336,8 @@ impl ShellState {
                                 .and_then(JsonVal::as_i64)
                                 .unwrap_or_default();
                             stdout.push_str(&format!(
-                                "edit {disposition} agent={agent} path={path} op_id={op} charged={charged} witness_seq={seq}\n"
+                                "edit {disposition} agent={} path={} op_id={op} charged={charged} witness_seq={seq}\n",
+                                req.agent, req.path
                             ));
                         }
                         0
@@ -3434,32 +3408,21 @@ impl ShellState {
                 }
             }
             "swarm" => {
-                let Some((actor, run_id, method, request)) = swarm_request(&filtered) else {
+                let Some((actor, run_id, method, request, json_out)) = swarm_request(rest) else {
                     let usage = "Use each option once and save the run ID for recovery. The minimum per-agent budget is 4.\n\
                                  fos swarm start --run-id <tag> [--agents <2..=12>] [--per-agent <n>] [--actor <name>] [--undo] [--json]\n\
                                  fos swarm status --run-id <tag> [--actor <name>] [--json]";
-                    if want_json {
-                        let error = JsonVal::obj(vec![
-                            ("code", JsonVal::s("INVALID_ARGUMENT")),
-                            ("message", JsonVal::s(usage)),
-                            ("details", JsonVal::obj(vec![("wrote", JsonVal::s("none"))])),
-                        ]);
-                        let envelope = JsonVal::obj(vec![
-                            ("ok", JsonVal::Bool(false)),
-                            ("error", error),
-                            ("meta", JsonVal::obj(vec![("source", JsonVal::s("fos-sh"))])),
-                        ]);
-                        stdout.push_str(&envelope.to_json_string());
-                        stdout.push('\n');
-                    } else {
-                        stderr.push_str(usage);
-                        stderr.push('\n');
-                    }
+                    emit_invalid_plane_arg(
+                        usage,
+                        rest.iter().any(|t| t == "--json"),
+                        stdout,
+                        stderr,
+                    );
                     return 2;
                 };
-                match self.call_hosted_plane(actor, method, request, want_json, stdout, stderr) {
+                match self.call_hosted_plane(actor, method, request, json_out, stdout, stderr) {
                     Ok(rep) => {
-                        if !want_json {
+                        if !json_out {
                             let files = rep
                                 .data
                                 .get("files_written")
@@ -7370,9 +7333,127 @@ fn restore_vars(vars: &mut BTreeMap<String, String>, saved: Vec<(String, Option<
     }
 }
 
+fn emit_invalid_plane_arg(usage: &str, want_json: bool, stdout: &mut String, stderr: &mut String) {
+    if want_json {
+        let error = JsonVal::obj(vec![
+            ("code", JsonVal::s("INVALID_ARGUMENT")),
+            ("message", JsonVal::s(usage)),
+            ("details", JsonVal::obj(vec![("wrote", JsonVal::s("none"))])),
+        ]);
+        let envelope = JsonVal::obj(vec![
+            ("ok", JsonVal::Bool(false)),
+            ("error", error),
+            ("meta", JsonVal::obj(vec![("source", JsonVal::s("fos-sh"))])),
+        ]);
+        stdout.push_str(&envelope.to_json_string());
+        stdout.push('\n');
+    } else {
+        stderr.push_str(usage);
+        stderr.push('\n');
+    }
+}
+
+fn valid_principal_tag(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_run_id_tag(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn parse_nonneg_decimal(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+fn edit_status_request(args: &[String]) -> Option<(&str, &str, bool)> {
+    let mut tokens = args.iter().map(String::as_str);
+    let agent = tokens.next()?;
+    if !valid_principal_tag(agent) {
+        return None;
+    }
+    let mut idem: Option<&str> = None;
+    let mut json = false;
+    while let Some(flag) = tokens.next() {
+        match flag {
+            "--idem" if idem.is_none() => {
+                let k = tokens.next()?;
+                if k.is_empty() || k.starts_with("--") {
+                    return None;
+                }
+                idem = Some(k);
+            }
+            "--json" if !json => json = true,
+            _ => return None,
+        }
+    }
+    Some((agent, idem?, json))
+}
+
+struct EditRequest<'a> {
+    agent: &'a str,
+    path: &'a str,
+    content: &'a str,
+    cost: i64,
+    idem: Option<&'a str>,
+    json: bool,
+}
+
+fn edit_request(args: &[String]) -> Option<EditRequest<'_>> {
+    if args.len() < 3 {
+        return None;
+    }
+    let agent = args[0].as_str();
+    let path = args[1].as_str();
+    let content = args[2].as_str();
+    if !valid_principal_tag(agent) || path.is_empty() || path.starts_with("--") {
+        return None;
+    }
+    let mut cost: Option<i64> = None;
+    let mut idem: Option<&str> = None;
+    let mut json = false;
+    let mut tokens = args[3..].iter().map(String::as_str);
+    while let Some(flag) = tokens.next() {
+        match flag {
+            "--cost" if cost.is_none() => {
+                cost = Some(parse_nonneg_decimal(tokens.next()?)?);
+            }
+            "--idem" if idem.is_none() => {
+                let k = tokens.next()?;
+                if k.is_empty() || k.starts_with("--") {
+                    return None;
+                }
+                idem = Some(k);
+            }
+            "--json" if !json => json = true,
+            _ => return None,
+        }
+    }
+    Some(EditRequest {
+        agent,
+        path,
+        content,
+        cost: cost.unwrap_or(1),
+        idem,
+        json,
+    })
+}
+
 // Run identity survives a lost response. Never invent a shared key or let
-// another option (especially --undo) become the value of a missing argument.
-fn swarm_request(args: &[String]) -> Option<(&str, &str, &'static str, JsonVal)> {
+// another option (especially --undo or --json) become the value of a missing argument.
+fn swarm_request(args: &[String]) -> Option<(&str, &str, &'static str, JsonVal, bool)> {
     let mut tokens = args.iter().map(String::as_str);
     let start = match tokens.next()? {
         "start" => true,
@@ -7380,25 +7461,25 @@ fn swarm_request(args: &[String]) -> Option<(&str, &str, &'static str, JsonVal)>
         _ => return None,
     };
     let (mut actor, mut id, mut agents, mut budget) = (None, None, None, None);
-    let mut undo = false;
+    let (mut undo, mut json) = (false, false);
     while let Some(flag) = tokens.next() {
         match flag {
             "--run-id" if id.is_none() => id = Some(tokens.next()?),
             "--actor" if actor.is_none() => actor = Some(tokens.next()?),
-            "--agents" if start && agents.is_none() => agents = Some(tokens.next()?.parse().ok()?),
+            "--agents" if start && agents.is_none() => {
+                agents = Some(parse_nonneg_decimal(tokens.next()?)?);
+            }
             "--per-agent" if start && budget.is_none() => {
-                budget = Some(tokens.next()?.parse().ok()?)
+                budget = Some(parse_nonneg_decimal(tokens.next()?)?);
             }
             "--undo" if start && !undo => undo = true,
+            "--json" if !json => json = true,
             _ => return None,
         }
     }
     let actor = actor.unwrap_or("operator");
     let id = id?;
-    if [actor, id]
-        .iter()
-        .any(|s| s.is_empty() || s.starts_with("--"))
-    {
+    if !valid_principal_tag(actor) || !valid_run_id_tag(id) {
         return None;
     }
     let mut fields = vec![("run_id", JsonVal::s(id))];
@@ -7417,7 +7498,7 @@ fn swarm_request(args: &[String]) -> Option<(&str, &str, &'static str, JsonVal)>
     } else {
         "workspace.swarm.status"
     };
-    Some((actor, id, method, JsonVal::obj(fields)))
+    Some((actor, id, method, JsonVal::obj(fields), json))
 }
 
 fn parse_int_pair(a: &str, b: &str) -> Option<(i64, i64)> {

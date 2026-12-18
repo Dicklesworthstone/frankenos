@@ -276,6 +276,45 @@ def check_edit_retry(fos: Path, plane: Path, server: Path, profile: Path, worksp
     require(len(new_commits) == 1 and new_commits[0]["payload"]["receipt"]["cost"] == 2
             and all(f'op_id={new_commits[0]["op_id"]} ' in r.stdout for r in replies), "single fresh charge")
     require(run_fos(fos, server, f"fos lease release alice {other}").returncode == 0, "release")
+    # Ambiguous --json/option parsing for edit and edit-status must fail locally (exit 2),
+    # and disconnected or unleased edit calls must follow Appendix D.2 exit codes.
+    absent = profile.parent / "absent-edit.sock"
+    for cmd in (
+        f"fos edit-status alice --idem --json {key}",
+        f"fos edit-status alice --idem {key} --json --json",
+        f"fos edit-status --json alice --idem {key}",
+        f"fos edit alice src/app.rs hi --idem --json {key}",
+        "fos edit alice src/app.rs hi --cost --json 2",
+        "fos edit alice src/app.rs hi --cost +2 --json",
+        "fos edit alice src/app.rs hi --json --json",
+    ):
+        bad = run_fos(fos, absent, cmd)
+        require(bad.returncode == 2 and json.loads(bad.stdout)["error"]["code"] == "INVALID_ARGUMENT",
+                f"malformed edit command {cmd}")
+    for cmd in (
+        f"fos edit alice src/app.rs hi --idem {key} --json",
+        f"fos edit-status alice --idem {key} --json",
+    ):
+        disc = run_fos(fos, absent, cmd)
+        derr = json.loads(disc.stdout)["error"]
+        require(disc.returncode == 7 and derr["code"] == "TRANSPORT_INTERRUPTED"
+                and derr["details"]["wrote"] == "none" and derr["details"]["retryable"] is True,
+                f"disconnected {cmd}")
+    unleased = run_fos(fos, server, f"fos edit bob {other} nope --json")
+    require(unleased.returncode == 4 and json.loads(unleased.stdout)["error"]["code"] == "LEASE_REQUIRED",
+            "unleased edit D.2 exit 4")
+    contended = run_fos(fos, server, "fos edit bob src/app.rs nope --json")
+    require(contended.returncode == 4 and json.loads(contended.stdout)["error"]["code"] == "LEASE_CONFLICT",
+            "contended edit D.2 exit 4")
+    # Corrupted edit receipts (wrong agent or cost) must fail closed as OUTCOME_UNKNOWN / TRANSPORT_INTERRUPTED.
+    for tag, cmd, corruption, expect_rc, expect_code in (
+        ("bad-agent", edit + opts + " --json", {"agent": "mallory"}, 11, "OUTCOME_UNKNOWN"),
+        ("bad-cost", edit + opts + " --json", {"cost": 99, "charged": 0}, 11, "OUTCOME_UNKNOWN"),
+        ("bad-status-agent", f"fos edit-status alice --idem {key} --json", {"agent": "mallory"}, 7, "TRANSPORT_INTERRUPTED"),
+    ):
+        bad_rep, _ = intercept_reply(fos, server, profile.parent / f"edit-{tag}.sock", cmd, corrupt=corruption)
+        require(bad_rep.returncode == expect_rc and json.loads(bad_rep.stdout)["error"]["code"] == expect_code,
+                f"corrupted edit receipt {tag}")
     return {"witness_seq": saved["witness_seq"], "charges": len(commits), "available": budget[0]["available"],
             "cold_status_reads": done["handled_requests"], "concurrent_commits": len(new_commits),
             "witness_sha256": hashlib.sha256(cut).hexdigest(), "conflicts": ["target", "cost", "content"]}
@@ -352,8 +391,11 @@ def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
         (start, "wrong.sock", {"actor": "other"}),
         (start, "op.sock", {"op_id": original["op_id"] + "-other"}),
         (start, "seq.sock", {"witness_head_seq": original["before_witness_seq"] + 1}),
+        (start, "seq-short.sock", {"witness_head_seq": original["before_witness_seq"] + 3}),
     ]
-    with serve(cold, 6 + len(relays)) as server:
+    blocked_file = ws / "swarm/blocked-e2e"
+    blocked_file.write_bytes(b"blocks-run-dir")
+    with serve(cold, 7 + len(relays)) as server:
         for command in (status, start):
             reply = run_fos(fos, server, command)
             require(reply.returncode == 0 and json.loads(reply.stdout)["data"] == expected, "cold receipt")
@@ -362,6 +404,9 @@ def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
             refusal = run_fos(fos, server, command)
             require(refusal.returncode == 4 and json.loads(refusal.stdout)["error"]["code"]
                     == "IDEMPOTENCY_CONFLICT", "changed arguments")
+        blocked = run_fos(fos, server, start.replace("ack", "blocked-e2e"))
+        require(blocked.returncode == 4 and json.loads(blocked.stdout)["error"]["code"] == "LEASE_CONFLICT"
+                and blocked_file.read_bytes() == b"blocks-run-dir", "blocked ancestor on recovery flow")
         for command, path, corruption in relays:
             reply, observed = intercept_reply(fos, server, root / path, command, corrupt=corruption)
             check_transport(reply, command == start)
@@ -369,6 +414,7 @@ def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
         view = json.loads(run_fos(fos, server, "fos situation --json").stdout)["data"]
         require(not view["active_leases"] and sorted((b["agent"], b["budget"]["spent"])
                 for b in view["child_budgets"]) == [("ack-agent-1", 2), ("ack-agent-2", 2)], "charges")
+    blocked_file.unlink()
     require((cold / "witness.log").read_bytes() == cut and shared.read_bytes() == b"later"
             and list(ws.rglob("*.txt")) == [shared], "replay effects")
     # A new run under contention must elect one dispatch across both clients.
@@ -391,12 +437,27 @@ def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
     require(tail.startswith(cut) and sum(r["kind"] == "OpCommit" and
             r["payload"]["method"] == "workspace.swarm.run" for r in extra) == 1, "one dispatch")
     # An absent socket would return 7 if the command actually reached transport.
-    for options in ("--run-id --undo", "--run-id valid --actor --undo", "--agents 2",
-                    "--run-id valid --agents 2 --agents 3", "--run-id valid --actor a --actor b",
-                    "--run-id valid --per-agent 7 --per-agent 8", "--run-id valid --undo --undo"):
-        invalid = run_fos(fos, root / "absent.sock", f"fos swarm start {options} --json")
+    for cmd in (
+        "fos swarm start --run-id --undo --json",
+        "fos swarm start --run-id valid --actor --undo --json",
+        "fos swarm start --agents 2 --json",
+        "fos swarm start --run-id valid --agents 2 --agents 3 --json",
+        "fos swarm start --run-id valid --actor a --actor b --json",
+        "fos swarm start --run-id valid --per-agent 7 --per-agent 8 --json",
+        "fos swarm start --run-id valid --undo --undo --json",
+        "fos swarm start --run-id --json ack",
+        "fos swarm start --run-id valid --actor --json lead",
+        "fos swarm start --run-id valid --agents --json 2",
+        "fos swarm start --run-id valid --per-agent --json 8",
+        "fos swarm start --run-id valid --agents +2 --json",
+        "fos swarm start --run-id -bad --json",
+        "fos swarm start --run-id foo/bar --json",
+        "fos swarm start --run-id valid --json --json",
+        "fos swarm --json start --run-id valid",
+    ):
+        invalid = run_fos(fos, root / "absent.sock", cmd)
         require(invalid.returncode == 2 and json.loads(invalid.stdout)["error"]["code"] == "INVALID_ARGUMENT",
-                f"ambiguous arguments {options}")
+                f"ambiguous arguments {cmd}")
     return {"recovered_seq": original["witness_head_seq"], "edits": methods.count("workspace.edit"),
             "undo": methods.count("workspace.undo"), "concurrent_replays": sum(d["replayed"] for d in data)}
 

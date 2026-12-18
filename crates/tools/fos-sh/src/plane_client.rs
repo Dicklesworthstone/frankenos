@@ -438,12 +438,18 @@ fn valid_swarm_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: b
             && args.get("per_agent_budget") == Some(&JsonVal::Int(budget))
             && args.get("undo") == Some(&JsonVal::Bool(undo))
     };
+    let min_steps = 5 * agents + 9 + if undo { 2 * (agents + 2) } else { 0 };
+    let Some(min_head) = intent.checked_add(1 + min_steps) else {
+        return false;
+    };
+    let exact_keys = matches!(data, JsonVal::Obj(fields) if fields.len() == 13);
     bound
+        && exact_keys
         && data.get("swarm_run_id").and_then(JsonVal::as_str) == Some(id)
         && data.get("actor").and_then(JsonVal::as_str) == Some(actor)
         && data.get("op_id") == Some(&JsonVal::s(&format!("op-swarm-{id}-{intent}")))
-        && before > 0
-        && head > intent
+        && before >= 2
+        && head >= min_head
         && first > 0
         && second > first
         && flag("lease_conflict_verified") == Some(true)
@@ -451,6 +457,72 @@ fn valid_swarm_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: b
         && files[0] == JsonVal::s(&format!("swarm/{id}/shared.txt"))
         && (1..=agents)
             .all(|i| files[i as usize] == JsonVal::s(&format!("swarm/{id}/agent-{i}.txt")))
+}
+
+fn normalize_rel_path(rel: &str) -> Option<String> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => parts.push(seg.to_str()?),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn valid_edit_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: bool) -> bool {
+    let Some(args) = request.get("args") else {
+        return false;
+    };
+    let (
+        Some(op_id),
+        Some(agent),
+        Some(path),
+        Some(seq),
+        Some(cost),
+        Some(charged),
+        Some(avail),
+        Some(replayed),
+    ) = (
+        data.get("op_id").and_then(JsonVal::as_str),
+        data.get("agent").and_then(JsonVal::as_str),
+        data.get("path").and_then(JsonVal::as_str),
+        data.get("witness_seq").and_then(JsonVal::as_i64),
+        data.get("cost").and_then(JsonVal::as_i64),
+        data.get("charged").and_then(JsonVal::as_i64),
+        data.get("budget_available_after").and_then(JsonVal::as_i64),
+        data.get("replayed").and_then(JsonVal::as_bool),
+    )
+    else {
+        return false;
+    };
+    let bound = if status {
+        replayed && !path.is_empty()
+    } else {
+        let Some(req_path) = args
+            .get("path")
+            .and_then(JsonVal::as_str)
+            .and_then(normalize_rel_path)
+        else {
+            return false;
+        };
+        let req_cost = args.get("cost").and_then(JsonVal::as_i64).unwrap_or(1);
+        path == req_path && cost == req_cost
+    };
+    bound
+        && !op_id.is_empty()
+        && agent == actor
+        && seq >= 3
+        && cost >= 0
+        && avail >= 0
+        && charged == if replayed { 0 } else { cost }
 }
 
 /// Strict `request_id`-correlating Unix socket client for `hosted-plane` `nerve.sock`.
@@ -557,7 +629,8 @@ impl PlaneClient {
 
         let ok = parsed.get("ok").and_then(JsonVal::as_bool);
         let swarm = matches!(method, "workspace.swarm.run" | "workspace.swarm.status");
-        if swarm {
+        let edit_op = matches!(method, "workspace.edit" | "workspace.edit.status");
+        if swarm || edit_op {
             let metadata = |key| parsed.get("meta").and_then(|m| m.get(key));
             if !line.ends_with('\n')
                 || metadata("embedding").and_then(JsonVal::as_str) != Some("Hosted")
@@ -574,7 +647,12 @@ impl PlaneClient {
                             .and_then(JsonVal::as_str)
                             .is_none()))
             {
-                return Err(PlaneError::MalformedReply("invalid swarm envelope".into()));
+                let msg = if swarm {
+                    "invalid swarm envelope"
+                } else {
+                    "invalid edit envelope"
+                };
+                return Err(PlaneError::MalformedReply(msg.into()));
             }
         }
         if ok.is_none() {
@@ -609,25 +687,11 @@ impl PlaneClient {
                 "inconsistent swarm receipt".into(),
             ));
         }
-        if matches!(method, "workspace.edit" | "workspace.edit.status") {
-            let valid = matches!(
-                (
-                    data.get("op_id").and_then(JsonVal::as_str),
-                    data.get("witness_seq").and_then(JsonVal::as_i64),
-                    data.get("cost").and_then(JsonVal::as_i64),
-                    data.get("charged").and_then(JsonVal::as_i64),
-                    data.get("replayed").and_then(JsonVal::as_bool),
-                ),
-                (Some(id), Some(seq), Some(cost), Some(charged), Some(replayed))
-                    if !id.is_empty() && seq > 0 && cost >= 0
-                       && (method == "workspace.edit" || replayed)
-                       && charged == if replayed { 0 } else { cost }
-            );
-            if !valid {
-                return Err(PlaneError::MalformedReply(
-                    "inconsistent edit receipt".into(),
-                ));
-            }
+        if edit_op && !valid_edit_receipt(&data, &req, principal, method == "workspace.edit.status")
+        {
+            return Err(PlaneError::MalformedReply(
+                "inconsistent edit receipt".into(),
+            ));
         }
         Ok(PlaneReply {
             raw_envelope: trimmed,
@@ -662,7 +726,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let srv = thread::spawn(move || {
-            for idx in 0..3 {
+            for idx in 0..7 {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(conn.try_clone().unwrap())
@@ -670,13 +734,32 @@ mod tests {
                     .unwrap();
                 let req = parse_json(line.trim()).unwrap();
                 let req_id = req.get("request_id").and_then(JsonVal::as_str).unwrap();
+                let full_meta = format!(
+                    "{{\"request_id\":\"{req_id}\",\"embedding\":\"Hosted\",\"adapter\":\"unix-domain-socket\",\"surface\":\"fos\",\"kernel_fencing\":false,\"posture\":\"COOPERATIVE_GATE\"}}"
+                );
                 let resp = match idx {
                     0 => format!(
                         "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"data\":{{\"witness_head_seq\":7}}}}\n"
                     ),
                     1 => "{\"ok\":true,\"meta\":{\"request_id\":\"WRONG-ID\",\"posture\":\"COOPERATIVE_GATE\"},\"data\":{}}\n".to_string(),
-                    _ => format!(
+                    2 => format!(
+                        "{{\"ok\":false,\"meta\":{full_meta},\"error\":{{\"code\":\"LEASE_CONFLICT\",\"message\":\"held by alice\"}}}}\n"
+                    ),
+                    // Missing Hosted metadata fields on edit error must be rejected.
+                    3 => format!(
                         "{{\"ok\":false,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"error\":{{\"code\":\"LEASE_CONFLICT\",\"message\":\"held by alice\"}}}}\n"
+                    ),
+                    // Wrong principal in edit receipt must be rejected.
+                    4 => format!(
+                        "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"mallory\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":2,\"charged\":2,\"budget_available_after\":88,\"replayed\":false}}}}\n"
+                    ),
+                    // Wrong cost in edit receipt must be rejected.
+                    5 => format!(
+                        "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"alice\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":3,\"charged\":3,\"budget_available_after\":87,\"replayed\":false}}}}\n"
+                    ),
+                    // Matching normalized path + full metadata succeeds.
+                    _ => format!(
+                        "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"alice\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":2,\"charged\":2,\"budget_available_after\":88,\"replayed\":false}}}}\n"
                     ),
                 };
                 conn.write_all(resp.as_bytes()).unwrap();
@@ -708,6 +791,31 @@ mod tests {
             remote_err,
             PlaneError::Remote { ref code, .. } if code == "LEASE_CONFLICT"
         ));
+
+        let edit_args = || {
+            JsonVal::obj(vec![
+                ("path", JsonVal::s("./src/app.rs")),
+                ("content", JsonVal::s("B")),
+                ("cost", JsonVal::Int(2)),
+            ])
+        };
+        assert!(matches!(
+            client.call("bob", "workspace.edit", edit_args()),
+            Err(PlaneError::MalformedReply(_))
+        ));
+        assert!(matches!(
+            client.call("alice", "workspace.edit", edit_args()),
+            Err(PlaneError::MalformedReply(_))
+        ));
+        assert!(matches!(
+            client.call("alice", "workspace.edit", edit_args()),
+            Err(PlaneError::MalformedReply(_))
+        ));
+        let edit_ok = client.call("alice", "workspace.edit", edit_args()).unwrap();
+        assert_eq!(
+            edit_ok.data.get("op_id").and_then(JsonVal::as_str),
+            Some("op-1")
+        );
 
         srv.join().unwrap();
     }

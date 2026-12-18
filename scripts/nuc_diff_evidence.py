@@ -75,6 +75,16 @@ HAND_WORKED = dict(
 HAND_DIGEST = hashlib.sha256(json.dumps(HAND_WORKED, sort_keys=True).encode()).hexdigest()
 HAND_DIAGNOSTIC = "page_sizes=4096,16384 faults=8 buffer_requests=8 slots=3,5"
 
+FUNDED_GUESTS = dict(
+    check="funded-guests-grace-diff",
+    status="passed",
+    oracle_obligation_leaked_verified=True,
+)
+FUNDED_GUESTS_DIGEST = hashlib.sha256(
+    json.dumps(FUNDED_GUESTS, sort_keys=True).encode()
+).hexdigest()
+FUNDED_GUESTS_DIAGNOSTIC = "funded_guests=ok obligation_leaked=verified"
+
 FROZEN_INPUT_PATHS: tuple[str, ...] = (
     "scripts/nuc_diff_evidence.py",
     "crates/lab/fos-lab/src/lib.rs",
@@ -178,6 +188,21 @@ def objects_diagnostic(page: int, seeds: int) -> str:
             "divergences=0 oracle_faults=0")
 
 
+EXPECTED_OBJECTS_KEYS = frozenset({
+    "check",
+    "status",
+    "page_size",
+    "seeds",
+    "total_steps",
+    "commits",
+    "aborts",
+    "home_first_revoked",
+    "receiver_first_stale",
+    "divergences",
+    "oracle_faults",
+})
+
+
 def validate_objects_v1_payload(
     payload: dict,
     *,
@@ -199,7 +224,8 @@ def validate_objects_v1_payload(
         diag = f"ShortOperationCount:expected={expected_ops},observed={obs_ops}"
         return False, obs_ops, diag, diag
     if (
-        payload.get("check") != "objects-v1-diff"
+        set(payload.keys()) != EXPECTED_OBJECTS_KEYS
+        or payload.get("check") != "objects-v1-diff"
         or payload.get("status") != "passed"
         or any(type(payload.get(k)) is not int for k in ("page_size", "seeds", "divergences", "oracle_faults"))
         or payload.get("page_size") != expected_page_size
@@ -255,7 +281,18 @@ def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 180) -> 
 
 def _check_cargo_harness(log: str, rc: int | None) -> str:
     """Verify the remote RCH cargo test harness executed exactly refine_e2e_harness_passes_controls."""
-    if f"test {TEST} ... FAILED" in log or "test result: FAILED." in log:
+    # Any explicit failure, ignored test, failure summary, or duplicate banner/result
+    # must fail closed even when a passing line for TEST also appears in the log.
+    if (
+        re.search(r"(?m)^test .+ \.\.\. (?:FAILED|ignored)\b", log)
+        or re.search(r"(?m)^(?:failures:|error: test failed|test result: FAILED\.)", log)
+        or re.search(r"(?m)^test result:.*?\b[1-9]\d* (?:failed|ignored);", log)
+    ):
+        return "failed"
+    all_banners = re.findall(r"(?m)^\s*Running ", log)
+    all_passes = re.findall(r"(?m)^test .+ \.\.\. ok[ \t]*$", log)
+    all_results = re.findall(r"(?m)^test result:", log)
+    if len(all_banners) > 1 or len(all_passes) > 1 or len(all_results) > 1:
         return "failed"
     interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
     if rc != 0 and not interrupted:
@@ -263,14 +300,21 @@ def _check_cargo_harness(log: str, rc: int | None) -> str:
     if rc != 0:
         return "did not run"
     has_remote = len(re.findall(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)) == 1
-    has_banner = bool(re.search(r"(?m)^\s*Running tests/refine_e2e\.rs \(.*/refine_e2e-[0-9a-f]+\)$", log))
-    has_pass = re.findall(rf"(?m)^test {re.escape(TEST)} \.\.\. ok[ \t]*$", log)
-    if len(has_pass) > 1 or len(re.findall(r"(?m)^test result:", log)) > 1:
-        return "failed"
-    has_summary = bool(
-        re.search(
-            r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
-            log,
+    has_banner = (
+        len(all_banners) == 1
+        and bool(re.search(r"(?m)^\s*Running tests/refine_e2e\.rs \(.*/refine_e2e-[0-9a-f]+\)$", log))
+    )
+    has_pass = (
+        len(all_passes) == 1
+        and len(re.findall(rf"(?m)^test {re.escape(TEST)} \.\.\. ok[ \t]*$", log)) == 1
+    )
+    has_summary = (
+        len(all_results) == 1
+        and bool(
+            re.search(
+                r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+                log,
+            )
         )
     )
     if has_remote and has_banner and has_pass and has_summary:
@@ -384,15 +428,23 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
                 if row["result_digest"] != HAND_DIGEST or row["diagnostic"] != HAND_DIAGNOSTIC:
                     raise ValueError("missing or inconsistent granule differential")
             elif case_id == "funded-guests-grace-and-leak-oracle":
-                if row["diagnostic"] != "funded_guests=ok obligation_leaked=verified":
+                if (
+                    row["result_digest"] != FUNDED_GUESTS_DIGEST
+                    or row["diagnostic"] != FUNDED_GUESTS_DIAGNOSTIC
+                ):
                     raise ValueError("missing funded guest control")
             elif case_id == "objects-v1-16k-256-seeds":
-                # The digest includes both page size and seed count.
-                if (row["diagnostic"] != objects_diagnostic(16384, SEEDS_16K)
-                        or row["result_digest"] == digest_4k):
+                # The digest includes both page size and seed count and must not reuse an earlier step's digest.
+                if (
+                    row["diagnostic"] != objects_diagnostic(16384, SEEDS_16K)
+                    or row["result_digest"] in (digest_4k, HAND_DIGEST, FUNDED_GUESTS_DIGEST)
+                ):
                     raise ValueError("missing or repeated 16 KiB campaign")
             else:
-                if row["diagnostic"] != objects_diagnostic(4096, SEEDS_4K):
+                if (
+                    row["diagnostic"] != objects_diagnostic(4096, SEEDS_4K)
+                    or row["result_digest"] in (HAND_DIGEST, FUNDED_GUESTS_DIGEST)
+                ):
                     raise ValueError("inconsistent 4 KiB campaign")
                 if case_id == "objects-v1-4k-1024-seeds":
                     digest_4k = row["result_digest"]
@@ -488,14 +540,10 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
             rc, payload, leaked, _ = _run_bin(binary, ["funded-guests-grace"], canary)
             observed_rc = rc
             if rc == 0 and isinstance(payload, dict):
-                ok = (
-                    payload.get("check") == "funded-guests-grace-diff"
-                    and payload.get("status") == "passed"
-                    and payload.get("oracle_obligation_leaked_verified") is True
-                )
-                observed_ops = 23 if ok else 0
                 res_digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-                diag = "funded_guests=ok obligation_leaked=verified" if ok else "funded_guests_mismatch"
+                ok = res_digest == FUNDED_GUESTS_DIGEST
+                observed_ops = 23 if ok else 0
+                diag = FUNDED_GUESTS_DIAGNOSTIC if ok else "funded_guests_mismatch"
                 div = None if ok else f"unexpected funded-guests payload: {payload}"
             else:
                 div = f"funded-guests-grace exited {rc}"
@@ -678,13 +726,13 @@ class NucDiffEvidenceTests(unittest.TestCase):
         )
         diags = [
             HAND_DIAGNOSTIC,
-            "funded_guests=ok obligation_leaked=verified",
+            FUNDED_GUESTS_DIAGNOSTIC,
             f"page_size=4096 seeds={SEEDS_4K} total_steps={SEEDS_4K * 64} divergences=0 oracle_faults=0",
             f"page_size=16384 seeds={SEEDS_16K} total_steps={SEEDS_16K * 64} divergences=0 oracle_faults=0",
             f"ShortOperationCount:expected={SEEDS_4K * 64},observed={SEEDS_4K * 64 - 1}",
             f"page_size=4096 seeds={SEEDS_4K} total_steps={SEEDS_4K * 64} divergences=0 oracle_faults=0",
         ]
-        digests = [HAND_DIGEST, "4" * 64, d4k, d16k, d4k, d4k]
+        digests = [HAND_DIGEST, FUNDED_GUESTS_DIGEST, d4k, d16k, d4k, d4k]
         rows = []
         for step, ((case_id, exp_rc, exp_ops), diag, dig) in enumerate(
             zip(CASES, diags, digests, strict=True), 1
@@ -757,15 +805,38 @@ class NucDiffEvidenceTests(unittest.TestCase):
         for change in (
             dict(diagnostic=rows[2]["diagnostic"]),
             dict(result_digest=rows[2]["result_digest"]),
+            dict(result_digest=HAND_DIGEST),
+            dict(result_digest=FUNDED_GUESTS_DIGEST),
             dict(result_digest="0" * 64),
         ):
             altered = [*rows[:3], dict(rows[3], **change), *rows[4:]]
             self.assertEqual(judge(self._render(harness, altered, summary), 0, manifest, lane), "failed")
+        # Step 2 (funded-guests-grace) must not accept a substituted digest.
+        for bad_step2 in (HAND_DIGEST, rows[2]["result_digest"], "4" * 64):
+            altered2 = [rows[0], dict(rows[1], result_digest=bad_step2), *rows[2:]]
+            self.assertEqual(judge(self._render(harness, altered2, summary), 0, manifest, lane), "failed")
         log = self._render(harness, rows, summary)
-        for contradiction in (f"test {TEST} ... FAILED", "test result: FAILED. 0 passed; 1 failed;",
-                              f"test {TEST} ... ok"):
+        for contradiction in (
+            f"test {TEST} ... FAILED",
+            "test another_case ... FAILED",
+            "test another_case ... ignored",
+            "failures:",
+            "error: test failed, to rerun pass `--test refine_e2e`",
+            "test result: FAILED. 0 passed; 1 failed;",
+            f"test {TEST} ... ok",
+            "     Running tests/other.rs (target/debug/deps/other-deadbeef)",
+        ):
             self.assertEqual(judge(log + contradiction + "\n", 0, manifest, lane), "failed")
+        bad_summary_harness = harness.replace(
+            "1 passed; 0 failed;",
+            "1 passed; 1 failed;",
+        )
+        self.assertEqual(
+            judge(self._render(bad_summary_harness, rows, summary), 0, manifest, lane),
+            "failed",
+        )
         self.assertEqual(judge(log, 124, manifest, lane), "did not run")
+        self.assertEqual(judge(log + "test another_case ... FAILED\n", 124, manifest, lane), "failed")
 
     def test_valid_and_notes_short_op_rejection_and_controls(self):
         manifest, harness, rows, summary = self._sample()

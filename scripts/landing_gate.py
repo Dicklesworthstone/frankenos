@@ -35,6 +35,9 @@ import check_lab10 as models
 import test_lab10_e2e as lab10
 
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
+# rch keeps a job it lost contact with for recovery and exits 1 (fos-xstdl). Such a
+# run has no terminal result, so its exit status is not the command's.
+RCH_UNCONFIRMED = re.compile(r"(?m)^\[RCH\] remote \S+ completion unconfirmed; ")
 GOV01_LANE = "GOV.01 workspace lint"
 LAB10_LANE = "LAB.10 bounded readiness"
 # GOV.09 G2 runs GenMC on this host, so it judges a host fos-mir-gate built from
@@ -68,7 +71,7 @@ TARGETS = {
     "services": ("lab/fos-seam-hosted/tests/services.rs", 11, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 4, "CompileFail"),
-    "registry-check": ("tools/registry-check/src/tests.rs", 26, "Static"),
+    "registry-check": ("tools/registry-check/src/tests.rs", 27, "Static"),
     "gov02_e2e": ("tools/registry-check/tests/gov02_e2e.rs", 1, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
 }
@@ -621,6 +624,8 @@ ISOLATED = {
                 "fos_w4qs_x86_smp_starts_each_processor_in_turn_and_waits_on_the_pm_timer",
                 "fos_w4qs_x86_smp_admits_a_report_only_inside_the_window_of_its_own_generation",
                 "fos_w4qs_x86_smp_line_reports_counts_missing_and_refusals",
+                "fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly",
+                "fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact",
             ],
         },
     ),
@@ -647,6 +652,8 @@ ISOLATED = {
                 "fos_m65l_aarch64_topology_refuses_damaged_pptt_and_cpu_map",
                 "fos_m65l_aarch64_numa_from_srat_and_slit_and_from_the_tree",
                 "fos_m65l_aarch64_discovery_names_each_listed_processor",
+                "fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly",
+                "fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact",
             ],
         },
     ),
@@ -701,6 +708,9 @@ ISOLATED = {
                 "section_36_7_boot_to_userspace_contract_simulation_both_isas",
                 "fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock",
                 "fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx",
+                "fos_jotdz_loaded_image_layout_and_call_sites",
+                "fos_jotdz_loaded_record_order_and_line",
+                "fos_jotdz_loaded_window_accepts_only_exact_composed_pages",
             ],
         },
     ),
@@ -733,7 +743,7 @@ ISOLATED = {
     "hosted-plane": dict(
         root="services/hosted-plane",
         targets={
-            "src/lib.rs": ("lib", "hosted_plane", None),
+            "src/lib.rs": ("lib", "hosted_plane", "hosted-plane"),
             "src/main.rs": ("bin", "hosted-plane", None),
             "tests/agt08_agt09.rs": ("test", "agt08_agt09", "agt08_agt09"),
             "tests/hst02.rs": ("test", "hst02", "hst02"),
@@ -750,6 +760,7 @@ ISOLATED = {
             "tests/sta10_sta11.rs": ("test", "sta10_sta11", "sta10_sta11"),
         },
         cases={
+            "hosted-plane": ["bus::supervised_exit_tests::observe_real_worker_terminations"],
             "agt08_agt09": [
                 "fos_ocvk_fos_dbon_budget_carve_race_cleanup_protection_and_cancel_reconcile",
                 "fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt",
@@ -762,6 +773,7 @@ ISOLATED = {
                 "fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_repeat",
                 "fos_7gco_integrated_two_clean_attempts_and_negative_controls",
                 "fos_7gco_python_e2e_harness_passes",
+                "workspace_checks_live_broker_material_before_publication",
             ],
             "hst03": [
                 "fos_bx8n_probe_hiding_one_feature_degrades_posture_and_blocks_brokered_work",
@@ -1298,6 +1310,7 @@ CASES = {
         "tests::gov02_tests::gov02_g1_placement_permits_mechanism_edges_confined_graft_and_lab_helpers",
         "tests::gov02_tests::gov02_g1_placement_catches_same_crate_policy_graft_and_target_only_bypasses",
         "tests::gov02_tests::gov02_g1_placement_catches_transitive_macro_and_service_undeclared_reexports",
+        "tests::gov02_tests::gov02_g1_reviewed_frame_modules_and_target_specific_init_program_ownership",
     ],
 }
 
@@ -2727,6 +2740,9 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         rc, log = receipt["exit"], receipt["log"]
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
         require(receipt["binding"] == binding(expected, target, rc, log), "stale receipt")
+        if RCH_UNCONFIRMED.search(log):
+            # Did not run; each branch still fails a counterexample the log already holds.
+            rc = None
         if target in verifier_by_producer:
             needs_source = bool(verifier_by_producer[target][1].get("require_source_receipt", False))
         else:
