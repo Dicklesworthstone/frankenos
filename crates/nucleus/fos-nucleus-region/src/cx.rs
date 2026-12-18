@@ -374,10 +374,13 @@ impl CxWire {
             return Err(CxError::MalformedWire);
         }
         let mut entries = [PrincipalRef::default(); MAX_CHAIN_DEPTH];
-        for entry in &mut entries {
+        for (idx, entry) in entries.iter_mut().enumerate() {
             let slot = read_u32(&mut pos);
             let generation = read_u64(&mut pos);
             let stable_id = read_u64(&mut pos);
+            if idx >= usize::from(chain_len) && (slot != 0 || generation != 0 || stable_id != 0) {
+                return Err(CxError::MalformedWire);
+            }
             *entry = PrincipalRef {
                 slot,
                 generation,
@@ -547,6 +550,9 @@ struct CxRecord {
     mode: EnforcementMode,
     cancel: Option<CancelKind>,
     depth: u8,
+    /// Immediate parent `Cx` (for derived or adopted contexts) so cancellation propagates
+    /// transitively across arbitrary derive/adopt trees (`§7.6`).
+    parent_cx: Option<CxId>,
     /// When `Some`, this is an adopted delegation charging `delegating_cx` and counting
     /// active `cx_enter` turns as guests of `delegating_region`.
     adopted_from: Option<AdoptedBinding>,
@@ -754,7 +760,6 @@ impl CxManager {
     ) -> Result<CxId, CxError> {
         let chain = self.verify_principal_live(principal)?.chain;
         let span = self.next_span;
-        self.next_span += 1;
         let slot_idx = self.contexts.len() as u32;
         self.contexts
             .try_push(
@@ -777,11 +782,13 @@ impl CxManager {
                     mode,
                     cancel: None,
                     depth: 0,
+                    parent_cx: None,
                     adopted_from: None,
                 },
                 budget,
             )
             .map_err(|_| CxError::OutOfMemory)?;
+        self.next_span += 1;
         Ok(CxId {
             slot: slot_idx,
             generation: 1,
@@ -839,12 +846,14 @@ impl CxManager {
         let parent_wire = self.project_wire(parent_id)?;
         let parent = self.get_cx(parent_id)?.clone();
         self.verify_chain_live(&parent.principal_chain)?;
+        if parent.policy_epoch != self.live_policy_epoch {
+            return Err(CxError::PolicyEpochMismatch);
+        }
         if parent.depth as usize + 1 >= MAX_CHAIN_DEPTH {
             return Err(CxError::DelegationDepthExceeded);
         }
         let lim = reference_derive_limits(&parent_wire, req);
         let span = self.next_span;
-        self.next_span += 1;
         let slot_idx = self.contexts.len() as u32;
         self.contexts
             .try_push(
@@ -867,11 +876,13 @@ impl CxManager {
                     mode: lim.mode,
                     cancel: parent.cancel,
                     depth: parent.depth + 1,
+                    parent_cx: Some(parent_id),
                     adopted_from: parent.adopted_from,
                 },
                 budget,
             )
             .map_err(|_| CxError::OutOfMemory)?;
+        self.next_span += 1;
         Ok(CxId {
             slot: slot_idx,
             generation: 1,
@@ -1002,15 +1013,10 @@ impl CxManager {
             return Err(CxError::DelegationDepthExceeded);
         }
 
-        // Consume token exactly once!
-        if let Some(tok_mut) = self.tokens.get_mut(token_id.0) {
-            tok_mut.consumed = true;
-        }
-
         let span = self.next_span;
-        self.next_span += 1;
         let slot_idx = self.contexts.len() as u32;
         let _ = server_region;
+        // Allocate adopted Cx BEFORE marking token consumed so OOM never burns the token!
         self.contexts
             .try_push(
                 CxRecord {
@@ -1032,6 +1038,7 @@ impl CxManager {
                     mode: caller.mode,
                     cancel: caller.cancel,
                     depth: caller.depth + 1,
+                    parent_cx: Some(tok_copy.caller_cx),
                     adopted_from: Some(AdoptedBinding {
                         call_id: tok_copy.call_id,
                         delegating_cx: tok_copy.caller_cx,
@@ -1041,6 +1048,11 @@ impl CxManager {
                 budget,
             )
             .map_err(|_| CxError::OutOfMemory)?;
+        // Consume token exactly once only after fallible insertion succeeds!
+        if let Some(tok_mut) = self.tokens.get_mut(token_id.0) {
+            tok_mut.consumed = true;
+        }
+        self.next_span += 1;
         Ok(CxId {
             slot: slot_idx,
             generation: 1,
@@ -1073,13 +1085,41 @@ impl CxManager {
         if !rec.live || rec.generation != id.generation {
             return Err(CxError::InvalidCx);
         }
-        rec.cancel = Some(kind);
-        // Propagate cancellation to any adopted delegations sourced from this Cx.
+        if rec.cancel.is_none() {
+            rec.cancel = Some(kind);
+        }
+        // Propagate cancellation transitively to all derived descendants and adopted delegations.
+        // Contexts are append-only in creation order, so one forward scan covers arbitrary depth.
         for i in 0..self.contexts.len() {
-            if let Some(cx) = self.contexts.get_mut(i)
-                && cx.adopted_from.is_some_and(|a| a.delegating_cx == id)
+            let propagate_kind = {
+                let slice = self.contexts.as_slice();
+                let Some(cx) = slice.get(i) else {
+                    continue;
+                };
+                if !cx.live || cx.cancel.is_some() {
+                    None
+                } else {
+                    let from_adopted = cx.adopted_from.and_then(|a| {
+                        slice.get(a.delegating_cx.slot as usize).and_then(|p| {
+                            (p.live && p.generation == a.delegating_cx.generation)
+                                .then_some(p.cancel)
+                                .flatten()
+                        })
+                    });
+                    let from_parent = cx.parent_cx.and_then(|parent_id| {
+                        slice.get(parent_id.slot as usize).and_then(|p| {
+                            (p.live && p.generation == parent_id.generation)
+                                .then_some(p.cancel)
+                                .flatten()
+                        })
+                    });
+                    from_adopted.or(from_parent)
+                }
+            };
+            if let Some(k) = propagate_kind
+                && let Some(cx) = self.contexts.get_mut(i)
             {
-                cx.cancel = Some(kind);
+                cx.cancel = Some(k);
             }
         }
         Ok(())
@@ -1141,20 +1181,26 @@ impl CxManager {
             return Err(CxError::CxCancelled(kind));
         }
         self.ensure_thread_slot(thread_idx, budget)?;
-        if let Some(adopted) = rec.adopted_from {
+        let delegating_region = if let Some(adopted) = rec.adopted_from {
             // Verify delegating Cx is still live & unrevoked.
             let _ = self.get_cx(adopted.delegating_cx)?;
             self.ensure_region_slot(adopted.delegating_region, budget)?;
-            if let Some(cnt) = self.region_guests.get_mut(adopted.delegating_region) {
-                *cnt += 1;
-            }
-        }
+            Some(adopted.delegating_region)
+        } else {
+            None
+        };
+        // Push onto thread stack BEFORE incrementing guest count so OOM never leaks a guest!
         self.threads
             .get_mut(thread_idx)
             .ok_or(CxError::NoActiveCx)?
             .stack
             .try_push(cx_id, budget)
             .map_err(|_| CxError::OutOfMemory)?;
+        if let Some(region) = delegating_region
+            && let Some(cnt) = self.region_guests.get_mut(region)
+        {
+            *cnt += 1;
+        }
         Ok(())
     }
 
@@ -1166,6 +1212,7 @@ impl CxManager {
             .and_then(|t| t.stack.pop())
             .ok_or(CxError::NoActiveCx)?;
         if let Some(rec) = self.contexts.as_slice().get(popped.slot as usize)
+            && rec.generation == popped.generation
             && let Some(adopted) = rec.adopted_from
             && let Some(cnt) = self.region_guests.get_mut(adopted.delegating_region)
         {

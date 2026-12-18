@@ -2,6 +2,7 @@
 //! A region index or ticket is a model coordinate, never an OS capability.
 #![forbid(unsafe_code)]
 
+pub mod cx;
 pub mod kernel_profile;
 
 use std::collections::BTreeMap;

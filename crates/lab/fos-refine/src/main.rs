@@ -4,6 +4,11 @@
 use std::env;
 use std::process::ExitCode;
 
+use fos_refine::nuc13::{
+    DEFAULT_CAMPAIGN_SEEDS, DEFAULT_DERIVE_SEEDS, run_fos_2sxk_integrated_lab_campaign,
+    run_fos_7lj5_derive_differential, run_fos_mowf_stale_and_forged_differential,
+    run_nuc13_negative_controls,
+};
 use fos_refine::{
     OBJECTS_V1_SEEDS, minimal_objects_v1_divergence, run_funded_guests_grace_differential,
     run_hand_worked_and_seeded_faults, run_objects_v1_differential,
@@ -61,8 +66,75 @@ fn run(args: &[String]) -> Result<(), String> {
                     )
                 })
         }
+        Some("nuc13") => match args.get(2).map(String::as_str) {
+            Some("derive-diff") if args.len() <= 4 => {
+                let seeds = args
+                    .get(3)
+                    .map(|s| s.parse::<u64>())
+                    .transpose()
+                    .map_err(|_| "expected unsigned seed count")?
+                    .unwrap_or(DEFAULT_DERIVE_SEEDS);
+                run_fos_7lj5_derive_differential(seeds)
+                    .map(|st| {
+                        println!(
+                            "{{\"status\":\"passed\",\"unit\":\"fos-7lj5\",\"case\":\"nuc13-derive-diff\",\"seeds\":{},\"total_derivations\":{},\"strict_refusals\":{},\"strict_accepts\":{},\"depth_refusals\":{},\"divergences\":0}}",
+                            st.seeds,
+                            st.total_derivations,
+                            st.strict_refusals,
+                            st.strict_accepts,
+                            st.depth_refusals
+                        );
+                    })
+                    .map_err(|d| format!("{d:?}"))
+            }
+            Some("stale-forged-diff") if args.len() == 3 => {
+                run_fos_mowf_stale_and_forged_differential()
+                    .map(|()| {
+                        println!(
+                            "{{\"status\":\"passed\",\"unit\":\"fos-mowf\",\"case\":\"nuc13-stale-forged-diff\",\"slot_reuse_fenced\":true,\"replacement_budget_preserved\":true,\"forged_wire_rejected\":true,\"noncanonical_tail_rejected\":true,\"policy_epoch_fenced\":true,\"divergences\":0}}"
+                        );
+                    })
+                    .map_err(|d| format!("{d:?}"))
+            }
+            Some("lab-campaign") if args.len() <= 4 => {
+                let seeds = args
+                    .get(3)
+                    .map(|s| s.parse::<u64>())
+                    .transpose()
+                    .map_err(|_| "expected unsigned seed count")?
+                    .unwrap_or(DEFAULT_CAMPAIGN_SEEDS);
+                run_fos_2sxk_integrated_lab_campaign(seeds)
+                    .map(|st| {
+                        println!(
+                            "{{\"status\":\"passed\",\"unit\":\"fos-2sxk\",\"case\":\"nuc13-lab-campaign\",\"seeds\":{},\"total_steps\":{},\"delegations_adopted\":{},\"charges_succeeded\":{},\"budget_exhaustions\":{},\"cancellations\":{},\"slot_reuses\":{},\"oom_adopt_checks\":{},\"oom_enter_checks\":{},\"divergences\":0}}",
+                            st.seeds,
+                            st.total_steps,
+                            st.delegations_adopted,
+                            st.charges_succeeded,
+                            st.budget_exhaustions,
+                            st.cancellations,
+                            st.slot_reuses,
+                            st.oom_adopt_checks,
+                            st.oom_enter_checks
+                        );
+                    })
+                    .map_err(|d| format!("{d:?}"))
+            }
+            Some("negative-controls") if args.len() == 3 => run_nuc13_negative_controls()
+                .map(|st| {
+                    println!(
+                        "{{\"status\":\"passed\",\"unit\":\"fos-2sxk\",\"case\":\"nuc13-negative-controls\",\"controls_passed\":{},\"undetected_faults\":0}}",
+                        st.controls_passed
+                    );
+                })
+                .map_err(|d| format!("{d:?}")),
+            _ => Err(
+                "usage: fos-refine nuc13 <derive-diff [seeds]|stale-forged-diff|lab-campaign [seeds]|negative-controls>"
+                    .into(),
+            ),
+        },
         _ => Err(
-            "usage: fos-refine <hand-worked|funded-guests-grace|objects-v1 [seeds] [page_size]>"
+            "usage: fos-refine <hand-worked|funded-guests-grace|objects-v1 [seeds] [page_size]|nuc13 ...>"
                 .into(),
         ),
     }

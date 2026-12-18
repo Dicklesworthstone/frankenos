@@ -6,6 +6,8 @@
 //! and validates every projected Nucleus transition with `fos-lab::oracle::check`.
 #![forbid(unsafe_code)]
 
+pub mod nuc13;
+
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 

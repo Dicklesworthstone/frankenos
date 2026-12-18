@@ -1,6 +1,7 @@
 //! Integrated E2E differential test for `fos-refine`.
 #![forbid(unsafe_code)]
 
+use fos_refine::nuc13::run_all_nuc13_checks;
 use fos_refine::{
     minimal_objects_v1_divergence, run_funded_guests_grace_differential,
     run_hand_worked_and_seeded_faults, run_objects_v1_differential,
@@ -14,6 +15,14 @@ use std::process::Command;
 const E2E_SEEDS: u64 = 4;
 #[cfg(not(miri))]
 const E2E_SEEDS: u64 = 64;
+#[cfg(miri)]
+const NUC13_DERIVE_SEEDS: u64 = 8;
+#[cfg(not(miri))]
+const NUC13_DERIVE_SEEDS: u64 = 2_000;
+#[cfg(miri)]
+const NUC13_CAMPAIGN_SEEDS: u64 = 4;
+#[cfg(not(miri))]
+const NUC13_CAMPAIGN_SEEDS: u64 = 256;
 
 #[test]
 fn refine_e2e_harness_passes_controls() {
@@ -26,6 +35,11 @@ fn refine_e2e_harness_passes_controls() {
         )
     });
     assert_eq!(stats.total_steps, E2E_SEEDS * 64);
+    let (n13_derive, n13_camp, n13_ctrl) =
+        run_all_nuc13_checks(NUC13_DERIVE_SEEDS, NUC13_CAMPAIGN_SEEDS).unwrap();
+    assert_eq!(n13_derive.seeds, NUC13_DERIVE_SEEDS);
+    assert!(n13_camp.total_steps >= NUC13_CAMPAIGN_SEEDS * 48);
+    assert_eq!(n13_ctrl.controls_passed, 5);
 
     #[cfg(not(miri))]
     {
@@ -79,6 +93,25 @@ fn refine_e2e_harness_passes_controls() {
                 && stdout.contains("\"duplicates\": []")
                 && stdout.contains("\"foreign\": []"),
             "NUC.01/02 differential summary reported failed, unrun, duplicate, or foreign cases"
+        );
+
+        let nuc13_out = Command::new("python3")
+            .args(["-IB", "scripts/test_nuc13_e2e.py", "--refine-bin", bin])
+            .current_dir(&root)
+            .output()
+            .expect("launch NUC.13 differential E2E harness");
+        let n13_stdout = String::from_utf8_lossy(&nuc13_out.stdout);
+        let n13_stderr = String::from_utf8_lossy(&nuc13_out.stderr);
+        assert!(
+            nuc13_out.status.success(),
+            "NUC.13 differential E2E harness exited with {:?}\nstdout:\n{n13_stdout}\nstderr:\n{n13_stderr}",
+            nuc13_out.status.code()
+        );
+        assert!(
+            n13_stdout.contains("\"cases_passed\": 5")
+                && n13_stdout.contains("\"cases_failed\": 0")
+                && n13_stdout.contains("\"status\": \"passed\""),
+            "NUC.13 differential E2E summary did not report 5/5 passed:\n{n13_stdout}"
         );
     }
 }
