@@ -4,6 +4,7 @@
 
 pub mod cx;
 pub mod kernel_profile;
+pub mod timer;
 
 use std::collections::BTreeMap;
 

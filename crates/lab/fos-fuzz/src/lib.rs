@@ -4,4 +4,5 @@
 pub mod boot_info;
 pub mod handle_ops;
 pub mod minimize;
+pub mod nuc10;
 pub mod sha256;

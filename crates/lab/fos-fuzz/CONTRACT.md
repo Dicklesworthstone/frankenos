@@ -4,7 +4,7 @@
 - **Layer:** Lab (`crates/lab/fos-fuzz`, standalone `std`-only workspace; zero external crates, zero wall clock, zero host entropy, zero C/C++).
 - **Principal:** Development and gate verification tool; never linked into shipped kernel or service images.
 - **Provided and consumed interfaces:**
-  - The CLI runs `corpus-replay`, `route-seed`, `minimize`, `fuzz-campaign` and `emit-fixtures`. The corpus report includes coverage for both targets.
+  - The CLI runs `corpus-replay`, `route-seed`, `minimize`, `fuzz-campaign`, `emit-fixtures`, and `nuc10` (`sorted-list-diff`, `timer-ports-diff`, `oom-and-exhaustion`, `negative-controls`). The corpus report includes coverage for both targets.
   - Consumes the original readiness fixtures (`FOSBOOT1` and `FOSHOPS1`) and deterministic `u64` seeds. The distinct `loader-replay <x86_64|aarch64> <file>` command exercises the safe `fos-boot` decoder used in EFI on actual `FOSBINFO` v1 bytes. It confers no image authority.
   - A loader corpus begins with `FOSLAB09` and a little-endian u16 count (1 to 4096). Each record contains a little-endian u16 length (0 to 536), the expected acceptance byte (0 or 1) and those wire bytes. Report the first disagreement with its one-based position, input hash and actual reason. Reject malformed framing. The Python driver owns the expected outcomes, coverage and mutation controls. The trace digest covers ordered acceptance bytes.
 - **Capabilities and reason:** Reads caller-specified seed/corpus files and writes optional crashpacks to caller-specified paths only.
@@ -46,8 +46,8 @@ test also checks one-byte truncations, rights and a missing corpus target.
 - **Purpose:** Deterministic mutation fuzzer, frozen G0 corpus replayer, and crash minimizer targeting `BootInfo` wire parsing (4 KiB and 16 KiB) and Nucleus capability handle operations (`LAB.09`, `fos-i9eez`).
 - **Layer:** lab
 - **Principal:** Caller-owned fuzzing/replay harness (invoked by `cargo test` and `scripts/test_lab09_e2e.py`; never ships in OS images).
-- **Provided Interfaces:** `boot_info` and `handle_ops` deterministic corpus runners, mutation/minimization engine, and `fos-fuzz` CLI (`src/lib.rs`, `src/main.rs`).
-- **Consumed Interfaces:** `fos-boot` (plus dev-only `fos-frame-sync`, `fos-lab`, `fos-nucleus-sched` for integration tests).
+- **Provided Interfaces:** `boot_info`, `handle_ops`, and `nuc10` deterministic corpus/differential runners, mutation/minimization engine, and `fos-fuzz` CLI (`src/lib.rs`, `src/main.rs`).
+- **Consumed Interfaces:** `fos-boot`, `fos-frame-sync`, `fos-lab`, `fos-nucleus-collections`, `fos-nucleus-region`, `fos-nucleus-sched`, and `fos-reference`.
 - **Grants:** Caller-directed read-only corpus inputs and scratch artifact emission when invoked via harness (reason: deterministic fuzz replay and defect minimization with zero network or ambient writes).
 - **Effects:** R0 (pure in-memory parsing, handle-op simulation, and deterministic minimization).
 - **Payer:** Host operator CPU and memory budget.

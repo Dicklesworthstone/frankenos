@@ -12,6 +12,11 @@ use fos_fuzz::handle_ops::{
 use fos_fuzz::minimize::{
     DetRng, TargetKind, classify_failure, frozen_g0_corpus, minimize_failure, route_target,
 };
+use fos_fuzz::nuc10::{
+    DEFAULT_SORTED_LIST_SEEDS, DEFAULT_TIMER_PORTS_SEEDS, run_nuc10_negative_controls,
+    run_nuc10_oom_and_exhaustion, run_nuc10_sorted_list_differential,
+    run_nuc10_timer_ports_differential,
+};
 use fos_fuzz::sha256::sha256_hex;
 use std::collections::BTreeSet;
 use std::env;
@@ -502,11 +507,107 @@ fn cmd_loader_replay(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_nuc10(args: &[String]) -> ExitCode {
+    let fail = |msg: &str| {
+        eprintln!(r#"{{"status":"failed","error":{}}}"#, json_escape(msg));
+        ExitCode::FAILURE
+    };
+    let Some((sub, rest)) = args.split_first() else {
+        return fail(
+            "usage: fos-fuzz nuc10 <sorted-list-diff [seeds]|timer-ports-diff [seeds]|oom-and-exhaustion|negative-controls>",
+        );
+    };
+    match sub.as_str() {
+        "sorted-list-diff" if rest.len() <= 1 => {
+            let seeds = match rest.first() {
+                Some(s) => match s.parse::<u64>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return fail("expected positive integer seed count"),
+                },
+                None => DEFAULT_SORTED_LIST_SEEDS,
+            };
+            match run_nuc10_sorted_list_differential(seeds) {
+                Ok(st) => {
+                    println!(
+                        r#"{{"status":"passed","unit":"fos-2d5ua","case":"nuc10-sorted-list-diff","evidence_class":"Simulated","seeds":{},"total_steps":{},"arms":{},"cancels":{},"stale_cancel_refusals":{},"region_cancels":{},"advances":{},"fired_timers":{},"wrap_boundary_fires":{},"clock_regressions_refused":{},"tickless_idle_checks":{},"divergences":0}}"#,
+                        st.seeds,
+                        st.total_steps,
+                        st.arms,
+                        st.cancels,
+                        st.stale_cancel_refusals,
+                        st.region_cancels,
+                        st.advances,
+                        st.fired_timers,
+                        st.wrap_boundary_fires,
+                        st.clock_regressions_refused,
+                        st.tickless_idle_checks
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(d) => fail(&format!("{d:?}")),
+            }
+        }
+        "timer-ports-diff" if rest.len() <= 1 => {
+            let seeds = match rest.first() {
+                Some(s) => match s.parse::<u64>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return fail("expected positive integer seed count"),
+                },
+                None => DEFAULT_TIMER_PORTS_SEEDS,
+            };
+            match run_nuc10_timer_ports_differential(seeds) {
+                Ok(st) => {
+                    println!(
+                        r#"{{"status":"passed","unit":"fos-2d5ua","case":"nuc10-timer-ports-diff","evidence_class":"Simulated","seeds":{},"total_steps":{},"oneshot_arms":{},"periodic_arms":{},"packets_delivered":{},"periodic_edges_delivered":{},"oneshot_once_verified":{},"region_retirements":{},"tickless_idle_checks":{},"divergences":0}}"#,
+                        st.seeds,
+                        st.total_steps,
+                        st.oneshot_arms,
+                        st.periodic_arms,
+                        st.packets_delivered,
+                        st.periodic_edges_delivered,
+                        st.oneshot_once_verified,
+                        st.region_retirements,
+                        st.tickless_idle_checks
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(d) => fail(&format!("{d:?}")),
+            }
+        }
+        "oom-and-exhaustion" if rest.is_empty() => match run_nuc10_oom_and_exhaustion() {
+            Ok(st) => {
+                println!(
+                    r#"{{"status":"passed","unit":"fos-2d5ua","case":"nuc10-oom-and-exhaustion","evidence_class":"Simulated","oom_arm_checks":{},"oom_advance_checks":{},"oom_sched_checks":{},"boundary_checks":{},"divergences":0}}"#,
+                    st.oom_arm_checks,
+                    st.oom_advance_checks,
+                    st.oom_sched_checks,
+                    st.boundary_checks
+                );
+                ExitCode::SUCCESS
+            }
+            Err(d) => fail(&format!("{d:?}")),
+        },
+        "negative-controls" if rest.is_empty() => match run_nuc10_negative_controls() {
+            Ok(st) => {
+                println!(
+                    r#"{{"status":"passed","unit":"fos-2d5ua","case":"nuc10-negative-controls","evidence_class":"Simulated","controls_passed":{},"undetected_faults":0}}"#,
+                    st.controls_passed
+                );
+                ExitCode::SUCCESS
+            }
+            Err(d) => fail(&format!("{d:?}")),
+        },
+        _ => fail(
+            "usage: fos-fuzz nuc10 <sorted-list-diff [seeds]|timer-ports-diff [seeds]|oom-and-exhaustion|negative-controls>",
+        ),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: fos-fuzz <corpus-replay|loader-replay|route-seed|minimize|emit-fixtures|fuzz-campaign> ..."
+            "usage: fos-fuzz <corpus-replay|loader-replay|route-seed|minimize|emit-fixtures|fuzz-campaign|nuc10> ..."
         );
         return ExitCode::from(2);
     };
@@ -517,6 +618,7 @@ fn main() -> ExitCode {
         "minimize" => cmd_minimize(rest),
         "emit-fixtures" => cmd_emit_fixtures(rest),
         "fuzz-campaign" => cmd_fuzz_campaign(rest),
+        "nuc10" => cmd_nuc10(rest),
         other => {
             eprintln!("unknown subcommand `{other}`");
             ExitCode::from(2)
