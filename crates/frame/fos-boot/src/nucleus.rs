@@ -49,10 +49,20 @@ use fos_nucleus_region::gateway::{
     NATIVE_CALL_TABLE, Personality, ProcessSpace, TrapDisposition, TrapRequest, decode_handle,
     encode_handle,
 };
+use fos_nucleus_region::labels::{
+    CAT_PUBLIC, CAT_SECRET_CRED, Clearance, InfoLabel, Integrity, LabelPolicyEngine, SinkPolicy,
+    TAINT_NET_RAW, TAINT_NONE,
+};
 use fos_nucleus_region::net_proto::{
-    ArpPacket, ETHERTYPE_ARP, EthHeader, L2LinkConfig, NeighborTable, NetError, TcpAcceptedState,
-    decode_arp, decode_eth, encode_arp, encode_eth, http_get_l2, tcp_l2_accept_request,
-    tcp_l2_request_response, tcp_l2_send_reply_and_close, udp_l2_request_response,
+    ArpPacket, DnsARecord, ETHERTYPE_ARP, EthHeader, L2LinkConfig, NeighborTable, NetError,
+    TcpAcceptedState, decode_arp, decode_eth, dns_l2_resolve_a, encode_arp, encode_eth,
+    http_get_l2, tcp_l2_accept_request, tcp_l2_request_response, tcp_l2_send_reply_and_close,
+    udp_l2_request_response,
+};
+use fos_nucleus_region::seccomp_landlock::{
+    SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA, SECCOMP_RET_ERRNO,
+    SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG, SECCOMP_RET_TRAP,
+    SeccompData, SockFilter, VerifiedBpfProgram, compose_seccomp_actions,
 };
 use fos_nucleus_region::warden::{
     DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity, EffectProposal,
@@ -1768,6 +1778,57 @@ pub fn udp_exchange_on_nic(
     })
 }
 
+/// Complete a wire-format RFC 1035 DNS `A` lookup over the claimed virtio-net NIC.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn dns_resolve_on_nic(
+    nic: &mut dyn Nic,
+    arp: Arp,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    local_port: u16,
+    txid: u16,
+    host: &[u8],
+    max_steps: usize,
+    tx_polls: u32,
+    rx_polls: u32,
+) -> Result<DnsARecord, &'static str> {
+    if remote_port == 0 || local_port == 0 || host.is_empty() {
+        return Err("bad_arg");
+    }
+    let cfg = fos_nucleus_region::net_proto::L2TcpConfig {
+        local_mac: nic.mac(),
+        gateway_mac: arp.gateway_mac,
+        local_ip: LAB_IP,
+        remote_ip,
+        local_port,
+        remote_port,
+        seed: 0xF05B_00D5_u64 ^ (u64::from(local_port) << 16) ^ u64::from(txid),
+    };
+    run_nic_session(nic, |session| {
+        let mut budget = AllocBudget::unlimited();
+        let mut probe_err: Option<ProbeError> = None;
+        let rec = dns_l2_resolve_a(
+            cfg,
+            txid,
+            host,
+            max_steps,
+            |tx, rx| match session.step(tx, rx, tx_polls, rx_polls) {
+                Ok(got) => Ok(got),
+                Err(e) => {
+                    probe_err = Some(e);
+                    Err(NetError::InvalidTcpState)
+                }
+            },
+            &mut budget,
+        );
+        if let Some(e) = probe_err {
+            return Err(probe_reason(e));
+        }
+        rec.map_err(net_err_reason)
+    })
+}
+
 /// Accept one passive inbound RFC 9293 TCP connection on `local_port` over the
 /// claimed virtio-net NIC, answering ARP probes and copying the client's initial
 /// request bytes into `req_out`.
@@ -2376,6 +2437,9 @@ pub const WITNESS_KIND_SLOT_COMMIT: u16 = 6;
 pub const WITNESS_KIND_POLICY_DENY: u16 = 7;
 pub const WITNESS_KIND_NET_UDP: u16 = 8;
 pub const WITNESS_KIND_NET_SERVE: u16 = 9;
+pub const WITNESS_KIND_LABEL_RAISE: u16 = 10;
+pub const WITNESS_KIND_SANDBOX_LOAD: u16 = 11;
+pub const WITNESS_KIND_NET_DNS: u16 = 12;
 pub const WITNESS_DECISION_ALLOW: u8 = 1;
 pub const WITNESS_DECISION_DENY: u8 = 2;
 
@@ -3708,6 +3772,9 @@ fn witness_kind_name(kind: u16) -> &'static [u8] {
         WITNESS_KIND_POLICY_DENY => b"policy_deny",
         WITNESS_KIND_NET_UDP => b"net_udp",
         WITNESS_KIND_NET_SERVE => b"net_serve",
+        WITNESS_KIND_LABEL_RAISE => b"label_raise",
+        WITNESS_KIND_SANDBOX_LOAD => b"sandbox_load",
+        WITNESS_KIND_NET_DNS => b"net_dns",
         _ => b"unknown",
     }
 }
@@ -4870,6 +4937,12 @@ pub trait LoadedIo {
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, &'static str>;
+    fn net_dns(
+        &mut self,
+        remote_ip: [u8; 4],
+        port: u16,
+        host: &[u8],
+    ) -> Result<DnsARecord, &'static str>;
     fn net_tcp_accept(
         &mut self,
         local_port: u16,
@@ -4959,6 +5032,15 @@ impl LoadedIo for NoLoadedIo {
         _payload: &[u8],
         _out: &mut [u8],
     ) -> Result<usize, &'static str> {
+        Err("no_dev")
+    }
+
+    fn net_dns(
+        &mut self,
+        _remote_ip: [u8; 4],
+        _port: u16,
+        _host: &[u8],
+    ) -> Result<DnsARecord, &'static str> {
         Err("no_dev")
     }
 
@@ -5211,6 +5293,32 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
             local_port,
             payload,
             out,
+            64,
+            NET_POLLS,
+            NET_TCP_RX_POLLS,
+        )
+    }
+
+    #[inline(never)]
+    fn net_dns(
+        &mut self,
+        remote_ip: [u8; 4],
+        port: u16,
+        host: &[u8],
+    ) -> Result<DnsARecord, &'static str> {
+        let local_port = self.alloc_local_port();
+        let txid = local_port ^ 0x4242;
+        let Some((nic, arp)) = self.net.as_mut() else {
+            return Err("no_dev");
+        };
+        dns_resolve_on_nic(
+            *nic,
+            *arp,
+            remote_ip,
+            port,
+            local_port,
+            txid,
+            host,
             64,
             NET_POLLS,
             NET_TCP_RX_POLLS,
@@ -6882,6 +6990,40 @@ fn handle_service_send<I: LoadedIo>(
                 } else {
                     reply.push_bytes(b"ERR:BAD_ARG");
                 }
+            } else if let Some(rest) = body.strip_prefix(b"DNS:") {
+                let (dst_ip, port, host) = if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Some(p) =
+                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
+                    && p > 0
+                {
+                    let ip = if p == 53 { QEMU_DNS_IP } else { LAB_GATEWAY };
+                    (ip, p, &rest[colon + 1..])
+                } else {
+                    (QEMU_DNS_IP, 53u16, rest)
+                };
+                if !host.is_empty() {
+                    match services.net_dns(dst_ip, port, host) {
+                        Ok(rec) => {
+                            reply.push_bytes(b"OK:");
+                            reply.push_u64(u64::from(rec.ip[0]));
+                            reply.push_bytes(b".");
+                            reply.push_u64(u64::from(rec.ip[1]));
+                            reply.push_bytes(b".");
+                            reply.push_u64(u64::from(rec.ip[2]));
+                            reply.push_bytes(b".");
+                            reply.push_u64(u64::from(rec.ip[3]));
+                            reply.push_bytes(b":");
+                            reply.push_u64(u64::from(rec.ttl));
+                        }
+                        Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
+                        Err(r) => {
+                            reply.push_bytes(b"ERR:NET:");
+                            reply.push_bytes(r.as_bytes());
+                        }
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
             } else if let Some(rest) = body.strip_prefix(b"EXT4:WRITE:") {
                 if let Some(colon) = rest.iter().position(|&b| b == b':')
                     && let Ok(name) = core::str::from_utf8(&rest[..colon])
@@ -7034,6 +7176,40 @@ fn handle_service_send<I: LoadedIo>(
                         }
                     } else {
                         reply.push_bytes(b"ERR:NOMEM");
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
+            } else if let Some(rest) = body.strip_prefix(b"DNS:") {
+                let (dst_ip, port, host) = if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Some(p) =
+                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
+                    && p > 0
+                {
+                    let ip = if p == 53 { QEMU_DNS_IP } else { LAB_GATEWAY };
+                    (ip, p, &rest[colon + 1..])
+                } else {
+                    (QEMU_DNS_IP, 53u16, rest)
+                };
+                if !host.is_empty() {
+                    match services.net_dns(dst_ip, port, host) {
+                        Ok(rec) => {
+                            reply.push_bytes(b"OK:");
+                            reply.push_u64(u64::from(rec.ip[0]));
+                            reply.push_bytes(b".");
+                            reply.push_u64(u64::from(rec.ip[1]));
+                            reply.push_bytes(b".");
+                            reply.push_u64(u64::from(rec.ip[2]));
+                            reply.push_bytes(b".");
+                            reply.push_u64(u64::from(rec.ip[3]));
+                            reply.push_bytes(b":");
+                            reply.push_u64(u64::from(rec.ttl));
+                        }
+                        Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
+                        Err(r) => {
+                            reply.push_bytes(b"ERR:NET:");
+                            reply.push_bytes(r.as_bytes());
+                        }
                     }
                 } else {
                     reply.push_bytes(b"ERR:BAD_ARG");
@@ -7879,6 +8055,7 @@ fn run_instance<I: LoadedIo>(
     })
 }
 
+const LINUX_EPERM: i64 = 1;
 const LINUX_ENOENT: i64 = 2;
 const LINUX_EIO: i64 = 5;
 const LINUX_EBADF: i64 = 9;
@@ -7937,6 +8114,25 @@ const WARDEN_BROKER_DENIED: u64 = 0xDEAD_0001;
 const WARDEN_BROKER_NET_PORT_BASE: u64 = 0x10_0000;
 const WARDEN_DEFAULT_NET_USES: u64 = 32;
 const WARDEN_DEFAULT_FS_USES: u64 = 64;
+const LABEL_PROC_NODE: u64 = 1;
+const LABEL_SINK_NET: u64 = 1;
+const LABEL_SINK_FS_PROTECTED: u64 = 2;
+const LABEL_SINK_FS_GENERAL: u64 = 3;
+
+const LINUX_PR_GET_SECCOMP: u64 = 21;
+const LINUX_PR_SET_SECCOMP: u64 = 22;
+const LINUX_PR_SET_NO_NEW_PRIVS: u64 = 38;
+const LINUX_PR_GET_NO_NEW_PRIVS: u64 = 39;
+const LINUX_SECCOMP_MODE_FILTER: u64 = 2;
+const LINUX_SECCOMP_SET_MODE_FILTER: u64 = 1;
+const LINUX_SECCOMP_FILTER_FLAG_TSYNC: u64 = 1;
+const LINUX_SECCOMP_MAX_INSNS: usize = 64;
+const LINUX_LANDLOCK_CREATE_RULESET_VERSION: u64 = 1;
+const LINUX_LANDLOCK_RULE_PATH_BENEATH: u64 = 1;
+const LINUX_LANDLOCK_RULE_NET_PORT: u64 = 2;
+const LINUX_LANDLOCK_ABI_VERSION: i64 = 3;
+const LINUX_AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const LINUX_AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 
 const LINUX_DT_CHR: u8 = 2;
 const LINUX_DT_DIR: u8 = 4;
@@ -8012,6 +8208,7 @@ enum LinuxSyscall {
     Geteuid,
     Getegid,
     Getppid,
+    Prctl,
     ArchPrctl,
     Getdents64,
     SetTidAddress,
@@ -8027,7 +8224,11 @@ enum LinuxSyscall {
     Dup3,
     Pipe2,
     Renameat2,
+    Seccomp,
     Getrandom,
+    LandlockCreateRuleset,
+    LandlockAddRule,
+    LandlockRestrictSelf,
 }
 
 const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
@@ -8083,6 +8284,7 @@ const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
         (TargetIsa::X86_64, 107) | (TargetIsa::Aarch64, 175) => Some(LinuxSyscall::Geteuid),
         (TargetIsa::X86_64, 108) | (TargetIsa::Aarch64, 177) => Some(LinuxSyscall::Getegid),
         (TargetIsa::X86_64, 110) | (TargetIsa::Aarch64, 173) => Some(LinuxSyscall::Getppid),
+        (TargetIsa::X86_64, 157) | (TargetIsa::Aarch64, 167) => Some(LinuxSyscall::Prctl),
         (TargetIsa::X86_64, 158) => Some(LinuxSyscall::ArchPrctl),
         (TargetIsa::X86_64, 217) | (TargetIsa::Aarch64, 61) => Some(LinuxSyscall::Getdents64),
         (TargetIsa::X86_64, 218) | (TargetIsa::Aarch64, 96) => Some(LinuxSyscall::SetTidAddress),
@@ -8098,7 +8300,11 @@ const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
         (TargetIsa::X86_64, 292) | (TargetIsa::Aarch64, 24) => Some(LinuxSyscall::Dup3),
         (TargetIsa::X86_64, 293) | (TargetIsa::Aarch64, 59) => Some(LinuxSyscall::Pipe2),
         (TargetIsa::X86_64, 316) | (TargetIsa::Aarch64, 276) => Some(LinuxSyscall::Renameat2),
+        (TargetIsa::X86_64, 317) | (TargetIsa::Aarch64, 277) => Some(LinuxSyscall::Seccomp),
         (TargetIsa::X86_64, 318) | (TargetIsa::Aarch64, 278) => Some(LinuxSyscall::Getrandom),
+        (TargetIsa::X86_64 | TargetIsa::Aarch64, 444) => Some(LinuxSyscall::LandlockCreateRuleset),
+        (TargetIsa::X86_64 | TargetIsa::Aarch64, 445) => Some(LinuxSyscall::LandlockAddRule),
+        (TargetIsa::X86_64 | TargetIsa::Aarch64, 446) => Some(LinuxSyscall::LandlockRestrictSelf),
         _ => None,
     }
 }
