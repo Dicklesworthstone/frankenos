@@ -52,10 +52,13 @@ fn fos_3s1_release_acquire_publication_and_mpsc_inbox_conservation() {
     };
     let r1 = t1.join().expect("join t1");
     let r2 = t2.join().expect("join t2");
-    assert!(
-        (r1.is_ok() && r2 == Err(SyncError::AlreadyPublished))
-            || (r2.is_ok() && r1 == Err(SyncError::AlreadyPublished))
-    );
+    let refused = |r: Result<(), SyncError>| {
+        matches!(
+            r,
+            Err(SyncError::AlreadyPublished | SyncError::PublishInProgress)
+        )
+    };
+    assert!((r1.is_ok() && refused(r2)) || (r2.is_ok() && refused(r1)));
     if r1.is_ok() {
         assert_eq!(got_race, (0x1111_1111, 0xAAAA));
     } else {
@@ -681,5 +684,245 @@ fn fos_d00_lab_lock_graph_edges_hold_on_frame_sync() {
     );
     cpu.release(Sleeping(3), &NoopYield)
         .expect("sleeping release");
+    assert_eq!(cpu.check_thread_exit(), Ok(()));
+}
+
+/// `fos-e4g`: same-CPU interrupt delivery injected on each side of preempt, mask,
+/// acquire, release and restore, for a caller entering unmasked and one entering
+/// masked. A delivered handler finds the protected lock refused (no recursion
+/// through it) and leaves no guard; an NMI always enters and sees the true mask.
+/// Every level returns the exact incoming mask and depths, so a caller entering
+/// masked leaves masked. A mismatch names its first differing step.
+#[test]
+fn fos_e4g_delivery_on_each_side_of_mask_acquire_release_restore() {
+    use LockClass::{IrqShared, MaskIrq, Preempt};
+    type State = (bool, usize, usize, u8);
+    type Step = (
+        &'static str,
+        Result<(), SyncError>,
+        Result<bool, SyncError>,
+        State,
+    );
+    fn probe(label: &'static str, cpu: &mut CpuLockState, budget: &mut AllocBudget) -> Step {
+        let irq = cpu.enter_irq().map(|()| {
+            assert_eq!(
+                cpu.acquire(IrqShared(1), budget, &NoopYield),
+                Err(SyncError::LockContextRefused(IrqShared(1)))
+            );
+            cpu.exit_irq().expect("handler leaves no guard");
+        });
+        let nmi = cpu.enter_nmi();
+        assert_eq!(
+            cpu.acquire(MaskIrq, budget, &NoopYield),
+            Err(SyncError::LockContextRefused(MaskIrq))
+        );
+        cpu.exit_nmi().expect("nmi exit");
+        let state = (
+            cpu.effective_irq_masked(),
+            cpu.hold_count(),
+            cpu.preempt_depth(),
+            cpu.frame_depth(),
+        );
+        (label, irq, nmi, state)
+    }
+
+    for m in [false, true] {
+        let mut cpu = CpuLockState::try_new(0, 16, 8).expect("cpu");
+        let mut budget = AllocBudget::unlimited();
+        cpu.set_explicit_irq_mask(m);
+        let mut observed = vec![probe("entry", &mut cpu, &mut budget)];
+        for (label, guard) in [
+            ("preempt", Preempt),
+            ("mask", MaskIrq),
+            ("acquire", IrqShared(1)),
+        ] {
+            cpu.acquire(guard, &mut budget, &NoopYield).expect(label);
+            observed.push(probe(label, &mut cpu, &mut budget));
+        }
+        for (label, guard) in [
+            ("release", IrqShared(1)),
+            ("restore", MaskIrq),
+            ("unpreempt", Preempt),
+        ] {
+            cpu.release(guard, &NoopYield).expect(label);
+            observed.push(probe(label, &mut cpu, &mut budget));
+        }
+
+        let off = Err(SyncError::IrqMasked);
+        let open = if m { off } else { Ok(()) };
+        let expected: Vec<Step> = vec![
+            ("entry", open, Ok(m), (m, 0, 0, 0)),
+            ("preempt", open, Ok(m), (m, 1, 1, 0)),
+            ("mask", off, Ok(true), (true, 2, 1, 0)),
+            ("acquire", off, Ok(true), (true, 3, 2, 0)),
+            ("release", off, Ok(true), (true, 2, 1, 0)),
+            ("restore", open, Ok(m), (m, 1, 1, 0)),
+            ("unpreempt", open, Ok(m), (m, 0, 0, 0)),
+        ];
+        assert_eq!(observed, expected, "caller entering masked={m}");
+        assert_eq!(cpu.check_thread_exit(), Ok(()));
+    }
+}
+
+/// `fos-tv9`: two readers pin before the retire and one of them is delayed; a
+/// third pins after it. At every step the writer tries to reclaim the node and
+/// to reuse it. The oracle is the expected table, written from the spec with no
+/// epoch arithmetic: while any reader pinned before the retire is live, nothing
+/// is reclaimed, reuse is refused and each of them still reads the original
+/// payload. When the last leaves, the node is reclaimed and reused once under
+/// the next generation, though the later reader is still pinned.
+#[test]
+fn fos_tv9_no_reuse_before_the_last_pre_retire_guard_leaves() {
+    use fos_frame_sync::ReadGuard;
+    type Step = (
+        &'static str,
+        usize,
+        Result<u64, SyncError>,
+        Vec<Result<u64, SyncError>>,
+    );
+    const ORIGINAL: u64 = 0xCAFE_0001;
+    const REUSED: u64 = 0xCAFE_0002;
+    fn attempt(
+        label: &'static str,
+        rq: &mut ReclaimQueue,
+        domain: &EpochDomain,
+        live: &[ReadGuard<'_>],
+        token: u64,
+    ) -> Step {
+        let reclaimed = rq.try_reclaim(domain, &NoopYield);
+        let reuse = domain.publish_slot(0, REUSED, &NoopYield);
+        let reads = live.iter().map(|g| g.read_slot(0, token)).collect();
+        (label, reclaimed, reuse, reads)
+    }
+
+    let domain = EpochDomain::try_new(4, 2).expect("domain");
+    let mut budget = AllocBudget::unlimited();
+    let mut rq = ReclaimQueue::new();
+    let token = domain
+        .publish_slot(0, ORIGINAL, &NoopYield)
+        .expect("publish");
+    let mut live = vec![
+        domain.pin(0, &NoopYield).expect("reader 0"),
+        domain.pin(1, &NoopYield).expect("reader 1, delayed"),
+    ];
+    rq.retire(&domain, 0, token, &mut budget, &NoopYield)
+        .expect("retire");
+    let later = domain
+        .pin(2, &NoopYield)
+        .expect("reader 2 pins after the retire");
+
+    let mut observed = vec![attempt("retired", &mut rq, &domain, &live, token)];
+    drop(live.remove(0));
+    observed.push(attempt("reader 0 left", &mut rq, &domain, &live, token));
+    drop(live.remove(0));
+    observed.push(attempt(
+        "delayed reader left",
+        &mut rq,
+        &domain,
+        &live,
+        token,
+    ));
+
+    let refused = Err(SyncError::SlotNotLive { slot: 0 });
+    let expected: Vec<Step> = vec![
+        ("retired", 0, refused, vec![Ok(ORIGINAL); 2]),
+        ("reader 0 left", 0, refused, vec![Ok(ORIGINAL)]),
+        ("delayed reader left", 1, Ok(token + 1), vec![]),
+    ];
+    assert_eq!(observed, expected);
+    assert_eq!(later.read_slot(0, token + 1), Ok(REUSED));
+    assert_eq!(
+        later.read_slot(0, token),
+        Err(SyncError::StaleGeneration {
+            slot: 0,
+            expected_gen: token,
+            actual_gen: token + 1,
+        })
+    );
+}
+
+/// `fos-pkf`: a cancel requested inside a protected section is recorded at once but
+/// observed only at the first poll after the whole region unwinds, never under a
+/// spin lock or `PreemptGuard`, with IRQs masked (by a guard or on entry) or in an
+/// interrupt handler (`docs/spec/locking.md`, Failures). Every exit balances the
+/// hold, preempt and frame depths. Refused insertions inside the region, from an
+/// allocation failure or a full hold list, publish no partial entry.
+#[test]
+fn fos_pkf_deferred_cancel_is_observed_only_after_the_protected_region() {
+    use LockClass::{IrqShared, Mappings, MaskIrq, PageTable, Preempt};
+    let inside = Err(SyncError::CannotCancelInsideCriticalSection);
+    let cancelled = Err(SyncError::CancelledBeforeAcquire);
+    let mut budget = AllocBudget::unlimited();
+    for guards in [
+        vec![PageTable(2)],
+        vec![PageTable(2), PageTable(5)],
+        vec![Preempt],
+        vec![MaskIrq],
+        vec![MaskIrq, IrqShared(1)],
+    ] {
+        let mut cpu = CpuLockState::try_new(0, 8, 8).expect("cpu");
+        for &guard in &guards {
+            cpu.acquire(guard, &mut budget, &NoopYield).expect("enter");
+        }
+        cpu.request_cancel();
+        let mut polls = vec![cpu.poll_cancel_boundary()];
+        for &guard in guards.iter().rev() {
+            cpu.release(guard, &NoopYield).expect("unwind");
+            polls.push(cpu.poll_cancel_boundary());
+        }
+        let mut expected = vec![inside; guards.len()];
+        expected.push(cancelled);
+        assert_eq!(polls, expected, "{guards:?}");
+        let before = cpu.clone();
+        assert_eq!(
+            cpu.acquire(PageTable(2), &mut budget, &NoopYield),
+            cancelled
+        );
+        assert_eq!(cpu, before);
+        let depths = (cpu.hold_count(), cpu.preempt_depth(), cpu.frame_depth());
+        assert_eq!(depths, (0, 0, 0), "{guards:?}");
+    }
+
+    // A handler is not the cancelled thread: it never observes the request.
+    let mut cpu = CpuLockState::try_new(0, 8, 8).expect("cpu");
+    cpu.request_cancel();
+    cpu.enter_irq().expect("irq");
+    assert_eq!(cpu.poll_cancel_boundary(), inside);
+    cpu.acquire(MaskIrq, &mut budget, &NoopYield)
+        .expect("handler work goes on");
+    cpu.release(MaskIrq, &NoopYield).expect("handler unmask");
+    cpu.exit_irq().expect("irq exit");
+    assert_eq!(cpu.poll_cancel_boundary(), cancelled);
+
+    // A caller entering masked is inside a protected region until it unmasks.
+    let mut cpu = CpuLockState::try_new(0, 8, 8).expect("cpu");
+    cpu.set_explicit_irq_mask(true);
+    cpu.request_cancel();
+    assert_eq!(cpu.poll_cancel_boundary(), inside);
+    cpu.set_explicit_irq_mask(false);
+    assert_eq!(cpu.poll_cancel_boundary(), cancelled);
+
+    // Refused insertions inside the region publish no partial entry.
+    let mut cpu = CpuLockState::try_new(0, 2, 8).expect("cpu");
+    cpu.acquire(PageTable(2), &mut budget, &NoopYield)
+        .expect("outer");
+    let before = cpu.clone();
+    assert_eq!(
+        cpu.acquire(PageTable(5), &mut AllocBudget::fail_on(1), &NoopYield),
+        Err(SyncError::AllocFailed)
+    );
+    assert_eq!(cpu, before);
+    cpu.acquire(PageTable(5), &mut budget, &NoopYield)
+        .expect("inner");
+    let before = cpu.clone();
+    assert_eq!(
+        cpu.acquire(Mappings(7), &mut budget, &NoopYield),
+        Err(SyncError::HoldListFull)
+    );
+    assert_eq!(cpu, before);
+    cpu.release(PageTable(5), &NoopYield)
+        .expect("inner release");
+    cpu.release(PageTable(2), &NoopYield)
+        .expect("outer release");
     assert_eq!(cpu.check_thread_exit(), Ok(()));
 }

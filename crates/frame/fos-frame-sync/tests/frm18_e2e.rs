@@ -11,7 +11,7 @@ fn frm18_e2e_harness_passes_controls() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let bin = env!("CARGO_BIN_EXE_fos-frame-sync");
 
-    // 1. Run scoped `cli-controls` lane (15 deterministic positive & negative controls).
+    // 1. Run scoped `cli-controls` lane (17 deterministic positive & negative controls).
     let output = Command::new("python3")
         .args([
             "-IB",
@@ -34,10 +34,10 @@ fn frm18_e2e_harness_passes_controls() {
     );
     assert!(
         stdout.contains("\"status\": \"passed\"")
-            && stdout.contains("\"cases_passed\": 15")
+            && stdout.contains("\"cases_passed\": 17")
             && stdout.contains("\"cases_failed\": 0")
             && stdout.contains("\"qualifies_hardware_smp\": false"),
-        "FRM.18 cli-controls summary did not report 15/15 clean passes:\n{stdout}"
+        "FRM.18 cli-controls summary did not report 17/17 clean passes:\n{stdout}"
     );
 
     // 2. C5 negative control: `--lane full` must exit 2 (`did-not-run`) because bare-metal
