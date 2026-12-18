@@ -10,17 +10,17 @@ use fos_nucleus_region::{
     Budget, ROOT_REGION, RegionError, RegionOp, RegionReply, RegionRuntime, TicketId, Traffic,
 };
 
-struct Steps {
+pub(crate) struct Steps {
     check: &'static str,
     steps: Vec<(String, String)>,
 }
 
 impl Steps {
-    fn note(&mut self, step: &str, observed: impl core::fmt::Debug) {
+    pub(crate) fn note(&mut self, step: &str, observed: impl core::fmt::Debug) {
         self.text(step, format!("{observed:?}"));
     }
 
-    fn text(&mut self, step: &str, observed: String) {
+    pub(crate) fn text(&mut self, step: &str, observed: String) {
         self.steps.push((step.into(), observed));
     }
 
@@ -37,7 +37,7 @@ impl Steps {
 
 /// Runs a step command. An error ends the trace with an `aborted` step, so the script
 /// still sees how far the run got.
-fn run_steps(
+pub(crate) fn run_steps(
     check: &'static str,
     body: impl FnOnce(&mut Steps) -> Result<(), String>,
 ) -> Result<(), String> {

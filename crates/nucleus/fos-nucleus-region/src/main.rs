@@ -32,7 +32,8 @@ use fos_nucleus_region::elf_loader::{
     verify_vdso_elf64_image,
 };
 use fos_nucleus_region::evidence::{
-    AUDIT_RECORD_BYTES, AuditKind, EffectClass, EvidenceError, EvidenceRuntime,
+    AUDIT_RECORD_BYTES, AuditKind, EffectClass, EnumerationCut, EvidenceError, EvidenceRuntime,
+    Tracepoint,
 };
 use fos_nucleus_region::finalizer::{
     ActorDisposition, BudgetPacer, FinalizerError, FinalizerRuntime, GuestPhase,
@@ -3057,215 +3058,774 @@ fn cmd_nuc20(case_id: &str) -> Result<(), String> {
 }
 
 fn cmd_nuc12(case_id: &str) -> Result<(), String> {
-    let mut alloc = AllocBudget::unlimited();
     match case_id {
         "fos-3c5l-saturate-ordinary-preserve-handle-allow-teardown" => {
-            // 2 ordinary slots, 2 teardown reserve slots, 2 supervision reserve slots, 4 telemetry slots!
-            let mut rt =
-                EvidenceRuntime::try_new(2, 2, 2, 4, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            rt.add_region_node(0, None, 0, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.add_region_node(1, Some(0), 1, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.add_region_node(2, Some(0), 2, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.register_handle(501, 1, ObjectKind::File, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            // Two zones on CPU 0: Zone 1 funded for 3 denials, Zone 2 funded for 3 denials!
-            rt.register_zone(1, 0, 3 * AUDIT_RECORD_BYTES, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.register_zone(2, 0, 3 * AUDIT_RECORD_BYTES, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-
-            // Rule 2 fair-share: Zone 1 claims slot 1, then attempts slot 2 -> MUST leave Zone 2 its 1st slot!
-            let r1 = rt
-                .try_reserve_ordinary_sync(1, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.commit_ordinary_audit(r1.id, 1, AuditKind::FlowDenial, 10, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            if rt.try_reserve_ordinary_sync(1, &mut alloc)
-                != Err(EvidenceError::WouldBlockAuditCapacity)
-            {
-                return Err("Zone 1 stole Zone 2's protected 1st ordinary slot".into());
-            }
-            // Zone 2 claims its 1st slot -> ordinary ring is now 2/2 FULL!
-            let r2 = rt
-                .try_reserve_ordinary_sync(2, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.commit_ordinary_audit(r2.id, 2, AuditKind::FlowDenial, 20, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-
-            // Kind-S audited synchronous handle move under full ordinary ring ->
-            // MUST return WouldBlockAuditCapacity IMMEDIATELY and preserve handle owner & generation!
-            if rt.audited_sync_handle_move(1, 501, 1, 2, true, &mut alloc)
-                != Err(EvidenceError::WouldBlockAuditCapacity)
-            {
-                return Err("kind-S move did not return WouldBlockAuditCapacity".into());
-            }
-            let h_after = rt.handle(501).ok_or("missing handle 501")?;
-            if h_after.owner_region != 1 || h_after.generation != 1 {
-                return Err("refused kind-S move mutated handle ownership or generation!".into());
-            }
-
-            // Blocking call waits cancellably; cancelling before admission emits ZERO audit records!
-            let wid = rt
-                .enqueue_blocking_audit_wait(1, AuditKind::FlowDenial, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.cancel_blocking_wait(wid).map_err(|e| format!("{e:?}"))?;
-            if rt.ordinary_len() != 2 {
-                return Err("cancelled pre-admission waiter emitted audit record".into());
-            }
-
-            // Rule 3 (`FOS-INV-33`): Teardown & Supervision restart proceed via dedicated reserves!
-            let td_ok = rt
-                .emit_teardown_audit(1, 1, AuditKind::ForcedFinalization, 1, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            let sup_ok = rt
-                .emit_supervision_restart(0, 0xB10C, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            if !td_ok || !sup_ok || rt.audit_degraded() {
-                return Err("reserved teardown or supervision restart failed unexpectedly".into());
-            }
-
-            // Drain rings, then retry the controlled denial -> records EXACTLY 1 denial & preserves handle!
-            let _ = rt.witnessd_drain_and_record_gap(true);
-            let moved = rt
-                .audited_sync_handle_move(1, 501, 1, 2, true, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            if moved || rt.ordinary_len() != 1 || rt.handle(501).ok_or("h")?.owner_region != 1 {
-                return Err("retry after drain did not record exact single denial".into());
-            }
-
-            // Looping zone exhausts its own budget & latches tombstone while neighbour still succeeds!
-            let _ = rt.witnessd_drain_and_record_gap(true);
-            let r1_last = rt
-                .try_reserve_ordinary_sync(1, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.commit_ordinary_audit(r1_last.id, 1, AuditKind::FlowDenial, 30, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            if rt.try_reserve_ordinary_sync(1, &mut alloc) != Err(EvidenceError::BudgetExhausted)
-                || !rt.zone(1).map_err(|e| format!("{e:?}"))?.tombstone_latched
-            {
-                return Err("exhausted zone did not fail with BudgetExhausted + tombstone".into());
-            }
-            // Neighbour Zone 2 STILL proceeds!
-            let r2_next = rt
-                .try_reserve_ordinary_sync(2, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.release_reservation(r2_next.id)
-                .map_err(|e| format!("{e:?}"))?;
-
-            // Migrate 100 zones across 128 CPUs with paused consumer -> ZERO placement stalls!
-            for zid in 100..200u64 {
-                rt.register_zone(zid, (zid % 128) as u16, 128, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
-                rt.migrate_zone(zid, ((zid + 37) % 128) as u16)
-                    .map_err(|e| format!("{e:?}"))?;
-            }
-            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
-            println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-3c5l\",\"case\":\"{case_id}\",\"handle_preserved\":true,\"teardown_allowed\":true,\"supervision_allowed\":true,\"single_denial_on_retry\":true,\"migrated_zones\":100}}"
-            );
-            Ok(())
+            nuc02_steps::run_steps("fos-3c5l", nuc12_reserve_steps)
         }
         "fos-14yn-telemetry-overflow-audit-degraded-and-scoped-enum" => {
-            let mut rt =
-                EvidenceRuntime::try_new(2, 1, 1, 3, &mut alloc).map_err(|e| format!("{e:?}"))?;
-            // Region tree: root(0) -> branch_a(1) -> leaf_a(3); root(0) -> sibling_b(2) -> leaf_b(4)
-            rt.add_region_node(0, None, 0, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.add_region_node(1, Some(0), 1, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.add_region_node(2, Some(0), 2, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.add_region_node(3, Some(1), 1, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.add_region_node(4, Some(2), 2, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.register_handle(1001, 1, ObjectKind::File, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.register_handle(1002, 3, ObjectKind::ChannelEndpoint, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.register_handle(2001, 2, ObjectKind::File, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.register_handle(2002, 4, ObjectKind::Port, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-
-            // 1. Stop consumer through telemetry overflow (cap=3, emit 8 -> exact 5 gaps)!
-            for i in 0..8u64 {
-                rt.emit_telemetry(0x7ACE, i + 1, 1, 10, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
-            }
-            if rt.telemetry_dropped_total() != 5 {
-                return Err(format!(
-                    "expected 5 telemetry drops, got {}",
-                    rt.telemetry_dropped_total()
-                ));
-            }
-
-            // 2. Overflow teardown reserve (cap=1, emit 3 -> 1 queued, 2 counted drops, sticky audit_degraded)!
-            let td1 = rt
-                .emit_teardown_audit(1, 1, AuditKind::ForcedFinalization, 1, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            let td2 = rt
-                .emit_teardown_audit(1, 1, AuditKind::Revocation, 2, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            let td3 = rt
-                .emit_teardown_audit(1, 1, AuditKind::Revocation, 3, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            let drops = rt.audit_drops_by_kind();
-            if !td1
-                || td2
-                || td3
-                || !rt.audit_degraded()
-                || drops[AuditKind::Revocation as usize] != 2
-                || rt.check_permit_allowed(EffectClass::R2) != Err(EvidenceError::AuditDegraded)
-                || rt.check_permit_allowed(EffectClass::R3) != Err(EvidenceError::AuditDegraded)
-                || rt.check_permit_allowed(EffectClass::R1).is_err()
-            {
-                return Err("audit-degraded drops or R2/R3 permit gate failed".into());
-            }
-
-            // 3. Scoped enumeration under region 1 requires INSPECT and strictly EXCLUDES siblings (2, 4)!
-            if rt.enumerate_subtree(1, false, &mut alloc).err()
-                != Some(EvidenceError::MissingInspectRight)
-            {
-                return Err("enumerate_subtree succeeded without INSPECT right".into());
-            }
-            let cut = rt
-                .enumerate_subtree(1, true, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
-            rt.verify_enumeration_cut(&cut)
-                .map_err(|e| format!("{e:?}"))?;
-            let ids: Vec<u64> = cut.records.as_slice().iter().map(|r| r.object_id).collect();
-            if ids != [1001, 1002] {
-                return Err(format!(
-                    "scoped enumeration returned wrong objects: {ids:?}"
-                ));
-            }
-
-            // 4. Drain WITHOUT gap record keeps audit_degraded sticky; drain WITH gap record clears it!
-            let d1 = rt.witnessd_drain_and_record_gap(false);
-            if d1.degraded_cleared || !rt.audit_degraded() {
-                return Err("audit_degraded cleared without explicit gap record!".into());
-            }
-            let d2 = rt.witnessd_drain_and_record_gap(true);
-            if !d2.degraded_cleared
-                || rt.audit_degraded()
-                || d2.telemetry_gaps_recorded != 5
-                || d2.audit_drops_recorded[AuditKind::Revocation as usize] != 2
-                || rt.check_permit_allowed(EffectClass::R3).is_err()
-            {
-                return Err(format!("gap drain did not clear degraded cleanly: {d2:?}"));
-            }
-            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
-            println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-14yn\",\"case\":\"{case_id}\",\"telemetry_gaps\":5,\"revocation_drops\":2,\"siblings_excluded\":true,\"degraded_cleared_after_gap\":true}}"
-            );
-            Ok(())
+            nuc02_steps::run_steps("fos-14yn", nuc12_inspect_steps)
+        }
+        "fos-gkmu6-tracepoint-rings-scoped-by-inspect" => {
+            nuc02_steps::run_steps("fos-gkmu6", nuc12_trace_steps)
         }
         other => Err(format!("unknown nuc12 case `{other}`")),
     }
+}
+
+/// `fos-3c5l` (`§7.10`, `FOS-INV-33`) with the evidence consumer stopped. Records each step and
+/// judges nothing: `scripts/test_nuc12_e2e.py` compares the trace with a table written from §7.10.
+fn nuc12_reserve_steps(s: &mut nuc02_steps::Steps) -> Result<(), String> {
+    const INIT: usize = 0;
+    const BLOCKD: u64 = 0xB10C;
+    const WITNESSD: u64 = 0x317E;
+    const ORDINARY_SPAWN: u64 = 0x5EA7;
+    let mut alloc = AllocBudget::unlimited();
+    let e = |e: EvidenceError| format!("{e:?}");
+    // 2 ordinary slots, 2 teardown, 2 supervision, 4 telemetry; init is region 0.
+    let mut rt = EvidenceRuntime::try_new(2, 2, 2, 4, &mut alloc).map_err(e)?;
+    rt.add_region_node(INIT, None, 0, &mut alloc).map_err(e)?;
+    rt.add_region_node(1, Some(INIT), 1, &mut alloc)
+        .map_err(e)?;
+    rt.add_region_node(2, Some(INIT), 2, &mut alloc)
+        .map_err(e)?;
+    rt.register_handle(501, 1, ObjectKind::File, &mut alloc)
+        .map_err(e)?;
+    rt.register_zone(1, 0, 3 * AUDIT_RECORD_BYTES, &mut alloc)
+        .map_err(e)?;
+    rt.register_zone(2, 0, 3 * AUDIT_RECORD_BYTES, &mut alloc)
+        .map_err(e)?;
+    let handle_501 = |rt: &EvidenceRuntime| {
+        rt.handle(501).map_or_else(
+            || "missing".to_string(),
+            |h| format!("owner={} gen={}", h.owner_region, h.generation),
+        )
+    };
+
+    s.note(
+        "supervision restart before bind",
+        rt.emit_supervision_restart(INIT, BLOCKD, &mut alloc),
+    );
+    s.note(
+        "bind init to blockd and witnessd",
+        rt.bind_supervision(INIT, &[BLOCKD, WITNESSD], &mut alloc),
+    );
+    s.note(
+        "bind again",
+        rt.bind_supervision(1, &[ORDINARY_SPAWN], &mut alloc),
+    );
+
+    // Rule 2: zone 1 may not take zone 2's first slot; then the ordinary ring is full.
+    // Region n lives in zone n.
+    fn ordinary(
+        rt: &mut EvidenceRuntime,
+        region: usize,
+        detail: u64,
+        alloc: &mut AllocBudget,
+    ) -> Result<(), EvidenceError> {
+        let r = rt.try_reserve_ordinary_sync(region as u64, alloc)?;
+        rt.commit_ordinary_audit(r.id, region, AuditKind::FlowDenial, detail, alloc)
+            .map(|_| ())
+    }
+    s.note(
+        "zone 1 first ordinary record",
+        ordinary(&mut rt, 1, 10, &mut alloc),
+    );
+    s.note(
+        "zone 1 second slot while zone 2 has none",
+        rt.try_reserve_ordinary_sync(1, &mut alloc).map(|_| ()),
+    );
+    s.note(
+        "zone 2 first ordinary record",
+        ordinary(&mut rt, 2, 20, &mut alloc),
+    );
+    s.note("ordinary ring", rt.ordinary_len());
+
+    // Kind S on a full ring returns at once and leaves the handle where it was.
+    s.note(
+        "kind-S handle move on full ring",
+        rt.audited_sync_handle_move(1, 501, 1, 2, true, &mut alloc),
+    );
+    s.text("handle 501 after refusal", handle_501(&rt));
+    let waiter = rt
+        .enqueue_blocking_audit_wait(1, AuditKind::FlowDenial, &mut alloc)
+        .map_err(e)?;
+    s.note("cancel blocking wait", rt.cancel_blocking_wait(waiter));
+    s.note("ordinary ring after cancel", rt.ordinary_len());
+
+    // Rule 3: the teardown reserve takes teardown records only.
+    s.note(
+        "teardown reserve offered a flow denial",
+        rt.emit_teardown_audit(1, 1, AuditKind::FlowDenial, 1, &mut alloc),
+    );
+    s.note(
+        "teardown forced finalization",
+        rt.emit_teardown_audit(1, 1, AuditKind::ForcedFinalization, 1, &mut alloc),
+    );
+    s.note("teardown ring", rt.teardown_len());
+
+    // Rule 3: only init restarting the measured boot chain uses the supervision reserve.
+    s.note(
+        "region 1 restarts blockd",
+        rt.emit_supervision_restart(1, BLOCKD, &mut alloc),
+    );
+    s.note(
+        "init spawns an ordinary service",
+        rt.emit_supervision_restart(INIT, ORDINARY_SPAWN, &mut alloc),
+    );
+    s.note(
+        "init restarts blockd",
+        rt.emit_supervision_restart(INIT, BLOCKD, &mut alloc),
+    );
+    s.note(
+        "init restarts witnessd",
+        rt.emit_supervision_restart(INIT, WITNESSD, &mut alloc),
+    );
+    s.note("audit degraded", rt.audit_degraded());
+    s.note(
+        "init restarts blockd on a full reserve",
+        rt.emit_supervision_restart(INIT, BLOCKD, &mut alloc),
+    );
+    s.text(
+        "after supervision overflow",
+        format!(
+            "degraded={} supervision_drops={} supervision_ring={}",
+            rt.audit_degraded(),
+            rt.supervision_drops(),
+            rt.supervision_len()
+        ),
+    );
+
+    // FOS-INV-33: Warden mints no R2/R3 permit while the kernel reports audit-degraded.
+    let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+    let recv = IndependentReceiver::new();
+    eng.register_standing_grant(
+        StandingGrant {
+            grant_id: 1,
+            family: EffectFamily::RepoPublish,
+            broker_id: 9,
+            session_principal: 42,
+            session_id: 300,
+            zone_id: 7,
+            repo_scope_filter: Some(RepoRefScope::Staging),
+            max_conf: 0x0F,
+            forbidden_taint: 0xFF,
+            policy_epoch: 11,
+            principal_generation: 3,
+            requires_full_coverage: true,
+            max_uses: 5,
+            uses_remaining: 5,
+            max_bytes: 4096,
+            bytes_remaining: 4096,
+            max_cost: 100,
+            cost_remaining: 100,
+            expires_ns: 20_000,
+            revoked: false,
+        },
+        &mut alloc,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let publish = |op: u8| {
+        mk_warden_proposal(
+            EffectFamily::RepoPublish,
+            WardenEffectClass::R2,
+            300,
+            ResolvedTarget::RepoRef {
+                repo_id: 1,
+                ref_scope: RepoRefScope::Staging,
+                ref_name_hash: 0x1111,
+                expected_old_oid: 1,
+                target_new_oid: u64::from(op),
+            },
+            op,
+            true,
+            10_000,
+        )
+    };
+    let egress = |class: WardenEffectClass, op: u8| {
+        mk_warden_proposal(
+            EffectFamily::NetEgress,
+            class,
+            300,
+            ResolvedTarget::NetEndpoint {
+                pinned_addr: [10; 16],
+                port: 443,
+                verified_host_hash: 0x4E7,
+            },
+            op,
+            false,
+            10_000,
+        )
+    };
+    // The first permit is minted before the drops; the stale observation is the caller's.
+    s.note(
+        "R2 publish before the overflow is observed",
+        eng.reserve_permit_and_intent(&publish(31), 500, &mut alloc),
+    );
+    eng.observe_audit_degraded(rt.audit_degraded());
+    s.note(
+        "retry of that R2 publish while degraded",
+        eng.reserve_permit_and_intent(&publish(31), 500, &mut alloc),
+    );
+    s.note(
+        "new R2 publish while degraded",
+        eng.reserve_permit_and_intent(&publish(32), 500, &mut alloc),
+    );
+    s.note(
+        "R3 egress while degraded",
+        eng.reserve_permit_and_intent(&egress(WardenEffectClass::R3, 33), 500, &mut alloc),
+    );
+    s.note(
+        "R1 egress while degraded",
+        eng.reserve_permit_and_intent(&egress(WardenEffectClass::R1, 34), 500, &mut alloc),
+    );
+    s.note("permits while degraded", eng.permits().len());
+
+    // The state clears only once witnessd has drained the rings and recorded the gap.
+    let d = rt.witnessd_drain_and_record_gap(false);
+    s.text(
+        "drain without a gap record",
+        format!(
+            "cleared={} degraded={}",
+            d.degraded_cleared,
+            rt.audit_degraded()
+        ),
+    );
+    eng.observe_audit_degraded(rt.audit_degraded());
+    s.note(
+        "R2 publish before the gap is recorded",
+        eng.reserve_permit_and_intent(&publish(32), 500, &mut alloc),
+    );
+    let d = rt.witnessd_drain_and_record_gap(true);
+    s.text(
+        "drain with a gap record",
+        format!(
+            "cleared={} degraded={} supervision_drops_recorded={}",
+            d.degraded_cleared,
+            rt.audit_degraded(),
+            d.supervision_drops_recorded
+        ),
+    );
+    eng.observe_audit_degraded(rt.audit_degraded());
+    s.note(
+        "R2 publish after the gap is recorded",
+        eng.reserve_permit_and_intent(&publish(32), 500, &mut alloc),
+    );
+
+    // The label-denied move retried after drain records exactly one denial and moves nothing.
+    s.note(
+        "denied handle move after drain",
+        rt.audited_sync_handle_move(1, 501, 1, 2, true, &mut alloc),
+    );
+    s.note("ordinary ring after retry", rt.ordinary_len());
+    s.text("handle 501 after retry", handle_501(&rt));
+
+    // A zone looping on denials exhausts its own allowance; its neighbour proceeds.
+    let _ = rt.witnessd_drain_and_record_gap(true);
+    s.note(
+        "zone 1 third ordinary record",
+        ordinary(&mut rt, 1, 30, &mut alloc),
+    );
+    s.note(
+        "zone 1 past its allowance",
+        rt.try_reserve_ordinary_sync(1, &mut alloc).map(|_| ()),
+    );
+    s.note("zone 1 tombstone", rt.zone(1).map(|z| z.tombstone_latched));
+    let r2 = rt.try_reserve_ordinary_sync(2, &mut alloc);
+    s.note("zone 2 after zone 1 exhausts", r2.map(|_| ()));
+    if let Ok(r) = r2 {
+        rt.release_reservation(r.id).map_err(e)?;
+    }
+
+    // 100 zones migrate across 128 CPUs with the consumer paused.
+    let migrated = (100..200u64)
+        .filter(|&zid| {
+            rt.register_zone(zid, (zid % 128) as u16, 128, &mut alloc)
+                .and_then(|()| rt.migrate_zone(zid, ((zid + 37) % 128) as u16))
+                .is_ok()
+        })
+        .count();
+    s.note("zones migrated", migrated);
+    s.note("evidence invariants", rt.verify_invariants());
+    s.note("warden invariants", eng.verify_invariants(&recv));
+    Ok(())
+}
+
+/// `fos-14yn` (`§7.10`, `§31.2`, `FOS-INV-33`): telemetry overflow and a full teardown reserve
+/// with the consumer stopped, then enumeration beneath a capability and cut revalidation. Records
+/// each step and judges nothing; `scripts/test_nuc12_e2e.py` derives the expected cuts from the
+/// region tree on its own.
+fn nuc12_inspect_steps(s: &mut nuc02_steps::Steps) -> Result<(), String> {
+    fn cut_text(cut: &EnumerationCut) -> String {
+        let records = cut.records.as_slice();
+        let objects: Vec<String> = records
+            .iter()
+            .map(|r| format!("{}@r{}g{}", r.object_id, r.region, r.generation))
+            .collect();
+        let stamps: Vec<String> = records
+            .iter()
+            .map(|r| format!("+{}", r.kernel_seq.wrapping_sub(cut.obs_start_seq)))
+            .collect();
+        format!(
+            "objects={} stamps={} end=+{} witness_head={}",
+            objects.join(","),
+            stamps.join(","),
+            cut.obs_end_seq.wrapping_sub(cut.obs_start_seq),
+            cut.witness_head_at_obs
+        )
+    }
+    let mut alloc = AllocBudget::unlimited();
+    let e = |e: EvidenceError| format!("{e:?}");
+    // Ordinary 2, teardown reserve 1, supervision 1, telemetry 3.
+    // Tree: root 0 -> 1 -> 3 and root 0 -> 2 -> 4; regions 1 and 3 are zone 1.
+    let mut rt = EvidenceRuntime::try_new(2, 1, 1, 3, &mut alloc).map_err(e)?;
+    for (region, parent, zone) in [
+        (0, None, 0),
+        (1, Some(0), 1),
+        (2, Some(0), 2),
+        (3, Some(1), 1),
+        (4, Some(2), 2),
+    ] {
+        rt.add_region_node(region, parent, zone, &mut alloc)
+            .map_err(e)?;
+    }
+    for (handle, owner, kind) in [
+        (1001, 1, ObjectKind::File),
+        (1002, 3, ObjectKind::ChannelEndpoint),
+        (2001, 2, ObjectKind::File),
+        (2002, 4, ObjectKind::Port),
+    ] {
+        rt.register_handle(handle, owner, kind, &mut alloc)
+            .map_err(e)?;
+    }
+    rt.register_zone(1, 0, 4 * AUDIT_RECORD_BYTES, &mut alloc)
+        .map_err(e)?;
+
+    // Telemetry overflow with the consumer stopped: the oldest records are overwritten and counted.
+    for i in 0..8u64 {
+        rt.emit_telemetry(0x7ACE, i + 1, 1, 10, 0, &mut alloc)
+            .map_err(e)?;
+    }
+    s.note("telemetry drops", rt.telemetry_dropped_total());
+
+    // The teardown reserve fills; teardown continues, drops are counted by kind, state latches.
+    s.note(
+        "teardown forced finalization",
+        rt.emit_teardown_audit(1, 1, AuditKind::ForcedFinalization, 1, &mut alloc),
+    );
+    s.note(
+        "teardown revocation on a full reserve",
+        rt.emit_teardown_audit(1, 1, AuditKind::Revocation, 2, &mut alloc),
+    );
+    s.note(
+        "second revocation on a full reserve",
+        rt.emit_teardown_audit(1, 1, AuditKind::Revocation, 3, &mut alloc),
+    );
+    s.note("audit drops by kind", rt.audit_drops_by_kind());
+    s.note("audit degraded", rt.audit_degraded());
+    s.note("R2 permit gate", rt.check_permit_allowed(EffectClass::R2));
+    s.note("R3 permit gate", rt.check_permit_allowed(EffectClass::R3));
+    s.note("R1 permit gate", rt.check_permit_allowed(EffectClass::R1));
+
+    // Enumeration beneath a capability: INSPECT required, never a sibling or an ancestor.
+    s.note(
+        "enumerate region 1 without INSPECT",
+        rt.enumerate_subtree(1, false, &mut alloc).map(|_| ()),
+    );
+    s.note(
+        "enumerate unknown region 9",
+        rt.enumerate_subtree(9, true, &mut alloc).map(|_| ()),
+    );
+    let cut_1 = rt.enumerate_subtree(1, true, &mut alloc).map_err(e)?;
+    s.text("enumerate region 1", cut_text(&cut_1));
+    for (label, anchor) in [
+        ("enumerate region 2", 2),
+        ("enumerate leaf 3", 3),
+        ("enumerate root", 0),
+    ] {
+        let cut = rt.enumerate_subtree(anchor, true, &mut alloc).map_err(e)?;
+        s.text(label, cut_text(&cut));
+    }
+    s.note("oracle on region 1 cut", rt.verify_enumeration_cut(&cut_1));
+
+    // A common cut needs revalidation: changes beneath the anchor make it stale, others do not.
+    s.note(
+        "revalidate region 1 cut",
+        rt.revalidate_enumeration_cut(&cut_1),
+    );
+    s.note(
+        "object 2003 enters region 4",
+        rt.register_handle(2003, 4, ObjectKind::File, &mut alloc),
+    );
+    s.note(
+        "revalidate region 1 cut after a sibling change",
+        rt.revalidate_enumeration_cut(&cut_1),
+    );
+    s.note(
+        "move 1002 from region 3 to region 1",
+        rt.audited_sync_handle_move(1, 1002, 3, 1, false, &mut alloc),
+    );
+    s.note(
+        "revalidate region 1 cut after the move",
+        rt.revalidate_enumeration_cut(&cut_1),
+    );
+    let cut_2 = rt.enumerate_subtree(1, true, &mut alloc).map_err(e)?;
+    s.text("enumerate region 1 again", cut_text(&cut_2));
+    s.note(
+        "object 1003 enters region 3",
+        rt.register_handle(1003, 3, ObjectKind::File, &mut alloc),
+    );
+    s.note(
+        "revalidate second cut after an object enters",
+        rt.revalidate_enumeration_cut(&cut_2),
+    );
+
+    // audit-degraded clears only when witnessd drains and records the gap.
+    let d = rt.witnessd_drain_and_record_gap(false);
+    s.text(
+        "drain without a gap record",
+        format!(
+            "cleared={} degraded={}",
+            d.degraded_cleared,
+            rt.audit_degraded()
+        ),
+    );
+    s.note(
+        "R3 permit gate before the gap is recorded",
+        rt.check_permit_allowed(EffectClass::R3),
+    );
+    let d = rt.witnessd_drain_and_record_gap(true);
+    s.text(
+        "drain with a gap record",
+        format!(
+            "cleared={} degraded={} telemetry_gaps={} audit_drops={:?}",
+            d.degraded_cleared,
+            rt.audit_degraded(),
+            d.telemetry_gaps_recorded,
+            d.audit_drops_recorded
+        ),
+    );
+    s.note(
+        "R3 permit gate after the gap is recorded",
+        rt.check_permit_allowed(EffectClass::R3),
+    );
+    let cut_root = rt.enumerate_subtree(0, true, &mut alloc).map_err(e)?;
+    s.text("enumerate root after drain", cut_text(&cut_root));
+    s.note("evidence invariants", rt.verify_invariants());
+    Ok(())
+}
+
+/// `fos-gkmu6` (`§7.10` Tracing): per-CPU static tracepoint rings of 3 records on 2 CPUs,
+/// enabled for a region's subtree by a holder of `INSPECT`. Tree: 0 -> 1 -> 3 and 0 -> 2.
+/// Records each step and judges nothing; `scripts/test_nuc12_e2e.py` holds the expected trace.
+fn nuc12_trace_steps(s: &mut nuc02_steps::Steps) -> Result<(), String> {
+    fn drain_text(rt: &mut EvidenceRuntime, cpu: u16, alloc: &mut AllocBudget) -> String {
+        match rt.drain_trace_ring(cpu, alloc) {
+            Ok(drain) => format!(
+                "gap={} records=[{}]",
+                drain.overwritten,
+                drain
+                    .records
+                    .as_slice()
+                    .iter()
+                    .map(|r| format!("{}@r{}:{:?}:{}", r.cpu_seq, r.region, r.point, r.arg))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Err(err) => format!("Err({err:?})"),
+        }
+    }
+    let mut alloc = AllocBudget::unlimited();
+    let e = |e: EvidenceError| format!("{e:?}");
+    let mut rt = EvidenceRuntime::try_new(2, 1, 1, 2, &mut alloc).map_err(e)?;
+    for (region, parent, zone) in [
+        (0, None, 0),
+        (1, Some(0), 1),
+        (2, Some(0), 2),
+        (3, Some(1), 1),
+    ] {
+        rt.add_region_node(region, parent, zone, &mut alloc)
+            .map_err(e)?;
+    }
+    rt.register_zone(1, 0, 2 * AUDIT_RECORD_BYTES, &mut alloc)
+        .map_err(e)?;
+    let inspect = Rights::INSPECT;
+    let traced = Tracepoint::Schedule.bit()
+        | Tracepoint::SyscallEntry.bit()
+        | Tracepoint::SyscallExit.bit()
+        | Tracepoint::Ipc.bit();
+
+    s.note(
+        "trace before tracing is configured",
+        rt.trace(0, 1, Tracepoint::Schedule, 0, &mut alloc),
+    );
+    s.note(
+        "enable before tracing is configured",
+        rt.enable_tracepoints(1, inspect, Tracepoint::ALL, &mut alloc),
+    );
+    s.note(
+        "configure zero CPUs",
+        rt.configure_tracing(0, 3, &mut alloc),
+    );
+    s.note(
+        "configure 2 CPUs of 3 records",
+        rt.configure_tracing(2, 3, &mut alloc),
+    );
+    s.note("configure again", rt.configure_tracing(2, 3, &mut alloc));
+    s.note(
+        "enable region 1 holding READ only",
+        rt.enable_tracepoints(1, Rights::READ, Tracepoint::ALL, &mut alloc),
+    );
+    s.note(
+        "enable unknown region 9",
+        rt.enable_tracepoints(9, inspect, Tracepoint::ALL, &mut alloc),
+    );
+    s.note(
+        "enable an undefined tracepoint bit",
+        rt.enable_tracepoints(1, inspect, 1 << Tracepoint::COUNT, &mut alloc),
+    );
+    s.note(
+        "enable schedule, syscalls and IPC on region 1",
+        rt.enable_tracepoints(1, inspect, traced, &mut alloc),
+    );
+    s.note(
+        "schedule in region 1 on CPU 0",
+        rt.trace(0, 1, Tracepoint::Schedule, 10, &mut alloc),
+    );
+    s.note(
+        "syscall entry in child region 3 on CPU 0",
+        rt.trace(0, 3, Tracepoint::SyscallEntry, 11, &mut alloc),
+    );
+    s.note(
+        "fault in region 1, not enabled",
+        rt.trace(0, 1, Tracepoint::Fault, 12, &mut alloc),
+    );
+    s.note(
+        "schedule in sibling region 2",
+        rt.trace(0, 2, Tracepoint::Schedule, 13, &mut alloc),
+    );
+    s.note(
+        "schedule in parent region 0",
+        rt.trace(0, 0, Tracepoint::Schedule, 14, &mut alloc),
+    );
+    s.note(
+        "IPC on CPU 2, which does not exist",
+        rt.trace(2, 1, Tracepoint::Ipc, 15, &mut alloc),
+    );
+    let exits: Vec<_> = (0..6)
+        .map(|arg| rt.trace(1, 3, Tracepoint::SyscallExit, arg, &mut alloc))
+        .collect();
+    s.note("six syscall exits in region 3 on CPU 1", exits);
+    let zone = rt.zone(1).map_err(e)?;
+    s.text(
+        "audit state after tracing",
+        format!(
+            "zone1={}/{} ring={} td={} sup={} degraded={}",
+            zone.bytes_used_pending / AUDIT_RECORD_BYTES,
+            zone.pending_ordinary_slots,
+            rt.ordinary_len(),
+            rt.teardown_len(),
+            rt.supervision_len(),
+            rt.audit_degraded()
+        ),
+    );
+    s.note("invariants with CPU 1 overwritten", rt.verify_invariants());
+    s.text("drain CPU 1", drain_text(&mut rt, 1, &mut alloc));
+    s.text("drain CPU 1 again", drain_text(&mut rt, 1, &mut alloc));
+    s.text("drain CPU 0", drain_text(&mut rt, 0, &mut alloc));
+    s.note(
+        "enable fault on child region 3",
+        rt.enable_tracepoints(3, inspect, Tracepoint::Fault.bit(), &mut alloc),
+    );
+    s.note(
+        "fault in region 3",
+        rt.trace(0, 3, Tracepoint::Fault, 20, &mut alloc),
+    );
+    s.note(
+        "fault in parent region 1",
+        rt.trace(0, 1, Tracepoint::Fault, 21, &mut alloc),
+    );
+    s.note(
+        "disable region 1",
+        rt.enable_tracepoints(1, inspect, 0, &mut alloc),
+    );
+    s.note(
+        "schedule in region 3 after disabling region 1",
+        rt.trace(0, 3, Tracepoint::Schedule, 22, &mut alloc),
+    );
+    s.note(
+        "fault in region 3, still enabled there",
+        rt.trace(0, 3, Tracepoint::Fault, 23, &mut alloc),
+    );
+    s.text(
+        "drain CPU 0 after the changes",
+        drain_text(&mut rt, 0, &mut alloc),
+    );
+    s.text("drain CPU 9", drain_text(&mut rt, 9, &mut alloc));
+    s.note("evidence invariants", rt.verify_invariants());
+    Ok(())
+}
+
+/// `fos-vlfai`: applies a seeded operation order to the evidence fixture and records, after each
+/// operation, its result and the whole observable state. Judges nothing; `scripts/test_nuc12_e2e.py`
+/// derives each expected state from its own model of §7.10 and names the first bad owner,
+/// generation or balance. Fixture: ordinary 3, teardown 1, supervision 1, telemetry 2; init is
+/// region 0 bound to blockd and witnessd; regions 1 and 3 (child of 1) are zone 1, region 2 is
+/// zone 2, both zones on CPU 0 funded for three records; handle 501 in region 1, 502 in region 2.
+fn nuc12_explore(s: &mut nuc02_steps::Steps, ops: &[String]) -> Result<(), String> {
+    const BLOCKD: u64 = 0xB10C;
+    const WITNESSD: u64 = 0x317E;
+    let mut alloc = AllocBudget::unlimited();
+    let e = |e: EvidenceError| format!("{e:?}");
+    let mut rt = EvidenceRuntime::try_new(3, 1, 1, 2, &mut alloc).map_err(e)?;
+    for (region, parent, zone) in [
+        (0, None, 0),
+        (1, Some(0), 1),
+        (2, Some(0), 2),
+        (3, Some(1), 1),
+    ] {
+        rt.add_region_node(region, parent, zone, &mut alloc)
+            .map_err(e)?;
+    }
+    for zone in [1, 2] {
+        rt.register_zone(zone, 0, 3 * AUDIT_RECORD_BYTES, &mut alloc)
+            .map_err(e)?;
+    }
+    rt.register_handle(501, 1, ObjectKind::File, &mut alloc)
+        .map_err(e)?;
+    rt.register_handle(502, 2, ObjectKind::File, &mut alloc)
+        .map_err(e)?;
+    rt.bind_supervision(0, &[BLOCKD, WITNESSD], &mut alloc)
+        .map_err(e)?;
+    let zone_of = |region: usize| if region == 2 { 2u64 } else { 1u64 };
+    let mut pending: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for op in ops {
+        let zone = op
+            .get(1..2)
+            .and_then(|z| z.parse::<usize>().ok())
+            .filter(|z| *z == 1 || *z == 2);
+        let result = match (op.get(..1).unwrap_or(""), zone) {
+            ("R", Some(z)) => match rt.try_reserve_ordinary_sync(z as u64, &mut alloc) {
+                Ok(r) => {
+                    pending[z].push(r.id);
+                    "Ok(())".to_string()
+                }
+                Err(err) => format!("Err({err:?})"),
+            },
+            ("C", Some(z)) if !pending[z].is_empty() => {
+                let id = pending[z].remove(0);
+                format!(
+                    "{:?}",
+                    rt.commit_ordinary_audit(id, z, AuditKind::FlowDenial, 0, &mut alloc)
+                        .map(|_| ())
+                )
+            }
+            ("L", Some(z)) if !pending[z].is_empty() => {
+                let id = pending[z].remove(0);
+                format!("{:?}", rt.release_reservation(id))
+            }
+            ("C" | "L", Some(_)) => "no reservation".to_string(),
+            ("M", _) => {
+                let handle: u64 = op
+                    .get(1..4)
+                    .and_then(|h| h.parse().ok())
+                    .ok_or("bad handle")?;
+                let deny = op.ends_with('d');
+                let from = rt.handle(handle).ok_or("missing handle")?.owner_region;
+                let to = if zone_of(from) == 1 { 2 } else { 3 };
+                format!(
+                    "{:?}",
+                    rt.audited_sync_handle_move(zone_of(from), handle, from, to, deny, &mut alloc)
+                )
+            }
+            ("T", _) => {
+                let kind = match op.as_str() {
+                    "TF" => AuditKind::ForcedFinalization,
+                    "TR" => AuditKind::Revocation,
+                    _ => AuditKind::FlowDenial,
+                };
+                format!("{:?}", rt.emit_teardown_audit(1, 1, kind, 0, &mut alloc))
+            }
+            ("S", _) => {
+                let (region, service) = match op.as_str() {
+                    "Sb" => (0, BLOCKD),
+                    "Sw" => (0, WITNESSD),
+                    "S1" => (1, BLOCKD),
+                    _ => (0, 0x5EA7),
+                };
+                format!(
+                    "{:?}",
+                    rt.emit_supervision_restart(region, service, &mut alloc)
+                )
+            }
+            ("W", Some(z)) => {
+                let waiter = rt
+                    .enqueue_blocking_audit_wait(z as u64, AuditKind::FlowDenial, &mut alloc)
+                    .map_err(e)?;
+                format!("{:?}", rt.cancel_blocking_wait(waiter))
+            }
+            ("D", _) => format!(
+                "cleared={}",
+                rt.witnessd_drain_and_record_gap(op == "D1")
+                    .degraded_cleared
+            ),
+            ("P", _) => format!("{:?}", rt.check_permit_allowed(EffectClass::R2)),
+            ("E", _) => {
+                let anchor = op
+                    .get(1..)
+                    .and_then(|a| a.parse().ok())
+                    .ok_or("bad anchor")?;
+                match rt.enumerate_subtree(anchor, true, &mut alloc) {
+                    Ok(cut) => cut
+                        .records
+                        .as_slice()
+                        .iter()
+                        .map(|r| format!("{}@r{}g{}", r.object_id, r.region, r.generation))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    Err(err) => format!("Err({err:?})"),
+                }
+            }
+            _ => return Err(format!("unknown op `{op}`")),
+        };
+        let zones = [1u64, 2].map(|z| {
+            rt.zone(z).map_or_else(
+                |err| format!("{err:?}"),
+                |a| {
+                    format!(
+                        "{}/{}/{}",
+                        a.bytes_used_pending / AUDIT_RECORD_BYTES,
+                        a.pending_ordinary_slots,
+                        u8::from(a.tombstone_latched)
+                    )
+                },
+            )
+        });
+        let handles = [501u64, 502].map(|h| {
+            rt.handle(h).map_or_else(
+                || "missing".to_string(),
+                |x| format!("r{}g{}", x.owner_region, x.generation),
+            )
+        });
+        s.text(
+            op,
+            format!(
+                "{result} | ring={} td={} sup={} deg={} drops={:?} supdrops={} z1={} z2={} h501={} h502={} wh={}",
+                rt.ordinary_len(),
+                rt.teardown_len(),
+                rt.supervision_len(),
+                u8::from(rt.audit_degraded()),
+                rt.audit_drops_by_kind(),
+                rt.supervision_drops(),
+                zones[0],
+                zones[1],
+                handles[0],
+                handles[1],
+                rt.witness_head(),
+            ),
+        );
+    }
+    s.note("evidence invariants", rt.verify_invariants());
+    Ok(())
 }
 
 fn cmd_sec02(case_id: &str) -> Result<(), String> {
@@ -11431,8 +11991,9 @@ fn main() -> ExitCode {
             None => Err("usage: fos-nucleus-region nuc20 <case>".into()),
         },
         Some("nuc12") => match args.get(2).map(String::as_str) {
+            Some("explore") => nuc02_steps::run_steps("explore", |s| nuc12_explore(s, &args[3..])),
             Some(c) => cmd_nuc12(c),
-            None => Err("usage: fos-nucleus-region nuc12 <case>".into()),
+            None => Err("usage: fos-nucleus-region nuc12 <case | explore OP...>".into()),
         },
         Some("sec02") => match args.get(2).map(String::as_str) {
             Some(c) => cmd_sec02(c),

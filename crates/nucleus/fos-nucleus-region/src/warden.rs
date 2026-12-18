@@ -57,6 +57,8 @@ pub enum WardenError {
     ConflictingRetry,
     AtMostOneFinalReceipt,
     PolicyAdapterUnavailable,
+    /// `FOS-INV-33`: no new R2 or R3 permit while the kernel reports `audit-degraded`.
+    AuditDegraded,
     InvariantViolation(&'static str),
 }
 
@@ -947,6 +949,8 @@ pub struct WardenEngine {
     next_broker_seq: u64,
     /// Diagnostic sampling state (`fos-vtzj`): `simulate` MUST NEVER touch this!
     sampling_counter: u64,
+    /// The kernel's sticky `audit-degraded` state as last observed (`FOS-INV-33`, `§7.10`).
+    audit_degraded: bool,
     decisions: FallibleVec<DecisionRecord>,
     permits: FallibleVec<ConcretePermit>,
     intents: FallibleVec<IntentRecord>,
@@ -964,6 +968,7 @@ impl WardenEngine {
             next_receipt_id: 1,
             next_broker_seq: 1,
             sampling_counter: 0,
+            audit_degraded: false,
             decisions: FallibleVec::new(),
             permits: FallibleVec::new(),
             intents: FallibleVec::new(),
@@ -973,6 +978,17 @@ impl WardenEngine {
 
     pub const fn mediation(&self) -> MediationPosture {
         self.mediation
+    }
+
+    /// Record the kernel's evidence-ring state before the next permit (`FOS-INV-33`). While it
+    /// is degraded, `reserve_permit_and_intent` mints no new R2 or R3 permit; it clears only
+    /// when `witnessd` has recorded the gap and the kernel reports the state again.
+    pub fn observe_audit_degraded(&mut self, degraded: bool) {
+        self.audit_degraded = degraded;
+    }
+
+    pub const fn audit_degraded(&self) -> bool {
+        self.audit_degraded
     }
 
     pub const fn sampling_counter(&self) -> u64 {
@@ -1133,6 +1149,13 @@ impl WardenEngine {
                 intent_id: existing.intent_id,
                 receipt,
             });
+        }
+
+        // `FOS-INV-33` (`§7.10` rule 3): while audit is degraded, refuse a new R2 or R3 permit
+        // before any decision, permit or intent exists. R0/R1 proceed, and the retry above still
+        // returns what an existing intent holds.
+        if self.audit_degraded && proposal.identity.class >= EffectClass::R2 {
+            return Err(WardenError::AuditDegraded);
         }
 
         // 2. Evaluate policy and refuse BEFORE creating any permit or intent on non-Allow!

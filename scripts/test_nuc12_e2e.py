@@ -2,14 +2,43 @@
 """NUC.12 G1 (`fos-u5o0i` / `fos-1m35`) integrated E2E harness for evidence rings,
 ordinary/teardown/supervision reserves, per-zone audit budget & fair share (`fos-3c5l`),
 telemetry overflow gaps, sticky `audit-degraded` (`FOS-INV-33`), and scoped `INSPECT`
-subtree enumeration (`fos-14yn`).
+subtree enumeration with cut revalidation (`fos-14yn`).
 
-Prerequisites:
-  - Python 3.11+
-  - Compiled `fos-nucleus-region` binary (`--bin PATH`)
+Prerequisites: Python 3.11+ and the `fos-nucleus-region` binary, built by
+`cargo build --manifest-path crates/nucleus/fos-nucleus-region/Cargo.toml` (on rch); the
+region crate's `tests/nuc02_e2e.rs` builds it and runs this script.
 
 Invocation:
   python3 -IB scripts/test_nuc12_e2e.py --bin <path-to-fos-nucleus-region>
+
+Setup and teardown: each case starts from a fresh in-memory runtime inside the binary, so there
+is nothing to prepare or tear down. Each run writes `events.jsonl` (one row per step per attempt,
+then one terminal row per case) to a fresh directory under BIG_SCRATCH, never the checkout, and
+keeps it for replay. Each case runs twice and the two traces must match.
+
+Both cases print their steps and judge nothing. They are compared step by step with tables
+written here from §7.10 rules 1-3, §7.10 introspection and FOS-INV-33; the fos-14yn cuts are
+derived by walking the fixture's region tree. Every expected `Err(...)` step is a negative
+control. Seeded wrong traces (a permit minted while degraded, a moved handle, a sibling object
+in a cut, a stale cut accepted, a lost step) must each be caught at the step they corrupt, or
+the run fails. The frozen case list is reconciled with the terminal rows, and every case must
+map to focused unit tests that exist.
+
+The third case (`fos-vlfai`) varies operation order: 64 seeded sequences of 32 operations
+(reserve, commit, release, permitted or denied move, teardown, supervision restart, cancelled
+wait, drain with and without gap, permit check, enumeration) run through `nuc12 explore`, and
+after every operation the printed state is compared with `EvidenceModel`, which applies §7.10
+on its own. The first bad owner, generation or balance is named with its seed and operations.
+It fails if any required outcome never occurs in the campaign or if a seeded wrong owner,
+generation or balance is not caught at its own step.
+
+The fos-gkmu6 case covers §7.10 tracing: per-CPU static tracepoint rings, enabled for a region's
+subtree only by a holder of INSPECT, never charging a zone, overwriting the oldest record when
+full and handing the overwritten count to the drain as a gap. Its drains are derived from the
+overwrite rule (`trace_drain`); seeded faults cover a traced sibling, enabling without INSPECT,
+a charged zone, an uncounted overwrite and reordered records.
+
+Exit codes: 0 passed, 1 failed, 2 did not run (missing binary).
 """
 
 from __future__ import annotations
@@ -20,18 +49,613 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
+import random
+import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+REGION_CRATE = ROOT / "crates" / "nucleus" / "fos-nucleus-region"
+FIXTURES = tuple(
+    REGION_CRATE / "src" / name for name in ("main.rs", "evidence.rs", "warden.rs", "nuc02_steps.rs")
+)
+UNIT_TEST_FILE = REGION_CRATE / "tests" / "nuc02.rs"
+# Focused controls, as "<test file stem>::<name>". The NUC.12 checks run in
+# verify_nuc12_and_sec02_unit_suite (reserve binding, teardown kinds, ring overflow, cut
+# revalidation) and verify_sec03_unit_suite (Warden refuses R2/R3 while degraded), which this
+# test chains through.
+UNIT_TESTS: dict[str, list[str]] = {
+    "fos-3c5l": ["nuc02::fos_vn5h_two_granule_hand_worked_12_unit_cost_trace"],
+    "fos-14yn": ["nuc02::fos_vn5h_two_granule_hand_worked_12_unit_cost_trace"],
+    "fos-vlfai": ["nuc02::fos_vn5h_two_granule_hand_worked_12_unit_cost_trace"],
+    "fos-gkmu6": ["nuc02::fos_vn5h_two_granule_hand_worked_12_unit_cost_trace"],
+}
+UNIT_SUITES = ("verify_nuc12_and_sec02_unit_suite", "verify_sec03_unit_suite")
 
 FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-3c5l-saturate-ordinary-preserve-handle-allow-teardown", "fos-3c5l"),
     ("fos-14yn-telemetry-overflow-audit-degraded-and-scoped-enum", "fos-14yn"),
+    ("fos-gkmu6-tracepoint-rings-scoped-by-inspect", "fos-gkmu6"),
 )
+
+# Written from §7.10, not from the binary. Ordinary slots 2, teardown reserve 2, supervision
+# reserve 2; init is region 0 and the boot chain is blockd and witnessd; each zone is funded
+# for three ordinary records; the consumer is stopped until a step drains it.
+FOS_3C5L_STEPS: list[tuple[str, str]] = [
+    # Rule 3: the supervision reserve has no caller until init and its chain are bound, once.
+    ("supervision restart before bind", "Err(NotSupervisor)"),
+    ("bind init to blockd and witnessd", "Ok(())"),
+    ("bind again", "Err(InvalidConfig)"),
+    # Rule 2: zone 1 may not take zone 2's guaranteed first slot.
+    ("zone 1 first ordinary record", "Ok(())"),
+    ("zone 1 second slot while zone 2 has none", "Err(WouldBlockAuditCapacity)"),
+    ("zone 2 first ordinary record", "Ok(())"),
+    ("ordinary ring", "2"),
+    # Rule 1: kind S returns at once on a full ring and the handle stays put.
+    ("kind-S handle move on full ring", "Err(WouldBlockAuditCapacity)"),
+    ("handle 501 after refusal", "owner=1 gen=1"),
+    ("cancel blocking wait", "Ok(())"),
+    ("ordinary ring after cancel", "2"),
+    # Rule 3: teardown never waits, and only teardown records use its reserve.
+    ("teardown reserve offered a flow denial", "Err(NotTeardownRecord)"),
+    ("teardown forced finalization", "Ok(true)"),
+    ("teardown ring", "1"),
+    ("region 1 restarts blockd", "Err(NotSupervisor)"),
+    ("init spawns an ordinary service", "Err(NotSupervisor)"),
+    ("init restarts blockd", "Ok(true)"),
+    ("init restarts witnessd", "Ok(true)"),
+    ("audit degraded", "false"),
+    # A full supervision reserve never blocks recovery: the restart is counted and latched.
+    ("init restarts blockd on a full reserve", "Ok(false)"),
+    ("after supervision overflow", "degraded=true supervision_drops=1 supervision_ring=2"),
+    # FOS-INV-33: no new R2/R3 permit while degraded; a retry returns its intent; R1 proceeds.
+    ("R2 publish before the overflow is observed", "Ok(FreshReservation { permit_id: 1, intent_id: 1 })"),
+    ("retry of that R2 publish while degraded", "Ok(ExistingIntent { intent_id: 1, receipt: None })"),
+    ("new R2 publish while degraded", "Err(AuditDegraded)"),
+    ("R3 egress while degraded", "Err(AuditDegraded)"),
+    ("R1 egress while degraded", "Ok(FreshReservation { permit_id: 2, intent_id: 2 })"),
+    ("permits while degraded", "2"),
+    # The state clears only when witnessd has drained and recorded the gap.
+    ("drain without a gap record", "cleared=false degraded=true"),
+    ("R2 publish before the gap is recorded", "Err(AuditDegraded)"),
+    ("drain with a gap record", "cleared=true degraded=false supervision_drops_recorded=1"),
+    ("R2 publish after the gap is recorded", "Ok(FreshReservation { permit_id: 3, intent_id: 3 })"),
+    # The label-denied move retried after drain records exactly one denial.
+    ("denied handle move after drain", "Ok(false)"),
+    ("ordinary ring after retry", "1"),
+    ("handle 501 after retry", "owner=1 gen=1"),
+    # Zone 1 spends its third record, then exhausts its own allowance; zone 2 proceeds.
+    ("zone 1 third ordinary record", "Ok(())"),
+    ("zone 1 past its allowance", "Err(BudgetExhausted)"),
+    ("zone 1 tombstone", "Ok(true)"),
+    ("zone 2 after zone 1 exhausts", "Ok(())"),
+    ("zones migrated", "100"),
+    ("evidence invariants", "Ok(())"),
+    ("warden invariants", "Ok(())"),
+]
+
+# fos-14yn fixture: root 0 -> 1 -> 3 and root 0 -> 2 -> 4; handles in registration order with
+# (owner, generation). The expected cuts come from walking this tree, not from the binary.
+TREE: dict[int, int | None] = {0: None, 1: 0, 2: 0, 3: 1, 4: 2}
+
+
+def beneath(region: int, anchor: int) -> bool:
+    cursor: int | None = region
+    while cursor is not None:
+        if cursor == anchor:
+            return True
+        cursor = TREE[cursor]
+    return False
+
+
+def expected_cut(handles: dict[int, tuple[int, int]], anchor: int, witness_head: int) -> str:
+    objects = [f"{h}@r{owner}g{gen}" for h, (owner, gen) in handles.items() if beneath(owner, anchor)]
+    stamps = ",".join(f"+{i}" for i in range(len(objects)))
+    return f"objects={','.join(objects)} stamps={stamps} end=+{len(objects)} witness_head={witness_head}"
+
+
+HANDLES_START = {1001: (1, 1), 1002: (3, 1), 2001: (2, 1), 2002: (4, 1)}
+# 2003 enters region 4; 1002 moves to region 1 (generation 2); 1003 enters region 3.
+HANDLES_MOVED = {1001: (1, 1), 1002: (1, 2), 2001: (2, 1), 2002: (4, 1), 2003: (4, 1)}
+HANDLES_END = {**HANDLES_MOVED, 1003: (3, 1)}
+# Telemetry cap 3 with 8 emitted; teardown reserve 1 with one forced finalization and two
+# revocations offered; drops are indexed by AuditKind (Revocation = 4).
+REVOCATION_DROPS = "[0, 0, 0, 0, 2, 0, 0, 0]"
+FOS_14YN_STEPS: list[tuple[str, str]] = [
+    ("telemetry drops", "5"),
+    ("teardown forced finalization", "Ok(true)"),
+    ("teardown revocation on a full reserve", "Ok(false)"),
+    ("second revocation on a full reserve", "Ok(false)"),
+    ("audit drops by kind", REVOCATION_DROPS),
+    ("audit degraded", "true"),
+    ("R2 permit gate", "Err(AuditDegraded)"),
+    ("R3 permit gate", "Err(AuditDegraded)"),
+    ("R1 permit gate", "Ok(())"),
+    ("enumerate region 1 without INSPECT", "Err(MissingInspectRight)"),
+    ("enumerate unknown region 9", "Err(InvalidRegion)"),
+    ("enumerate region 1", expected_cut(HANDLES_START, 1, 0)),
+    ("enumerate region 2", expected_cut(HANDLES_START, 2, 0)),
+    ("enumerate leaf 3", expected_cut(HANDLES_START, 3, 0)),
+    ("enumerate root", expected_cut(HANDLES_START, 0, 0)),
+    ("oracle on region 1 cut", "Ok(())"),
+    ("revalidate region 1 cut", "Ok(())"),
+    ("object 2003 enters region 4", "Ok(())"),
+    ("revalidate region 1 cut after a sibling change", "Ok(())"),
+    ("move 1002 from region 3 to region 1", "Ok(true)"),
+    ("revalidate region 1 cut after the move", "Err(StaleCut)"),
+    ("enumerate region 1 again", expected_cut(HANDLES_MOVED, 1, 0)),
+    ("object 1003 enters region 3", "Ok(())"),
+    ("revalidate second cut after an object enters", "Err(StaleCut)"),
+    ("drain without a gap record", "cleared=false degraded=true"),
+    ("R3 permit gate before the gap is recorded", "Err(AuditDegraded)"),
+    ("drain with a gap record", f"cleared=true degraded=false telemetry_gaps=5 audit_drops={REVOCATION_DROPS}"),
+    ("R3 permit gate after the gap is recorded", "Ok(())"),
+    # witnessd holds the one queued teardown record from the first drain plus the explicit
+    # gap record the second drain appended.
+    ("enumerate root after drain", expected_cut(HANDLES_END, 0, 2)),
+    ("evidence invariants", "Ok(())"),
+]
+
+# fos-gkmu6, §7.10 Tracing: per-CPU rings of static tracepoints, enabled per region by
+# capability (INSPECT). Fixture: 2 CPUs, rings of TRACE_CAP records, tree 0 -> 1 -> 3 and 0 -> 2.
+# A hit is recorded when a region at or above it enabled that tracepoint; recording never waits
+# and charges no zone; a full ring overwrites its oldest record and counts it.
+TRACE_CAP = 3
+
+
+def trace_drain(hits: list[tuple[int, int, str, int]]) -> str:
+    """The overwrite rule: the ring keeps the newest TRACE_CAP hits, oldest first; the rest are
+    the gap. Each hit is (per-CPU sequence, region, tracepoint, argument)."""
+    kept = hits[-TRACE_CAP:]
+    records = ",".join(f"{seq}@r{region}:{point}:{arg}" for seq, region, point, arg in kept)
+    return f"gap={len(hits) - len(kept)} records=[{records}]"
+
+
+CPU1_EXITS = [(seq, 3, "SyscallExit", seq) for seq in range(6)]
+FOS_GKMU6_STEPS: list[tuple[str, str]] = [
+    ("trace before tracing is configured", "Ok(false)"),
+    ("enable before tracing is configured", "Err(InvalidConfig)"),
+    ("configure zero CPUs", "Err(InvalidConfig)"),
+    ("configure 2 CPUs of 3 records", "Ok(())"),
+    ("configure again", "Err(InvalidConfig)"),
+    ("enable region 1 holding READ only", "Err(MissingInspectRight)"),
+    ("enable unknown region 9", "Err(InvalidRegion)"),
+    ("enable an undefined tracepoint bit", "Err(InvalidConfig)"),
+    ("enable schedule, syscalls and IPC on region 1", "Ok(())"),
+    ("schedule in region 1 on CPU 0", "Ok(true)"),
+    ("syscall entry in child region 3 on CPU 0", "Ok(true)"),
+    ("fault in region 1, not enabled", "Ok(false)"),
+    ("schedule in sibling region 2", "Ok(false)"),
+    ("schedule in parent region 0", "Ok(false)"),
+    ("IPC on CPU 2, which does not exist", "Err(InvalidCpu)"),
+    ("six syscall exits in region 3 on CPU 1", "[" + ", ".join(["Ok(true)"] * 6) + "]"),
+    ("audit state after tracing", "zone1=0/0 ring=0 td=0 sup=0 degraded=false"),
+    ("invariants with CPU 1 overwritten", "Ok(())"),
+    ("drain CPU 1", trace_drain(CPU1_EXITS)),
+    ("drain CPU 1 again", trace_drain([])),
+    ("drain CPU 0", trace_drain([(0, 1, "Schedule", 10), (1, 3, "SyscallEntry", 11)])),
+    ("enable fault on child region 3", "Ok(())"),
+    ("fault in region 3", "Ok(true)"),
+    ("fault in parent region 1", "Ok(false)"),
+    ("disable region 1", "Ok(())"),
+    ("schedule in region 3 after disabling region 1", "Ok(false)"),
+    ("fault in region 3, still enabled there", "Ok(true)"),
+    # CPU 0's sequence carries on across the drain: two hits before it, so these are 2 and 3.
+    ("drain CPU 0 after the changes", trace_drain([(2, 3, "Fault", 20), (3, 3, "Fault", 23)])),
+    ("drain CPU 9", "Err(InvalidCpu)"),
+    ("evidence invariants", "Ok(())"),
+]
+
+EXPECTED_STEPS: dict[str, list[tuple[str, str]]] = {
+    "fos-3c5l": FOS_3C5L_STEPS,
+    "fos-14yn": FOS_14YN_STEPS,
+    "fos-gkmu6": FOS_GKMU6_STEPS,
+}
+
+
+def first_step_divergence(expected: list[tuple[str, str]], payload: object) -> str | None:
+    steps = payload.get("steps") if isinstance(payload, dict) else None
+    if not isinstance(steps, list):
+        return f"no steps in payload: {payload!r}"
+    observed = [tuple(step) if isinstance(step, list) else step for step in steps]
+    for index in range(max(len(expected), len(observed))):
+        want = expected[index] if index < len(expected) else None
+        got = observed[index] if index < len(observed) else None
+        if want != got:
+            return f"step {index}: expected {want!r}, observed {got!r}"
+    return None
+
+
+def _set_step(steps: list, label: str, value: str) -> list:
+    return [[name, value if name == label else seen] for name, seen in steps]
+
+
+# Each seeded wrong trace must be caught at the step it corrupts.
+SEEDED_FAULTS: dict[str, tuple[tuple[str, str, object], ...]] = {"fos-3c5l": (
+    (
+        "permit minted while degraded",
+        "new R2 publish while degraded",
+        lambda st: _set_step(st, "new R2 publish while degraded", "Ok(FreshReservation { permit_id: 2, intent_id: 2 })"),
+    ),
+    (
+        "handle moved on refusal",
+        "handle 501 after refusal",
+        lambda st: _set_step(st, "handle 501 after refusal", "owner=2 gen=2"),
+    ),
+    (
+        "ordinary spawn used the supervision reserve",
+        "init spawns an ordinary service",
+        lambda st: _set_step(st, "init spawns an ordinary service", "Ok(true)"),
+    ),
+    (
+        "degraded cleared without a gap record",
+        "drain without a gap record",
+        lambda st: _set_step(st, "drain without a gap record", "cleared=true degraded=false"),
+    ),
+    ("last step lost", "warden invariants", lambda st: st[:-1]),
+), "fos-14yn": (
+    (
+        "sibling object in region 1 cut",
+        "enumerate region 1",
+        lambda st: _set_step(
+            st,
+            "enumerate region 1",
+            "objects=1001@r1g1,1002@r3g1,2001@r2g1 stamps=+0,+1,+2 end=+3 witness_head=0",
+        ),
+    ),
+    (
+        "stale cut accepted",
+        "revalidate region 1 cut after the move",
+        lambda st: _set_step(st, "revalidate region 1 cut after the move", "Ok(())"),
+    ),
+    (
+        "telemetry gap miscounted",
+        "telemetry drops",
+        lambda st: _set_step(st, "telemetry drops", "4"),
+    ),
+    (
+        "degraded cleared without a gap record",
+        "drain without a gap record",
+        lambda st: _set_step(st, "drain without a gap record", "cleared=true degraded=false"),
+    ),
+    ("last step lost", "evidence invariants", lambda st: st[:-1]),
+), "fos-gkmu6": (
+    (
+        "sibling region traced",
+        "schedule in sibling region 2",
+        lambda st: _set_step(st, "schedule in sibling region 2", "Ok(true)"),
+    ),
+    (
+        "enabled without INSPECT",
+        "enable region 1 holding READ only",
+        lambda st: _set_step(st, "enable region 1 holding READ only", "Ok(())"),
+    ),
+    (
+        "tracing charged the zone",
+        "audit state after tracing",
+        lambda st: _set_step(st, "audit state after tracing", "zone1=1/1 ring=0 td=0 sup=0 degraded=false"),
+    ),
+    (
+        "overwrite not counted",
+        "drain CPU 1",
+        lambda st: _set_step(st, "drain CPU 1", trace_drain(CPU1_EXITS[-TRACE_CAP:])),
+    ),
+    (
+        "records reordered",
+        "drain CPU 1",
+        lambda st: _set_step(st, "drain CPU 1", "gap=3 records=[3@r3:SyscallExit:3,5@r3:SyscallExit:5,4@r3:SyscallExit:4]"),
+    ),
+    ("last step lost", "evidence invariants", lambda st: st[:-1]),
+)}
+
+
+def seeded_fault_escapes(unit: str, payload: dict) -> list[str]:
+    expected = EXPECTED_STEPS[unit]
+    labels = [name for name, _ in expected]
+    escapes: list[str] = []
+    for name, step, corrupt in SEEDED_FAULTS[unit]:
+        found = first_step_divergence(expected, {"steps": corrupt(payload["steps"])})
+        if found is None or not found.startswith(f"step {labels.index(step)}:"):
+            escapes.append(f"{name}: {found!r}")
+    return escapes
+
+
+EXPLORE_CASE = ("fos-vlfai-seeded-orders", "fos-vlfai")
+EXPLORE_OPS = (
+    "R1", "R2", "C1", "C2", "L1", "L2", "M501d", "M501p", "M502d", "M502p", "TF", "TR", "TD",
+    "Sb", "Sw", "S1", "Sx", "W1", "D0", "D1", "P", "E0", "E1", "E2",
+)
+EXPLORE_SEEDS = 64
+EXPLORE_LEN = 32
+# Each outcome must occur somewhere in the campaign, or the exploration proved nothing about it.
+EXPLORE_REQUIRED = (
+    "Err(WouldBlockAuditCapacity)", "Err(BudgetExhausted)", "Err(NotTeardownRecord)",
+    "Err(NotSupervisor)", "Err(AuditDegraded)", "Ok(false)", "Ok(true)", "cleared=true",
+)
+
+
+class EvidenceModel:
+    """§7.10 on its own, for the `nuc12 explore` fixture: ordinary ring 3, teardown reserve 1,
+    supervision reserve 1; zones 1 and 2 share CPU 0 and may each charge three ordinary records
+    (a released reservation refunds its charge, a drain does not); init (region 0) may restart
+    blockd and witnessd only; regions 1 and 3 belong to zone 1, region 2 to zone 2."""
+
+    ORDINARY, TEARDOWN, SUPERVISION, ALLOWANCE = 3, 1, 1, 3
+    PARENT = {0: None, 1: 0, 2: 0, 3: 1}
+    KIND = {"TF": 1, "TR": 4}  # AuditKind ForcedFinalization, Revocation
+
+    def __init__(self) -> None:
+        self.ring: list[int] = []  # zone of each undrained ordinary record
+        self.reserved: dict[int, list[int]] = {1: [], 2: []}
+        self.used = {1: 0, 2: 0}
+        self.tomb = {1: 0, 2: 0}
+        self.td = self.sup = self.deg = self.supdrops = self.wh = 0
+        self.drops = [0] * 8
+        self.handles = {501: [1, 1], 502: [2, 1]}
+
+    def pending(self, zone: int) -> int:
+        return self.ring.count(zone) + len(self.reserved[zone])
+
+    def admit(self, zone: int) -> str | None:
+        """Rule 2: a zone's own allowance first, then capacity, leaving a neighbour its first slot."""
+        if self.ALLOWANCE - self.used[zone] < 1:
+            self.tomb[zone] = 1
+            return "Err(BudgetExhausted)"
+        free = self.ORDINARY - len(self.ring) - sum(len(r) for r in self.reserved.values())
+        owed = 0
+        if self.pending(zone) > 0:
+            owed = sum(1 for other in (1, 2) if other != zone and self.pending(other) == 0
+                       and self.ALLOWANCE - self.used[other] >= 1)
+        if free == 0 or free <= owed:
+            return "Err(WouldBlockAuditCapacity)"
+        self.used[zone] += 1
+        return None
+
+    def beneath(self, region: int | None, anchor: int) -> bool:
+        while region is not None:
+            if region == anchor:
+                return True
+            region = self.PARENT[region]
+        return False
+
+    def apply(self, op: str) -> str:
+        kind, arg = op[0], op[1:]
+        if kind == "R":
+            refused = self.admit(int(arg))
+            if refused:
+                return refused
+            self.reserved[int(arg)].append(1)
+            return "Ok(())"
+        if kind in "CL":
+            zone = int(arg)
+            if not self.reserved[zone]:
+                return "no reservation"
+            self.reserved[zone].pop(0)
+            if kind == "C":
+                self.ring.append(zone)
+            else:
+                self.used[zone] -= 1
+            return "Ok(())"
+        if kind == "M":
+            handle, deny = int(arg[:3]), arg.endswith("d")
+            owner = self.handles[handle][0]
+            zone = 2 if owner == 2 else 1
+            refused = self.admit(zone)
+            if refused:
+                return refused
+            if deny:  # the denial is the audited record; the handle stays put
+                self.ring.append(zone)
+                return "Ok(false)"
+            self.used[zone] -= 1  # the unused denial slot is released
+            self.handles[handle] = [2 if zone == 1 else 3, self.handles[handle][1] + 1]
+            return "Ok(true)"
+        if kind == "T":
+            if op not in self.KIND:
+                return "Err(NotTeardownRecord)"
+            if self.td < self.TEARDOWN:
+                self.td += 1
+                return "Ok(true)"
+            self.drops[self.KIND[op]] += 1
+            self.deg = 1
+            return "Ok(false)"
+        if kind == "S":
+            if op not in ("Sb", "Sw"):
+                return "Err(NotSupervisor)"
+            if self.sup < self.SUPERVISION:
+                self.sup += 1
+                return "Ok(true)"
+            self.supdrops += 1
+            self.deg = 1
+            return "Ok(false)"
+        if kind == "W":
+            return "Ok(())"  # a cancelled waiter emits nothing
+        if kind == "D":
+            self.wh += len(self.ring) + self.td + self.sup
+            self.ring, self.td, self.sup = [], 0, 0
+            cleared = False
+            if arg == "1":
+                cleared = self.deg == 1
+                self.drops, self.supdrops, self.deg = [0] * 8, 0, 0
+                self.wh += 1  # the gap is itself a witness record
+            return f"cleared={'true' if cleared else 'false'}"
+        if kind == "P":
+            return "Err(AuditDegraded)" if self.deg else "Ok(())"
+        if kind == "E":
+            return ",".join(f"{h}@r{o}g{g}" for h, (o, g) in self.handles.items()
+                            if self.beneath(o, int(arg)))
+        raise ValueError(op)
+
+    def state(self) -> str:
+        zones = [f"{self.used[z]}/{self.pending(z)}/{self.tomb[z]}" for z in (1, 2)]
+        h = {k: f"r{o}g{g}" for k, (o, g) in self.handles.items()}
+        return (f"ring={len(self.ring)} td={self.td} sup={self.sup} deg={self.deg} "
+                f"drops=[{', '.join(map(str, self.drops))}] supdrops={self.supdrops} "
+                f"z1={zones[0]} z2={zones[1]} h501={h[501]} h502={h[502]} wh={self.wh}")
+
+
+def explore_ops(seed: int) -> list[str]:
+    rng = random.Random(seed)
+    return [rng.choice(EXPLORE_OPS) for _ in range(EXPLORE_LEN)]
+
+
+def model_trace(ops: list[str]) -> list[tuple[str, str]]:
+    model = EvidenceModel()
+    rows = []
+    for op in ops:
+        result = model.apply(op)
+        rows.append((op, f"{result} | {model.state()}"))
+    return rows + [("evidence invariants", "Ok(())")]
+
+
+def _bump(pattern: str, step: list, shift) -> list | None:
+    match = re.search(pattern, step[1])
+    if match is None:
+        return None
+    a, b = match.span(1)
+    return [step[0], step[1][:a] + shift(match.group(1)) + step[1][b:]]
+
+
+# Wrong owner, generation and balance, each seeded into an observed trace at a late step.
+EXPLORE_FAULTS = (
+    ("bad owner", r"h501=r(\d)", lambda v: "3" if v != "3" else "1"),
+    ("bad generation", r"h502=r\dg(\d+)", lambda v: str(int(v) + 1)),
+    ("bad balance", r"z1=(\d)/", lambda v: str(int(v) + 1)),
+)
+
+
+def explore_fault_escapes(ops: list[str], steps: list) -> list[str]:
+    expected = model_trace(ops)
+    escapes = []
+    for name, pattern, shift in EXPLORE_FAULTS:
+        for index in range(len(steps) // 2, len(steps)):
+            bumped = _bump(pattern, steps[index], shift)
+            if bumped is not None:
+                break
+        else:
+            escapes.append(f"{name}: no step to seed")
+            continue
+        corrupt = steps[:index] + [bumped] + steps[index + 1:]
+        found = first_step_divergence(expected, {"steps": corrupt})
+        if found is None or not found.startswith(f"step {index}:"):
+            escapes.append(f"{name}: {found!r}")
+    return escapes
+
+
+def explore(bin_path: Path, canary: str, run_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Seeded orders through the driver, each step compared with the model's state."""
+    case_id, unit = EXPLORE_CASE
+    rows: list[dict[str, Any]] = []
+    first: str | None = None
+    seen: Counter = Counter()
+    leaked = False
+    elapsed = 0
+    escapes: list[str] = ["seed 0 did not run clean"]
+    for seed in range(EXPLORE_SEEDS):
+        ops = explore_ops(seed)
+        env = dict(os.environ, FOS_NUC12_CANARY=canary)
+        t0 = time.monotonic()
+        proc = subprocess.run([str(bin_path), "nuc12", "explore", *ops], cwd=str(ROOT),
+                              capture_output=True, env=env, check=False, timeout=30)
+        elapsed += int((time.monotonic() - t0) * 1000)
+        out = proc.stdout.decode("utf-8", errors="replace")
+        leaked |= canary in out or canary in proc.stderr.decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(out)
+        except json.JSONDecodeError:
+            payload = {}
+        payload = payload if isinstance(payload, dict) else {}
+        expected = model_trace(ops)
+        observed = payload.get("steps")
+        for index, want in enumerate(expected):
+            got = observed[index] if isinstance(observed, list) and index < len(observed) else None
+            got = tuple(got) if isinstance(got, list) else got
+            rows.append({"run": run_id, "attempt": "attempt-1", "case": case_id, "unit": unit,
+                         "seed": seed, "step": index, "op": want[0], "expected": want,
+                         "observed": got, "match": want == got})
+        for _, value in expected:
+            seen[value.split(" | ")[0]] += 1
+        divergence = (f"exit {proc.returncode}" if proc.returncode != 0
+                      else f"unexpected check {payload.get('check')!r}" if payload.get("check") != "explore"
+                      else first_step_divergence(expected, payload))
+        if divergence and first is None:
+            first = f"seed {seed} ops {' '.join(ops)}: {divergence}"
+        if seed == 0 and not divergence:
+            replay = subprocess.run([str(bin_path), "nuc12", "explore", *ops], cwd=str(ROOT),
+                                    capture_output=True, check=False, timeout=30)
+            if replay.stdout != proc.stdout and first is None:
+                first = "seed 0 replay differs"
+            escapes = explore_fault_escapes(ops, payload["steps"])
+    unexercised = [want for want in EXPLORE_REQUIRED if seen[want] == 0]
+    if first is None and escapes:
+        first = f"seeded faults not caught: {escapes}"
+    if first is None and unexercised:
+        first = f"outcomes never exercised: {unexercised}"
+    ok = first is None and not leaked
+    return ({
+        "run": run_id, "attempt": "attempt-1", "case": case_id, "unit": unit,
+        "status": "passed" if ok else "failed", "evidence_class": "Simulated",
+        "first_divergence": "canary leaked" if leaked else first, "leaked_canary": leaked,
+        "elapsed_ms": elapsed, "seeds": EXPLORE_SEEDS, "ops_per_seed": EXPLORE_LEN,
+        "steps_compared": len(rows), "outcomes": dict(sorted(seen.items())),
+        "seeded_faults": len(EXPLORE_FAULTS), "seeded_faults_escaped": escapes,
+        "unit_tests": UNIT_TESTS.get(unit, []),
+        "replay_cmd": "fos-nucleus-region nuc12 explore <the seed's ops, from events.jsonl>",
+    }, rows)
+
+
+def safe_scratch_base() -> Path:
+    candidates = [Path(os.environ["BIG_SCRATCH"])] if os.environ.get("BIG_SCRATCH") else []
+    candidates += [Path("/Volumes/SANDISK_SSD/scratch"), Path(tempfile.gettempdir())]
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved != ROOT and ROOT not in resolved.parents:
+            return resolved
+    return Path(tempfile.gettempdir())
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def git_tree_short() -> str:
+    try:
+        tree = subprocess.check_output(
+            ["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True,
+            stderr=subprocess.DEVNULL, timeout=10,
+        ).strip()
+        dirty = subprocess.run(
+            ["git", "diff", "--quiet", "HEAD", "--", str(REGION_CRATE), str(Path(__file__).resolve())],
+            cwd=ROOT, stderr=subprocess.DEVNULL, timeout=10,
+        ).returncode
+        return tree[:12] + ("-dirty" if dirty else "")
+    except Exception:
+        return "unbound"
+
+
+def unit_test_gaps() -> list[str]:
+    try:
+        text = UNIT_TEST_FILE.read_text()
+    except OSError as exc:
+        return [f"unreadable {UNIT_TEST_FILE}: {exc}"]
+    gaps = [f"{unit}: no focused unit tests" for _, unit in (*FROZEN_CASES, EXPLORE_CASE)
+            if not UNIT_TESTS.get(unit)]
+    for unit, tests in UNIT_TESTS.items():
+        for test in tests:
+            name = test.split("::", 1)[1]
+            if not re.search(rf"#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn {name}\(", text):
+                gaps.append(f"{unit}: no test {test}")
+    for suite in UNIT_SUITES:
+        if not re.search(rf"\nfn {suite}\(", text) or not re.search(rf"\n\s+{suite}\(\);", text):
+            gaps.append(f"unit suite {suite} is not defined and called")
+    return gaps
 
 
 def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
@@ -53,93 +677,139 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
+def step_rows(run_id: str, attempt: str, case_id: str, unit: str, payload: object) -> list[dict[str, Any]]:
+    expected = EXPECTED_STEPS[unit]
+    steps = payload.get("steps") if isinstance(payload, dict) else None
+    observed = steps if isinstance(steps, list) else []
+    rows = []
+    for index in range(max(len(expected), len(observed))):
+        want = expected[index] if index < len(expected) else None
+        got = observed[index] if index < len(observed) else None
+        got = tuple(got) if isinstance(got, list) else got
+        rows.append({
+            "run": run_id, "attempt": attempt, "case": case_id, "unit": unit, "step": index,
+            "expected": want, "observed": got, "match": want == got,
+        })
+    return rows
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="NUC.12 G1 Introspection & evidence rings E2E harness")
     parser.add_argument("--bin", required=True, help="Path to compiled fos-nucleus-region binary")
     args = parser.parse_args()
     bin_path = Path(args.bin).resolve()
+    run_id = f"nuc12-{uuid.uuid4().hex[:10]}"
     if not bin_path.is_file():
-        print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
+        print(json.dumps({"status": "did-not-run", "run": run_id, "reason": f"missing binary {bin_path}"}))
         return 2
 
-    run_id = f"nuc12-{uuid.uuid4().hex[:10]}"
+    out_dir = safe_scratch_base() / f"nuc12-e2e-{run_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    events_path = out_dir / "events.jsonl"
     canary = f"CANARY_NUC12_{uuid.uuid4().hex[:10]}"
+    fixture_sha = {str(p.relative_to(ROOT)): sha256_file(p) for p in FIXTURES if p.is_file()}
+    fixture_digest = hashlib.sha256(json.dumps(fixture_sha, sort_keys=True).encode()).hexdigest()[:16]
+    rows: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
 
     for case_id, unit in FROZEN_CASES:
         rc1, out1, err1, ms1, lk1 = invoke(bin_path, case_id, canary)
         rc2, out2, _, ms2, lk2 = invoke(bin_path, case_id, canary)
         leaked = lk1 or lk2
-        replay = f"fos-nucleus-region nuc12 {case_id}"
         ok = False
         detail = "ok"
+        escapes: list[str] = []
         try:
             p1 = json.loads(out1)
             p2 = json.loads(out2)
+            if unit in EXPECTED_STEPS:
+                rows += step_rows(run_id, "attempt-1", case_id, unit, p1)
+                rows += step_rows(run_id, "attempt-2", case_id, unit, p2)
             if rc1 != 0 or rc2 != 0:
                 detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
             elif p1 != p2:
                 detail = "non-deterministic replay"
-            elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
-                detail = f"unexpected payload: {p1}"
-            elif unit == "fos-3c5l" and not (
-                p1.get("handle_preserved")
-                and p1.get("teardown_allowed")
-                and p1.get("supervision_allowed")
-                and p1.get("single_denial_on_retry")
-                and p1.get("migrated_zones") == 100
-            ):
-                detail = f"missing fos-3c5l invariants: {p1}"
-            elif unit == "fos-14yn" and not (
-                p1.get("telemetry_gaps") == 5
-                and p1.get("revocation_drops") == 2
-                and p1.get("siblings_excluded")
-                and p1.get("degraded_cleared_after_gap")
-            ):
-                detail = f"missing fos-14yn invariants: {p1}"
+            elif unit not in EXPECTED_STEPS:
+                detail = f"no expectation table for {unit}"
+            elif p1.get("check") != unit:
+                detail = f"unexpected check {p1.get('check')!r}"
             else:
-                ok = True
+                divergence = first_step_divergence(EXPECTED_STEPS[unit], p1)
+                escapes = [] if divergence else seeded_fault_escapes(unit, p1)
+                if divergence:
+                    detail = divergence
+                elif escapes:
+                    detail = f"seeded faults not caught: {escapes}"
+                else:
+                    ok = True
         except Exception as exc:
             detail = f"parse error: {exc}; stdout={out1[:200]!r}; stderr={err1[:200]!r}"
 
         events.append({
             "run": run_id,
-            "attempt": "attempt-1",
-            "step": len(events) + 1,
+            "attempt": "attempt-1+attempt-2",
             "case": case_id,
             "unit": unit,
+            "status": "passed" if ok and not leaked else "failed",
             "evidence_class": "Simulated",
-            "fixture": hashlib.sha256(f"{case_id}:nuc12".encode()).hexdigest()[:16],
+            "fixture": hashlib.sha256(f"{case_id}:{fixture_digest}".encode()).hexdigest()[:16],
             "first_divergence": "canary leaked" if leaked else (None if ok else detail),
             "leaked_canary": leaked,
             "elapsed_ms": ms1 + ms2,
-            "replay_cmd": replay,
+            "steps_expected": len(EXPECTED_STEPS.get(unit, [])),
+            "seeded_faults": len(SEEDED_FAULTS.get(unit, ())),
+            "seeded_faults_escaped": escapes,
+            "unit_tests": UNIT_TESTS.get(unit, []),
+            "replay_cmd": f"fos-nucleus-region nuc12 {case_id}",
         })
 
-    expected_names = tuple(c[0] for c in FROZEN_CASES)
+    explored, explore_rows = explore(bin_path, canary, run_id)
+    events.append(explored)
+    rows += explore_rows
+    all_cases = (*FROZEN_CASES, EXPLORE_CASE)
+    expected_names = tuple(c[0] for c in all_cases)
     seen = Counter(e["case"] for e in events)
-    passed = sum(1 for e in events if e["first_divergence"] is None and not e["leaked_canary"])
+    passed = sum(1 for e in events if e["status"] == "passed")
     failed = len(events) - passed
     missing = sorted(set(expected_names) - set(seen))
     unexpected = sorted(set(seen) - set(expected_names))
     duplicates = sorted(c for c, n in seen.items() if n > 1)
+    negative_controls = sum(
+        1 for steps in EXPECTED_STEPS.values() for _, want in steps if want.startswith("Err(")
+    )
+    gaps = unit_test_gaps()
+    if negative_controls == 0:
+        gaps.append("no negative controls")
     ok_all = (
-        failed == 0
+        not gaps
+        and failed == 0
         and not missing
         and not unexpected
         and not duplicates
-        and passed == len(FROZEN_CASES)
+        and passed == len(all_cases)
     )
+    with events_path.open("w") as fh:
+        for row in rows + events:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
 
     summary = {
         "run": run_id,
+        "tree": git_tree_short(),
+        "target": f"{platform.machine()}-{platform.system().lower()}",
+        "embedding": "Simulated",
         "evidence_class": "Simulated",
-        "cases_total": len(FROZEN_CASES),
+        "binary_sha256": sha256_file(bin_path),
+        "fixture_sha256": fixture_sha,
+        "events_path": str(events_path),
+        "cases_total": len(all_cases),
         "cases_passed": passed,
         "cases_failed": failed,
         "missing": missing,
         "unexpected": unexpected,
         "duplicates": duplicates,
+        "negative_controls": negative_controls,
+        "steps_compared": len(rows),
+        "gaps": gaps,
         "status": "passed" if ok_all else "failed",
         "events": events,
     }

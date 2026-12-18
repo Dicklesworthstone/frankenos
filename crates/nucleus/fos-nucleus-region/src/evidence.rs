@@ -15,13 +15,17 @@
 //!   drains rings and explicitly records the gap!
 //! - Scoped capability-rooted introspection enumeration beneath `INSPECT` with `[obs_start_seq,
 //!   obs_end_seq]` + `witness_head_at_obs`, strictly excluding siblings & ancestors!
+//! - Tracing (`fos-gkmu6`): per-CPU rings of static tracepoints, enabled for a region's subtree
+//!   by a holder of `INSPECT` on it. A ring's capacity is reserved up front, so recording never
+//!   allocates, never waits and charges no zone; a full ring overwrites its oldest record and
+//!   counts it, and the drain hands the count over as the gap before the surviving records.
 //!
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
-use fos_nucleus_object::{ObjectKind, RegionId};
+use fos_nucleus_object::{ObjectKind, RegionId, Rights};
 
 /// Schema version for evidence & introspection records (`§7.10`).
 pub const EVIDENCE_SCHEMA_VERSION: u16 = 1;
@@ -48,6 +52,9 @@ pub enum EvidenceError {
     /// A caller other than bound `init`, or a service outside the measured boot chain, offered
     /// a record to the supervision reserve (`§7.10` rule 3).
     NotSupervisor,
+    /// A cut no longer matches its subtree: an object moved, changed generation, left or
+    /// entered since the traversal (`§7.10`, `§20.4`).
+    StaleCut,
     MissingInspectRight,
     HandleNotOwnedByCaller,
     InvariantViolation(&'static str),
@@ -74,7 +81,10 @@ impl AuditKind {
     pub const fn is_teardown(self) -> bool {
         matches!(
             self,
-            Self::ForcedFinalization | Self::ComponentFault | Self::ObligationLeak | Self::Revocation
+            Self::ForcedFinalization
+                | Self::ComponentFault
+                | Self::ObligationLeak
+                | Self::Revocation
         )
     }
 }
@@ -199,6 +209,56 @@ pub struct EnumerationCut {
     pub records: FallibleVec<ObjectInfoRecord>,
 }
 
+/// A static tracepoint (`§7.10` Tracing). The set is fixed; nothing caller-supplied runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Tracepoint {
+    Schedule = 0,
+    Wake = 1,
+    SyscallEntry = 2,
+    SyscallExit = 3,
+    Fault = 4,
+    Ipc = 5,
+}
+
+impl Tracepoint {
+    pub const COUNT: usize = 6;
+    /// Every tracepoint's bit, for an enable mask.
+    pub const ALL: u8 = (1 << Self::COUNT) - 1;
+
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// One tracepoint hit. `cpu_seq` counts every hit recorded on that CPU, so an overwritten
+/// stretch shows as the jump the drain's `overwritten` count accounts for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceRecord {
+    pub schema_version: u16,
+    pub cpu: u16,
+    pub cpu_seq: u64,
+    pub region: RegionId,
+    pub point: Tracepoint,
+    pub arg: u64,
+}
+
+/// What a trace-ring drain hands the consumer: records oldest first, after a gap of
+/// `overwritten` records lost to overwrite since the previous drain.
+pub struct TraceDrain {
+    pub records: FallibleVec<TraceRecord>,
+    pub overwritten: u64,
+}
+
+/// One CPU's tracepoint ring. `oldest` is non-zero only once the ring is full.
+struct TraceCpuRing {
+    records: FallibleVec<TraceRecord>,
+    oldest: usize,
+    next_cpu_seq: u64,
+    overwritten: u64,
+}
+
 /// `NUC.12 G1` Evidence Rings, Audit Budget & Scoped Introspection Engine (`FOS-INV-33`).
 pub struct EvidenceRuntime {
     ordinary_cap: usize,
@@ -232,6 +292,11 @@ pub struct EvidenceRuntime {
     supervisor: Option<RegionId>,
     /// Service codes of the measured boot chain `init` may restart through that reserve.
     boot_chain: FallibleVec<u64>,
+    /// One tracepoint ring per CPU; empty until `configure_tracing`.
+    trace_rings: FallibleVec<TraceCpuRing>,
+    trace_cap: usize,
+    /// Regions whose subtree has tracepoints enabled, with the enabled tracepoints' bits.
+    trace_enabled: FallibleVec<(RegionId, u8)>,
 }
 
 impl EvidenceRuntime {
@@ -278,6 +343,9 @@ impl EvidenceRuntime {
             handles: FallibleVec::new(),
             supervisor: None,
             boot_chain: FallibleVec::new(),
+            trace_rings: FallibleVec::new(),
+            trace_cap: 0,
+            trace_enabled: FallibleVec::new(),
         })
     }
 
@@ -986,7 +1054,195 @@ impl EvidenceRuntime {
         Ok(())
     }
 
+    /// Records are atomic per object, not across objects (`§7.10`, `§20.4`): a caller that needs
+    /// a common cut revalidates it. The cut holds while every object it lists keeps its owner and
+    /// generation and no object has entered or left the subtree; otherwise `StaleCut`.
+    pub fn revalidate_enumeration_cut(&self, cut: &EnumerationCut) -> Result<(), EvidenceError> {
+        let mut in_subtree = 0usize;
+        for h in self.handles.as_slice() {
+            if !self.is_in_subtree(h.owner_region, cut.anchor_region) {
+                continue;
+            }
+            in_subtree += 1;
+            if !cut.records.as_slice().iter().any(|r| {
+                r.object_id == h.handle_id
+                    && r.region == h.owner_region
+                    && r.generation == h.generation
+            }) {
+                return Err(EvidenceError::StaleCut);
+            }
+        }
+        if in_subtree != cut.records.len() {
+            return Err(EvidenceError::StaleCut);
+        }
+        Ok(())
+    }
+
     /// Independent `FOS-INV-33` invariant check over ring capacities, reservations, and degraded flag!
+    /// Reserve one ring of `cap_per_cpu` tracepoint records for each of `cpus` CPUs. Once only.
+    pub fn configure_tracing(
+        &mut self,
+        cpus: u16,
+        cap_per_cpu: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), EvidenceError> {
+        if !self.trace_rings.is_empty()
+            || cpus == 0
+            || usize::from(cpus) > MAX_EVIDENCE_CPUS
+            || cap_per_cpu == 0
+        {
+            return Err(EvidenceError::InvalidConfig);
+        }
+        let mut rings = FallibleVec::try_with_capacity(usize::from(cpus), budget)
+            .map_err(|_| EvidenceError::OutOfMemory)?;
+        for _ in 0..cpus {
+            let records = FallibleVec::try_with_capacity(cap_per_cpu, budget)
+                .map_err(|_| EvidenceError::OutOfMemory)?;
+            rings
+                .try_push(
+                    TraceCpuRing {
+                        records,
+                        oldest: 0,
+                        next_cpu_seq: 0,
+                        overwritten: 0,
+                    },
+                    budget,
+                )
+                .map_err(|_| EvidenceError::OutOfMemory)?;
+        }
+        self.trace_rings = rings;
+        self.trace_cap = cap_per_cpu;
+        Ok(())
+    }
+
+    /// Set the tracepoints enabled for `region` and its subtree to `mask` (`Tracepoint::bit`s;
+    /// zero disables). The caller presents its rights on the region and must hold `INSPECT`.
+    /// A hit is recorded when any enabled region at or above it has the tracepoint's bit.
+    pub fn enable_tracepoints(
+        &mut self,
+        region: RegionId,
+        rights: Rights,
+        mask: u8,
+        budget: &mut AllocBudget,
+    ) -> Result<(), EvidenceError> {
+        if self.trace_rings.is_empty() || mask & !Tracepoint::ALL != 0 {
+            return Err(EvidenceError::InvalidConfig);
+        }
+        if !rights.contains(Rights::INSPECT) {
+            return Err(EvidenceError::MissingInspectRight);
+        }
+        if !self.regions.as_slice().iter().any(|r| r.region == region) {
+            return Err(EvidenceError::InvalidRegion);
+        }
+        match self
+            .trace_enabled
+            .as_slice()
+            .iter()
+            .position(|&(r, _)| r == region)
+        {
+            Some(pos) if mask == 0 => {
+                let _ = self.trace_enabled.try_swap_remove(pos);
+            }
+            Some(pos) => {
+                if let Some(entry) = self.trace_enabled.get_mut(pos) {
+                    entry.1 = mask;
+                }
+            }
+            None if mask == 0 => {}
+            None => self
+                .trace_enabled
+                .try_push((region, mask), budget)
+                .map_err(|_| EvidenceError::OutOfMemory)?,
+        }
+        Ok(())
+    }
+
+    fn tracepoint_enabled(&self, region: RegionId, point: Tracepoint) -> bool {
+        self.trace_enabled
+            .as_slice()
+            .iter()
+            .any(|&(anchor, mask)| mask & point.bit() != 0 && self.is_in_subtree(region, anchor))
+    }
+
+    /// Record `point` on `cpu` for `region` if enabled there; `Ok(false)` records nothing. Never
+    /// waits and charges no zone; the ring was reserved by `configure_tracing`, so it does not
+    /// grow. A full ring overwrites its oldest record and counts the loss.
+    pub fn trace(
+        &mut self,
+        cpu: u16,
+        region: RegionId,
+        point: Tracepoint,
+        arg: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<bool, EvidenceError> {
+        if self.trace_rings.is_empty() {
+            return Ok(false);
+        }
+        if usize::from(cpu) >= self.trace_rings.len() {
+            return Err(EvidenceError::InvalidCpu);
+        }
+        if !self.tracepoint_enabled(region, point) {
+            return Ok(false);
+        }
+        let cap = self.trace_cap;
+        let ring = self
+            .trace_rings
+            .get_mut(usize::from(cpu))
+            .ok_or(EvidenceError::InvalidCpu)?;
+        let rec = TraceRecord {
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            cpu,
+            cpu_seq: ring.next_cpu_seq,
+            region,
+            point,
+            arg,
+        };
+        if ring.records.len() < cap {
+            ring.records
+                .try_push(rec, budget)
+                .map_err(|_| EvidenceError::OutOfMemory)?;
+        } else {
+            if let Some(slot) = ring.records.get_mut(ring.oldest) {
+                *slot = rec;
+            }
+            ring.oldest = (ring.oldest + 1) % cap;
+            ring.overwritten = ring.overwritten.saturating_add(1);
+        }
+        ring.next_cpu_seq += 1;
+        Ok(true)
+    }
+
+    /// Hand `cpu`'s records to the consumer oldest first, with the number overwritten since
+    /// the previous drain, and empty the ring.
+    pub fn drain_trace_ring(
+        &mut self,
+        cpu: u16,
+        budget: &mut AllocBudget,
+    ) -> Result<TraceDrain, EvidenceError> {
+        let ring = self
+            .trace_rings
+            .get_mut(usize::from(cpu))
+            .ok_or(EvidenceError::InvalidCpu)?;
+        let held = ring.records.as_slice();
+        let mut records = FallibleVec::try_with_capacity(held.len(), budget)
+            .map_err(|_| EvidenceError::OutOfMemory)?;
+        for k in 0..held.len() {
+            if let Some(rec) = held.get((ring.oldest + k) % held.len()) {
+                records
+                    .try_push(*rec, budget)
+                    .map_err(|_| EvidenceError::OutOfMemory)?;
+            }
+        }
+        let overwritten = ring.overwritten;
+        ring.records.clear();
+        ring.oldest = 0;
+        ring.overwritten = 0;
+        Ok(TraceDrain {
+            records,
+            overwritten,
+        })
+    }
+
     pub fn verify_invariants(&self) -> Result<(), EvidenceError> {
         if self.ordinary_ring.len() + self.ordinary_reserved > self.ordinary_cap {
             return Err(EvidenceError::InvariantViolation(
@@ -1052,6 +1308,25 @@ impl EvidenceRuntime {
                 return Err(EvidenceError::InvariantViolation(
                     "zone pending_ordinary_slots diverged from ring + reservations",
                 ));
+            }
+        }
+        for (cpu, ring) in self.trace_rings.as_slice().iter().enumerate() {
+            let held = ring.records.as_slice();
+            if held.len() > self.trace_cap || (ring.oldest != 0 && held.len() != self.trace_cap) {
+                return Err(EvidenceError::InvariantViolation(
+                    "trace ring over capacity or overwriting before full",
+                ));
+            }
+            for k in 0..held.len() {
+                let consecutive = held.get((ring.oldest + k) % held.len()).is_some_and(|r| {
+                    usize::from(r.cpu) == cpu
+                        && r.cpu_seq + (held.len() - k) as u64 == ring.next_cpu_seq
+                });
+                if !consecutive {
+                    return Err(EvidenceError::InvariantViolation(
+                        "trace ring records not this CPU's consecutive newest hits",
+                    ));
+                }
             }
         }
         Ok(())

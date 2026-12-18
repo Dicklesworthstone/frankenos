@@ -1006,6 +1006,7 @@ PYTHON_SUITES = {
     "boot-judge": ("scripts/test_lab06_e2e.py", "Lab06UnitTests", 9, "--unit"),
     "lab10-integration": ("scripts/test_lab10_integration.py", "Lab10IntegrationUnitTests", 12, "--unit"),
     "lab04-integration": ("scripts/test_lab04_integration.py", "Lab04IntegrationUnitTests", 9, "--unit"),
+    "lab11-integration": ("scripts/test_lab11_integration.py", "Lab11IntegrationUnitTests", 9, "--unit"),
     "divergences-registry": ("scripts/check_divergences.py", "DivergencesUnitTests", 8, "--unit"),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
@@ -1049,6 +1050,7 @@ PYTHON_INCREMENTS = {
     "boot-judge": ("G0", "LAB.06"),
     "lab10-integration": ("G0", "LAB.10"),
     "lab04-integration": ("G0", "LAB.04"),
+    "lab11-integration": ("G0", "LAB.11"),
     "divergences-registry": ("G0", "LAB.11"),
     "spec-template": ("G0", "GOV.04"),
 }

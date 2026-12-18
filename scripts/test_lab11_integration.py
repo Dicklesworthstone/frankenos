@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""LAB.11 G0 integration (fos-46o): fos-reference against Nucleus over a million seeded operations.
+
+Subjects, from fos-46o: LAB.04 (the oracle integration, scripts/test_lab04_integration.py),
+NUC.01 (objects, handles, rights) and NUC.02 (regions, obligations, budgets). Each contributes a
+product cell: its own G0 harness, run here in a fresh process on the Simulated embedding. The
+LAB.11 readiness receipt (scripts/test_lab11_e2e.py, fos-t6oo6) runs the hand-worked trace on the
+model alone; it is required, and it can never stand for a Nucleus result.
+
+The Nucleus comparison has four more cells:
+  - hand-worked: `fos-refine hand-worked` replays the 12-unit trace on both sides at 4 KiB and
+    16 KiB pages and must catch the independently seeded rights resurrection (Rights), double
+    refund (Settlement) and premature close (Quiescence);
+  - objects-v1/4096 and objects-v1/16384: the seeded differential, 16384 seeds x 64 steps
+    (1,048,576 operations) per page size, with zero divergences and zero oracle faults;
+  - divergences: scripts/check_divergences.py over registries/divergences.toml, the executed
+    fos-reference `divergences` tests and both campaign reports. Every registered row must name
+    a test that ran and passed, and the campaign must show no unregistered difference.
+
+The matcher accepts exactly one current cell per identity and names every missing, duplicate,
+foreign, wrong-producer, stale, empty, failed or substituted cell. The run checks itself: the
+readiness receipt offered as NUC.02's product or as the hand-worked Nucleus result must be
+rejected; the hand-worked trace and a short objects-v1 run are replayed in fresh processes and
+must match byte for byte; and a perturbed copy of the 4 KiB campaign report (one divergence)
+must be named as the first mismatch, with the observation that differs.
+
+Prerequisites: the fos-nucleus-object, fos-nucleus-region, fos-frame-sync, fos-refine and
+fos-oracle-readiness CLIs, the fos-oracle-readiness lab04_lab11 test harness and the
+fos-reference `divergences` test harness (named `divergences-<hash>` by cargo), all built from
+this tree; a binary older than its sources is stale. Invocation:
+`python3 -IB scripts/test_lab11_integration.py [--unit] [--seeds N] --oracle-tests-bin PATH
+--divergences-tests-bin PATH [--object-bin PATH] [--region-bin PATH] [--frame-sync-bin PATH]
+[--refine-bin PATH] [--oracle-bin PATH]`. Each run writes events.jsonl and the campaign reports
+under BIG_SCRATCH, never the checkout, and keeps them for replay. Nothing else needs tearing down.
+
+Strict Doctrine C5 three-state verdict contract:
+  0 = passed (every cell matched, both substitutions rejected, replays matched, perturbation named)
+  1 = failed (a mismatch, a failed subject, an accepted substitution or a replay difference)
+  2 = did-not-run (a missing binary or a subject that could not run)
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import time
+import unittest
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_lab10_integration as base  # noqa: E402
+
+ROOT = base.ROOT
+DEBUG = base.DEBUG
+PRODUCTS = {
+    "LAB.04": "scripts/test_lab04_integration.py",
+    "NUC.01": "scripts/test_nuc01_e2e.py",
+    "NUC.02": "scripts/test_nuc02_e2e.py",
+}
+READINESS = "scripts/test_lab11_e2e.py"
+HAND_WORKED = "fos-refine hand-worked"
+OBJECTS_V1 = "fos-refine objects-v1"
+DIVERGENCES = "scripts/check_divergences.py"
+PAGE_SIZES = (4096, 16384)
+STEPS_PER_SEED = 64
+# rights resurrection, double refund, premature close (fos-46o design)
+SEEDED = ("Rights", "Settlement", "Quiescence")
+EXPECTED: dict[tuple[str, str], str] = {
+    **{("product", s): p for s, p in PRODUCTS.items()},
+    ("readiness", "LAB.11"): READINESS,
+    ("nucleus", "hand-worked"): HAND_WORKED,
+    **{("nucleus", f"objects-v1/{size}"): OBJECTS_V1 for size in PAGE_SIZES},
+    ("nucleus", "divergences"): DIVERGENCES,
+}
+DIVERGENCE_TESTS = "crates/lab/fos-reference/tests/divergences.rs"
+REGISTRY = "registries/divergences.toml"
+
+
+def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | None:
+    """Why a current, correctly produced cell still does not pass; None when it does."""
+    scope, name = identity
+    if cell.get("status") != "passed":
+        return f"status={cell.get('status')}"
+    observed = cell.get("observed") or {}
+    if scope == "product":
+        passed, total = cell.get("cases_passed"), cell.get("cases_total")
+        if not isinstance(passed, int) or passed < 1 or passed != total or cell.get("gaps"):
+            return f"{passed}/{total} gaps={cell.get('gaps')}"
+    elif name == "hand-worked":
+        caught = set(observed.get("seeded_faults_caught") or [])
+        if list(observed.get("page_sizes") or []) != list(PAGE_SIZES) or not set(SEEDED) <= caught:
+            return f"page_sizes={observed.get('page_sizes')} missing={sorted(set(SEEDED) - caught)}"
+    elif name.startswith("objects-v1/"):
+        want = dict(page_size=int(name.split("/")[1]), seeds=seeds, total_steps=seeds * STEPS_PER_SEED,
+                    divergences=0, oracle_faults=0)
+        wrong = {k: observed.get(k) for k, v in want.items() if observed.get(k) != v}
+        if wrong:
+            return f"expected {want}, observed {wrong}"
+    elif name == "divergences":
+        reg = observed.get("registry") or {}
+        campaign = observed.get("campaign") or {}
+        if (reg.get("status") != "passed" or campaign.get("status") != "passed"
+                or observed.get("independence_errors")
+                or not all(c.get("caught") for c in observed.get("seeded_controls") or [{}])):
+            return "registry, campaign, independence or seeded controls did not pass"
+    return None
+
+
+def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: int) -> list[dict[str, object]]:
+    """Return every mismatch in inventory order; an empty list is a match."""
+    out: list[dict[str, object]] = []
+
+    def bad(code: str, cell: dict, expected: object, observed: object) -> None:
+        out.append(dict(code=code, scope=cell.get("scope"), name=cell.get("name"),
+                        expected=expected, observed=observed, replay=cell.get("replay")))
+
+    counts: Counter = Counter()
+    for cell in cells:
+        identity = (cell.get("scope"), cell.get("name"))
+        producer = EXPECTED.get(identity)
+        if producer is None:
+            bad("ForeignCell", cell, "an identity in the frozen inventory", f"{identity[0]} {identity[1]}")
+            continue
+        counts[identity] += 1
+        if cell.get("producer") != producer:
+            # The model-only readiness receipt can never stand for a product or a Nucleus result.
+            code = "ReadinessSubstituted" if cell.get("producer") == READINESS else "WrongProducer"
+            bad(code, cell, producer, cell.get("producer"))
+            continue
+        if cell.get("run") not in runs:
+            bad("StaleResult", cell, "a run launched by this integration", cell.get("run"))
+            continue
+        if cell.get("tree") not in trees:
+            bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
+            continue
+        stale = sorted(name for name, rec in (cell.get("binaries") or {}).items() if rec.get("stale"))
+        if stale:
+            bad("StaleBinary", cell, "binaries built after their sources", stale)
+            continue
+        problem = cell_problem(identity, cell, seeds)
+        if problem is not None:
+            empty = identity[0] == "product" and not cell.get("cases_passed")
+            bad("EmptyResult" if empty else "FailedResult", cell, "passed", problem)
+    for identity in EXPECTED:
+        n = counts[identity]
+        if n != 1:
+            out.append(dict(code="MissingResult" if n == 0 else "DuplicateResult", scope=identity[0],
+                            name=identity[1], expected=1, observed=n, replay=None))
+    order = {identity: i for i, identity in enumerate(EXPECTED)}
+    out.sort(key=lambda m: order.get((m["scope"], m["name"]), len(order)))
+    return out
+
+
+def run_cli(cmd: list[str], timeout: int = 1800) -> tuple[int | None, dict | None, bytes, int]:
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, None, b"", int((time.monotonic() - started) * 1000)
+    try:
+        report = json.loads(proc.stdout)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        report = None
+    elapsed = int((time.monotonic() - started) * 1000)
+    return proc.returncode, report if isinstance(report, dict) else None, proc.stdout, elapsed
+
+
+def divergence_test_log(test_bin: Path, out: Path) -> tuple[int | None, Path]:
+    """Run the fos-reference divergences harness and write a cargo-shaped log for the checker.
+
+    The banner names the harness binary itself; check_divergences pairs it with the result block,
+    so a renamed or foreign binary leaves the registered tests unexecuted."""
+    try:
+        proc = subprocess.run([str(test_bin), "--test-threads=1"], cwd=ROOT, capture_output=True,
+                              text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        return None, out
+    out.write_text(f"     Running tests/divergences.rs ({test_bin})\n{proc.stdout}", encoding="utf-8")
+    return proc.returncode, out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="LAB.11 G0 integration with LAB.04, NUC.01 and NUC.02 (fos-46o)")
+    parser.add_argument("--unit", action="store_true", help="run the inventory matcher unit tests")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--seeds", type=int, default=16384, help="objects-v1 seeds per page size")
+    parser.add_argument("--object-bin", type=Path, default=DEBUG / "fos-nucleus-object")
+    parser.add_argument("--region-bin", type=Path, default=DEBUG / "fos-nucleus-region")
+    parser.add_argument("--frame-sync-bin", type=Path, default=DEBUG / "fos-frame-sync")
+    parser.add_argument("--refine-bin", type=Path, default=DEBUG / "fos-refine")
+    parser.add_argument("--oracle-bin", type=Path, default=DEBUG / "fos-oracle-readiness")
+    parser.add_argument("--oracle-tests-bin", type=Path, help="compiled fos-oracle-readiness lab04_lab11 harness")
+    parser.add_argument("--divergences-tests-bin", type=Path, help="compiled fos-reference divergences harness")
+    args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab11IntegrationUnitTests)
+        return 0 if unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite).wasSuccessful() else 1
+
+    run_id = f"lab11-int-{uuid.uuid4().hex[:8]}"
+    bins = {"object": args.object_bin, "region": args.region_bin, "frame-sync": args.frame_sync_bin,
+            "refine": args.refine_bin, "oracle": args.oracle_bin, "oracle-tests": args.oracle_tests_bin,
+            "divergences-tests": args.divergences_tests_bin}
+    missing = sorted(name for name, p in bins.items() if p is None or not p.is_file())
+    if missing or args.seeds < 1:
+        print(json.dumps(dict(status="did-not-run", run=run_id,
+                              error=f"binary not found: {missing}" if missing else "seeds must be positive"), indent=2))
+        return 2
+    out_dir = base.scratch_dir(run_id, "lab11-integration")
+    trees = base.tree_identities()
+    full_tree = base.git("rev-parse", "HEAD^{tree}")
+    crates = {"object": ["crates/nucleus/fos-nucleus-object"], "region": ["crates/nucleus/fos-nucleus-region"],
+              "frame-sync": ["crates/frame/fos-frame-sync"], "refine": ["crates/lab/fos-refine"],
+              "oracle": ["crates/lab/fos-oracle-readiness"], "oracle-tests": ["crates/lab/fos-oracle-readiness"],
+              "divergences-tests": ["crates/lab/fos-reference"]}
+    records = {name: base.binary_record(path.resolve(), [ROOT / c for c in crates[name]]) for name, path in bins.items()}
+    for name, source in (("oracle-tests", "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs"),
+                         ("divergences-tests", DIVERGENCE_TESTS)):
+        records[name]["stale"] |= bins[name].stat().st_mtime < (ROOT / source).stat().st_mtime
+
+    events: list[dict] = []
+    cells: list[dict] = []
+    runs: set[str] = {run_id}
+    unrun: list[str] = []
+    seeds = str(args.seeds)
+    commands = {
+        "LAB.04": (["python3", "-IB", PRODUCTS["LAB.04"], "--seeds", seeds,
+                    "--oracle-tests-bin", str(bins["oracle-tests"]), "--frame-sync-bin", str(bins["frame-sync"]),
+                    "--object-bin", str(bins["object"]), "--region-bin", str(bins["region"]),
+                    "--refine-bin", str(bins["refine"]), "--oracle-bin", str(bins["oracle"])],
+                   ["frame-sync", "object", "region", "refine", "oracle", "oracle-tests"]),
+        "NUC.01": (["python3", "-IB", PRODUCTS["NUC.01"], "--lane", "simulated", "--bin", str(bins["object"])],
+                   ["object"]),
+        "NUC.02": (["python3", "-IB", PRODUCTS["NUC.02"], "--lane", "simulated", "--scope", "all",
+                    "--seeds", seeds, "--region-bin", str(bins["region"]), "--refine-bin", str(bins["refine"])],
+                   ["region", "refine"]),
+    }
+    for subject, (cmd, used) in commands.items():
+        rc, summary, stderr, elapsed = base.run_json(cmd, timeout=3600)
+        events.append(dict(cell=f"product/{subject}", command=cmd, elapsed_ms=elapsed, returncode=rc,
+                           subject_digest=base.digest(summary) if summary else None, observed=summary,
+                           stderr_tail=stderr, result=(summary or {}).get("status", "did-not-run")))
+        if rc == 2 or rc is None or summary is None:
+            unrun.append(subject)
+            continue
+        runs.add(str(summary.get("run")))
+        total = summary.get("cases_expected", summary.get("cases_total", summary.get("cells_expected")))
+        passed = summary.get("cases_passed", summary.get("cells_matched"))
+        cells.append(dict(scope="product", name=subject, producer=PRODUCTS[subject], run=summary.get("run"),
+                          tree=summary.get("tree"), status=summary.get("status"), cases_passed=passed,
+                          cases_total=total, gaps=summary.get("gaps", summary.get("failures", [])),
+                          binaries={name: records[name] for name in used}, replay=" ".join(cmd)))
+
+    ready_events = out_dir / "lab11-readiness-events.jsonl"
+    ready_cmd = ["python3", "-IB", READINESS, "--bin", str(bins["oracle"]), "--tree", full_tree or "unbound",
+                 "--events", str(ready_events)]
+    rc, summary, stderr, elapsed = base.run_json(ready_cmd, timeout=900)
+    events.append(dict(cell="readiness/LAB.11", command=ready_cmd, elapsed_ms=elapsed, returncode=rc,
+                       subject_digest=base.digest(summary) if summary else None, observed=summary,
+                       stderr_tail=stderr, result=(summary or {}).get("status", "did-not-run")))
+    if rc == 2 or rc is None or summary is None:
+        unrun.append("LAB.11 readiness")
+    else:
+        runs.add(str(summary.get("run")))
+        cells.append(dict(scope="readiness", name="LAB.11", producer=READINESS, run=summary.get("run"),
+                          tree=summary.get("tree"), status=summary.get("status"),
+                          binaries={"oracle": records["oracle"]}, replay=" ".join(ready_cmd)))
+
+    context = dict(run=run_id, tree=full_tree, binaries={"refine": records["refine"]})
+    hand_cmd = [str(bins["refine"]), "hand-worked"]
+    rc, hand, raw, elapsed = run_cli(hand_cmd)
+    events.append(dict(cell="nucleus/hand-worked", command=hand_cmd, returncode=rc, elapsed_ms=elapsed,
+                       subject_digest=base.sha256_bytes(raw), observed=hand,
+                       result=(hand or {}).get("status", "did-not-run")))
+    if rc is None or hand is None:
+        unrun.append(HAND_WORKED)
+    else:
+        cells.append(dict(context, scope="nucleus", name="hand-worked", producer=HAND_WORKED,
+                          status=hand.get("status") if hand.get("check") == "hand-worked-diff" else "foreign-report",
+                          observed=hand, replay=" ".join(hand_cmd)))
+
+    campaign_paths: dict[int, Path] = {}
+    for size in PAGE_SIZES:
+        cmd = [str(bins["refine"]), "objects-v1", seeds, str(size)]
+        rc, report, raw, elapsed = run_cli(cmd, timeout=3600)
+        path = out_dir / f"objects-v1-{size}.json"
+        path.write_bytes(raw)
+        campaign_paths[size] = path
+        observed = {k: (report or {}).get(k) for k in ("check", "status", "page_size", "seeds", "total_steps",
+                                                        "divergences", "oracle_faults", "first_divergence")}
+        events.append(dict(cell=f"nucleus/objects-v1/{size}", command=cmd, returncode=rc, elapsed_ms=elapsed,
+                           subject_digest=base.sha256_bytes(raw), observed=observed,
+                           result=(report or {}).get("status", "did-not-run")))
+        if rc is None or report is None:
+            unrun.append(f"{OBJECTS_V1} {size}")
+            continue
+        ok = report.get("check") == "objects-v1-diff"
+        cells.append(dict(context, scope="nucleus", name=f"objects-v1/{size}", producer=OBJECTS_V1,
+                          status=report.get("status") if ok else "foreign-report", observed=observed,
+                          replay=" ".join(cmd)))
+
+    test_rc, test_log = divergence_test_log(bins["divergences-tests"], out_dir / "divergences-test.log")
+    div_cmd = ["python3", "-IB", DIVERGENCES, "--test-log", str(test_log), "--seeds", seeds,
+               "--refine-4k-json", str(campaign_paths.get(4096, out_dir / "missing")),
+               "--refine-16k-json", str(campaign_paths.get(16384, out_dir / "missing"))]
+    rc, div, stderr, elapsed = base.run_json(div_cmd, timeout=900)
+    events.append(dict(cell="nucleus/divergences", command=div_cmd, returncode=rc, elapsed_ms=elapsed,
+                       harness_returncode=test_rc, subject_digest=base.digest(div) if div else None,
+                       observed=div, stderr_tail=stderr, result=(div or {}).get("status", "did-not-run")))
+    if rc == 2 or rc is None or div is None or test_rc is None:
+        unrun.append(DIVERGENCES)
+    else:
+        cells.append(dict(scope="nucleus", name="divergences", producer=DIVERGENCES, run=run_id, tree=full_tree,
+                          status=div.get("status") if test_rc == 0 else f"harness exit {test_rc}", observed=div,
+                          binaries={"divergences-tests": records["divergences-tests"], "refine": records["refine"]},
+                          replay=" ".join(div_cmd)))
+
+    mismatches = match_inventory(cells, trees, runs, args.seeds)
+    events.append(dict(cell="inventory", observed=dict(cells=cells), result="matched" if not mismatches else "mismatch",
+                       first_mismatch=mismatches[0] if mismatches else None, mismatches=mismatches))
+
+    # The model-only readiness receipt cannot stand for a product or for the Nucleus comparison.
+    controls = {}
+    source = next((c for c in cells if c["scope"] == "readiness"), None)
+    for label, target in {"readiness-for-product": ("product", "NUC.02"),
+                          "readiness-for-hand-worked": ("nucleus", "hand-worked")}.items():
+        swapped = [c for c in cells if (c["scope"], c["name"]) != target]
+        if source is not None:
+            swapped.append(dict(source, scope=target[0], name=target[1]))
+        codes = [(m["code"], m["scope"], m["name"]) for m in match_inventory(swapped, trees, runs, args.seeds)]
+        controls[label] = source is not None and ("ReadinessSubstituted", *target) in codes
+        events.append(dict(cell=f"substitution/{label}", observed=codes,
+                           result="rejected" if controls[label] else "accepted"))
+
+    # Replay in fresh processes; one perturbed campaign event must be named with what differs.
+    replays = []
+    for cmd in (hand_cmd, [str(bins["refine"]), "objects-v1", "64", "4096"]):
+        outs = [subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=900) for _ in range(2)]
+        replays.append(dict(command=cmd, identical=outs[0].stdout == outs[1].stdout
+                            and outs[0].returncode == outs[1].returncode == 0,
+                            sha256=base.sha256_bytes(outs[0].stdout)))
+    trial = [dict(c, observed=dict(c.get("observed") or {}, divergences=1))
+             if (c["scope"], c["name"]) == ("nucleus", "objects-v1/4096") else c for c in cells]
+    first = next(iter(match_inventory(trial, trees, runs, args.seeds)), None)
+    replays.append(dict(command=["perturb", "objects-v1/4096 reports one divergence"],
+                        identical=first is not None and (first["code"], first["scope"], first["name"])
+                        == ("FailedResult", "nucleus", "objects-v1/4096") and "divergences" in str(first["observed"]),
+                        first_difference=first))
+    for rep in replays:
+        events.append(dict(cell="replay", observed=rep, result="passed" if rep["identical"] else "failed"))
+
+    for step, ev in enumerate(events, start=1):
+        ev.update(run=run_id, attempt=1, step=step, tree=full_tree)
+    events_path = out_dir / "events.jsonl"
+    with events_path.open("w", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev, sort_keys=True, default=str) + "\n")
+
+    failures = ([f"{m['code']} {m['scope']} {m['name']}" for m in mismatches]
+                + [e["cell"] for e in events if e.get("result") == "failed"]
+                + [f"substitution accepted: {label}" for label, ok in controls.items() if not ok])
+    status, rc = (("failed", 1) if failures else ("did-not-run", 2) if unrun else ("passed", 0))
+    print(json.dumps(dict(
+        status=status, run=run_id, tree=full_tree, target=f"{platform.machine()}-{platform.system().lower()}",
+        embedding="Simulated", evidence_class="Simulated+Differential", cells_expected=len(EXPECTED),
+        cells_matched=len(EXPECTED) - len({(m["scope"], m["name"]) for m in mismatches}),
+        operations_compared={size: args.seeds * STEPS_PER_SEED for size in PAGE_SIZES},
+        mismatches=mismatches, first_mismatch=mismatches[0] if mismatches else None,
+        substitutions_rejected=controls, replays=replays, unrun=unrun, failures=failures, binaries=records,
+        fixture_sha256={str(p.relative_to(ROOT)): base.sha256_bytes(p.read_bytes())
+                        for p in (Path(__file__).resolve(), Path(base.__file__).resolve(), ROOT / REGISTRY,
+                                  ROOT / DIVERGENCE_TESTS)},
+        replay_command=" ".join(["python3", "-IB", "scripts/test_lab11_integration.py",
+                                 *(argv if argv is not None else sys.argv[1:])]),
+        events_path=str(events_path),
+    ), indent=2, sort_keys=True, default=str))
+    return rc
+
+
+def _inventory(seeds: int = 8) -> tuple[list[dict], set[str], set[str]]:
+    cells = []
+    for (scope, name), producer in EXPECTED.items():
+        cell = dict(scope=scope, name=name, producer=producer, run="r1", tree="t" * 12, status="passed",
+                    binaries={"bin": dict(stale=False)})
+        if scope == "product":
+            cell.update(cases_passed=4, cases_total=4, gaps=[])
+        elif name == "hand-worked":
+            cell["observed"] = dict(page_sizes=list(PAGE_SIZES), seeded_faults_caught=[*SEEDED, "Budget"])
+        elif name.startswith("objects-v1/"):
+            cell["observed"] = dict(page_size=int(name.split("/")[1]), seeds=seeds,
+                                    total_steps=seeds * STEPS_PER_SEED, divergences=0, oracle_faults=0)
+        elif name == "divergences":
+            cell["observed"] = dict(registry=dict(status="passed"), campaign=dict(status="passed"),
+                                    independence_errors=[], seeded_controls=[dict(caught=True)])
+        cells.append(cell)
+    return cells, {"t" * 12}, {"r1"}
+
+
+def _find(cells: list[dict], scope: str, name: str) -> int:
+    return next(i for i, c in enumerate(cells) if (c["scope"], c["name"]) == (scope, name))
+
+
+class Lab11IntegrationUnitTests(unittest.TestCase):
+    def codes(self, cells: list[dict], trees: set[str], runs: set[str], seeds: int = 8) -> list[tuple]:
+        return [(m["code"], m["scope"], m["name"]) for m in match_inventory(cells, trees, runs, seeds)]
+
+    def test_complete_current_inventory_matches(self) -> None:
+        self.assertEqual(self.codes(*_inventory()), [])
+        self.assertEqual(len(EXPECTED), 3 + 1 + 1 + len(PAGE_SIZES) + 1)
+
+    def test_missing_and_duplicate_identities_are_named(self) -> None:
+        cells, trees, runs = _inventory()
+        del cells[_find(cells, "nucleus", "objects-v1/16384")]
+        cells.append(dict(cells[_find(cells, "product", "NUC.01")]))
+        self.assertEqual(self.codes(cells, trees, runs), [("DuplicateResult", "product", "NUC.01"),
+                                                          ("MissingResult", "nucleus", "objects-v1/16384")])
+
+    def test_readiness_receipt_cannot_stand_for_product_or_nucleus(self) -> None:
+        for target in (("product", "NUC.02"), ("nucleus", "hand-worked"), ("nucleus", "objects-v1/4096")):
+            cells, trees, runs = _inventory()
+            donor = cells[_find(cells, "readiness", "LAB.11")]
+            cells[_find(cells, *target)] = dict(donor, scope=target[0], name=target[1])
+            self.assertEqual(self.codes(cells, trees, runs), [("ReadinessSubstituted", *target)])
+
+    def test_stale_tree_run_and_binary_are_named(self) -> None:
+        cells, trees, runs = _inventory()
+        cells[_find(cells, "product", "LAB.04")]["tree"] = "u" * 12
+        cells[_find(cells, "readiness", "LAB.11")]["run"] = "r0"
+        cells[_find(cells, "nucleus", "divergences")]["binaries"] = {"divergences-tests": dict(stale=True)}
+        self.assertEqual(self.codes(cells, trees, runs), [("StaleResult", "product", "LAB.04"),
+                                                          ("StaleResult", "readiness", "LAB.11"),
+                                                          ("StaleBinary", "nucleus", "divergences")])
+
+    def test_foreign_wrong_producer_failed_and_empty_cells_never_pass(self) -> None:
+        cells, trees, runs = _inventory()
+        cells.append(dict(cells[0], scope="nucleus", name="objects-v2/4096"))
+        cells[_find(cells, "nucleus", "hand-worked")]["producer"] = OBJECTS_V1
+        cells[_find(cells, "readiness", "LAB.11")]["status"] = "failed"
+        cells[_find(cells, "product", "NUC.02")].update(cases_passed=0, cases_total=0)
+        self.assertEqual(self.codes(cells, trees, runs), [("EmptyResult", "product", "NUC.02"),
+                                                          ("FailedResult", "readiness", "LAB.11"),
+                                                          ("WrongProducer", "nucleus", "hand-worked"),
+                                                          ("ForeignCell", "nucleus", "objects-v2/4096")])
+
+    def test_campaign_needs_every_operation_and_no_difference(self) -> None:
+        good = _inventory()[0][_find(_inventory()[0], "nucleus", "objects-v1/4096")]["observed"]
+        for change in (dict(divergences=1), dict(oracle_faults=1), dict(seeds=4), dict(total_steps=511),
+                       dict(page_size=16384)):
+            cells, trees, runs = _inventory()
+            cells[_find(cells, "nucleus", "objects-v1/4096")]["observed"] = dict(good, **change)
+            self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "nucleus", "objects-v1/4096")],
+                             change)
+        cells, trees, runs = _inventory()
+        self.assertEqual(self.codes(cells, trees, runs, seeds=16384),
+                         [("FailedResult", "nucleus", "objects-v1/4096"),
+                          ("FailedResult", "nucleus", "objects-v1/16384")])
+
+    def test_hand_worked_needs_both_page_sizes_and_each_seeded_fault(self) -> None:
+        for observed in (dict(page_sizes=[4096], seeded_faults_caught=list(SEEDED)),
+                         dict(page_sizes=list(PAGE_SIZES), seeded_faults_caught=["Rights", "Quiescence"])):
+            cells, trees, runs = _inventory()
+            cells[_find(cells, "nucleus", "hand-worked")]["observed"] = observed
+            self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "nucleus", "hand-worked")])
+
+    def test_divergence_cell_needs_registry_campaign_independence_and_controls(self) -> None:
+        good = _inventory()[0][_find(_inventory()[0], "nucleus", "divergences")]["observed"]
+        for change in (dict(registry=dict(status="failed")), dict(campaign=None),
+                       dict(independence_errors=["fos_nucleus import"]),
+                       dict(seeded_controls=[dict(caught=True), dict(caught=False)])):
+            cells, trees, runs = _inventory()
+            cells[_find(cells, "nucleus", "divergences")]["observed"] = dict(good, **change)
+            self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "nucleus", "divergences")], change)
+
+    def test_test_log_banner_names_the_harness_binary(self) -> None:
+        text = Path(__file__).read_text(encoding="utf-8")
+        self.assertIn("Running tests/divergences.rs ({test_bin})", text)
+        banner = re.compile(r"^\s*Running (.+) \(.*/([\w-]+)-[0-9a-f]+\)\s*$")
+        self.assertTrue(banner.match("     Running tests/divergences.rs (/x/deps/divergences-0a1b2c)"))
+        self.assertFalse(banner.match("     Running tests/divergences.rs (/x/deps/renamed)"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

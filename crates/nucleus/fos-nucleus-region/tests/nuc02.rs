@@ -1861,7 +1861,7 @@ fn verify_nuc12_and_sec02_unit_suite() {
     use fos_nucleus_object::ObjectKind;
     use fos_nucleus_region::cx::LabelSet;
     use fos_nucleus_region::evidence::{
-        AUDIT_RECORD_BYTES, EffectClass, EvidenceError, EvidenceRuntime,
+        AUDIT_RECORD_BYTES, AuditKind, EffectClass, EvidenceError, EvidenceRuntime,
     };
     use fos_nucleus_region::gateway::Personality;
     use fos_nucleus_region::zone::{
@@ -1890,6 +1890,7 @@ fn verify_nuc12_and_sec02_unit_suite() {
     let r = ev.try_reserve_ordinary_sync(1, &mut alloc).unwrap();
     ev.release_reservation(r.id).unwrap();
     // Saturate supervision reserve (cap=1, emit 2) -> audit_degraded set & R2/R3 denied!
+    ev.bind_supervision(0, &[1, 2], &mut alloc).unwrap();
     assert_eq!(ev.emit_supervision_restart(0, 1, &mut alloc), Ok(true));
     assert_eq!(ev.emit_supervision_restart(0, 2, &mut alloc), Ok(false));
     assert!(ev.audit_degraded());
@@ -1910,6 +1911,172 @@ fn verify_nuc12_and_sec02_unit_suite() {
     ev.emit_telemetry(1, 11, 1, 1, 0, &mut alloc).unwrap();
     ev.emit_telemetry(1, 12, 1, 1, 0, &mut alloc).unwrap();
     ev.verify_invariants().unwrap();
+
+    // fos-3c5l boundaries: the supervision reserve refuses every caller until bound, binds
+    // once to a non-empty chain, then admits only init restarting a chain service; the
+    // teardown reserve refuses ordinary records. Each refusal changes nothing.
+    let mut sup = EvidenceRuntime::try_new(1, 1, 2, 1, &mut alloc).unwrap();
+    sup.add_region_node(0, None, 0, &mut alloc).unwrap();
+    sup.add_region_node(1, Some(0), 0, &mut alloc).unwrap();
+    assert_eq!(
+        sup.emit_supervision_restart(0, 7, &mut alloc),
+        Err(EvidenceError::NotSupervisor)
+    );
+    assert_eq!(
+        sup.bind_supervision(0, &[], &mut alloc),
+        Err(EvidenceError::InvalidConfig)
+    );
+    sup.bind_supervision(0, &[7], &mut alloc).unwrap();
+    assert_eq!(
+        sup.bind_supervision(1, &[8], &mut alloc),
+        Err(EvidenceError::InvalidConfig)
+    );
+    assert_eq!(
+        sup.emit_supervision_restart(1, 7, &mut alloc),
+        Err(EvidenceError::NotSupervisor)
+    );
+    assert_eq!(
+        sup.emit_supervision_restart(0, 8, &mut alloc),
+        Err(EvidenceError::NotSupervisor)
+    );
+    for kind in [
+        AuditKind::FlowDenial,
+        AuditKind::EffectPermit,
+        AuditKind::SupervisionRestart,
+        AuditKind::BudgetExhaustedTombstone,
+    ] {
+        assert_eq!(
+            sup.emit_teardown_audit(1, 1, kind, 0, &mut alloc),
+            Err(EvidenceError::NotTeardownRecord)
+        );
+    }
+    assert_eq!(
+        (
+            sup.supervision_len(),
+            sup.teardown_len(),
+            sup.audit_degraded()
+        ),
+        (0, 0, false)
+    );
+    assert_eq!(sup.emit_supervision_restart(0, 7, &mut alloc), Ok(true));
+    assert_eq!(
+        sup.emit_teardown_audit(1, 1, AuditKind::Revocation, 0, &mut alloc),
+        Ok(true)
+    );
+    sup.verify_invariants().unwrap();
+
+    // fos-14yn boundaries: a fresh cut revalidates; a change outside the anchor's subtree keeps
+    // it; an object entering beneath the anchor, or one moving inside it, makes it stale.
+    let mut cut_rt = EvidenceRuntime::try_new(2, 1, 1, 1, &mut alloc).unwrap();
+    cut_rt.add_region_node(0, None, 0, &mut alloc).unwrap();
+    cut_rt.add_region_node(1, Some(0), 1, &mut alloc).unwrap();
+    cut_rt.add_region_node(2, Some(0), 2, &mut alloc).unwrap();
+    cut_rt
+        .register_zone(1, 0, 4 * AUDIT_RECORD_BYTES, &mut alloc)
+        .unwrap();
+    cut_rt
+        .register_handle(10, 1, ObjectKind::File, &mut alloc)
+        .unwrap();
+    let cut = cut_rt.enumerate_subtree(1, true, &mut alloc).unwrap();
+    assert_eq!(cut_rt.revalidate_enumeration_cut(&cut), Ok(()));
+    cut_rt
+        .register_handle(20, 2, ObjectKind::File, &mut alloc)
+        .unwrap();
+    assert_eq!(cut_rt.revalidate_enumeration_cut(&cut), Ok(()));
+    cut_rt
+        .register_handle(11, 1, ObjectKind::File, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        cut_rt.revalidate_enumeration_cut(&cut),
+        Err(EvidenceError::StaleCut)
+    );
+    let cut = cut_rt.enumerate_subtree(1, true, &mut alloc).unwrap();
+    assert_eq!(
+        cut_rt.audited_sync_handle_move(1, 11, 1, 2, false, &mut alloc),
+        Ok(true)
+    );
+    assert_eq!(
+        cut_rt.revalidate_enumeration_cut(&cut),
+        Err(EvidenceError::StaleCut)
+    );
+    cut_rt.verify_invariants().unwrap();
+
+    // fos-vlfai boundaries the order-variation model rests on: a zone holding a slot may not take
+    // the last one its neighbour has not claimed; a released reservation refunds its charge, a
+    // drained record does not, so the allowance runs out and latches while the neighbour proceeds.
+    let mut acct = EvidenceRuntime::try_new(2, 1, 1, 1, &mut alloc).unwrap();
+    acct.add_region_node(1, None, 1, &mut alloc).unwrap();
+    for zone in [1, 2] {
+        acct.register_zone(zone, 0, 2 * AUDIT_RECORD_BYTES, &mut alloc)
+            .unwrap();
+    }
+    let r = acct.try_reserve_ordinary_sync(1, &mut alloc).unwrap();
+    assert_eq!(
+        acct.try_reserve_ordinary_sync(1, &mut alloc).map(|_| ()),
+        Err(EvidenceError::WouldBlockAuditCapacity)
+    );
+    acct.release_reservation(r.id).unwrap();
+    assert_eq!(acct.zone(1).unwrap().bytes_used_pending, 0);
+    for _ in 0..2 {
+        let r = acct.try_reserve_ordinary_sync(1, &mut alloc).unwrap();
+        acct.commit_ordinary_audit(r.id, 1, AuditKind::FlowDenial, 0, &mut alloc)
+            .unwrap();
+        acct.witnessd_drain_and_record_gap(false);
+        assert_eq!(acct.zone(1).unwrap().pending_ordinary_slots, 0);
+    }
+    assert_eq!(
+        acct.zone(1).unwrap().bytes_used_pending,
+        2 * AUDIT_RECORD_BYTES
+    );
+    assert_eq!(
+        acct.try_reserve_ordinary_sync(1, &mut alloc).map(|_| ()),
+        Err(EvidenceError::BudgetExhausted)
+    );
+    assert!(acct.zone(1).unwrap().tombstone_latched);
+    assert!(acct.try_reserve_ordinary_sync(2, &mut alloc).is_ok());
+    acct.verify_invariants().unwrap();
+
+    // fos-gkmu6 boundaries: a ring filled exactly to capacity loses nothing; one hit more
+    // overwrites the oldest and is counted; the per-CPU sequence carries on across a drain; a
+    // child's enable does not reach its parent; more CPUs than the evidence limit are refused.
+    {
+        use fos_nucleus_object::Rights;
+        use fos_nucleus_region::evidence::{MAX_EVIDENCE_CPUS, Tracepoint};
+        let mut tr = EvidenceRuntime::try_new(1, 1, 1, 1, &mut alloc).unwrap();
+        tr.add_region_node(0, None, 0, &mut alloc).unwrap();
+        tr.add_region_node(1, Some(0), 0, &mut alloc).unwrap();
+        let too_many = u16::try_from(MAX_EVIDENCE_CPUS + 1).unwrap();
+        assert_eq!(
+            tr.configure_tracing(too_many, 2, &mut alloc),
+            Err(EvidenceError::InvalidConfig)
+        );
+        assert_eq!(
+            tr.configure_tracing(1, 0, &mut alloc),
+            Err(EvidenceError::InvalidConfig)
+        );
+        tr.configure_tracing(1, 2, &mut alloc).unwrap();
+        tr.enable_tracepoints(1, Rights::INSPECT, Tracepoint::Wake.bit(), &mut alloc)
+            .unwrap();
+        assert_eq!(tr.trace(0, 0, Tracepoint::Wake, 0, &mut alloc), Ok(false));
+        for arg in 0..2 {
+            assert_eq!(tr.trace(0, 1, Tracepoint::Wake, arg, &mut alloc), Ok(true));
+        }
+        let full = tr.drain_trace_ring(0, &mut alloc).unwrap();
+        assert_eq!((full.overwritten, full.records.len()), (0, 2));
+        for arg in 2..5 {
+            tr.trace(0, 1, Tracepoint::Wake, arg, &mut alloc).unwrap();
+        }
+        tr.verify_invariants().unwrap();
+        let over = tr.drain_trace_ring(0, &mut alloc).unwrap();
+        let kept: Vec<_> = over
+            .records
+            .as_slice()
+            .iter()
+            .map(|r| (r.cpu_seq, r.arg))
+            .collect();
+        assert_eq!((over.overwritten, kept), (1, vec![(3, 3), (4, 4)]));
+        tr.verify_invariants().unwrap();
+    }
 
     // SEC.02: AgentExec MUST reject standing grants (§22.4 session pair); parent cannot close while
     // child zone is still open; child cannot exceed parent's deadline or priority ceiling!
@@ -3064,6 +3231,21 @@ fn verify_sec03_unit_suite() {
             decision_snapshot_seq: 1,
         },
     };
+    // FOS-INV-33: while audit is degraded an R2 or R3 proposal is refused before any decision
+    // or permit exists; once the kernel reports the gap recorded, policy decides again.
+    eng.observe_audit_degraded(true);
+    assert_eq!(
+        eng.reserve_permit_and_intent(&base, 100, &mut alloc),
+        Err(WardenError::AuditDegraded)
+    );
+    let mut r3 = base;
+    r3.identity.class = EffectClass::R3;
+    assert_eq!(
+        eng.reserve_permit_and_intent(&r3, 100, &mut alloc),
+        Err(WardenError::AuditDegraded)
+    );
+    assert!(eng.permits().is_empty());
+    eng.observe_audit_degraded(false);
     // R2 without compensation refused; incomplete execution coverage refused!
     let mut no_comp = base;
     no_comp.context.has_compensation = false;
