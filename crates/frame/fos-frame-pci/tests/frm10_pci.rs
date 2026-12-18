@@ -2818,6 +2818,7 @@ fn frm10_read_line_names_the_disk_its_capacity_and_digest() {
     )
     .unwrap();
     assert!(out.len() <= 384, "{}", out.len());
+    verify_nvme_simulator_and_fault_controls();
 }
 
 #[test]
@@ -3324,5 +3325,814 @@ fn frm10_caps_line_names_the_capability_ids_and_msix_placement() {
     ] {
         assert_eq!(error.reason(), reason);
         assert_eq!(ClaimError::Capabilities(error).reason(), reason);
+    }
+}
+
+/// Fault-injection modes for the pure-safe `FakeNvme` controller simulator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvmeFault {
+    None,
+    StuckInitialReset,
+    FatalOnEnable,
+    EnableTimeout,
+    BadCqeCid,
+    NonZeroCqeStatus,
+    DropCompletion,
+    ZeroNamespaces,
+    ZeroNsze,
+    UnsupportedLbads,
+    NonZeroMetadata,
+    StuckTeardownReset,
+}
+
+/// Pure-safe simulated PCIe NVMe controller implementing `fos_frame_pci::Port`
+/// over real DMA pages + ECAM config space + BAR0 registers. Strictly asserts
+/// read-only opcodes and upstream bridge bus-mastering before servicing DMA.
+struct FakeNvme<'a> {
+    ecam: Ecam,
+    nvme_fn: Function,
+    bridges: Vec<Function>,
+    bar0: u64,
+    bus: &'a RefCell<Bus>,
+    pages: BTreeMap<u64, [u8; 4096]>,
+    cap: u64,
+    vs: u32,
+    intms: u32,
+    cc: u32,
+    csts: u32,
+    aqa: u32,
+    asq: u64,
+    acq: u64,
+    iosq: u64,
+    iocq: u64,
+    asq_head: u16,
+    acq_tail: u16,
+    acq_phase: u16,
+    iosq_head: u16,
+    iocq_tail: u16,
+    iocq_phase: u16,
+    model: [u8; 40],
+    sectors: u64,
+    lbads: u8,
+    sector0: Vec<u8>,
+    fault: NvmeFault,
+    saw_num_queues: bool,
+    saw_shutdown: std::rc::Rc<std::cell::Cell<bool>>,
+    final_cc: std::rc::Rc<std::cell::Cell<u32>>,
+    commands_handled: usize,
+}
+
+impl<'a> FakeNvme<'a> {
+    fn new(
+        ecam: Ecam,
+        nvme_fn: Function,
+        bridges: Vec<Function>,
+        bar0: u64,
+        bus: &'a RefCell<Bus>,
+        page_addrs: [u64; fos_frame_pci::nvme::NVME_PAGES],
+        lbads: u8,
+        sector0: Vec<u8>,
+    ) -> Self {
+        let mut pages = BTreeMap::new();
+        for pa in page_addrs {
+            pages.insert(pa, [0xCC; 4096]);
+        }
+        let mut model = [b' '; 40];
+        let name = b"QEMU NVMe Ctrl";
+        model[..name.len()].copy_from_slice(name);
+        // CAP: MQES=63 (64 entries), CQR=1, TO=20, DSTRD=0, CSS=1 (NVM), MPSMIN=0, MPSMAX=0.
+        let cap = 63u64 | (1u64 << 16) | (20u64 << 24) | (1u64 << 37);
+        Self {
+            ecam,
+            nvme_fn,
+            bridges,
+            bar0,
+            bus,
+            pages,
+            cap,
+            vs: 0x0001_0400, // NVMe 1.4.0
+            intms: 0,
+            cc: 0,
+            csts: 0,
+            aqa: 0,
+            asq: 0,
+            acq: 0,
+            iosq: 0,
+            iocq: 0,
+            asq_head: 0,
+            acq_tail: 0,
+            acq_phase: 1,
+            iosq_head: 0,
+            iocq_tail: 0,
+            iocq_phase: 1,
+            model,
+            sectors: 10240,
+            lbads,
+            sector0,
+            fault: NvmeFault::None,
+            saw_num_queues: false,
+            saw_shutdown: std::rc::Rc::new(std::cell::Cell::new(false)),
+            final_cc: std::rc::Rc::new(std::cell::Cell::new(0)),
+            commands_handled: 0,
+        }
+    }
+
+    fn dma_allowed(&self) -> bool {
+        let bus = self.bus.borrow();
+        let ep_ok = bus
+            .funcs
+            .get(&self.nvme_fn)
+            .is_some_and(|f| (f.regs[1] & u32::from(COMMAND_BUS_MASTER)) != 0);
+        let bridges_ok = self.bridges.iter().all(|b| {
+            bus.funcs
+                .get(b)
+                .is_some_and(|f| (f.regs[1] & u32::from(COMMAND_BUS_MASTER)) != 0)
+        });
+        ep_ok && bridges_ok
+    }
+
+    fn read_dma(&self, pa: u64, len: usize) -> Option<Vec<u8>> {
+        let base = pa & !0xFFF;
+        let off = (pa & 0xFFF) as usize;
+        let page = self.pages.get(&base)?;
+        Some(page.get(off..off + len)?.to_vec())
+    }
+
+    fn write_dma(&mut self, pa: u64, bytes: &[u8]) {
+        let base = pa & !0xFFF;
+        let off = (pa & 0xFFF) as usize;
+        if let Some(page) = self.pages.get_mut(&base)
+            && let Some(dst) = page.get_mut(off..off + bytes.len())
+        {
+            dst.copy_from_slice(bytes);
+        }
+    }
+
+    fn post_cqe(&mut self, admin: bool, cid: u16, status_code: u16) {
+        if self.fault == NvmeFault::DropCompletion {
+            return;
+        }
+        let depth = if admin {
+            ((self.aqa >> 16) & 0xFFF) as u16 + 1
+        } else {
+            ((self.aqa & 0xFFF) as u16) + 1
+        };
+        let (cq_pa, tail, phase, sq_head, sq_id) = if admin {
+            (
+                self.acq,
+                &mut self.acq_tail,
+                &mut self.acq_phase,
+                self.asq_head,
+                0u16,
+            )
+        } else {
+            (
+                self.iocq,
+                &mut self.iocq_tail,
+                &mut self.iocq_phase,
+                self.iosq_head,
+                1u16,
+            )
+        };
+        let out_cid = if self.fault == NvmeFault::BadCqeCid {
+            cid ^ 1
+        } else {
+            cid
+        };
+        let out_sc = if self.fault == NvmeFault::NonZeroCqeStatus {
+            2
+        } else {
+            status_code
+        };
+        let status_phase = (out_sc << 1) | (*phase & 1);
+        let mut cqe = [0u8; 16];
+        cqe[8..10].copy_from_slice(&sq_head.to_le_bytes());
+        cqe[10..12].copy_from_slice(&sq_id.to_le_bytes());
+        cqe[12..14].copy_from_slice(&out_cid.to_le_bytes());
+        cqe[14..16].copy_from_slice(&status_phase.to_le_bytes());
+        let addr = cq_pa + u64::from(*tail) * 16;
+        *tail += 1;
+        if *tail >= depth {
+            *tail = 0;
+            *phase ^= 1;
+        }
+        self.write_dma(addr, &cqe);
+    }
+
+    fn process_admin(&mut self, new_tail: u16) {
+        if !self.dma_allowed() {
+            // Mirror real PCIe Root Port dropping upstream DMA TLPs when BME=0.
+            return;
+        }
+        let depth = (self.aqa & 0xFFF) as u16 + 1;
+        while self.asq_head != new_tail {
+            let sqe_pa = self.asq + u64::from(self.asq_head) * 64;
+            let sqe = self.read_dma(sqe_pa, 64).expect("admin sqe in lent page");
+            self.asq_head = (self.asq_head + 1) % depth;
+            self.commands_handled += 1;
+            let cdw0 = u32::from_le_bytes(sqe[0..4].try_into().unwrap());
+            let opcode = (cdw0 & 0xFF) as u8;
+            let cid = (cdw0 >> 16) as u16;
+            let nsid = u32::from_le_bytes(sqe[4..8].try_into().unwrap());
+            let prp1 = u64::from_le_bytes(sqe[24..32].try_into().unwrap());
+            let cdw10 = u32::from_le_bytes(sqe[40..44].try_into().unwrap());
+            let cdw11 = u32::from_le_bytes(sqe[44..48].try_into().unwrap());
+            match opcode {
+                0x06 => {
+                    // Identify
+                    let cns = cdw10 & 0xFF;
+                    let mut buf = [0u8; 4096];
+                    if cns == 1 {
+                        buf[24..64].copy_from_slice(&self.model);
+                        let nn = if self.fault == NvmeFault::ZeroNamespaces {
+                            0u32
+                        } else {
+                            1u32
+                        };
+                        buf[516..520].copy_from_slice(&nn.to_le_bytes());
+                        self.write_dma(prp1, &buf);
+                        self.post_cqe(true, cid, 0);
+                    } else if cns == 0 && nsid == 1 {
+                        let nsze = if self.fault == NvmeFault::ZeroNsze {
+                            0u64
+                        } else {
+                            self.sectors
+                        };
+                        buf[0..8].copy_from_slice(&nsze.to_le_bytes());
+                        buf[25] = 0; // NLBAF = 0 (1 format)
+                        buf[26] = 0; // FLBAS = 0
+                        let ms: u16 = if self.fault == NvmeFault::NonZeroMetadata {
+                            8
+                        } else {
+                            0
+                        };
+                        let lbads = if self.fault == NvmeFault::UnsupportedLbads {
+                            13
+                        } else {
+                            self.lbads
+                        };
+                        buf[128..130].copy_from_slice(&ms.to_le_bytes());
+                        buf[130] = lbads;
+                        self.write_dma(prp1, &buf);
+                        self.post_cqe(true, cid, 0);
+                    } else {
+                        self.post_cqe(true, cid, 2);
+                    }
+                }
+                0x09 => {
+                    // Set Features: ONLY volatile Number of Queues (FID=0x07, SV=0, 1 SQ + 1 CQ).
+                    assert_eq!(cdw10, 0x07, "only volatile FID=0x07 allowed");
+                    assert_eq!(cdw11, 0, "request 1 SQ + 1 CQ");
+                    self.saw_num_queues = true;
+                    self.post_cqe(true, cid, 0);
+                }
+                0x05 => {
+                    // Strict NVMe 1.x (Samsung PM951) contract: Set Features (0x07) precedes IOCQ.
+                    assert!(
+                        self.saw_num_queues,
+                        "Set Features (Number of Queues) must precede Create I/O CQ"
+                    );
+                    // Create I/O CQ 1
+                    assert_eq!(cdw10 & 0xFFFF, 1);
+                    assert_eq!(cdw11 & 1, 1);
+                    self.iocq = prp1;
+                    self.iocq_tail = 0;
+                    self.iocq_phase = 1;
+                    self.post_cqe(true, cid, 0);
+                }
+                0x01 => {
+                    // Create I/O SQ 1
+                    assert_eq!(cdw10 & 0xFFFF, 1);
+                    assert_eq!(cdw11, (1 << 16) | 1);
+                    self.iosq = prp1;
+                    self.iosq_head = 0;
+                    self.post_cqe(true, cid, 0);
+                }
+                other => panic!("forbidden admin opcode {other:#x}"),
+            }
+        }
+    }
+
+    fn process_io(&mut self, new_tail: u16) {
+        if !self.dma_allowed() {
+            return;
+        }
+        let depth = (self.aqa & 0xFFF) as u16 + 1;
+        while self.iosq_head != new_tail {
+            let sqe_pa = self.iosq + u64::from(self.iosq_head) * 64;
+            let sqe = self.read_dma(sqe_pa, 64).expect("io sqe in lent page");
+            self.iosq_head = (self.iosq_head + 1) % depth;
+            self.commands_handled += 1;
+            let cdw0 = u32::from_le_bytes(sqe[0..4].try_into().unwrap());
+            let opcode = (cdw0 & 0xFF) as u8;
+            let cid = (cdw0 >> 16) as u16;
+            let nsid = u32::from_le_bytes(sqe[4..8].try_into().unwrap());
+            let prp1 = u64::from_le_bytes(sqe[24..32].try_into().unwrap());
+            let slba_lo = u32::from_le_bytes(sqe[40..44].try_into().unwrap());
+            let slba_hi = u32::from_le_bytes(sqe[44..48].try_into().unwrap());
+            let cdw12 = u32::from_le_bytes(sqe[48..52].try_into().unwrap());
+            if opcode != 0x02 {
+                // Strictly read-only invariant: NEVER accept write/flush/trim!
+                panic!("forbidden non-read io opcode {opcode:#x}");
+            }
+            assert_eq!(nsid, 1);
+            assert_eq!(slba_lo, 0);
+            assert_eq!(slba_hi, 0);
+            assert_eq!(cdw12 & 0xFFFF, 0);
+            let data = self.sector0.clone();
+            self.write_dma(prp1, &data);
+            self.post_cqe(false, cid, 0);
+        }
+    }
+}
+
+impl Port for FakeNvme<'_> {
+    fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32 {
+        // ECAM configuration window access (4-byte aligned).
+        if va >= self.ecam.base && va < self.ecam.base + self.ecam.span() {
+            let delta = va - self.ecam.base;
+            let f = Function {
+                bus: self.ecam.start_bus + (delta >> 20) as u8,
+                device: ((delta >> 15) & 0x1F) as u8,
+                function: ((delta >> 12) & 0x7) as u8,
+            };
+            let off = (delta & 0xFFC) as u16;
+            assert_eq!(len, 4);
+            let mut bus = self.bus.borrow_mut();
+            return match store {
+                Some(v) => {
+                    bus.write32(f, off, v);
+                    0
+                }
+                None => bus.read32(f, off),
+            };
+        }
+        assert_eq!(len, 4);
+        let off = va
+            .checked_sub(self.bar0)
+            .expect("register inside NVMe BAR0");
+        let stride = 4u64 << ((self.cap >> 32) & 0xF);
+        match (off, store) {
+            (0x00, None) => self.cap as u32,
+            (0x04, None) => (self.cap >> 32) as u32,
+            (0x08, None) => self.vs,
+            (0x0C, Some(v)) => {
+                self.intms |= v;
+                0
+            }
+            (0x14, None) => self.cc,
+            (0x14, Some(v)) => {
+                let prev_en = (self.cc & 1) != 0;
+                self.cc = v;
+                self.final_cc.set(v);
+                let shn = (v >> 14) & 0b11;
+                if shn == 1 && (v & 1) != 0 {
+                    self.saw_shutdown.set(true);
+                    self.csts = (self.csts & !(0b11 << 2)) | (0b10 << 2);
+                } else if (v & 1) == 0 {
+                    // Disable/reset request.
+                    if self.fault == NvmeFault::StuckInitialReset && prev_en {
+                        self.csts |= 1;
+                    } else if self.fault == NvmeFault::StuckTeardownReset
+                        && self.commands_handled > 0
+                    {
+                        self.csts |= 1;
+                    } else {
+                        self.csts &= !0xF;
+                        self.asq_head = 0;
+                        self.acq_tail = 0;
+                        self.acq_phase = 1;
+                        self.iosq_head = 0;
+                        self.iocq_tail = 0;
+                        self.iocq_phase = 1;
+                    }
+                } else if !prev_en {
+                    // Enable transition 0 -> 1.
+                    match self.fault {
+                        NvmeFault::FatalOnEnable => self.csts |= 2,
+                        NvmeFault::EnableTimeout => {}
+                        _ => self.csts |= 1,
+                    }
+                }
+                0
+            }
+            (0x1C, None) => self.csts,
+            (0x24, Some(v)) => {
+                self.aqa = v;
+                0
+            }
+            (0x28, Some(v)) => {
+                self.asq = (self.asq & 0xFFFF_FFFF_0000_0000) | u64::from(v);
+                0
+            }
+            (0x2C, Some(v)) => {
+                self.asq = (self.asq & 0xFFFF_FFFF) | (u64::from(v) << 32);
+                0
+            }
+            (0x30, Some(v)) => {
+                self.acq = (self.acq & 0xFFFF_FFFF_0000_0000) | u64::from(v);
+                0
+            }
+            (0x34, Some(v)) => {
+                self.acq = (self.acq & 0xFFFF_FFFF) | (u64::from(v) << 32);
+                0
+            }
+            (o, Some(v)) if o == 0x1000 => {
+                self.process_admin(v as u16);
+                0
+            }
+            (o, Some(_)) if o == 0x1000 + stride => 0,
+            (o, Some(v)) if o == 0x1000 + 2 * stride => {
+                self.process_io(v as u16);
+                0
+            }
+            (o, Some(_)) if o == 0x1000 + 3 * stride => 0,
+            other => panic!("unexpected FakeNvme MMIO access {other:?}"),
+        }
+    }
+
+    fn page(&mut self, va: u64, access: PageAccess<'_>) {
+        let base = va & !0xFFF;
+        let off = (va & 0xFFF) as usize;
+        let page = self.pages.get_mut(&base).expect("DMA page inside loan");
+        match access {
+            PageAccess::Read(out) => out.copy_from_slice(&page[off..off + out.len()]),
+            PageAccess::Write(bytes) => page[off..off + bytes.len()].copy_from_slice(bytes),
+            PageAccess::Release(val) => page[off..off + 2].copy_from_slice(&val.to_le_bytes()),
+            PageAccess::Acquire(out) => {
+                *out = u16::from_le_bytes([page[off], page[off + 1]]);
+            }
+        }
+    }
+}
+
+fn verify_nvme_simulator_and_fault_controls() {
+    use fos_frame_pci::nvme::{
+        NVME_PAGES, NvmeProbe, digest_matches_fnv1a64, probe_readonly, probe_readonly_bounded,
+        write_nvme_probe,
+    };
+    use fos_frame_pci::{LentNvme, NVME_CLASS, claim_nvme};
+
+    const ECAM_BASE: u64 = 0xB000_0000;
+    const NVME_BAR0: u64 = 0xC0_0000_0000;
+    const PAGES: [u64; NVME_PAGES] = [
+        0x5000_0000,
+        0x5000_1000,
+        0x5000_2000,
+        0x5000_3000,
+        0x5000_4000,
+    ];
+    let ecam = Ecam {
+        base: ECAM_BASE,
+        segment: 0,
+        start_bus: 0,
+        end_bus: 2,
+    };
+    let windows = [Some(ecam)];
+
+    let build_bus_and_claim = |behind_bridge: bool, with_msix: bool| {
+        let mut bus = Bus::default();
+        bus.funcs
+            .insert(at(0, 0, 0), Func::new(0x8086, 0x29C0, 0x06_00_00, 0));
+        let nvme_fn = if behind_bridge {
+            bus.funcs.insert(at(0, 0x1C, 0), Func::bridge(0, 1, 1));
+            at(1, 0, 0)
+        } else {
+            at(0, 4, 0)
+        };
+        let mut nv = Func::new(0x1B36, 0x0010, NVME_CLASS, 0).mem64(0, NVME_BAR0, 0x4000, false);
+        if with_msix {
+            // Match QEMU NVMe: MSI-X table at BAR0+0x2000 (16 vectors), PBA at BAR0+0x3000.
+            let mut cfg = [0u8; 256];
+            cfg[0x06] = 0x10;
+            cfg[0x34] = 0x60;
+            cfg[0x60] = 0x11;
+            cfg[0x61] = 0x00;
+            cfg[0x62] = 15; // 16 vectors
+            cfg[0x64..0x68].copy_from_slice(&0x2000u32.to_le_bytes()); // BAR0 + 0x2000
+            cfg[0x68..0x6C].copy_from_slice(&0x3000u32.to_le_bytes()); // BAR0 + 0x3000
+            nv = with_config(nv, &cfg);
+        }
+        bus.funcs.insert(nvme_fn, nv);
+        let cell = RefCell::new(bus);
+        let rd = |addr: u64| {
+            let d = addr - ECAM_BASE;
+            let f = Function {
+                bus: (d >> 20) as u8,
+                device: ((d >> 15) & 0x1F) as u8,
+                function: ((d >> 12) & 0x7) as u8,
+            };
+            cell.borrow_mut().read32(f, (d & 0xFFC) as u16)
+        };
+        let wr = |addr: u64, val: u32| {
+            let d = addr - ECAM_BASE;
+            let f = Function {
+                bus: (d >> 20) as u8,
+                device: ((d >> 15) & 0x1F) as u8,
+                function: ((d >> 12) & 0x7) as u8,
+            };
+            cell.borrow_mut().write32(f, (d & 0xFFC) as u16, val);
+        };
+        assert!(quiesce(&windows, rd, wr).is_ok());
+        let claimed = claim_nvme(&windows, rd, wr, |bar| Some(bar.base))
+            .unwrap()
+            .expect("NVMe claimed");
+        assert!(cell.borrow().violations.is_empty());
+        (cell, nvme_fn, claimed)
+    };
+
+    // 1. Happy path on Bus 0 with MSI-X at BAR0+0x2000 and 512-byte MBR sector 0.
+    {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        assert_eq!(nc.bridges, [None; 4]);
+        // MSI-X table at 0x2000 must stay trapped while doorbells at 0x1000..0x1010 are reachable.
+        assert_eq!(nc.claim.register(NVME_BAR0 + 0x2000, 4), None);
+        assert!(nc.claim.register(NVME_BAR0 + 0x1000, 4).is_some());
+
+        let mut sec0 = vec![0x33u8; 512];
+        sec0[510] = 0x55;
+        sec0[511] = 0xAA;
+        let expected_digest = fnv1a64(&sec0);
+        let sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            sec0.clone(),
+        );
+        let saw_shutdown = sim.saw_shutdown.clone();
+        let final_cc = sim.final_cc.clone();
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        let closed = loan.close().unwrap();
+        assert_eq!(probe, closed);
+        assert!(saw_shutdown.get(), "normal shutdown must execute");
+        assert_eq!(final_cc.get() & 1, 0, "CC.EN must be cleared after probe");
+        assert_eq!(probe.ver_major, 1);
+        assert_eq!(probe.ver_minor, 4);
+        assert_eq!(probe.model_str(), "QEMU_NVMe_Ctrl");
+        assert_eq!(probe.namespaces, 1);
+        assert_eq!(probe.sectors, 10240);
+        assert_eq!(probe.lba_bytes, 512);
+        assert!(probe.mbr_sig);
+        assert_eq!(probe.sector0_digest, expected_digest);
+        assert!(digest_matches_fnv1a64(&sec0, probe.sector0_digest));
+        // Bus mastering must be off after close.
+        assert_eq!(
+            cell.borrow().funcs[&nvme_fn].regs[1] & u32::from(COMMAND_BUS_MASTER),
+            0
+        );
+
+        // Marker formatting + invalid attempt refusal + 384-byte line budget.
+        let mut line = String::new();
+        write_nvme_probe(&mut line, "x86_64", "a-1", &nc.claim, Ok(probe)).unwrap();
+        write_nvme_probe(&mut line, "x86_64", "a-2", &nc.claim, Err("nvme_cfs")).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "FOS_NVME:probe arch=x86_64 attempt=a-1 at=0000:00:04.0 id=1b36:0010 \
+                 ver=1.4 model=QEMU_NVMe_Ctrl ns=1 sectors=10240 lba_bytes=512 mbr=1 \
+                 sector0_fnv1a64={expected_digest:016x} ok\n\
+                 FOS_NVME:probe arch=x86_64 attempt=a-2 at=0000:00:04.0 id=1b36:0010 \
+                 reason=nvme_cfs fail\n"
+            )
+        );
+        assert!(
+            write_nvme_probe(&mut String::new(), "x86_64", "bad id", &nc.claim, Ok(probe)).is_err()
+        );
+        let mut widest = String::new();
+        let wide_probe = NvmeProbe {
+            ver_major: u16::MAX,
+            ver_minor: u8::MAX,
+            model: [b'X'; 24],
+            model_len: 24,
+            namespaces: u32::MAX,
+            sectors: u64::MAX,
+            lba_bytes: 4096,
+            mbr_sig: true,
+            sector0_digest: u64::MAX,
+        };
+        write_nvme_probe(
+            &mut widest,
+            "aarch64",
+            &"y".repeat(64),
+            &nc.claim,
+            Ok(wide_probe),
+        )
+        .unwrap();
+        assert!(widest.len() <= 384, "{}", widest.len());
+    }
+
+    // 2. Behind a PCIe Root Port (00:1c.0 -> 01:00.0) with 4096-byte LBA, pre-enabled
+    //    controller (UEFI handoff state), AND MQES=1 (queue depth 2 phase wraparound!).
+    {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(true, true);
+        let root_port = at(0, 0x1C, 0);
+        assert_eq!(nc.bridges, [Some(root_port), None, None, None]);
+        // Root port BME must be 0 after quiesce.
+        assert_eq!(
+            cell.borrow().funcs[&root_port].regs[1] & u32::from(COMMAND_BUS_MASTER),
+            0
+        );
+        let sec0_4k: Vec<u8> = (0..4096).map(|i| (i * 7 + 3) as u8).collect();
+        let expected_4k = fnv1a64(&sec0_4k);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![root_port],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            12,
+            sec0_4k,
+        );
+        // Simulate MQES=1 (depth 2 -> forces phase bit wraparound across 4 admin commands)
+        // and UEFI leaving CC.EN=1, CSTS.RDY=1 on entry.
+        sim.cap = (sim.cap & !0xFFFF) | 1;
+        sim.cc = 1;
+        sim.csts = 1;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(probe.lba_bytes, 4096);
+        assert!(!probe.mbr_sig);
+        assert_eq!(probe.sector0_digest, expected_4k);
+        assert_eq!(loan.close(), Ok(probe));
+        // Both endpoint AND upstream Root Port MUST have BUS_MASTER=0 after close!
+        assert_eq!(
+            cell.borrow().funcs[&nvme_fn].regs[1] & u32::from(COMMAND_BUS_MASTER),
+            0
+        );
+        assert_eq!(
+            cell.borrow().funcs[&root_port].regs[1] & u32::from(COMMAND_BUS_MASTER),
+            0
+        );
+        // Negative control: if bridge list were withheld while controller sits behind root port,
+        // DMA is blocked by bridge BME=0 and probe must fail closed with nvme_cmd_timeout.
+        let sim_blocked = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![root_port],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            vec![0; 512],
+        );
+        let mut loan_blocked =
+            LentNvme::with_bridges(nc.claim, [None; 4], PAGES, sim_blocked).unwrap();
+        assert_eq!(
+            probe_readonly_bounded(&mut loan_blocked, 16),
+            Err("nvme_cmd_timeout")
+        );
+        assert_eq!(loan_blocked.close(), Err("nvme_cmd_timeout"));
+    }
+
+    // 3. Structural & CAP rejection controls.
+    {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, false);
+        let mut wrong_class = nc.claim;
+        wrong_class.function.class = 0x01_08_01;
+        let sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            vec![0; 512],
+        );
+        let mut loan = LentNvme::with_bridges(wrong_class, [None; 4], PAGES, sim).unwrap();
+        assert_eq!(probe_readonly_bounded(&mut loan, 16), Err("nvme_class"));
+        assert_eq!(loan.close(), Err("nvme_class"));
+
+        let mut small_bar = nc.claim;
+        small_bar.bars[0].as_mut().unwrap().len = 0x1000;
+        let sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            vec![0; 512],
+        );
+        let mut loan = LentNvme::with_bridges(small_bar, [None; 4], PAGES, sim).unwrap();
+        assert_eq!(probe_readonly_bounded(&mut loan, 16), Err("nvme_bar0"));
+        assert_eq!(loan.close(), Err("nvme_bar0"));
+
+        for (bad_cap, expected_err) in [
+            (0u64, "nvme_cap_absent"),
+            (1u64 << 37, "nvme_mqes"),
+            (63u64 | (1u64 << 37) | (1u64 << 48), "nvme_mpsmin"),
+            (63u64, "nvme_css"),
+            (63u64 | (1u64 << 37) | (7u64 << 32), "nvme_dstrd"),
+        ] {
+            let mut sim = FakeNvme::new(
+                ecam,
+                nvme_fn,
+                vec![],
+                NVME_BAR0,
+                &cell,
+                PAGES,
+                9,
+                vec![0; 512],
+            );
+            sim.cap = bad_cap;
+            let mut loan = LentNvme::with_bridges(nc.claim, [None; 4], PAGES, sim).unwrap();
+            assert_eq!(probe_readonly_bounded(&mut loan, 16), Err(expected_err));
+            assert_eq!(loan.close(), Err(expected_err));
+        }
+    }
+
+    // 4. Runtime fault-injection matrix (every fault must fail closed & leave BME=0).
+    for (fault, pre_enable, expected_probe_err, expected_close_err) in [
+        (
+            NvmeFault::StuckInitialReset,
+            true,
+            "nvme_reset_timeout",
+            "nvme_reset_timeout",
+        ),
+        (NvmeFault::FatalOnEnable, false, "nvme_cfs", "nvme_cfs"),
+        (
+            NvmeFault::EnableTimeout,
+            false,
+            "nvme_enable_timeout",
+            "nvme_enable_timeout",
+        ),
+        (NvmeFault::BadCqeCid, false, "nvme_cqe_cid", "nvme_cqe_cid"),
+        (
+            NvmeFault::NonZeroCqeStatus,
+            false,
+            "nvme_cqe_status",
+            "nvme_cqe_status",
+        ),
+        (
+            NvmeFault::DropCompletion,
+            false,
+            "nvme_cmd_timeout",
+            "nvme_cmd_timeout",
+        ),
+        (
+            NvmeFault::ZeroNamespaces,
+            false,
+            "nvme_no_namespaces",
+            "nvme_no_namespaces",
+        ),
+        (NvmeFault::ZeroNsze, false, "nvme_ns_empty", "nvme_ns_empty"),
+        (
+            NvmeFault::UnsupportedLbads,
+            false,
+            "nvme_lba_size",
+            "nvme_lba_size",
+        ),
+        (
+            NvmeFault::NonZeroMetadata,
+            false,
+            "nvme_lba_meta",
+            "nvme_lba_meta",
+        ),
+        (NvmeFault::StuckTeardownReset, false, "", "pages_poisoned"),
+    ] {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(true, true);
+        let root_port = at(0, 0x1C, 0);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![root_port],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            vec![0x5A; 512],
+        );
+        sim.fault = fault;
+        if pre_enable {
+            sim.cc = 1;
+            sim.csts = 1;
+        }
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let res = probe_readonly_bounded(&mut loan, 16);
+        if expected_probe_err.is_empty() {
+            assert!(res.is_ok(), "{fault:?}: {res:?}");
+        } else {
+            assert_eq!(res, Err(expected_probe_err), "{fault:?}");
+        }
+        assert_eq!(loan.close(), Err(expected_close_err), "{fault:?}");
+        // Even on fatal errors and poisoned loans, BOTH endpoint and bridge BME MUST be 0!
+        assert_eq!(
+            cell.borrow().funcs[&nvme_fn].regs[1] & u32::from(COMMAND_BUS_MASTER),
+            0,
+            "endpoint BME stuck on {fault:?}"
+        );
+        assert_eq!(
+            cell.borrow().funcs[&root_port].regs[1] & u32::from(COMMAND_BUS_MASTER),
+            0,
+            "bridge BME stuck on {fault:?}"
+        );
     }
 }

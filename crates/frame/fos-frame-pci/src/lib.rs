@@ -39,6 +39,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod nvme;
+
 use core::fmt;
 
 pub const MAX_ECAM: usize = 8;
@@ -466,6 +468,18 @@ pub const VIRTIO_NET: [(u16, u16); 2] = [(0x1AF4, 0x1000), (0x1AF4, 0x1041)];
 /// virtio-console, transitional and modern.
 pub const VIRTIO_CONSOLE: [(u16, u16); 2] = [(0x1AF4, 0x1003), (0x1AF4, 0x1043)];
 
+/// PCI class code for an NVM Express (NVMe) I/O controller: Mass Storage (`0x01`),
+/// Non-Volatile Memory (`0x08`), NVM Express (`0x02`).
+pub const NVME_CLASS: u32 = 0x01_08_02;
+
+/// A claimed PCIe NVMe controller together with its verified upstream PCI-to-PCI
+/// bridge chain (leaf-to-root, empty when the controller sits on `ecam.start_bus`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmeClaim {
+    pub claim: Claim,
+    pub bridges: [Option<Function>; nvme::MAX_BRIDGES],
+}
+
 /// A function [`claim`] took: where it is, its sized BARs, the address the
 /// CPU reaches each memory BAR at if it does, and its command register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -783,10 +797,76 @@ impl ClaimError {
 pub fn claim(
     windows: &[Option<Ecam>],
     ids: &[(u16, u16)],
+    read: impl FnMut(u64) -> u32,
+    write: impl FnMut(u64, u32),
+    map: impl FnMut(&Bar) -> Option<u64>,
+) -> Result<Option<Claim>, ClaimError> {
+    claim_matching(
+        windows,
+        |p| ids.contains(&(p.vendor, p.device)),
+        read,
+        write,
+        map,
+    )
+    .map(|found| found.map(|(claim, _)| claim))
+}
+
+/// Claim the first PCIe NVMe controller (`class == NVME_CLASS`) in window and
+/// address order, along with its verified upstream PCI-to-PCI bridge chain
+/// (empty when the controller is on `ecam.start_bus`). Follows the exact BAR
+/// sizing, uncached mapping, memory-decode readback, and capability/MSI-X
+/// validation rules of [`claim`].
+pub fn claim_nvme(
+    windows: &[Option<Ecam>],
+    read: impl FnMut(u64) -> u32,
+    write: impl FnMut(u64, u32),
+    map: impl FnMut(&Bar) -> Option<u64>,
+) -> Result<Option<NvmeClaim>, ClaimError> {
+    claim_matching(windows, |p| p.class == NVME_CLASS, read, write, map)
+        .map(|found| found.map(|(claim, bridges)| NvmeClaim { claim, bridges }))
+}
+
+fn upstream_bridges(
+    cfg: &mut impl ConfigRead,
+    ecam: &Ecam,
+    present: &[Option<Present>],
+    at: Function,
+) -> Result<[Option<Function>; nvme::MAX_BRIDGES], PciError> {
+    let mut bridges = [None; nvme::MAX_BRIDGES];
+    let mut depth = 0usize;
+    let mut bus = at.bus;
+    while bus != ecam.start_bus {
+        let mut found = None;
+        for b in present
+            .iter()
+            .flatten()
+            .filter(|p| matches!(p.header & 0x7F, 1 | 2))
+        {
+            let [_, secondary, _, _] = cfg.read32(b.at, 0x18).to_le_bytes();
+            if secondary != bus {
+                continue;
+            }
+            if found.is_some() || b.at.bus >= bus {
+                return Err(PciError::Topology(b.at));
+            }
+            found = Some(b.at);
+        }
+        let bridge = found.ok_or(PciError::Topology(at))?;
+        let slot = bridges.get_mut(depth).ok_or(PciError::Topology(at))?;
+        *slot = Some(bridge);
+        depth += 1;
+        bus = bridge.bus;
+    }
+    Ok(bridges)
+}
+
+fn claim_matching(
+    windows: &[Option<Ecam>],
+    matches_fn: impl Fn(&Present) -> bool,
     mut read: impl FnMut(u64) -> u32,
     mut write: impl FnMut(u64, u32),
     mut map: impl FnMut(&Bar) -> Option<u64>,
-) -> Result<Option<Claim>, ClaimError> {
+) -> Result<Option<(Claim, [Option<Function>; nvme::MAX_BRIDGES])>, ClaimError> {
     for ecam in windows.iter().flatten() {
         let mut list = [None; MAX_FUNCTIONS];
         let mut cfg = Writable {
@@ -797,16 +877,16 @@ pub fn claim(
             write: &mut write,
         };
         let count = enumerate(&mut cfg, ecam, &mut list);
-        let Some(function) = list
-            .iter()
-            .flatten()
-            .find(|p| ids.contains(&(p.vendor, p.device)))
-            .copied()
-        else {
+        let Some(function) = list.iter().flatten().find(|p| matches_fn(p)).copied() else {
             if count > MAX_FUNCTIONS {
                 return Err(ClaimError::Full(*ecam));
             }
             continue;
+        };
+        let bridges = if function.class == NVME_CLASS {
+            upstream_bridges(&mut cfg, ecam, &list, function.at).map_err(ClaimError::Bars)?
+        } else {
+            [None; nvme::MAX_BRIDGES]
         };
         let bars = size_bars(&mut cfg, function.at).map_err(ClaimError::Bars)?;
         let mut mapped = [None; 6];
@@ -831,16 +911,19 @@ pub fn claim(
                 return Err(ClaimError::Capabilities(e));
             }
         };
-        return Ok(Some(Claim {
-            ecam: *ecam,
-            function,
-            bars,
-            mapped,
-            command,
-            config,
-            capabilities,
-            msix,
-        }));
+        return Ok(Some((
+            Claim {
+                ecam: *ecam,
+                function,
+                bars,
+                mapped,
+                command,
+                config,
+                capabilities,
+                msix,
+            },
+            bridges,
+        )));
     }
     Ok(None)
 }
@@ -1338,6 +1421,8 @@ pub type Lent<P> = Loan<P, DiskRecords, DISK_PAGES>;
 pub type LentNic<P> = Loan<P, NicRecords, NIC_PAGES>;
 /// The console's loan.
 pub type LentConsole<P> = Loan<P, ConsoleRecords, CONSOLE_PAGES>;
+/// The PCIe NVMe controller's read-only bring-up loan.
+pub type LentNvme<P> = Loan<P, nvme::NvmeRecords, { nvme::NVME_PAGES }>;
 
 /// What the boot path recorded of the disk.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1448,6 +1533,91 @@ impl<P: Port> LentConsole<P> {
     pub fn close(&mut self) -> Result<Printed, &'static str> {
         self.stop()?;
         self.records.printed.unwrap_or(Err("not_printed"))
+    }
+}
+
+impl<P: Port> LentNvme<P> {
+    /// Construct an NVMe loan carrying the controller's verified upstream
+    /// PCI-to-PCI bridge chain (leaf-to-root) so `enable_bridges` / `close`
+    /// mediate bridge bus mastering cleanly.
+    pub fn with_bridges(
+        claim: Claim,
+        bridges: [Option<Function>; nvme::MAX_BRIDGES],
+        pages: [u64; nvme::NVME_PAGES],
+        port: P,
+    ) -> Option<Self> {
+        let mut loan = Self::new(claim, pages, port)?;
+        loan.records.bridges = bridges;
+        Some(loan)
+    }
+
+    /// The five distinct, zeroed, page-aligned DMA pages lent to the NVMe probe.
+    pub fn pages(&self) -> [u64; nvme::NVME_PAGES] {
+        self.pages
+    }
+
+    pub(crate) fn record_probe(&mut self, probe: Result<nvme::NvmeProbe, &'static str>) {
+        self.records.probe = Some(probe);
+    }
+
+    /// Enable bus mastering on verified upstream bridges (root-down) before
+    /// enabling endpoint DMA; rolls back on partial failure.
+    pub(crate) fn enable_bridges(&mut self) -> Result<(), PciError> {
+        if self.poisoned {
+            return Err(PciError::CommandBits(COMMAND_BUS_MASTER));
+        }
+        let ecam = self.claim.ecam;
+        let bridges = self.records.bridges;
+        let mut enabled = [None; nvme::MAX_BRIDGES];
+        let mut n = 0usize;
+        for bridge in bridges.into_iter().rev().flatten() {
+            let mut cfg = Config {
+                ecam,
+                port: &mut self.port,
+            };
+            if let Err(err) = set_command(&mut cfg, bridge, COMMAND_BUS_MASTER, true) {
+                for prior in enabled[..n].iter().rev().flatten() {
+                    let mut rollback_cfg = Config {
+                        ecam,
+                        port: &mut self.port,
+                    };
+                    let _ = set_command(&mut rollback_cfg, *prior, COMMAND_BUS_MASTER, false);
+                }
+                return Err(err);
+            }
+            enabled[n] = Some(bridge);
+            n += 1;
+        }
+        Ok(())
+    }
+
+    /// Clear bus mastering on every verified upstream bridge (leaf-up), trying
+    /// all of them and returning the first error if any stayed stuck.
+    pub(crate) fn disable_bridges(&mut self) -> Result<(), PciError> {
+        let ecam = self.claim.ecam;
+        let bridges = self.records.bridges;
+        let mut first = None;
+        for bridge in bridges.into_iter().flatten() {
+            let mut cfg = Config {
+                ecam,
+                port: &mut self.port,
+            };
+            if let Err(err) = set_command(&mut cfg, bridge, COMMAND_BUS_MASTER, false) {
+                first.get_or_insert(err);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// End the NVMe loan: clear endpoint bus mastering (and any routed MSI-X),
+    /// always clear upstream bridge bus mastering, confirm readback on all of
+    /// them, and return the recorded probe outcome.
+    pub fn close(&mut self) -> Result<nvme::NvmeProbe, &'static str> {
+        let stop_res = self.stop();
+        let bridge_res = self.disable_bridges();
+        stop_res?;
+        bridge_res.map_err(|_| "bridge_bus_master_on")?;
+        self.records.probe.unwrap_or(Err("not_probed"))
     }
 }
 

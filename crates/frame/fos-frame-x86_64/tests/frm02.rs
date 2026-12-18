@@ -1971,6 +1971,35 @@ fn fos_op9q_ecam_scan_and_quiesce_touch_only_checked_uncached_windows() {
         assert!(!broken.maps_mmio(root, 0xC0_0000_0000, 0x4000));
     }
 
+    // Low-32-bit PCIe Root Port BAR0 in [2 GiB, 3 GiB): map_mmio_low converts one
+    // unsplit cached 2 MiB block to uncached MMIO_LEAF, never touching split tables.
+    {
+        let mut low_mmio = copy_tables(&tables);
+        assert!(!low_mmio.maps_mmio(root, 0x8100_0000, 0x4000));
+        low_mmio.map_mmio_low(root, 0x8100_0000, 0x4000).unwrap();
+        assert!(low_mmio.maps_mmio(root, 0x8100_0000, 0x4000));
+        // Idempotent on an already-converted low MMIO block; neighbouring block stays cached.
+        low_mmio.map_mmio_low(root, 0x8100_0000, 0x4000).unwrap();
+        assert!(!low_mmio.maps_mmio(root, 0x8120_0000, 0x4000));
+        // Refuses >= 3 GiB, zero length, cross-block spans, and split kernel/device blocks.
+        assert_eq!(
+            low_mmio.map_mmio_low(root, 0xC000_0000, 0x4000),
+            Err(PagingError::OutOfEarlyIdentityRange)
+        );
+        assert_eq!(
+            low_mmio.map_mmio_low(root, 0x8100_0000, 0),
+            Err(PagingError::OutOfEarlyIdentityRange)
+        );
+        assert_eq!(
+            low_mmio.map_mmio_low(root, 0x811F_F000, 0x2000),
+            Err(PagingError::OutOfEarlyIdentityRange)
+        );
+        assert_eq!(
+            low_mmio.map_mmio_low(root, 0x0620_0000, 0x4000),
+            Err(PagingError::MmioWindowInUse)
+        );
+    }
+
     // One line per function, then the count or the reason; never another id.
     let blk = fos_frame_pci::Present {
         at: at(2, 0),
@@ -6088,12 +6117,7 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             instruction: base + 0x1020,
             nr: 1,
             args: [
-                lregs[RDI],
-                lregs[RSI],
-                lregs[RDX],
-                lregs[R10],
-                lregs[R8],
-                lregs[R9],
+                lregs[RDI], lregs[RSI], lregs[RDX], lregs[R10], lregs[R8], lregs[R9],
             ],
             exit_status: None,
             is_yield: false,
@@ -6111,7 +6135,10 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
         regs: lregs,
         ..yielded
     };
-    assert_eq!(user::loaded_stop(&linux_img, &bad_site, root), refused(bad_site));
+    assert_eq!(
+        user::loaded_stop(&linux_img, &bad_site, root),
+        refused(bad_site)
+    );
     let mut lexit_regs = lregs;
     lexit_regs[RAX] = 231;
     lexit_regs[RDI] = 7;

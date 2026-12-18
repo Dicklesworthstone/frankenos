@@ -280,10 +280,51 @@ impl EarlyPageTables {
         Ok(())
     }
 
-    /// The 2 MiB directory entry for `addr` in the identity map's last
-    /// gigabyte or the high window, following only links into this bundle.
-    /// No other directory is reached, and [`Self::maps_mmio`] requires each
-    /// entry to name its own address, so no separate range check is needed.
+    /// Convert a single unsplit cached 2 MiB identity block in `[0, 3 GiB)` to
+    /// an uncached writable never-executable `MMIO_LEAF` for a 32-bit PCIe BAR
+    /// below 3 GiB (such as an NVMe controller behind a PCIe Root Port whose
+    /// non-prefetchable bridge window sits in `[2 GiB, 3 GiB)`).
+    ///
+    /// Refused unless every byte lies in one 2 MiB block whose directory entry
+    /// is still the unsplit cached RW+NX leaf written by [`Self::build_identity_4g`]
+    /// (never touching split 4 KiB kernel/user/guard/device tables). The caller
+    /// must prove that the entire 2 MiB block holds no conventional RAM,
+    /// framebuffer, or loader image/stack, and must flush the TLB (CR3 reload)
+    /// before accessing the BAR.
+    pub fn map_mmio_low(&mut self, root: u64, pa: u64, len: u64) -> Result<(), PagingError> {
+        let end = pa
+            .checked_add(len)
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        if root & !ADDR_MASK_4K != 0 {
+            return Err(PagingError::MisalignedAddress);
+        }
+        if len == 0 || end > (3 << 30) {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        let block = pa & ADDR_MASK_2M;
+        if ((end - 1) & ADDR_MASK_2M) != block {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        let (gb, pd) = self
+            .identity_entry(root, block)
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        let entry = self.pds[gb].entries[pd];
+        if entry & !(PTE_ACCESSED | PTE_DIRTY) == block | MMIO_LEAF {
+            return Ok(());
+        }
+        let cached = block | PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE | PTE_HUGE;
+        if entry & !(PTE_ACCESSED | PTE_DIRTY) != cached {
+            return Err(PagingError::MmioWindowInUse);
+        }
+        self.pds[gb].entries[pd] = block | MMIO_LEAF;
+        Ok(())
+    }
+
+    /// The 2 MiB directory entry for `addr` in the identity map (including any
+    /// low 2 MiB block converted by [`Self::map_mmio_low`]) or the high window,
+    /// following only links into this bundle. No other directory is reached, and
+    /// [`Self::maps_mmio`] requires each entry to name its own address with
+    /// uncached `MMIO_LEAF` flags, so cached RAM blocks never pass.
     fn mmio_entry(&self, root: u64, addr: u64) -> Option<u64> {
         let at = |field: usize| root + field as u64;
         let (i4, i3) = ((addr >> 39) as usize, ((addr >> 30) & 511) as usize);
@@ -297,9 +338,9 @@ impl EarlyPageTables {
             )
             .then_some(&self.hi_pdpt)?
         };
-        let last = core::mem::offset_of!(Self, pds) + 3 * core::mem::size_of::<PageTable>();
-        let pd = if i4 == 0 && i3 == 3 && links(pdpt.entries[3], at(last)) {
-            &self.pds[3]
+        let pd_off = core::mem::offset_of!(Self, pds) + i3 * core::mem::size_of::<PageTable>();
+        let pd = if i4 == 0 && i3 < 4 && links(pdpt.entries[i3], at(pd_off)) {
+            &self.pds[i3]
         } else if links(pdpt.entries[i3], at(core::mem::offset_of!(Self, hi_pd))) {
             &self.hi_pd
         } else {

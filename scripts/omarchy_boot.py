@@ -58,6 +58,53 @@ def _parse_kv_fields(line: str) -> dict[str, str]:
     return fields
 
 
+def fnv1a64(data: bytes) -> int:
+    """64-bit FNV-1a digest matching `fos_frame_pci::fnv1a64`."""
+    h = 0xCBF29CE484222325
+    for b in data:
+        h = ((h ^ b) * 0x0100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def verify_nvme_probe_line(
+    line: str,
+    attempt: str,
+    expected_digest: int,
+    *,
+    expect_nonzero_bus: bool = False,
+) -> tuple[bool, dict[str, object]]:
+    """Validate a `FOS_NVME:probe` serial marker line against expected host disk state."""
+    stripped = line.strip()
+    if not stripped.startswith("FOS_NVME:probe ") or not stripped.endswith(" ok"):
+        return False, {"reason": "missing_ok_marker", "line": stripped}
+    kv = _parse_kv_fields(stripped)
+    expected_hex = f"{expected_digest:016x}"
+    at = kv.get("at", "")
+    bus_ok = True
+    if expect_nonzero_bus:
+        parts = at.split(":")
+        bus_ok = len(parts) >= 3 and parts[1] != "00"
+    ns = int(kv["ns"]) if kv.get("ns", "").isdigit() else 0
+    sectors = int(kv["sectors"]) if kv.get("sectors", "").isdigit() else 0
+    lba_bytes = int(kv["lba_bytes"]) if kv.get("lba_bytes", "").isdigit() else 0
+    ok = (
+        kv.get("arch") == "x86_64"
+        and kv.get("attempt") == attempt
+        and bool(kv.get("model"))
+        and ns >= 1
+        and sectors > 0
+        and lba_bytes == 512
+        and kv.get("mbr") == "1"
+        and kv.get("sector0_fnv1a64") == expected_hex
+        and bus_ok
+    )
+    return ok, {
+        "fields": kv,
+        "expected_sector0_fnv1a64": expected_hex,
+        "bus_ok": bus_ok,
+    }
+
+
 def parse_oq60_lines(lines: list[str]) -> dict[str, object]:
     """Parse `FOS_OQ60:*`, `FOS_ACPI:*`, and `FOS_TOPO:*` lines into Phase 2 readiness telemetry."""
     probe: dict[str, str] = {}
@@ -500,6 +547,10 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
 
         smp = max(1, int(getattr(args, "smp", 1)))
         bus = getattr(args, "bus", "virtio")
+        with_nvme = bool(getattr(args, "nvme", False))
+        nvme_bridge = bool(getattr(args, "nvme_bridge", False))
+        if nvme_bridge:
+            with_nvme = True
         mem_mb = "1024M" if smp > 1 else "512M"
         disk_args = (
             [
@@ -513,6 +564,36 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             if bus == "xhci"
             else ["-drive", f"if=virtio,format=raw,file={img}"]
         )
+        nvme_img: Path | None = None
+        nvme_sha_before = ""
+        nvme_expected_fnv = 0
+        nvme_args: list[str] = []
+        if with_nvme:
+            nvme_img = tdir / "nvme.img"
+            shutil.copyfile(img, nvme_img)
+            nvme_bytes = nvme_img.read_bytes()
+            nvme_sha_before = hashlib.sha256(nvme_bytes).hexdigest()
+            nvme_expected_fnv = fnv1a64(nvme_bytes[:512])
+            nvme_args = [
+                "-drive",
+                f"if=none,id=nv1,format=raw,file={nvme_img}",
+            ]
+            if nvme_bridge:
+                nvme_args.extend(
+                    [
+                        "-device",
+                        "pcie-root-port,id=rp1,chassis=1,slot=1",
+                        "-device",
+                        "nvme,bus=rp1,serial=fos-nvme-1,drive=nv1",
+                    ]
+                )
+            else:
+                nvme_args.extend(
+                    [
+                        "-device",
+                        "nvme,serial=fos-nvme-1,drive=nv1",
+                    ]
+                )
         qemu_cmd = [
             qemu_bin,
             "-machine",
@@ -532,6 +613,7 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             f"if=pflash,format=raw,readonly=on,file={fw_path}",
             *vars_args,
             *disk_args,
+            *nvme_args,
             "-serial",
             f"file:{serial_log}",
             "-monitor",
@@ -645,10 +727,37 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         if smp > 1:
             expected_smp = f"listed={smp} started={smp - 1} online={smp} ok"
             smp_ok = any(expected_smp in ln for ln in smp_lines)
+        nvme_lines = [
+            ln for ln in serial_text.splitlines() if ln.lstrip(" \t").startswith("FOS_NVME:")
+        ]
+        nvme_report: dict[str, object] = {"enabled": with_nvme, "bridge": nvme_bridge, "lines": nvme_lines}
+        if with_nvme:
+            nvme_sha_after = hashlib.sha256(nvme_img.read_bytes()).hexdigest() if nvme_img else ""
+            readonly_unchanged = bool(nvme_sha_before) and nvme_sha_after == nvme_sha_before
+            line_ok = False
+            detail: dict[str, object] = {}
+            if len(nvme_lines) == 1:
+                line_ok, detail = verify_nvme_probe_line(
+                    nvme_lines[0],
+                    attempt,
+                    nvme_expected_fnv,
+                    expect_nonzero_bus=nvme_bridge,
+                )
+            nvme_ok = line_ok and readonly_unchanged
+            nvme_report.update(
+                {
+                    "ok": nvme_ok,
+                    "readonly_sha256_unchanged": readonly_unchanged,
+                    "detail": detail,
+                }
+            )
+        else:
+            nvme_ok = len(nvme_lines) == 0
+            nvme_report["ok"] = nvme_ok
         ppm_report: dict[str, object] = {"captured": False}
         if ppm_path.is_file():
             ppm_report = {"captured": True, **analyze_gop_ppm(ppm_path.read_bytes())}
-        ok = stages_ok and smp_ok and bool(ppm_report.get("rendered_ok"))
+        ok = stages_ok and smp_ok and nvme_ok and bool(ppm_report.get("rendered_ok"))
         print(
             json.dumps(
                 {
@@ -659,6 +768,7 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
                     "bus": bus,
                     "stages_ok": stages_ok,
                     "smp_ok": smp_ok,
+                    "nvme": nvme_report,
                     "smp_lines": smp_lines,
                     "marker_lines": marker_lines,
                     "ppm": ppm_report,
@@ -817,7 +927,27 @@ def cmd_unit() -> int:
     fail_ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + bytes(fail_pixels)
     assert not analyze_gop_ppm(fail_ppm)["rendered_ok"]
 
-    print(json.dumps({"status": "passed", "mode": "unit", "checks": 8}, indent=2))
+    # 4. NVMe marker verification (positive + digest mismatch + bridge bus check).
+    sample_sector = bytes([0x42]) * 510 + b"\x55\xaa"
+    sample_digest = fnv1a64(sample_sector)
+    good_nvme = (
+        f"FOS_NVME:probe arch=x86_64 attempt=nv1 at=0000:01:00.0 id=1b36:0010 "
+        f"ver=1.4 model=QEMU_NVMe_Ctrl ns=1 sectors=10240 lba_bytes=512 mbr=1 "
+        f"sector0_fnv1a64={sample_digest:016x} ok"
+    )
+    ok_nvme, det_nvme = verify_nvme_probe_line(
+        good_nvme, "nv1", sample_digest, expect_nonzero_bus=True
+    )
+    assert ok_nvme, det_nvme
+    bad_nvme, _ = verify_nvme_probe_line(good_nvme, "nv1", sample_digest ^ 1)
+    assert not bad_nvme
+    bus0_nvme = good_nvme.replace("at=0000:01:00.0", "at=0000:00:04.0")
+    bus0_fail, _ = verify_nvme_probe_line(
+        bus0_nvme, "nv1", sample_digest, expect_nonzero_bus=True
+    )
+    assert not bus0_fail
+
+    print(json.dumps({"status": "passed", "mode": "unit", "checks": 11}, indent=2))
     return 0
 
 
@@ -851,6 +981,8 @@ def main() -> int:
     p_qemu.add_argument("--attempt", default=None)
     p_qemu.add_argument("--smp", type=int, default=1, help="Logical CPUs for QEMU guest (e.g., 4 for Surface Book parity)")
     p_qemu.add_argument("--bus", choices=("virtio", "xhci"), default="virtio", help="Disk bus (virtio or xhci USB)")
+    p_qemu.add_argument("--nvme", action="store_true", help="Attach a live PCIe NVMe controller and verify strictly read-only FOS_NVME:probe")
+    p_qemu.add_argument("--nvme-bridge", action="store_true", help="Place the PCIe NVMe controller behind a pcie-root-port on Bus 1 (Surface Book topology)")
     p_qemu.add_argument("--out-ppm", type=Path, default=None)
     p_qemu.add_argument("--timeout", type=float, default=45.0)
 

@@ -133,6 +133,58 @@ pub fn claim(
     fos_frame_pci::claim(windows, ids, read, write, map).map_err(ScanError::Claim)
 }
 
+/// Claim the first PCIe NVMe controller (`class == NVME_CLASS`) together with
+/// its verified upstream PCI-to-PCI bridge chain, under the exact checks of
+/// [`claim`], plus optional conversion of a single caller-verified non-RAM
+/// 2 MiB block in `[2 GiB, 3 GiB)` for a non-prefetchable BAR behind a PCIe
+/// Root Port. Returns `(result, needs_tlb_flush)`.
+#[allow(clippy::too_many_arguments)]
+pub fn claim_nvme(
+    quiet: Result<usize, ScanError>,
+    windows: &[Option<Ecam>],
+    tables: &mut EarlyPageTables,
+    root: u64,
+    pat: u64,
+    phys_bits: u32,
+    allow_low_mmio: impl Fn(u64, u64) -> bool,
+    read: impl FnMut(u64) -> u32,
+    write: impl FnMut(u64, u32),
+) -> (Result<Option<fos_frame_pci::NvmeClaim>, ScanError>, bool) {
+    if quiet.is_err() {
+        return (Err(ScanError::NotQuiesced), false);
+    }
+    if let Err(err) = mapped(windows, tables, root, pat) {
+        return (Err(err), false);
+    }
+    let reachable = |base: u64, len: u64| {
+        let limit = 1u64.checked_shl(phys_bits).unwrap_or(u64::MAX);
+        base.checked_add(len).is_some_and(|end| end <= limit)
+    };
+    let mut flushed_low = false;
+    let map = |bar: &fos_frame_pci::Bar| {
+        let (base, len) = (bar.base, bar.len);
+        if tables.maps_mmio(root, base, len) {
+            return Some(base);
+        }
+        if reachable(base, len)
+            && tables.map_mmio_high(root, base, len).is_ok()
+            && tables.maps_mmio(root, base, len)
+        {
+            return Some(base);
+        }
+        if allow_low_mmio(base, len)
+            && tables.map_mmio_low(root, base, len).is_ok()
+            && tables.maps_mmio(root, base, len)
+        {
+            flushed_low = true;
+            return Some(base);
+        }
+        None
+    };
+    let res = fos_frame_pci::claim_nvme(windows, read, write, map).map_err(ScanError::Claim);
+    (res, flushed_low)
+}
+
 /// `FOS_PCI:function arch=x86_64 attempt=<id> at=<seg:bus:dev.fn>
 /// id=<vendor:device> class=<class> ok`, one per present function.
 pub fn function_line(attempt: &str, ecam: &Ecam, p: &Present) -> Result<MarkerBuf, fmt::Error> {
@@ -302,5 +354,31 @@ pub fn printed_line(
 ) -> Result<MarkerBuf, fmt::Error> {
     let mut out = MarkerBuf::new();
     fos_frame_pci::write_printed(&mut out, "x86_64", attempt, printed)?;
+    Ok(out)
+}
+
+/// The dedicated `FOS_NVME:probe` line emitted only when a PCIe NVMe controller
+/// (`class == 0x010802`) is present.
+pub fn nvme_line(
+    attempt: &str,
+    claim: &Claim,
+    result: Result<fos_frame_pci::nvme::NvmeProbe, &str>,
+) -> Result<MarkerBuf, fmt::Error> {
+    let mut out = MarkerBuf::new();
+    fos_frame_pci::nvme::write_nvme_probe(&mut out, "x86_64", attempt, claim, result)?;
+    Ok(out)
+}
+
+/// Failure line emitted when a matched PCIe NVMe controller could not be claimed.
+pub fn nvme_claim_fail_line(attempt: &str, reason: &str) -> Result<MarkerBuf, fmt::Error> {
+    use core::fmt::Write;
+    if !crate::markers::is_valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
+    let mut out = MarkerBuf::new();
+    writeln!(
+        out,
+        "FOS_NVME:probe arch=x86_64 attempt={attempt} reason={reason} fail"
+    )?;
     Ok(out)
 }

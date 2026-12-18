@@ -2449,7 +2449,7 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed, Claimed) {
     // writes fill only entries that are not present, in this bundle, for
     // addresses below the physical width, so no cached translation changes
     // and the image and stacks stay as mapped. Nothing reaches a BAR here.
-    let (result, quiet, claimed, nic, console) = unsafe {
+    let (result, quiet, claimed, nic, console, nvme) = unsafe {
         asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
         let root = active & ADDR_MASK_4K;
         let read = |addr: u64| core::ptr::read_volatile(addr as *const u32);
@@ -2458,18 +2458,20 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed, Claimed) {
         let result = crate::ecam::scan(&cfg.ecam, tables, root, pat, read, found);
         let quiet = crate::ecam::quiesce(&cfg.ecam, tables, root, pat, read, write);
         let tables = &mut *EARLY_TABLES.get();
-        let (ecam, blk, net, con) = (
-            &cfg.ecam,
-            &fos_frame_pci::VIRTIO_BLK,
-            &fos_frame_pci::VIRTIO_NET,
-            &fos_frame_pci::VIRTIO_CONSOLE,
-        );
+        let (ecam, blk) = (&cfg.ecam, &fos_frame_pci::VIRTIO_BLK);
+        let (net, con) = (&fos_frame_pci::VIRTIO_NET, &fos_frame_pci::VIRTIO_CONSOLE);
         let claimed =
             crate::ecam::claim(quiet, ecam, tables, root, pat, phys_bits, blk, read, write);
         let nic = crate::ecam::claim(quiet, ecam, tables, root, pat, phys_bits, net, read, write);
         let console =
             crate::ecam::claim(quiet, ecam, tables, root, pat, phys_bits, con, read, write);
-        (result, quiet, claimed, nic, console)
+        let low = |b, l| nvme_low_mmio_allowed(cfg, root, b, l);
+        let (nvme, flush) =
+            crate::ecam::claim_nvme(quiet, ecam, tables, root, pat, phys_bits, low, read, write);
+        if flush {
+            asm!("mov cr3, {}", in(reg) active, options(nostack, preserves_flags));
+        }
+        (result, quiet, claimed, nic, console, nvme)
     };
     // The new entries are in memory before anything reaches a BAR.
     core::sync::atomic::fence(Ordering::SeqCst);
@@ -2486,10 +2488,8 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed, Claimed) {
     ) {
         com1_write_str(line.as_str());
     }
-    if let Ok(line) = crate::ecam::caps_line(
-        cfg.attempt,
-        claimed.as_ref().map(Option::as_ref).map_err(|e| *e),
-    ) {
+    let cl = claimed.as_ref().map(Option::as_ref).map_err(|e| *e);
+    if let Ok(line) = crate::ecam::caps_line(cfg.attempt, cl) {
         com1_write_str(line.as_str());
     }
     if let Ok(line) = crate::ecam::nic_line(
@@ -2516,12 +2516,12 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed, Claimed) {
     ) {
         com1_write_str(line.as_str());
     }
+    probe_nvme_if_present(cfg.attempt, nvme);
     (claimed, nic, console)
 }
 
-/// The `ready` record, in its own larger buffer (fos-a5cnf), as are its
-/// details (about 337 bytes with the lab TCP and HTTP results). Kept last in
-/// the file so the unsafe ledger's line numbers stay put.
+/// The `ready` record in its larger buffer (fos-a5cnf), kept here so the
+/// unsafe ledger's line numbers stay put.
 fn emit_ready(attempt: &str, details: &str, ok: bool) {
     if let Ok(line) = ready_line(attempt, details, ok) {
         com1_write_str(line.as_str());
@@ -2866,4 +2866,98 @@ fn com1_write_byte_checked(byte: u8) {
         }
     }
     COM1_TIMED_OUT.store(true, Ordering::Relaxed);
+}
+
+/// Five dedicated 4 KiB DMA pages for the strictly read-only PCIe NVMe bring-up probe
+/// (ASQ, ACQ, IOSQ1, IOCQ1, and 4 KiB PRP1 buffer).
+static NVME_PAGES: BootCell<[AlignedPage; fos_frame_pci::nvme::NVME_PAGES]> =
+    BootCell::new([const { AlignedPage([0; 4096]) }; fos_frame_pci::nvme::NVME_PAGES]);
+
+/// Safety predicate for converting a single 2 MiB block in `[2 GiB, 3 GiB)` to
+/// uncached `MMIO_LEAF` for an NVMe BAR behind a PCIe Root Port. Proves the
+/// entire 2 MiB block holds zero conventional RAM, zero GOP framebuffer, and
+/// zero boot/EFI static, page-table, DMA-page, or stack addresses.
+fn nvme_low_mmio_allowed(cfg: &HandoffConfig<'_>, root: u64, base: u64, len: u64) -> bool {
+    let Some(end) = base.checked_add(len) else {
+        return false;
+    };
+    if len == 0 || base < (2 << 30) || end > (3 << 30) {
+        return false;
+    }
+    let block = base & crate::paging::ADDR_MASK_2M;
+    if ((end - 1) & crate::paging::ADDR_MASK_2M) != block {
+        return false;
+    }
+    let block_end = block + crate::paging::PAGE_SIZE_2M;
+    if !cfg
+        .frames
+        .excludes_boot_span(block, crate::paging::PAGE_SIZE_2M)
+    {
+        return false;
+    }
+    if let Some(raw) = cfg.framebuffer
+        && let Ok(fb) = raw.validate()
+        && let Some(fb_end) = fb.base.checked_add(fb.page_aligned_size())
+        && block < fb_end
+        && fb.base < block_end
+    {
+        return false;
+    }
+    let stack_probe = core::ptr::addr_of!(block).expose_provenance() as u64;
+    let protected_addrs = [
+        cfg.text_start,
+        cfg.text_end.saturating_sub(1),
+        root,
+        STACKS.get().expose_provenance() as u64,
+        DISK_PAGES.get().expose_provenance() as u64,
+        NIC_PAGES.get().expose_provenance() as u64,
+        CONSOLE_PAGES.get().expose_provenance() as u64,
+        NVME_PAGES.get().expose_provenance() as u64,
+        stack_probe,
+    ];
+    !protected_addrs
+        .iter()
+        .any(|&addr| addr >= block && addr < block_end)
+}
+
+/// When a PCIe NVMe controller (`class == 0x010802`) is present, execute the pure-safe
+/// read-only Identify + LBA 0 probe, confirm controller shutdown/disable and `BUS_MASTER = 0`
+/// on the endpoint and any verified upstream PCIe bridges, and emit `FOS_NVME:probe`.
+/// Emits nothing when no NVMe controller exists on the system.
+#[inline(never)]
+fn probe_nvme_if_present(
+    attempt: &str,
+    nvme: Result<Option<fos_frame_pci::NvmeClaim>, crate::ecam::ScanError>,
+) {
+    match nvme {
+        Ok(Some(nc)) => {
+            let pages = core::array::from_fn(|i| {
+                NVME_PAGES
+                    .get()
+                    .cast::<AlignedPage>()
+                    .wrapping_add(i)
+                    .expose_provenance() as u64
+            });
+            let outcome = match fos_frame_pci::LentNvme::with_bridges(
+                nc.claim, nc.bridges, pages, LoanPort,
+            ) {
+                Some(mut loan) => {
+                    let _ = fos_frame_pci::nvme::probe_readonly(&mut loan);
+                    loan.close()
+                }
+                None => Err("pages_refused"),
+            };
+            if let Ok(line) = crate::ecam::nvme_line(attempt, &nc.claim, outcome) {
+                com1_write_str(line.as_str());
+            }
+        }
+        Err(crate::ecam::ScanError::Claim(err))
+            if !matches!(err, fos_frame_pci::ClaimError::Full(_)) =>
+        {
+            if let Ok(line) = crate::ecam::nvme_claim_fail_line(attempt, err.reason()) {
+                com1_write_str(line.as_str());
+            }
+        }
+        Ok(None) | Err(_) => {}
+    }
 }
