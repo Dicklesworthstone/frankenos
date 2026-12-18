@@ -1266,12 +1266,12 @@ impl Ext4Volume {
         let (src_parent, src_name) = self.resolve_parent(src)?;
         let (dst_parent, dst_name) = self.resolve_parent(dst)?;
         validate_name(dst_name)?;
-        if src_parent == dst_parent && src_name == dst_name {
-            return Ok(());
-        }
         let Some(src_entry) = self.lookup_in_dir(src_parent, src_name)? else {
             return Err(FfsdError::Io(format!("source not found: {src}")));
         };
+        if src_parent == dst_parent && src_name == dst_name {
+            return Ok(());
+        }
         // Prevent moving a directory inside its own subtree!
         if src_entry.kind == EntryKind::Directory {
             let mut walk = dst_parent;

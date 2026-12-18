@@ -402,6 +402,7 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
     let mut recursive = false;
     let mut capacity: Option<u64> = None;
     let mut max_events: Option<u64> = None;
+    let mut reason: Option<String> = None;
     let mut data_arg: Option<Vec<u8>> = None;
     let mut read_stdin = false;
     let mut positional: Vec<String> = Vec::new();
@@ -449,6 +450,14 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
                 };
                 max_events = Some(m);
             }
+            "--reason" => {
+                i += 1;
+                let Some(r) = rest.get(i) else {
+                    eprintln!("missing --reason value");
+                    return ExitCode::from(2);
+                };
+                reason = Some(r.clone());
+            }
             "--data" => {
                 i += 1;
                 data_arg = rest.get(i).map(|s| s.as_bytes().to_vec());
@@ -460,7 +469,7 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
     }
     let Some(sock_path) = sock else {
         eprintln!(
-            "usage: ffsd client --sock <path> [--client <id>] [--mount-gen <N>] [--op-id <key>] [--json] <ping|mkdir|write|append|cat|ls|stat|rm|rmdir|mv|fsync|check|watch-register|watch-poll|watch-close|activations|cancel-client|shutdown> ..."
+            "usage: ffsd client --sock <path> [--client <id>] [--mount-gen <N>] [--op-id <key>] [--json] <ping|mkdir|write|append|cat|ls|stat|rm|rmdir|mv|fsync|check|watch-register|watch-poll|watch-close|lease-acquire|lease-release|lease-list|activations|cancel-client|shutdown> ..."
         );
         return ExitCode::from(2);
     };
@@ -469,6 +478,7 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let mut watch_id: Option<u64> = None;
+    let mut lease_id: Option<u64> = None;
     let (op, path, dst, data_hex, target_client) = match op_raw.as_str() {
         "ping" | "fsync" | "check" | "activations" | "shutdown" => {
             (op_raw.clone(), None, None, None, None)
@@ -524,22 +534,28 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
             )
         }
         "watch-register" => {
-            let Some(p) = op_args.first() else {
+            if op_args.len() != 1 {
                 eprintln!(
                     "usage: ffsd client --sock <path> watch-register <path> [--recursive] [--capacity <N>]"
                 );
                 return ExitCode::from(2);
-            };
+            }
             (
                 "watch_register".to_owned(),
-                Some(p.clone()),
+                Some(op_args[0].clone()),
                 None,
                 None,
                 None,
             )
         }
         "watch-poll" => {
-            let Some(wid) = op_args.first().and_then(|s| s.parse::<u64>().ok()) else {
+            if op_args.len() != 1 {
+                eprintln!(
+                    "usage: ffsd client --sock <path> watch-poll <watch_id> [--max-events <N>]"
+                );
+                return ExitCode::from(2);
+            }
+            let Some(wid) = op_args[0].parse::<u64>().ok() else {
                 eprintln!(
                     "usage: ffsd client --sock <path> watch-poll <watch_id> [--max-events <N>]"
                 );
@@ -549,12 +565,56 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
             ("watch_poll".to_owned(), None, None, None, None)
         }
         "watch-close" => {
-            let Some(wid) = op_args.first().and_then(|s| s.parse::<u64>().ok()) else {
+            if op_args.len() != 1 {
+                eprintln!("usage: ffsd client --sock <path> watch-close <watch_id>");
+                return ExitCode::from(2);
+            }
+            let Some(wid) = op_args[0].parse::<u64>().ok() else {
                 eprintln!("usage: ffsd client --sock <path> watch-close <watch_id>");
                 return ExitCode::from(2);
             };
             watch_id = Some(wid);
             ("watch_close".to_owned(), None, None, None, None)
+        }
+        "lease-acquire" => {
+            if op_args.len() != 1 {
+                eprintln!(
+                    "usage: ffsd client --sock <path> lease-acquire <path> [--reason <text>] [--op-id <key>]"
+                );
+                return ExitCode::from(2);
+            }
+            (
+                "lease_acquire".to_owned(),
+                Some(op_args[0].clone()),
+                None,
+                None,
+                None,
+            )
+        }
+        "lease-release" => {
+            if op_args.len() != 1 {
+                eprintln!("usage: ffsd client --sock <path> lease-release <lease_id>");
+                return ExitCode::from(2);
+            }
+            let Some(lid) = op_args[0].parse::<u64>().ok() else {
+                eprintln!("usage: ffsd client --sock <path> lease-release <lease_id>");
+                return ExitCode::from(2);
+            };
+            lease_id = Some(lid);
+            ("lease_release".to_owned(), None, None, None, None)
+        }
+        "lease-list" => {
+            if op_args.len() > 1 {
+                eprintln!("usage: ffsd client --sock <path> lease-list [path]");
+                return ExitCode::from(2);
+            }
+            (
+                "lease_list".to_owned(),
+                op_args.first().cloned(),
+                None,
+                None,
+                None,
+            )
         }
         "cancel-client" => {
             let Some(target) = op_args.first() else {
@@ -589,6 +649,8 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
         capacity,
         watch_id,
         max_events,
+        lease_id,
+        reason,
     };
     let resp = match send_client_request(&sock_path, &req) {
         Ok(r) => r,

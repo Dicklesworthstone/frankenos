@@ -28,6 +28,8 @@ pub const MAX_WATCH_CAPACITY: usize = 4096;
 pub const DEFAULT_WATCH_CAPACITY: usize = 64;
 /// Maximum simultaneous watches owned by a single client activation (`FOS-INV-50`).
 pub const MAX_WATCHES_PER_CLIENT: usize = 64;
+/// Maximum simultaneous exclusive path leases owned by a single client activation (`STO.14`).
+pub const MAX_LEASES_PER_CLIENT: usize = 64;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -213,6 +215,28 @@ fn encode_change_event_json(ev: &ChangeEvent) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SocketLease {
+    lease_id: u64,
+    token: String,
+    client_id: String,
+    prefix: String,
+    reason: String,
+}
+
+fn is_strict_ancestor(parent: &str, child: &str) -> bool {
+    if parent == "/" {
+        return child != "/";
+    }
+    child
+        .strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    a == b || is_strict_ancestor(a, b) || is_strict_ancestor(b, a)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SocketRequest {
     pub op: String,
@@ -228,6 +252,8 @@ pub struct SocketRequest {
     pub capacity: Option<u64>,
     pub watch_id: Option<u64>,
     pub max_events: Option<u64>,
+    pub lease_id: Option<u64>,
+    pub reason: Option<String>,
 }
 
 /// Stateful in-process handler for the live `ffsd serve` daemon.
@@ -237,9 +263,11 @@ pub struct Ext4SocketServer {
     durable_seq: u64,
     change_seq: u64,
     next_watch_id: u64,
+    next_lease_id: u64,
     activations: BTreeMap<String, ClientActivation>,
     applied_ops: BTreeMap<String, (String, String)>,
     watches: BTreeMap<u64, SocketWatch>,
+    leases: BTreeMap<u64, SocketLease>,
     shutdown_requested: bool,
 }
 
@@ -265,11 +293,34 @@ impl Ext4SocketServer {
             durable_seq: 0,
             change_seq: 0,
             next_watch_id: 1,
+            next_lease_id: 1,
             activations: BTreeMap::new(),
             applied_ops: BTreeMap::new(),
             watches: BTreeMap::new(),
+            leases: BTreeMap::new(),
             shutdown_requested: false,
         })
+    }
+
+    fn check_lease_fence(&self, caller: &str, target_norm: &str) -> Option<String> {
+        for lease in self.leases.values() {
+            if lease.client_id != caller && paths_overlap(&lease.prefix, target_norm) {
+                return Some(error_json(
+                    "LEASE_CONFLICT",
+                    &format!(
+                        "path `{target_norm}` fenced by lease {} ({}) held by `{}` on `{}`",
+                        lease.lease_id, lease.token, lease.client_id, lease.prefix
+                    ),
+                    self.mount_gen,
+                    self.durable_seq,
+                ));
+            }
+        }
+        None
+    }
+
+    pub fn active_lease_count(&self) -> usize {
+        self.leases.len()
     }
 
     fn publish_change(&mut self, inode: u64, kind: ChangeKind) -> u64 {
@@ -366,7 +417,7 @@ impl Ext4SocketServer {
 
         let is_mutating = matches!(
             req.op.as_str(),
-            "mkdir" | "write" | "append" | "rm" | "rmdir" | "mv"
+            "mkdir" | "write" | "append" | "rm" | "rmdir" | "mv" | "lease_acquire"
         );
         let req_fp = request_fingerprint(&req);
         if is_mutating
@@ -404,6 +455,9 @@ impl Ext4SocketServer {
                     );
                 };
                 let norm = normalize_event_path(path);
+                if let Some(err) = self.check_lease_fence(&req.client_id, &norm) {
+                    return err;
+                }
                 let missing_dirs: Vec<String> = if req.parents {
                     ancestor_paths(&norm)
                         .into_iter()
@@ -466,6 +520,10 @@ impl Ext4SocketServer {
                     },
                     None => Vec::new(),
                 };
+                let norm = normalize_event_path(path);
+                if let Some(err) = self.check_lease_fence(&req.client_id, &norm) {
+                    return err;
+                }
                 let existed = self.vol.stat(path).is_ok();
                 let res = if req.op == "append" {
                     self.vol.append_file(path, &data)
@@ -478,7 +536,6 @@ impl Ext4SocketServer {
                         if let Some(a) = self.activations.get_mut(&req.client_id) {
                             a.bytes_written += data.len() as u64;
                         }
-                        let norm = normalize_event_path(path);
                         let kind = if !existed {
                             ChangeKind::Created { path: norm }
                         } else {
@@ -608,16 +665,15 @@ impl Ext4SocketServer {
                         self.durable_seq,
                     );
                 };
+                let norm = normalize_event_path(path);
+                if let Some(err) = self.check_lease_fence(&req.client_id, &norm) {
+                    return err;
+                }
                 let ino = self.vol.stat(path).map(|s| u64::from(s.ino)).unwrap_or(0);
                 match self.vol.unlink(path) {
                     Ok(()) => {
                         self.durable_seq += 1;
-                        self.publish_change(
-                            ino,
-                            ChangeKind::Removed {
-                                path: normalize_event_path(path),
-                            },
-                        );
+                        self.publish_change(ino, ChangeKind::Removed { path: norm });
                         format!(
                             "{{\"ok\":true,\"op\":\"rm\",\"mount_gen\":{},\"durable_seq\":{},\"replayed\":false}}",
                             self.mount_gen, self.durable_seq
@@ -637,16 +693,15 @@ impl Ext4SocketServer {
                         self.durable_seq,
                     );
                 };
+                let norm = normalize_event_path(path);
+                if let Some(err) = self.check_lease_fence(&req.client_id, &norm) {
+                    return err;
+                }
                 let ino = self.vol.stat(path).map(|s| u64::from(s.ino)).unwrap_or(0);
                 match self.vol.rmdir(path) {
                     Ok(()) => {
                         self.durable_seq += 1;
-                        self.publish_change(
-                            ino,
-                            ChangeKind::Removed {
-                                path: normalize_event_path(path),
-                            },
-                        );
+                        self.publish_change(ino, ChangeKind::Removed { path: norm });
                         format!(
                             "{{\"ok\":true,\"op\":\"rmdir\",\"mount_gen\":{},\"durable_seq\":{},\"replayed\":false}}",
                             self.mount_gen, self.durable_seq
@@ -666,17 +721,27 @@ impl Ext4SocketServer {
                         self.durable_seq,
                     );
                 };
+                let old_norm = normalize_event_path(src);
+                let new_norm = normalize_event_path(dst);
+                if let Some(err) = self.check_lease_fence(&req.client_id, &old_norm) {
+                    return err;
+                }
+                if let Some(err) = self.check_lease_fence(&req.client_id, &new_norm) {
+                    return err;
+                }
                 let ino = self.vol.stat(src).map(|s| u64::from(s.ino)).unwrap_or(0);
                 match self.vol.rename(src, dst) {
                     Ok(()) => {
                         self.durable_seq += 1;
-                        self.publish_change(
-                            ino,
-                            ChangeKind::Renamed {
-                                old_path: normalize_event_path(src),
-                                new_path: normalize_event_path(dst),
-                            },
-                        );
+                        if old_norm != new_norm {
+                            self.publish_change(
+                                ino,
+                                ChangeKind::Renamed {
+                                    old_path: old_norm,
+                                    new_path: new_norm,
+                                },
+                            );
+                        }
                         format!(
                             "{{\"ok\":true,\"op\":\"mv\",\"mount_gen\":{},\"durable_seq\":{},\"replayed\":false}}",
                             self.mount_gen, self.durable_seq
@@ -900,6 +965,151 @@ impl Ext4SocketServer {
                     }
                 }
             }
+            "lease_acquire" => {
+                let Some(raw_path) = req.path.as_deref() else {
+                    return error_json(
+                        "BAD_REQUEST",
+                        "lease_acquire requires path",
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                };
+                let prefix = match canonicalize_watch_path(raw_path) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return error_json("BAD_REQUEST", &msg, self.mount_gen, self.durable_seq);
+                    }
+                };
+                for existing in self.leases.values() {
+                    if paths_overlap(&existing.prefix, &prefix) {
+                        return error_json(
+                            "LEASE_CONFLICT",
+                            &format!(
+                                "lease on `{prefix}` conflicts with active lease {} ({}) held by `{}` on `{}`",
+                                existing.lease_id, existing.token, existing.client_id, existing.prefix
+                            ),
+                            self.mount_gen,
+                            self.durable_seq,
+                        );
+                    }
+                }
+                let owned_count = self
+                    .leases
+                    .values()
+                    .filter(|l| l.client_id == req.client_id)
+                    .count();
+                if owned_count >= MAX_LEASES_PER_CLIENT {
+                    return error_json(
+                        "LEASE_LIMIT_EXCEEDED",
+                        &format!(
+                            "client `{}` reached maximum of {MAX_LEASES_PER_CLIENT} active leases",
+                            req.client_id
+                        ),
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                }
+                let lease_id = self.next_lease_id;
+                self.next_lease_id += 1;
+                let token = format!("e1:g{}:s{lease_id}", self.mount_gen);
+                let reason = req.reason.clone().unwrap_or_default();
+                self.leases.insert(
+                    lease_id,
+                    SocketLease {
+                        lease_id,
+                        token: token.clone(),
+                        client_id: req.client_id.clone(),
+                        prefix: prefix.clone(),
+                        reason: reason.clone(),
+                    },
+                );
+                format!(
+                    "{{\"ok\":true,\"op\":\"lease_acquire\",\"mount_gen\":{},\"durable_seq\":{},\"lease_id\":{},\"token\":\"{}\",\"holder\":\"{}\",\"path\":\"{}\",\"reason\":\"{}\",\"replayed\":false}}",
+                    self.mount_gen,
+                    self.durable_seq,
+                    lease_id,
+                    json_escape(&token),
+                    json_escape(&req.client_id),
+                    json_escape(&prefix),
+                    json_escape(&reason)
+                )
+            }
+            "lease_release" => {
+                let Some(lease_id) = req.lease_id else {
+                    return error_json(
+                        "BAD_REQUEST",
+                        "lease_release requires lease_id",
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                };
+                match self.leases.get(&lease_id) {
+                    None => error_json(
+                        "LEASE_NOT_FOUND",
+                        &format!("lease {lease_id} does not exist"),
+                        self.mount_gen,
+                        self.durable_seq,
+                    ),
+                    Some(l) if l.client_id != req.client_id => error_json(
+                        "PERMISSION_DENIED",
+                        &format!(
+                            "lease {lease_id} is not owned by client `{}`",
+                            req.client_id
+                        ),
+                        self.mount_gen,
+                        self.durable_seq,
+                    ),
+                    Some(_) => {
+                        self.leases.remove(&lease_id);
+                        format!(
+                            "{{\"ok\":true,\"op\":\"lease_release\",\"mount_gen\":{},\"durable_seq\":{},\"lease_id\":{},\"released\":true}}",
+                            self.mount_gen, self.durable_seq, lease_id
+                        )
+                    }
+                }
+            }
+            "lease_list" => {
+                let filter_prefix = match req.path.as_deref() {
+                    Some(raw) => match canonicalize_watch_path(raw) {
+                        Ok(p) => Some(p),
+                        Err(msg) => {
+                            return error_json(
+                                "BAD_REQUEST",
+                                &msg,
+                                self.mount_gen,
+                                self.durable_seq,
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let mut items = String::from("[");
+                let mut count = 0usize;
+                for lease in self.leases.values() {
+                    if let Some(ref f) = filter_prefix
+                        && !paths_overlap(&lease.prefix, f)
+                    {
+                        continue;
+                    }
+                    if count > 0 {
+                        items.push(',');
+                    }
+                    items.push_str(&format!(
+                        "{{\"lease_id\":{},\"token\":\"{}\",\"holder\":\"{}\",\"path\":\"{}\",\"reason\":\"{}\"}}",
+                        lease.lease_id,
+                        json_escape(&lease.token),
+                        json_escape(&lease.client_id),
+                        json_escape(&lease.prefix),
+                        json_escape(&lease.reason)
+                    ));
+                    count += 1;
+                }
+                items.push(']');
+                format!(
+                    "{{\"ok\":true,\"op\":\"lease_list\",\"mount_gen\":{},\"durable_seq\":{},\"leases\":{items}}}",
+                    self.mount_gen, self.durable_seq
+                )
+            }
             "cancel_client" => {
                 let target = req
                     .target_client
@@ -917,12 +1127,16 @@ impl Ext4SocketServer {
                 let before_watches = self.watches.len();
                 self.watches.retain(|_, w| w.client_id != target);
                 let retired_watches = before_watches - self.watches.len();
+                let before_leases = self.leases.len();
+                self.leases.retain(|_, l| l.client_id != target);
+                let released_leases = before_leases - self.leases.len();
                 format!(
-                    "{{\"ok\":true,\"op\":\"cancel_client\",\"mount_gen\":{},\"durable_seq\":{},\"cancelled_client\":\"{}\",\"watches_retired\":{}}}",
+                    "{{\"ok\":true,\"op\":\"cancel_client\",\"mount_gen\":{},\"durable_seq\":{},\"cancelled_client\":\"{}\",\"watches_retired\":{},\"leases_released\":{}}}",
                     self.mount_gen,
                     self.durable_seq,
                     json_escape(target),
-                    retired_watches
+                    retired_watches,
+                    released_leases
                 )
             }
             "activations" => {
@@ -979,12 +1193,13 @@ impl Ext4SocketServer {
 
 fn request_fingerprint(req: &SocketRequest) -> String {
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         req.op,
         req.path.as_deref().unwrap_or(""),
         req.dst.as_deref().unwrap_or(""),
         req.parents,
         req.data_hex.as_deref().unwrap_or(""),
+        req.reason.as_deref().unwrap_or(""),
     )
 }
 
@@ -1151,6 +1366,12 @@ pub fn encode_request_json(req: &SocketRequest) -> String {
     if let Some(me) = req.max_events {
         out.push_str(&format!(",\"max_events\":{me}"));
     }
+    if let Some(lid) = req.lease_id {
+        out.push_str(&format!(",\"lease_id\":{lid}"));
+    }
+    if let Some(rsn) = &req.reason {
+        out.push_str(&format!(",\"reason\":\"{}\"", json_escape(rsn)));
+    }
     out.push('}');
     out
 }
@@ -1306,6 +1527,16 @@ fn parse_request_json(input: &str) -> Result<SocketRequest, String> {
         None => None,
         _ => return Err("invalid `max_events` integer".into()),
     };
+    let lease_id = match map.get("lease_id") {
+        Some(FlatVal::U64(v)) => Some(*v),
+        None => None,
+        _ => return Err("invalid `lease_id` integer".into()),
+    };
+    let reason = match map.get("reason") {
+        Some(FlatVal::Str(s)) => Some(s.clone()),
+        None => None,
+        _ => return Err("invalid `reason` string".into()),
+    };
     for k in map.keys() {
         if !matches!(
             k.as_str(),
@@ -1321,6 +1552,8 @@ fn parse_request_json(input: &str) -> Result<SocketRequest, String> {
                 | "capacity"
                 | "watch_id"
                 | "max_events"
+                | "lease_id"
+                | "reason"
         ) {
             return Err(format!("unknown request field `{k}`"));
         }
@@ -1339,6 +1572,8 @@ fn parse_request_json(input: &str) -> Result<SocketRequest, String> {
         capacity,
         watch_id,
         max_events,
+        lease_id,
+        reason,
     })
 }
 
