@@ -67,11 +67,12 @@ TARGETS = {
     "replay": ("lab/fos-lab/tests/replay.rs", 9, "Simulated"),
     "fos-reference": ("lab/fos-reference/src/lib.rs", 1, "Simulated"),
     "lifetime": ("lab/fos-reference/tests/lifetime.rs", 11, "Simulated"),
+    "divergences": ("lab/fos-reference/tests/divergences.rs", 8, "Simulated"),
     "fos-seam": ("lab/fos-seam/src/lib.rs", 3, "Contract"),
     "services": ("lab/fos-seam-hosted/tests/services.rs", 11, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 4, "CompileFail"),
-    "registry-check": ("tools/registry-check/src/tests.rs", 27, "Static"),
+    "registry-check": ("tools/registry-check/src/tests.rs", 28, "Static"),
     "gov02_e2e": ("tools/registry-check/tests/gov02_e2e.rs", 1, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
 }
@@ -997,12 +998,15 @@ ISOLATED = {
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 81),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
-    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 10),
+    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 20),
     # The default GOV.07 command also compiles for two targets. Keep the
     # independent generator controls runnable on a static-only preview.
     "graft-generator": ("scripts/test_gov07_e2e.py", "Gov07UnitControls", 8, "--unit"),
     "boot-fixtures": ("scripts/test_frm01_e2e.py", "Frm01UnitTests", 8, "--unit"),
     "boot-judge": ("scripts/test_lab06_e2e.py", "Lab06UnitTests", 9, "--unit"),
+    "lab10-integration": ("scripts/test_lab10_integration.py", "Lab10IntegrationUnitTests", 12, "--unit"),
+    "lab04-integration": ("scripts/test_lab04_integration.py", "Lab04IntegrationUnitTests", 9, "--unit"),
+    "divergences-registry": ("scripts/check_divergences.py", "DivergencesUnitTests", 8, "--unit"),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
 # All five G0 obligations in PENDING_G0_OBLIGATIONS are now bound to independent
@@ -1043,6 +1047,9 @@ PYTHON_INCREMENTS = {
     "graft-generator": ("G0", "GOV.07"),
     "boot-fixtures": ("G0", "FRM.01"),
     "boot-judge": ("G0", "LAB.06"),
+    "lab10-integration": ("G0", "LAB.10"),
+    "lab04-integration": ("G0", "LAB.04"),
+    "divergences-registry": ("G0", "LAB.11"),
     "spec-template": ("G0", "GOV.04"),
 }
 
@@ -1312,6 +1319,16 @@ CASES = {
         "even_a_zero_cost_reservation_blocks_retirement",
         "upstream_kernel_profile_fixture_replays_on_the_reference_model",
     ],
+    "divergences": [
+        "div_asy_01_forced_finalization_at_trap_boundaries",
+        "div_asy_02_user_fault_panics_region_and_kernel_panic_component_boundary",
+        "div_asy_03_budget_meet_carve_escrow_and_priority_donation",
+        "div_asy_04_counted_guest_of_another_region",
+        "div_asy_05_resource_dimension_vector_and_timeslice_preemption",
+        "div_asy_06_coarse_cx_effect_mask_and_per_object_handles",
+        "div_asy_07_irq_cx_owns_no_obligations_and_only_enqueues",
+        "div_asy_08_bounded_sync_kernel_finalizers_and_draining_cleanup",
+    ],
     "fos-seam": [
         "tests::cancellation_after_dispatch_preserves_the_actual_outcome",
         "tests::equal_samples_are_valid_but_a_backwards_step_is_not",
@@ -1348,6 +1365,7 @@ CASES = {
         "tests::gov02_tests::g0_registry_rejects_changed_bindings_and_undeclared_facts",
         "tests::gov02_tests::wct_rejects_duplicate_id_missing_invariant_ref_and_bad_abi_source",
         "tests::gov02_tests::graft_rejects_wrong_isa_missing_dispatch_facts_and_promoted_refusals",
+        "tests::gov02_tests::layouts_and_constants_trace_to_their_own_isa_observation",
         "tests::gov02_tests::fn3_enforces_exact_target_allowlist_and_per_site_ledger",
         "tests::gov02_tests::layer_edges_and_proof_subjects_reject_violations_and_preserve_graft_cap_edge",
         "tests::gov02_tests::toml_parser_rejects_duplicate_keys_and_tables",

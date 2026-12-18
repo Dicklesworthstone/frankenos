@@ -37,6 +37,8 @@ REGISTRIES = (
     "proof_manifest.toml",
     "linux_abi.toml",
     "linux_abi_observations.json",
+    "linux_abi_layouts.json",
+    "linux_abi_constants.json",
 )
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)
@@ -55,7 +57,7 @@ CASES = {
     "wct-swapped": (1, ("group=Invariants", "row=3", "key=FOS-INV-03", "reason=WrongChecker")),
     "wct-promoted": (1, ("group=Invariants", "row=2", "key=FOS-INV-02", "reason=EmbeddingMismatch")),
     "wct-wrong-probe": (1, ("group=LinuxAbi", "key=status:x86_64", "reason=UnsupportedAbiSource")),
-    "wct-unsupported-fact": (1, ("group=LinuxAbi", "row=4", "key=flags:x86_64", "reason=MissingAbiSource")),
+    "wct-unsupported-fact": (1, ("group=LinuxAbi", "row=31", "key=flags:x86_64", "reason=MissingAbiSource")),
     "fn3-unreviewed-boundary": (1, ("group=UnsafeCrates", "reason=ForbiddenAllowlistEntry")),
     "fn3-sibling-admission": (1, ("group=UnsafeCrates", "reason=ForbiddenAllowlistEntry")),
     "7nn-removed-model-link": (1, ("group=ProofManifest", "key=M1:FOS-INV-06", "reason=MissingInvariantRef")),

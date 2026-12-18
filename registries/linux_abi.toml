@@ -55,6 +55,225 @@ x86_64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
 aarch64_value = 2
 aarch64_source = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
 
+# Observed by scripts/probe_linux_constants.py (linux_abi_constants.json), each value by
+# behaviour and confirmed by the C library's name or the trace recorder. No Graft credit.
+
+[[flags]]
+group = "errno"
+name = "EPERM"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOENT"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EINTR"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EBADF"
+x86_64_value = 9
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 9
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ECHILD"
+x86_64_value = 10
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 10
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EAGAIN"
+x86_64_value = 11
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 11
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOMEM"
+x86_64_value = 12
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 12
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EACCES"
+x86_64_value = 13
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 13
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EFAULT"
+x86_64_value = 14
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 14
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EEXIST"
+x86_64_value = 17
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 17
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EINVAL"
+x86_64_value = 22
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 22
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOTTY"
+x86_64_value = 25
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 25
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ESPIPE"
+x86_64_value = 29
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 29
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ERANGE"
+x86_64_value = 34
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 34
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOSYS"
+x86_64_value = 38
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 38
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_CREAT"
+x86_64_value = 64
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 64
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_TRUNC"
+x86_64_value = 512
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 512
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_CLOEXEC"
+x86_64_value = 524288
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 524288
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seek"
+name = "SEEK_SET"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seek"
+name = "SEEK_CUR"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seek"
+name = "SEEK_END"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "poll"
+name = "POLLIN"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "poll"
+name = "POLLOUT"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "poll"
+name = "POLLERR"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "poll"
+name = "POLLHUP"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "ioctl"
+name = "TCGETS"
+x86_64_value = 21505
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 21505
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "ioctl"
+name = "TIOCGWINSZ"
+x86_64_value = 21523
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 21523
+aarch64_source = "probe:constants-v1-aarch64"
+
 # Number facts only. scripts/probe_linux_abi.py produced the paired observations
 # in linux_abi_observations.json. No tier or handler until Graft supports a call.
 [[syscalls]]
@@ -232,3 +451,133 @@ x86_64_nr = 19
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 65
 aarch64_source = "probe:graft-v1-aarch64"
+
+# Thread exit and process exit numbers, named by the trace recorder in
+# scripts/probe_linux_constants.py (linux_abi_constants.json). Absent until Graft qualifies.
+
+[[syscalls]]
+name = "exit"
+status = "absent"
+x86_64_nr = 60
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 93
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[syscalls]]
+name = "exit_group"
+status = "absent"
+x86_64_nr = 231
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_nr = 94
+aarch64_source = "probe:constants-v1-aarch64"
+
+# struct stat as the fstat call writes it, per ISA. scripts/probe_linux_layouts.py produced
+# the retained sentinel observations in linux_abi_layouts.json. Offsets only; no widths.
+
+[[layouts]]
+name = "stat"
+field = "st_size"
+x86_64_offset = 48
+x86_64_stride = 144
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 48
+aarch64_stride = 128
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "stat"
+field = "st_mode"
+x86_64_offset = 24
+x86_64_stride = 144
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 16
+aarch64_stride = 128
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "stat"
+field = "st_nlink"
+x86_64_offset = 16
+x86_64_stride = 144
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 20
+aarch64_stride = 128
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "stat"
+field = "st_uid"
+x86_64_offset = 28
+x86_64_stride = 144
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 24
+aarch64_stride = 128
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "stat"
+field = "st_gid"
+x86_64_offset = 32
+x86_64_stride = 144
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 28
+aarch64_stride = 128
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "stat"
+field = "st_atime"
+x86_64_offset = 72
+x86_64_stride = 144
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 72
+aarch64_stride = 128
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "stat"
+field = "st_atime_nsec"
+x86_64_offset = 80
+x86_64_stride = 144
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 80
+aarch64_stride = 128
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "stat"
+field = "st_mtime"
+x86_64_offset = 88
+x86_64_stride = 144
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 88
+aarch64_stride = 128
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "stat"
+field = "st_mtime_nsec"
+x86_64_offset = 96
+x86_64_stride = 144
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 96
+aarch64_stride = 128
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"

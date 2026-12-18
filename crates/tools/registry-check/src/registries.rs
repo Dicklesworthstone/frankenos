@@ -165,6 +165,8 @@ pub struct RegistryTexts<'a> {
     pub proof_manifest: &'a str,
     pub linux_abi: &'a str,
     pub linux_observations: &'a str,
+    pub linux_layouts: &'a str,
+    pub linux_constants: &'a str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -438,6 +440,282 @@ fn check_linux_observations(doc: &Document, text: &str) -> Result<(), RegistryFi
                     RegistryReason::UnsupportedAbiSource,
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// `scripts/probe_linux_layouts.py` (`probe:sentinel-v1`), frozen here independently of it:
+/// one traced call, four buffer alignments, two sentinel bytes and two controlled variants.
+const SENTINEL_CALL: &str = "fstat";
+const SENTINEL_ALIGNMENTS: [u64; 4] = [0, 1, 3, 8];
+const SENTINEL_BYTES: [u64; 2] = [0xA5, 0x5A];
+const SENTINEL_VARIANTS: u64 = 2;
+const SENTINEL_FIELDS: [&str; 9] = [
+    "st_size",
+    "st_mode",
+    "st_nlink",
+    "st_uid",
+    "st_gid",
+    "st_atime",
+    "st_atime_nsec",
+    "st_mtime",
+    "st_mtime_nsec",
+];
+const LAYOUT_KEYS: [&str; 9] = [
+    "source",
+    "isa",
+    "embedding",
+    "observer_sha256",
+    "alignments",
+    "sentinels",
+    "variants",
+    "events",
+    "layouts",
+];
+/// `scripts/probe_linux_constants.py` (`probe:constants-v1`): open and poll values are single bits.
+const CONSTANT_GROUPS: [&str; 6] = ["syscalls", "errno", "open", "seek", "poll", "ioctl"];
+const CONSTANT_KEYS: [&str; 10] = [
+    "source",
+    "isa",
+    "embedding",
+    "observer_sha256",
+    "syscalls",
+    "errno",
+    "open",
+    "seek",
+    "poll",
+    "ioctl",
+];
+
+type Observation = BTreeMap<String, json::Value>;
+
+/// One retained Hosted record per ISA, each under `probe:<probe>-<isa>`, all from one observer.
+fn retained_observations<'a>(
+    observations: &'a Observation,
+    probe: &str,
+    keys: &[&str],
+) -> Option<Vec<(&'static str, &'a Observation)>> {
+    if observations.len() != ABI_ARCHES.len() {
+        return None;
+    }
+    let mut observer = None;
+    let mut records = Vec::new();
+    for arch in ABI_ARCHES {
+        let record = observations.get(arch)?.as_obj()?;
+        let field = |key: &str| record.get(key).and_then(json::Value::as_str);
+        let digest = field("observer_sha256").filter(|s| is_valid_hex64(s))?;
+        let source = format!("probe:{probe}-{arch}");
+        if field("isa") != Some(arch)
+            || field("source") != Some(source.as_str())
+            || field("embedding") != Some("Hosted")
+            || record.len() != keys.len()
+            || !keys.iter().all(|key| record.contains_key(*key))
+            || observer
+                .replace(digest)
+                .is_some_and(|other| other != digest)
+        {
+            return None;
+        }
+        records.push((arch, record));
+    }
+    Some(records)
+}
+
+/// Recheck the sentinel derivation: one call throughout, every field inside the stride at a
+/// position aligned to its span, and the record aligned to its widest field.
+fn sentinel_layout(
+    record: &Observation,
+) -> Option<BTreeMap<(&'static str, &'static str), [u64; 3]>> {
+    let ints = |key: &str| -> Option<Vec<u64>> {
+        record
+            .get(key)?
+            .as_arr()?
+            .iter()
+            .map(json::Value::as_u64)
+            .collect()
+    };
+    let events = record.get("events")?.as_arr()?;
+    let first = events.first()?.as_arr()?;
+    let expected = 2 * (1 + SENTINEL_ALIGNMENTS.len() * SENTINEL_BYTES.len());
+    if ints("alignments")? != SENTINEL_ALIGNMENTS
+        || ints("sentinels")? != SENTINEL_BYTES
+        || record.get("variants")?.as_u64()? != SENTINEL_VARIANTS
+        || events.len() != expected
+        || first.len() != 2
+        || first[0].as_str() != Some(SENTINEL_CALL)
+        || first[1].as_u64().is_none()
+        || events.iter().any(|event| event != &events[0])
+    {
+        return None;
+    }
+    let layouts = record.get("layouts")?.as_obj()?;
+    let stat = layouts.get("stat")?.as_obj()?;
+    let stride = stat.get("stride")?.as_u64()?;
+    let align = stat.get("align")?.as_u64()?;
+    let fields = stat.get("fields")?.as_obj()?;
+    if layouts.len() != 1
+        || stat.len() != 3
+        || align == 0
+        || stride == 0
+        || !stride.is_multiple_of(align)
+        || fields.len() != SENTINEL_FIELDS.len()
+    {
+        return None;
+    }
+    let mut widest = 0;
+    let mut found = BTreeMap::new();
+    for name in SENTINEL_FIELDS {
+        let field = fields.get(name)?.as_obj()?;
+        let offset = field.get("offset")?.as_u64()?;
+        let span = field.get("span")?.as_u64()?;
+        let natural = span.checked_next_power_of_two()?;
+        if field.len() != 2
+            || span == 0
+            || offset.checked_add(span)? > stride
+            || !offset.is_multiple_of(natural)
+        {
+            return None;
+        }
+        widest = widest.max(natural);
+        found.insert(("stat", name), [offset, stride, align]);
+    }
+    (align == widest).then_some(found)
+}
+
+/// Every layout row is its own ISA's retained sentinel observation, and every observed field has a row.
+fn check_linux_layouts(doc: &Document, text: &str) -> Result<(), RegistryFinding> {
+    let invalid = || {
+        finding(
+            RegistryGroup::LinuxAbi,
+            1,
+            "layout_reference",
+            RegistryReason::ParseError,
+        )
+    };
+    let observations = json::parse_object(text).map_err(|_| invalid())?;
+    let records =
+        retained_observations(&observations, "sentinel-v1", &LAYOUT_KEYS).ok_or_else(invalid)?;
+    let rows = doc
+        .arrays
+        .get("layouts")
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for (arch, record) in records {
+        let observed = sentinel_layout(record).ok_or_else(invalid)?;
+        let source = format!("probe:sentinel-v1-{arch}");
+        let mut bound = BTreeSet::new();
+        for (idx, row) in rows.iter().enumerate() {
+            let name = row.get_str("name").unwrap_or_default();
+            let field = row.get_str("field").unwrap_or_default();
+            let fact =
+                ["offset", "stride", "align"].map(|key| row.get_int(&format!("{arch}_{key}")));
+            let matched = observed
+                .get(&(name, field))
+                .is_some_and(|value| value.map(Some) == fact);
+            if row.get_str(&format!("{arch}_source")) != Some(source.as_str())
+                || !matched
+                || !bound.insert((name, field))
+            {
+                return Err(finding(
+                    RegistryGroup::LinuxAbi,
+                    idx + 1,
+                    format!("{name}.{field}:{arch}"),
+                    RegistryReason::UnsupportedAbiSource,
+                ));
+            }
+        }
+        if let Some((name, field)) = observed.keys().find(|key| !bound.contains(*key)) {
+            return Err(finding(
+                RegistryGroup::LinuxAbi,
+                rows.len() + 1,
+                format!("{name}.{field}:{arch}"),
+                RegistryReason::MissingAbiSource,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Recheck what the constants probe enforced: distinct values per group, single bits for open and poll.
+fn observed_constants(record: &Observation) -> Option<BTreeMap<(&'static str, &str), u64>> {
+    let mut found = BTreeMap::new();
+    for group in CONSTANT_GROUPS {
+        let values = record.get(group)?.as_obj()?;
+        let mut distinct = BTreeSet::new();
+        for (name, value) in values {
+            let value = value.as_u64()?;
+            if !abi_ident(name)
+                || !distinct.insert(value)
+                || (matches!(group, "open" | "poll") && !value.is_power_of_two())
+            {
+                return None;
+            }
+            found.insert((group, name.as_str()), value);
+        }
+        if values.is_empty() {
+            return None;
+        }
+    }
+    Some(found)
+}
+
+/// A row sourced from the constants probe equals its own ISA's retained value; each value has a row.
+fn check_linux_constants(doc: &Document, text: &str) -> Result<(), RegistryFinding> {
+    let invalid = || {
+        finding(
+            RegistryGroup::LinuxAbi,
+            1,
+            "constant_reference",
+            RegistryReason::ParseError,
+        )
+    };
+    let observations = json::parse_object(text).map_err(|_| invalid())?;
+    let records =
+        retained_observations(&observations, "constants-v1", &CONSTANT_KEYS).ok_or_else(invalid)?;
+    for (arch, record) in records {
+        let observed = observed_constants(record).ok_or_else(invalid)?;
+        let source = format!("probe:constants-v1-{arch}");
+        let mut bound = BTreeSet::new();
+        for (section, value_key) in [("syscalls", "nr"), ("flags", "value")] {
+            let rows = doc
+                .arrays
+                .get(section)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for (idx, row) in rows.iter().enumerate() {
+                let Some(src) = row.get_str(&format!("{arch}_source")) else {
+                    continue;
+                };
+                if !src.starts_with("probe:constants-") {
+                    continue;
+                }
+                let group = match section {
+                    "syscalls" => "syscalls",
+                    _ => row.get_str("group").unwrap_or_default(),
+                };
+                let name = row.get_str("name").unwrap_or_default();
+                let value = row.get_int(&format!("{arch}_{value_key}"));
+                let matched = observed
+                    .get(&(group, name))
+                    .is_some_and(|observed| value == Some(*observed));
+                if src != source || !matched || !bound.insert((group, name)) {
+                    return Err(finding(
+                        RegistryGroup::LinuxAbi,
+                        idx + 1,
+                        format!("{group}.{name}:{arch}"),
+                        RegistryReason::UnsupportedAbiSource,
+                    ));
+                }
+            }
+        }
+        if let Some((group, name)) = observed.keys().find(|key| !bound.contains(*key)) {
+            return Err(finding(
+                RegistryGroup::LinuxAbi,
+                1,
+                format!("{group}.{name}:{arch}"),
+                RegistryReason::MissingAbiSource,
+            ));
         }
     }
     Ok(())
@@ -1653,6 +1931,8 @@ pub fn check_registry_texts(
     }
 
     check_linux_observations(&abi_doc, texts.linux_observations)?;
+    check_linux_layouts(&abi_doc, texts.linux_layouts)?;
+    check_linux_constants(&abi_doc, texts.linux_constants)?;
 
     // 7. Cross-check observed unsafe sites against exact admitted targets and ledger rows (fos-fn3).
     let mut matched_ledger = BTreeSet::new();

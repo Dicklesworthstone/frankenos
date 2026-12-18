@@ -434,6 +434,8 @@ mod gov02_tests {
         proof_manifest: String,
         linux_abi: String,
         linux_observations: String,
+        linux_layouts: String,
+        linux_constants: String,
     }
 
     impl OwnedRegistries {
@@ -445,6 +447,8 @@ mod gov02_tests {
                 proof_manifest: &self.proof_manifest,
                 linux_abi: &self.linux_abi,
                 linux_observations: &self.linux_observations,
+                linux_layouts: &self.linux_layouts,
+                linux_constants: &self.linux_constants,
             }
         }
     }
@@ -466,6 +470,10 @@ mod gov02_tests {
             linux_abi: fs::read_to_string(dir.join("linux_abi.toml")).expect("linux_abi.toml"),
             linux_observations: fs::read_to_string(dir.join("linux_abi_observations.json"))
                 .expect("paired Linux observations"),
+            linux_layouts: fs::read_to_string(dir.join("linux_abi_layouts.json"))
+                .expect("retained sentinel layouts"),
+            linux_constants: fs::read_to_string(dir.join("linux_abi_constants.json"))
+                .expect("retained constants"),
         }
     }
 
@@ -741,18 +749,6 @@ status = "absent"
 x86_64_source = "probe:other-x86_64"
 x86_64_nr = 90002
 aarch64_source = "probe:other-aarch64"
-
-[[layouts]]
-name = "fixture"
-field = "data"
-x86_64_source = "probe:sentinel-fixture-x86_64"
-x86_64_offset = 4
-x86_64_stride = 12
-x86_64_align = 4
-aarch64_source = "probe:sentinel-fixture-aarch64"
-aarch64_offset = 8
-aarch64_stride = 16
-aarch64_align = 8
 "#;
         let baseline = live + sample;
         regs.linux_abi.clone_from(&baseline);
@@ -803,11 +799,11 @@ aarch64_align = 8
             ),
             ("read-aarch64", "read-x86_64", UnsupportedAbiSource),
             (
-                "sentinel-fixture-x86_64",
-                "sentinel-fixture-aarch64",
+                "sentinel-v1-x86_64",
+                "sentinel-v1-aarch64",
                 UnsupportedAbiSource,
             ),
-            ("aarch64_offset = 8", "aarch64_offset = 16", ParseError),
+            ("aarch64_offset = 48", "aarch64_offset = 128", ParseError),
         ] {
             regs.linux_abi = baseline.replacen(from, to, 1);
             assert_ne!(regs.linux_abi, baseline, "mutation missed {from}");
@@ -876,6 +872,159 @@ aarch64_align = 8
             .push_str("\n[[unknown]]\nname = \"unreviewed\"\n");
         let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
         assert_eq!(err.reason, RegistryReason::UnsupportedSchema);
+    }
+
+    /// fos-ufh86: layout and constant rows trace to their own ISA's retained observation.
+    #[test]
+    fn layouts_and_constants_trace_to_their_own_isa_observation() {
+        use RegistryReason::{MissingAbiSource, ParseError, UnsupportedAbiSource};
+        let edges = live_scaffold_edges();
+        let live = load_repo_registries();
+        check_registry_texts(&live.as_texts(), &[], &edges).expect("traced layouts and constants");
+        let gid = live
+            .linux_abi
+            .find("[[layouts]]\nname = \"stat\"\nfield = \"st_gid\"")
+            .expect("st_gid row");
+        let gid_end = gid + live.linux_abi[gid + 1..].find("[[").expect("next row") + 1;
+        let without_gid = format!("{}{}", &live.linux_abi[..gid], &live.linux_abi[gid_end..]);
+        let first = live
+            .linux_abi
+            .find("x86_64_source = \"probe:constants-v1-x86_64\"")
+            .expect("first constant row");
+        let manual = "x86_64_source = \"https://man7.org/linux/man-pages/man3/errno.3.html\"";
+        let unsourced = format!(
+            "{}{manual}{}",
+            &live.linux_abi[..first],
+            &live.linux_abi[first + "x86_64_source = \"probe:constants-v1-x86_64\"".len()..]
+        );
+        let registry_cases = [
+            // The other ISA's st_mode offset, admissible as a shape, is not this ISA's observation.
+            (
+                live.linux_abi
+                    .replacen("aarch64_offset = 16\n", "aarch64_offset = 24\n", 1),
+                "stat.st_mode:aarch64",
+                UnsupportedAbiSource,
+            ),
+            (
+                live.linux_abi.replacen(
+                    "probe:sentinel-v1-aarch64",
+                    "probe:sentinel-v2-aarch64",
+                    1,
+                ),
+                "stat.st_size:aarch64",
+                UnsupportedAbiSource,
+            ),
+            (without_gid, "stat.st_gid:x86_64", MissingAbiSource),
+            // One Arm-only number, invisible to the x86 table.
+            (
+                live.linux_abi
+                    .replacen("aarch64_nr = 93\n", "aarch64_nr = 95\n", 1),
+                "syscalls.exit:aarch64",
+                UnsupportedAbiSource,
+            ),
+            (
+                live.linux_abi.replacen(
+                    "probe:constants-v1-aarch64",
+                    "probe:constants-v2-aarch64",
+                    1,
+                ),
+                "errno.EPERM:aarch64",
+                UnsupportedAbiSource,
+            ),
+            (unsourced, "errno.EPERM:x86_64", MissingAbiSource),
+        ];
+        for (text, key, reason) in registry_cases {
+            let mut regs = live.clone();
+            assert_ne!(text, regs.linux_abi, "mutation missed {key}");
+            regs.linux_abi = text;
+            let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+            assert_eq!(
+                (err.group, err.key.as_str(), err.reason),
+                (RegistryGroup::LinuxAbi, key, reason)
+            );
+        }
+        let last = |text: &str, from: &str, to: &str| {
+            let at = text.rfind(from).expect("observed value");
+            format!("{}{to}{}", &text[..at], &text[at + from.len()..])
+        };
+        let st_mode = "\"st_mode\": {\n            \"offset\": 16,";
+        let layout_cases = [
+            (
+                last(&live.linux_layouts, st_mode, &st_mode.replace("16", "24")),
+                "stat.st_mode:aarch64",
+                UnsupportedAbiSource,
+            ),
+            (
+                last(&live.linux_layouts, st_mode, &st_mode.replace("16", "17")),
+                "layout_reference",
+                ParseError,
+            ),
+            (
+                live.linux_layouts.replacen("\"fstat\"", "\"lstat\"", 1),
+                "layout_reference",
+                ParseError,
+            ),
+            (
+                live.linux_layouts.replacen(
+                    "probe:sentinel-v1-aarch64",
+                    "probe:sentinel-v1-x86_64",
+                    1,
+                ),
+                "layout_reference",
+                ParseError,
+            ),
+            (String::new(), "layout_reference", ParseError),
+        ];
+        for (text, key, reason) in layout_cases {
+            let mut regs = live.clone();
+            regs.linux_layouts = text;
+            let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+            assert_eq!((err.key.as_str(), err.reason), (key, reason), "layouts");
+        }
+        let digest = live
+            .linux_constants
+            .find("\"observer_sha256\": \"")
+            .expect("digest")
+            + 20;
+        let constant_cases = [
+            last(&live.linux_constants, "\"POLLIN\": 1,", "\"POLLIN\": 3,"),
+            last(&live.linux_constants, "\"EPERM\": 1,", "\"EPERM\": 2,"),
+            format!(
+                "{}{}{}",
+                &live.linux_constants[..digest],
+                "0".repeat(64),
+                &live.linux_constants[digest + 64..]
+            ),
+            live.linux_constants.replacen("\"errno\"", "\"errno2\"", 1),
+        ];
+        for text in constant_cases {
+            let mut regs = live.clone();
+            assert_ne!(text, regs.linux_constants);
+            regs.linux_constants = text;
+            let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+            assert_eq!(
+                (err.key.as_str(), err.reason),
+                ("constant_reference", ParseError)
+            );
+        }
+        // A consistent change to both the observation and the row is the only way to move a value.
+        let mut regs = live.clone();
+        regs.linux_constants = last(&live.linux_constants, "\"EPERM\": 1,", "\"EPERM\": 90,");
+        let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+        assert_eq!(
+            (err.key.as_str(), err.reason),
+            ("errno.EPERM:aarch64", UnsupportedAbiSource)
+        );
+        let eperm = regs
+            .linux_abi
+            .find("aarch64_value = 1\naarch64_source = \"probe:constants-v1-aarch64\"")
+            .expect("EPERM aarch64 value");
+        regs.linux_abi.replace_range(
+            eperm..eperm + "aarch64_value = 1".len(),
+            "aarch64_value = 90",
+        );
+        check_registry_texts(&regs.as_texts(), &[], &edges)
+            .expect("consistent observation and row");
     }
 
     #[test]

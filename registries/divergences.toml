@@ -1,0 +1,92 @@
+# FrankenOS asupersync-to-Nucleus Divergence Registry (plan §7.11, §29.3, LAB.11, DEC-03)
+#
+# Every intentional divergence where Nucleus differs from upstream asupersync MUST be
+# registered as a row here, encoded independently in `crates/lab/fos-reference`, and
+# exercised by an executable test in `crates/lab/fos-reference/tests/divergences.rs`.
+# Silent or unregistered differences are defects (DEC-03).
+#
+# Note: `registries/graft_divergences.toml` is LAB.13's separate Linux-vs-Graft registry.
+# A registered divergence from asupersync changes both `fos-reference` and Nucleus equally
+# and NEVER excuses a mismatch between `fos-reference` and Nucleus in differential testing.
+
+schema_version = 1
+
+[[divergence]]
+id = "DIV-ASY-01"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; §7.3; §7.12; §7.14 NUC.20; DEC-03"
+asupersync = "Cancellation is cooperative only"
+nucleus = "Adds forced finalization at trap boundaries"
+reason = "Unmodified Linux code never checkpoints"
+fos_reference_op = "Op::DrainUntil / Op::ExpireDrain -> Refusal::ForcedFinalizationRequired; kernel_profile::KernelProfile::force_finalize_at_trap"
+test = "divergences::div_asy_01_forced_finalization_at_trap_boundaries"
+subject_gate = "G1 (NUC.20)"
+
+[[divergence]]
+id = "DIV-ASY-02"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; §7.9; §7.14 NUC.16; DEC-03"
+asupersync = "Outcome::Panicked from catch_unwind around each task"
+nucleus = "A user thread's fatal fault yields Panicked for its region; kernel panics are contained only at the component boundary"
+reason = "A kernel cannot unwind arbitrary core state"
+fos_reference_op = "kernel_profile::KernelProfile::fault_user_thread; kernel_profile::KernelProfile::kernel_panic_at"
+test = "divergences::div_asy_02_user_fault_panics_region_and_kernel_panic_component_boundary"
+subject_gate = "G1 (NUC.16)"
+
+[[divergence]]
+id = "DIV-ASY-03"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; §7.5; §7.14 NUC.02; §8.1; DEC-03"
+asupersync = "Budget::meet combines every field and takes the maximum priority"
+nucleus = "meet covers the deadline and the priority ceiling only and takes the minimum ceiling; quantities are carved, with escrow as a separate term; donation across a call takes the maximum priority"
+reason = "A child must not outrank its parent; a server must not run below its caller; a carved quantity needs no meet"
+fos_reference_op = "Budget::meet_attributes; Op::CarveBudget; Op::Reserve; kernel_profile::KernelProfile::donate_priority / end_priority_donation"
+test = "divergences::div_asy_03_budget_meet_carve_escrow_and_priority_donation"
+subject_gate = "G0 (NUC.02); G1 (NUC.03, NUC.07)"
+
+[[divergence]]
+id = "DIV-ASY-04"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; §7.3; §7.14 NUC.02, NUC.13; DEC-03"
+asupersync = "A task belongs to one region"
+nucleus = "A thread can also be a counted guest of another region while it runs under that region's Cx"
+reason = "Servers and cx_enter run under foreign contexts; quiescence must count them"
+fos_reference_op = "Op::EnterGuest / Op::SpendGuestCpu / Op::ChargeGuest / Op::LeaveGuest"
+test = "divergences::div_asy_04_counted_guest_of_another_region"
+subject_gate = "G0 (NUC.02); G1 (NUC.13)"
+
+[[divergence]]
+id = "DIV-ASY-05"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; §7.5; §7.14 NUC.02; §8.1; DEC-03"
+asupersync = "cost_quota is one number; poll_quota counts polls"
+nucleus = "A vector of resource dimensions; a timeslice"
+reason = "The kernel meters real resources and preempts"
+fos_reference_op = "Budget / Traffic / Op::Charge / Op::SpendCpu; kernel_profile::KernelProfile::configure_timeslice / run_timeslice"
+test = "divergences::div_asy_05_resource_dimension_vector_and_timeslice_preemption"
+subject_gate = "G0 (NUC.02); G1 (NUC.03)"
+
+[[divergence]]
+id = "DIV-ASY-06"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; §7.1; §7.7; §7.14 NUC.01, NUC.13; DEC-03"
+asupersync = "Capability row of five booleans"
+nucleus = "Coarse effect mask in Cx plus per-object handles"
+reason = "Objects need individual authority"
+fos_reference_op = "kernel_profile::Cx::derive; kernel_profile::KernelProfile::authorize_handle_op"
+test = "divergences::div_asy_06_coarse_cx_effect_mask_and_per_object_handles"
+subject_gate = "G0 (NUC.01); G1 (NUC.13)"
+
+[[divergence]]
+id = "DIV-ASY-07"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; §8.1; §6 FRM.06; DEC-03"
+asupersync = "No interrupt context"
+nucleus = "Handlers run with IrqCx, own no obligations, and may only enqueue"
+reason = "Interrupts cannot join a region"
+fos_reference_op = "kernel_profile::KernelProfile::irq_join_region / irq_reserve_obligation / irq_enqueue / drain_irq_events"
+test = "divergences::div_asy_07_irq_cx_owns_no_obligations_and_only_enqueues"
+subject_gate = "G1 (FRM.06)"
+
+[[divergence]]
+id = "DIV-ASY-08"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; §7.3; §7.14 NUC.02; DEC-03"
+asupersync = "Asynchronous finalizers"
+nucleus = "Kernel finalizers are bounded synchronous actions; user cleanup runs during Draining"
+reason = "Finalization must terminate without scheduling user code"
+fos_reference_op = "Op::DrainUntil / Op::SpendCleanup / Op::Finalize; kernel_profile::KernelProfile::register_kernel_finalizer / run_sync_kernel_finalizers"
+test = "divergences::div_asy_08_bounded_sync_kernel_finalizers_and_draining_cleanup"
+subject_gate = "G0 (NUC.02)"

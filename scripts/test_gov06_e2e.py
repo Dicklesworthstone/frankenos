@@ -599,6 +599,8 @@ def copy_base_registries(dst_root: Path, *, include_deps: bool = True) -> Path:
         "proof_manifest.toml",
         "linux_abi.toml",
         "linux_abi_observations.json",
+        "linux_abi_layouts.json",
+        "linux_abi_constants.json",
     ]
     if include_deps:
         files.append("deps.toml")

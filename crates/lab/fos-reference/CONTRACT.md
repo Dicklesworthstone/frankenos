@@ -22,13 +22,15 @@ During a timed drain the local member can finish before the last visiting guest.
 
 `QueueService` requires the funded profile. Reserve one protected CPU unit from the open member at home or from the current guest's entered region before exposing a pending turn (§7.5). The lab scheduler holds this zero-cost ticket. Its identity and payer survive cancellation and member exit. A user permit cannot retire it. The liable account cannot finalize while the ticket is pending. `FinishService` returns the unit exactly once on completion, including a typed refusal. `Retired` describes scheduler cleanup and says nothing about the effect. `AbandonService` spends the reserved unit and records a terminal `Leaked` fault. Neither operation grants permission to dispatch.
 
+`kernel_profile` (`src/kernel_profile.rs`) encodes all eight plan §7.11 divergences registered in `registries/divergences.toml` (`DIV-ASY-01`..`DIV-ASY-08`, tested 1:1 in `tests/divergences.rs`) using only `std` maps and integers with zero Nucleus imports: forced finalization at trap boundaries (`force_finalize_at_trap`), user fault `Outcome::Panicked` and component-boundary panic containment (`fault_user_thread`, `kernel_panic_at`), ordering-attribute `Budget::meet_attributes` plus cross-call `donate_priority`, counted guest scopes, resource-dimension vector plus preemptive `Timeslice`, coarse `Cx` `EffectMask` paired with per-object handles (`authorize_handle_op`), `IrqCx` deferred-event enqueueing only, and bounded synchronous kernel finalizers during `Finalizing` separated from user cleanup during `Draining`.
+
 ## Contract metadata
 
 - **Package:** `fos-reference`
 - **Purpose:** Independent, executable sequential specification model of the Nucleus object, capability handle, rights attenuation, revocation, funded region tree, obligation linearity, and budget conservation semantics (`NUC.01`, `NUC.02`, `LAB.11`).
 - **Layer:** lab
 - **Principal:** Caller-owned reference model library (consumed by `fos-lab`, `fos-oracle-readiness`, and `fos-refine`; never imported by Nucleus or Frame production crates).
-- **Provided Interfaces:** `Model`, region/object/handle/obligation/budget transition APIs, and census inspection methods (`src/lib.rs`).
+- **Provided Interfaces:** `Model`, region/object/handle/obligation/budget transition APIs, `Budget::meet_attributes`, `kernel_profile` (`KernelProfile`, `Outcome`, `ContainmentResult`, `ForcedFinalizeRecord`, `CallId`, `Timeslice`, `TimesliceStep`, `EffectMask`, `Cx`, `IrqCx`, `IrqEvent`, `KernelFinalizer`), and census inspection methods (`src/lib.rs`, `src/kernel_profile.rs`).
 - **Consumed Interfaces:** none (root workspace `std`-only crate, zero external crates).
 - **Grants:** none (caller-supplied — pure in-memory reference state machine with zero I/O, clock, or OS authority).
 - **Effects:** R0 (census and state inspection), R1 (pure in-memory state transitions with atomic rollback on refusal).

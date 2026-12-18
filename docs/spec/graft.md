@@ -58,6 +58,74 @@ version and its ISA. Check the registry and generated lookup against every
 observed pair, including number zero. The initial rows are all absent in
 Graft. Linux observations grant no implementation, decoder or tier credit.
 
+The first layout is `struct stat` as the `fstat` call writes it. The two ISAs
+diverge: the order of mode and link count differs, as does the stride.
+`scripts/probe_linux_layouts.py` runs as root on Linux. The tracer
+names the call and its number from one library `fstat`. A child then sets two
+controlled variants of a private file: size, mode, link count, owner, group,
+access and modification times. It calls that number raw into caller-owned
+buffers prefilled with two sentinel bytes, at four start alignments. Every byte
+up to the stride must be written, nothing before the start may change and
+the record must repeat exactly. A field is admitted only where the library's
+value for it appears in every raw result, at exactly one position aligned to
+its span. A missing, duplicated or misaligned value rejects the whole record.
+The trace must name the same call and number for all 18 events. The probe
+keeps offsets, spans, stride, the derived alignment and the ordered call names
+and numbers. It never keeps inode, device or clock values, paths or descriptors.
+`registries/linux_abi_layouts.json` retains one observation per ISA, bound to
+the probe's digest. Layout rows in a registry that names its `reference` are
+admitted only as their own ISA's retained observation (`probe:sentinel-v1-<isa>`).
+Each observed field needs a row, and the generator recomputes each derivation
+check. An untraceable offset, another probe version, a missing row and a
+substituted ISA are each rejected. Spans are lower bounds, not field widths.
+Inode, device, block and change-time fields stay unobserved until a probe can
+control them. Every observation so far identifies fields through one library
+(musl 1.2.5 under CPython) and involves no compiler. `registry-check` applies
+the same binding to layouts and constants, independently of the generator. It
+rechecks each retained observation's own derivation: one traced call, field
+alignment within the stride, distinct values, and single bits for open and
+poll. An ISA-mismatched value or another probe version is `UnsupportedAbiSource`.
+An observed fact without a row is `MissingAbiSource`. A malformed observation is
+a `ParseError` on `layout_reference` or `constant_reference`. The second-library
+and compiler repeat (`fos-rmv01`) blocks GFT.01. Until then these rows are Hosted
+observations and grant no Graft implementation credit.
+
+Tier 0 consumes 27 more flag values and two more call numbers. These are 15
+errno values, the create, truncate and close-on-exec open flags, three whence
+values, four poll bits, two tty requests, and the thread exit and process exit
+numbers. No manual page gives their numbers, so
+`scripts/probe_linux_constants.py` learns each one from the outside, as root
+on Linux. Each value needs a second witness before the probe keeps it:
+- An errno value comes from the condition its manual page names, and the C
+  library's own name for that value must agree.
+- An open flag is the single bit, of 29 scanned, that creates, truncates or
+  closes the descriptor on exec.
+- A whence value is identified by where it moves an offset.
+- A hang-up or error bit is reported when no events were requested. An input or
+  output bit must be set exactly when its pipe end is ready.
+- The trace recorder names the tty requests and the exit numbers. Raw requests
+  must behave as `ioctl_tty(2)` says on a pseudo-terminal and fail with ENOTTY
+  on a regular file.
+
+In either case the C library's constant must name the same value.
+`registries/linux_abi_constants.json` retains one observation per ISA, from two
+runs on each of two boots. Rows sourced `probe:constants-v1-<isa>` must equal
+their own ISA's retained value, and each observed value needs a row. The
+values agree on both ISAs except the exit numbers. The process-exit
+calls stay absent.
+
+The generator writes the module Tier 0 consumes,
+`crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`, for both ISAs
+at once. Each ISA gets a number-to-call lookup, and every flag is typed for the
+Graft boundary. A flag sits in the shared module only while both ISAs observe
+the same value. A divergent flag therefore stops compiling instead of borrowing
+the other ISA's value. Tier 0 re-exports the generated names and defines no
+ABI constant or numbered dispatch of its own. The GFT.01 suite regenerates the
+module and requires it byte for byte. It rejects a hand edit, a lookup missing
+one Arm row, a handwritten constant in Tier 0 and a changed call status.
+`fos-boot` keeps its own Linux constants for now (`fos-58ky4`). It must move
+to the same generated module before GFT.01 can close.
+
 Capture the raw entry including architecture, instruction pointer, call
 number and six full-width arguments. Run the inherited filter stack first,
 including after debugger substitution. Only on allowance look up the number,
@@ -111,6 +179,15 @@ An omitted call, swapped source, stale probe digest or wrong number fails.
 The trace workload uses a private memory file and an anonymous pipe. It
 requires access to its own procfs entries. An observer that cannot trace
 its own child supplies zero evidence.
+On each Linux ISA, as root, run `python3 -IB scripts/test_graft_spec.py --probe-layouts`.
+It observes `struct stat` afresh and compares it with the generated offsets and
+the retained observation. The report names the first differing key. An
+unprivileged or non-Linux host exits 2.
+On each Linux ISA, as root with devpts mounted, run
+`python3 -IB scripts/test_graft_spec.py --probe-constants`. It observes every
+consumed constant afresh. It compares them with the retained observation and
+with the generated consumer module, and names the first differing key or the
+stale module. A host without a pseudo-terminal, strace or root exits 2.
 On each Linux ISA run `python3 -IB scripts/test_graft_spec.py --probe-open-modes`.
 The probe reports only the ISA, source and registry digests, case, operation, expected
 and observed result, and counts. Unsupported hosts exit 2.

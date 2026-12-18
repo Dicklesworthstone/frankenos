@@ -2,6 +2,8 @@
 //! A region index or ticket is a model coordinate, never an OS capability.
 #![forbid(unsafe_code)]
 
+pub mod kernel_profile;
+
 use std::collections::BTreeMap;
 
 pub type Region = usize;
@@ -120,6 +122,23 @@ impl Budget {
             priority_ceiling: u8::MAX,
             deadline: u64::MAX,
         }
+    }
+
+    /// Nucleus `meet` covers ordering attributes only (deadline and priority ceiling)
+    /// and takes the **minimum** ceiling so a child never outranks its parent (§7.11,
+    /// `DIV-ASY-03`). Consumable quantities are carved rather than met.
+    pub const fn meet_attributes(self, other: Self) -> (u8, u64) {
+        let ceiling = if self.priority_ceiling < other.priority_ceiling {
+            self.priority_ceiling
+        } else {
+            other.priority_ceiling
+        };
+        let deadline = if self.deadline < other.deadline {
+            self.deadline
+        } else {
+            other.deadline
+        };
+        (ceiling, deadline)
     }
 }
 
@@ -391,6 +410,7 @@ pub enum Refusal {
     Denied,
 }
 
+#[derive(Clone, Debug)]
 pub struct Model(State);
 
 impl Model {
@@ -574,8 +594,9 @@ impl Model {
         self.at_home(parent)?;
         let payer = self.account(parent)?;
         // kp.budget.meet_attributes (K3): the minimum ceiling, unlike asupersync's `combine`.
-        grant.priority_ceiling = grant.priority_ceiling.min(payer.grant.priority_ceiling);
-        grant.deadline = grant.deadline.min(payer.grant.deadline);
+        let (priority_ceiling, deadline) = grant.meet_attributes(payer.grant);
+        grant.priority_ceiling = priority_ceiling;
+        grant.deadline = deadline;
         grant.memory_limit = grant.memory_limit.min(payer.grant.memory_limit);
         if grant.deadline <= now {
             return Err(Refusal::DeadlineElapsed);
@@ -1071,6 +1092,160 @@ impl Model {
             Op::Close(id) => self.advance(id, Phase::Finalizing)?,
         }
         Ok(Reply::Done)
+    }
+
+    pub(crate) fn lookup_entry(&self, h: Handle) -> Result<Entry, Refusal> {
+        self.lookup(h)
+    }
+
+    /// Propagate cancellation from a user fault or contained component panic without
+    /// rejecting a region that is already `Closing` or `Draining` (§7.11 `DIV-ASY-02`).
+    pub(crate) fn cancel_for_fault(&mut self, id: Region) -> Result<(), Refusal> {
+        if id == ROOT {
+            return Err(Refusal::Denied);
+        }
+        let phase = self.account(id)?.phase;
+        if phase == Phase::Closed {
+            return Err(Refusal::WrongPhase);
+        }
+        if phase == Phase::Open {
+            self.0.accounts[id].request_cancel(CancelKind::User);
+        }
+        for child in id + 1..self.0.accounts.len() {
+            if let Some(p) = self.0.accounts[child].parent
+                && self.0.accounts[p].phase != Phase::Open
+            {
+                self.0.accounts[child].request_cancel(CancelKind::ParentCancelled);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserve protected CPU units for a bounded synchronous kernel finalizer (`DIV-ASY-08`).
+    pub(crate) fn reserve_finalizer_cpu(&mut self, id: Region, units: u64) -> Result<(), Refusal> {
+        self.open(id)?;
+        self.0.accounts[id].admit(0, units)
+    }
+
+    /// Charge reserved CPU units for a synchronous kernel finalizer during `Phase::Finalizing`.
+    pub(crate) fn charge_finalizer_cpu(&mut self, id: Region, units: u64) -> Result<(), Refusal> {
+        let account = self.account(id)?;
+        if account.phase != Phase::Finalizing {
+            return Err(Refusal::WrongPhase);
+        }
+        if let Some(held) = account.cpu_protected
+            && held < units
+        {
+            return Err(Refusal::Exhausted);
+        }
+        self.0.accounts[id].charge_teardown(units);
+        Ok(())
+    }
+
+    /// Forced finalization at a trap boundary once cleanup has expired (§7.11 `DIV-ASY-01`,
+    /// §7.12, `NUC.20`). Validates every precondition before mutating state so refusals are
+    /// atomic (K2) and preserves exact hierarchical budget conservation (K6).
+    ///
+    /// Returns `(leaked_permits, detached_guests)`.
+    pub(crate) fn force_finalize_expired(&mut self, id: Region) -> Result<(usize, usize), Refusal> {
+        if id == ROOT {
+            return Err(Refusal::Denied);
+        }
+        let a = self.account(id)?;
+        if a.phase != Phase::Draining || a.cleanup != Cleanup::Expired {
+            return Err(Refusal::WrongPhase);
+        }
+        let parent = a.parent.ok_or(Refusal::Denied)?;
+        let live_children = self
+            .0
+            .accounts
+            .iter()
+            .any(|c| c.parent == Some(id) && c.phase != Phase::Closed);
+        let pending_service_turns = self.0.tickets.iter().any(|t| {
+            t.owner == id
+                && t.kind == ObligationKind::ServiceTurn
+                && t.decision == Decision::Reserved
+        });
+        if live_children || pending_service_turns {
+            return Err(Refusal::Busy);
+        }
+        let p = &self.0.accounts[parent];
+        let available_traffic = p.traffic_free.checked(a.traffic_free, u64::checked_add)?;
+        let spent_traffic = p.traffic_spent.checked(a.traffic_spent, u64::checked_add)?;
+
+        // Outbound guests owned by this region are unwound first.
+        for index in (0..self.0.guests.len()).rev() {
+            let g = self.0.guests[index];
+            if g.active && g.home == id {
+                self.0.accounts[g.region].charge_teardown(1);
+                self.retire_guest(index);
+            }
+        }
+
+        // Inbound guests still visiting this expired region are detached; their home
+        // threads survive under their own `Cx` (§7.12).
+        let mut detached_guests = 0usize;
+        for index in (0..self.0.guests.len()).rev() {
+            let g = self.0.guests[index];
+            if g.active && g.region == id {
+                self.0.accounts[id].charge_teardown(1);
+                self.0.guests[index].active = false;
+                detached_guests += 1;
+            }
+        }
+
+        // Unsettled user semaphore permits held by this region are aborted as Leaked,
+        // refunding escrow to free while consuming their teardown reserve.
+        let mut leaked_permits = 0usize;
+        for t in &mut self.0.tickets {
+            if t.owner == id
+                && t.kind == ObligationKind::SemaphorePermit
+                && t.decision == Decision::Reserved
+            {
+                let payer = &mut self.0.accounts[id];
+                payer.escrow -= t.amount;
+                payer.free += t.amount;
+                payer.charge_teardown(1);
+                t.decision = Decision::Leaked;
+                leaked_permits += 1;
+            }
+        }
+
+        // Transition through Finalizing -> Closed, revoking home objects, clearing owned
+        // entries, charging remaining protected teardown units once, and rolling balances up.
+        let a = &self.0.accounts[id];
+        let (free, spent) = (a.free, a.spent);
+        let guarantee = a.grant.memory_guarantee;
+        let cpu_return = a.cpu_free + a.cpu_grace.unwrap_or(0);
+        let remaining = a.cpu_protected.unwrap_or(0);
+        let retiring = &mut self.0.accounts[id];
+        retiring.phase = Phase::Finalizing;
+        retiring.traffic_free = Traffic::ZERO;
+        retiring.memory_local = 0;
+        retiring.memory_unassigned = 0;
+        retiring.charge_teardown(remaining);
+        let cpu_spent = retiring.cpu_spent;
+        self.0.entries.retain(|_, e| e.owner != id);
+        for object in &mut self.0.objects {
+            if object.home == id {
+                object.revoked = true;
+            }
+        }
+        let p = &mut self.0.accounts[parent];
+        p.traffic_free = available_traffic;
+        p.traffic_spent = spent_traffic;
+        p.free += free;
+        p.memory_unassigned += guarantee;
+        p.spent += spent;
+        p.cpu_free += cpu_return;
+        p.cpu_spent += cpu_spent;
+        let retired = &mut self.0.accounts[id];
+        retired.free = 0;
+        retired.cpu_free = 0;
+        retired.cpu_grace = None;
+        retired.phase = Phase::Closed;
+
+        Ok((leaked_permits, detached_guests))
     }
 }
 

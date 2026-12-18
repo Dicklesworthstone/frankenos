@@ -1,0 +1,96 @@
+{
+  "x86_64": {
+    "source": "probe:constants-v1-x86_64",
+    "isa": "x86_64",
+    "embedding": "Hosted",
+    "observer_sha256": "0553da5946df1b536b4afe07e8abca34da69626cb59ce5598fe7082accf69a96",
+    "syscalls": {
+      "exit": 60,
+      "exit_group": 231
+    },
+    "errno": {
+      "EPERM": 1,
+      "ENOENT": 2,
+      "EINTR": 4,
+      "EBADF": 9,
+      "ECHILD": 10,
+      "EAGAIN": 11,
+      "ENOMEM": 12,
+      "EACCES": 13,
+      "EFAULT": 14,
+      "EEXIST": 17,
+      "EINVAL": 22,
+      "ENOTTY": 25,
+      "ESPIPE": 29,
+      "ERANGE": 34,
+      "ENOSYS": 38
+    },
+    "open": {
+      "O_CREAT": 64,
+      "O_TRUNC": 512,
+      "O_CLOEXEC": 524288
+    },
+    "seek": {
+      "SEEK_SET": 0,
+      "SEEK_CUR": 1,
+      "SEEK_END": 2
+    },
+    "poll": {
+      "POLLIN": 1,
+      "POLLOUT": 4,
+      "POLLERR": 8,
+      "POLLHUP": 16
+    },
+    "ioctl": {
+      "TCGETS": 21505,
+      "TIOCGWINSZ": 21523
+    }
+  },
+  "aarch64": {
+    "source": "probe:constants-v1-aarch64",
+    "isa": "aarch64",
+    "embedding": "Hosted",
+    "observer_sha256": "0553da5946df1b536b4afe07e8abca34da69626cb59ce5598fe7082accf69a96",
+    "syscalls": {
+      "exit": 93,
+      "exit_group": 94
+    },
+    "errno": {
+      "EPERM": 1,
+      "ENOENT": 2,
+      "EINTR": 4,
+      "EBADF": 9,
+      "ECHILD": 10,
+      "EAGAIN": 11,
+      "ENOMEM": 12,
+      "EACCES": 13,
+      "EFAULT": 14,
+      "EEXIST": 17,
+      "EINVAL": 22,
+      "ENOTTY": 25,
+      "ESPIPE": 29,
+      "ERANGE": 34,
+      "ENOSYS": 38
+    },
+    "open": {
+      "O_CREAT": 64,
+      "O_TRUNC": 512,
+      "O_CLOEXEC": 524288
+    },
+    "seek": {
+      "SEEK_SET": 0,
+      "SEEK_CUR": 1,
+      "SEEK_END": 2
+    },
+    "poll": {
+      "POLLIN": 1,
+      "POLLOUT": 4,
+      "POLLERR": 8,
+      "POLLHUP": 16
+    },
+    "ioctl": {
+      "TCGETS": 21505,
+      "TIOCGWINSZ": 21523
+    }
+  }
+}

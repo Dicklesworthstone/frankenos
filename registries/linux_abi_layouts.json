@@ -1,0 +1,272 @@
+{
+  "x86_64": {
+    "source": "probe:sentinel-v1-x86_64",
+    "isa": "x86_64",
+    "embedding": "Hosted",
+    "observer_sha256": "f44075060cb78412e46113734d32d594f53c9ea321d67d1f7daaaef0c00d785f",
+    "alignments": [
+      0,
+      1,
+      3,
+      8
+    ],
+    "sentinels": [
+      165,
+      90
+    ],
+    "variants": 2,
+    "events": [
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ],
+      [
+        "fstat",
+        5
+      ]
+    ],
+    "layouts": {
+      "stat": {
+        "stride": 144,
+        "align": 8,
+        "fields": {
+          "st_size": {
+            "offset": 48,
+            "span": 5
+          },
+          "st_mode": {
+            "offset": 24,
+            "span": 2
+          },
+          "st_nlink": {
+            "offset": 16,
+            "span": 2
+          },
+          "st_uid": {
+            "offset": 28,
+            "span": 4
+          },
+          "st_gid": {
+            "offset": 32,
+            "span": 4
+          },
+          "st_atime": {
+            "offset": 72,
+            "span": 5
+          },
+          "st_atime_nsec": {
+            "offset": 80,
+            "span": 4
+          },
+          "st_mtime": {
+            "offset": 88,
+            "span": 5
+          },
+          "st_mtime_nsec": {
+            "offset": 96,
+            "span": 4
+          }
+        }
+      }
+    }
+  },
+  "aarch64": {
+    "source": "probe:sentinel-v1-aarch64",
+    "isa": "aarch64",
+    "embedding": "Hosted",
+    "observer_sha256": "f44075060cb78412e46113734d32d594f53c9ea321d67d1f7daaaef0c00d785f",
+    "alignments": [
+      0,
+      1,
+      3,
+      8
+    ],
+    "sentinels": [
+      165,
+      90
+    ],
+    "variants": 2,
+    "events": [
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ],
+      [
+        "fstat",
+        80
+      ]
+    ],
+    "layouts": {
+      "stat": {
+        "stride": 128,
+        "align": 8,
+        "fields": {
+          "st_size": {
+            "offset": 48,
+            "span": 5
+          },
+          "st_mode": {
+            "offset": 16,
+            "span": 2
+          },
+          "st_nlink": {
+            "offset": 20,
+            "span": 2
+          },
+          "st_uid": {
+            "offset": 24,
+            "span": 4
+          },
+          "st_gid": {
+            "offset": 28,
+            "span": 4
+          },
+          "st_atime": {
+            "offset": 72,
+            "span": 5
+          },
+          "st_atime_nsec": {
+            "offset": 80,
+            "span": 4
+          },
+          "st_mtime": {
+            "offset": 88,
+            "span": 5
+          },
+          "st_mtime_nsec": {
+            "offset": 96,
+            "span": 4
+          }
+        }
+      }
+    }
+  }
+}

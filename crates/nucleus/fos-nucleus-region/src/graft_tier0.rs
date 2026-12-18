@@ -25,50 +25,23 @@ use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 use fos_nucleus_object::Rights;
 
-/// Published POSIX / System V errno constants (positive magnitudes; syscalls return `-errno`).
-pub const EPERM: i64 = 1;
-pub const ENOENT: i64 = 2;
-pub const EINTR: i64 = 4;
-pub const EBADF: i64 = 9;
-pub const ECHILD: i64 = 10;
-pub const EAGAIN: i64 = 11;
-pub const ENOMEM: i64 = 12;
-pub const EACCES: i64 = 13;
-pub const EFAULT: i64 = 14;
-pub const EEXIST: i64 = 17;
-pub const EINVAL: i64 = 22;
-pub const ENOTTY: i64 = 25;
-pub const ESPIPE: i64 = 29;
-pub const ERANGE: i64 = 34;
-pub const ENOSYS: i64 = 38;
+/// Linux ABI tables generated from `registries/linux_abi.toml` (GOV.07, plan §32.7). Every
+/// number and flag Tier 0 consumes comes from here; none is written in this file.
+pub mod linux_abi;
 
-/// Published POSIX `openat(2)` / `lseek(2)` constants (clean-room §32.7: POSIX / man2/open.2).
-pub const AT_FDCWD: i64 = -100;
-pub const O_RDONLY: u64 = 0;
-pub const O_WRONLY: u64 = 1;
-pub const O_RDWR: u64 = 2;
-pub const O_CREAT: u64 = 0o100;
-pub const O_TRUNC: u64 = 0o1000;
-pub const O_CLOEXEC: u64 = 0o200_0000;
-pub const SEEK_SET: u64 = 0;
-pub const SEEK_CUR: u64 = 1;
-pub const SEEK_END: u64 = 2;
-
-/// Published Linux process-exit syscall numbers (`_exit(2)`, `exit_group(2)`).
-pub const SYS_EXIT_X86_64: u64 = 60;
-pub const SYS_EXIT_GROUP_X86_64: u64 = 231;
-pub const SYS_EXIT_AARCH64: u64 = 93;
-pub const SYS_EXIT_GROUP_AARCH64: u64 = 94;
-
-/// Published POSIX poll/epoll readiness bits.
-pub const POLLIN: u32 = 0x0001;
-pub const POLLOUT: u32 = 0x0004;
-pub const POLLERR: u32 = 0x0008;
-pub const POLLHUP: u32 = 0x0010;
-
-/// Published TTY ioctl request identifiers (System V / POSIX termios).
-pub const IOCTL_TCGETS: u64 = 0x5401;
-pub const IOCTL_TIOCGWINSZ: u64 = 0x5413;
+/// errno magnitudes; syscalls return `-errno`.
+pub use linux_abi::common::errno::{
+    EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, ENOENT, ENOMEM, ENOSYS, ENOTTY,
+    EPERM, ERANGE, ESPIPE,
+};
+/// TTY ioctl requests.
+pub use linux_abi::common::ioctl::{TCGETS as IOCTL_TCGETS, TIOCGWINSZ as IOCTL_TIOCGWINSZ};
+/// `openat(2)` flags.
+pub use linux_abi::common::open::{O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
+/// poll and epoll readiness bits.
+pub use linux_abi::common::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
+/// `lseek(2)` whence values.
+pub use linux_abi::common::seek::{SEEK_CUR, SEEK_END, SEEK_SET};
 
 /// Fixed sealed native gateway address shared by both personas (`fos-pi9y`).
 pub const SEALED_GATEWAY_ADDR: u64 = 0x0000_7FFF_F000_0000;
@@ -96,59 +69,14 @@ pub enum ProcessPersona {
     Hybrid,
 }
 
-/// Clean-room probed Tier 0 syscall set from `registries/linux_abi.toml`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tier0Call {
-    Read,
-    Write,
-    Close,
-    Lseek,
-    Pread64,
-    Pwrite64,
-    Readv,
-    Writev,
-    Getpid,
-    Getppid,
-    Getuid,
-    Geteuid,
-    Getgid,
-    Getegid,
-    Uname,
-    Getcwd,
-    Fsync,
-    Fdatasync,
-    Ftruncate,
-    Openat,
-    Pipe2,
-    MemfdCreate,
-}
+/// The registered call set. A new registry row adds a variant every match here must handle.
+pub use linux_abi::Syscall as Tier0Call;
 
-/// Map `(TargetIsa, syscall_nr)` strictly per `registries/linux_abi.toml` (clean-room §32.7).
+/// Map `(TargetIsa, syscall_nr)` through the ISA's generated table (clean-room §32.7).
 pub fn decode_probed_syscall(isa: TargetIsa, nr: u64) -> Option<Tier0Call> {
-    match (isa, nr) {
-        (TargetIsa::X86_64, 0) | (TargetIsa::Aarch64, 63) => Some(Tier0Call::Read),
-        (TargetIsa::X86_64, 1) | (TargetIsa::Aarch64, 64) => Some(Tier0Call::Write),
-        (TargetIsa::X86_64, 3) | (TargetIsa::Aarch64, 57) => Some(Tier0Call::Close),
-        (TargetIsa::X86_64, 8) | (TargetIsa::Aarch64, 62) => Some(Tier0Call::Lseek),
-        (TargetIsa::X86_64, 17) | (TargetIsa::Aarch64, 67) => Some(Tier0Call::Pread64),
-        (TargetIsa::X86_64, 18) | (TargetIsa::Aarch64, 68) => Some(Tier0Call::Pwrite64),
-        (TargetIsa::X86_64, 19) | (TargetIsa::Aarch64, 65) => Some(Tier0Call::Readv),
-        (TargetIsa::X86_64, 20) | (TargetIsa::Aarch64, 66) => Some(Tier0Call::Writev),
-        (TargetIsa::X86_64, 39) | (TargetIsa::Aarch64, 172) => Some(Tier0Call::Getpid),
-        (TargetIsa::X86_64, 63) | (TargetIsa::Aarch64, 160) => Some(Tier0Call::Uname),
-        (TargetIsa::X86_64, 74) | (TargetIsa::Aarch64, 82) => Some(Tier0Call::Fsync),
-        (TargetIsa::X86_64, 75) | (TargetIsa::Aarch64, 83) => Some(Tier0Call::Fdatasync),
-        (TargetIsa::X86_64, 77) | (TargetIsa::Aarch64, 46) => Some(Tier0Call::Ftruncate),
-        (TargetIsa::X86_64, 79) | (TargetIsa::Aarch64, 17) => Some(Tier0Call::Getcwd),
-        (TargetIsa::X86_64, 102) | (TargetIsa::Aarch64, 174) => Some(Tier0Call::Getuid),
-        (TargetIsa::X86_64, 104) | (TargetIsa::Aarch64, 176) => Some(Tier0Call::Getgid),
-        (TargetIsa::X86_64, 107) | (TargetIsa::Aarch64, 175) => Some(Tier0Call::Geteuid),
-        (TargetIsa::X86_64, 108) | (TargetIsa::Aarch64, 177) => Some(Tier0Call::Getegid),
-        (TargetIsa::X86_64, 110) | (TargetIsa::Aarch64, 173) => Some(Tier0Call::Getppid),
-        (TargetIsa::X86_64, 257) | (TargetIsa::Aarch64, 56) => Some(Tier0Call::Openat),
-        (TargetIsa::X86_64, 293) | (TargetIsa::Aarch64, 59) => Some(Tier0Call::Pipe2),
-        (TargetIsa::X86_64, 319) | (TargetIsa::Aarch64, 279) => Some(Tier0Call::MemfdCreate),
-        _ => None,
+    match isa {
+        TargetIsa::X86_64 => linux_abi::x86_64::lookup(nr),
+        TargetIsa::Aarch64 => linux_abi::aarch64::lookup(nr),
     }
 }
 
@@ -428,8 +356,8 @@ impl GraftTier0Runtime {
             Some(Tier0Call::Getppid) => Ok(p.ppid as i64),
             Some(Tier0Call::Getuid | Tier0Call::Geteuid) => Ok(i64::from(p.uid)),
             Some(Tier0Call::Getgid | Tier0Call::Getegid) => Ok(i64::from(p.gid)),
-            Some(_) => Ok(0),
-            None => {
+            // Process exit is never a raw trap here; it stays a recorded gap.
+            Some(Tier0Call::Exit | Tier0Call::ExitGroup) | None => {
                 self.gap_records
                     .try_push(
                         UnsupportedCallGapRecord {
@@ -443,6 +371,7 @@ impl GraftTier0Runtime {
                     .map_err(|_| GraftError::OutOfMemory)?;
                 Ok(-ENOSYS)
             }
+            Some(_) => Ok(0),
         }
     }
 
@@ -2043,16 +1972,6 @@ impl<'a> ZoneProcIo<'a> {
         budget: &mut AllocBudget,
     ) -> Result<i64, GraftExecFault> {
         self.syscalls_executed += 1;
-        // Published Linux process-exit ABI (`_exit(2)`, `exit_group(2)`).
-        if matches!(
-            (self.isa, nr),
-            (TargetIsa::X86_64, SYS_EXIT_X86_64 | SYS_EXIT_GROUP_X86_64)
-                | (TargetIsa::Aarch64, SYS_EXIT_AARCH64 | SYS_EXIT_GROUP_AARCH64)
-        ) {
-            self.exited = Some((args[0] & 0xFF) as i32);
-            return Ok(0);
-        }
-
         let Some(call) = decode_probed_syscall(self.isa, nr) else {
             // Unfiltered unknown syscall -> record gap via GraftTier0Runtime and return -ENOSYS!
             let res = graft
@@ -2062,6 +1981,12 @@ impl<'a> ZoneProcIo<'a> {
         };
 
         match call {
+            // Published Linux process-exit ABI (`_exit(2)`, `exit_group(2)`).
+            Tier0Call::Exit | Tier0Call::ExitGroup => {
+                self.exited = Some((args[0] & 0xFF) as i32);
+                Ok(0)
+            }
+
             Tier0Call::Getpid
             | Tier0Call::Getppid
             | Tier0Call::Getuid

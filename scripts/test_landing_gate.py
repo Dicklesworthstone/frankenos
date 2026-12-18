@@ -580,7 +580,8 @@ class Landing(unittest.TestCase):
     def test_cargo_inventory_rejects_new_renamed_disabled_and_missing_targets(self):
         metadata = gate.cargo_metadata()
         reviewed = gate.inventory(metadata)
-        self.assertEqual(len(reviewed), 21)
+        self.assertEqual(len(reviewed), 22)
+        self.assertEqual(reviewed["tests/divergences.rs divergences"], "divergences")
         self.assertEqual(reviewed["tests/graft.rs graft"], "graft")
         self.assertEqual(reviewed["tests/locking.rs locking"], "locking")
         self.assertEqual(reviewed["Doc-tests fos_seam"], "Evidence")
@@ -614,7 +615,7 @@ class Landing(unittest.TestCase):
         seam = next(d for d in packages["fos-lab"]["dependencies"] if d["name"] == "fos-seam")
         packages["fos-reference"]["dependencies"].append(
             dict(seam, rename="helper", kind="build", optional=True))
-        self.assertEqual(len(gate.inventory(data)), 21)
+        self.assertEqual(len(gate.inventory(data)), 22)
         self.assertEqual(cargo.scaffold_edges(data),
                          sorted(expected + [("fos-reference", "fos-seam", "build")]))
 

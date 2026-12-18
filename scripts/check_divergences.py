@@ -1,0 +1,929 @@
+#!/usr/bin/env python3
+"""LAB.11 G0 divergence registry verifier (`fos-c9pv9`, plan §7.11, §29.3, DEC-03).
+
+Validates `registries/divergences.toml` against `crates/lab/fos-reference`:
+  1. Every one of the 8 plan §7.11 asupersync-to-Nucleus divergences (`DIV-ASY-01`..`DIV-ASY-08`)
+     is registered once with required fields and a permitted plan reference.
+  2. Every row names a `fos-reference` integration test (`<target>::<fn>`) that exists in source
+     and is not `#[ignore]`; any test in `crates/lab/fos-reference/tests/divergences.rs` named
+     by no row is reported and rejected.
+  3. When given a `cargo test` log (`--test-log`), every named test must have executed and passed
+     with nonzero pass count and zero failures/ignores.
+  4. `crates/lab/fos-reference` independence (plan §29.3): zero Cargo dependencies and zero
+     `fos_nucleus` / `fos-nucleus` references.
+  5. When given differential campaign outputs (`--refine-4k-json`, `--refine-16k-json`),
+     verifies the 1,048,576-op `objects-v1` campaign (`16384 seeds x 64 steps`) at BOTH 4 KiB
+     and 16 KiB shows zero unregistered differences and zero oracle faults.
+
+Strict Doctrine C5 exit codes:
+  0 = passed
+  1 = failed (missing/renamed/duplicate row, unregistered test, or injected divergence)
+  2 = did-not-run (missing required input file)
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import sys
+import tomllib
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+REGISTRY_PATH = ROOT / "registries" / "divergences.toml"
+REF_CRATE = ROOT / "crates" / "lab" / "fos-reference"
+DIVERGENCE_TEST_FILE = REF_CRATE / "tests" / "divergences.rs"
+
+EXPECTED_IDS: tuple[str, ...] = (
+    "DIV-ASY-01",
+    "DIV-ASY-02",
+    "DIV-ASY-03",
+    "DIV-ASY-04",
+    "DIV-ASY-05",
+    "DIV-ASY-06",
+    "DIV-ASY-07",
+    "DIV-ASY-08",
+)
+
+REQUIRED_ROW_FIELDS: tuple[str, ...] = (
+    "id",
+    "plan_ref",
+    "asupersync",
+    "nucleus",
+    "reason",
+    "fos_reference_op",
+    "test",
+    "subject_gate",
+)
+
+PERMITTED_PLAN_REF_PREFIX = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11"
+DEFAULT_CAMPAIGN_SEEDS = 16384
+STEPS_PER_SEED = 64
+REQUIRED_PAGE_SIZES = (4096, 16384)
+
+
+def strip_rust_comments_and_strings(source: str) -> str:
+    """Replace Rust comments and string literals with spaces while preserving line structure."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            depth = 1
+            out.extend("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.extend("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.extend("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+        elif ch == "r" and (nxt == '"' or nxt == "#"):
+            j = i + 1
+            hashes = 0
+            while j < n and source[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and source[j] == '"':
+                out.extend(" " * (j - i + 1))
+                i = j + 1
+                closer = '"' + "#" * hashes
+                end = source.find(closer, i)
+                if end == -1:
+                    out.extend("\n" if c == "\n" else " " for c in source[i:])
+                    i = n
+                else:
+                    out.extend("\n" if c == "\n" else " " for c in source[i : end + len(closer)])
+                    i = end + len(closer)
+            else:
+                out.append(ch)
+                i += 1
+        elif ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.extend("  ")
+                    i += 2
+                elif source[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def discover_rust_tests(source: str) -> dict[str, bool]:
+    """Return `{fn_name: is_ignored}` for top-level `#[test]` functions in a Rust test file."""
+    cleaned = strip_rust_comments_and_strings(source)
+    pattern = re.compile(
+        r"((?:#\[[^\]]*\]\s*)+)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+    )
+    found: dict[str, bool] = {}
+    for match in pattern.finditer(cleaned):
+        attrs, fn_name = match.group(1), match.group(2)
+        if re.search(r"#\[\s*(?:core::prelude::v1::)?test\s*\]", attrs):
+            ignored = bool(re.search(r"#\[\s*ignore(?:\s*=|\s*\])", attrs))
+            found[fn_name] = ignored
+    return found
+
+
+def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[str, str]]:
+    """Enforce plan §29.3: `fos-reference` has zero dependencies and zero Nucleus imports."""
+    findings: list[dict[str, str]] = []
+    cargo_toml = crate_dir / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return [dict(code="MissingCargoToml", detail=str(cargo_toml))]
+    manifest = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        deps = manifest.get(section)
+        if deps:
+            findings.append(
+                dict(
+                    code="ForbiddenReferenceDependency",
+                    detail=f"{section} must be empty in fos-reference, found {sorted(deps)}",
+                )
+            )
+    for rs_path in sorted(crate_dir.rglob("*.rs")):
+        if "target" in rs_path.parts:
+            continue
+        cleaned = strip_rust_comments_and_strings(rs_path.read_text(encoding="utf-8"))
+        if re.search(r"\bfos_nucleus\w*\b", cleaned):
+            findings.append(
+                dict(
+                    code="ForbiddenNucleusImport",
+                    detail=f"fos-reference file references Nucleus code: {rs_path}",
+                )
+            )
+    return findings
+
+
+def parse_cargo_test_log(log_text: str, target_stem: str = "divergences") -> dict[str, object]:
+    """Parse cargo test output for `tests/<target_stem>.rs`, failing closed on any failure/ignore."""
+    lines = log_text.splitlines()
+    banner_re = re.compile(
+        rf"^\s*Running tests/{re.escape(target_stem)}\.rs \(.*{re.escape(target_stem)}-[0-9a-f]+\)"
+    )
+    other_banner_re = re.compile(r"^\s*Running ")
+    pass_re = re.compile(r"^test ([A-Za-z0-9_:]+) \.\.\. ok[ \t]*$")
+    fail_re = re.compile(r"^test ([A-Za-z0-9_:]+) \.\.\. (FAILED|ignored)\b")
+    result_re = re.compile(
+        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;"
+    )
+
+    in_target = False
+    banner_count = 0
+    passed_tests: list[str] = []
+    failed_or_ignored: list[str] = []
+    summary_passed: int | None = None
+    summary_failed: int = 0
+    summary_ignored: int = 0
+    summary_status: str | None = None
+
+    for line in lines:
+        if banner_re.match(line):
+            in_target = True
+            banner_count += 1
+            continue
+        if other_banner_re.match(line):
+            in_target = False
+            continue
+        if not in_target:
+            continue
+        if m := pass_re.match(line):
+            passed_tests.append(m.group(1))
+        elif m := fail_re.match(line):
+            failed_or_ignored.append(f"{m.group(1)}:{m.group(2)}")
+        elif m := result_re.match(line):
+            summary_status = m.group(1)
+            summary_passed = int(m.group(2))
+            summary_failed = int(m.group(3))
+            summary_ignored = int(m.group(4))
+            in_target = False
+
+    return dict(
+        banner_count=banner_count,
+        passed_tests=passed_tests,
+        failed_or_ignored=failed_or_ignored,
+        summary_status=summary_status,
+        summary_passed=summary_passed,
+        summary_failed=summary_failed,
+        summary_ignored=summary_ignored,
+    )
+
+
+def validate_registry(
+    registry_toml: str,
+    tests_by_target: dict[str, dict[str, bool]],
+    *,
+    cargo_test_log: str | None = None,
+) -> dict[str, object]:
+    """Validate `registries/divergences.toml` rows against discovered Rust tests and optional log."""
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    try:
+        doc = tomllib.loads(registry_toml)
+    except tomllib.TOMLDecodeError as exc:
+        return dict(
+            status="failed",
+            row_count=0,
+            errors=[dict(code="MalformedToml", detail=str(exc))],
+            warnings=[],
+        )
+
+    if doc.get("schema_version") != 1:
+        errors.append(
+            dict(
+                code="UnsupportedSchemaVersion",
+                detail=f"expected schema_version=1, got {doc.get('schema_version')!r}",
+            )
+        )
+
+    rows = doc.get("divergence")
+    if not isinstance(rows, list) or not rows:
+        errors.append(dict(code="EmptyRegistry", detail="expected nonempty [[divergence]] array"))
+        return dict(status="failed", row_count=0, errors=errors, warnings=warnings)
+
+    seen_ids: Counter[str] = Counter()
+    seen_tests: Counter[str] = Counter()
+    named_by_target: dict[str, set[str]] = {}
+    row_tests: list[tuple[str, str, str]] = []
+
+    for idx, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            errors.append(dict(code="InvalidRow", detail=f"row #{idx} is not a table"))
+            continue
+        row_id = str(row.get("id", f"<row#{idx}>"))
+        for field in REQUIRED_ROW_FIELDS:
+            val = row.get(field)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(
+                    dict(code="MissingField", detail=f"{row_id}: missing or empty '{field}'")
+                )
+        seen_ids[row_id] += 1
+        plan_ref = str(row.get("plan_ref", ""))
+        if not plan_ref.startswith(PERMITTED_PLAN_REF_PREFIX) or "DEC-03" not in plan_ref:
+            errors.append(
+                dict(
+                    code="InvalidPlanRef",
+                    detail=(
+                        f"{row_id}: plan_ref must start with {PERMITTED_PLAN_REF_PREFIX!r} "
+                        f"and cite DEC-03, got {plan_ref!r}"
+                    ),
+                )
+            )
+        test_spec = str(row.get("test", ""))
+        seen_tests[test_spec] += 1
+        if "::" not in test_spec:
+            errors.append(
+                dict(
+                    code="MalformedTestPath",
+                    detail=f"{row_id}: test must be '<target>::<fn_name>', got {test_spec!r}",
+                )
+            )
+            continue
+        target, fn_name = test_spec.split("::", 1)
+        named_by_target.setdefault(target, set()).add(fn_name)
+        row_tests.append((row_id, target, fn_name))
+        target_tests = tests_by_target.get(target)
+        if target_tests is None or fn_name not in target_tests:
+            errors.append(
+                dict(
+                    code="MissingTest",
+                    detail=f"{row_id}: named test {test_spec!r} not found in tests/{target}.rs",
+                )
+            )
+        elif target_tests[fn_name]:
+            errors.append(
+                dict(
+                    code="IgnoredTest",
+                    detail=f"{row_id}: named test {test_spec!r} must not be #[ignore]",
+                )
+            )
+
+    for row_id, count in sorted(seen_ids.items()):
+        if count > 1:
+            errors.append(
+                dict(code="DuplicateRowId", detail=f"row id {row_id!r} appears {count} times")
+            )
+    for test_spec, count in sorted(seen_tests.items()):
+        if test_spec and count > 1:
+            errors.append(
+                dict(
+                    code="DuplicateTestReference",
+                    detail=f"test {test_spec!r} is claimed by {count} rows",
+                )
+            )
+
+    for expected_id in EXPECTED_IDS:
+        if expected_id not in seen_ids:
+            errors.append(
+                dict(
+                    code="MissingRequiredDivergence",
+                    detail=f"required §7.11 row {expected_id} is missing from registries/divergences.toml",
+                )
+            )
+    for extra_id in sorted(set(seen_ids) - set(EXPECTED_IDS)):
+        errors.append(
+            dict(
+                code="UnknownDivergenceId",
+                detail=f"unexpected divergence id {extra_id!r} outside §7.11 set",
+            )
+        )
+
+    # Every test in `tests/divergences.rs` MUST be named by a row; orphan tests are reported!
+    div_tests = tests_by_target.get("divergences", {})
+    named_div = named_by_target.get("divergences", set())
+    for orphan in sorted(set(div_tests) - named_div):
+        errors.append(
+            dict(
+                code="UnregisteredDivergenceTest",
+                detail=f"test divergences::{orphan} exists in tests/divergences.rs but is named by no row",
+            )
+        )
+
+    # Optional cargo test log verification: every row's test must run with nonzero pass!
+    log_summary: dict[str, object] | None = None
+    if cargo_test_log is not None:
+        parsed = parse_cargo_test_log(cargo_test_log, "divergences")
+        log_summary = parsed
+        if parsed["banner_count"] != 1:
+            errors.append(
+                dict(
+                    code="MissingTestBanner",
+                    detail=f"expected exactly 1 tests/divergences.rs banner, observed {parsed['banner_count']}",
+                )
+            )
+        if parsed["failed_or_ignored"]:
+            errors.append(
+                dict(
+                    code="TestExecutionFailed",
+                    detail=f"failed or ignored tests in log: {parsed['failed_or_ignored']}",
+                )
+            )
+        if (
+            parsed["summary_status"] != "ok"
+            or parsed["summary_passed"] is None
+            or parsed["summary_passed"] < len(EXPECTED_IDS)
+            or parsed["summary_failed"] != 0
+            or parsed["summary_ignored"] != 0
+        ):
+            errors.append(
+                dict(
+                    code="ZeroOrFailedTestSummary",
+                    detail=(
+                        f"expected ok with >= {len(EXPECTED_IDS)} passed, 0 failed, 0 ignored; "
+                        f"got status={parsed['summary_status']!r} passed={parsed['summary_passed']} "
+                        f"failed={parsed['summary_failed']} ignored={parsed['summary_ignored']}"
+                    ),
+                )
+            )
+        ran_counts = Counter(parsed["passed_tests"])
+        for row_id, target, fn_name in row_tests:
+            if target == "divergences" and ran_counts[fn_name] != 1:
+                errors.append(
+                    dict(
+                        code="UnrunTest",
+                        detail=f"{row_id}: test {target}::{fn_name} passed {ran_counts[fn_name]} times (expected 1)",
+                    )
+                )
+        for extra_ran in sorted(set(ran_counts) - named_div):
+            errors.append(
+                dict(
+                    code="UnregisteredDivergenceTest",
+                    detail=f"ran divergences::{extra_ran} which is named by no row",
+                )
+            )
+
+    return dict(
+        status="passed" if not errors else "failed",
+        row_count=len(rows),
+        ids=sorted(seen_ids),
+        errors=errors,
+        warnings=warnings,
+        log_summary=log_summary,
+    )
+
+
+def validate_differential_campaign(
+    payloads: list[dict[str, object]],
+    *,
+    expected_seeds: int = DEFAULT_CAMPAIGN_SEEDS,
+    required_page_sizes: tuple[int, ...] = REQUIRED_PAGE_SIZES,
+) -> dict[str, object]:
+    """Validate million-op `fos-refine objects-v1` payloads; fail closed on ANY divergence.
+
+    Plan §29.3: A registered divergence from asupersync changes BOTH `fos-reference` and Nucleus
+    equally and can NEVER excuse a mismatch between them in differential testing.
+    """
+    errors: list[dict[str, str]] = []
+    seen_pages: set[int] = set()
+    expected_steps = expected_seeds * STEPS_PER_SEED
+
+    for idx, payload in enumerate(payloads, 1):
+        if not isinstance(payload, dict):
+            errors.append(dict(code="MalformedPayload", detail=f"payload #{idx} is not an object"))
+            continue
+        status = payload.get("status")
+        divergences = payload.get("divergences")
+        oracle_faults = payload.get("oracle_faults")
+        # Any reported divergence, failure status, error message, or first_divergence fails!
+        if (
+            status != "passed"
+            or divergences != 0
+            or payload.get("first_divergence") is not None
+            or "error" in payload
+        ):
+            errors.append(
+                dict(
+                    code="UnregisteredDifferentialDivergence",
+                    detail=(
+                        f"payload #{idx} reported differential divergence: "
+                        f"status={status!r} divergences={divergences!r} "
+                        f"first_divergence={payload.get('first_divergence')!r} "
+                        f"error={payload.get('error')!r}"
+                    ),
+                )
+            )
+            continue
+        if payload.get("check") != "objects-v1-diff":
+            errors.append(
+                dict(code="UnexpectedCheck", detail=f"payload #{idx}: check={payload.get('check')!r}")
+            )
+            continue
+        if oracle_faults != 0:
+            errors.append(
+                dict(code="OracleFault", detail=f"payload #{idx}: oracle_faults={oracle_faults!r}")
+            )
+            continue
+        page = payload.get("page_size")
+        seeds = payload.get("seeds")
+        steps = payload.get("total_steps")
+        if type(page) is not int or page not in required_page_sizes:
+            errors.append(
+                dict(code="UnexpectedPageSize", detail=f"payload #{idx}: page_size={page!r}")
+            )
+            continue
+        if type(seeds) is not int or seeds != expected_seeds:
+            errors.append(
+                dict(
+                    code="UnexpectedSeedCount",
+                    detail=f"page={page}: expected seeds={expected_seeds}, observed {seeds!r}",
+                )
+            )
+            continue
+        if type(steps) is not int or steps != expected_steps:
+            errors.append(
+                dict(
+                    code="ShortOperationCount",
+                    detail=f"page={page}: expected total_steps={expected_steps}, observed {steps!r}",
+                )
+            )
+            continue
+        commits = payload.get("commits")
+        aborts = payload.get("aborts")
+        revoked = payload.get("home_first_revoked")
+        stale = payload.get("receiver_first_stale")
+        if (
+            any(type(v) is not int or v <= 0 for v in (commits, aborts, revoked, stale))
+            or commits + aborts != expected_seeds
+            or revoked + stale != expected_seeds
+        ):
+            errors.append(
+                dict(
+                    code="IncompleteOutcomeCoverage",
+                    detail=f"page={page}: outcome counters do not cover all {expected_seeds} seeds",
+                )
+            )
+            continue
+        seen_pages.add(page)
+
+    missing_pages = sorted(set(required_page_sizes) - seen_pages)
+    if missing_pages:
+        errors.append(
+            dict(
+                code="MissingGranuleCoverage",
+                detail=f"missing differential campaign coverage for page sizes {missing_pages}",
+            )
+        )
+
+    return dict(
+        status="passed" if not errors else "failed",
+        page_sizes=sorted(seen_pages),
+        expected_seeds=expected_seeds,
+        expected_steps_per_granule=expected_steps,
+        errors=errors,
+    )
+
+
+def _synthetic_pass_log(test_names: list[str]) -> str:
+    lines = [
+        "     Running tests/divergences.rs (target/debug/deps/divergences-deadbeef)",
+        "",
+        f"running {len(test_names)} tests",
+    ]
+    for name in test_names:
+        lines.append(f"test {name} ... ok")
+    lines.append("")
+    lines.append(
+        f"test result: ok. {len(test_names)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _sample_campaign_payload(page_size: int, seeds: int = DEFAULT_CAMPAIGN_SEEDS) -> dict[str, object]:
+    half = seeds // 2
+    return dict(
+        check="objects-v1-diff",
+        status="passed",
+        page_size=page_size,
+        seeds=seeds,
+        total_steps=seeds * STEPS_PER_SEED,
+        commits=half,
+        aborts=seeds - half,
+        home_first_revoked=half,
+        receiver_first_stale=seeds - half,
+        divergences=0,
+        oracle_faults=0,
+    )
+
+
+def run_seeded_controls(
+    registry_toml: str,
+    div_source: str,
+    campaign_payloads: list[dict[str, object]] | None = None,
+) -> list[dict[str, object]]:
+    """Run all 4 required `fos-c9pv9` seeded failure controls purely in memory."""
+    base_tests = discover_rust_tests(div_source)
+    base_names = sorted(base_tests)
+    results: list[dict[str, object]] = []
+
+    # Control 1: row whose test is removed from source & log -> must fail MissingTest + UnrunTest.
+    removed_fn = "div_asy_02_user_fault_panics_region_and_kernel_panic_component_boundary"
+    reduced_tests = {k: v for k, v in base_tests.items() if k != removed_fn}
+    reduced_log = _synthetic_pass_log([n for n in base_names if n != removed_fn])
+    r1 = validate_registry(
+        registry_toml, {"divergences": reduced_tests}, cargo_test_log=reduced_log
+    )
+    r1_codes = {e["code"] for e in r1["errors"]}
+    results.append(
+        dict(
+            control="seeded-removed-test",
+            caught=r1["status"] == "failed" and {"MissingTest", "UnrunTest"}.issubset(r1_codes),
+            codes=sorted(r1_codes),
+        )
+    )
+
+    # Control 2: row with renamed test -> fails MissingTest AND reports orphan UnregisteredDivergenceTest.
+    orig_fn = "div_asy_03_budget_meet_carve_escrow_and_priority_donation"
+    renamed_toml = registry_toml.replace(
+        f'test = "divergences::{orig_fn}"',
+        'test = "divergences::div_asy_03_renamed_nonexistent"',
+    )
+    r2 = validate_registry(
+        renamed_toml,
+        {"divergences": base_tests},
+        cargo_test_log=_synthetic_pass_log(base_names),
+    )
+    r2_codes = {e["code"] for e in r2["errors"]}
+    results.append(
+        dict(
+            control="seeded-renamed-test",
+            caught=r2["status"] == "failed"
+            and {"MissingTest", "UnregisteredDivergenceTest"}.issubset(r2_codes),
+            codes=sorted(r2_codes),
+        )
+    )
+
+    # Control 3: duplicate row -> fails DuplicateRowId.
+    dup_block = """
+[[divergence]]
+id = "DIV-ASY-01"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; DEC-03"
+asupersync = "duplicate"
+nucleus = "duplicate"
+reason = "seeded duplicate control"
+fos_reference_op = "dup"
+test = "divergences::div_asy_01_forced_finalization_at_trap_boundaries"
+subject_gate = "G1 (NUC.20)"
+"""
+    r3 = validate_registry(
+        registry_toml + dup_block,
+        {"divergences": base_tests},
+        cargo_test_log=_synthetic_pass_log(base_names),
+    )
+    r3_codes = {e["code"] for e in r3["errors"]}
+    results.append(
+        dict(
+            control="seeded-duplicate-row",
+            caught=r3["status"] == "failed" and "DuplicateRowId" in r3_codes,
+            codes=sorted(r3_codes),
+        )
+    )
+
+    # Control 4: unregistered divergence injected into the differential campaign -> fails!
+    base_4k = (
+        dict(campaign_payloads[0])
+        if campaign_payloads
+        else _sample_campaign_payload(4096)
+    )
+    base_16k = (
+        dict(campaign_payloads[1])
+        if campaign_payloads and len(campaign_payloads) > 1
+        else _sample_campaign_payload(16384)
+    )
+    injected_4k = dict(
+        base_4k,
+        divergences=1,
+        first_divergence="seed=42 step=17 op=CarveBudget: ceiling max!=min (unregistered)",
+        registered_divergence="DIV-ASY-03",  # Must NOT excuse a Nucleus-vs-reference mismatch!
+    )
+    r4 = validate_differential_campaign([injected_4k, base_16k])
+    r4_codes = {e["code"] for e in r4["errors"]}
+    results.append(
+        dict(
+            control="seeded-unregistered-differential-divergence",
+            caught=r4["status"] == "failed" and "UnregisteredDifferentialDivergence" in r4_codes,
+            codes=sorted(r4_codes),
+        )
+    )
+
+    return results
+
+
+class DivergencesUnitTests(unittest.TestCase):
+    """Offline static controls for `registries/divergences.toml` (`fos-c9pv9`, `LAB.11`)."""
+
+    def setUp(self) -> None:
+        self.registry_toml = REGISTRY_PATH.read_text(encoding="utf-8")
+        self.div_source = DIVERGENCE_TEST_FILE.read_text(encoding="utf-8")
+        self.div_tests = discover_rust_tests(self.div_source)
+        self.full_log = _synthetic_pass_log(sorted(self.div_tests))
+
+    def test_real_registry_matches_divergences_rs_and_independence(self) -> None:
+        res = validate_registry(
+            self.registry_toml,
+            {"divergences": self.div_tests},
+            cargo_test_log=self.full_log,
+        )
+        self.assertEqual(res["status"], "passed", res["errors"])
+        self.assertEqual(res["row_count"], 8)
+        self.assertEqual(res["ids"], list(EXPECTED_IDS))
+        self.assertEqual(check_fos_reference_independence(REF_CRATE), [])
+
+    def test_seeded_control_removed_test_fails(self) -> None:
+        removed = "div_asy_01_forced_finalization_at_trap_boundaries"
+        smaller = {k: v for k, v in self.div_tests.items() if k != removed}
+        res = validate_registry(
+            self.registry_toml,
+            {"divergences": smaller},
+            cargo_test_log=_synthetic_pass_log(sorted(smaller)),
+        )
+        self.assertEqual(res["status"], "failed")
+        codes = {e["code"] for e in res["errors"]}
+        self.assertIn("MissingTest", codes)
+        self.assertIn("UnrunTest", codes)
+
+    def test_seeded_control_renamed_test_fails_and_reports_unregistered_test(self) -> None:
+        orig = "div_asy_06_coarse_cx_effect_mask_and_per_object_handles"
+        renamed = self.registry_toml.replace(
+            f'test = "divergences::{orig}"',
+            'test = "divergences::div_asy_06_wrong_name"',
+        )
+        res = validate_registry(
+            renamed, {"divergences": self.div_tests}, cargo_test_log=self.full_log
+        )
+        self.assertEqual(res["status"], "failed")
+        codes = {e["code"] for e in res["errors"]}
+        self.assertIn("MissingTest", codes)
+        self.assertIn("UnregisteredDivergenceTest", codes)
+
+    def test_seeded_control_duplicate_row_fails(self) -> None:
+        dup = self.registry_toml + """
+[[divergence]]
+id = "DIV-ASY-07"
+plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; DEC-03"
+asupersync = "No interrupt context"
+nucleus = "IrqCx duplicate"
+reason = "duplicate control"
+fos_reference_op = "irq_enqueue"
+test = "divergences::div_asy_07_irq_cx_owns_no_obligations_and_only_enqueues"
+subject_gate = "G1 (FRM.06)"
+"""
+        res = validate_registry(
+            dup, {"divergences": self.div_tests}, cargo_test_log=self.full_log
+        )
+        self.assertEqual(res["status"], "failed")
+        codes = {e["code"] for e in res["errors"]}
+        self.assertIn("DuplicateRowId", codes)
+
+    def test_seeded_control_unpermitted_plan_ref_and_missing_row_fail(self) -> None:
+        bad_ref = self.registry_toml.replace(
+            'plan_ref = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §7.11; §8.1; §6 FRM.06; DEC-03"',
+            'plan_ref = "informal_note.txt"',
+        )
+        res = validate_registry(
+            bad_ref, {"divergences": self.div_tests}, cargo_test_log=self.full_log
+        )
+        self.assertEqual(res["status"], "failed")
+        self.assertIn("InvalidPlanRef", {e["code"] for e in res["errors"]})
+
+        # Dropping the last row must fail MissingRequiredDivergence and report the orphan test.
+        truncated = self.registry_toml.rsplit("[[divergence]]", 1)[0]
+        res2 = validate_registry(
+            truncated, {"divergences": self.div_tests}, cargo_test_log=self.full_log
+        )
+        self.assertEqual(res2["status"], "failed")
+        codes2 = {e["code"] for e in res2["errors"]}
+        self.assertIn("MissingRequiredDivergence", codes2)
+        self.assertIn("UnregisteredDivergenceTest", codes2)
+
+    def test_seeded_control_zero_pass_and_failed_test_log_rejected(self) -> None:
+        zero_log = (
+            "     Running tests/divergences.rs (target/debug/deps/divergences-deadbeef)\n"
+            "running 0 tests\n"
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+        )
+        r_zero = validate_registry(
+            self.registry_toml, {"divergences": self.div_tests}, cargo_test_log=zero_log
+        )
+        self.assertEqual(r_zero["status"], "failed")
+        self.assertIn("ZeroOrFailedTestSummary", {e["code"] for e in r_zero["errors"]})
+
+        fail_log = self.full_log.replace(" ... ok", " ... FAILED", 1).replace(
+            "8 passed; 0 failed", "7 passed; 1 failed"
+        )
+        r_fail = validate_registry(
+            self.registry_toml, {"divergences": self.div_tests}, cargo_test_log=fail_log
+        )
+        self.assertEqual(r_fail["status"], "failed")
+        self.assertIn("TestExecutionFailed", {e["code"] for e in r_fail["errors"]})
+
+    def test_seeded_control_unregistered_differential_divergence_fails(self) -> None:
+        p4k = _sample_campaign_payload(4096)
+        p16k = _sample_campaign_payload(16384)
+        for bad in (
+            dict(p4k, divergences=1),
+            dict(p4k, status="failed", error="divergence at seed=1 step=9"),
+            dict(p4k, divergences=1, registered_divergence="DIV-ASY-03"),
+        ):
+            res = validate_differential_campaign([bad, p16k])
+            self.assertEqual(res["status"], "failed")
+            self.assertIn(
+                "UnregisteredDifferentialDivergence", {e["code"] for e in res["errors"]}
+            )
+        short = dict(p4k, total_steps=DEFAULT_CAMPAIGN_SEEDS * STEPS_PER_SEED - 1)
+        res_short = validate_differential_campaign([short, p16k])
+        self.assertEqual(res_short["status"], "failed")
+        self.assertIn("ShortOperationCount", {e["code"] for e in res_short["errors"]})
+
+    def test_valid_million_op_campaign_both_granules_and_all_four_controls(self) -> None:
+        p4k = _sample_campaign_payload(4096)
+        p16k = _sample_campaign_payload(16384)
+        ok = validate_differential_campaign([p4k, p16k])
+        self.assertEqual(ok["status"], "passed", ok["errors"])
+        self.assertEqual(ok["page_sizes"], [4096, 16384])
+        self.assertEqual(ok["expected_steps_per_granule"], 1_048_576)
+
+        missing_16k = validate_differential_campaign([p4k])
+        self.assertEqual(missing_16k["status"], "failed")
+        self.assertIn("MissingGranuleCoverage", {e["code"] for e in missing_16k["errors"]})
+
+        controls = run_seeded_controls(self.registry_toml, self.div_source, [p4k, p16k])
+        self.assertEqual(len(controls), 4)
+        self.assertTrue(all(c["caught"] for c in controls), controls)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--unit", action="store_true", help="Run offline unit tests and controls.")
+    parser.add_argument("--registry", type=Path, default=REGISTRY_PATH)
+    parser.add_argument("--test-file", type=Path, default=DIVERGENCE_TEST_FILE)
+    parser.add_argument(
+        "--test-log",
+        type=Path,
+        default=None,
+        help="Path to captured `cargo test --test divergences` stdout proving nonzero passes.",
+    )
+    parser.add_argument(
+        "--refine-4k-json",
+        type=Path,
+        default=None,
+        help="Path to `fos-refine objects-v1 16384 4096` JSON output.",
+    )
+    parser.add_argument(
+        "--refine-16k-json",
+        type=Path,
+        default=None,
+        help="Path to `fos-refine objects-v1 16384 16384` JSON output.",
+    )
+    parser.add_argument("--seeds", type=int, default=DEFAULT_CAMPAIGN_SEEDS)
+    args = parser.parse_args(argv)
+
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(DivergencesUnitTests)
+        runner = unittest.TextTestRunner(verbosity=2)
+        result = runner.run(suite)
+        return 0 if result.wasSuccessful() else 1
+
+    if not args.registry.is_file() or not args.test_file.is_file():
+        print(
+            json.dumps(
+                dict(
+                    status="did_not_run",
+                    error=f"missing registry ({args.registry}) or test file ({args.test_file})",
+                ),
+                indent=2,
+            )
+        )
+        return 2
+
+    registry_toml = args.registry.read_text(encoding="utf-8")
+    div_source = args.test_file.read_text(encoding="utf-8")
+    div_tests = discover_rust_tests(div_source)
+
+    test_log_text: str | None = None
+    if args.test_log is not None:
+        if not args.test_log.is_file():
+            print(json.dumps(dict(status="did_not_run", error=f"missing test log {args.test_log}")))
+            return 2
+        test_log_text = args.test_log.read_text(encoding="utf-8")
+
+    reg_report = validate_registry(
+        registry_toml, {"divergences": div_tests}, cargo_test_log=test_log_text
+    )
+    indep_errors = check_fos_reference_independence(REF_CRATE)
+
+    campaign_payloads: list[dict[str, object]] | None = None
+    campaign_report: dict[str, object] | None = None
+    if args.refine_4k_json is not None or args.refine_16k_json is not None:
+        if (
+            args.refine_4k_json is None
+            or args.refine_16k_json is None
+            or not args.refine_4k_json.is_file()
+            or not args.refine_16k_json.is_file()
+        ):
+            print(
+                json.dumps(
+                    dict(
+                        status="did_not_run",
+                        error="both --refine-4k-json and --refine-16k-json must exist when supplied",
+                    )
+                )
+            )
+            return 2
+        campaign_payloads = [
+            json.loads(args.refine_4k_json.read_text(encoding="utf-8")),
+            json.loads(args.refine_16k_json.read_text(encoding="utf-8")),
+        ]
+        campaign_report = validate_differential_campaign(
+            campaign_payloads, expected_seeds=args.seeds
+        )
+
+    controls = run_seeded_controls(registry_toml, div_source, campaign_payloads)
+    all_controls_caught = all(c["caught"] for c in controls)
+
+    ok = (
+        reg_report["status"] == "passed"
+        and not indep_errors
+        and all_controls_caught
+        and (campaign_report is None or campaign_report["status"] == "passed")
+    )
+    embedding = (
+        "Static+Simulated"
+        if (test_log_text is not None or campaign_report is not None)
+        else "Static"
+    )
+    summary = dict(
+        status="passed" if ok else "failed",
+        embedding=embedding,
+        registry=reg_report,
+        independence_errors=indep_errors,
+        campaign=campaign_report,
+        seeded_controls=controls,
+    )
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

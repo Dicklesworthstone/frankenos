@@ -22,10 +22,27 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import probe_linux_abi as probe
+import probe_linux_constants as constant_probe
+import probe_linux_layouts as layout_probe
 
 
 ARCHES = ("x86_64", "aarch64")
 OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_observations.json"
+LAYOUT_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_layouts.json"
+LAYOUT_KEYS = {"source", "isa", "embedding", "observer_sha256", "alignments", "sentinels", "variants",
+               "events", "layouts"}
+CONSTANT_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_constants.json"
+CONSTANT_GROUPS = {
+    "syscalls": constant_probe.SYSCALLS,
+    "errno": tuple(name for name, _ in constant_probe.ERRNO),
+    "open": constant_probe.OPEN,
+    "seek": constant_probe.SEEK,
+    "poll": constant_probe.POLL,
+    "ioctl": constant_probe.IOCTL,
+}
+CONSTANT_KEYS = {"source", "isa", "embedding", "observer_sha256", *CONSTANT_GROUPS}
+# The C type each flag group has at the Graft boundary: errno is a negated return, poll bits a short.
+CONSUMER_TYPES = {"errno": "i64", "poll": "u32"}
 PROC_SOURCE = "crates/tools/registry-check/tests/graft.rs#proc_"
 PROC_TIERS = {"status": 0, "limits": 1, "statm": 2, "uid_map": 3}
 GRAFT_POLICY = dict(unknown_after_filter="absent:ENOSYS", missing_path="absent:ENOENT",
@@ -149,6 +166,66 @@ def reference_numbers(target: str) -> dict[str, int]:
         raise ValidationError(target, "reference", "InvalidObservation") from error
 
 
+def reference_layouts(target: str) -> dict[tuple[str, str], tuple[int, int, int]]:
+    """Resolve the retained sentinel observation for this ISA, rechecking its derivation."""
+    try:
+        observations = json.loads(LAYOUT_OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
+        row = observations[target]
+        if (set(observations) != set(ARCHES) or set(row) != LAYOUT_KEYS
+                or row["isa"] != target or row["embedding"] != "Hosted"
+                or row["source"] != f"probe:sentinel-v1-{target}"
+                or row["observer_sha256"] != hashlib.sha256(Path(layout_probe.__file__).read_bytes()).hexdigest()
+                or row["alignments"] != list(layout_probe.ALIGNMENTS)
+                or row["sentinels"] != list(layout_probe.SENTINELS)
+                or row["variants"] != len(layout_probe.VARIANTS)):
+            raise ValueError("wrong observation")
+        layout_probe.numbers(row["events"])
+        if set(row["layouts"]) != {"stat"}:
+            raise ValueError("unexpected layout")
+        record = row["layouts"]["stat"]
+        stride, align, fields = record["stride"], record["align"], record["fields"]
+        if (set(record) != {"stride", "align", "fields"} or set(fields) != set(layout_probe.FIELDS)
+                or type(stride) is not int or type(align) is not int or stride <= 0 or stride % align):
+            raise ValueError("wrong record")
+        widths = []
+        for field in fields.values():
+            offset, width = field["offset"], field["span"]
+            if (set(field) != {"offset", "span"} or type(offset) is not int or type(width) is not int
+                    or offset < 0 or width < 1 or offset + width > stride
+                    or offset % layout_probe.natural(width)):
+                raise ValueError("wrong field")
+            widths.append(layout_probe.natural(width))
+        if align != max(widths):
+            raise ValueError("wrong alignment")
+        return {("stat", name): (field["offset"], stride, align) for name, field in fields.items()}
+    except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError) as error:
+        raise ValidationError(target, "layout_reference", "InvalidObservation") from error
+
+
+def reference_constants(target: str) -> dict[tuple[str, str], int]:
+    """Resolve the retained constants observation for this ISA, rechecking what the probe enforced."""
+    try:
+        observations = json.loads(CONSTANT_OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
+        row = observations[target]
+        if (set(observations) != set(ARCHES) or set(row) != CONSTANT_KEYS
+                or row["isa"] != target or row["embedding"] != "Hosted"
+                or row["source"] != f"probe:constants-v1-{target}"
+                or row["observer_sha256"] != hashlib.sha256(Path(constant_probe.__file__).read_bytes()).hexdigest()):
+            raise ValueError("wrong observation")
+        found = {}
+        for group, names in CONSTANT_GROUPS.items():
+            values = row[group]
+            if (list(values) != list(names) or any(type(v) is not int or not 0 <= v < 2**64 for v in values.values())
+                    or len(set(values.values())) != len(values)):
+                raise ValueError(f"wrong group {group}")
+            if group in ("open", "poll") and any(v & (v - 1) or not v for v in values.values()):
+                raise ValueError(f"not one bit in {group}")
+            found.update({(group, name): value for name, value in values.items()})
+        return found
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise ValidationError(target, "constant_reference", "InvalidObservation") from error
+
+
 def validate_and_extract(data: dict, target: str) -> dict:
     if target not in ARCHES:
         raise ValidationError(target, "target", "UnsupportedTarget")
@@ -197,6 +274,8 @@ def validate_and_extract(data: dict, target: str) -> dict:
     if "reference" in data and data["reference"] != "graft-v1":
         raise ValidationError(target, "reference", "UnknownReference")
     required = reference_numbers(target) if "reference" in data else {}
+    observed_constants = reference_constants(target) if "reference" in data else None
+    constant_source = f"probe:constants-v1-{target}"
     for idx, row in enumerate(data.get("syscalls", []), 1):
         if not isinstance(row, dict):
             raise ValidationError(target, f"syscalls[{idx}]", "InvalidRow")
@@ -226,6 +305,9 @@ def validate_and_extract(data: dict, target: str) -> dict:
                 raise ValidationError(target, f"syscalls.{name}", "WrongSyscallNumber")
         elif src.startswith("probe:graft-v1-"):
             raise ValidationError(target, f"syscalls.{name}", "WrongObservation")
+        if observed_constants is not None and src.startswith("probe:constants-") and (
+                src != constant_source or observed_constants.get(("syscalls", name)) != nr):
+            raise ValidationError(target, f"syscalls.{name}", "UntraceableConstant")
         if nr is not None:
             if type(nr) is not int or not 0 <= nr < 2**64:
                 raise ValidationError(target, f"syscalls.{name}", "InvalidSyscallNumber")
@@ -270,12 +352,17 @@ def validate_and_extract(data: dict, target: str) -> dict:
         val = row.get(f"{target}_value")
         if type(val) is not int or not 0 <= val < 2**64:
             raise ValidationError(target, f"flags.{group}.{name}", "InvalidFlagValue")
+        if observed_constants is not None and src.startswith("probe:constants-") and (
+                src != constant_source or observed_constants.get(key) != val):
+            raise ValidationError(target, f"flags.{group}.{name}", "UntraceableConstant")
         flag_rows.append((group, name, val, src.strip()))
 
-    # 5. Optional layouts table (sentinel-buffer probe provenance enforced per §32.7 rule 5)
+    # 5. Optional layouts table (sentinel-buffer probe provenance enforced per §32.7 rule 5).
+    # A registry with observed facts admits a layout only as its own ISA's retained observation.
     layout_rows: list[tuple[str, str, int, int, int, str]] = []
     seen_layouts: set[tuple[str, str]] = set()
     records: dict[str, tuple[int, int]] = {}
+    observed_layouts = reference_layouts(target) if "reference" in data else None
     for idx, row in enumerate(data.get("layouts", []), 1):
         if not isinstance(row, dict):
             raise ValidationError(target, f"layouts[{idx}]", "InvalidRow")
@@ -304,7 +391,21 @@ def validate_and_extract(data: dict, target: str) -> dict:
             or records.setdefault(name, (stride, align)) != (stride, align)
         ):
             raise ValidationError(target, f"layouts.{name}.{field}", "InvalidLayoutMetrics")
+        if observed_layouts is not None and (src != f"probe:sentinel-v1-{target}"
+                                             or observed_layouts.get(key) != (offset, stride, align)):
+            raise ValidationError(target, f"layouts.{name}.{field}", "UntraceableLayout")
         layout_rows.append((name, field, offset, stride, align, src.strip()))
+
+    for name, field in sorted(observed_layouts or {}):
+        if (name, field) not in seen_layouts:
+            raise ValidationError(target, f"layouts.{name}.{field}", "MissingLayoutField")
+
+    # Every observed constant needs its row; a constant the registry never carries cannot be consumed.
+    traced = {("syscalls", name) for name, *_, src, _ in syscall_rows if src == constant_source}
+    traced |= {(group, name) for group, name, _, src in flag_rows if src == constant_source}
+    for group, name in observed_constants or {}:
+        if (group, name) not in traced:
+            raise ValidationError(target, f"{group}.{name}", "MissingConstant")
 
     # Distinct case-sensitive keys may collapse to the same Rust constant.
     symbols = [f"SYS_{name.upper()}" for name, _, _, nr, *_ in syscall_rows if nr is not None]
@@ -451,12 +552,73 @@ def render_rust_module(extracted: dict, registry_sha256: str) -> str:
     return "\n".join(lines)
 
 
+def variant(name: str) -> str:
+    return "".join(part.capitalize() for part in name.split("_"))
+
+
+def render_consumer_module(extracted: dict[str, dict], registry_sha256: str) -> str:
+    """One module for both ISAs: the syscall decoders and every flag, typed for the Graft boundary.
+
+    A flag sits in `common` only while both ISAs observe the same value; otherwise it is emitted only
+    under its ISA, so a consumer of `common` stops compiling instead of using one ISA's value for both.
+    """
+    calls = list(dict.fromkeys(name for target in ARCHES for name, *_ in extracted[target]["syscalls"]))
+    lines = [
+        "//! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).",
+        "//! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml",
+        "//! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.",
+        f"//! Registry SHA-256: {registry_sha256}",
+        "//! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.",
+        "",
+        "/// A system call with a registry row.",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub enum Syscall {",
+        *[f"    {variant(name)}," for name in calls],
+        "}",
+    ]
+    flags = {target: {(g, n): v for g, n, v, _ in extracted[target]["flags"]} for target in ARCHES}
+    shared = {key: value for key, value in flags[ARCHES[0]].items()
+              if all(flags[target].get(key) == value for target in ARCHES)}
+
+    def groups(values: dict[tuple[str, str], int], indent: str) -> list[str]:
+        out = []
+        for group in dict.fromkeys(g for g, _ in values):
+            kind = CONSUMER_TYPES.get(group, "u64")
+            out += ["", f"{indent}pub mod {group} {{"]
+            out += [f"{indent}    pub const {n}: {kind} = {v};" for (g, n), v in values.items() if g == group]
+            out.append(f"{indent}}}")
+        return out
+
+    for target in ARCHES:
+        numbered = sorted((nr, name) for name, _, _, nr, *_ in extracted[target]["syscalls"] if nr is not None)
+        lines += [
+            "",
+            f"pub mod {target} {{",
+            "    use super::Syscall;",
+            "",
+            "    /// The registered call behind `number`. `None` means the number has no row.",
+            "    pub fn lookup(number: u64) -> Option<Syscall> {",
+            "        match number {",
+            *[f"            {nr} => Some(Syscall::{variant(name)})," for nr, name in numbered],
+            "            _ => None,",
+            "        }",
+            "    }",
+            *groups({k: v for k, v in flags[target].items() if k not in shared}, "    "),
+            "}",
+        ]
+    lines += ["", "/// Flags every ISA observes with the same value.", "pub mod common {"]
+    lines += groups(shared, "    ")[1:] if shared else []
+    lines += ["}", ""]
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="GOV.07 clean-room Linux ABI table generator")
     parser.add_argument("--registry", type=Path, required=True, help="Path to clean-room ABI TOML registry")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for generated Rust modules")
     parser.add_argument("--target", choices=("x86_64", "aarch64", "both"), default="both")
     parser.add_argument("--check-agents", type=Path, help="Optional AGENTS.md path to verify §32.7 procedure text")
+    parser.add_argument("--consumer", type=Path, help="Also write the both-ISA module Graft Tier 0 consumes")
     args = parser.parse_args()
 
     if not args.registry.is_file():
@@ -474,7 +636,7 @@ def main() -> int:
             rendered.append((target, render_rust_module(extracted, digest), extracted))
     except OSError as error:
         row = "AGENTS.md" if error.filename == str(args.check_agents) else "registry"
-        if error.filename == str(OBSERVATIONS):
+        if error.filename in (str(OBSERVATIONS), str(LAYOUT_OBSERVATIONS)):
             row = "reference"
         print(f"gen-linux-abi status=unavailable target=all row={row} reason=MissingFile", file=sys.stderr)
         return 2
@@ -482,6 +644,15 @@ def main() -> int:
         print(f"gen-linux-abi status=failed {exc}", file=sys.stderr)
         return 1
 
+    if args.consumer is not None:
+        if args.target != "both":
+            print("gen-linux-abi status=unavailable target=all row=consumer reason=NeedsBothTargets",
+                  file=sys.stderr)
+            return 2
+        consumer = render_consumer_module({t: extracted for t, _, extracted in rendered}, digest)
+        tmp = args.consumer.with_name(f".{args.consumer.name}.{os.getpid()}.tmp")
+        tmp.write_text(consumer, encoding="utf-8")
+        os.replace(tmp, args.consumer)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     counts = []
     for target, code, extracted in rendered:
