@@ -49,6 +49,90 @@ RGB_OK = (0x3F, 0xB9, 0x50)
 RGB_FAIL = (0xF8, 0x51, 0x49)
 
 
+def _parse_kv_fields(line: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for token in line.split()[1:]:
+        if "=" in token:
+            k, v = token.split("=", 1)
+            fields[k] = v
+    return fields
+
+
+def parse_oq60_lines(lines: list[str]) -> dict[str, object]:
+    """Parse `FOS_OQ60:*`, `FOS_ACPI:*`, and `FOS_TOPO:*` lines into Phase 2 readiness telemetry."""
+    probe: dict[str, str] = {}
+    gop: dict[str, str] = {}
+    cpu: dict[str, str] = {}
+    mem: dict[str, str] = {}
+    acpi_lines: list[str] = []
+    topo_lines: list[str] = []
+    boot_lines: list[str] = []
+    for ln in lines:
+        if ln.startswith("FOS_OQ60:probe "):
+            probe = _parse_kv_fields(ln)
+        elif ln.startswith("FOS_OQ60:gop "):
+            gop = _parse_kv_fields(ln)
+        elif ln.startswith("FOS_OQ60:cpu "):
+            cpu = _parse_kv_fields(ln)
+        elif ln.startswith("FOS_OQ60:mem "):
+            mem = _parse_kv_fields(ln)
+        elif ln.startswith("FOS_ACPI:"):
+            acpi_lines.append(ln)
+        elif ln.startswith("FOS_TOPO:"):
+            topo_lines.append(ln)
+        elif ln.startswith("FOS_BOOT:"):
+            boot_lines.append(ln)
+
+    blockers: list[str] = []
+    for bl in boot_lines:
+        if bl.rstrip().endswith(" fail"):
+            blockers.append(f"recorded_boot_failure({bl.strip()})")
+    cpu_ok = cpu.get("req_ok") == "1" if cpu else None
+    if cpu and not cpu_ok:
+        blockers.append("cpu_missing_required_features")
+
+    gop_valid = (gop.get("present") == "1" and gop.get("valid") == "1") if gop else False
+    mem_present = mem.get("present") == "1"
+    usable_descs = int(mem.get("usable", "0")) if mem.get("usable", "").isdigit() else 0
+    conv_descs = int(mem.get("conv", "0")) if mem.get("conv", "").isdigit() else 0
+    low_pages = int(mem.get("low_pages", "0")) if mem.get("low_pages", "").isdigit() else 0
+    mem_usable = mem_present and usable_descs > 0 and low_pages >= 256
+    if mem and not mem_usable:
+        attr_str = mem.get("conv_attr", "0x0")
+        if conv_descs > 0 and usable_descs == 0:
+            blockers.append(f"conventional_ram_rejected_by_attr_filter({attr_str})")
+        else:
+            blockers.append(f"insufficient_low_usable_ram(usable={usable_descs},low_pages={low_pages})")
+
+    text_below_3g = mem.get("text_below_3g") == "1" if mem else None
+    if mem and not text_below_3g:
+        blockers.append(f"efi_text_above_3g({probe.get('text', 'unknown')})")
+
+    ecam_count = int(probe.get("ecam", "0")) if probe.get("ecam", "").isdigit() else 0
+    ready_for_phase2 = bool(probe and cpu_ok and mem_usable and text_below_3g and not blockers)
+
+    return {
+        "probe": probe,
+        "gop": gop,
+        "cpu": cpu,
+        "mem": mem,
+        "acpi_lines": acpi_lines,
+        "topo_lines": topo_lines,
+        "boot_lines": boot_lines,
+        "phase2_readiness": {
+            "ready_for_phase2": ready_for_phase2,
+            "cpu_ok": cpu_ok,
+            "gop_valid": gop_valid,
+            "mem_usable": mem_usable if mem else None,
+            "text_below_3g": text_below_3g,
+            "ecam_windows": ecam_count,
+            "acpi_count": len(acpi_lines),
+            "topo_count": len(topo_lines),
+            "blockers": blockers,
+        },
+    }
+
+
 def decode_efivar_bytes(raw: bytes) -> dict[str, object]:
     """Decode a Linux `/sys/firmware/efi/efivars/FosOq60-*` payload (4-byte attrs + UTF-8/ASCII)."""
     if len(raw) < 4:
@@ -57,12 +141,16 @@ def decode_efivar_bytes(raw: bytes) -> dict[str, object]:
     body = raw[4:].rstrip(b"\x00")
     text = body.decode("utf-8", errors="replace")
     lines = [ln for ln in text.splitlines() if ln.strip()]
+    parsed = parse_oq60_lines(lines)
     return {
         "attributes": f"0x{attrs:08x}",
         "payload_bytes": len(body),
         "lines": lines,
-        "has_probe": any(ln.startswith("FOS_OQ60:probe ") for ln in lines),
-        "has_gop": any(ln.startswith("FOS_OQ60:gop ") for ln in lines),
+        "has_probe": bool(parsed["probe"]),
+        "has_gop": bool(parsed["gop"]),
+        "has_cpu": bool(parsed["cpu"]),
+        "has_mem": bool(parsed["mem"]),
+        "parsed": parsed,
     }
 
 
@@ -410,14 +498,31 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         ppm_path = Path(args.out_ppm).resolve() if args.out_ppm else (tdir / "screen.ppm")
         ppm_path.parent.mkdir(parents=True, exist_ok=True)
 
+        smp = max(1, int(getattr(args, "smp", 1)))
+        bus = getattr(args, "bus", "virtio")
+        mem_mb = "1024M" if smp > 1 else "512M"
+        disk_args = (
+            [
+                "-device",
+                "qemu-xhci",
+                "-drive",
+                f"if=none,id=usb1,format=raw,readonly=on,file={img}",
+                "-device",
+                "usb-storage,drive=usb1",
+            ]
+            if bus == "xhci"
+            else ["-drive", f"if=virtio,format=raw,file={img}"]
+        )
         qemu_cmd = [
             qemu_bin,
             "-machine",
             "q35",
+            "-smp",
+            str(smp),
             "-cpu",
-            "qemu64,+smep,+smap,+x2apic,+rdrand",
+            "qemu64,+smep,+smap,+x2apic,+rdrand,+rdseed",
             "-m",
-            "512M",
+            mem_mb,
             "-display",
             "none",
             "-vga",
@@ -426,8 +531,7 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             "-drive",
             f"if=pflash,format=raw,readonly=on,file={fw_path}",
             *vars_args,
-            "-drive",
-            f"if=virtio,format=raw,file={img}",
+            *disk_args,
             "-serial",
             f"file:{serial_log}",
             "-monitor",
@@ -480,16 +584,28 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             vars_bytes = vars_copy.read_bytes() if vars_copy.is_file() else b""
             has_probe = b"FOS_OQ60:probe " in vars_bytes
             has_gop = b"FOS_OQ60:gop present=1 " in vars_bytes
-            # Extract ASCII snippet around FOS_OQ60:probe from OVMF VARS store.
+            has_cpu = b"FOS_OQ60:cpu " in vars_bytes
+            has_mem = b"FOS_OQ60:mem " in vars_bytes
+            # Extract full ASCII OQ-60 payload (up to 2 KiB) from OVMF VARS store.
             snippet = ""
             pos = vars_bytes.find(b"FOS_OQ60:probe ")
             if pos >= 0:
-                raw = vars_bytes[pos : pos + 512]
+                raw = vars_bytes[pos : pos + 2048]
                 end = raw.find(b"\xff")
                 if end >= 0:
                     raw = raw[:end]
                 snippet = raw.rstrip(b"\x00").decode("utf-8", errors="replace")
-            ok = has_probe and has_gop
+            nvram_lines = [ln for ln in snippet.splitlines() if ln.strip()]
+            parsed = parse_oq60_lines(nvram_lines)
+            readiness = parsed["phase2_readiness"]
+            ok = (
+                has_probe
+                and has_gop
+                and has_cpu
+                and has_mem
+                and bool(readiness["ready_for_phase2"])
+                and int(readiness["acpi_count"]) >= 1
+            )
             print(
                 json.dumps(
                     {
@@ -498,7 +614,10 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
                         "attempt": attempt,
                         "nvram_has_probe": has_probe,
                         "nvram_has_gop": has_gop,
-                        "nvram_snippet": snippet,
+                        "nvram_has_cpu": has_cpu,
+                        "nvram_has_mem": has_mem,
+                        "phase2_readiness": readiness,
+                        "nvram_lines": nvram_lines,
                         "qemu_rc": proc.returncode,
                         "stderr": stderr_text.strip(),
                     },
@@ -519,17 +638,28 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             )
             for st in required_stages
         )
+        smp_lines = [
+            ln for ln in serial_text.splitlines() if ln.lstrip(" \t").startswith("FOS_SMP:")
+        ]
+        smp_ok = True
+        if smp > 1:
+            expected_smp = f"listed={smp} started={smp - 1} online={smp} ok"
+            smp_ok = any(expected_smp in ln for ln in smp_lines)
         ppm_report: dict[str, object] = {"captured": False}
         if ppm_path.is_file():
             ppm_report = {"captured": True, **analyze_gop_ppm(ppm_path.read_bytes())}
-        ok = stages_ok and bool(ppm_report.get("rendered_ok"))
+        ok = stages_ok and smp_ok and bool(ppm_report.get("rendered_ok"))
         print(
             json.dumps(
                 {
                     "status": "passed" if ok else "failed",
                     "mode": "full",
                     "attempt": attempt,
+                    "smp": smp,
+                    "bus": bus,
                     "stages_ok": stages_ok,
+                    "smp_ok": smp_ok,
+                    "smp_lines": smp_lines,
                     "marker_lines": marker_lines,
                     "ppm": ppm_report,
                     "out_ppm": str(ppm_path) if args.out_ppm else None,
@@ -599,13 +729,58 @@ def cmd_build_usb_image(args: argparse.Namespace) -> int:
 
 
 def cmd_unit() -> int:
-    # 1. NVRAM efivar decoder check.
+    # 1. NVRAM efivar decoder & Phase 2 readiness check (passing + fail-closed controls).
     raw = (7).to_bytes(4, "little") + (
-        b"FOS_OQ60:probe arch=x86_64 attempt=omarchy-oq60-1 acpi_rsdp=0x1234\n"
-        b"FOS_OQ60:gop present=1 valid=1 base=0xc0000000 size=0x1700000 width=3000 height=2000 stride=3008 fmt=bgrx\n\x00"
+        b"FOS_OQ60:probe arch=x86_64 attempt=omarchy-oq60-1 text=0x7a000000..0x7a0c0000 acpi_rsdp=0x1234 efi_rng=1 ecam=1 ecam_base=0xe0000000\n"
+        b"FOS_OQ60:gop present=1 valid=1 base=0xc0000000 size=0x1700000 width=3000 height=2000 stride=3008 fmt=bgrx\n"
+        b"FOS_OQ60:cpu req_ok=1 lm=1 nx=1 smep=1 smap=1 x2apic=1 rdrand=1 rdseed=1 tsc_deadline=1 invtsc=1 phys_bits=39\n"
+        b"FOS_OQ60:mem present=1 descs=120 stride=48 conv=14 usable=14 conv_attr=0xf low_pages=100000 max_conv_end=0x27fffffff text_below_3g=1 rsdp_type=9\n"
+        b"FOS_ACPI:madt arch=x86_64 attempt=omarchy-oq60-1 ok\n\x00"
     )
     dec = decode_efivar_bytes(raw)
-    assert dec["attributes"] == "0x00000007" and dec["has_probe"] and dec["has_gop"], dec
+    readiness = dec["parsed"]["phase2_readiness"]
+    assert (
+        dec["attributes"] == "0x00000007"
+        and dec["has_probe"]
+        and dec["has_gop"]
+        and dec["has_cpu"]
+        and dec["has_mem"]
+        and readiness["ready_for_phase2"] is True
+        and readiness["gop_valid"] is True
+        and readiness["blockers"] == []
+    ), dec
+
+    # Fail-closed readiness: UEFI EFI_MEMORY_XP attribute rejecting conventional RAM.
+    xp_block = parse_oq60_lines(
+        [
+            "FOS_OQ60:probe arch=x86_64 attempt=sb text=0x70000000..0x700c0000 acpi_rsdp=0x90000 efi_rng=1 ecam=1 ecam_base=0xe0000000",
+            "FOS_OQ60:gop present=1 valid=1 base=0xc0000000 size=0x1700000 width=3000 height=2000 stride=3008 fmt=bgrx",
+            "FOS_OQ60:cpu req_ok=1 lm=1 nx=1 smep=1 smap=1 x2apic=1 rdrand=1 rdseed=1 tsc_deadline=1 invtsc=1 phys_bits=39",
+            "FOS_OQ60:mem present=1 descs=90 stride=48 conv=12 usable=0 conv_attr=0x400f low_pages=0 max_conv_end=0x27fffffff text_below_3g=1 rsdp_type=9",
+        ]
+    )["phase2_readiness"]
+    assert xp_block["ready_for_phase2"] is False, xp_block
+    assert any("0x400f" in b for b in xp_block["blockers"]), xp_block
+
+    # Fail-closed readiness: EFI text loaded above 3 GiB or missing CPU feature.
+    hi_text = parse_oq60_lines(
+        [
+            "FOS_OQ60:probe arch=x86_64 attempt=sb text=0xd0000000..0xd00c0000 acpi_rsdp=0x90000 efi_rng=1 ecam=1 ecam_base=0xe0000000",
+            "FOS_OQ60:cpu req_ok=0 lm=1 nx=1 smep=1 smap=0 x2apic=1 rdrand=1 rdseed=0 tsc_deadline=1 invtsc=1 phys_bits=39",
+            "FOS_OQ60:mem present=1 descs=90 stride=48 conv=12 usable=12 conv_attr=0xf low_pages=50000 max_conv_end=0x27fffffff text_below_3g=0 rsdp_type=9",
+        ]
+    )["phase2_readiness"]
+    assert hi_text["ready_for_phase2"] is False and len(hi_text["blockers"]) == 2, hi_text
+
+    # Fail-closed readiness: recorded loader failure persisted in FosOq60 NVRAM.
+    fail_nvram = decode_efivar_bytes(
+        (7).to_bytes(4, "little")
+        + b"FOS_BOOT:loader arch=x86_64 attempt=omarchy-native-1 reason=no_free_frames fail\n"
+    )
+    assert (
+        fail_nvram["parsed"]["phase2_readiness"]["ready_for_phase2"] is False
+        and any("no_free_frames" in b for b in fail_nvram["parsed"]["phase2_readiness"]["blockers"])
+    ), fail_nvram
 
     # 2. BOOT.CFG generator & invalid attempt refusal.
     att, cfg = make_boot_cfg("oq60", None)
@@ -642,7 +817,7 @@ def cmd_unit() -> int:
     fail_ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + bytes(fail_pixels)
     assert not analyze_gop_ppm(fail_ppm)["rendered_ok"]
 
-    print(json.dumps({"status": "passed", "mode": "unit", "checks": 5}, indent=2))
+    print(json.dumps({"status": "passed", "mode": "unit", "checks": 8}, indent=2))
     return 0
 
 
@@ -674,6 +849,8 @@ def main() -> int:
     p_qemu.add_argument("--efi", type=Path, default=DEFAULT_EFI)
     p_qemu.add_argument("--mode", choices=("full", "oq60"), default="full")
     p_qemu.add_argument("--attempt", default=None)
+    p_qemu.add_argument("--smp", type=int, default=1, help="Logical CPUs for QEMU guest (e.g., 4 for Surface Book parity)")
+    p_qemu.add_argument("--bus", choices=("virtio", "xhci"), default="virtio", help="Disk bus (virtio or xhci USB)")
     p_qemu.add_argument("--out-ppm", type=Path, default=None)
     p_qemu.add_argument("--timeout", type=float, default=45.0)
 
