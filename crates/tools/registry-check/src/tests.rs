@@ -436,6 +436,7 @@ mod gov02_tests {
         linux_observations: String,
         linux_layouts: String,
         linux_constants: String,
+        linux_census: String,
     }
 
     impl OwnedRegistries {
@@ -449,6 +450,7 @@ mod gov02_tests {
                 linux_observations: &self.linux_observations,
                 linux_layouts: &self.linux_layouts,
                 linux_constants: &self.linux_constants,
+                linux_census: &self.linux_census,
             }
         }
     }
@@ -474,6 +476,8 @@ mod gov02_tests {
                 .expect("retained sentinel layouts"),
             linux_constants: fs::read_to_string(dir.join("linux_abi_constants.json"))
                 .expect("retained constants"),
+            linux_census: fs::read_to_string(dir.join("linux_abi_census.json"))
+                .expect("retained full syscall census"),
         }
     }
 
@@ -915,10 +919,10 @@ aarch64_source = "probe:other-aarch64"
                 UnsupportedAbiSource,
             ),
             (without_gid, "stat.st_gid:x86_64", MissingAbiSource),
-            // One Arm-only number, invisible to the x86 table.
+            // One Arm-only number (an unassigned slot so duplicate-number check does not mask source check).
             (
                 live.linux_abi
-                    .replacen("aarch64_nr = 93\n", "aarch64_nr = 95\n", 1),
+                    .replacen("aarch64_nr = 93\n", "aarch64_nr = 499\n", 1),
                 "syscalls.exit:aarch64",
                 UnsupportedAbiSource,
             ),
@@ -1100,6 +1104,55 @@ aarch64_source = "probe:other-aarch64"
         );
         check_registry_texts(&regs.as_texts(), &[], &edges)
             .expect("consistent observation and row");
+
+        // fos-sa9y: full per-ISA census, Tier 4 refusal policy, and argument-kind controls.
+        let mut bad_census_nr = live.clone();
+        bad_census_nr.linux_abi = bad_census_nr.linux_abi.replacen(
+            "name = \"bpf\"\ntier = 4\nstatus = \"refused\"\nrefusal_errno = \"EPERM\"\ngroup = \"refused_by_design\"\ntarget_tier = 4\nargs = [\"Cmd\", \"Ptr\", \"Size\"]\nx86_64_nr = 321\nx86_64_source = \"probe:census-v1-x86_64\"\naarch64_nr = 280\n",
+            "name = \"bpf\"\ntier = 4\nstatus = \"refused\"\nrefusal_errno = \"EPERM\"\ngroup = \"refused_by_design\"\ntarget_tier = 4\nargs = [\"Cmd\", \"Ptr\", \"Size\"]\nx86_64_nr = 321\nx86_64_source = \"probe:census-v1-x86_64\"\naarch64_nr = 498\n",
+            1,
+        );
+        assert_ne!(bad_census_nr.linux_abi, live.linux_abi);
+        let err = check_registry_texts(&bad_census_nr.as_texts(), &[], &edges).unwrap_err();
+        assert_eq!(
+            (err.group, err.key.as_str(), err.reason),
+            (RegistryGroup::LinuxAbi, "syscalls.bpf:aarch64", UnsupportedAbiSource)
+        );
+        // Deleting one Arm-present census syscall fails with MissingAbiSource.
+        let bpf_pos = live
+            .linux_abi
+            .find("[[syscalls]]\nname = \"bpf\"\n")
+            .expect("bpf row");
+        let bpf_end = bpf_pos + live.linux_abi[bpf_pos + 1..].find("[[").expect("next row") + 1;
+        let mut dropped_bpf = live.clone();
+        dropped_bpf.linux_abi = format!(
+            "{}{}",
+            &live.linux_abi[..bpf_pos],
+            &live.linux_abi[bpf_end..]
+        );
+        let err = check_registry_texts(&dropped_bpf.as_texts(), &[], &edges).unwrap_err();
+        assert_eq!(
+            (err.group, err.key.as_str(), err.reason),
+            (RegistryGroup::LinuxAbi, "syscalls.bpf:x86_64", MissingAbiSource)
+        );
+        // Invalid ArgKind or >6 args fails with ParseError.
+        let mut bad_arg = live.clone();
+        bad_arg.linux_abi = bad_arg
+            .linux_abi
+            .replacen("args = [\"Cmd\", \"Ptr\", \"Size\"]", "args = [\"BogusArg\"]", 1);
+        assert_ne!(bad_arg.linux_abi, live.linux_abi);
+        let err = check_registry_texts(&bad_arg.as_texts(), &[], &edges).unwrap_err();
+        assert_eq!((err.group, err.reason), (RegistryGroup::LinuxAbi, ParseError));
+        // Corrupted census JSON fails closed on census_reference.
+        let mut bad_census_json = live.clone();
+        bad_census_json.linux_census = bad_census_json
+            .linux_census
+            .replacen("\"scan_limit\": 512,", "\"scan_limit\": 64,", 1);
+        let err = check_registry_texts(&bad_census_json.as_texts(), &[], &edges).unwrap_err();
+        assert_eq!(
+            (err.group, err.key.as_str(), err.reason),
+            (RegistryGroup::LinuxAbi, "census_reference", ParseError)
+        );
     }
 
     #[test]
@@ -1246,10 +1299,26 @@ fn real() {
 
     #[test]
     fn layer_edges_and_proof_subjects_reject_violations_and_preserve_graft_cap_edge() {
-        // Valid Graft -> fos-nucleus-cap-api edge is preserved.
+        // Valid Graft -> fos-nucleus-cap-api and Graft -> Graft edges are preserved (FOS-INV-10),
+        // while direct Graft -> Nucleus internal or Frame dependencies are rejected.
         assert!(is_allowed_cargo_edge(
             "fos-graft-core",
             "fos-nucleus-cap-api",
+            "normal"
+        ));
+        assert!(is_allowed_cargo_edge(
+            "fos-graft-core",
+            "fos-graft-abi-aarch64",
+            "normal"
+        ));
+        assert!(!is_allowed_cargo_edge(
+            "fos-graft-core",
+            "fos-nucleus-region",
+            "normal"
+        ));
+        assert!(!is_allowed_cargo_edge(
+            "fos-graft-abi-aarch64",
+            "fos-frame-aarch64",
             "normal"
         ));
         assert!(is_allowed_cargo_edge(

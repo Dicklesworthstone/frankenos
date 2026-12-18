@@ -1,7 +1,7 @@
 //! Pure safe `BOOT.CFG` parser for `fos-boot` (shared between UEFI and host tests).
 #![forbid(unsafe_code)]
 
-use fos_boot::nucleus::LoadedDefect;
+use fos_boot::nucleus::{AuditDegradedProbe, LoadedDefect};
 
 pub const DEFAULT_ATTEMPT_X86: &str = "frm02-g0";
 pub const DEFAULT_ATTEMPT_ARM: &str = "frm03-g0";
@@ -32,6 +32,8 @@ pub struct BootCfg {
     pub net_tcp_port: Option<u16>,
     /// Optional HTTP/1.0 GET target port on QEMU SLIRP gateway (`10.0.2.2`, NET.01/DRV.04).
     pub net_http_port: Option<u16>,
+    /// Optional native `FOS-INV-33` audit-degraded probe (`enforce` or seeded `ignore`, `fos-edx4x`).
+    pub probe_audit_degraded: Option<AuditDegradedProbe>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +71,7 @@ impl BootCfg {
             linux_personality: false,
             net_tcp_port: None,
             net_http_port: None,
+            probe_audit_degraded: None,
         }
     }
 
@@ -177,6 +180,14 @@ impl BootCfg {
                         _ => return Err(BootCfgError::InvalidFlag),
                     }
                     1 << 11
+                }
+                "probe_audit_degraded" => {
+                    cfg.probe_audit_degraded = Some(match val {
+                        "enforce" => AuditDegradedProbe::Enforce,
+                        "ignore" => AuditDegradedProbe::Ignore,
+                        _ => return Err(BootCfgError::InvalidFlag),
+                    });
+                    1 << 12
                 }
                 _ => return Err(BootCfgError::UnknownKey),
             };
@@ -453,8 +464,16 @@ mod tests {
         );
         assert!(!BootCfg::parse(b"", false).unwrap().linux_personality);
         for is_aarch64 in [false, true] {
-            assert!(!BootCfg::parse(b"personality=native\n", is_aarch64).unwrap().linux_personality);
-            assert!(BootCfg::parse(b"personality = linux\n", is_aarch64).unwrap().linux_personality);
+            assert!(
+                !BootCfg::parse(b"personality=native\n", is_aarch64)
+                    .unwrap()
+                    .linux_personality
+            );
+            assert!(
+                BootCfg::parse(b"personality = linux\n", is_aarch64)
+                    .unwrap()
+                    .linux_personality
+            );
         }
         for input in ["personality=", "personality=hybrid", "personality=LINUX"] {
             assert_eq!(
@@ -464,6 +483,38 @@ mod tests {
         }
         assert_eq!(
             BootCfg::parse(b"personality=linux\npersonality=native", false),
+            Err(BootCfgError::DuplicateKey)
+        );
+        assert_eq!(
+            BootCfg::parse(b"", false).unwrap().probe_audit_degraded,
+            None
+        );
+        for (value, expected) in [
+            ("enforce", AuditDegradedProbe::Enforce),
+            ("ignore", AuditDegradedProbe::Ignore),
+        ] {
+            for is_aarch64 in [false, true] {
+                let input = format!("probe_audit_degraded = {value}\n");
+                let parsed = BootCfg::parse(input.as_bytes(), is_aarch64).unwrap();
+                assert_eq!(parsed.probe_audit_degraded, Some(expected));
+            }
+        }
+        for input in [
+            "probe_audit_degraded=",
+            "probe_audit_degraded=1",
+            "probe_audit_degraded=ENFORCE",
+            "probe_audit_degraded=skip",
+        ] {
+            assert_eq!(
+                BootCfg::parse(input.as_bytes(), false),
+                Err(BootCfgError::InvalidFlag)
+            );
+        }
+        assert_eq!(
+            BootCfg::parse(
+                b"probe_audit_degraded=enforce\nprobe_audit_degraded=ignore",
+                false
+            ),
             Err(BootCfgError::DuplicateKey)
         );
         let mut buf = [0u8; MAX_CFG_BYTES + 1];

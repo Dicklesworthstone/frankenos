@@ -3068,6 +3068,9 @@ fn cmd_nuc12(case_id: &str) -> Result<(), String> {
         "fos-gkmu6-tracepoint-rings-scoped-by-inspect" => {
             nuc02_steps::run_steps("fos-gkmu6", nuc12_trace_steps)
         }
+        "fos-5danj-region-teardown-completes-with-consumer-stopped" => {
+            nuc02_steps::run_steps("fos-5danj", nuc12_teardown_steps)
+        }
         other => Err(format!("unknown nuc12 case `{other}`")),
     }
 }
@@ -3511,6 +3514,156 @@ fn nuc12_inspect_steps(s: &mut nuc02_steps::Steps) -> Result<(), String> {
     let cut_root = rt.enumerate_subtree(0, true, &mut alloc).map_err(e)?;
     s.text("enumerate root after drain", cut_text(&cut_root));
     s.note("evidence invariants", rt.verify_invariants());
+    Ok(())
+}
+
+/// `fos-5danj` (`§7.10` rule 3, `FOS-INV-33`): real regions torn down by the finalizer with the
+/// evidence consumer stopped, the ordinary ring full and a teardown reserve of one record.
+/// Region 0 has a spinning member and a funded foreign mapping; region 1 a guest holding a lock
+/// in an unisolated server, and a mapping; region 2 a spinning member. Records each step and
+/// judges nothing; `scripts/test_nuc12_e2e.py` holds the expected trace.
+fn nuc12_teardown_steps(s: &mut nuc02_steps::Steps) -> Result<(), String> {
+    fn region_text(fin: &FinalizerRuntime, region: usize) -> String {
+        fin.region(region).map_or_else(
+            |err| format!("Err({err:?})"),
+            |r| {
+                format!(
+                    "phase={:?} protected={} spent={}",
+                    r.phase, r.protected_teardown_cpu, r.teardown_spent_cpu
+                )
+            },
+        )
+    }
+    fn evidence_text(ev: &EvidenceRuntime) -> String {
+        format!(
+            "ring={} td={} degraded={} drops={:?}",
+            ev.ordinary_len(),
+            ev.teardown_len(),
+            ev.audit_degraded(),
+            ev.audit_drops_by_kind()
+        )
+    }
+    fn finalize(
+        ev: &mut EvidenceRuntime,
+        fin: &mut FinalizerRuntime,
+        region: usize,
+        alloc: &mut AllocBudget,
+    ) -> String {
+        match ev.finalize_region(fin, 1, region, alloc) {
+            Ok(close) => format!(
+                "members={} guests={} mappings={} faulted={} dropped={}",
+                close.report.members_terminated,
+                close.report.guests_detached,
+                close.report.foreign_mappings_retired,
+                close.report.server_faulted,
+                close.records_dropped
+            ),
+            Err(err) => format!("Err({err:?})"),
+        }
+    }
+    let mut alloc = AllocBudget::unlimited();
+    let e = |e: EvidenceError| format!("{e:?}");
+    let f = |e: FinalizerError| format!("{e:?}");
+    let mut ev = EvidenceRuntime::try_new(1, 1, 1, 1, &mut alloc).map_err(e)?;
+    ev.add_region_node(0, None, 1, &mut alloc).map_err(e)?;
+    ev.register_zone(1, 0, 4 * AUDIT_RECORD_BYTES, &mut alloc)
+        .map_err(e)?;
+    let mut fin = FinalizerRuntime::new();
+    for _ in 0..3 {
+        fin.create_region(100, 10, &mut alloc).map_err(f)?;
+    }
+    fin.add_member(1, 0, false, 16, &mut alloc).map_err(f)?;
+    fin.register_foreign_mapping(70, 0, &mut alloc).map_err(f)?;
+    fin.add_guest(
+        300,
+        1,
+        99,
+        false,
+        false,
+        GuestPhase::HoldingLock,
+        true,
+        10,
+        12,
+        &mut alloc,
+    )
+    .map_err(f)?;
+    fin.register_foreign_mapping(71, 1, &mut alloc).map_err(f)?;
+    fin.add_member(2, 2, false, 8, &mut alloc).map_err(f)?;
+
+    let slot = ev.try_reserve_ordinary_sync(1, &mut alloc).map_err(e)?;
+    ev.commit_ordinary_audit(slot.id, 0, AuditKind::FlowDenial, 0, &mut alloc)
+        .map_err(e)?;
+    s.note(
+        "ordinary reservation with the ring full",
+        ev.try_reserve_ordinary_sync(1, &mut alloc).map(|_| ()),
+    );
+    s.text(
+        "finalize region 0 before it is cancelled",
+        finalize(&mut ev, &mut fin, 0, &mut alloc),
+    );
+    s.text(
+        "evidence after the refused finalization",
+        evidence_text(&ev),
+    );
+    for region in 0..3 {
+        fin.cancel_region(region, CancelKind::User).map_err(f)?;
+    }
+    s.text("region 0 cancelled", region_text(&fin, 0));
+    s.text(
+        "finalize region 0",
+        finalize(&mut ev, &mut fin, 0, &mut alloc),
+    );
+    s.text("region 0 after teardown", region_text(&fin, 0));
+    s.note(
+        "R2 permit with the reserve full and nothing lost",
+        ev.check_permit_allowed(EffectClass::R2),
+    );
+    s.text("region 1 cancelled", region_text(&fin, 1));
+    s.text(
+        "finalize region 1 with the reserve full",
+        finalize(&mut ev, &mut fin, 1, &mut alloc),
+    );
+    s.text("region 1 after teardown", region_text(&fin, 1));
+    s.text("evidence after region 1", evidence_text(&ev));
+    s.text(
+        "finalize region 1 again",
+        finalize(&mut ev, &mut fin, 1, &mut alloc),
+    );
+    s.text("evidence after the repeat", evidence_text(&ev));
+    s.note(
+        "R2 permit after the loss",
+        ev.check_permit_allowed(EffectClass::R2),
+    );
+    let drain = ev.witnessd_drain_and_record_gap(false);
+    s.text(
+        "drain without a gap record",
+        format!("cleared={} {}", drain.degraded_cleared, evidence_text(&ev)),
+    );
+    s.text(
+        "finalize region 2 while degraded",
+        finalize(&mut ev, &mut fin, 2, &mut alloc),
+    );
+    s.text("region 2 after teardown", region_text(&fin, 2));
+    s.note(
+        "R2 permit before the gap is recorded",
+        ev.check_permit_allowed(EffectClass::R2),
+    );
+    let drain = ev.witnessd_drain_and_record_gap(true);
+    s.text(
+        "drain recording the gap",
+        format!(
+            "cleared={} recorded={:?} {}",
+            drain.degraded_cleared,
+            drain.audit_drops_recorded,
+            evidence_text(&ev)
+        ),
+    );
+    s.note(
+        "R2 permit after the gap is recorded",
+        ev.check_permit_allowed(EffectClass::R2),
+    );
+    s.note("finalizer invariants", fin.verify_invariants());
+    s.note("evidence invariants", ev.verify_invariants());
     Ok(())
 }
 

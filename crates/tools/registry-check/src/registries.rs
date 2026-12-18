@@ -167,6 +167,7 @@ pub struct RegistryTexts<'a> {
     pub linux_observations: &'a str,
     pub linux_layouts: &'a str,
     pub linux_constants: &'a str,
+    pub linux_census: &'a str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -976,6 +977,145 @@ fn check_linux_constants(doc: &Document, text: &str) -> Result<(), RegistryFindi
     Ok(())
 }
 
+const CENSUS_KEYS: [&str; 6] = [
+    "source",
+    "isa",
+    "embedding",
+    "observer_sha256",
+    "scan_limit",
+    "syscalls",
+];
+const CENSUS_SCAN_LIMIT: u64 = 512;
+const SYSCALL_GROUPS: [&str; 30] = [
+    "identity_exit",
+    "threads",
+    "process",
+    "memory",
+    "file_io",
+    "paths_metadata",
+    "xattr",
+    "durability",
+    "file_locks",
+    "readiness",
+    "event_descriptors",
+    "pipes",
+    "futex",
+    "signals",
+    "clocks_timers",
+    "scheduling",
+    "credentials",
+    "limits_info",
+    "sockets",
+    "sessions_terminals",
+    "memory_files",
+    "change_notification",
+    "sysv_posix_ipc",
+    "mounts",
+    "namespaces",
+    "io_uring",
+    "sandboxing",
+    "debugging",
+    "refused_by_design",
+    "unclassified_absent",
+];
+const ARG_KINDS: [&str; 16] = [
+    "Fd", "DirFd", "Ptr", "MutPtr", "CStr", "Size", "Offset", "Flags", "Mode", "Pid", "Id",
+    "Signal", "Cmd", "IoctlReq", "Int", "U64",
+];
+const REFUSAL_ERRNOS: [&str; 2] = ["EPERM", "ENOSYS"];
+
+/// Every assigned syscall observed by `probe_linux_census.py` has a row with its exact per-ISA
+/// number, and no row sourced from `probe:census-*` may disagree with or fabricate a number.
+fn check_linux_census(doc: &Document, text: &str) -> Result<(), RegistryFinding> {
+    let invalid = || {
+        finding(
+            RegistryGroup::LinuxAbi,
+            1,
+            "census_reference",
+            RegistryReason::ParseError,
+        )
+    };
+    let observations = json::parse_object(text).map_err(|_| invalid())?;
+    let records =
+        retained_observations(&observations, "census-v1", &CENSUS_KEYS).ok_or_else(invalid)?;
+    let rows = doc
+        .arrays
+        .get("syscalls")
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for (arch, record) in records {
+        if record.get("scan_limit").and_then(json::Value::as_u64) != Some(CENSUS_SCAN_LIMIT) {
+            return Err(invalid());
+        }
+        let raw_calls = record
+            .get("syscalls")
+            .and_then(json::Value::as_obj)
+            .ok_or_else(invalid)?;
+        if raw_calls.len() < 250 {
+            return Err(invalid());
+        }
+        let mut observed = BTreeMap::new();
+        let mut seen_nrs = BTreeSet::new();
+        for (name, val) in raw_calls {
+            let nr = val.as_u64().ok_or_else(invalid)?;
+            if !abi_ident(name) || nr >= CENSUS_SCAN_LIMIT || !seen_nrs.insert(nr) {
+                return Err(invalid());
+            }
+            observed.insert(name.as_str(), nr);
+        }
+        let census_src = format!("probe:census-v1-{arch}");
+        let nr_key = format!("{arch}_nr");
+        let src_key = format!("{arch}_source");
+        let mut bound = BTreeSet::new();
+        for (idx, row) in rows.iter().enumerate() {
+            let name = row.get_str("name").unwrap_or_default();
+            let src = row.get_str(&src_key).unwrap_or_default();
+            let nr = row.get_int(&nr_key);
+            if src.starts_with("probe:census-") {
+                let matched = observed.get(name).is_some_and(|exp| nr == Some(*exp));
+                if src != census_src || !matched {
+                    return Err(finding(
+                        RegistryGroup::LinuxAbi,
+                        idx + 1,
+                        format!("syscalls.{name}:{arch}"),
+                        RegistryReason::UnsupportedAbiSource,
+                    ));
+                }
+            }
+            if let Some(&exp) = observed.get(name) {
+                if nr != Some(exp) || !bound.insert(name) {
+                    return Err(finding(
+                        RegistryGroup::LinuxAbi,
+                        idx + 1,
+                        format!("syscalls.{name}:{arch}"),
+                        RegistryReason::UnsupportedAbiSource,
+                    ));
+                }
+            } else if nr.is_some()
+                && (src == census_src
+                    || src == format!("probe:graft-v1-{arch}")
+                    || src == format!("probe:constants-v1-{arch}"))
+            {
+                return Err(finding(
+                    RegistryGroup::LinuxAbi,
+                    idx + 1,
+                    format!("syscalls.{name}:{arch}"),
+                    RegistryReason::UnsupportedAbiSource,
+                ));
+            }
+        }
+        if let Some(missing) = observed.keys().find(|name| !bound.contains(*name)) {
+            return Err(finding(
+                RegistryGroup::LinuxAbi,
+                1,
+                format!("syscalls.{missing}:{arch}"),
+                RegistryReason::MissingAbiSource,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn names_abi_probe(source: &str, arch: &str) -> bool {
     let Some(id) = source.strip_prefix("probe:") else {
         return false;
@@ -1003,6 +1143,39 @@ fn syscall_number(table: &Table, arch: &str) -> Result<Option<u64>, RegistryReas
         ("implemented" | "partial", Some(0..=3)) | ("refused", Some(0..=4)) => {}
         _ => return Err(invalid),
     }
+    if table.fields.contains_key("group") {
+        let grp = table.get_str("group").ok_or(invalid)?;
+        if !SYSCALL_GROUPS.contains(&grp) {
+            return Err(invalid);
+        }
+        if (status == "refused") != (grp == "refused_by_design") {
+            return Err(invalid);
+        }
+        if grp == "unclassified_absent" && table.fields.contains_key("target_tier") {
+            return Err(invalid);
+        }
+    }
+    if table.fields.contains_key("target_tier") {
+        let tt = table.get_int("target_tier").ok_or(invalid)?;
+        match status {
+            "refused" if tt == 4 => {}
+            "absent" if tt <= 3 => {}
+            "implemented" | "partial" if Some(tt) == table.get_int("tier") => {}
+            _ => return Err(invalid),
+        }
+    }
+    if table.fields.contains_key("refusal_errno") {
+        let err = table.get_str("refusal_errno").ok_or(invalid)?;
+        if status != "refused" || !REFUSAL_ERRNOS.contains(&err) {
+            return Err(invalid);
+        }
+    }
+    if table.fields.contains_key("args") {
+        let args = table.get_array("args").ok_or(invalid)?;
+        if args.len() > 6 || args.iter().any(|a| !ARG_KINDS.contains(&a.as_str())) {
+            return Err(invalid);
+        }
+    }
     let handler = match table.get_str("handler") {
         Some(value) => value,
         None if !table.fields.contains_key("handler") => "",
@@ -1022,7 +1195,7 @@ fn syscall_number(table: &Table, arch: &str) -> Result<Option<u64>, RegistryReas
         return Err(RegistryReason::UnsupportedAbiSource);
     }
     let key = format!("{arch}_nr");
-    if status == "absent" && !table.fields.contains_key(&key) {
+    if matches!(status, "absent" | "refused") && !table.fields.contains_key(&key) {
         return Ok(None);
     }
     table.get_int(&key).map(Some).ok_or(invalid)
@@ -2208,6 +2381,7 @@ pub fn check_registry_texts(
     check_linux_observations(&abi_doc, texts.linux_observations)?;
     check_linux_layouts(&abi_doc, texts.linux_layouts)?;
     check_linux_constants(&abi_doc, texts.linux_constants)?;
+    check_linux_census(&abi_doc, texts.linux_census)?;
 
     // 7. Cross-check observed unsafe sites against exact admitted targets and ledger rows (fos-fn3).
     let mut matched_ledger = BTreeSet::new();

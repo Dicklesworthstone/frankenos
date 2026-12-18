@@ -2087,7 +2087,15 @@ fn enter_nucleus(
                     linux_personality: cfg.linux_personality,
                     services: native_io.as_mut(),
                 });
-                fos_boot::nucleus::run_programs(pages, resume, marker, None, Some(program), loaded)
+                fos_boot::nucleus::run_programs_with_audit_probe(
+                    pages,
+                    resume,
+                    marker,
+                    None,
+                    Some(program),
+                    loaded,
+                    cfg.probe_audit_degraded,
+                )
             })
         };
         drop(defective);

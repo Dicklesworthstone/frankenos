@@ -38,6 +38,10 @@ full and handing the overwritten count to the drain as a gap. Its drains are der
 overwrite rule (`trace_drain`); seeded faults cover a traced sibling, enabling without INSPECT,
 a charged zone, an uncounted overwrite and reordered records.
 
+The fos-5danj case tears down real regions through the finalizer with the consumer stopped and
+the teardown reserve full: each region closes and returns its protected CPU, and only the lost
+records are counted.
+
 Exit codes: 0 passed, 1 failed, 2 did not run (missing binary).
 """
 
@@ -74,6 +78,7 @@ UNIT_TESTS: dict[str, list[str]] = {
     "fos-14yn": ["nuc02::fos_vn5h_two_granule_hand_worked_12_unit_cost_trace"],
     "fos-vlfai": ["nuc02::fos_vn5h_two_granule_hand_worked_12_unit_cost_trace"],
     "fos-gkmu6": ["nuc02::fos_vn5h_two_granule_hand_worked_12_unit_cost_trace"],
+    "fos-5danj": ["nuc02::fos_vn5h_two_granule_hand_worked_12_unit_cost_trace"],
 }
 UNIT_SUITES = ("verify_nuc12_and_sec02_unit_suite", "verify_sec03_unit_suite")
 
@@ -81,6 +86,7 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-3c5l-saturate-ordinary-preserve-handle-allow-teardown", "fos-3c5l"),
     ("fos-14yn-telemetry-overflow-audit-degraded-and-scoped-enum", "fos-14yn"),
     ("fos-gkmu6-tracepoint-rings-scoped-by-inspect", "fos-gkmu6"),
+    ("fos-5danj-region-teardown-completes-with-consumer-stopped", "fos-5danj"),
 )
 
 # Written from §7.10, not from the binary. Ordinary slots 2, teardown reserve 2, supervision
@@ -251,10 +257,52 @@ FOS_GKMU6_STEPS: list[tuple[str, str]] = [
     ("evidence invariants", "Ok(())"),
 ]
 
+# fos-5danj, §7.10 rule 3 and FOS-INV-33 on real regions: the region closes whether or not its
+# record fits. Reserve of one: region 0's ForcedFinalization takes it, so region 1 loses both its
+# ForcedFinalization and the ComponentFault its unisolated lock holder causes. Each foreign
+# mapping holds 2 protected CPU units, spent at close.
+def evidence_state(td: int, degraded: bool, lost: tuple[str, ...] = (), ring: int = 1) -> str:
+    return f"ring={ring} td={td} degraded={str(degraded).lower()} drops={drops_by_kind(lost)}"
+
+
+def drops_by_kind(lost: tuple[str, ...]) -> list[int]:
+    kinds = ("FlowDenial", "ForcedFinalization", "ComponentFault", "ObligationLeak", "Revocation",
+             "EffectPermit", "SupervisionRestart", "BudgetExhaustedTombstone")
+    return [lost.count(kind) for kind in kinds]
+
+
+REGION_1_LOST = ("ForcedFinalization", "ComponentFault")
+FOS_5DANJ_STEPS: list[tuple[str, str]] = [
+    ("ordinary reservation with the ring full", "Err(WouldBlockAuditCapacity)"),
+    ("finalize region 0 before it is cancelled", "Err(RegionNotCancelled)"),
+    ("evidence after the refused finalization", evidence_state(0, False)),
+    ("region 0 cancelled", "phase=Draining protected=2 spent=0"),
+    ("finalize region 0", "members=1 guests=0 mappings=1 faulted=false dropped=0"),
+    ("region 0 after teardown", "phase=Closed protected=0 spent=2"),
+    ("R2 permit with the reserve full and nothing lost", "Ok(())"),
+    ("region 1 cancelled", "phase=Draining protected=2 spent=0"),
+    ("finalize region 1 with the reserve full", "members=0 guests=1 mappings=1 faulted=true dropped=2"),
+    ("region 1 after teardown", "phase=Closed protected=0 spent=2"),
+    ("evidence after region 1", evidence_state(1, True, REGION_1_LOST)),
+    ("finalize region 1 again", "Err(RegionNotCancelled)"),
+    ("evidence after the repeat", evidence_state(1, True, REGION_1_LOST)),
+    ("R2 permit after the loss", "Err(AuditDegraded)"),
+    ("drain without a gap record", "cleared=false " + evidence_state(0, True, REGION_1_LOST, ring=0)),
+    ("finalize region 2 while degraded", "members=1 guests=0 mappings=0 faulted=false dropped=0"),
+    ("region 2 after teardown", "phase=Closed protected=0 spent=0"),
+    ("R2 permit before the gap is recorded", "Err(AuditDegraded)"),
+    ("drain recording the gap",
+     f"cleared=true recorded={drops_by_kind(REGION_1_LOST)} " + evidence_state(0, False, ring=0)),
+    ("R2 permit after the gap is recorded", "Ok(())"),
+    ("finalizer invariants", "Ok(())"),
+    ("evidence invariants", "Ok(())"),
+]
+
 EXPECTED_STEPS: dict[str, list[tuple[str, str]]] = {
     "fos-3c5l": FOS_3C5L_STEPS,
     "fos-14yn": FOS_14YN_STEPS,
     "fos-gkmu6": FOS_GKMU6_STEPS,
+    "fos-5danj": FOS_5DANJ_STEPS,
 }
 
 
@@ -349,6 +397,28 @@ SEEDED_FAULTS: dict[str, tuple[tuple[str, str, object], ...]] = {"fos-3c5l": (
         "records reordered",
         "drain CPU 1",
         lambda st: _set_step(st, "drain CPU 1", "gap=3 records=[3@r3:SyscallExit:3,5@r3:SyscallExit:5,4@r3:SyscallExit:4]"),
+    ),
+    ("last step lost", "evidence invariants", lambda st: st[:-1]),
+), "fos-5danj": (
+    (
+        "region left open when its record did not fit",
+        "region 1 after teardown",
+        lambda st: _set_step(st, "region 1 after teardown", "phase=Draining protected=2 spent=0"),
+    ),
+    (
+        "refused finalization wrote a record",
+        "evidence after the refused finalization",
+        lambda st: _set_step(st, "evidence after the refused finalization", evidence_state(1, False)),
+    ),
+    (
+        "server fault drop not counted",
+        "evidence after region 1",
+        lambda st: _set_step(st, "evidence after region 1", evidence_state(1, True, REGION_1_LOST[:1])),
+    ),
+    (
+        "permit issued after the loss",
+        "R2 permit after the loss",
+        lambda st: _set_step(st, "R2 permit after the loss", "Ok(())"),
     ),
     ("last step lost", "evidence invariants", lambda st: st[:-1]),
 )}

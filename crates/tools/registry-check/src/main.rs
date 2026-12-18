@@ -807,6 +807,11 @@ fn run() -> ExitCode {
             Ok(s) => s,
             Err(code) => return code,
         };
+    let linux_census =
+        match read_registry(&root, "linux_abi_census.json", RegistryGroup::LinuxAbi) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
 
     let Some(edges) = edges_path
         .as_deref()
@@ -934,6 +939,7 @@ fn run() -> ExitCode {
         linux_observations: &linux_observations,
         linux_layouts: &linux_layouts,
         linux_constants: &linux_constants,
+        linux_census: &linux_census,
     };
 
     match check_registry_texts(&texts, &sites, &edges) {

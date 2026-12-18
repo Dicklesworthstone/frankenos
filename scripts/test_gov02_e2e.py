@@ -39,6 +39,7 @@ REGISTRIES = (
     "linux_abi_observations.json",
     "linux_abi_layouts.json",
     "linux_abi_constants.json",
+    "linux_abi_census.json",
 )
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)

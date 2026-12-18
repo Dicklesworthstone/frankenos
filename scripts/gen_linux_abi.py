@@ -22,6 +22,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import probe_linux_abi as probe
+import probe_linux_census as census_probe
 import probe_linux_constants as constant_probe
 import probe_linux_layouts as layout_probe
 
@@ -32,6 +33,134 @@ LAYOUT_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_ab
 LAYOUT_KEYS = {"source", "isa", "embedding", "observer_sha256", "probe_c_sha256", "alignments",
                "sentinels", "variants", "cross_checks", "layouts"}
 CONSTANT_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_constants.json"
+CENSUS_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_census.json"
+CENSUS_KEYS = {"source", "isa", "embedding", "observer_sha256", "scan_limit", "syscalls"}
+VALID_SYSCALL_GROUPS = (
+    "identity_exit",
+    "threads",
+    "process",
+    "memory",
+    "file_io",
+    "paths_metadata",
+    "xattr",
+    "durability",
+    "file_locks",
+    "readiness",
+    "event_descriptors",
+    "pipes",
+    "futex",
+    "signals",
+    "clocks_timers",
+    "scheduling",
+    "credentials",
+    "limits_info",
+    "sockets",
+    "sessions_terminals",
+    "memory_files",
+    "change_notification",
+    "sysv_posix_ipc",
+    "mounts",
+    "namespaces",
+    "io_uring",
+    "sandboxing",
+    "debugging",
+    "refused_by_design",
+    "unclassified_absent",
+)
+VALID_ARG_KINDS = (
+    "Fd",
+    "DirFd",
+    "Ptr",
+    "MutPtr",
+    "CStr",
+    "Size",
+    "Offset",
+    "Flags",
+    "Mode",
+    "Pid",
+    "Id",
+    "Signal",
+    "Cmd",
+    "IoctlReq",
+    "Int",
+    "U64",
+)
+VALID_REFUSAL_ERRNOS = ("EPERM", "ENOSYS")
+# Plan §14.2: Nucleus interface requirements demanded by Graft (generated alongside tables).
+NUCLEUS_INTERFACE_REQUIREMENTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "GFT-REQ-01",
+        "§14.2",
+        "Typed user-memory accessors bounding every copy and returning faults without panicking",
+        ("file_io", "paths_metadata", "xattr", "sockets", "signals", "sysv_posix_ipc", "debugging"),
+    ),
+    (
+        "GFT-REQ-02",
+        "§14.2",
+        "Typed saved user-register view that sanitizes privileged CPU state",
+        ("threads", "process", "signals", "sandboxing", "debugging"),
+    ),
+    (
+        "GFT-REQ-03",
+        "§14.2",
+        "Per-thread work-before-return-to-user-mode flag and hook for signal delivery and cancellation",
+        ("signals", "process", "threads"),
+    ),
+    (
+        "GFT-REQ-04",
+        "§14.2",
+        "Cross-CPU trap force mechanism to pull a running thread on another core into the kernel",
+        ("signals", "memory", "debugging", "sandboxing"),
+    ),
+    (
+        "GFT-REQ-05",
+        "§14.2",
+        "Fault up-call delivering unresolved page faults and CPU exceptions to the thread personality",
+        ("signals", "memory", "debugging"),
+    ),
+    (
+        "GFT-REQ-06",
+        "§14.2",
+        "Nucleus wait primitives reporting Interrupted and Cancelled outcomes distinctly",
+        ("readiness", "futex", "pipes", "sockets", "clocks_timers", "event_descriptors", "io_uring"),
+    ),
+    (
+        "GFT-REQ-07",
+        "§14.2",
+        "Copy-on-write address-space duplication for single-threaded and general fork",
+        ("process", "memory"),
+    ),
+    (
+        "GFT-REQ-08",
+        "§14.2",
+        "Borrowed parent address space for vfork until child execve or exit",
+        ("process", "memory"),
+    ),
+    (
+        "GFT-REQ-09",
+        "§14.2",
+        "Process creation placing the root region as a child of a named launch region held by the instance",
+        ("process", "identity_exit", "namespaces"),
+    ),
+    (
+        "GFT-REQ-10",
+        "§14.2",
+        "Creation of persistent launch regions under a named parent region gated by spawn right",
+        ("process", "sessions_terminals", "credentials"),
+    ),
+    (
+        "GFT-REQ-11",
+        "§14.2",
+        "Fallible instance-budgeted arena allocation returning ENOMEM with zero global kernel heap allocation",
+        ("file_io", "paths_metadata", "memory", "memory_files", "readiness", "sockets", "mounts"),
+    ),
+    (
+        "GFT-REQ-12",
+        "§14.2/§7.9",
+        "Core-stack pivot, fault-fence verification, bounded non-recursive handler frames and core sleeping lock tokens",
+        ("sandboxing", "file_locks", "durability", "scheduling", "limits_info", "change_notification"),
+    ),
+)
 SINGLE_BIT_GROUPS = frozenset({
     "open",
     "at",
@@ -349,6 +478,31 @@ def reference_constants(target: str) -> dict[tuple[str, str], int]:
         raise ValidationError(target, "constant_reference", "InvalidObservation") from error
 
 
+def reference_census(target: str) -> dict[str, int]:
+    """Resolve the retained full per-ISA Linux syscall census, rechecking bounds and uniqueness."""
+    try:
+        observations = json.loads(CENSUS_OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
+        row = observations[target]
+        if (set(observations) != set(ARCHES) or set(row) != CENSUS_KEYS
+                or row["isa"] != target or row["embedding"] != "Hosted"
+                or row["source"] != f"probe:census-v1-{target}"
+                or row["observer_sha256"] != hashlib.sha256(Path(census_probe.__file__).read_bytes()).hexdigest()
+                or type(row["scan_limit"]) is not int or row["scan_limit"] != census_probe.SCAN_LIMIT):
+            raise ValueError("wrong census observation")
+        syscalls = row["syscalls"]
+        if not isinstance(syscalls, dict) or len(syscalls) < 250:
+            raise ValueError("census too small")
+        seen_nrs: set[int] = set()
+        for name, nr in syscalls.items():
+            if (not isinstance(name, str) or not IDENT_RE.fullmatch(name)
+                    or type(nr) is not int or not 0 <= nr < row["scan_limit"] or nr in seen_nrs):
+                raise ValueError(f"bad census entry {name}")
+            seen_nrs.add(nr)
+        return dict(syscalls)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise ValidationError(target, "census_reference", "InvalidObservation") from error
+
+
 def validate_and_extract(data: dict, target: str) -> dict:
     if target not in ARCHES:
         raise ValidationError(target, "target", "UnsupportedTarget")
@@ -391,16 +545,24 @@ def validate_and_extract(data: dict, target: str) -> dict:
         path_rows.append((name, tier, src.strip()))
 
     # 3. Optional syscalls table
-    syscall_rows: list[tuple[str, int | None, str, int | None, str, str, str]] = []
+    syscall_rows: list[tuple[str, int | None, str, int | None, str, str, str, str, int | None, str, tuple[str, ...]]] = []
     seen_syscalls: set[str] = set()
     seen_numbers: set[int] = set()
+    allowed_syscall_fields = {
+        "name", "status", "tier", "target_tier", "group", "refusal_errno", "args", "handler",
+        "x86_64_nr", "x86_64_source", "x86_64_probe",
+        "aarch64_nr", "aarch64_source", "aarch64_probe",
+    }
     if "reference" in data and data["reference"] != "graft-v1":
         raise ValidationError(target, "reference", "UnknownReference")
-    required = reference_numbers(target) if "reference" in data else {}
-    observed_constants = reference_constants(target) if "reference" in data else None
+    has_ref = "reference" in data
+    required = reference_numbers(target) if has_ref else {}
+    observed_constants = reference_constants(target) if has_ref else None
+    observed_census = reference_census(target) if has_ref else None
     constant_source = f"probe:constants-v1-{target}"
+    census_source = f"probe:census-v1-{target}"
     for idx, row in enumerate(data.get("syscalls", []), 1):
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or set(row) - allowed_syscall_fields:
             raise ValidationError(target, f"syscalls[{idx}]", "InvalidRow")
         name = row.get("name")
         if not isinstance(name, str) or not IDENT_RE.fullmatch(name):
@@ -417,6 +579,48 @@ def validate_and_extract(data: dict, target: str) -> dict:
                 raise ValidationError(target, f"syscalls.{name}", "InvalidTier")
         elif type(tier) is not int or not 0 <= tier <= 4 or (tier == 4 and status != "refused"):
             raise ValidationError(target, f"syscalls.{name}", "InvalidTier")
+        group = row.get("group")
+        if group is None:
+            if has_ref:
+                raise ValidationError(target, f"syscalls.{name}", "MissingGroup")
+            group = "refused_by_design" if status == "refused" else "unclassified_absent"
+        elif not isinstance(group, str) or group not in VALID_SYSCALL_GROUPS:
+            raise ValidationError(target, f"syscalls.{name}", "InvalidGroup")
+        target_tier = row.get("target_tier")
+        if target_tier is not None and (type(target_tier) is not int or not 0 <= target_tier <= 4):
+            raise ValidationError(target, f"syscalls.{name}", "InvalidTargetTier")
+        refusal_errno = row.get("refusal_errno")
+        if status == "refused":
+            if has_ref:
+                if tier != 4 or target_tier != 4 or group != "refused_by_design":
+                    raise ValidationError(target, f"syscalls.{name}", "InvalidTier")
+                if refusal_errno not in VALID_REFUSAL_ERRNOS:
+                    raise ValidationError(target, f"syscalls.{name}", "InvalidRefusalErrno")
+            else:
+                if refusal_errno is not None and refusal_errno not in VALID_REFUSAL_ERRNOS:
+                    raise ValidationError(target, f"syscalls.{name}", "InvalidRefusalErrno")
+                refusal_errno = refusal_errno or "ENOSYS"
+        else:
+            if refusal_errno is not None:
+                raise ValidationError(target, f"syscalls.{name}", "InvalidRefusalErrno")
+            if group == "refused_by_design":
+                raise ValidationError(target, f"syscalls.{name}", "InvalidGroup")
+            if status == "absent":
+                if target_tier == 4 or (group == "unclassified_absent" and target_tier is not None):
+                    raise ValidationError(target, f"syscalls.{name}", "InvalidTargetTier")
+            elif target_tier is not None and target_tier != tier:
+                raise ValidationError(target, f"syscalls.{name}", "InvalidTargetTier")
+            refusal_errno = ""
+        raw_args = row.get("args")
+        if raw_args is None:
+            if has_ref:
+                raise ValidationError(target, f"syscalls.{name}", "MissingArgs")
+            args_tuple: tuple[str, ...] = ()
+        else:
+            if (not isinstance(raw_args, list) or len(raw_args) > 6
+                    or any(not isinstance(a, str) or a not in VALID_ARG_KINDS for a in raw_args)):
+                raise ValidationError(target, f"syscalls.{name}", "InvalidArgs")
+            args_tuple = tuple(raw_args)
         src = fact_source(row, target, f"syscalls.{name}")
         nr = row.get(f"{target}_nr")
         if name in required:
@@ -431,27 +635,43 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if observed_constants is not None and src.startswith("probe:constants-") and (
                 src != constant_source or observed_constants.get(("syscalls", name)) != nr):
             raise ValidationError(target, f"syscalls.{name}", "UntraceableConstant")
+        if observed_census is not None:
+            if src.startswith("probe:census-") and (
+                    src != census_source or observed_census.get(name) != nr):
+                raise ValidationError(target, f"syscalls.{name}", "UntraceableCensus")
+            if name in observed_census:
+                if nr is None:
+                    raise ValidationError(target, f"syscalls.{name}", "MissingSyscallNumber")
+                if nr != observed_census[name]:
+                    raise ValidationError(target, f"syscalls.{name}", "WrongSyscallNumber")
+            elif nr is not None and src in (constant_source, census_source, f"probe:graft-v1-{target}"):
+                raise ValidationError(target, f"syscalls.{name}", "UntraceableCensus")
         if nr is not None:
             if type(nr) is not int or not 0 <= nr < 2**64:
                 raise ValidationError(target, f"syscalls.{name}", "InvalidSyscallNumber")
             if nr in seen_numbers:
                 raise ValidationError(target, f"syscalls.{name}", "DuplicateSyscallNumber")
             seen_numbers.add(nr)
-        elif status != "absent":
+        elif status not in ("absent", "refused"):
             raise ValidationError(target, f"syscalls.{name}", "MissingSyscallNumber")
         handler = row.get("handler", "")
         if not isinstance(handler, str) or (handler and not all(IDENT_RE.fullmatch(p) for p in handler.split("::"))):
             raise ValidationError(target, f"syscalls.{name}", "InvalidHandler")
         if status == "implemented" and not handler:
             raise ValidationError(target, f"syscalls.{name}", "MissingHandler")
-        probe = row.get(f"{target}_probe", "")
-        if status == "implemented" and not probe:
+        probe_id = row.get(f"{target}_probe", "")
+        if status == "implemented" and not probe_id:
             raise ValidationError(target, f"syscalls.{name}", "MissingProbe")
-        if f"{target}_probe" in row and (not names_probe(probe, target) or probe.startswith("probe:graft-v1-")):
+        if f"{target}_probe" in row and (not names_probe(probe_id, target) or probe_id.startswith("probe:graft-v1-")):
             raise ValidationError(target, f"syscalls.{name}", "UnsupportedAbiSource")
-        syscall_rows.append((name, tier, status, nr, handler, src, probe))
+        syscall_rows.append(
+            (name, tier, status, nr, handler, src, probe_id, group, target_tier, refusal_errno, args_tuple)
+        )
 
     for name in required:
+        if name not in seen_syscalls:
+            raise ValidationError(target, f"syscalls.{name}", "MissingSyscall")
+    for name in observed_census or {}:
         if name not in seen_syscalls:
             raise ValidationError(target, f"syscalls.{name}", "MissingSyscall")
 
@@ -532,14 +752,14 @@ def validate_and_extract(data: dict, target: str) -> dict:
             raise ValidationError(target, f"layouts.{name}.{field}", "MissingLayoutField")
 
     # Every observed constant needs its row; a constant the registry never carries cannot be consumed.
-    traced = {("syscalls", name) for name, *_, src, _ in syscall_rows if src == constant_source}
+    traced = {("syscalls", row[0]) for row in syscall_rows if row[5] == constant_source}
     traced |= {(group, name) for group, name, _, src in flag_rows if src == constant_source}
     for group, name in observed_constants or {}:
         if (group, name) not in traced:
             raise ValidationError(target, f"{group}.{name}", "MissingConstant")
 
     # Distinct case-sensitive keys may collapse to the same Rust constant.
-    symbols = [f"SYS_{name.upper()}" for name, _, _, nr, *_ in syscall_rows if nr is not None]
+    symbols = [f"SYS_{row[0].upper()}" for row in syscall_rows if row[3] is not None]
     symbols += [f"FLAG_{group.upper()}_{name.upper()}" for group, name, _, _ in flag_rows]
     symbols += [f"LAYOUT_{name.upper()}_{field.upper()}" for name, field, *_ in layout_rows]
     if len(symbols) != len(set(symbols)):
@@ -590,6 +810,55 @@ def render_rust_module(extracted: dict, registry_sha256: str) -> str:
             "];",
             "",
             "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+            "pub enum ArgKind {",
+            *[f"    {kind}," for kind in VALID_ARG_KINDS],
+            "}",
+            "",
+            "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+            "pub enum DecodedArg {",
+            "    Fd(i32),",
+            "    DirFd(i32),",
+            "    Ptr(u64),",
+            "    MutPtr(u64),",
+            "    CStr(u64),",
+            "    Size(u64),",
+            "    Offset(i64),",
+            "    Flags(u64),",
+            "    Mode(u32),",
+            "    Pid(i32),",
+            "    Id(u32),",
+            "    Signal(i32),",
+            "    Cmd(u64),",
+            "    IoctlReq(u64),",
+            "    Int(i64),",
+            "    U64(u64),",
+            "}",
+            "",
+            "impl ArgKind {",
+            "    #[must_use]",
+            "    pub const fn decode(self, raw: u64) -> DecodedArg {",
+            "        match self {",
+            "            Self::Fd => DecodedArg::Fd(raw as i32),",
+            "            Self::DirFd => DecodedArg::DirFd(raw as i32),",
+            "            Self::Ptr => DecodedArg::Ptr(raw),",
+            "            Self::MutPtr => DecodedArg::MutPtr(raw),",
+            "            Self::CStr => DecodedArg::CStr(raw),",
+            "            Self::Size => DecodedArg::Size(raw),",
+            "            Self::Offset => DecodedArg::Offset(raw as i64),",
+            "            Self::Flags => DecodedArg::Flags(raw),",
+            "            Self::Mode => DecodedArg::Mode(raw as u32),",
+            "            Self::Pid => DecodedArg::Pid(raw as i32),",
+            "            Self::Id => DecodedArg::Id(raw as u32),",
+            "            Self::Signal => DecodedArg::Signal(raw as i32),",
+            "            Self::Cmd => DecodedArg::Cmd(raw),",
+            "            Self::IoctlReq => DecodedArg::IoctlReq(raw),",
+            "            Self::Int => DecodedArg::Int(raw as i64),",
+            "            Self::U64 => DecodedArg::U64(raw),",
+            "        }",
+            "    }",
+            "}",
+            "",
+            "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
             "pub struct SyscallEntry {",
             "    pub name: &'static str,",
             "    pub tier: Option<u8>,",
@@ -598,22 +867,34 @@ def render_rust_module(extracted: dict, registry_sha256: str) -> str:
             "    pub handler: &'static str,",
             "    pub probe: Option<&'static str>,",
             "    pub source: &'static str,",
+            "    pub group: &'static str,",
+            "    pub target_tier: Option<u8>,",
+            "    pub refusal_errno: Option<&'static str>,",
+            "    pub args: &'static [ArgKind],",
             "}",
             "",
             "pub const SYSCALLS: &[SyscallEntry] = &[",
         ]
     )
-    for name, tier, status, nr, handler, src, probe in extracted["syscalls"]:
+    for (
+        name, tier, status, nr, handler, src, probe_id, group, target_tier, refusal_errno, args_tuple
+    ) in extracted["syscalls"]:
         nr_expr = f"Some({nr})" if nr is not None else "None"
         tier_expr = f"Some({tier})" if tier is not None else "None"
-        probe_expr = f"Some({rust_str(probe)})" if probe else "None"
+        target_tier_expr = f"Some({target_tier})" if target_tier is not None else "None"
+        refusal_expr = f"Some({rust_str(refusal_errno)})" if refusal_errno else "None"
+        probe_expr = f"Some({rust_str(probe_id)})" if probe_id else "None"
+        args_expr = "&[" + ", ".join(f"ArgKind::{a}" for a in args_tuple) + "]"
         lines.append(
             f"    SyscallEntry {{ name: {rust_str(name)}, tier: {tier_expr}, status: {rust_str(status)}, "
-            f"number: {nr_expr}, handler: {rust_str(handler)}, probe: {probe_expr}, source: {rust_str(src)} }},"
+            f"number: {nr_expr}, handler: {rust_str(handler)}, probe: {probe_expr}, source: {rust_str(src)}, "
+            f"group: {rust_str(group)}, target_tier: {target_tier_expr}, refusal_errno: {refusal_expr}, "
+            f"args: {args_expr} }},"
         )
     lines.append("];")
     arms = []
-    for index, (name, _, _, nr, *_) in enumerate(extracted["syscalls"]):
+    for index, row in enumerate(extracted["syscalls"]):
+        name, _, _, nr = row[0], row[1], row[2], row[3]
         if nr is not None:
             lines.append(f"pub const SYS_{name.upper()}: u64 = {nr};")
             arms.append(f"        SYS_{name.upper()} => SYSCALLS.get({index}),")
@@ -626,7 +907,164 @@ def render_rust_module(extracted: dict, registry_sha256: str) -> str:
         "        _ => None,",
         "    }",
         "}",
+        "",
+        "/// Post-filter decoded Linux trap outcome (§14.4, Appendix B.3).",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub enum DecodeOutcome {",
+        "    Ready {",
+        "        entry: &'static SyscallEntry,",
+        "        argc: u8,",
+        "        args: [Option<DecodedArg>; 6],",
+        "    },",
+        "    Refused {",
+        "        entry: &'static SyscallEntry,",
+        "        errno: &'static str,",
+        "        argc: u8,",
+        "        args: [Option<DecodedArg>; 6],",
+        "    },",
+        "    Absent {",
+        "        entry: &'static SyscallEntry,",
+        "        argc: u8,",
+        "        args: [Option<DecodedArg>; 6],",
+        "    },",
+        "    Unknown {",
+        "        number: u64,",
+        "    },",
+        "}",
+        "",
+        "/// Decode raw register arguments using the registry-generated signature after seccomp filtering.",
+        "pub fn decode_after_filter(number: u64, raw_args: [u64; 6]) -> DecodeOutcome {",
+        "    let Some(entry) = lookup_after_filter(number) else {",
+        "        return DecodeOutcome::Unknown { number };",
+        "    };",
+        "    let mut decoded: [Option<DecodedArg>; 6] = [None; 6];",
+        "    let mut idx = 0usize;",
+        "    while idx < entry.args.len() && idx < 6 {",
+        "        decoded[idx] = Some(entry.args[idx].decode(raw_args[idx]));",
+        "        idx += 1;",
+        "    }",
+        "    let argc = idx as u8;",
+        "    if let Some(errno) = entry.refusal_errno {",
+        "        return DecodeOutcome::Refused { entry, errno, argc, args: decoded };",
+        "    }",
+        "    if matches!(entry.status.as_bytes(), b\"absent\") {",
+        "        return DecodeOutcome::Absent { entry, argc, args: decoded };",
+        "    }",
+        "    DecodeOutcome::Ready { entry, argc, args: decoded }",
+        "}",
+        "",
+        "/// Generated LAB.09 fuzzing description per dispatchable syscall (§14.4).",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub struct FuzzSyscallDesc {",
+        "    pub name: &'static str,",
+        "    pub number: u64,",
+        "    pub group: &'static str,",
+        "    pub status: &'static str,",
+        "    pub target_tier: Option<u8>,",
+        "    pub argc: u8,",
+        "    pub args: &'static [ArgKind],",
+        "    pub reads_user_mem: bool,",
+        "    pub writes_user_mem: bool,",
+        "    pub takes_path: bool,",
+        "}",
+        "",
+        "pub const FUZZ_DESCRIPTIONS: &[FuzzSyscallDesc] = &[",
     ])
+    for (
+        name, _tier, status, nr, _handler, _src, _probe_id, group, target_tier, _refusal, args_tuple
+    ) in extracted["syscalls"]:
+        if nr is None:
+            continue
+        target_tier_expr = f"Some({target_tier})" if target_tier is not None else "None"
+        args_expr = "&[" + ", ".join(f"ArgKind::{a}" for a in args_tuple) + "]"
+        reads = "true" if any(a in ("Ptr", "CStr") for a in args_tuple) else "false"
+        writes = "true" if any(a == "MutPtr" for a in args_tuple) else "false"
+        takes_path = "true" if any(a == "CStr" for a in args_tuple) else "false"
+        lines.append(
+            f"    FuzzSyscallDesc {{ name: {rust_str(name)}, number: {nr}, group: {rust_str(group)}, "
+            f"status: {rust_str(status)}, target_tier: {target_tier_expr}, argc: {len(args_tuple)}, "
+            f"args: {args_expr}, reads_user_mem: {reads}, writes_user_mem: {writes}, takes_path: {takes_path} }},"
+        )
+    lines.extend([
+        "];",
+        "",
+        "/// Appendix B coverage summary per tier for `fos graft coverage` (§14.4, Appendix B).",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub struct CoverageTierRow {",
+        "    pub target_tier: Option<u8>,",
+        "    pub total_registered: usize,",
+        "    pub present_on_isa: usize,",
+        "    pub implemented: usize,",
+        "    pub partial: usize,",
+        "    pub refused: usize,",
+        "    pub absent: usize,",
+        "}",
+        "",
+        "pub const COVERAGE_TIERS: &[CoverageTierRow] = &[",
+    ])
+    for bucket in (0, 1, 2, 3, 4, None):
+        rows_b = [r for r in extracted["syscalls"] if r[8] == bucket]
+        tier_expr = f"Some({bucket})" if bucket is not None else "None"
+        present = sum(1 for r in rows_b if r[3] is not None)
+        impl_c = sum(1 for r in rows_b if r[2] == "implemented")
+        part_c = sum(1 for r in rows_b if r[2] == "partial")
+        ref_c = sum(1 for r in rows_b if r[2] == "refused")
+        abs_c = sum(1 for r in rows_b if r[2] == "absent")
+        lines.append(
+            f"    CoverageTierRow {{ target_tier: {tier_expr}, total_registered: {len(rows_b)}, "
+            f"present_on_isa: {present}, implemented: {impl_c}, partial: {part_c}, "
+            f"refused: {ref_c}, absent: {abs_c} }},"
+        )
+    lines.extend([
+        "];",
+        "",
+        "/// Appendix B coverage summary per functional group for `fos graft coverage` (§14.4, Appendix B.2/B.3).",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub struct CoverageGroupRow {",
+        "    pub group: &'static str,",
+        "    pub total_registered: usize,",
+        "    pub present_on_isa: usize,",
+        "    pub implemented: usize,",
+        "    pub partial: usize,",
+        "    pub refused: usize,",
+        "    pub absent: usize,",
+        "}",
+        "",
+        "pub const COVERAGE_GROUPS: &[CoverageGroupRow] = &[",
+    ])
+    for grp in VALID_SYSCALL_GROUPS:
+        rows_g = [r for r in extracted["syscalls"] if r[7] == grp]
+        present = sum(1 for r in rows_g if r[3] is not None)
+        impl_c = sum(1 for r in rows_g if r[2] == "implemented")
+        part_c = sum(1 for r in rows_g if r[2] == "partial")
+        ref_c = sum(1 for r in rows_g if r[2] == "refused")
+        abs_c = sum(1 for r in rows_g if r[2] == "absent")
+        lines.append(
+            f"    CoverageGroupRow {{ group: {rust_str(grp)}, total_registered: {len(rows_g)}, "
+            f"present_on_isa: {present}, implemented: {impl_c}, partial: {part_c}, "
+            f"refused: {ref_c}, absent: {abs_c} }},"
+        )
+    lines.extend([
+        "];",
+        "",
+        "/// Nucleus interface requirement demanded by Graft (plan §14.2).",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub struct NucleusInterfaceReq {",
+        "    pub id: &'static str,",
+        "    pub section: &'static str,",
+        "    pub summary: &'static str,",
+        "    pub groups: &'static [&'static str],",
+        "}",
+        "",
+        "pub const NUCLEUS_INTERFACE_REQUIREMENTS: &[NucleusInterfaceReq] = &[",
+    ])
+    for req_id, section, summary, groups in NUCLEUS_INTERFACE_REQUIREMENTS:
+        groups_expr = "&[" + ", ".join(rust_str(g) for g in groups) + "]"
+        lines.append(
+            f"    NucleusInterfaceReq {{ id: {rust_str(req_id)}, section: {rust_str(section)}, "
+            f"summary: {rust_str(summary)}, groups: {groups_expr} }},"
+        )
+    lines.append("];")
 
     lines.extend(
         [
@@ -718,7 +1156,11 @@ def render_consumer_module(extracted: dict[str, dict], registry_sha256: str) -> 
     A flag sits in `common` only while both ISAs observe the same value; otherwise it is emitted only
     under its ISA, so a consumer of `common` stops compiling instead of using one ISA's value for both.
     """
-    calls = list(dict.fromkeys(name for target in ARCHES for name, *_ in extracted[target]["syscalls"]))
+    calls = list(dict.fromkeys(row[0] for target in ARCHES for row in extracted[target]["syscalls"]))
+    meta_by_name = {}
+    for target in ARCHES:
+        for row in extracted[target]["syscalls"]:
+            meta_by_name.setdefault(row[0], row)
     lines = [
         "//! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).",
         "//! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml",
@@ -731,6 +1173,131 @@ def render_consumer_module(extracted: dict[str, dict], registry_sha256: str) -> 
         "pub enum Syscall {",
         *[f"    {variant(name)}," for name in calls],
         "}",
+        "",
+        "/// Typed argument kind for generated Graft decoders and LAB.09 fuzzing (§14.4).",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub enum ArgKind {",
+        *[f"    {kind}," for kind in VALID_ARG_KINDS],
+        "}",
+        "",
+        "/// Typed decoded Linux register argument (§14.4).",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub enum DecodedArg {",
+        "    Fd(i32),",
+        "    DirFd(i32),",
+        "    Ptr(u64),",
+        "    MutPtr(u64),",
+        "    CStr(u64),",
+        "    Size(u64),",
+        "    Offset(i64),",
+        "    Flags(u64),",
+        "    Mode(u32),",
+        "    Pid(i32),",
+        "    Id(u32),",
+        "    Signal(i32),",
+        "    Cmd(u64),",
+        "    IoctlReq(u64),",
+        "    Int(i64),",
+        "    U64(u64),",
+        "}",
+        "",
+        "impl ArgKind {",
+        "    #[must_use]",
+        "    pub const fn decode(self, raw: u64) -> DecodedArg {",
+        "        match self {",
+        "            Self::Fd => DecodedArg::Fd(raw as i32),",
+        "            Self::DirFd => DecodedArg::DirFd(raw as i32),",
+        "            Self::Ptr => DecodedArg::Ptr(raw),",
+        "            Self::MutPtr => DecodedArg::MutPtr(raw),",
+        "            Self::CStr => DecodedArg::CStr(raw),",
+        "            Self::Size => DecodedArg::Size(raw),",
+        "            Self::Offset => DecodedArg::Offset(raw as i64),",
+        "            Self::Flags => DecodedArg::Flags(raw),",
+        "            Self::Mode => DecodedArg::Mode(raw as u32),",
+        "            Self::Pid => DecodedArg::Pid(raw as i32),",
+        "            Self::Id => DecodedArg::Id(raw as u32),",
+        "            Self::Signal => DecodedArg::Signal(raw as i32),",
+        "            Self::Cmd => DecodedArg::Cmd(raw),",
+        "            Self::IoctlReq => DecodedArg::IoctlReq(raw),",
+        "            Self::Int => DecodedArg::Int(raw as i64),",
+        "            Self::U64 => DecodedArg::U64(raw),",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "/// Policy disposition of a registered system call (Appendix B.1 / B.3).",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub enum SyscallDisposition {",
+        "    Ready,",
+        "    Refused(&'static str),",
+        "    Absent,",
+        "}",
+        "",
+        "/// Generated classification and argument signature for one registered syscall.",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub struct SyscallMeta {",
+        "    pub call: Syscall,",
+        "    pub name: &'static str,",
+        "    pub group: &'static str,",
+        "    pub target_tier: Option<u8>,",
+        "    pub disposition: SyscallDisposition,",
+        "    pub args: &'static [ArgKind],",
+        "}",
+        "",
+        "/// Return the generated classification and argument signature for `call`.",
+        "#[must_use]",
+        "pub const fn syscall_meta(call: Syscall) -> SyscallMeta {",
+        "    match call {",
+    ]
+    for name in calls:
+        row = meta_by_name[name]
+        status, group, target_tier, refusal_errno, args_tuple = row[2], row[7], row[8], row[9], row[10]
+        tier_expr = f"Some({target_tier})" if target_tier is not None else "None"
+        if status == "refused":
+            disp_expr = f"SyscallDisposition::Refused({rust_str(refusal_errno or 'ENOSYS')})"
+        elif status == "absent":
+            disp_expr = "SyscallDisposition::Absent"
+        else:
+            disp_expr = "SyscallDisposition::Ready"
+        args_expr = "&[" + ", ".join(f"ArgKind::{a}" for a in args_tuple) + "]"
+        lines.append(
+            f"        Syscall::{variant(name)} => SyscallMeta {{ call: Syscall::{variant(name)}, "
+            f"name: {rust_str(name)}, group: {rust_str(group)}, target_tier: {tier_expr}, "
+            f"disposition: {disp_expr}, args: {args_expr} }},"
+        )
+    lines += [
+        "    }",
+        "}",
+        "",
+        "/// Decode raw register arguments for `call` using its generated registry signature.",
+        "#[must_use]",
+        "pub const fn decode_args(call: Syscall, raw_args: [u64; 6]) -> ([Option<DecodedArg>; 6], u8) {",
+        "    let sig = syscall_meta(call).args;",
+        "    let mut out: [Option<DecodedArg>; 6] = [None; 6];",
+        "    let mut i = 0usize;",
+        "    while i < sig.len() && i < 6 {",
+        "        out[i] = Some(sig[i].decode(raw_args[i]));",
+        "        i += 1;",
+        "    }",
+        "    (out, i as u8)",
+        "}",
+        "",
+        "/// Nucleus interface requirement demanded by Graft (plan §14.2).",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub struct NucleusInterfaceReq {",
+        "    pub id: &'static str,",
+        "    pub section: &'static str,",
+        "    pub summary: &'static str,",
+        "    pub groups: &'static [&'static str],",
+        "}",
+        "",
+        "pub const NUCLEUS_INTERFACE_REQUIREMENTS: &[NucleusInterfaceReq] = &[",
+        *[
+            f"    NucleusInterfaceReq {{ id: {rust_str(req_id)}, section: {rust_str(sec)}, "
+            f"summary: {rust_str(summary)}, groups: &[{', '.join(rust_str(g) for g in grps)}] }},"
+            for req_id, sec, summary, grps in NUCLEUS_INTERFACE_REQUIREMENTS
+        ],
+        "];",
     ]
     flags = {target: {(g, n): v for g, n, v, _ in extracted[target]["flags"]} for target in ARCHES}
     shared = {key: value for key, value in flags[ARCHES[0]].items()
@@ -815,7 +1382,10 @@ def main() -> int:
             rendered.append((target, render_rust_module(extracted, digest), extracted))
     except OSError as error:
         row = "AGENTS.md" if error.filename == str(args.check_agents) else "registry"
-        if error.filename in (str(OBSERVATIONS), str(LAYOUT_OBSERVATIONS), str(layout_probe.PROBE_C)):
+        if error.filename in (
+            str(OBSERVATIONS), str(LAYOUT_OBSERVATIONS), str(CONSTANT_OBSERVATIONS),
+            str(CENSUS_OBSERVATIONS), str(layout_probe.PROBE_C),
+        ):
             row = "reference"
         print(f"gen-linux-abi status=unavailable target=all row={row} reason=MissingFile", file=sys.stderr)
         return 2

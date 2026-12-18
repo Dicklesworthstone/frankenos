@@ -48,6 +48,7 @@ use fos_nucleus_region::channel::{
 use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
 pub use fos_nucleus_region::elf_loader::TargetIsa;
 use fos_nucleus_region::elf_loader::{self, LoaderResourceLedger, PF_W, PF_X};
+use fos_nucleus_region::evidence::{AuditKind, EvidenceError, EvidenceRuntime};
 use fos_nucleus_region::gateway::{
     AbiErr, AbiOutcome, GatewayDispatcher, GatewayMapping, HandleOperation, NATIVE_ABI_VERSION,
     NATIVE_CALL_TABLE, Personality, ProcessSpace, TrapDisposition, TrapRequest, decode_handle,
@@ -72,14 +73,14 @@ use fos_nucleus_region::seccomp_landlock::{
     SECCOMP_RET_LOG, SeccompData, SockFilter, VerifiedBpfProgram, compose_seccomp_actions,
 };
 use fos_nucleus_region::sessiond::{JournalEventKind, SessionError, SessionRuntime};
+use fos_nucleus_region::virtio_pci;
+use fos_nucleus_region::virtio_ring_io::{
+    self, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, VirtioBlkBackend,
+};
 use fos_nucleus_region::warden::{
     DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity, EffectProposal,
     ExecutionProvenance, IndependentReceiver, MediationPosture, ResolvedTarget, RetryResolution,
     StandingGrant, WardenEngine, WardenError,
-};
-use fos_nucleus_region::virtio_pci;
-use fos_nucleus_region::virtio_ring_io::{
-    self, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, VirtioBlkBackend,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, ProcessAccess, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp,
@@ -763,7 +764,13 @@ fn read_and_verify_ab_slot<B: BlockBackend<SECTOR>>(
 ) -> Result<(SealedInit, Option<Vec<u8>>), &'static str> {
     let slot_bytes = read_raw(backend, slot_partition(parts, slot)?, 256, budget)?;
     let selected = selection
-        .verify_ab_slot(&slot_bytes, slot, is_candidate, expected_digest, min_rollback)
+        .verify_ab_slot(
+            &slot_bytes,
+            slot,
+            is_candidate,
+            expected_digest,
+            min_rollback,
+        )
         .map_err(map_cold_error)?;
     verify_slot_bootfs_and_init(selected, selection.authority(), budget)
 }
@@ -1026,7 +1033,12 @@ pub fn boot_volumes<B: BlockBackend<SECTOR>>(
 }
 
 /// Verified boot volumes, optional DATA write, optional sealed init, and slot summary.
-pub type BootVolumesResult = (BootVolume, DataWrite, SealedInit, Option<VerifiedSlotSummary>);
+pub type BootVolumesResult = (
+    BootVolume,
+    DataWrite,
+    SealedInit,
+    Option<VerifiedSlotSummary>,
+);
 
 type BootVolumesFull = (
     BootVolume,
@@ -1065,8 +1077,13 @@ fn boot_volumes_full<B: BlockBackend<SECTOR>>(
     let mut slot_os_release = None;
     let mut trial_commit = None;
     if let Some(selection) = selection {
-        let (summary, sealed, os_release, commit_ctx) =
-            check_raw_slot(backend, parts.as_slice(), selection, &mut permit_write, budget)?;
+        let (summary, sealed, os_release, commit_ctx) = check_raw_slot(
+            backend,
+            parts.as_slice(),
+            selection,
+            &mut permit_write,
+            budget,
+        )?;
         slot_summary = Some(summary);
         init = sealed;
         slot_os_release = os_release;
@@ -1092,7 +1109,14 @@ fn boot_volumes_full<B: BlockBackend<SECTOR>>(
         write_data_partition(backend, parts.as_slice(), &record, budget)
             .map(|d| d.map(|(first, blocks)| (first, blocks, record)))
     });
-    Ok((volume, data, init, slot_summary, slot_os_release, trial_commit))
+    Ok((
+        volume,
+        data,
+        init,
+        slot_summary,
+        slot_os_release,
+        trial_commit,
+    ))
 }
 
 /// Inputs retained across firmware exit, separate from the mutable disk.
@@ -2623,7 +2647,10 @@ impl Ext4Super {
     }
 }
 
-fn ext4_slice_extent(data_first_lba: u64, data_blocks: u64) -> Result<(u64, u64, u64), &'static str> {
+fn ext4_slice_extent(
+    data_first_lba: u64,
+    data_blocks: u64,
+) -> Result<(u64, u64, u64), &'static str> {
     if data_blocks < EXT4_DATA_OFFSET_SECTORS + 16 * EXT4_SECTORS_PER_BLOCK {
         return Err("ext4_no_dev");
     }
@@ -2650,7 +2677,14 @@ fn ext4_read_block<B: BlockBackend<SECTOR>>(
     let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
         .map_err(|_| "ext4_io")?;
     let volume = blockd
-        .mint_or_replace_volume(0, ext4_first_lba, ext4_sectors, VOL_RIGHT_READ, None, budget)
+        .mint_or_replace_volume(
+            0,
+            ext4_first_lba,
+            ext4_sectors,
+            VOL_RIGHT_READ,
+            None,
+            budget,
+        )
         .map_err(|_| "ext4_io")?;
     let sqe = BlockSqe {
         op: BlockOp::Read,
@@ -2783,7 +2817,10 @@ fn ext4_inode_extents(inode: &[u8], blocks_count: u32) -> ([(u32, u16); 4], usiz
             if ee_hi != 0 || ee_len == 0 || ee_lo == 0 {
                 return (out, 0);
             }
-            if ee_lo.checked_add(u32::from(ee_len)).is_none_or(|e| e > blocks_count) {
+            if ee_lo
+                .checked_add(u32::from(ee_len))
+                .is_none_or(|e| e > blocks_count)
+            {
                 return (out, 0);
             }
             out[count] = (ee_lo, ee_len);
@@ -3057,7 +3094,14 @@ fn ext4_free_inode_blocks_and_ino<B: BlockBackend<SECTOR>>(
     ext4_write_block_fua(backend, first, sectors, ino_blk, &work, budget)?;
 
     if ext_cnt > 0 {
-        ext4_read_block(backend, first, sectors, sb.gd_block_bitmap, &mut work, budget)?;
+        ext4_read_block(
+            backend,
+            first,
+            sectors,
+            sb.gd_block_bitmap,
+            &mut work,
+            budget,
+        )?;
         let mut freed = 0u32;
         for &(start_b, len_b) in &exts[..ext_cnt] {
             for b in start_b..start_b + u32::from(len_b) {
@@ -3071,7 +3115,14 @@ fn ext4_free_inode_blocks_and_ino<B: BlockBackend<SECTOR>>(
         sb.gd_free_blocks = sb.gd_free_blocks.saturating_add(freed as u16);
     }
 
-    ext4_read_block(backend, first, sectors, sb.gd_inode_bitmap, &mut work, budget)?;
+    ext4_read_block(
+        backend,
+        first,
+        sectors,
+        sb.gd_inode_bitmap,
+        &mut work,
+        budget,
+    )?;
     if ext4_free_bit(&mut work, ino - 1) {
         sb.free_inodes = sb.free_inodes.saturating_add(1);
         sb.gd_free_inodes = sb.gd_free_inodes.saturating_add(1);
@@ -3129,8 +3180,15 @@ fn ext4_stat_backend<B: BlockBackend<SECTOR>>(
         EXT4_ROOT_INO
     } else {
         let (parent_rel, leaf) = ext4_split_parent(rel_path).ok_or("bad_arg")?;
-        let (_, dir_blk_nr) =
-            ext4_resolve_dir(backend, first, sectors, sb, parent_rel, &mut blk_buf, budget)?;
+        let (_, dir_blk_nr) = ext4_resolve_dir(
+            backend,
+            first,
+            sectors,
+            sb,
+            parent_rel,
+            &mut blk_buf,
+            budget,
+        )?;
         ext4_read_block(backend, first, sectors, dir_blk_nr, &mut blk_buf, budget)?;
         ext4_find_in_dir(&blk_buf, leaf.as_bytes()).ok_or("enoent")?
     };
@@ -3218,8 +3276,15 @@ fn ext4_read_file_backend<B: BlockBackend<SECTOR>>(
     drop(gd_blk);
 
     let mut blk_buf = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (_, dir_blk_nr) =
-        ext4_resolve_dir(backend, first, sectors, sb, parent_rel, &mut blk_buf, budget)?;
+    let (_, dir_blk_nr) = ext4_resolve_dir(
+        backend,
+        first,
+        sectors,
+        sb,
+        parent_rel,
+        &mut blk_buf,
+        budget,
+    )?;
     ext4_read_block(backend, first, sectors, dir_blk_nr, &mut blk_buf, budget)?;
     let target_ino = ext4_find_in_dir(&blk_buf, leaf.as_bytes()).ok_or("enoent")?;
 
@@ -3248,7 +3313,14 @@ fn ext4_read_file_backend<B: BlockBackend<SECTOR>>(
             if copied >= target_len {
                 break 'outer;
             }
-            ext4_read_block(backend, first, sectors, start_blk + rel_b, &mut blk_buf, budget)?;
+            ext4_read_block(
+                backend,
+                first,
+                sectors,
+                start_blk + rel_b,
+                &mut blk_buf,
+                budget,
+            )?;
             let take = (target_len - copied).min(EXT4_BLOCK_BYTES);
             out[copied..copied + take].copy_from_slice(&blk_buf[..take]);
             copied += take;
@@ -3281,8 +3353,15 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
     }
 
     let mut dir_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (_, dir_blk_nr) =
-        ext4_resolve_dir(backend, first, sectors, sb, parent_rel, &mut dir_blk, budget)?;
+    let (_, dir_blk_nr) = ext4_resolve_dir(
+        backend,
+        first,
+        sectors,
+        sb,
+        parent_rel,
+        &mut dir_blk,
+        budget,
+    )?;
     ext4_read_block(backend, first, sectors, dir_blk_nr, &mut dir_blk, budget)?;
     let existing = ext4_find_in_dir(&dir_blk, leaf.as_bytes());
     let need_blocks = data.len().div_ceil(EXT4_BLOCK_BYTES).max(1) as u32;
@@ -3351,7 +3430,14 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
         // Allocate a fresh contiguous extent first (crash-safe copy-on-write),
         // write data -> update inode -> then free old blocks and update SB/GD0!
         let mut bmp = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-        ext4_read_block(backend, first, sectors, sb.gd_block_bitmap, &mut bmp, budget)?;
+        ext4_read_block(
+            backend,
+            first,
+            sectors,
+            sb.gd_block_bitmap,
+            &mut bmp,
+            budget,
+        )?;
         let start_search = sb.gd_inode_table + sb.inode_table_blocks();
         let new_blk = ext4_alloc_contiguous(&mut bmp, start_search, sb.blocks_count, need_blocks)
             .ok_or("ext4_nospc")?;
@@ -3378,28 +3464,52 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
             ext4_write_block_fua(backend, first, sectors, sb.gd_block_bitmap, &bmp, budget)?;
         }
         drop(bmp);
-        sb.free_blocks = sb.free_blocks.saturating_sub(need_blocks).saturating_add(freed);
+        sb.free_blocks = sb
+            .free_blocks
+            .saturating_sub(need_blocks)
+            .saturating_add(freed);
         sb.gd_free_blocks = sb
             .gd_free_blocks
             .saturating_sub(need_blocks as u16)
             .saturating_add(freed as u16);
-        ext4_flush_sb_gd(backend, first, sectors, sb, &mut sb_blk, &mut gd_blk, budget)?;
+        ext4_flush_sb_gd(
+            backend,
+            first,
+            sectors,
+            sb,
+            &mut sb_blk,
+            &mut gd_blk,
+            budget,
+        )?;
         return Ok(());
     }
 
     // Create new regular file: allocate inode + contiguous data run,
     // write data -> inode -> bitmaps/SB -> publish dir entry last.
     let mut ibmp = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    ext4_read_block(backend, first, sectors, sb.gd_inode_bitmap, &mut ibmp, budget)?;
+    ext4_read_block(
+        backend,
+        first,
+        sectors,
+        sb.gd_inode_bitmap,
+        &mut ibmp,
+        budget,
+    )?;
     let bit = ext4_alloc_bit(&mut ibmp, sb.first_ino - 1, sb.inodes_count).ok_or("ext4_nospc")?;
     let new_ino = bit + 1;
 
     let mut bbmp = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    ext4_read_block(backend, first, sectors, sb.gd_block_bitmap, &mut bbmp, budget)?;
+    ext4_read_block(
+        backend,
+        first,
+        sectors,
+        sb.gd_block_bitmap,
+        &mut bbmp,
+        budget,
+    )?;
     let start_search = sb.gd_inode_table + sb.inode_table_blocks();
-    let data_blk_nr =
-        ext4_alloc_contiguous(&mut bbmp, start_search, sb.blocks_count, need_blocks)
-            .ok_or("ext4_nospc")?;
+    let data_blk_nr = ext4_alloc_contiguous(&mut bbmp, start_search, sb.blocks_count, need_blocks)
+        .ok_or("ext4_nospc")?;
     ext4_write_block_fua(backend, first, sectors, sb.gd_block_bitmap, &bbmp, budget)?;
     drop(bbmp);
     sb.free_blocks = sb.free_blocks.saturating_sub(need_blocks);
@@ -3426,7 +3536,15 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
     drop(ibmp);
     sb.free_inodes = sb.free_inodes.saturating_sub(1);
     sb.gd_free_inodes = sb.gd_free_inodes.saturating_sub(1);
-    ext4_flush_sb_gd(backend, first, sectors, sb, &mut sb_blk, &mut gd_blk, budget)?;
+    ext4_flush_sb_gd(
+        backend,
+        first,
+        sectors,
+        sb,
+        &mut sb_blk,
+        &mut gd_blk,
+        budget,
+    )?;
 
     // 4. Publish directory entry last (crash-safe ordering).
     ext4_append_dir_entry_typed(&mut dir_blk, new_ino, EXT4_FT_REG_FILE, leaf.as_bytes())?;
@@ -3454,20 +3572,48 @@ fn ext4_mkdir_backend<B: BlockBackend<SECTOR>>(
     }
 
     let mut pdir_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (parent_ino, parent_dir_blk_nr) =
-        ext4_resolve_dir(backend, first, sectors, sb, parent_rel, &mut pdir_blk, budget)?;
-    ext4_read_block(backend, first, sectors, parent_dir_blk_nr, &mut pdir_blk, budget)?;
+    let (parent_ino, parent_dir_blk_nr) = ext4_resolve_dir(
+        backend,
+        first,
+        sectors,
+        sb,
+        parent_rel,
+        &mut pdir_blk,
+        budget,
+    )?;
+    ext4_read_block(
+        backend,
+        first,
+        sectors,
+        parent_dir_blk_nr,
+        &mut pdir_blk,
+        budget,
+    )?;
     if ext4_find_in_dir(&pdir_blk, leaf.as_bytes()).is_some() {
         return Err("eexist");
     }
 
     let mut ibmp = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    ext4_read_block(backend, first, sectors, sb.gd_inode_bitmap, &mut ibmp, budget)?;
+    ext4_read_block(
+        backend,
+        first,
+        sectors,
+        sb.gd_inode_bitmap,
+        &mut ibmp,
+        budget,
+    )?;
     let new_ino =
         ext4_alloc_bit(&mut ibmp, sb.first_ino - 1, sb.inodes_count).ok_or("ext4_nospc")? + 1;
 
     let mut bbmp = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    ext4_read_block(backend, first, sectors, sb.gd_block_bitmap, &mut bbmp, budget)?;
+    ext4_read_block(
+        backend,
+        first,
+        sectors,
+        sb.gd_block_bitmap,
+        &mut bbmp,
+        budget,
+    )?;
     let start_search = sb.gd_inode_table + sb.inode_table_blocks();
     let new_blk = ext4_alloc_bit(&mut bbmp, start_search, sb.blocks_count).ok_or("ext4_nospc")?;
     ext4_write_block_fua(backend, first, sectors, sb.gd_block_bitmap, &bbmp, budget)?;
@@ -3514,7 +3660,11 @@ fn ext4_mkdir_backend<B: BlockBackend<SECTOR>>(
     let (pino_blk, pino_off) = ext4_inode_loc(sb, parent_ino)?;
     ext4_read_block(backend, first, sectors, pino_blk, &mut work, budget)?;
     let p_links = ext4_u16(&work[pino_off..pino_off + inode_sz], 26);
-    ext4_put_u16(&mut work[pino_off..pino_off + inode_sz], 26, p_links.saturating_add(1));
+    ext4_put_u16(
+        &mut work[pino_off..pino_off + inode_sz],
+        26,
+        p_links.saturating_add(1),
+    );
     ext4_write_block_fua(backend, first, sectors, pino_blk, &work, budget)?;
     drop(work);
 
@@ -3526,11 +3676,26 @@ fn ext4_mkdir_backend<B: BlockBackend<SECTOR>>(
     sb.free_inodes = sb.free_inodes.saturating_sub(1);
     sb.gd_free_inodes = sb.gd_free_inodes.saturating_sub(1);
     sb.gd_used_dirs = sb.gd_used_dirs.saturating_add(1);
-    ext4_flush_sb_gd(backend, first, sectors, sb, &mut sb_blk, &mut gd_blk, budget)?;
+    ext4_flush_sb_gd(
+        backend,
+        first,
+        sectors,
+        sb,
+        &mut sb_blk,
+        &mut gd_blk,
+        budget,
+    )?;
 
     // 4. Publish directory entry in parent last.
     ext4_append_dir_entry_typed(&mut pdir_blk, new_ino, EXT4_FT_DIR, leaf.as_bytes())?;
-    ext4_write_block_fua(backend, first, sectors, parent_dir_blk_nr, &pdir_blk, budget)
+    ext4_write_block_fua(
+        backend,
+        first,
+        sectors,
+        parent_dir_blk_nr,
+        &pdir_blk,
+        budget,
+    )
 }
 
 #[inline(never)]
@@ -3554,9 +3719,23 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
     }
 
     let mut pdir_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (parent_ino, parent_dir_blk_nr) =
-        ext4_resolve_dir(backend, first, sectors, sb, parent_rel, &mut pdir_blk, budget)?;
-    ext4_read_block(backend, first, sectors, parent_dir_blk_nr, &mut pdir_blk, budget)?;
+    let (parent_ino, parent_dir_blk_nr) = ext4_resolve_dir(
+        backend,
+        first,
+        sectors,
+        sb,
+        parent_rel,
+        &mut pdir_blk,
+        budget,
+    )?;
+    ext4_read_block(
+        backend,
+        first,
+        sectors,
+        parent_dir_blk_nr,
+        &mut pdir_blk,
+        budget,
+    )?;
     let target_ino = ext4_find_in_dir(&pdir_blk, leaf.as_bytes()).ok_or("enoent")?;
 
     let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
@@ -3583,14 +3762,25 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
 
     // 1. Remove directory entry from parent durably first (unreachable after crash).
     ext4_remove_dir_entry(&mut pdir_blk, leaf.as_bytes())?;
-    ext4_write_block_fua(backend, first, sectors, parent_dir_blk_nr, &pdir_blk, budget)?;
+    ext4_write_block_fua(
+        backend,
+        first,
+        sectors,
+        parent_dir_blk_nr,
+        &pdir_blk,
+        budget,
+    )?;
     drop(pdir_blk);
 
     if is_dir {
         let (pino_blk, pino_off) = ext4_inode_loc(sb, parent_ino)?;
         ext4_read_block(backend, first, sectors, pino_blk, &mut work, budget)?;
         let p_links = ext4_u16(&work[pino_off..pino_off + inode_sz], 26);
-        ext4_put_u16(&mut work[pino_off..pino_off + inode_sz], 26, p_links.saturating_sub(1));
+        ext4_put_u16(
+            &mut work[pino_off..pino_off + inode_sz],
+            26,
+            p_links.saturating_sub(1),
+        );
         ext4_write_block_fua(backend, first, sectors, pino_blk, &work, budget)?;
     }
     drop(work);
@@ -3631,9 +3821,23 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
     }
 
     let mut old_dir = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (old_parent_ino, old_dir_blk_nr) =
-        ext4_resolve_dir(backend, first, sectors, sb, old_parent_rel, &mut old_dir, budget)?;
-    ext4_read_block(backend, first, sectors, old_dir_blk_nr, &mut old_dir, budget)?;
+    let (old_parent_ino, old_dir_blk_nr) = ext4_resolve_dir(
+        backend,
+        first,
+        sectors,
+        sb,
+        old_parent_rel,
+        &mut old_dir,
+        budget,
+    )?;
+    ext4_read_block(
+        backend,
+        first,
+        sectors,
+        old_dir_blk_nr,
+        &mut old_dir,
+        budget,
+    )?;
     let (src_ino, src_ftype, _) =
         ext4_find_in_dir_with_type(&old_dir, old_leaf.as_bytes()).ok_or("enoent")?;
     if old_rel == new_rel {
@@ -3642,11 +3846,25 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
     let src_is_dir = src_ftype == EXT4_FT_DIR;
 
     let mut new_dir = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (new_parent_ino, new_dir_blk_nr) =
-        ext4_resolve_dir(backend, first, sectors, sb, new_parent_rel, &mut new_dir, budget)?;
+    let (new_parent_ino, new_dir_blk_nr) = ext4_resolve_dir(
+        backend,
+        first,
+        sectors,
+        sb,
+        new_parent_rel,
+        &mut new_dir,
+        budget,
+    )?;
     let same_parent = old_parent_ino == new_parent_ino;
     if !same_parent {
-        ext4_read_block(backend, first, sectors, new_dir_blk_nr, &mut new_dir, budget)?;
+        ext4_read_block(
+            backend,
+            first,
+            sectors,
+            new_dir_blk_nr,
+            &mut new_dir,
+            budget,
+        )?;
     }
 
     let existing_dst = if same_parent {
@@ -3715,8 +3933,9 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
             let inode_sz = usize::from(sb.inode_size);
             let (sino_blk, sino_off) = ext4_inode_loc(sb, src_ino)?;
             ext4_read_block(backend, first, sectors, sino_blk, &mut work, budget)?;
-            let sblk = ext4_inode_first_block(&work[sino_off..sino_off + inode_sz], sb.blocks_count)
-                .ok_or("ext4_dir")?;
+            let sblk =
+                ext4_inode_first_block(&work[sino_off..sino_off + inode_sz], sb.blocks_count)
+                    .ok_or("ext4_dir")?;
             ext4_read_block(backend, first, sectors, sblk, &mut work, budget)?;
             if let Some((_, _, dotdot_pos)) = ext4_find_in_dir_with_type(&work, b"..") {
                 ext4_put_u32(&mut work, dotdot_pos, new_parent_ino);
@@ -3725,13 +3944,21 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
             let (op_blk, op_off) = ext4_inode_loc(sb, old_parent_ino)?;
             ext4_read_block(backend, first, sectors, op_blk, &mut work, budget)?;
             let ol = ext4_u16(&work[op_off..op_off + inode_sz], 26);
-            ext4_put_u16(&mut work[op_off..op_off + inode_sz], 26, ol.saturating_sub(1));
+            ext4_put_u16(
+                &mut work[op_off..op_off + inode_sz],
+                26,
+                ol.saturating_sub(1),
+            );
             ext4_write_block_fua(backend, first, sectors, op_blk, &work, budget)?;
 
             let (np_blk, np_off) = ext4_inode_loc(sb, new_parent_ino)?;
             ext4_read_block(backend, first, sectors, np_blk, &mut work, budget)?;
             let nl = ext4_u16(&work[np_off..np_off + inode_sz], 26);
-            ext4_put_u16(&mut work[np_off..np_off + inode_sz], 26, nl.saturating_add(1));
+            ext4_put_u16(
+                &mut work[np_off..np_off + inode_sz],
+                26,
+                nl.saturating_add(1),
+            );
             ext4_write_block_fua(backend, first, sectors, np_blk, &work, budget)?;
         }
     }
@@ -3743,7 +3970,11 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
             let (np_blk, np_off) = ext4_inode_loc(sb, new_parent_ino)?;
             ext4_read_block(backend, first, sectors, np_blk, &mut work, budget)?;
             let nl = ext4_u16(&work[np_off..np_off + inode_sz], 26);
-            ext4_put_u16(&mut work[np_off..np_off + inode_sz], 26, nl.saturating_sub(1));
+            ext4_put_u16(
+                &mut work[np_off..np_off + inode_sz],
+                26,
+                nl.saturating_sub(1),
+            );
             ext4_write_block_fua(backend, first, sectors, np_blk, &work, budget)?;
         }
         ext4_free_inode_blocks_and_ino(
@@ -3855,7 +4086,9 @@ fn witness_verify_buffer(buf: &[u8]) -> Result<WitnessSummary, &'static str> {
         }
         let seq = ext4_u32(rec, 8);
         let decision = rec[14];
-        if seq != (idx + 1) as u32 || !(decision == WITNESS_DECISION_ALLOW || decision == WITNESS_DECISION_DENY) {
+        if seq != (idx + 1) as u32
+            || !(decision == WITNESS_DECISION_ALLOW || decision == WITNESS_DECISION_DENY)
+        {
             return Err("witness_tampered");
         }
         let expected = witness_hash_record(&prev, &rec[0..32]);
@@ -3929,7 +4162,14 @@ fn witness_append_backend<B: BlockBackend<SECTOR>>(
         user_data,
     };
     let (Some(transfer), None) = blockd
-        .submit_write_block(0, sqe(BlockOp::Write, SQE_FLAG_FUA, 1), record, true, false, budget)
+        .submit_write_block(
+            0,
+            sqe(BlockOp::Write, SQE_FLAG_FUA, 1),
+            record,
+            true,
+            false,
+            budget,
+        )
         .map_err(|_| "witness_io")?
     else {
         return Err("witness_io");
@@ -4456,6 +4696,7 @@ fn bind_user(stop: UserStop) -> Result<ProcessSpace, &'static str> {
 fn dispatch_user(
     dispatcher: &mut GatewayDispatcher,
     space: &mut ProcessSpace,
+    evidence: &EvidenceRuntime,
     step: UserStep,
     stop: UserStop,
     operation: impl FnOnce(u16) -> AbiOutcome,
@@ -4496,7 +4737,7 @@ fn dispatch_user(
         reserved_flags: 0,
         call_deadline_expired: false,
         cx_deadline_expired: false,
-        audit_degraded: false,
+        audit_degraded: evidence.audit_degraded(),
         ring_gen_operand: None,
     };
     let mut admitted = false;
@@ -4509,6 +4750,10 @@ fn dispatch_user(
     });
     match result {
         TrapDisposition::NativeDispatched { outcome, .. } if admitted => Ok(outcome),
+        TrapDisposition::NativeDispatched {
+            outcome: AbiOutcome::Err(AbiErr::AuditDegraded),
+            ..
+        } => Ok(AbiOutcome::Err(AbiErr::AuditDegraded)),
         _ => Err(GATEWAY),
     }
 }
@@ -4935,7 +5180,8 @@ pub trait LoadedIo {
     fn console_write(&mut self, bytes: &[u8]) -> Result<usize, &'static str>;
     fn console_read(&mut self, out: &mut [u8]) -> Result<usize, &'static str>;
     fn net_info(&self) -> Option<([u8; 4], [u8; 4])>;
-    fn net_tcp(&mut self, port: u16, payload: &[u8], out: &mut [u8]) -> Result<usize, &'static str>;
+    fn net_tcp(&mut self, port: u16, payload: &[u8], out: &mut [u8])
+    -> Result<usize, &'static str>;
     fn net_http(
         &mut self,
         port: u16,
@@ -5240,7 +5486,12 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     }
 
     #[inline(never)]
-    fn net_tcp(&mut self, port: u16, payload: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
+    fn net_tcp(
+        &mut self,
+        port: u16,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, &'static str> {
         let local_port = self.alloc_local_port();
         let Some((nic, arp)) = self.net.as_mut() else {
             return Err("no_dev");
@@ -5646,6 +5897,38 @@ pub enum LoadedDefect {
     Status,
 }
 
+/// Optional native `FOS-INV-33` audit-degraded probe (`probe_audit_degraded` in `BOOT.CFG`,
+/// `fos-edx4x`): overflows the kernel's teardown and supervision reserves with `witnessd` stopped
+/// and verifies that the dispatcher and Warden refuse new work until `witnessd` records the gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditDegradedProbe {
+    /// Enforce live `evidence.audit_degraded()` on dispatcher and Warden; must succeed.
+    Enforce,
+    /// Seeded negative control: ignore `evidence.audit_degraded()`; boot MUST fail with
+    /// `reason=audit_degraded_ignored`.
+    Ignore,
+}
+
+const EVIDENCE_SVC_BLOCKD: u64 = 1;
+const EVIDENCE_SVC_WITNESSD: u64 = 2;
+
+#[inline(never)]
+fn init_kernel_evidence(budget: &mut AllocBudget) -> Result<Vec<EvidenceRuntime>, &'static str> {
+    const ERR: &str = "reason=nucleus_evidence";
+    let mut rt = EvidenceRuntime::try_new(4, 4, 2, 4, budget).map_err(|_| ERR)?;
+    rt.bind_supervision(
+        ROOT_REGION,
+        &[EVIDENCE_SVC_BLOCKD, EVIDENCE_SVC_WITNESSD],
+        budget,
+    )
+    .map_err(|_| ERR)?;
+    budget.charge().map_err(|_| ERR)?;
+    let mut slot = Vec::new();
+    slot.try_reserve_exact(1).map_err(|_| ERR)?;
+    slot.push(rt);
+    Ok(slot)
+}
+
 impl LoadedDefect {
     /// A copy of `elf` with this defect, or `None` for an image without the
     /// segment the defect needs, a machine without an undefined instruction
@@ -5782,8 +6065,7 @@ pub fn compose_loaded_with_personality(
     linux_personality: bool,
     budget: &mut AllocBudget,
 ) -> Result<(LoadedImage, Vec<u8>), &'static str> {
-    let (image, bytes, _, _) =
-        compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
+    let (image, bytes, _, _) = compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
     Ok((image, bytes))
 }
 
@@ -5923,6 +6205,7 @@ struct LoadedRun {
 /// one that exits is a fresh load into a fresh region with a fresh grant.
 fn run_loaded<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
+    evidence: &mut EvidenceRuntime,
     program: LoadedProgram<'_, I>,
     budget: &mut AllocBudget,
 ) -> Result<LoadedRun, &'static str> {
@@ -5941,6 +6224,7 @@ fn run_loaded<I: LoadedIo>(
         let inst = if linux_personality {
             run_linux_instance(
                 sched,
+                evidence,
                 enter,
                 (image, bytes),
                 mmap_base,
@@ -5954,6 +6238,7 @@ fn run_loaded<I: LoadedIo>(
         } else {
             run_instance(
                 sched,
+                evidence,
                 enter,
                 (image, bytes),
                 KILLED_THREAD,
@@ -5975,6 +6260,7 @@ fn run_loaded<I: LoadedIo>(
     let ran = if linux_personality {
         run_linux_instance(
             sched,
+            evidence,
             enter,
             (image, bytes),
             mmap_base,
@@ -5988,6 +6274,7 @@ fn run_loaded<I: LoadedIo>(
     } else {
         run_instance(
             sched,
+            evidence,
             enter,
             (image, bytes),
             LOADED_THREAD,
@@ -6173,11 +6460,7 @@ struct LoadedIpcState {
 
 impl LoadedIpcState {
     fn record_issued_service_handle(&mut self, hv: HandleValue) {
-        if let Some(slot) = self
-            .issued_service_handles
-            .iter_mut()
-            .find(|s| s.is_none())
-        {
+        if let Some(slot) = self.issued_service_handles.iter_mut().find(|s| s.is_none()) {
             *slot = Some(hv);
         }
     }
@@ -6494,25 +6777,25 @@ fn loaded_channel_create(
         let _ = ipc.channels.close_endpoint(ep_b, false);
         return (0, abi_err_bits(AbiErr::BadState));
     };
-    let hv_a = match access.create_object(handles.table, handles.child, mk_opts(idx_a), None, budget)
-    {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = ipc.channels.close_endpoint(ep_a, false);
-            let _ = ipc.channels.close_endpoint(ep_b, false);
-            return (0, abi_err_bits(map_obj_err(e)));
-        }
-    };
-    let hv_b = match access.create_object(handles.table, handles.child, mk_opts(idx_b), None, budget)
-    {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = access.release_handle(handles.table, hv_a, budget);
-            let _ = ipc.channels.close_endpoint(ep_a, false);
-            let _ = ipc.channels.close_endpoint(ep_b, false);
-            return (0, abi_err_bits(map_obj_err(e)));
-        }
-    };
+    let hv_a =
+        match access.create_object(handles.table, handles.child, mk_opts(idx_a), None, budget) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = ipc.channels.close_endpoint(ep_a, false);
+                let _ = ipc.channels.close_endpoint(ep_b, false);
+                return (0, abi_err_bits(map_obj_err(e)));
+            }
+        };
+    let hv_b =
+        match access.create_object(handles.table, handles.child, mk_opts(idx_b), None, budget) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = access.release_handle(handles.table, hv_a, budget);
+                let _ = ipc.channels.close_endpoint(ep_a, false);
+                let _ = ipc.channels.close_endpoint(ep_b, false);
+                return (0, abi_err_bits(map_obj_err(e)));
+            }
+        };
     let (Ok(bits_a), Ok(bits_b)) = (encode_handle(hv_a), encode_handle(hv_b)) else {
         let _ = access.release_handle(handles.table, hv_a, budget);
         let _ = access.release_handle(handles.table, hv_b, budget);
@@ -6612,7 +6895,9 @@ fn open_service_endpoint(
     budget: &mut AllocBudget,
 ) {
     let send_err = |ipc: &mut LoadedIpcState, msg: &[u8], budget: &mut AllocBudget| {
-        let _ = ipc.channels.channel_send_one_way(None, svc_ep, msg, &[], budget);
+        let _ = ipc
+            .channels
+            .channel_send_one_way(None, svc_ep, msg, &[], budget);
     };
     let Some(pair) = (0..MAX_LOADED_CHANNELS)
         .find(|&p| ipc.endpoints[p * 2].is_none() && ipc.endpoints[p * 2 + 1].is_none())
@@ -6667,9 +6952,9 @@ fn open_service_endpoint(
         send_err(ipc, b"ERR:LIMIT", budget);
         return;
     };
-    let Ok(reply_seq) =
-        ipc.channels
-            .channel_send_one_way(None, svc_ep, ok_label, &[], budget)
+    let Ok(reply_seq) = ipc
+        .channels
+        .channel_send_one_way(None, svc_ep, ok_label, &[], budget)
     else {
         let _ = access.release_handle(escrow_table, esc_hv, budget);
         let _ = ipc.channels.close_endpoint(user_ep, false);
@@ -7403,30 +7688,30 @@ fn loaded_channel_send<I: LoadedIo>(
             }
         }
     }
-    let seq = match ipc
-        .channels
-        .channel_send_one_way(Some(permit), ep_ref, &buf[..len], &[], budget)
-    {
-        Ok(seq) => seq,
-        Err(e) => {
-            let _ = ipc.channels.abort_send_permit(permit);
-            if let (Some((_, esc_hv, _)), Some(esc_table)) = (escrowed, ipc.escrow_table)
-                && let Ok(mut access) = sched.process_access()
-            {
-                let _ = access.release_handle(esc_table, esc_hv, budget);
+    let seq =
+        match ipc
+            .channels
+            .channel_send_one_way(Some(permit), ep_ref, &buf[..len], &[], budget)
+        {
+            Ok(seq) => seq,
+            Err(e) => {
+                let _ = ipc.channels.abort_send_permit(permit);
+                if let (Some((_, esc_hv, _)), Some(esc_table)) = (escrowed, ipc.escrow_table)
+                    && let Ok(mut access) = sched.process_access()
+                {
+                    let _ = access.release_handle(esc_table, esc_hv, budget);
+                }
+                return Ok((0, abi_err_bits(map_channel_err(e))));
             }
-            return Ok((0, abi_err_bits(map_channel_err(e))));
-        }
-    };
+        };
     if let Some((esc_slot, esc_hv, attenuated)) = escrowed {
         ipc.escrow_entries[esc_slot] = Some((ep_idx ^ 1, seq, esc_hv, attenuated, false));
     }
     // Dispatch capability-scoped kernel service endpoints (`Bootstrap`, `Console`,
     // `Net`, `Block`) synchronously over their kernel peer endpoint.
-    if let (Some(kind), Some(services)) = (
-        ipc.service_kinds.get(ep_idx).copied().flatten(),
-        services,
-    ) {
+    if let (Some(kind), Some(services)) =
+        (ipc.service_kinds.get(ep_idx).copied().flatten(), services)
+    {
         handle_service_send(sched, handles, ipc, ep_idx, kind, services, budget);
     }
     Ok((len as u64, 0))
@@ -7482,10 +7767,9 @@ fn loaded_channel_receive(
     };
     let payload = msg.payload.as_slice();
     let take_escrow = |ipc: &mut LoadedIpcState| -> Option<(HandleValue, Rights, bool)> {
-        let pos = ipc
-            .escrow_entries
-            .iter()
-            .position(|e| matches!(e, Some((idx, seq, _, _, _)) if *idx == ep_idx && *seq == msg.meta.seq))?;
+        let pos = ipc.escrow_entries.iter().position(
+            |e| matches!(e, Some((idx, seq, _, _, _)) if *idx == ep_idx && *seq == msg.meta.seq),
+        )?;
         let (_, _, hv, rights, record_dead) = ipc.escrow_entries[pos].take()?;
         Some((hv, rights, record_dead))
     };
@@ -7504,7 +7788,8 @@ fn loaded_channel_receive(
         })? {
             LoadedStop::MemoryOk(n) if n == payload.len() => {}
             LoadedStop::MemoryDenied => {
-                if let (Some((esc_hv, _, _)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table)
+                if let (Some((esc_hv, _, _)), Some(esc_table)) =
+                    (take_escrow(ipc), ipc.escrow_table)
                     && let Ok(mut access) = sched.process_access()
                 {
                     let _ = access.release_handle(esc_table, esc_hv, budget);
@@ -7584,8 +7869,10 @@ fn teardown_loaded_ipc(
 /// is killed at its first yield: it never runs again, and its handles must be
 /// dead once its region closes.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn run_instance<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
+    evidence: &mut EvidenceRuntime,
     enter: &mut LoadedEntry<'_>,
     (mut image, bytes): (LoadedImage, Vec<u8>),
     thread: u64,
@@ -7749,7 +8036,7 @@ fn run_instance<I: LoadedIo>(
             reserved_flags: 0,
             call_deadline_expired: false,
             cx_deadline_expired: false,
-            audit_degraded: false,
+            audit_degraded: evidence.audit_degraded(),
             ring_gen_operand: None,
         };
         let mut admitted = false;
@@ -7814,7 +8101,8 @@ fn run_instance<I: LoadedIo>(
                         budget,
                     );
                     if out == AbiOutcome::Ok(0)
-                        && let (Some((obj_id, ep_idx)), Some(ipc)) = (closed_ep, ipc_box.first_mut())
+                        && let (Some((obj_id, ep_idx)), Some(ipc)) =
+                            (closed_ep, ipc_box.first_mut())
                         && sched
                             .regions()
                             .ok()
@@ -7844,7 +8132,8 @@ fn run_instance<I: LoadedIo>(
                     AbiOutcome::Ok(r.0)
                 }
                 REGION_OPEN_ID => {
-                    let r = loaded_region_open(sched, handles, &mut ipc_box, argument, mask, budget);
+                    let r =
+                        loaded_region_open(sched, handles, &mut ipc_box, argument, mask, budget);
                     pair_reply = Some(r);
                     AbiOutcome::Ok(r.0)
                 }
@@ -7906,6 +8195,11 @@ fn run_instance<I: LoadedIo>(
             break Err("reason=loaded_gateway");
         };
         if !admitted {
+            if outcome == AbiOutcome::Err(AbiErr::AuditDegraded) {
+                let code = abi_err_bits(AbiErr::AuditDegraded);
+                stop = enter(LoadedStep::AfterCall(0, code))?;
+                continue;
+            }
             break Err("reason=loaded_gateway");
         }
         if let Some(reason) = sched_err {
@@ -7938,13 +8232,8 @@ fn run_instance<I: LoadedIo>(
                 };
                 stop = enter(LoadedStep::AfterCall(val, st))?;
             }
-            ABI_QUERY_ID
-            | HANDLE_REVOKE_ID
-            | REGION_OPEN_ID
-            | REGION_CLOSE_ID
-            | CHANNEL_CREATE_ID
-            | CHANNEL_SEND_ID
-            | CHANNEL_RECEIVE_ID => {
+            ABI_QUERY_ID | HANDLE_REVOKE_ID | REGION_OPEN_ID | REGION_CLOSE_ID
+            | CHANNEL_CREATE_ID | CHANNEL_SEND_ID | CHANNEL_RECEIVE_ID => {
                 let Some((val, st)) = pair_reply else {
                     break Err(REGION);
                 };
@@ -8016,6 +8305,14 @@ fn run_instance<I: LoadedIo>(
             return Err(REGION);
         }
     }
+    if was_killed {
+        evidence
+            .emit_supervision_restart(ROOT_REGION, EVIDENCE_SVC_WITNESSD, budget)
+            .map_err(|_| "reason=nucleus_evidence")?;
+    }
+    evidence
+        .emit_teardown_audit(1, child, AuditKind::ForcedFinalization, thread, budget)
+        .map_err(|_| "reason=nucleus_evidence")?;
     let root = sched.regions().map_err(|_| REGION)?;
     let closed = root.core.account(child).map_err(|_| REGION)?;
     let tombstone = closed.tombstone.ok_or(REGION)?;
@@ -8073,8 +8370,8 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         af::{AF_INET as LINUX_AF_INET, AF_UNIX as LINUX_AF_UNIX},
         at::{AT_EMPTY_PATH as LINUX_AT_EMPTY_PATH, AT_REMOVEDIR as LINUX_AT_REMOVEDIR},
         clock::{CLOCK_MONOTONIC as LINUX_CLOCK_MONOTONIC, CLOCK_REALTIME as LINUX_CLOCK_REALTIME},
-        dirfd::AT_FDCWD as LINUX_AT_FDCWD,
         dirent::{DT_CHR as LINUX_DT_CHR, DT_DIR as LINUX_DT_DIR, DT_REG as LINUX_DT_REG},
+        dirfd::AT_FDCWD as LINUX_AT_FDCWD,
         epoll::{
             EPOLL_CTL_ADD as LINUX_EPOLL_CTL_ADD, EPOLL_CTL_DEL as LINUX_EPOLL_CTL_DEL,
             EPOLL_CTL_MOD as LINUX_EPOLL_CTL_MOD,
@@ -8131,7 +8428,9 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
             SECCOMP_SET_MODE_FILTER as LINUX_SECCOMP_SET_MODE_FILTER,
         },
         seccomp_flag::SECCOMP_FILTER_FLAG_TSYNC as LINUX_SECCOMP_FILTER_FLAG_TSYNC,
-        seek::{SEEK_CUR as LINUX_SEEK_CUR, SEEK_END as LINUX_SEEK_END, SEEK_SET as LINUX_SEEK_SET},
+        seek::{
+            SEEK_CUR as LINUX_SEEK_CUR, SEEK_END as LINUX_SEEK_END, SEEK_SET as LINUX_SEEK_SET,
+        },
         sock::{SOCK_DGRAM as LINUX_SOCK_DGRAM, SOCK_STREAM as LINUX_SOCK_STREAM},
     },
 };
@@ -8183,6 +8482,7 @@ struct KernelWarden {
     net_ports_len: usize,
     control_admin_refused: bool,
     denied_count: u64,
+    audit_degraded_denies: u64,
     last_dispatch_hash: [u8; 8],
 }
 
@@ -8268,28 +8568,29 @@ impl KernelWarden {
         }
 
         let mut engine = WardenEngine::new(1, 1, MediationPosture::NativeBrokeredEffects);
-        let make_grant = |grant_id, family, broker_id, max_conf, max_uses, max_bytes| StandingGrant {
-            grant_id,
-            family,
-            broker_id,
-            session_principal: 1,
-            session_id: pid,
-            zone_id: 1,
-            repo_scope_filter: None,
-            max_conf,
-            forbidden_taint: 0,
-            policy_epoch: 1,
-            principal_generation: 1,
-            requires_full_coverage: true,
-            max_uses,
-            uses_remaining: max_uses,
-            max_bytes,
-            bytes_remaining: max_bytes,
-            max_cost: max_uses,
-            cost_remaining: max_uses,
-            expires_ns: u64::MAX,
-            revoked: false,
-        };
+        let make_grant =
+            |grant_id, family, broker_id, max_conf, max_uses, max_bytes| StandingGrant {
+                grant_id,
+                family,
+                broker_id,
+                session_principal: 1,
+                session_id: pid,
+                zone_id: 1,
+                repo_scope_filter: None,
+                max_conf,
+                forbidden_taint: 0,
+                policy_epoch: 1,
+                principal_generation: 1,
+                requires_full_coverage: true,
+                max_uses,
+                uses_remaining: max_uses,
+                max_bytes,
+                bytes_remaining: max_bytes,
+                max_cost: max_uses,
+                cost_remaining: max_uses,
+                expires_ns: u64::MAX,
+                revoked: false,
+            };
 
         // `FOS-INV-39`: live verification that `ControlAdmin` standing grants are structurally refused.
         let control_admin_refused = matches!(
@@ -8336,7 +8637,9 @@ impl KernelWarden {
                 .map_err(|_| "reason=loaded_memory")?;
         }
 
-        let fs_max_bytes = fs_uses.saturating_mul(EXT4_MAX_FILE_BYTES as u64).max(262_144);
+        let fs_max_bytes = fs_uses
+            .saturating_mul(EXT4_MAX_FILE_BYTES as u64)
+            .max(262_144);
         engine
             .register_standing_grant(
                 make_grant(
@@ -8419,12 +8722,16 @@ impl KernelWarden {
             net_ports_len,
             control_admin_refused,
             denied_count: 0,
+            audit_degraded_denies: 0,
             last_dispatch_hash: [0u8; 8],
         })
     }
 
     fn is_secret_rel(&self, rel: &str) -> bool {
-        rel_matches_prefix(rel.as_bytes(), &self.secret_prefix[..self.secret_prefix_len])
+        rel_matches_prefix(
+            rel.as_bytes(),
+            &self.secret_prefix[..self.secret_prefix_len],
+        )
     }
 
     fn is_protected_rel(&self, rel: &str) -> bool {
@@ -8459,11 +8766,10 @@ impl KernelWarden {
     }
 
     fn current_label(&self) -> InfoLabel {
-        self.labels
-            .node(LABEL_PROC_NODE)
-            .map_or(InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE), |n| {
-                n.effective_label
-            })
+        self.labels.node(LABEL_PROC_NODE).map_or(
+            InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE),
+            |n| n.effective_label,
+        )
     }
 
     #[inline(never)]
@@ -8483,6 +8789,7 @@ impl KernelWarden {
         ip: [u8; 4],
         port: u16,
         payload: &[u8],
+        audit_degraded: bool,
         budget: &mut AllocBudget,
     ) -> Result<(u64, u64, u64), WardenError> {
         let (seq, op_key) = self.next_op_key(b'N');
@@ -8511,7 +8818,13 @@ impl KernelWarden {
         ]);
         if self
             .labels
-            .evaluate_sink(LABEL_PROC_NODE, LABEL_SINK_NET, artifact_digest, None, budget)
+            .evaluate_sink(
+                LABEL_PROC_NODE,
+                LABEL_SINK_NET,
+                artifact_digest,
+                None,
+                budget,
+            )
             .is_err()
         {
             self.label_denies += 1;
@@ -8570,6 +8883,7 @@ impl KernelWarden {
                 decision_snapshot_seq: 1,
             },
         };
+        self.engine.observe_audit_degraded(audit_degraded);
         match self
             .engine
             .reserve_permit_and_intent(&proposal, seq.saturating_mul(1_000), budget)
@@ -8585,6 +8899,11 @@ impl KernelWarden {
                 self.denied_count += 1;
                 Err(WardenError::ConflictingRetry)
             }
+            Err(WardenError::AuditDegraded) => {
+                self.audit_degraded_denies += 1;
+                self.denied_count += 1;
+                Err(WardenError::AuditDegraded)
+            }
             Err(e) => {
                 self.denied_count += 1;
                 Err(e)
@@ -8598,6 +8917,7 @@ impl KernelWarden {
         ino: u32,
         path: &str,
         payload: &[u8],
+        audit_degraded: bool,
         budget: &mut AllocBudget,
     ) -> Result<(u64, u64, u64), WardenError> {
         let (seq, op_key) = self.next_op_key(b'F');
@@ -8670,6 +8990,7 @@ impl KernelWarden {
                 decision_snapshot_seq: 1,
             },
         };
+        self.engine.observe_audit_degraded(audit_degraded);
         match self
             .engine
             .reserve_permit_and_intent(&proposal, seq.saturating_mul(1_000), budget)
@@ -8684,6 +9005,11 @@ impl KernelWarden {
             Ok(RetryResolution::ExistingIntent { .. }) => {
                 self.denied_count += 1;
                 Err(WardenError::ConflictingRetry)
+            }
+            Err(WardenError::AuditDegraded) => {
+                self.audit_degraded_denies += 1;
+                self.denied_count += 1;
+                Err(WardenError::AuditDegraded)
             }
             Err(e) => {
                 self.denied_count += 1;
@@ -8702,9 +9028,10 @@ impl KernelWarden {
             return Err(-LINUX_ENOMEM);
         };
         let node = self.labels.node(LABEL_PROC_NODE).ok();
-        let eff = node.map_or(InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE), |n| {
-            n.effective_label
-        });
+        let eff = node.map_or(
+            InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE),
+            |n| n.effective_label,
+        );
         let epoch = node.map_or(0, |n| n.transition_epoch);
         let integrity_str: &[u8] = match eff.integrity {
             Integrity::Untrusted => b"untrusted",
@@ -8771,7 +9098,11 @@ impl KernelWarden {
     }
 
     #[inline(never)]
-    fn format_status(&self, budget: &mut AllocBudget) -> Result<Vec<u8>, i64> {
+    fn format_status(
+        &self,
+        audit_degraded: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<Vec<u8>, i64> {
         let Some(mut tmp) = alloc_zeroed_buf(512, budget) else {
             return Err(-LINUX_ENOMEM);
         };
@@ -8818,6 +9149,10 @@ impl KernelWarden {
         bs.push_u64(fs_rem);
         bs.push_bytes(b"\nlast_dispatch=");
         bs.push_hex(&self.last_dispatch_hash);
+        bs.push_bytes(b"\naudit_degraded=");
+        bs.push_u64(u64::from(audit_degraded));
+        bs.push_bytes(b"\naudit_degraded_denies=");
+        bs.push_u64(self.audit_degraded_denies);
         bs.push_bytes(b"\n");
         let used = bs.as_slice().len();
         tmp.truncate(used);
@@ -9499,6 +9834,7 @@ struct LinuxProcState {
     sigmask: u64,
     fs_base: u64,
     ext4_ready: Option<bool>,
+    audit_degraded: bool,
     warden: KernelWarden,
     sandbox: KernelSandbox,
     agent: KernelAgentPlane,
@@ -9621,7 +9957,8 @@ fn alloc_linux_proc_state(
         None,
         None,
     ];
-    let pipes: [Option<LinuxPipe>; BOOT_MAX_PIPES] = [None, None, None, None, None, None, None, None];
+    let pipes: [Option<LinuxPipe>; BOOT_MAX_PIPES] =
+        [None, None, None, None, None, None, None, None];
     let epolls: [Option<LinuxEpollTable>; BOOT_MAX_EPOLLS] = [None, None];
     slot.push(LinuxProcState {
         pid,
@@ -9638,6 +9975,7 @@ fn alloc_linux_proc_state(
         sigmask: 0,
         fs_base: 0,
         ext4_ready: None,
+        audit_degraded: false,
         warden,
         sandbox: KernelSandbox::new(),
         agent,
@@ -10048,10 +10386,8 @@ fn linux_encode_stat(
                 .copy_from_slice(&u64::from(st.nlink).to_le_bytes());
             buf[lay::ST_MODE_OFFSET..lay::ST_MODE_OFFSET + 4]
                 .copy_from_slice(&u32::from(st.mode).to_le_bytes());
-            buf[lay::ST_UID_OFFSET..lay::ST_UID_OFFSET + 4]
-                .copy_from_slice(&1000u32.to_le_bytes());
-            buf[lay::ST_GID_OFFSET..lay::ST_GID_OFFSET + 4]
-                .copy_from_slice(&1000u32.to_le_bytes());
+            buf[lay::ST_UID_OFFSET..lay::ST_UID_OFFSET + 4].copy_from_slice(&1000u32.to_le_bytes());
+            buf[lay::ST_GID_OFFSET..lay::ST_GID_OFFSET + 4].copy_from_slice(&1000u32.to_le_bytes());
             buf[lay::ST_SIZE_OFFSET..lay::ST_SIZE_OFFSET + 8]
                 .copy_from_slice(&i64::from(st.size).to_le_bytes());
             buf[56..64].copy_from_slice(&4096i64.to_le_bytes());
@@ -10066,10 +10402,8 @@ fn linux_encode_stat(
                 .copy_from_slice(&u32::from(st.mode).to_le_bytes());
             buf[lay::ST_NLINK_OFFSET..lay::ST_NLINK_OFFSET + 4]
                 .copy_from_slice(&u32::from(st.nlink).to_le_bytes());
-            buf[lay::ST_UID_OFFSET..lay::ST_UID_OFFSET + 4]
-                .copy_from_slice(&1000u32.to_le_bytes());
-            buf[lay::ST_GID_OFFSET..lay::ST_GID_OFFSET + 4]
-                .copy_from_slice(&1000u32.to_le_bytes());
+            buf[lay::ST_UID_OFFSET..lay::ST_UID_OFFSET + 4].copy_from_slice(&1000u32.to_le_bytes());
+            buf[lay::ST_GID_OFFSET..lay::ST_GID_OFFSET + 4].copy_from_slice(&1000u32.to_le_bytes());
             buf[lay::ST_SIZE_OFFSET..lay::ST_SIZE_OFFSET + 8]
                 .copy_from_slice(&i64::from(st.size).to_le_bytes());
             buf[56..60].copy_from_slice(&4096i32.to_le_bytes());
@@ -10247,7 +10581,7 @@ fn linux_resolve_stat<I: LoadedIo>(
         });
     }
     if norm == "proc/self/warden" {
-        let tmp = proc.warden.format_status(budget)?;
+        let tmp = proc.warden.format_status(proc.audit_degraded, budget)?;
         return Ok(Ext4Stat {
             ino: 11,
             mode: 0x8124,
@@ -10393,7 +10727,9 @@ fn linux_openat<I: LoadedIo>(
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
         }
-        return Ok(proc.alloc_fd(LinuxFd::DevNull).map_or_else(|e| e, |f| f as i64));
+        return Ok(proc
+            .alloc_fd(LinuxFd::DevNull)
+            .map_or_else(|e| e, |f| f as i64));
     }
     if norm == "dev/mcp" {
         if want_dir {
@@ -10469,7 +10805,7 @@ fn linux_openat<I: LoadedIo>(
         if writable || creat || trunc {
             return Ok(-LINUX_EROFS);
         }
-        let tmp = match proc.warden.format_status(budget) {
+        let tmp = match proc.warden.format_status(proc.audit_degraded, budget) {
             Ok(v) => v,
             Err(e) => return Ok(e),
         };
@@ -10692,7 +11028,10 @@ fn linux_mcp_execute<I: LoadedIo>(
     budget: &mut AllocBudget,
 ) -> Result<Vec<u8>, i64> {
     let mut cmd = raw_cmd;
-    while cmd.last().is_some_and(|&b| b == b'\n' || b == b'\r' || b == b' ') {
+    while cmd
+        .last()
+        .is_some_and(|&b| b == b'\n' || b == b'\r' || b == b' ')
+    {
         cmd = &cmd[..cmd.len() - 1];
     }
     while cmd.first().is_some_and(|&b| b == b' ') {
@@ -10899,9 +11238,11 @@ fn linux_mcp_execute<I: LoadedIo>(
                 .and_then(|v| u8::try_from(v).ok())
                 .unwrap_or(0);
             match (
-                proc.agent
-                    .sessions
-                    .explain_session(proc.agent.active_session_id, clearance, budget),
+                proc.agent.sessions.explain_session(
+                    proc.agent.active_session_id,
+                    clearance,
+                    budget,
+                ),
                 proc.agent
                     .sessions
                     .replay_session(proc.agent.active_session_id, clearance, budget),
@@ -11133,7 +11474,8 @@ fn linux_read_fd<I: LoadedIo>(
             if take == 0 {
                 return Ok(0);
             }
-            if let Err(errno) = linux_write_user(enter, buf_va, &pipe.buf[pipe.pos..pipe.pos + take])?
+            if let Err(errno) =
+                linux_write_user(enter, buf_va, &pipe.buf[pipe.pos..pipe.pos + take])?
             {
                 return Ok(errno);
             }
@@ -11186,9 +11528,7 @@ fn linux_read_fd<I: LoadedIo>(
         | LinuxFd::Epoll(_)
         | LinuxFd::LandlockRuleset(_) => Ok(-LINUX_EBADF),
         LinuxFd::EventFd {
-            counter,
-            semaphore,
-            ..
+            counter, semaphore, ..
         } => {
             if explicit_off.is_some() {
                 return Ok(-LINUX_ESPIPE);
@@ -11371,8 +11711,7 @@ fn linux_read_fd<I: LoadedIo>(
             {
                 return Ok(e);
             }
-            if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])?
-            {
+            if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])? {
                 return Ok(errno);
             }
             *rx_pos += take;
@@ -11397,8 +11736,7 @@ fn linux_read_fd<I: LoadedIo>(
             {
                 return Ok(e);
             }
-            if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])?
-            {
+            if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])? {
                 return Ok(errno);
             }
             *rx_pos += take;
@@ -11423,8 +11761,7 @@ fn linux_read_fd<I: LoadedIo>(
             {
                 return Ok(e);
             }
-            if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])?
-            {
+            if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])? {
                 return Ok(errno);
             }
             *rx_pos += take;
@@ -11825,7 +12162,10 @@ fn linux_connect<I: LoadedIo>(
     // unauthorized IPs, unpinned ports, or exhausted standing grants are refused
     // BEFORE touching `virtio-net` and recorded in `FOSWIT01`.
     let (permit_id, intent_id, broker_id) =
-        match proc.warden.authorize_net_egress(ip, port, b"connect", budget) {
+        match proc
+            .warden
+            .authorize_net_egress(ip, port, b"connect", proc.audit_degraded, budget)
+        {
             Ok(ids) => ids,
             Err(_) => {
                 if let Err(e) = linux_witness_record(
@@ -12054,7 +12394,9 @@ fn linux_sendto<I: LoadedIo>(
         }
         return linux_write_fd(enter, proc, services, fd, buf_va, len, None, budget);
     }
-    linux_udp_sendto(enter, proc, services, idx, buf_va, len, dest_va, dest_len, budget)
+    linux_udp_sendto(
+        enter, proc, services, idx, buf_va, len, dest_va, dest_len, budget,
+    )
 }
 
 #[inline(never)]
@@ -12112,25 +12454,27 @@ fn linux_udp_sendto<I: LoadedIo>(
     }
     let mut target_buf = [0u8; 24];
     let target_str = format_ipv4_port(ip, port, &mut target_buf);
-    let (permit_id, intent_id, broker_id) =
-        match proc
-            .warden
-            .authorize_net_egress(ip, port, payload.as_slice(), budget)
-        {
-            Ok(ids) => ids,
-            Err(_) => {
-                if let Err(e) = linux_witness_record(
-                    services,
-                    WITNESS_KIND_POLICY_DENY,
-                    WITNESS_DECISION_DENY,
-                    LINUX_EACCES as u8,
-                    target_str,
-                ) {
-                    return Ok(e);
-                }
-                return Ok(-LINUX_EACCES);
+    let (permit_id, intent_id, broker_id) = match proc.warden.authorize_net_egress(
+        ip,
+        port,
+        payload.as_slice(),
+        proc.audit_degraded,
+        budget,
+    ) {
+        Ok(ids) => ids,
+        Err(_) => {
+            if let Err(e) = linux_witness_record(
+                services,
+                WITNESS_KIND_POLICY_DENY,
+                WITNESS_DECISION_DENY,
+                LINUX_EACCES as u8,
+                target_str,
+            ) {
+                return Ok(e);
             }
-        };
+            return Ok(-LINUX_EACCES);
+        }
+    };
     let Some(svc) = services else {
         return Ok(-LINUX_EIO);
     };
@@ -12353,7 +12697,12 @@ fn linux_fsync<I: LoadedIo>(
         Ok(i) if i < BOOT_MAX_FDS => i,
         _ => return -LINUX_EBADF,
     };
-    let LinuxProcState { fds, warden, .. } = proc;
+    let LinuxProcState {
+        fds,
+        warden,
+        audit_degraded,
+        ..
+    } = proc;
     let Some(entry) = fds.get_mut(idx).and_then(Option::as_mut) else {
         return -LINUX_EBADF;
     };
@@ -12378,22 +12727,27 @@ fn linux_fsync<I: LoadedIo>(
             if let Err(e) = linux_witness_preflight(svc) {
                 return e;
             }
-            let (permit_id, intent_id, broker_id) =
-                match warden.authorize_fs_promote(*ino, name_str, buf.as_slice(), budget) {
-                    Ok(ids) => ids,
-                    Err(_) => {
-                        if let Err(e) = linux_witness_record(
-                            Some(svc),
-                            WITNESS_KIND_POLICY_DENY,
-                            WITNESS_DECISION_DENY,
-                            LINUX_EACCES as u8,
-                            name_str,
-                        ) {
-                            return e;
-                        }
-                        return -LINUX_EACCES;
+            let (permit_id, intent_id, broker_id) = match warden.authorize_fs_promote(
+                *ino,
+                name_str,
+                buf.as_slice(),
+                *audit_degraded,
+                budget,
+            ) {
+                Ok(ids) => ids,
+                Err(_) => {
+                    if let Err(e) = linux_witness_record(
+                        Some(svc),
+                        WITNESS_KIND_POLICY_DENY,
+                        WITNESS_DECISION_DENY,
+                        LINUX_EACCES as u8,
+                        name_str,
+                    ) {
+                        return e;
                     }
-                };
+                    return -LINUX_EACCES;
+                }
+            };
             match svc.ext4_write_sync_file(name_str, buf.as_slice()) {
                 Ok(()) => {
                     *dirty = false;
@@ -12511,7 +12865,11 @@ fn linux_getdents64(
         wire[19..19 + nlen].copy_from_slice(&de.name[..nlen]);
         wire[19 + nlen] = 0;
         let Some(dst) = dirp_va.checked_add(written as u64) else {
-            return Ok(if written > 0 { written as i64 } else { -LINUX_EFAULT });
+            return Ok(if written > 0 {
+                written as i64
+            } else {
+                -LINUX_EFAULT
+            });
         };
         if let Err(errno) = linux_write_user(enter, dst, &wire[..rec_len])? {
             return Ok(if written > 0 { written as i64 } else { errno });
@@ -12569,7 +12927,10 @@ fn linux_mkdirat<I: LoadedIo>(
         return Ok(e);
     }
     let (permit_id, intent_id, broker_id) =
-        match proc.warden.authorize_fs_promote(0, rel, rel.as_bytes(), budget) {
+        match proc
+            .warden
+            .authorize_fs_promote(0, rel, rel.as_bytes(), proc.audit_degraded, budget)
+        {
             Ok(ids) => ids,
             Err(_) => {
                 if let Err(e) = linux_witness_record(
@@ -12654,7 +13015,10 @@ fn linux_unlinkat<I: LoadedIo>(
         return Ok(e);
     }
     let (permit_id, intent_id, broker_id) =
-        match proc.warden.authorize_fs_promote(0, rel, rel.as_bytes(), budget) {
+        match proc
+            .warden
+            .authorize_fs_promote(0, rel, rel.as_bytes(), proc.audit_degraded, budget)
+        {
             Ok(ids) => ids,
             Err(_) => {
                 if let Err(e) = linux_witness_record(
@@ -12766,10 +13130,13 @@ fn linux_renameat<I: LoadedIo>(
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
     }
-    let (permit_id, intent_id, broker_id) = match proc
-        .warden
-        .authorize_fs_promote(0, new_rel, new_rel.as_bytes(), budget)
-    {
+    let (permit_id, intent_id, broker_id) = match proc.warden.authorize_fs_promote(
+        0,
+        new_rel,
+        new_rel.as_bytes(),
+        proc.audit_degraded,
+        budget,
+    ) {
         Ok(ids) => ids,
         Err(_) => {
             if let Err(e) = linux_witness_record(
@@ -14554,9 +14921,9 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                 Err(errno) => Ok(errno),
             }
         }
-        LinuxSyscall::Openat => {
-            linux_openat(enter, proc, services, isa, args[0], args[1], args[2], budget)
-        }
+        LinuxSyscall::Openat => linux_openat(
+            enter, proc, services, isa, args[0], args[1], args[2], budget,
+        ),
         LinuxSyscall::Close => {
             let Ok(idx) = usize::try_from(args[0]) else {
                 return Ok(-LINUX_EBADF);
@@ -14589,9 +14956,14 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             linux_encode_stat(enter, isa, args[1], st)
         }
         LinuxSyscall::Getdents64 => linux_getdents64(enter, proc, args[0], args[1], args[2]),
-        LinuxSyscall::Mkdir => {
-            linux_mkdirat(enter, proc, services, LINUX_AT_FDCWD as u64, args[0], budget)
-        }
+        LinuxSyscall::Mkdir => linux_mkdirat(
+            enter,
+            proc,
+            services,
+            LINUX_AT_FDCWD as u64,
+            args[0],
+            budget,
+        ),
         LinuxSyscall::Mkdirat => linux_mkdirat(enter, proc, services, args[0], args[1], budget),
         LinuxSyscall::Unlink => linux_unlinkat(
             enter,
@@ -14717,9 +15089,9 @@ fn linux_dispatch_syscall<I: LoadedIo>(
         LinuxSyscall::LandlockRestrictSelf => Ok(linux_landlock_restrict_self(
             proc, services, args[0], args[1], budget,
         )),
-        LinuxSyscall::Read => {
-            linux_read_fd(enter, proc, services, args[0], args[1], args[2], None, budget)
-        }
+        LinuxSyscall::Read => linux_read_fd(
+            enter, proc, services, args[0], args[1], args[2], None, budget,
+        ),
         LinuxSyscall::Pread64 => linux_read_fd(
             enter,
             proc,
@@ -14730,9 +15102,9 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             Some(args[3] as i64),
             budget,
         ),
-        LinuxSyscall::Write => {
-            linux_write_fd(enter, proc, services, args[0], args[1], args[2], None, budget)
-        }
+        LinuxSyscall::Write => linux_write_fd(
+            enter, proc, services, args[0], args[1], args[2], None, budget,
+        ),
         LinuxSyscall::Pwrite64 => linux_write_fd(
             enter,
             proc,
@@ -15022,7 +15394,10 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             }
         }
         LinuxSyscall::SchedYield | LinuxSyscall::Exit | LinuxSyscall::ExitGroup => Ok(0),
-        LinuxSyscall::MemfdCreate => Ok(-LINUX_ENOSYS),
+        other => match linux_abi::syscall_meta(other).disposition {
+            linux_abi::SyscallDisposition::Refused("EPERM") => Ok(-LINUX_EPERM),
+            _ => Ok(-LINUX_ENOSYS),
+        },
     }
 }
 
@@ -15037,6 +15412,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
 #[allow(clippy::too_many_arguments)]
 fn run_linux_instance<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
+    evidence: &mut EvidenceRuntime,
     enter: &mut LoadedEntry<'_>,
     (image, bytes): (LoadedImage, Vec<u8>),
     mmap_base: u64,
@@ -15194,7 +15570,7 @@ fn run_linux_instance<I: LoadedIo>(
             reserved_flags: 0,
             call_deadline_expired: false,
             cx_deadline_expired: false,
-            audit_degraded: false,
+            audit_degraded: evidence.audit_degraded(),
             ring_gen_operand: None,
         };
         if !matches!(
@@ -15307,6 +15683,7 @@ fn run_linux_instance<I: LoadedIo>(
         let Some(proc_state) = proc_box.first_mut() else {
             break Err("reason=loaded_memory");
         };
+        proc_state.audit_degraded = evidence.audit_degraded();
         let ret = match linux_dispatch_syscall(
             enter,
             proc_state,
@@ -15382,6 +15759,14 @@ fn run_linux_instance<I: LoadedIo>(
             return Err(REGION);
         }
     }
+    if was_killed {
+        evidence
+            .emit_supervision_restart(ROOT_REGION, EVIDENCE_SVC_WITNESSD, budget)
+            .map_err(|_| "reason=nucleus_evidence")?;
+    }
+    evidence
+        .emit_teardown_audit(1, child, AuditKind::ForcedFinalization, thread, budget)
+        .map_err(|_| "reason=nucleus_evidence")?;
     let root = sched.regions().map_err(|_| REGION)?;
     let closed = root.core.account(child).map_err(|_| REGION)?;
     let tombstone = closed.tombstone.ok_or(REGION)?;
@@ -15494,6 +15879,268 @@ fn retire_user(
     Ok(())
 }
 
+#[inline(never)]
+fn alloc_probe_warden(budget: &mut AllocBudget) -> Result<Vec<KernelWarden>, &'static str> {
+    const ERR: &str = "reason=audit_degraded_memory";
+    let warden = KernelWarden::init(None, 42, budget).map_err(|_| ERR)?;
+    budget.charge().map_err(|_| ERR)?;
+    let mut slot = Vec::new();
+    slot.try_reserve_exact(1).map_err(|_| ERR)?;
+    slot.push(warden);
+    Ok(slot)
+}
+
+#[inline(never)]
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Native `FOS-INV-33` (`fos-edx4x`) verification harness executed inside `fos-boot`:
+/// overflows the kernel's teardown and supervision reserves with `witnessd` absent,
+/// proves the native dispatcher refuses non-exempt calls (`AbiErr::AuditDegraded`) while
+/// admitting exempt teardown calls, proves `KernelWarden` refuses new R2 (`FsPromote`)
+/// and R3 (`NetEgress`) permits with `WardenError::AuditDegraded` (zero permits/intents
+/// minted), proves `witnessd_drain_and_record_gap(false)` keeps `audit_degraded` latched,
+/// and proves `witnessd_drain_and_record_gap(true)` records exact drops, clears the state,
+/// and restores dispatcher + Warden R2/R3 operation.
+///
+/// Under [`AuditDegradedProbe::Ignore`], simulates the seeded bug where `audit_degraded` is
+/// ignored (`false`) despite reserve overflow and fails closed with
+/// `reason=audit_degraded_ignored`.
+#[inline(never)]
+fn exercise_native_audit_degraded(
+    evidence: &mut EvidenceRuntime,
+    mode: AuditDegradedProbe,
+    has_user: bool,
+    budget: &mut AllocBudget,
+) -> Result<(u64, u64), &'static str> {
+    const ERR_BASE: &str = "reason=audit_degraded_baseline";
+    const ERR_LATCH: &str = "reason=audit_degraded_latch";
+    const ERR_IGNORED: &str = "reason=audit_degraded_ignored";
+    const ERR_DISP: &str = "reason=audit_degraded_dispatch";
+    const ERR_WARDEN: &str = "reason=audit_degraded_warden";
+    const ERR_GAP: &str = "reason=audit_degraded_gap";
+    const ERR_RECOVER: &str = "reason=audit_degraded_recover";
+
+    if evidence.audit_degraded() {
+        return Err(ERR_BASE);
+    }
+    let baseline = evidence.witnessd_drain_and_record_gap(false);
+    if has_user && baseline.teardown_drained == 0 {
+        return Err(ERR_BASE);
+    }
+    // Non-borrowable reserve isolation (`§7.10` rules 1 & 3).
+    if evidence.emit_teardown_audit(1, ROOT_REGION, AuditKind::FlowDenial, 0, budget)
+        != Err(EvidenceError::NotTeardownRecord)
+        || evidence.emit_supervision_restart(99, EVIDENCE_SVC_WITNESSD, budget)
+            != Err(EvidenceError::NotSupervisor)
+    {
+        return Err(ERR_BASE);
+    }
+
+    // Overflow teardown reserve (capacity 4): 4 buffered, 5th drops & latches audit_degraded.
+    for idx in 0..4u64 {
+        let buffered = evidence
+            .emit_teardown_audit(1, ROOT_REGION, AuditKind::ForcedFinalization, idx, budget)
+            .map_err(|_| ERR_LATCH)?;
+        if !buffered || evidence.audit_degraded() {
+            return Err(ERR_LATCH);
+        }
+    }
+    let td_overflow = evidence
+        .emit_teardown_audit(1, ROOT_REGION, AuditKind::ForcedFinalization, 4, budget)
+        .map_err(|_| ERR_LATCH)?;
+    if td_overflow || !evidence.audit_degraded() {
+        return Err(ERR_LATCH);
+    }
+
+    // Overflow supervision reserve (capacity 2): 2 buffered, 3rd drops & increments sup_drops.
+    for svc in [EVIDENCE_SVC_WITNESSD, EVIDENCE_SVC_BLOCKD] {
+        let buffered = evidence
+            .emit_supervision_restart(ROOT_REGION, svc, budget)
+            .map_err(|_| ERR_LATCH)?;
+        if !buffered {
+            return Err(ERR_LATCH);
+        }
+    }
+    let sup_overflow = evidence
+        .emit_supervision_restart(ROOT_REGION, EVIDENCE_SVC_WITNESSD, budget)
+        .map_err(|_| ERR_LATCH)?;
+    if sup_overflow || !evidence.audit_degraded() {
+        return Err(ERR_LATCH);
+    }
+
+    let observed = match mode {
+        AuditDegradedProbe::Enforce => evidence.audit_degraded(),
+        AuditDegradedProbe::Ignore => false,
+    };
+
+    let mut dispatcher = GatewayDispatcher::new();
+    let mut space = ProcessSpace::new(
+        0x2000,
+        Personality::Native,
+        Some(GatewayMapping {
+            base_va: 0x1000,
+            mapping_id: 0x1000,
+            sealed: true,
+            pinned: true,
+        }),
+    )
+    .map_err(|_| ERR_DISP)?;
+    let dispatch_probe = |disp: &mut GatewayDispatcher,
+                          sp: &mut ProcessSpace,
+                          call_id: u16,
+                          degraded: bool|
+     -> Result<(bool, AbiOutcome), &'static str> {
+        let req = TrapRequest {
+            trap_pc: 0x1000 + 16 * u64::from(call_id),
+            observed_mapping_id: 0x1000,
+            observed_as_gen: 1,
+            abi_version: NATIVE_ABI_VERSION,
+            call_number: u32::from(call_id),
+            handle: 0x1_0000_0000,
+            arg_size_bytes: NATIVE_CALL_TABLE[call_id as usize].expected_arg_bytes,
+            unknown_tail_nonzero: false,
+            reserved_flags: 0,
+            call_deadline_expired: false,
+            cx_deadline_expired: false,
+            audit_degraded: degraded,
+            ring_gen_operand: None,
+        };
+        let mut admitted = false;
+        match disp.dispatch_with(sp, &req, |_, _| {
+            admitted = true;
+            AbiOutcome::Ok(0)
+        }) {
+            TrapDisposition::NativeDispatched { outcome, .. } => Ok((admitted, outcome)),
+            _ => Err(ERR_DISP),
+        }
+    };
+
+    let mut warden_box = alloc_probe_warden(budget)?;
+    let warden = warden_box.first_mut().ok_or(ERR_WARDEN)?;
+    let permits_before = warden.engine.permits().len();
+    let intents_before = warden.engine.intents().len();
+    let decisions_before = warden.engine.decisions().len();
+
+    let (disp_admitted, disp_outcome) =
+        dispatch_probe(&mut dispatcher, &mut space, HANDLE_DUPLICATE_ID, observed)?;
+    let r2_res = warden.authorize_fs_promote(2, "audit_probe.txt", b"r2-payload", observed, budget);
+    let r3_res = warden.authorize_net_egress(LAB_GATEWAY, 18080, b"r3-payload", observed, budget);
+
+    if disp_admitted || r2_res.is_ok() || r3_res.is_ok() {
+        return Err(ERR_IGNORED);
+    }
+    if disp_outcome != AbiOutcome::Err(AbiErr::AuditDegraded) {
+        return Err(ERR_DISP);
+    }
+    if r2_res != Err(WardenError::AuditDegraded) || r3_res != Err(WardenError::AuditDegraded) {
+        return Err(ERR_WARDEN);
+    }
+    if warden.engine.permits().len() != permits_before
+        || warden.engine.intents().len() != intents_before
+        || warden.engine.decisions().len() != decisions_before
+        || warden.audit_degraded_denies != 2
+    {
+        return Err(ERR_WARDEN);
+    }
+    let status_degraded = warden
+        .format_status(observed, budget)
+        .map_err(|_| ERR_WARDEN)?;
+    if !bytes_contain(&status_degraded, b"audit_degraded=1\n")
+        || !bytes_contain(&status_degraded, b"audit_degraded_denies=2\n")
+    {
+        return Err(ERR_WARDEN);
+    }
+    drop(status_degraded);
+
+    // Exempt teardown call (`handle_close`) MUST still proceed while audit is degraded.
+    let (exempt_admitted, exempt_outcome) =
+        dispatch_probe(&mut dispatcher, &mut space, HANDLE_CLOSE_ID, observed)?;
+    if !exempt_admitted || exempt_outcome != AbiOutcome::Ok(0) {
+        return Err(ERR_DISP);
+    }
+
+    // Drain WITHOUT recording the gap: rings empty, but sticky `audit_degraded` stays SET.
+    let no_gap = evidence.witnessd_drain_and_record_gap(false);
+    if no_gap.teardown_drained != 4
+        || no_gap.supervision_drained != 2
+        || no_gap.degraded_cleared
+        || !evidence.audit_degraded()
+    {
+        return Err(ERR_GAP);
+    }
+    let live_after_no_gap = evidence.audit_degraded();
+    let (ng_admitted, ng_outcome) = dispatch_probe(
+        &mut dispatcher,
+        &mut space,
+        HANDLE_DUPLICATE_ID,
+        live_after_no_gap,
+    )?;
+    if ng_admitted || ng_outcome != AbiOutcome::Err(AbiErr::AuditDegraded) {
+        return Err(ERR_GAP);
+    }
+    if warden.authorize_fs_promote(
+        2,
+        "audit_probe.txt",
+        b"r2-no-gap",
+        live_after_no_gap,
+        budget,
+    ) != Err(WardenError::AuditDegraded)
+        || warden.authorize_net_egress(LAB_GATEWAY, 18080, b"r3-no-gap", live_after_no_gap, budget)
+            != Err(WardenError::AuditDegraded)
+        || warden.engine.permits().len() != permits_before
+        || warden.engine.intents().len() != intents_before
+        || warden.audit_degraded_denies != 4
+    {
+        return Err(ERR_GAP);
+    }
+
+    // Drain WITH gap recording: exact drop counts recorded and `audit_degraded` clears!
+    let with_gap = evidence.witnessd_drain_and_record_gap(true);
+    let td_drops = with_gap.audit_drops_recorded[AuditKind::ForcedFinalization as usize];
+    let sup_drops = with_gap.supervision_drops_recorded;
+    if !with_gap.degraded_cleared || td_drops != 1 || sup_drops != 1 || evidence.audit_degraded() {
+        return Err(ERR_GAP);
+    }
+
+    // Recovery: non-exempt dispatcher call and Warden R2/R3 permits succeed again.
+    let live_recovered = evidence.audit_degraded();
+    let (rec_admitted, rec_outcome) = dispatch_probe(
+        &mut dispatcher,
+        &mut space,
+        HANDLE_DUPLICATE_ID,
+        live_recovered,
+    )?;
+    if !rec_admitted || rec_outcome != AbiOutcome::Ok(0) {
+        return Err(ERR_RECOVER);
+    }
+    let (r2_permit, r2_intent, r2_broker) = warden
+        .authorize_fs_promote(2, "audit_probe.txt", b"r2-ok", live_recovered, budget)
+        .map_err(|_| ERR_RECOVER)?;
+    warden.commit_effect(r2_permit, r2_intent, r2_broker, true, budget);
+    let (r3_permit, r3_intent, r3_broker) = warden
+        .authorize_net_egress(LAB_GATEWAY, 18080, b"r3-ok", live_recovered, budget)
+        .map_err(|_| ERR_RECOVER)?;
+    warden.commit_effect(r3_permit, r3_intent, r3_broker, true, budget);
+    if warden.engine.permits().len() != permits_before + 2
+        || warden.engine.intents().len() != intents_before + 2
+        || warden.engine.receipts().len() != 2
+        || warden.receiver.dispatches().len() != 2
+    {
+        return Err(ERR_RECOVER);
+    }
+    let status_recovered = warden
+        .format_status(live_recovered, budget)
+        .map_err(|_| ERR_RECOVER)?;
+    if !bytes_contain(&status_recovered, b"audit_degraded=0\n")
+        || !bytes_contain(&status_recovered, b"audit_degraded_denies=4\n")
+    {
+        return Err(ERR_RECOVER);
+    }
+    Ok((td_drops, sup_drops))
+}
+
 /// Each return from Frame represents one IRQ observed on the selected stack.
 /// The ordinal belongs to that stack, not the scheduler. The timer advances
 /// logical deadlines. No assumption about the host's clock frequency is made.
@@ -15515,6 +16162,20 @@ pub fn run_programs<I: LoadedIo>(
     fail_at: Option<usize>,
     user: Option<UserProgram<'_>>,
     loaded: Option<LoadedProgram<'_, I>>,
+) -> Result<(), &'static str> {
+    run_programs_with_audit_probe(free_pages, resume, out, fail_at, user, loaded, None)
+}
+
+/// [`run_programs`], optionally followed by the native `FOS-INV-33` audit-degraded
+/// reserve-overflow verification probe (`probe_audit_degraded` in `BOOT.CFG`).
+pub fn run_programs_with_audit_probe<I: LoadedIo>(
+    free_pages: usize,
+    resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
+    out: &mut dyn Write,
+    fail_at: Option<usize>,
+    user: Option<UserProgram<'_>>,
+    loaded: Option<LoadedProgram<'_, I>>,
+    audit_probe: Option<AuditDegradedProbe>,
 ) -> Result<(), &'static str> {
     const REGION: &str = "reason=nucleus_region";
     const SCHED: &str = "reason=nucleus_schedule";
@@ -15554,6 +16215,8 @@ pub fn run_programs<I: LoadedIo>(
     };
     let mut root =
         RegionRuntime::with_budget(grant, true, PAGE as u32, &mut budget).map_err(|_| REGION)?;
+    let mut evidence_box = init_kernel_evidence(&mut budget)?;
+    let evidence = evidence_box.first_mut().ok_or("reason=nucleus_evidence")?;
     let RegionReply::Handle(mailbox) = root
         .step(RegionOp::Create(ROOT_REGION, 0), &mut budget)
         .map_err(|_| REGION)?
@@ -15802,36 +16465,39 @@ pub fn run_programs<I: LoadedIo>(
         loop {
             let stop = enter(step)?;
             let before = sched.regions().map_err(|_| REGION)?.census();
-            let outcome = dispatch_user(&mut dispatcher, &mut space, step, stop, |call| {
-                if sched
-                    .region_step(RegionOp::SpendCpu(child, 1), &mut budget)
-                    .is_err()
-                {
-                    return AbiOutcome::Err(AbiErr::BudgetExhausted);
-                }
-                let operation = match call {
-                    THREAD_YIELD_ID => {
-                        return match sched.yield_current(0, 3, &mut budget, &NoopYield) {
-                            Ok(next) if running(&sched, &next) => AbiOutcome::Ok(0),
-                            _ => AbiOutcome::Err(AbiErr::BadState),
-                        };
+            let outcome =
+                dispatch_user(&mut dispatcher, &mut space, evidence, step, stop, |call| {
+                    if sched
+                        .region_step(RegionOp::SpendCpu(child, 1), &mut budget)
+                        .is_err()
+                    {
+                        return AbiOutcome::Err(AbiErr::BudgetExhausted);
                     }
-                    THREAD_EXIT_ID => {
-                        return match sched.exit_current(0, &mut budget, &NoopYield) {
-                            Ok(3) => AbiOutcome::Ok(0),
-                            _ => AbiOutcome::Err(AbiErr::BadState),
-                        };
-                    }
-                    HANDLE_CLOSE_ID => HandleOperation::Close,
-                    HANDLE_DUPLICATE_ID => HandleOperation::Duplicate(Rights::from_bits(stop.mask)),
-                    HANDLE_REPLACE_ID => HandleOperation::Replace(Rights::from_bits(stop.mask)),
-                    _ => return AbiOutcome::Err(AbiErr::NotImplemented),
-                };
-                let Ok(mut access) = sched.process_access() else {
-                    return AbiOutcome::Err(AbiErr::BadState);
-                };
-                access.native_handle_call(child, table, stop.handle, operation, &mut budget)
-            })?;
+                    let operation = match call {
+                        THREAD_YIELD_ID => {
+                            return match sched.yield_current(0, 3, &mut budget, &NoopYield) {
+                                Ok(next) if running(&sched, &next) => AbiOutcome::Ok(0),
+                                _ => AbiOutcome::Err(AbiErr::BadState),
+                            };
+                        }
+                        THREAD_EXIT_ID => {
+                            return match sched.exit_current(0, &mut budget, &NoopYield) {
+                                Ok(3) => AbiOutcome::Ok(0),
+                                _ => AbiOutcome::Err(AbiErr::BadState),
+                            };
+                        }
+                        HANDLE_CLOSE_ID => HandleOperation::Close,
+                        HANDLE_DUPLICATE_ID => {
+                            HandleOperation::Duplicate(Rights::from_bits(stop.mask))
+                        }
+                        HANDLE_REPLACE_ID => HandleOperation::Replace(Rights::from_bits(stop.mask)),
+                        _ => return AbiOutcome::Err(AbiErr::NotImplemented),
+                    };
+                    let Ok(mut access) = sched.process_access() else {
+                        return AbiOutcome::Err(AbiErr::BadState);
+                    };
+                    access.native_handle_call(child, table, stop.handle, operation, &mut budget)
+                })?;
             let access = sched.process_access().map_err(|_| REGION)?;
             let root = access.inspect();
             step = match (step, outcome) {
@@ -15879,6 +16545,7 @@ pub fn run_programs<I: LoadedIo>(
                     UserStep::AfterBadHandle
                 }
                 (UserStep::AfterBadHandle, AbiOutcome::Ok(0)) => break,
+                (_, AbiOutcome::Err(AbiErr::AuditDegraded)) => return Err("reason=audit_degraded"),
                 (_, AbiOutcome::Err(AbiErr::BudgetExhausted)) => return Err(ACCOUNT),
                 (UserStep::Start { .. } | UserStep::AfterBadHandle, _) => return Err(SCHED),
                 _ => return Err(REGION),
@@ -15897,6 +16564,9 @@ pub fn run_programs<I: LoadedIo>(
             return Err(SCHED);
         }
         retire_user(&mut sched, child, &mut budget).map_err(|_| "reason=nucleus_retire")?;
+        evidence
+            .emit_teardown_audit(1, child, AuditKind::ForcedFinalization, 3, &mut budget)
+            .map_err(|_| "reason=nucleus_evidence")?;
         let root = sched.regions().map_err(|_| REGION)?;
         if root.objects.read_value(&root.core, table, issued) != Err(ObjectError::StaleHandle)
             || root.objects.owned_entry_count(child) != 0
@@ -15904,7 +16574,7 @@ pub fn run_programs<I: LoadedIo>(
             return Err(REGION);
         }
         if let Some(program) = loaded {
-            let run = run_loaded(&mut sched, program, &mut budget)?;
+            let run = run_loaded(&mut sched, evidence, program, &mut budget)?;
             loaded_acct = Some((run.spent, run.refund));
             killed_acct = run.killed;
             loaded_subregions = run.subregions_closed;
@@ -15917,7 +16587,8 @@ pub fn run_programs<I: LoadedIo>(
     if root.step(RegionOp::Read(mailbox), &mut budget) != Err(RegionError::Stale)
         || census.live_handles != 0
         || census.live_regions != 1
-        || census.closed_tombstones as u64 != u64::from(has_user) + loaded_regions + loaded_subregions
+        || census.closed_tombstones as u64
+            != u64::from(has_user) + loaded_regions + loaded_subregions
         || census.active_guests != 0
         || census.reserved_obligations != 0
         || census.leaked_obligations != 0
@@ -15946,6 +16617,18 @@ pub fn run_programs<I: LoadedIo>(
     {
         return Err(ACCOUNT);
     }
+    drop(root);
+    let audit_probe_drops = if let Some(mode) = audit_probe {
+        Some(exercise_native_audit_degraded(
+            evidence,
+            mode,
+            has_user,
+            &mut budget,
+        )?)
+    } else {
+        None
+    };
+    drop(evidence_box);
     if file.is_some() {
         out.write_str(" elf=1 bootfs=1 file=1")
             .map_err(|_| "reason=handoff_marker")?;
@@ -15962,6 +16645,13 @@ pub fn run_programs<I: LoadedIo>(
         write!(
             out,
             " user=1 isolated=1 table=1 calls={USER_CALLS} dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1"
+        )
+        .map_err(|_| "reason=nucleus_marker")?;
+    }
+    if let Some((td_drops, sup_drops)) = audit_probe_drops {
+        write!(
+            out,
+            " audit_degraded=1 td_drops={td_drops} sup_drops={sup_drops} disp_refused=1 r2_refused=1 r3_refused=1 gap_kept=1 gap_cleared=1 recovered=1"
         )
         .map_err(|_| "reason=nucleus_marker")?;
     }
@@ -16707,7 +17397,8 @@ mod tests {
             if !self.has_net {
                 return Err("no_dev");
             }
-            self.server_replies.push((conn.local_port, response.to_vec()));
+            self.server_replies
+                .push((conn.local_port, response.to_vec()));
             Ok(response.len())
         }
 
@@ -16852,7 +17543,10 @@ mod tests {
             )
         }
 
-        fn witness_read(&mut self, out: &mut [u8]) -> Result<(WitnessSummary, usize), &'static str> {
+        fn witness_read(
+            &mut self,
+            out: &mut [u8],
+        ) -> Result<(WitnessSummary, usize), &'static str> {
             let mut alloc = AllocBudget::unlimited();
             witness_read_text_backend(
                 &mut self.ext4_disk,
@@ -17051,7 +17745,12 @@ mod tests {
                 Rights::READ.union(Rights::TRANSFER).bits(),
             ),
             // Send 4 bytes from RW page + transfer xfer_h attenuated to READ only.
-            call_args(CHANNEL_SEND_ID, ep_a, xfer_h, [rw_va, 4, Rights::READ.bits(), 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                ep_a,
+                xfer_h,
+                [rw_va, 4, Rights::READ.bits(), 0],
+            ),
             // Transferred handle is immediately stale in sender's table!
             call(HANDLE_CLOSE_ID, xfer_h),
             // Send a second 4-byte message to test W^X RX-write refusal on receive.
@@ -17170,7 +17869,12 @@ mod tests {
             call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[3].0, req_va[3].1, 0, 0]),
             call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(3), [64, 0, 0, 0]),
             call_mask(HANDLE_DUPLICATE_ID, con_h, Rights::READ.bits()),
-            call_args(CHANNEL_SEND_ID, con_ro_h, 0, [req_va[4].0, req_va[4].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                con_ro_h,
+                0,
+                [req_va[4].0, req_va[4].1, 0, 0],
+            ),
             call_args(CHANNEL_SEND_ID, con_h, 0, [req_va[4].0, req_va[4].1, 0, 0]),
             call_args(CHANNEL_RECEIVE_ID, con_h, reply_va(4), [64, 0, 0, 0]),
             call_args(CHANNEL_SEND_ID, con_h, 0, [req_va[5].0, req_va[5].1, 0, 0]),
@@ -17185,20 +17889,55 @@ mod tests {
             call_args(CHANNEL_SEND_ID, net_h, 0, [req_va[9].0, req_va[9].1, 0, 0]),
             call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(9), [64, 0, 0, 0]),
             // OPEN:BLK -> BLK:INFO + sector-0 refusal + write/read sector 1.
-            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[10].0, req_va[10].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                svc_h,
+                0,
+                [req_va[10].0, req_va[10].1, 0, 0],
+            ),
             call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(10), [64, 0, 0, 0]),
-            call_args(CHANNEL_SEND_ID, blk_h, 0, [req_va[11].0, req_va[11].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                blk_h,
+                0,
+                [req_va[11].0, req_va[11].1, 0, 0],
+            ),
             call_args(CHANNEL_RECEIVE_ID, blk_h, reply_va(11), [64, 0, 0, 0]),
-            call_args(CHANNEL_SEND_ID, blk_h, 0, [req_va[12].0, req_va[12].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                blk_h,
+                0,
+                [req_va[12].0, req_va[12].1, 0, 0],
+            ),
             call_args(CHANNEL_RECEIVE_ID, blk_h, reply_va(12), [64, 0, 0, 0]),
-            call_args(CHANNEL_SEND_ID, blk_h, 0, [req_va[13].0, req_va[13].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                blk_h,
+                0,
+                [req_va[13].0, req_va[13].1, 0, 0],
+            ),
             call_args(CHANNEL_RECEIVE_ID, blk_h, reply_va(13), [64, 0, 0, 0]),
-            call_args(CHANNEL_SEND_ID, blk_h, 0, [req_va[14].0, req_va[14].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                blk_h,
+                0,
+                [req_va[14].0, req_va[14].1, 0, 0],
+            ),
             call_args(CHANNEL_RECEIVE_ID, blk_h, reply_va(14), [64, 0, 0, 0]),
             // SLOT:COMMIT succeeds once, second SLOT:COMMIT refuses with ERR:NOT_TRIAL.
-            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[15].0, req_va[15].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                svc_h,
+                0,
+                [req_va[15].0, req_va[15].1, 0, 0],
+            ),
             call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(15), [64, 0, 0, 0]),
-            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[15].0, req_va[15].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                svc_h,
+                0,
+                [req_va[15].0, req_va[15].1, 0, 0],
+            ),
             call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(16), [64, 0, 0, 0]),
             call(THREAD_EXIT_ID, 0),
         ];
@@ -17249,7 +17988,12 @@ mod tests {
         let inst_blk_h = (1u64 << 32) | 2;
         let restart_script = [
             // Instance 1: OPEN:BLK -> BLK:WRITE:1:NONCE:/r1 -> yield (killed!)
-            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[10].0, req_va[10].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                svc_h,
+                0,
+                [req_va[10].0, req_va[10].1, 0, 0],
+            ),
             call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(0), [64, 0, 0, 0]),
             call_args(
                 CHANNEL_SEND_ID,
@@ -17260,7 +18004,12 @@ mod tests {
             call_args(CHANNEL_RECEIVE_ID, inst_blk_h, reply_va(1), [64, 0, 0, 0]),
             call(THREAD_YIELD_ID, 0),
             // Instance 2 (fresh region & table): OPEN:BLK -> BLK:READ:1:9 -> exit(0)
-            call_args(CHANNEL_SEND_ID, svc_h, 0, [req_va[10].0, req_va[10].1, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                svc_h,
+                0,
+                [req_va[10].0, req_va[10].1, 0, 0],
+            ),
             call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(0), [64, 0, 0, 0]),
             call_args(
                 CHANNEL_SEND_ID,
@@ -17292,16 +18041,31 @@ mod tests {
         let mut ext4_io = SimLoadedIo::new(os_rel);
         assert!(ext4_io.ext4_available());
         let mut ebuf = [0u8; 64];
-        assert_eq!(ext4_io.ext4_read_file("missing.txt", &mut ebuf), Err("enoent"));
-        assert_eq!(ext4_io.ext4_write_sync_file("../escape", b"bad"), Err("bad_arg"));
-        assert_eq!(ext4_io.ext4_write_sync_file("seed.txt", b"hello-ext4-v1"), Ok(()));
+        assert_eq!(
+            ext4_io.ext4_read_file("missing.txt", &mut ebuf),
+            Err("enoent")
+        );
+        assert_eq!(
+            ext4_io.ext4_write_sync_file("../escape", b"bad"),
+            Err("bad_arg")
+        );
+        assert_eq!(
+            ext4_io.ext4_write_sync_file("seed.txt", b"hello-ext4-v1"),
+            Ok(())
+        );
         assert_eq!(ext4_io.ext4_read_file("seed.txt", &mut ebuf), Ok(13));
         assert_eq!(&ebuf[..13], b"hello-ext4-v1");
-        assert_eq!(ext4_io.ext4_write_sync_file("seed.txt", b"overwrite-ok!"), Ok(()));
+        assert_eq!(
+            ext4_io.ext4_write_sync_file("seed.txt", b"overwrite-ok!"),
+            Ok(())
+        );
         assert_eq!(ext4_io.ext4_read_file("seed.txt", &mut ebuf), Ok(13));
         assert_eq!(&ebuf[..13], b"overwrite-ok!");
         let mut sec0 = [[0u8; SECTOR]];
-        ext4_io.ext4_disk.read_blocks(ext4_io.ext4_first_lba, &mut sec0).unwrap();
+        ext4_io
+            .ext4_disk
+            .read_blocks(ext4_io.ext4_first_lba, &mut sec0)
+            .unwrap();
         assert_eq!(&sec0[0][..15], b"FOS-DATA-PROBE1");
 
         // 2. Full `Personality::Linux` execution on BOTH x86_64 and aarch64 syscall tables,
@@ -17456,7 +18220,19 @@ mod tests {
         let linux_script = [
             // --- Instance #1 (killed on sched_yield) ---
             // openat("/data/r1.txt", O_CREAT|O_WRONLY|O_TRUNC) -> fd 3
-            lsys(257, [at_fdcwd, p_r1, LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC, 0o644, 0, 0], None, false),
+            lsys(
+                257,
+                [
+                    at_fdcwd,
+                    p_r1,
+                    LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC,
+                    0o644,
+                    0,
+                    0,
+                ],
+                None,
+                false,
+            ),
             // write(3, "LINUX-R1-DATA", 13) -> 13
             lsys(1, [3, p_payload, 13, 0, 0, 0], None, false),
             // fsync(3) -> 0 (persists to real SimDisk ext4!)
@@ -17464,7 +18240,19 @@ mod tests {
             // close(3) -> 0
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
             // openat("/data/unflushed.txt", O_CREAT|O_WRONLY|O_TRUNC) -> fd 3
-            lsys(257, [at_fdcwd, p_unflushed, LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC, 0o644, 0, 0], None, false),
+            lsys(
+                257,
+                [
+                    at_fdcwd,
+                    p_unflushed,
+                    LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC,
+                    0o644,
+                    0,
+                    0,
+                ],
+                None,
+                false,
+            ),
             // write(3, "UNFLUSHED-DECOY", 15) -> 15 (NO fsync!)
             lsys(1, [3, p_decoy, 15, 0, 0, 0], None, false),
             // close(3) -> 0
@@ -17489,14 +18277,24 @@ mod tests {
             lsys(75, [3, 0, 0, 0, 0, 0], None, false),
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
             // Read /etc/os-release (RO OK, WR -> -EROFS) & /proc/self/status & /dev/null
-            lsys(257, [at_fdcwd, p_osrel, LINUX_O_WRONLY, 0, 0, 0], None, false),
+            lsys(
+                257,
+                [at_fdcwd, p_osrel, LINUX_O_WRONLY, 0, 0, 0],
+                None,
+                false,
+            ),
             lsys(257, [at_fdcwd, p_osrel, 0, 0, 0, 0], None, false),
             lsys(0, [3, b_osrel, 64, 0, 0, 0], None, false),
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
             lsys(257, [at_fdcwd, p_status, 0, 0, 0, 0], None, false),
             lsys(0, [3, b_status, 96, 0, 0, 0], None, false),
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
-            lsys(257, [at_fdcwd, p_devnull, LINUX_O_RDWR, 0, 0, 0], None, false),
+            lsys(
+                257,
+                [at_fdcwd, p_devnull, LINUX_O_RDWR, 0, 0, 0],
+                None,
+                false,
+            ),
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
             // Confinement: /dev/kvm -> -ENOENT!
             lsys(257, [at_fdcwd, p_kvm, 0, 0, 0, 0], None, false),
@@ -17549,7 +18347,10 @@ mod tests {
             std::vec![b"LINUX_FIRST_BREATH_OK\n".to_vec()]
         );
         // Verify on-disk ext4 after shutdown has updated r1.txt ("LINUX-R1-DAV2") and NO unflushed.txt!
-        assert_eq!(linux_io.ext4_read_file("unflushed.txt", &mut ebuf), Err("enoent"));
+        assert_eq!(
+            linux_io.ext4_read_file("unflushed.txt", &mut ebuf),
+            Err("enoent")
+        );
         assert_eq!(linux_io.ext4_read_file("r1.txt", &mut ebuf), Ok(13));
         assert_eq!(&ebuf[..13], b"LINUX-R1-DAV2");
 
@@ -17586,9 +18387,9 @@ mod tests {
             &arm_elf,
             TargetIsa::Aarch64,
             &[
-                lsys(172, [0; 6], None, false), // getpid -> 4
+                lsys(172, [0; 6], None, false),                 // getpid -> 4
                 lsys(160, [b_uts, 0, 0, 0, 0, 0], None, false), // uname -> aarch64
-                lsys(94, [0; 6], Some(0), false), // exit_group(0)
+                lsys(94, [0; 6], Some(0), false),               // exit_group(0)
             ],
             false,
             None,
@@ -17600,7 +18401,10 @@ mod tests {
             [Seen::Start, Seen::Linux(4), Seen::Linux(0), Seen::Retire]
         );
         let uts_off = (b_uts - WINDOW.base) as usize;
-        assert_eq!(&arm_ram[uts_off + 4 * 65..uts_off + 4 * 65 + 8], b"aarch64\0");
+        assert_eq!(
+            &arm_ram[uts_off + 4 * 65..uts_off + 4 * 65 + 8],
+            b"aarch64\0"
+        );
 
         // Track F (`FOS-INV-26`, Bet B3/B4/B5):
         // 1. Multi-block (12 KiB = 3 blocks) ext4 + subdirs + rename (atomic replace &
@@ -17628,27 +18432,49 @@ mod tests {
             .collect();
         assert_eq!(f_io.ext4_write_sync_file("sub/big.bin", &big_data), Ok(()));
         let st_big = f_io.ext4_stat("sub/big.bin").unwrap();
-        assert_eq!((st_big.mode, st_big.size, st_big.blocks_512), (0x81A4, 12288, 24));
+        assert_eq!(
+            (st_big.mode, st_big.size, st_big.blocks_512),
+            (0x81A4, 12288, 24)
+        );
         let mut big_back = std::vec![0u8; 12288];
         assert_eq!(f_io.ext4_read_file("sub/big.bin", &mut big_back), Ok(12288));
         assert_eq!(big_back, big_data);
         // Shrink overwrite (3 blocks -> 2 blocks) exercises CoW extent reallocation + free!
-        assert_eq!(f_io.ext4_write_sync_file("sub/big.bin", &big_data[..5000]), Ok(()));
+        assert_eq!(
+            f_io.ext4_write_sync_file("sub/big.bin", &big_data[..5000]),
+            Ok(())
+        );
         let st_shrunk = f_io.ext4_stat("sub/big.bin").unwrap();
         assert_eq!((st_shrunk.size, st_shrunk.blocks_512), (5000, 16));
         let mut shrunk_back = std::vec![0u8; 5000];
-        assert_eq!(f_io.ext4_read_file("sub/big.bin", &mut shrunk_back), Ok(5000));
+        assert_eq!(
+            f_io.ext4_read_file("sub/big.bin", &mut shrunk_back),
+            Ok(5000)
+        );
         assert_eq!(shrunk_back, &big_data[..5000]);
         // Atomic same-dir replace rename + cross-dir rename + non-empty rmdir refusal.
-        assert_eq!(f_io.ext4_write_sync_file("sub/tmp.txt", b"ATOMIC-V2"), Ok(()));
-        assert_eq!(f_io.ext4_write_sync_file("sub/final.txt", b"OLD-TARGET"), Ok(()));
+        assert_eq!(
+            f_io.ext4_write_sync_file("sub/tmp.txt", b"ATOMIC-V2"),
+            Ok(())
+        );
+        assert_eq!(
+            f_io.ext4_write_sync_file("sub/final.txt", b"OLD-TARGET"),
+            Ok(())
+        );
         assert_eq!(f_io.ext4_rename("sub/tmp.txt", "sub/final.txt"), Ok(()));
         assert_eq!(f_io.ext4_stat("sub/tmp.txt"), Err("enoent"));
         assert_eq!(f_io.ext4_read_file("sub/final.txt", &mut ebuf), Ok(9));
         assert_eq!(&ebuf[..9], b"ATOMIC-V2");
-        assert_eq!(f_io.ext4_rename("sub/final.txt", "sub/deep/moved.txt"), Ok(()));
+        assert_eq!(
+            f_io.ext4_rename("sub/final.txt", "sub/deep/moved.txt"),
+            Ok(())
+        );
         let deep_entries = f_io.ext4_list_dir("sub/deep").unwrap();
-        assert!(deep_entries.iter().any(|e| &e.name[..usize::from(e.name_len)] == b"moved.txt"));
+        assert!(
+            deep_entries
+                .iter()
+                .any(|e| &e.name[..usize::from(e.name_len)] == b"moved.txt")
+        );
         assert_eq!(f_io.ext4_unlink("sub/deep", true), Err("enotempty"));
         assert_eq!(f_io.ext4_unlink("sub/deep", false), Err("eisdir"));
         assert_eq!(f_io.ext4_unlink("sub/deep/moved.txt", true), Err("enotdir"));
@@ -17656,7 +18482,11 @@ mod tests {
         assert_eq!(f_io.ext4_unlink("sub/deep", true), Ok(()));
         assert_eq!(f_io.ext4_unlink("sub/big.bin", false), Ok(()));
         assert_eq!(f_io.ext4_unlink("sub", true), Ok(()));
-        assert_eq!(read_sb_counts(&mut f_io), init_counts, "zero leaked ext4 blocks/inodes/dirs");
+        assert_eq!(
+            read_sb_counts(&mut f_io),
+            init_counts,
+            "zero leaked ext4 blocks/inodes/dirs"
+        );
 
         // 2. Full Tier-1 Linux POSIX syscalls + SHA-256 Witness audit log + tamper control
         //    on BOTH x86_64 and aarch64!
@@ -17691,7 +18521,19 @@ mod tests {
             // mkdirat("/data/sub") -> 0
             lsys(258, [at_fdcwd, p_sub, 0o755, 0, 0, 0], None, false),
             // openat("/data/sub/tmp.bin", O_CREAT|O_RDWR|O_TRUNC) -> fd 3
-            lsys(257, [at_fdcwd, p_tmp, LINUX_O_CREAT | LINUX_O_RDWR | LINUX_O_TRUNC, 0o644, 0, 0], None, false),
+            lsys(
+                257,
+                [
+                    at_fdcwd,
+                    p_tmp,
+                    LINUX_O_CREAT | LINUX_O_RDWR | LINUX_O_TRUNC,
+                    0o644,
+                    0,
+                    0,
+                ],
+                None,
+                false,
+            ),
             // write(3, va_src2k, 2000) -> 2000 (crosses 512B MAX_LOADED_IO boundary!)
             lsys(1, [3, va_src2k, 2000, 0, 0, 0], None, false),
             // fsync(3) -> 0 (ext4 + Witness record #2)
@@ -17707,7 +18549,19 @@ mod tests {
             lsys(0, [3, va_dst2k, 2000, 0, 0, 0], None, false),
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
             // openat("/data/sub", O_RDONLY|O_DIRECTORY) -> fd 3; getdents64; close
-            lsys(257, [at_fdcwd, p_sub, linux_abi::x86_64::open::O_DIRECTORY, 0, 0, 0], None, false),
+            lsys(
+                257,
+                [
+                    at_fdcwd,
+                    p_sub,
+                    linux_abi::x86_64::open::O_DIRECTORY,
+                    0,
+                    0,
+                    0,
+                ],
+                None,
+                false,
+            ),
             lsys(217, [3, va_dents, 512, 0, 0, 0], None, false),
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
             // faccessat("/data/sub/fin.bin", R_OK|W_OK=6) -> 0
@@ -17727,8 +18581,32 @@ mod tests {
             lsys(16, [1, 0x5401, 0, 0, 0, 0], None, false),
             lsys(228, [1, va_ts1, 0, 0, 0, 0], None, false),
             lsys(228, [1, va_ts2, 0, 0, 0, 0], None, false),
-            lsys(158, [linux_abi::x86_64::arch_prctl::ARCH_SET_FS, p_fs_val, 0, 0, 0, 0], None, false),
-            lsys(158, [linux_abi::x86_64::arch_prctl::ARCH_GET_FS, va_fs, 0, 0, 0, 0], None, false),
+            lsys(
+                158,
+                [
+                    linux_abi::x86_64::arch_prctl::ARCH_SET_FS,
+                    p_fs_val,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                None,
+                false,
+            ),
+            lsys(
+                158,
+                [
+                    linux_abi::x86_64::arch_prctl::ARCH_GET_FS,
+                    va_fs,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                None,
+                false,
+            ),
             // unlinkat("/data/sub/fin.bin", 0) -> 0 (Witness record #4)
             lsys(263, [at_fdcwd, p_fin, 0, 0, 0, 0], None, false),
             // openat("/proc/self/witness", O_RDONLY) -> fd 3; read; close
@@ -17766,7 +18644,10 @@ mod tests {
         let ns1 = i64::from_le_bytes(p_slice(va_ts1 + 8, 8).try_into().unwrap());
         let ns2 = i64::from_le_bytes(p_slice(va_ts2 + 8, 8).try_into().unwrap());
         assert!(ns2 > ns1, "monotonic clock must advance");
-        assert_eq!(u64::from_le_bytes(p_slice(va_fs, 8).try_into().unwrap()), p_fs_val);
+        assert_eq!(
+            u64::from_le_bytes(p_slice(va_fs, 8).try_into().unwrap()),
+            p_fs_val
+        );
         // Verify persisted SHA-256 Witness log has all 4 durable records!
         let wit_text = core::str::from_utf8(p_slice(va_wit, 512)).unwrap();
         assert!(wit_text.contains("seq=1 kind=ext4_mkdir dec=ALLOW"));
@@ -17793,7 +18674,10 @@ mod tests {
         let st_off = (va_stat - WINDOW.base) as usize;
         let st_mode_arm =
             u32::from_le_bytes(arm_stat_ram[st_off + 16..st_off + 20].try_into().unwrap());
-        assert_eq!(st_mode_arm, 0x41ED, "aarch64 struct stat st_mode at offset 16");
+        assert_eq!(
+            st_mode_arm, 0x41ED,
+            "aarch64 struct stat st_mode at offset 16"
+        );
 
         // 3. Witness Tamper Fail-Closed Negative Control (`FOS-INV-08` / C8):
         //    Flip 1 bit in persisted FOSWIT01 sector 4 on SimDisk -> witness_read,
@@ -17828,7 +18712,11 @@ mod tests {
                 Seen::Retire,
             ]
         );
-        assert_eq!(p_io.ext4_stat("tamper"), Err("enoent"), "tampered Witness must block ext4 mkdir");
+        assert_eq!(
+            p_io.ext4_stat("tamper"),
+            Err("enoent"),
+            "tampered Witness must block ext4 mkdir"
+        );
 
         // Track G (`FOS-INV-05`, `FOS-INV-10`, `FOS-INV-11`):
         // Bidirectional console RX (`CON:READ` + Linux `read(0)`), working directory
@@ -17922,7 +18810,14 @@ mod tests {
                 // relative openat("note.txt", O_CREAT|O_WRONLY) -> fd 3; write; fsync; close
                 lsys(
                     257,
-                    [at_fdcwd, gp_note, LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC, 0o644, 0, 0],
+                    [
+                        at_fdcwd,
+                        gp_note,
+                        LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC,
+                        0o644,
+                        0,
+                        0,
+                    ],
                     None,
                     false,
                 ),
@@ -17957,7 +18852,10 @@ mod tests {
         assert!(gl_seen.contains(&Seen::Linux((-LINUX_ENOTDIR) as u64)));
         assert!(gl_seen.contains(&Seen::Linux((-LINUX_EACCES) as u64)));
         assert_eq!(
-            gl_seen.iter().filter(|&&s| s == Seen::Linux(mmap_va)).count(),
+            gl_seen
+                .iter()
+                .filter(|&&s| s == Seen::Linux(mmap_va))
+                .count(),
             2,
             "munmap must allow exact page reuse on re-mmap"
         );
@@ -17985,8 +18883,18 @@ mod tests {
             &[
                 lsys(49, [gp_data, 0, 0, 0, 0, 0], None, false),
                 lsys(17, [gb_cwd1, 32, 0, 0, 0, 0], None, false),
-                lsys(222, [0, 4096, anon_rwx, anon_flags, u64::MAX, 0], None, false),
-                lsys(222, [0, 4096, anon_rw, anon_flags, u64::MAX, 0], None, false),
+                lsys(
+                    222,
+                    [0, 4096, anon_rwx, anon_flags, u64::MAX, 0],
+                    None,
+                    false,
+                ),
+                lsys(
+                    222,
+                    [0, 4096, anon_rw, anon_flags, u64::MAX, 0],
+                    None,
+                    false,
+                ),
                 lsys(215, [mmap_va, 4096, 0, 0, 0, 0], None, false),
                 lsys(94, [0; 6], Some(0), false),
             ],
@@ -18058,7 +18966,12 @@ mod tests {
                 lsys(44, [3, hp_udp_msg, 9, 0, hsa_udp_ok, 16], None, false),
                 lsys(45, [3, h_udp_rx, 64, 0, hsa_out, hsa_len], None, false),
                 // 2. Denied unpinned port 10.0.2.2:9999 -> -EACCES (0 packets!)
-                lsys(44, [3, hp_udp_msg, 9, 0, hsa_udp_denied_port, 16], None, false),
+                lsys(
+                    44,
+                    [3, hp_udp_msg, 9, 0, hsa_udp_denied_port, 16],
+                    None,
+                    false,
+                ),
                 // 3. Exhausted budget on port 18080 (FOS_WARDEN_NET_USES=1) -> -EACCES!
                 lsys(44, [3, hp_udp_msg, 9, 0, hsa_udp_ok, 16], None, false),
                 // 4. Separate standing grant on DNS 10.0.2.3:53 still has 1 use -> 9!
@@ -18119,7 +19032,10 @@ mod tests {
             &h_ram[off..off + len]
         };
         assert_eq!(h_slice(h_udp_rx, 13), b"UDP:HELLO-UDP");
-        assert_eq!(h_slice(h_srv_rx, 34), b"GET /proc/self/warden HTTP/1.0\r\n\r\n");
+        assert_eq!(
+            h_slice(h_srv_rx, 34),
+            b"GET /proc/self/warden HTTP/1.0\r\n\r\n"
+        );
         let w_raw = h_slice(h_warden_buf, 320);
         let w_end = w_raw.iter().position(|&b| b == 0).unwrap_or(w_raw.len());
         let w_txt = core::str::from_utf8(&w_raw[..w_end]).unwrap();
@@ -18149,7 +19065,12 @@ mod tests {
                 lsys(200, [3, hsa_bind, 16, 0, 0, 0], None, false),
                 lsys(204, [3, hsa_out, hsa_len, 0, 0, 0], None, false),
                 lsys(201, [3, 2, 0, 0, 0, 0], None, false),
-                lsys(242, [3, hsa_out, hsa_len, LINUX_O_CLOEXEC, 0, 0], None, false),
+                lsys(
+                    242,
+                    [3, hsa_out, hsa_len, LINUX_O_CLOEXEC, 0, 0],
+                    None,
+                    false,
+                ),
                 lsys(63, [4, h_srv_rx, 64, 0, 0, 0], None, false),
                 lsys(64, [4, hp_srv_resp, 32, 0, 0, 0], None, false),
                 lsys(57, [4, 0, 0, 0, 0, 0], None, false),
@@ -18235,16 +19156,16 @@ mod tests {
         };
         let i_bpf_bad = put_i_bpf(&[(0x20, 0, 0, 0)]); // non-terminating -> -EINVAL
         let i_bpf_x86 = put_i_bpf(&[
-            (0x20, 0, 0, 0),                             // LD W ABS [0] (nr)
-            (0x15, 0, 1, 318),                           // JEQ 318 (getrandom)
-            (0x06, 0, 0, SECCOMP_RET_ERRNO | 1),         // RET ERRNO(EPERM)
-            (0x06, 0, 0, SECCOMP_RET_ALLOW),             // RET ALLOW
+            (0x20, 0, 0, 0),                     // LD W ABS [0] (nr)
+            (0x15, 0, 1, 318),                   // JEQ 318 (getrandom)
+            (0x06, 0, 0, SECCOMP_RET_ERRNO | 1), // RET ERRNO(EPERM)
+            (0x06, 0, 0, SECCOMP_RET_ALLOW),     // RET ALLOW
         ]);
         let i_bpf_arm = put_i_bpf(&[
-            (0x20, 0, 0, 0),                             // LD W ABS [0] (nr)
-            (0x15, 0, 1, 278),                           // JEQ 278 (aarch64 getrandom)
-            (0x06, 0, 0, SECCOMP_RET_ERRNO | 1),         // RET ERRNO(EPERM)
-            (0x06, 0, 0, SECCOMP_RET_ALLOW),             // RET ALLOW
+            (0x20, 0, 0, 0),                     // LD W ABS [0] (nr)
+            (0x15, 0, 1, 278),                   // JEQ 278 (aarch64 getrandom)
+            (0x06, 0, 0, SECCOMP_RET_ERRNO | 1), // RET ERRNO(EPERM)
+            (0x06, 0, 0, SECCOMP_RET_ALLOW),     // RET ALLOW
         ]);
 
         // Landlock structs: ruleset attr (fs=1, net_bind=1), path_beneath attrs for fd 4 (/data/sandbox) & fd 5 (/proc/self), net_port=8080.
@@ -18320,21 +19241,89 @@ mod tests {
                 lsys(39, [0; 6], None, false),
                 // 6. Landlock: ABI version(3), create ruleset (fd 3), open /data/sandbox (fd 4) & /proc/self (fd 5),
                 //    add rules + port 8080, restrict_self!
-                lsys(444, [0, 0, LINUX_LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0], None, false),
+                lsys(
+                    444,
+                    [0, 0, LINUX_LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0],
+                    None,
+                    false,
+                ),
                 lsys(444, [i_ll_attr, 16, 0, 0, 0, 0], None, false), // fd 3
-                lsys(257, [at_fdcwd, ip_sandbox, linux_abi::x86_64::open::O_DIRECTORY, 0, 0, 0], None, false), // fd 4
-                lsys(257, [at_fdcwd, ip_proc_self, linux_abi::x86_64::open::O_DIRECTORY, 0, 0, 0], None, false), // fd 5
-                lsys(445, [3, LINUX_LANDLOCK_RULE_PATH_BENEATH, i_ll_path_sb, 0, 0, 0], None, false),
-                lsys(445, [3, LINUX_LANDLOCK_RULE_PATH_BENEATH, i_ll_path_proc, 0, 0, 0], None, false),
-                lsys(445, [3, LINUX_LANDLOCK_RULE_NET_PORT, i_ll_port_8080, 0, 0, 0], None, false),
+                lsys(
+                    257,
+                    [
+                        at_fdcwd,
+                        ip_sandbox,
+                        linux_abi::x86_64::open::O_DIRECTORY,
+                        0,
+                        0,
+                        0,
+                    ],
+                    None,
+                    false,
+                ), // fd 4
+                lsys(
+                    257,
+                    [
+                        at_fdcwd,
+                        ip_proc_self,
+                        linux_abi::x86_64::open::O_DIRECTORY,
+                        0,
+                        0,
+                        0,
+                    ],
+                    None,
+                    false,
+                ), // fd 5
+                lsys(
+                    445,
+                    [3, LINUX_LANDLOCK_RULE_PATH_BENEATH, i_ll_path_sb, 0, 0, 0],
+                    None,
+                    false,
+                ),
+                lsys(
+                    445,
+                    [3, LINUX_LANDLOCK_RULE_PATH_BENEATH, i_ll_path_proc, 0, 0, 0],
+                    None,
+                    false,
+                ),
+                lsys(
+                    445,
+                    [3, LINUX_LANDLOCK_RULE_NET_PORT, i_ll_port_8080, 0, 0, 0],
+                    None,
+                    false,
+                ),
                 lsys(446, [3, 0, 0, 0, 0, 0], None, false),
                 lsys(3, [5, 0, 0, 0, 0, 0], None, false),
                 lsys(3, [4, 0, 0, 0, 0, 0], None, false),
                 lsys(3, [3, 0, 0, 0, 0, 0], None, false),
                 // Inside /data/sandbox -> allowed (fd 3); /data/outside.txt -> -EACCES!
-                lsys(257, [at_fdcwd, ip_sb_ok, LINUX_O_CREAT | LINUX_O_RDWR, 0o644, 0, 0], None, false),
+                lsys(
+                    257,
+                    [
+                        at_fdcwd,
+                        ip_sb_ok,
+                        LINUX_O_CREAT | LINUX_O_RDWR,
+                        0o644,
+                        0,
+                        0,
+                    ],
+                    None,
+                    false,
+                ),
                 lsys(3, [3, 0, 0, 0, 0, 0], None, false),
-                lsys(257, [at_fdcwd, ip_outside, LINUX_O_CREAT | LINUX_O_RDWR, 0o644, 0, 0], None, false),
+                lsys(
+                    257,
+                    [
+                        at_fdcwd,
+                        ip_outside,
+                        LINUX_O_CREAT | LINUX_O_RDWR,
+                        0o644,
+                        0,
+                        0,
+                    ],
+                    None,
+                    false,
+                ),
                 // Bind port 9090 -> -EACCES; bind port 8080 -> 0!
                 lsys(41, [2, LINUX_SOCK_STREAM, 6, 0, 0, 0], None, false), // fd 3
                 lsys(49, [3, isa_bind_9090, 16, 0, 0, 0], None, false),
@@ -18372,7 +19361,10 @@ mod tests {
             &i_ram[off..off + len]
         };
         let lbl_raw = i_slice(i_labels_buf, 320);
-        let lbl_end = lbl_raw.iter().position(|&b| b == 0).unwrap_or(lbl_raw.len());
+        let lbl_end = lbl_raw
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(lbl_raw.len());
         let lbl_txt = core::str::from_utf8(&lbl_raw[..lbl_end]).unwrap();
         assert!(lbl_txt.contains("conf=2\n"), "{lbl_txt}");
         assert!(lbl_txt.contains("integrity=untrusted\n"), "{lbl_txt}");
@@ -18385,7 +19377,10 @@ mod tests {
         assert!(lbl_txt.contains("seccomp_denies=1\n"), "{lbl_txt}");
         assert!(lbl_txt.contains("landlock_layers=1\n"), "{lbl_txt}");
         assert!(lbl_txt.contains("landlock_denies=2\n"), "{lbl_txt}");
-        assert!(lbl_txt.contains("native_gateway_dispatches=0\n"), "{lbl_txt}");
+        assert!(
+            lbl_txt.contains("native_gateway_dispatches=0\n"),
+            "{lbl_txt}"
+        );
 
         // Verify aarch64 Track I syscalls (prctl=167, seccomp=277, getrandom=278, landlock=444/445/446)!
         let mut i_arm_elf = i_elf.clone();
@@ -18399,7 +19394,12 @@ mod tests {
                 lsys(277, [1, 0, i_bpf_arm, 0, 0, 0], None, false),
                 lsys(278, [i_scratch, 8, 0, 0, 0, 0], None, false), // blocked -> -EPERM
                 lsys(172, [0; 6], None, false),                     // getpid -> 4
-                lsys(444, [0, 0, LINUX_LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0], None, false),
+                lsys(
+                    444,
+                    [0, 0, LINUX_LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0],
+                    None,
+                    false,
+                ),
                 lsys(94, [0; 6], Some(0), false),
             ],
             false,
@@ -18522,7 +19522,12 @@ mod tests {
             TargetIsa::X86_64,
             &[
                 // Open /dev/mcp -> fd 3
-                lsys(257, [at_fdcwd, jp_dev_mcp, LINUX_O_RDWR, 0, 0, 0], None, false),
+                lsys(
+                    257,
+                    [at_fdcwd, jp_dev_mcp, LINUX_O_RDWR, 0, 0, 0],
+                    None,
+                    false,
+                ),
                 // discover
                 lsys(1, [3, jc_discover, 8, 0, 0, 0], None, false),
                 lsys(0, [3, j_r_disc, 60, 0, 0, 0], None, false),
@@ -18594,7 +19599,12 @@ mod tests {
                 lsys(0, [5, j_efd_rx, 8, 0, 0, 0], None, false),
                 // Arm timerfd (5ms) + add timerfd (fd 4) to epoll (fd 3) + epoll_wait(timeout=10)
                 lsys(286, [4, 0, j_tspec, 0, 0, 0], None, false),
-                lsys(233, [3, LINUX_EPOLL_CTL_ADD, 4, j_ep_ev_x86, 0, 0], None, false),
+                lsys(
+                    233,
+                    [3, LINUX_EPOLL_CTL_ADD, 4, j_ep_ev_x86, 0, 0],
+                    None,
+                    false,
+                ),
                 lsys(232, [3, j_ep_out, 4, 10, 0, 0], None, false),
                 // Read expired timerfd (fd 4) -> 8B (val=1); poll(fd4, fd5) -> fd 5 ready!
                 lsys(0, [4, j_tfd_rx, 8, 0, 0, 0], None, false),
@@ -18616,25 +19626,56 @@ mod tests {
         assert_eq!(j_str(j_r_srch1, 60), "OK search=101,201\n");
         let s101 = j_str(j_r_c101, 90);
         let s301 = j_str(j_r_c301, 90);
-        assert!(s101.starts_with("OK tool=101 method=101 principal=100 digest="), "{s101}");
-        assert!(s301.starts_with("OK tool=301 method=101 principal=100 digest="), "{s301}");
+        assert!(
+            s101.starts_with("OK tool=101 method=101 principal=100 digest="),
+            "{s101}"
+        );
+        assert!(
+            s301.starts_with("OK tool=301 method=101 principal=100 digest="),
+            "{s301}"
+        );
         // CompatAlias 301 must produce the EXACT same NativeEnvelope digest as tool 101!
-        assert_eq!(&s101[s101.find("digest=").unwrap()..], &s301[s301.find("digest=").unwrap()..]);
-        assert_eq!(j_str(j_r_c401, 90), "ERR tool_denied method=401 code=PermissionDenied hint=403\n");
+        assert_eq!(
+            &s101[s101.find("digest=").unwrap()..],
+            &s301[s301.find("digest=").unwrap()..]
+        );
+        assert_eq!(
+            j_str(j_r_c401, 90),
+            "ERR tool_denied method=401 code=PermissionDenied hint=403\n"
+        );
         assert_eq!(j_str(j_r_bad, 60), "ERR protocol=ParseError\n");
         assert_eq!(j_str(j_r_c999, 60), "ERR protocol=MethodNotFound\n");
         assert_eq!(j_str(j_r_rev, 60), "OK caps=9\n");
         assert_eq!(j_str(j_r_srch2, 60), "OK search=101\n");
-        assert_eq!(j_str(j_r_c201, 90), "ERR tool_denied method=201 code=PermissionDenied hint=403\n");
-        assert!(j_str(j_r_ex0, 90).contains("withheld=1 exposed=0 last_denial=403"), "{}", j_str(j_r_ex0, 90));
-        assert!(j_str(j_r_ex2, 90).contains("withheld=0 exposed=30 last_denial=403"), "{}", j_str(j_r_ex2, 90));
+        assert_eq!(
+            j_str(j_r_c201, 90),
+            "ERR tool_denied method=201 code=PermissionDenied hint=403\n"
+        );
+        assert!(
+            j_str(j_r_ex0, 90).contains("withheld=1 exposed=0 last_denial=403"),
+            "{}",
+            j_str(j_r_ex0, 90)
+        );
+        assert!(
+            j_str(j_r_ex2, 90).contains("withheld=0 exposed=30 last_denial=403"),
+            "{}",
+            j_str(j_r_ex2, 90)
+        );
         assert_eq!(j_str(j_r_hobad, 60), "ERR budget_overcommitted\n");
         assert_eq!(
             j_str(j_r_hook, 120),
             "OK handoff old=1 new=2 principal=101 zone=1001 budget=6 old_handle_denied=1\n"
         );
-        assert!(j_str(j_r_aq1, 120).contains("replay=1\n"), "{}", j_str(j_r_aq1, 120));
-        assert!(j_str(j_r_aq2, 120).contains("visible=2 scanned=2"), "{}", j_str(j_r_aq2, 120));
+        assert!(
+            j_str(j_r_aq1, 120).contains("replay=1\n"),
+            "{}",
+            j_str(j_r_aq1, 120)
+        );
+        assert!(
+            j_str(j_r_aq2, 120).contains("visible=2 scanned=2"),
+            "{}",
+            j_str(j_r_aq2, 120)
+        );
         assert_eq!(j_str(j_r_amut, 60), "ERR atlas_non_select_refused\n");
         assert!(j_str(j_r_atlas_proc, 300).contains("replay_match=1\n"));
         assert!(j_str(j_r_atlas_proc, 300).contains("mutation_refused=1\n"));
@@ -18646,19 +19687,35 @@ mod tests {
         assert_eq!(j_str(j_unix_rx, 9), "unix-ping");
         let j_off = |va: u64| (va - WINDOW.base) as usize;
         assert_eq!(
-            u64::from_le_bytes(j_ram[j_off(j_efd_rx)..j_off(j_efd_rx) + 8].try_into().unwrap()),
+            u64::from_le_bytes(
+                j_ram[j_off(j_efd_rx)..j_off(j_efd_rx) + 8]
+                    .try_into()
+                    .unwrap()
+            ),
             1
         );
         assert_eq!(
-            u64::from_le_bytes(j_ram[j_off(j_tfd_rx)..j_off(j_tfd_rx) + 8].try_into().unwrap()),
+            u64::from_le_bytes(
+                j_ram[j_off(j_tfd_rx)..j_off(j_tfd_rx) + 8]
+                    .try_into()
+                    .unwrap()
+            ),
             1
         );
         assert_eq!(
-            u32::from_le_bytes(j_ram[j_off(j_ep_out)..j_off(j_ep_out) + 4].try_into().unwrap()),
+            u32::from_le_bytes(
+                j_ram[j_off(j_ep_out)..j_off(j_ep_out) + 4]
+                    .try_into()
+                    .unwrap()
+            ),
             LINUX_POLLIN
         );
         assert_eq!(
-            u64::from_le_bytes(j_ram[j_off(j_ep_out) + 4..j_off(j_ep_out) + 12].try_into().unwrap()),
+            u64::from_le_bytes(
+                j_ram[j_off(j_ep_out) + 4..j_off(j_ep_out) + 12]
+                    .try_into()
+                    .unwrap()
+            ),
             0xCAFE_0001
         );
         assert!(j_seen.contains(&Seen::Linux((-LINUX_EINVAL) as u64)));
@@ -18676,14 +19733,43 @@ mod tests {
                 lsys(85, [LINUX_CLOCK_MONOTONIC, 0, 0, 0, 0, 0], None, false), // timerfd -> fd 4
                 lsys(19, [2, 0, 0, 0, 0, 0], None, false), // eventfd2(2, 0) -> fd 5
                 lsys(86, [4, 0, j_tspec, 0, 0, 0], None, false), // timerfd_settime
-                lsys(21, [3, LINUX_EPOLL_CTL_ADD, 4, j_ep_ev_arm, 0, 0], None, false),
+                lsys(
+                    21,
+                    [3, LINUX_EPOLL_CTL_ADD, 4, j_ep_ev_arm, 0, 0],
+                    None,
+                    false,
+                ),
                 lsys(22, [3, j_ep_out, 4, 10, 0, 0], None, false), // epoll_pwait -> 1
                 lsys(73, [j_pollfds, 2, 0, 0, 0, 0], None, false), // ppoll -> 2 ready (fd4+fd5)
                 lsys(199, [1, LINUX_SOCK_STREAM, 0, j_sv_buf, 0, 0], None, false), // socketpair -> 0 (fds 6, 7)
                 // Clean-room ISA divergence checks (fos-58ky4):
                 // aarch64 O_DIRECTORY is 0x4000 (-> -ENOTDIR on /dev/mcp), while x86_64's 0x10000 is not!
-                lsys(56, [at_fdcwd, jp_dev_mcp, linux_abi::aarch64::open::O_DIRECTORY, 0, 0, 0], None, false),
-                lsys(56, [at_fdcwd, jp_dev_mcp, linux_abi::x86_64::open::O_DIRECTORY, 0, 0, 0], None, false),
+                lsys(
+                    56,
+                    [
+                        at_fdcwd,
+                        jp_dev_mcp,
+                        linux_abi::aarch64::open::O_DIRECTORY,
+                        0,
+                        0,
+                        0,
+                    ],
+                    None,
+                    false,
+                ),
+                lsys(
+                    56,
+                    [
+                        at_fdcwd,
+                        jp_dev_mcp,
+                        linux_abi::x86_64::open::O_DIRECTORY,
+                        0,
+                        0,
+                        0,
+                    ],
+                    None,
+                    false,
+                ),
                 lsys(57, [8, 0, 0, 0, 0, 0], None, false),
                 // x86_64-only arch_prctl (158) has no aarch64 row -> -ENOSYS!
                 lsys(158, [0; 6], None, false),
@@ -18714,7 +19800,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            u32::from_le_bytes(j_arm_ram[j_off(j_ep_out)..j_off(j_ep_out) + 4].try_into().unwrap()),
+            u32::from_le_bytes(
+                j_arm_ram[j_off(j_ep_out)..j_off(j_ep_out) + 4]
+                    .try_into()
+                    .unwrap()
+            ),
             LINUX_POLLIN
         );
         assert_eq!(
@@ -18725,6 +19815,204 @@ mod tests {
             ),
             0xCAFE_0002
         );
+
+        // `fos-edx4x` (`NUC.12` / `FOS-INV-33`): native audit-degraded wiring to dispatcher & Warden.
+        // 1. End-to-end Enforce mode succeeds and emits exact drops + refusal + gap-clear + recovery markers.
+        let mut enforce_marker = std::string::String::new();
+        let mut enforce_visits = [0u64; 2];
+        let mut enforce_fixed = fixed_stop;
+        let enforce_res = run_programs_with_audit_probe::<NoLoadedIo>(
+            HEAP_PAGES,
+            &mut |id| {
+                enforce_visits[id] += 1;
+                Ok(enforce_visits[id])
+            },
+            &mut enforce_marker,
+            None,
+            Some(UserProgram {
+                enter: &mut enforce_fixed,
+                handoff: None,
+            }),
+            None,
+            Some(AuditDegradedProbe::Enforce),
+        );
+        assert_eq!(enforce_res, Ok(()));
+        assert!(
+            enforce_marker.ends_with(
+                " retired=1 audit_degraded=1 td_drops=1 sup_drops=1 disp_refused=1 r2_refused=1 r3_refused=1 gap_kept=1 gap_cleared=1 recovered=1"
+            ),
+            "{enforce_marker}"
+        );
+
+        // 2. Seeded Ignore negative control fails closed with `reason=audit_degraded_ignored` and empty marker.
+        let mut ignore_marker = std::string::String::new();
+        let mut ignore_visits = [0u64; 2];
+        let mut ignore_fixed = fixed_stop;
+        let ignore_res = run_programs_with_audit_probe::<NoLoadedIo>(
+            HEAP_PAGES,
+            &mut |id| {
+                ignore_visits[id] += 1;
+                Ok(ignore_visits[id])
+            },
+            &mut ignore_marker,
+            None,
+            Some(UserProgram {
+                enter: &mut ignore_fixed,
+                handoff: None,
+            }),
+            None,
+            Some(AuditDegradedProbe::Ignore),
+        );
+        assert_eq!(ignore_res, Err("reason=audit_degraded_ignored"));
+        assert!(ignore_marker.is_empty(), "{ignore_marker}");
+
+        // 3. Direct `dispatch_user` + live `EvidenceRuntime`: non-exempt call refused with AuditDegraded
+        //    without running operation closure, while exempt `HANDLE_CLOSE_ID` proceeds.
+        let mut eb = AllocBudget::unlimited();
+        let mut ev_box = init_kernel_evidence(&mut eb).unwrap();
+        let ev = &mut ev_box[0];
+        for i in 0..5u64 {
+            let _ = ev
+                .emit_teardown_audit(1, ROOT_REGION, AuditKind::ForcedFinalization, i, &mut eb)
+                .unwrap();
+        }
+        assert!(ev.audit_degraded());
+        let mut disp = GatewayDispatcher::new();
+        let mut sp = ProcessSpace::new(
+            0x2000,
+            Personality::Native,
+            Some(GatewayMapping {
+                base_va: 0x1000,
+                mapping_id: 0x1000,
+                sealed: true,
+                pinned: true,
+            }),
+        )
+        .unwrap();
+        let dup_stop = UserStop {
+            root: 0x2000,
+            gateway: 0x1000,
+            instruction: 0x1000 + 16 * u64::from(HANDLE_DUPLICATE_ID),
+            handle: 0x1_0000_0000,
+            mask: Rights::READ.bits(),
+        };
+        let mut ran_non_exempt = false;
+        let dup_out = dispatch_user(
+            &mut disp,
+            &mut sp,
+            ev,
+            UserStep::AfterYield {
+                handle: 0x1_0000_0000,
+            },
+            dup_stop,
+            |_| {
+                ran_non_exempt = true;
+                AbiOutcome::Ok(0)
+            },
+        );
+        assert_eq!(dup_out, Ok(AbiOutcome::Err(AbiErr::AuditDegraded)));
+        assert!(!ran_non_exempt);
+        let close_stop = UserStop {
+            root: 0x2000,
+            gateway: 0x1000,
+            instruction: 0x1000 + 16 * u64::from(HANDLE_CLOSE_ID),
+            handle: 0x1_0000_0000,
+            mask: 0,
+        };
+        let mut ran_exempt = false;
+        let close_out = dispatch_user(
+            &mut disp,
+            &mut sp,
+            ev,
+            UserStep::AfterDuplicateClose {
+                handle: 0x1_0000_0000,
+            },
+            close_stop,
+            |_| {
+                ran_exempt = true;
+                AbiOutcome::Ok(0)
+            },
+        );
+        assert_eq!(close_out, Ok(AbiOutcome::Ok(0)));
+        assert!(ran_exempt);
+
+        // 4. Direct `KernelWarden` + live `EvidenceRuntime`: R2/R3 refused while degraded,
+        //    seeded ignore caught (mints permit), drain(false) keeps refused, drain(true) restores!
+        let mut w = KernelWarden::init(None, 77, &mut eb).unwrap();
+        assert_eq!(
+            w.authorize_fs_promote(2, "f.txt", b"a", ev.audit_degraded(), &mut eb),
+            Err(WardenError::AuditDegraded)
+        );
+        assert_eq!(
+            w.authorize_net_egress(LAB_GATEWAY, 18080, b"b", ev.audit_degraded(), &mut eb),
+            Err(WardenError::AuditDegraded)
+        );
+        assert_eq!(w.engine.permits().len(), 0);
+        assert_eq!(w.audit_degraded_denies, 2);
+        let st = w.format_status(ev.audit_degraded(), &mut eb).unwrap();
+        assert!(bytes_contain(&st, b"audit_degraded=1\n"));
+        assert!(bytes_contain(&st, b"audit_degraded_denies=2\n"));
+        // Seeded negative control on Warden alone: ignoring audit_degraded would mint a permit!
+        let mut w_ignored = KernelWarden::init(None, 78, &mut eb).unwrap();
+        assert!(
+            w_ignored
+                .authorize_fs_promote(2, "f.txt", b"a", false, &mut eb)
+                .is_ok()
+        );
+        assert_eq!(w_ignored.engine.permits().len(), 1);
+        // Drain without gap -> still degraded & refused; drain with gap -> cleared & recovered!
+        assert!(!ev.witnessd_drain_and_record_gap(false).degraded_cleared);
+        assert!(ev.audit_degraded());
+        assert_eq!(
+            w.authorize_net_egress(LAB_GATEWAY, 18080, b"c", ev.audit_degraded(), &mut eb),
+            Err(WardenError::AuditDegraded)
+        );
+        let rep = ev.witnessd_drain_and_record_gap(true);
+        assert!(rep.degraded_cleared);
+        assert_eq!(
+            rep.audit_drops_recorded[AuditKind::ForcedFinalization as usize],
+            1
+        );
+        assert!(!ev.audit_degraded());
+        assert!(
+            w.authorize_fs_promote(2, "f.txt", b"d", ev.audit_degraded(), &mut eb)
+                .is_ok()
+        );
+        assert!(
+            w.authorize_net_egress(LAB_GATEWAY, 18080, b"e", ev.audit_degraded(), &mut eb)
+                .is_ok()
+        );
+        assert_eq!(w.engine.permits().len(), 2);
+
+        // 5. Allocation failure sweep on Enforce probe: every fail_at fails closed with empty marker!
+        let mut enforce_ok = false;
+        for nth in 1..=512 {
+            let mut m = std::string::String::new();
+            let mut v = [0u64; 2];
+            let mut fx = fixed_stop;
+            let r = run_programs_with_audit_probe::<NoLoadedIo>(
+                HEAP_PAGES,
+                &mut |id| {
+                    v[id] += 1;
+                    Ok(v[id])
+                },
+                &mut m,
+                Some(nth),
+                Some(UserProgram {
+                    enter: &mut fx,
+                    handoff: None,
+                }),
+                None,
+                Some(AuditDegradedProbe::Enforce),
+            );
+            if r.is_ok() {
+                assert!(m.contains("audit_degraded=1"));
+                enforce_ok = true;
+                break;
+            }
+            assert!(m.is_empty(), "audit probe allocation {nth}: {m}");
+        }
+        assert!(enforce_ok, "audit probe never reached a fully funded run");
     }
 
     #[test]

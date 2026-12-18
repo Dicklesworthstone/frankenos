@@ -2036,6 +2036,46 @@ fn verify_nuc12_and_sec02_unit_suite() {
     assert!(acct.try_reserve_ordinary_sync(2, &mut alloc).is_ok());
     acct.verify_invariants().unwrap();
 
+    // fos-5danj boundaries: a finalization refused for an actor past the preemption bound writes
+    // no record and leaves the region draining; with the reserve full the region still closes and
+    // only the drop is counted.
+    {
+        use fos_nucleus_object::RegionPhase;
+        use fos_nucleus_region::CancelKind;
+        use fos_nucleus_region::finalizer::{
+            FinalizerError, FinalizerRuntime, PREEMPTION_POINT_BOUND,
+        };
+        let mut ev = EvidenceRuntime::try_new(1, 1, 1, 1, &mut alloc).unwrap();
+        let mut fin = FinalizerRuntime::new();
+        let over = fin.create_region(10, 0, &mut alloc).unwrap();
+        let idle = fin.create_region(10, 0, &mut alloc).unwrap();
+        fin.add_member(1, over, false, PREEMPTION_POINT_BOUND + 1, &mut alloc)
+            .unwrap();
+        fin.cancel_region(over, CancelKind::User).unwrap();
+        fin.cancel_region(idle, CancelKind::User).unwrap();
+        assert_eq!(
+            ev.finalize_region(&mut fin, 1, over, &mut alloc),
+            Err(FinalizerError::PreemptionBoundExceeded {
+                steps_without_yield: PREEMPTION_POINT_BOUND + 1,
+                bound: PREEMPTION_POINT_BOUND,
+            })
+        );
+        assert_eq!(fin.region(over).unwrap().phase, RegionPhase::Draining);
+        assert_eq!(ev.teardown_len(), 0);
+        assert_eq!(
+            ev.emit_teardown_audit(1, 1, AuditKind::Revocation, 0, &mut alloc),
+            Ok(true)
+        );
+        let closed = ev.finalize_region(&mut fin, 1, idle, &mut alloc).unwrap();
+        assert_eq!(closed.records_dropped, 1);
+        assert_eq!(fin.region(idle).unwrap().phase, RegionPhase::Closed);
+        assert_eq!(
+            ev.audit_drops_by_kind()[AuditKind::ForcedFinalization as usize],
+            1
+        );
+        assert!(ev.audit_degraded());
+    }
+
     // fos-gkmu6 boundaries: a ring filled exactly to capacity loses nothing; one hit more
     // overwrites the oldest and is counted; the per-CPU sequence carries on across a drain; a
     // child's enable does not reach its parent; more CPUs than the evidence limit are refused.

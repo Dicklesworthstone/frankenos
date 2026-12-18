@@ -23,6 +23,7 @@
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
+use crate::finalizer::{FinalizerError, FinalizerRuntime, ForcedCloseReport};
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 use fos_nucleus_object::{ObjectKind, RegionId, Rights};
@@ -257,6 +258,14 @@ struct TraceCpuRing {
     oldest: usize,
     next_cpu_seq: u64,
     overwritten: u64,
+}
+
+/// A region closed by `EvidenceRuntime::finalize_region`, and how many of its teardown
+/// records the full reserve dropped (each counted by kind).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditedClose {
+    pub report: ForcedCloseReport,
+    pub records_dropped: u32,
 }
 
 /// `NUC.12 G1` Evidence Rings, Audit Budget & Scoped Introspection Engine (`FOS-INV-33`).
@@ -728,13 +737,14 @@ impl EvidenceRuntime {
         if !kind.is_teardown() {
             return Err(EvidenceError::NotTeardownRecord);
         }
-        if self.teardown_ring.len() < self.teardown_cap {
-            let seq = self.next_seq;
-            self.teardown_ring
+        // A refused push falls through to the counted drop: teardown never fails on evidence.
+        if self.teardown_ring.len() < self.teardown_cap
+            && self
+                .teardown_ring
                 .try_push(
                     AuditRecord {
                         schema_version: EVIDENCE_SCHEMA_VERSION,
-                        seq,
+                        seq: self.next_seq,
                         cpu: 0,
                         zone_id,
                         region,
@@ -743,7 +753,8 @@ impl EvidenceRuntime {
                     },
                     budget,
                 )
-                .map_err(|_| EvidenceError::OutOfMemory)?;
+                .is_ok()
+        {
             self.next_seq += 1;
             return Ok(true);
         }
@@ -1079,6 +1090,34 @@ impl EvidenceRuntime {
     }
 
     /// Independent `FOS-INV-33` invariant check over ring capacities, reservations, and degraded flag!
+    /// Force-finalize a cancelled region, then record it (`FOS-INV-33`). The region is closed
+    /// before any record is written and evidence cannot undo or fail the close: a full reserve
+    /// only counts drops. A refused finalization writes nothing. A close that faulted its server
+    /// also records `ComponentFault`.
+    pub fn finalize_region(
+        &mut self,
+        finalizer: &mut FinalizerRuntime,
+        zone_id: u64,
+        region: RegionId,
+        budget: &mut AllocBudget,
+    ) -> Result<AuditedClose, FinalizerError> {
+        let report = finalizer.drive_forced_finalization(region, budget)?;
+        let detail = u64::from(report.steps_taken);
+        let mut records_dropped = 0;
+        for (kind, due) in [
+            (AuditKind::ForcedFinalization, true),
+            (AuditKind::ComponentFault, report.server_faulted),
+        ] {
+            if due && self.emit_teardown_audit(zone_id, region, kind, detail, budget) != Ok(true) {
+                records_dropped += 1;
+            }
+        }
+        Ok(AuditedClose {
+            report,
+            records_dropped,
+        })
+    }
+
     /// Reserve one ring of `cap_per_cpu` tracepoint records for each of `cpus` CPUs. Once only.
     pub fn configure_tracing(
         &mut self,

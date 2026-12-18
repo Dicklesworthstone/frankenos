@@ -329,7 +329,10 @@ def run_e2e() -> int:
                          "scripts/probe_linux_abi.py", "registries/linux_abi_layouts.json",
                          "scripts/probe_linux_layouts.py", "scripts/probe_linux_stat_raw.c",
                          "registries/linux_abi_constants.json",
-                         "scripts/probe_linux_constants.py", "rust-toolchain.toml")
+                         "scripts/probe_linux_constants.py",
+                         "registries/linux_abi_census.json",
+                         "scripts/probe_linux_census.py",
+                         "rust-toolchain.toml")
     run_id = str(uuid.uuid4())
     canary = uuid.uuid4().hex
     scratch_base = os.getenv("BIG_SCRATCH") or None

@@ -776,11 +776,18 @@ x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 32
 aarch64_source = "probe:constants-v1-aarch64"
 
-# Number facts only. scripts/probe_linux_abi.py produced the paired observations
-# in linux_abi_observations.json. No tier or handler until Graft supports a call.
+# Syscall numbers observed on Linux 6.12.121 (x86_64 and aarch64) via clean-room probes.
+# Rows 1-22: probe:graft-v1 (linux_abi_observations.json); rows 23-85: probe:constants-v1
+# (linux_abi_constants.json); rows 86-379: probe:census-v1 (linux_abi_census.json).
+# Tier 4 calls follow Appendix B.3 permanent refusal policy; all other calls stay absent
+# at G0 until real handlers qualify. No Graft implementation credit.
+
 [[syscalls]]
 name = "getpid"
 status = "absent"
+group = "identity_exit"
+target_tier = 0
+args = []
 x86_64_nr = 39
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 172
@@ -789,6 +796,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "getppid"
 status = "absent"
+group = "identity_exit"
+target_tier = 0
+args = []
 x86_64_nr = 110
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 173
@@ -797,6 +807,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "getuid"
 status = "absent"
+group = "credentials"
+target_tier = 0
+args = []
 x86_64_nr = 102
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 174
@@ -805,6 +818,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "getgid"
 status = "absent"
+group = "credentials"
+target_tier = 0
+args = []
 x86_64_nr = 104
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 176
@@ -813,6 +829,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "geteuid"
 status = "absent"
+group = "credentials"
+target_tier = 0
+args = []
 x86_64_nr = 107
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 175
@@ -821,6 +840,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "getegid"
 status = "absent"
+group = "credentials"
+target_tier = 0
+args = []
 x86_64_nr = 108
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 177
@@ -829,6 +851,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "uname"
 status = "absent"
+group = "identity_exit"
+target_tier = 0
+args = ["MutPtr"]
 x86_64_nr = 63
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 160
@@ -837,6 +862,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "getcwd"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["MutPtr", "Size"]
 x86_64_nr = 79
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 17
@@ -845,6 +873,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "memfd_create"
 status = "absent"
+group = "memory_files"
+target_tier = 1
+args = ["CStr", "Flags"]
 x86_64_nr = 319
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 279
@@ -853,6 +884,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "write"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Ptr", "Size"]
 x86_64_nr = 1
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 64
@@ -861,6 +895,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "pwrite64"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Ptr", "Size", "Offset"]
 x86_64_nr = 18
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 68
@@ -869,6 +906,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "pread64"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "MutPtr", "Size", "Offset"]
 x86_64_nr = 17
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 67
@@ -877,6 +917,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "lseek"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Offset", "Cmd"]
 x86_64_nr = 8
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 62
@@ -885,6 +928,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "read"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "MutPtr", "Size"]
 x86_64_nr = 0
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 63
@@ -893,6 +939,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "ftruncate"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Offset"]
 x86_64_nr = 77
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 46
@@ -901,6 +950,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "fsync"
 status = "absent"
+group = "durability"
+target_tier = 0
+args = ["Fd"]
 x86_64_nr = 74
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 82
@@ -909,6 +961,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "fdatasync"
 status = "absent"
+group = "durability"
+target_tier = 0
+args = ["Fd"]
 x86_64_nr = 75
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 83
@@ -917,6 +972,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "openat"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Flags", "Mode"]
 x86_64_nr = 257
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 56
@@ -925,6 +983,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "close"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd"]
 x86_64_nr = 3
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 57
@@ -933,6 +994,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "pipe2"
 status = "absent"
+group = "pipes"
+target_tier = 0
+args = ["MutPtr", "Flags"]
 x86_64_nr = 293
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 59
@@ -941,6 +1005,9 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "writev"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Ptr", "Size"]
 x86_64_nr = 20
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 66
@@ -949,17 +1016,20 @@ aarch64_source = "probe:graft-v1-aarch64"
 [[syscalls]]
 name = "readv"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Ptr", "Size"]
 x86_64_nr = 19
 x86_64_source = "probe:graft-v1-x86_64"
 aarch64_nr = 65
 aarch64_source = "probe:graft-v1-aarch64"
 
-# Additional syscall numbers observed by scripts/probe_linux_constants.py (linux_abi_constants.json).
-# Absent until Graft qualifies each call; x86_64-only legacy calls omit aarch64_nr per syscalls(2).
-
 [[syscalls]]
 name = "exit"
 status = "absent"
+group = "identity_exit"
+target_tier = 0
+args = ["Int"]
 x86_64_nr = 60
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 93
@@ -968,6 +1038,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "exit_group"
 status = "absent"
+group = "identity_exit"
+target_tier = 0
+args = ["Int"]
 x86_64_nr = 231
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 94
@@ -976,6 +1049,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "fstat"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["Fd", "MutPtr"]
 x86_64_nr = 5
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 80
@@ -984,6 +1060,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "mmap"
 status = "absent"
+group = "memory"
+target_tier = 0
+args = ["Ptr", "Size", "Mode", "Flags", "Fd", "Offset"]
 x86_64_nr = 9
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 222
@@ -992,6 +1071,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "munmap"
 status = "absent"
+group = "memory"
+target_tier = 0
+args = ["Ptr", "Size"]
 x86_64_nr = 11
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 215
@@ -1000,6 +1082,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "brk"
 status = "absent"
+group = "memory"
+target_tier = 0
+args = ["Ptr"]
 x86_64_nr = 12
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 214
@@ -1008,6 +1093,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "rt_sigaction"
 status = "absent"
+group = "signals"
+target_tier = 0
+args = ["Signal", "Ptr", "MutPtr", "Size"]
 x86_64_nr = 13
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 134
@@ -1016,6 +1104,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "rt_sigprocmask"
 status = "absent"
+group = "signals"
+target_tier = 0
+args = ["Cmd", "Ptr", "MutPtr", "Size"]
 x86_64_nr = 14
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 135
@@ -1024,6 +1115,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "ioctl"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "IoctlReq", "U64"]
 x86_64_nr = 16
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 29
@@ -1032,6 +1126,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "sched_yield"
 status = "absent"
+group = "scheduling"
+target_tier = 0
+args = []
 x86_64_nr = 24
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 124
@@ -1040,6 +1137,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "dup"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd"]
 x86_64_nr = 32
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 23
@@ -1048,6 +1148,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "socket"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Cmd", "Flags", "Int"]
 x86_64_nr = 41
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 198
@@ -1056,6 +1159,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "connect"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "Ptr", "Size"]
 x86_64_nr = 42
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 203
@@ -1064,6 +1170,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "accept"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "MutPtr", "MutPtr"]
 x86_64_nr = 43
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 202
@@ -1072,6 +1181,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "sendto"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "Ptr", "Size", "Flags", "Ptr", "Size"]
 x86_64_nr = 44
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 206
@@ -1080,6 +1192,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "recvfrom"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "MutPtr", "Size", "Flags", "MutPtr", "MutPtr"]
 x86_64_nr = 45
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 207
@@ -1088,6 +1203,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "shutdown"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "Cmd"]
 x86_64_nr = 48
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 210
@@ -1096,6 +1214,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "bind"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "Ptr", "Size"]
 x86_64_nr = 49
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 200
@@ -1104,6 +1225,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "listen"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "Int"]
 x86_64_nr = 50
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 201
@@ -1112,6 +1236,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "getsockname"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "MutPtr", "MutPtr"]
 x86_64_nr = 51
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 204
@@ -1120,6 +1247,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "getpeername"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "MutPtr", "MutPtr"]
 x86_64_nr = 52
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 205
@@ -1128,6 +1258,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "socketpair"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Cmd", "Flags", "Int", "MutPtr"]
 x86_64_nr = 53
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 199
@@ -1136,6 +1269,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "setsockopt"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "Int", "Cmd", "Ptr", "Size"]
 x86_64_nr = 54
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 208
@@ -1144,6 +1280,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "getsockopt"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "Int", "Cmd", "MutPtr", "MutPtr"]
 x86_64_nr = 55
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 209
@@ -1152,6 +1291,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "fcntl"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Cmd", "U64"]
 x86_64_nr = 72
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 25
@@ -1160,6 +1302,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "chdir"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr"]
 x86_64_nr = 80
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 49
@@ -1168,6 +1313,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "prctl"
 status = "absent"
+group = "process"
+target_tier = 0
+args = ["Cmd", "U64", "U64", "U64", "U64"]
 x86_64_nr = 157
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 167
@@ -1176,6 +1324,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "getdents64"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["Fd", "MutPtr", "Size"]
 x86_64_nr = 217
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 61
@@ -1184,6 +1335,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "set_tid_address"
 status = "absent"
+group = "identity_exit"
+target_tier = 0
+args = ["MutPtr"]
 x86_64_nr = 218
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 96
@@ -1192,6 +1346,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "clock_gettime"
 status = "absent"
+group = "clocks_timers"
+target_tier = 0
+args = ["Id", "MutPtr"]
 x86_64_nr = 228
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 113
@@ -1200,6 +1357,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "epoll_ctl"
 status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["Fd", "Cmd", "Fd", "Ptr"]
 x86_64_nr = 233
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 21
@@ -1208,6 +1368,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "mkdirat"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Mode"]
 x86_64_nr = 258
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 34
@@ -1216,6 +1379,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "newfstatat"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "MutPtr", "Flags"]
 x86_64_nr = 262
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 79
@@ -1224,6 +1390,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "unlinkat"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Flags"]
 x86_64_nr = 263
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 35
@@ -1232,6 +1401,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "renameat"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "DirFd", "CStr"]
 x86_64_nr = 264
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 38
@@ -1240,6 +1412,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "faccessat"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Mode", "Flags"]
 x86_64_nr = 269
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 48
@@ -1248,6 +1423,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "ppoll"
 status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["MutPtr", "Size", "Ptr", "Ptr", "Size"]
 x86_64_nr = 271
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 73
@@ -1256,6 +1434,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "epoll_pwait"
 status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["Fd", "MutPtr", "Int", "Int", "Ptr", "Size"]
 x86_64_nr = 281
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 22
@@ -1264,6 +1445,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "timerfd_create"
 status = "absent"
+group = "event_descriptors"
+target_tier = 0
+args = ["Id", "Flags"]
 x86_64_nr = 283
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 85
@@ -1272,6 +1456,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "timerfd_settime"
 status = "absent"
+group = "event_descriptors"
+target_tier = 0
+args = ["Fd", "Flags", "Ptr", "MutPtr"]
 x86_64_nr = 286
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 86
@@ -1280,6 +1467,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "timerfd_gettime"
 status = "absent"
+group = "event_descriptors"
+target_tier = 0
+args = ["Fd", "MutPtr"]
 x86_64_nr = 287
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 87
@@ -1288,6 +1478,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "accept4"
 status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "MutPtr", "MutPtr", "Flags"]
 x86_64_nr = 288
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 242
@@ -1296,6 +1489,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "eventfd2"
 status = "absent"
+group = "event_descriptors"
+target_tier = 0
+args = ["U64", "Flags"]
 x86_64_nr = 290
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 19
@@ -1304,6 +1500,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "epoll_create1"
 status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["Flags"]
 x86_64_nr = 291
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 20
@@ -1312,6 +1511,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "dup3"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Fd", "Flags"]
 x86_64_nr = 292
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 24
@@ -1320,6 +1522,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "renameat2"
 status = "absent"
+group = "paths_metadata"
+target_tier = 1
+args = ["DirFd", "CStr", "DirFd", "CStr", "Flags"]
 x86_64_nr = 316
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 276
@@ -1328,6 +1533,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "seccomp"
 status = "absent"
+group = "sandboxing"
+target_tier = 3
+args = ["Cmd", "Flags", "Ptr"]
 x86_64_nr = 317
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 277
@@ -1336,6 +1544,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "getrandom"
 status = "absent"
+group = "limits_info"
+target_tier = 0
+args = ["MutPtr", "Size", "Flags"]
 x86_64_nr = 318
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 278
@@ -1344,6 +1555,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "landlock_create_ruleset"
 status = "absent"
+group = "sandboxing"
+target_tier = 3
+args = ["Ptr", "Size", "Flags"]
 x86_64_nr = 444
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 444
@@ -1352,6 +1566,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "landlock_add_rule"
 status = "absent"
+group = "sandboxing"
+target_tier = 3
+args = ["Fd", "Cmd", "Ptr", "Flags"]
 x86_64_nr = 445
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 445
@@ -1360,6 +1577,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "landlock_restrict_self"
 status = "absent"
+group = "sandboxing"
+target_tier = 3
+args = ["Fd", "Flags"]
 x86_64_nr = 446
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_nr = 446
@@ -1368,6 +1588,9 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[syscalls]]
 name = "stat"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "MutPtr"]
 x86_64_nr = 4
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1375,6 +1598,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "lstat"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "MutPtr"]
 x86_64_nr = 6
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1382,6 +1608,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "poll"
 status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["MutPtr", "Size", "Int"]
 x86_64_nr = 7
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1389,6 +1618,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "pipe"
 status = "absent"
+group = "pipes"
+target_tier = 0
+args = ["MutPtr"]
 x86_64_nr = 22
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1396,6 +1628,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "dup2"
 status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Fd"]
 x86_64_nr = 33
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1403,6 +1638,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "rename"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "CStr"]
 x86_64_nr = 82
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1410,6 +1648,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "mkdir"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "Mode"]
 x86_64_nr = 83
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1417,6 +1658,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "rmdir"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr"]
 x86_64_nr = 84
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1424,6 +1668,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "unlink"
 status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr"]
 x86_64_nr = 87
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1431,6 +1678,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "arch_prctl"
 status = "absent"
+group = "threads"
+target_tier = 0
+args = ["Cmd", "U64"]
 x86_64_nr = 158
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1438,6 +1688,9 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "epoll_wait"
 status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["Fd", "MutPtr", "Int", "Int"]
 x86_64_nr = 232
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
@@ -1445,9 +1698,3192 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
 [[syscalls]]
 name = "eventfd"
 status = "absent"
+group = "event_descriptors"
+target_tier = 0
+args = ["U64"]
 x86_64_nr = 284
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "open"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "Flags", "Mode"]
+x86_64_nr = 2
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "mprotect"
+status = "absent"
+group = "memory"
+target_tier = 0
+args = ["Ptr", "Size", "Mode"]
+x86_64_nr = 10
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 226
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "rt_sigreturn"
+status = "absent"
+group = "signals"
+target_tier = 0
+args = []
+x86_64_nr = 15
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 139
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "access"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "Mode"]
+x86_64_nr = 21
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "select"
+status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["Int", "MutPtr", "MutPtr", "MutPtr", "MutPtr"]
+x86_64_nr = 23
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "mremap"
+status = "absent"
+group = "memory"
+target_tier = 1
+args = ["Ptr", "Size", "Size", "Flags", "Ptr"]
+x86_64_nr = 25
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 216
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "msync"
+status = "absent"
+group = "memory"
+target_tier = 1
+args = ["Ptr", "Size", "Flags"]
+x86_64_nr = 26
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 227
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mincore"
+status = "absent"
+group = "memory"
+target_tier = 2
+args = ["Ptr", "Size", "MutPtr"]
+x86_64_nr = 27
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 232
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "madvise"
+status = "absent"
+group = "memory"
+target_tier = 0
+args = ["Ptr", "Size", "Cmd"]
+x86_64_nr = 28
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 233
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "shmget"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Size", "Flags"]
+x86_64_nr = 29
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 194
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "shmat"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Ptr", "Flags"]
+x86_64_nr = 30
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 196
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "shmctl"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Cmd", "MutPtr"]
+x86_64_nr = 31
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 195
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "pause"
+status = "absent"
+group = "signals"
+target_tier = 1
+args = []
+x86_64_nr = 34
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "nanosleep"
+status = "absent"
+group = "clocks_timers"
+target_tier = 0
+args = ["Ptr", "MutPtr"]
+x86_64_nr = 35
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 101
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getitimer"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["Cmd", "MutPtr"]
+x86_64_nr = 36
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 102
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "alarm"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["U64"]
+x86_64_nr = 37
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "setitimer"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["Cmd", "Ptr", "MutPtr"]
+x86_64_nr = 38
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 103
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sendfile"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "Fd", "MutPtr", "Size"]
+x86_64_nr = 40
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 71
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sendmsg"
+status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "Ptr", "Flags"]
+x86_64_nr = 46
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 211
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "recvmsg"
+status = "absent"
+group = "sockets"
+target_tier = 0
+args = ["Fd", "MutPtr", "Flags"]
+x86_64_nr = 47
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 212
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "clone"
+status = "absent"
+group = "threads"
+target_tier = 0
+args = ["Flags", "MutPtr", "MutPtr", "U64", "U64"]
+x86_64_nr = 56
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 220
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fork"
+status = "absent"
+group = "process"
+target_tier = 0
+args = []
+x86_64_nr = 57
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "vfork"
+status = "absent"
+group = "process"
+target_tier = 0
+args = []
+x86_64_nr = 58
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "execve"
+status = "absent"
+group = "process"
+target_tier = 0
+args = ["CStr", "Ptr", "Ptr"]
+x86_64_nr = 59
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 221
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "wait4"
+status = "absent"
+group = "process"
+target_tier = 0
+args = ["Pid", "MutPtr", "Flags", "MutPtr"]
+x86_64_nr = 61
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 260
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "kill"
+status = "absent"
+group = "signals"
+target_tier = 0
+args = ["Pid", "Signal"]
+x86_64_nr = 62
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 129
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "semget"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Int", "Flags"]
+x86_64_nr = 64
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 190
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "semop"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Ptr", "Size"]
+x86_64_nr = 65
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 193
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "semctl"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Int", "Cmd", "U64"]
+x86_64_nr = 66
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 191
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "shmdt"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Ptr"]
+x86_64_nr = 67
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 197
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "msgget"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Flags"]
+x86_64_nr = 68
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 186
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "msgsnd"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Ptr", "Size", "Flags"]
+x86_64_nr = 69
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 189
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "msgrcv"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "MutPtr", "Size", "Int", "Flags"]
+x86_64_nr = 70
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 188
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "msgctl"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Cmd", "MutPtr"]
+x86_64_nr = 71
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 187
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "flock"
+status = "absent"
+group = "file_locks"
+target_tier = 0
+args = ["Fd", "Flags"]
+x86_64_nr = 73
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 32
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "truncate"
+status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["CStr", "Offset"]
+x86_64_nr = 76
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 45
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getdents"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["Fd", "MutPtr", "Size"]
+x86_64_nr = 78
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "fchdir"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["Fd"]
+x86_64_nr = 81
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 50
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "creat"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "Mode"]
+x86_64_nr = 85
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "link"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "CStr"]
+x86_64_nr = 86
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "symlink"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "CStr"]
+x86_64_nr = 88
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "readlink"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "MutPtr", "Size"]
+x86_64_nr = 89
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "chmod"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "Mode"]
+x86_64_nr = 90
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "fchmod"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["Fd", "Mode"]
+x86_64_nr = 91
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 52
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "chown"
+status = "absent"
+group = "paths_metadata"
+target_tier = 1
+args = ["CStr", "Id", "Id"]
+x86_64_nr = 92
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "fchown"
+status = "absent"
+group = "paths_metadata"
+target_tier = 1
+args = ["Fd", "Id", "Id"]
+x86_64_nr = 93
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 55
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "lchown"
+status = "absent"
+group = "paths_metadata"
+target_tier = 1
+args = ["CStr", "Id", "Id"]
+x86_64_nr = 94
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "umask"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["Mode"]
+x86_64_nr = 95
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 166
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "gettimeofday"
+status = "absent"
+group = "clocks_timers"
+target_tier = 0
+args = ["MutPtr", "MutPtr"]
+x86_64_nr = 96
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 169
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getrlimit"
+status = "absent"
+group = "limits_info"
+target_tier = 0
+args = ["Cmd", "MutPtr"]
+x86_64_nr = 97
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 163
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getrusage"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["Cmd", "MutPtr"]
+x86_64_nr = 98
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 165
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sysinfo"
+status = "absent"
+group = "limits_info"
+target_tier = 0
+args = ["MutPtr"]
+x86_64_nr = 99
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 179
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "times"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["MutPtr"]
+x86_64_nr = 100
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 153
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "ptrace"
+status = "absent"
+group = "debugging"
+target_tier = 3
+args = ["Cmd", "Pid", "Ptr", "Ptr"]
+x86_64_nr = 101
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 117
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "syslog"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Cmd", "MutPtr", "Int"]
+x86_64_nr = 103
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 116
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setuid"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Id"]
+x86_64_nr = 105
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 146
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setgid"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Id"]
+x86_64_nr = 106
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 144
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setpgid"
+status = "absent"
+group = "sessions_terminals"
+target_tier = 1
+args = ["Pid", "Pid"]
+x86_64_nr = 109
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 154
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getpgrp"
+status = "absent"
+group = "sessions_terminals"
+target_tier = 1
+args = []
+x86_64_nr = 111
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "setsid"
+status = "absent"
+group = "sessions_terminals"
+target_tier = 1
+args = []
+x86_64_nr = 112
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 157
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setreuid"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Id", "Id"]
+x86_64_nr = 113
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 145
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setregid"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Id", "Id"]
+x86_64_nr = 114
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 143
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getgroups"
+status = "absent"
+group = "credentials"
+target_tier = 0
+args = ["Int", "MutPtr"]
+x86_64_nr = 115
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 158
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setgroups"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Size", "Ptr"]
+x86_64_nr = 116
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 159
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setresuid"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Id", "Id", "Id"]
+x86_64_nr = 117
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 147
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getresuid"
+status = "absent"
+group = "credentials"
+target_tier = 0
+args = ["MutPtr", "MutPtr", "MutPtr"]
+x86_64_nr = 118
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 148
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setresgid"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Id", "Id", "Id"]
+x86_64_nr = 119
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 149
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getresgid"
+status = "absent"
+group = "credentials"
+target_tier = 0
+args = ["MutPtr", "MutPtr", "MutPtr"]
+x86_64_nr = 120
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 150
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getpgid"
+status = "absent"
+group = "sessions_terminals"
+target_tier = 1
+args = ["Pid"]
+x86_64_nr = 121
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 155
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setfsuid"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Id"]
+x86_64_nr = 122
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 151
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setfsgid"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Id"]
+x86_64_nr = 123
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 152
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getsid"
+status = "absent"
+group = "sessions_terminals"
+target_tier = 1
+args = ["Pid"]
+x86_64_nr = 124
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 156
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "capget"
+status = "absent"
+group = "credentials"
+target_tier = 0
+args = ["Ptr", "MutPtr"]
+x86_64_nr = 125
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 90
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "capset"
+status = "absent"
+group = "credentials"
+target_tier = 1
+args = ["Ptr", "Ptr"]
+x86_64_nr = 126
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 91
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "rt_sigpending"
+status = "absent"
+group = "signals"
+target_tier = 1
+args = ["MutPtr", "Size"]
+x86_64_nr = 127
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 136
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "rt_sigtimedwait"
+status = "absent"
+group = "signals"
+target_tier = 1
+args = ["Ptr", "MutPtr", "Ptr", "Size"]
+x86_64_nr = 128
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 137
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "rt_sigqueueinfo"
+status = "absent"
+group = "signals"
+target_tier = 1
+args = ["Pid", "Signal", "Ptr"]
+x86_64_nr = 129
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 138
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "rt_sigsuspend"
+status = "absent"
+group = "signals"
+target_tier = 1
+args = ["Ptr", "Size"]
+x86_64_nr = 130
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 133
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sigaltstack"
+status = "absent"
+group = "signals"
+target_tier = 0
+args = ["Ptr", "MutPtr"]
+x86_64_nr = 131
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 132
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "utime"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "Ptr"]
+x86_64_nr = 132
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "mknod"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "Mode", "U64"]
+x86_64_nr = 133
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "uselib"
+status = "absent"
+group = "unclassified_absent"
+args = ["CStr"]
+x86_64_nr = 134
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "personality"
+status = "absent"
+group = "process"
+target_tier = 1
+args = ["Flags"]
+x86_64_nr = 135
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 92
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "ustat"
+status = "absent"
+group = "unclassified_absent"
+args = ["U64", "MutPtr"]
+x86_64_nr = 136
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "statfs"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "MutPtr"]
+x86_64_nr = 137
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 43
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fstatfs"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["Fd", "MutPtr"]
+x86_64_nr = 138
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 44
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sysfs"
+status = "absent"
+group = "unclassified_absent"
+args = ["Cmd", "U64", "U64"]
+x86_64_nr = 139
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "getpriority"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Cmd", "Id"]
+x86_64_nr = 140
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 141
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setpriority"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Cmd", "Id", "Int"]
+x86_64_nr = 141
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 140
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_setparam"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Pid", "Ptr"]
+x86_64_nr = 142
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 118
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_getparam"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Pid", "MutPtr"]
+x86_64_nr = 143
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 121
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_setscheduler"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Pid", "Cmd", "Ptr"]
+x86_64_nr = 144
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 119
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_getscheduler"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Pid"]
+x86_64_nr = 145
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 120
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_get_priority_max"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Cmd"]
+x86_64_nr = 146
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 125
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_get_priority_min"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Cmd"]
+x86_64_nr = 147
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 126
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_rr_get_interval"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Pid", "MutPtr"]
+x86_64_nr = 148
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 127
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mlock"
+status = "absent"
+group = "memory"
+target_tier = 2
+args = ["Ptr", "Size"]
+x86_64_nr = 149
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 228
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "munlock"
+status = "absent"
+group = "memory"
+target_tier = 2
+args = ["Ptr", "Size"]
+x86_64_nr = 150
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 229
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mlockall"
+status = "absent"
+group = "memory"
+target_tier = 2
+args = ["Flags"]
+x86_64_nr = 151
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 230
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "munlockall"
+status = "absent"
+group = "memory"
+target_tier = 2
+args = []
+x86_64_nr = 152
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 231
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "vhangup"
+status = "absent"
+group = "sessions_terminals"
+target_tier = 1
+args = []
+x86_64_nr = 153
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 58
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "modify_ldt"
+status = "absent"
+group = "threads"
+args = ["Cmd", "MutPtr", "Size"]
+x86_64_nr = 154
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "pivot_root"
+status = "absent"
+group = "namespaces"
+target_tier = 3
+args = ["CStr", "CStr"]
+x86_64_nr = 155
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 41
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "_sysctl"
+status = "absent"
+group = "unclassified_absent"
+args = ["MutPtr"]
+x86_64_nr = 156
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "adjtimex"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["MutPtr"]
+x86_64_nr = 159
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 171
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setrlimit"
+status = "absent"
+group = "limits_info"
+target_tier = 1
+args = ["Cmd", "Ptr"]
+x86_64_nr = 160
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 164
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "chroot"
+status = "absent"
+group = "paths_metadata"
+target_tier = 1
+args = ["CStr"]
+x86_64_nr = 161
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 51
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sync"
+status = "absent"
+group = "durability"
+target_tier = 0
+args = []
+x86_64_nr = 162
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 81
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "acct"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["CStr"]
+x86_64_nr = 163
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 89
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "settimeofday"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Ptr", "Ptr"]
+x86_64_nr = 164
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 170
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mount"
+status = "absent"
+group = "mounts"
+target_tier = 1
+args = ["CStr", "CStr", "CStr", "Flags", "Ptr"]
+x86_64_nr = 165
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 40
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "umount2"
+status = "absent"
+group = "mounts"
+target_tier = 1
+args = ["CStr", "Flags"]
+x86_64_nr = 166
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 39
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "swapon"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["CStr", "Flags"]
+x86_64_nr = 167
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 224
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "swapoff"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["CStr"]
+x86_64_nr = 168
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 225
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "reboot"
+status = "absent"
+group = "unclassified_absent"
+args = ["U64", "U64", "Cmd", "Ptr"]
+x86_64_nr = 169
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 142
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sethostname"
+status = "absent"
+group = "identity_exit"
+target_tier = 1
+args = ["Ptr", "Size"]
+x86_64_nr = 170
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 161
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setdomainname"
+status = "absent"
+group = "identity_exit"
+target_tier = 1
+args = ["Ptr", "Size"]
+x86_64_nr = 171
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 162
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "iopl"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Int"]
+x86_64_nr = 172
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "ioperm"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["U64", "U64", "Int"]
+x86_64_nr = 173
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "create_module"
+status = "absent"
+group = "unclassified_absent"
+args = ["CStr", "Size"]
+x86_64_nr = 174
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "init_module"
+tier = 4
+status = "refused"
+refusal_errno = "ENOSYS"
+group = "refused_by_design"
+target_tier = 4
+args = ["Ptr", "Size", "CStr"]
+x86_64_nr = 175
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 105
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "delete_module"
+tier = 4
+status = "refused"
+refusal_errno = "ENOSYS"
+group = "refused_by_design"
+target_tier = 4
+args = ["CStr", "Flags"]
+x86_64_nr = 176
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 106
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "get_kernel_syms"
+status = "absent"
+group = "unclassified_absent"
+args = ["MutPtr"]
+x86_64_nr = 177
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "query_module"
+status = "absent"
+group = "unclassified_absent"
+args = ["CStr", "Cmd", "MutPtr", "Size", "MutPtr"]
+x86_64_nr = 178
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "quotactl"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Cmd", "CStr", "Id", "Ptr"]
+x86_64_nr = 179
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 60
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "nfsservctl"
+status = "absent"
+group = "unclassified_absent"
+args = ["Cmd", "Ptr", "MutPtr"]
+x86_64_nr = 180
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 42
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getpmsg"
+status = "absent"
+group = "unclassified_absent"
+args = []
+x86_64_nr = 181
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "putpmsg"
+status = "absent"
+group = "unclassified_absent"
+args = []
+x86_64_nr = 182
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "afs_syscall"
+status = "absent"
+group = "unclassified_absent"
+args = []
+x86_64_nr = 183
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "tuxcall"
+status = "absent"
+group = "unclassified_absent"
+args = []
+x86_64_nr = 184
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "security"
+status = "absent"
+group = "unclassified_absent"
+args = []
+x86_64_nr = 185
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "gettid"
+status = "absent"
+group = "identity_exit"
+target_tier = 0
+args = []
+x86_64_nr = 186
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 178
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "readahead"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "Offset", "Size"]
+x86_64_nr = 187
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 213
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setxattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["CStr", "CStr", "Ptr", "Size", "Flags"]
+x86_64_nr = 188
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 5
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "lsetxattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["CStr", "CStr", "Ptr", "Size", "Flags"]
+x86_64_nr = 189
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 6
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fsetxattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["Fd", "CStr", "Ptr", "Size", "Flags"]
+x86_64_nr = 190
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 7
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getxattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["CStr", "CStr", "MutPtr", "Size"]
+x86_64_nr = 191
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 8
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "lgetxattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["CStr", "CStr", "MutPtr", "Size"]
+x86_64_nr = 192
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 9
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fgetxattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["Fd", "CStr", "MutPtr", "Size"]
+x86_64_nr = 193
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 10
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "listxattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["CStr", "MutPtr", "Size"]
+x86_64_nr = 194
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 11
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "llistxattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["CStr", "MutPtr", "Size"]
+x86_64_nr = 195
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 12
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "flistxattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["Fd", "MutPtr", "Size"]
+x86_64_nr = 196
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 13
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "removexattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["CStr", "CStr"]
+x86_64_nr = 197
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 14
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "lremovexattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["CStr", "CStr"]
+x86_64_nr = 198
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 15
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fremovexattr"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["Fd", "CStr"]
+x86_64_nr = 199
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 16
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "tkill"
+status = "absent"
+group = "signals"
+target_tier = 0
+args = ["Pid", "Signal"]
+x86_64_nr = 200
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 130
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "time"
+status = "absent"
+group = "clocks_timers"
+target_tier = 0
+args = ["MutPtr"]
+x86_64_nr = 201
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "futex"
+status = "absent"
+group = "futex"
+target_tier = 0
+args = ["MutPtr", "Cmd", "U64", "Ptr", "MutPtr", "U64"]
+x86_64_nr = 202
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 98
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_setaffinity"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Pid", "Size", "Ptr"]
+x86_64_nr = 203
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 122
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_getaffinity"
+status = "absent"
+group = "scheduling"
+target_tier = 0
+args = ["Pid", "Size", "MutPtr"]
+x86_64_nr = 204
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 123
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "set_thread_area"
+status = "absent"
+group = "threads"
+args = ["MutPtr"]
+x86_64_nr = 205
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "io_setup"
+status = "absent"
+group = "unclassified_absent"
+args = ["U64", "MutPtr"]
+x86_64_nr = 206
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 0
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "io_destroy"
+status = "absent"
+group = "unclassified_absent"
+args = ["U64"]
+x86_64_nr = 207
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 1
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "io_getevents"
+status = "absent"
+group = "unclassified_absent"
+args = ["U64", "Int", "Int", "MutPtr", "Ptr"]
+x86_64_nr = 208
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 4
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "io_submit"
+status = "absent"
+group = "unclassified_absent"
+args = ["U64", "Int", "Ptr"]
+x86_64_nr = 209
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 2
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "io_cancel"
+status = "absent"
+group = "unclassified_absent"
+args = ["U64", "Ptr", "MutPtr"]
+x86_64_nr = 210
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 3
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "get_thread_area"
+status = "absent"
+group = "threads"
+args = ["MutPtr"]
+x86_64_nr = 211
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "lookup_dcookie"
+status = "absent"
+group = "unclassified_absent"
+args = ["U64", "MutPtr", "Size"]
+x86_64_nr = 212
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 18
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "epoll_create"
+status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["Int"]
+x86_64_nr = 213
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "epoll_ctl_old"
+status = "absent"
+group = "readiness"
+args = ["Fd", "Cmd", "Fd", "Ptr"]
+x86_64_nr = 214
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "epoll_wait_old"
+status = "absent"
+group = "readiness"
+args = ["Fd", "MutPtr", "Int", "Int"]
+x86_64_nr = 215
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "remap_file_pages"
+status = "absent"
+group = "memory"
+args = ["Ptr", "Size", "Mode", "Size", "Flags"]
+x86_64_nr = 216
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 234
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "restart_syscall"
+status = "absent"
+group = "process"
+target_tier = 0
+args = []
+x86_64_nr = 219
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 128
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "semtimedop"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Ptr", "Size", "Ptr"]
+x86_64_nr = 220
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 192
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fadvise64"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "Offset", "Size", "Cmd"]
+x86_64_nr = 221
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 223
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "timer_create"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["Id", "Ptr", "MutPtr"]
+x86_64_nr = 222
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 107
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "timer_settime"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["Id", "Flags", "Ptr", "MutPtr"]
+x86_64_nr = 223
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 110
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "timer_gettime"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["Id", "MutPtr"]
+x86_64_nr = 224
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 108
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "timer_getoverrun"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["Id"]
+x86_64_nr = 225
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 109
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "timer_delete"
+status = "absent"
+group = "clocks_timers"
+target_tier = 1
+args = ["Id"]
+x86_64_nr = 226
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 111
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "clock_settime"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Id", "Ptr"]
+x86_64_nr = 227
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 112
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "clock_getres"
+status = "absent"
+group = "clocks_timers"
+target_tier = 0
+args = ["Id", "MutPtr"]
+x86_64_nr = 229
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 114
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "clock_nanosleep"
+status = "absent"
+group = "clocks_timers"
+target_tier = 0
+args = ["Id", "Flags", "Ptr", "MutPtr"]
+x86_64_nr = 230
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 115
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "tgkill"
+status = "absent"
+group = "signals"
+target_tier = 0
+args = ["Pid", "Pid", "Signal"]
+x86_64_nr = 234
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 131
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "utimes"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "Ptr"]
+x86_64_nr = 235
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "vserver"
+status = "absent"
+group = "unclassified_absent"
+args = []
+x86_64_nr = 236
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "mbind"
+status = "absent"
+group = "memory"
+args = ["Ptr", "Size", "Cmd", "Ptr", "Size", "Flags"]
+x86_64_nr = 237
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 235
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "set_mempolicy"
+status = "absent"
+group = "memory"
+args = ["Cmd", "Ptr", "Size"]
+x86_64_nr = 238
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 237
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "get_mempolicy"
+status = "absent"
+group = "memory"
+args = ["MutPtr", "MutPtr", "Size", "Ptr", "Flags"]
+x86_64_nr = 239
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 236
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mq_open"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["CStr", "Flags", "Mode", "Ptr"]
+x86_64_nr = 240
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 180
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mq_unlink"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["CStr"]
+x86_64_nr = 241
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 181
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mq_timedsend"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Ptr", "Size", "U64", "Ptr"]
+x86_64_nr = 242
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 182
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mq_timedreceive"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "MutPtr", "Size", "MutPtr", "Ptr"]
+x86_64_nr = 243
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 183
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mq_notify"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Ptr"]
+x86_64_nr = 244
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 184
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mq_getsetattr"
+status = "absent"
+group = "sysv_posix_ipc"
+target_tier = 2
+args = ["Id", "Ptr", "MutPtr"]
+x86_64_nr = 245
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 185
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "kexec_load"
+tier = 4
+status = "refused"
+refusal_errno = "ENOSYS"
+group = "refused_by_design"
+target_tier = 4
+args = ["U64", "Size", "Ptr", "Flags"]
+x86_64_nr = 246
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 104
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "waitid"
+status = "absent"
+group = "process"
+target_tier = 1
+args = ["Cmd", "Id", "MutPtr", "Flags", "MutPtr"]
+x86_64_nr = 247
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 95
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "add_key"
+status = "absent"
+group = "unclassified_absent"
+args = ["CStr", "CStr", "Ptr", "Size", "Id"]
+x86_64_nr = 248
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 217
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "request_key"
+status = "absent"
+group = "unclassified_absent"
+args = ["CStr", "CStr", "CStr", "Id"]
+x86_64_nr = 249
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 218
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "keyctl"
+status = "absent"
+group = "unclassified_absent"
+args = ["Cmd", "U64", "U64", "U64", "U64"]
+x86_64_nr = 250
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 219
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "ioprio_set"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Cmd", "Id", "Int"]
+x86_64_nr = 251
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 30
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "ioprio_get"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Cmd", "Id"]
+x86_64_nr = 252
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 31
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "inotify_init"
+status = "absent"
+group = "change_notification"
+target_tier = 1
+args = []
+x86_64_nr = 253
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "inotify_add_watch"
+status = "absent"
+group = "change_notification"
+target_tier = 1
+args = ["Fd", "CStr", "Flags"]
+x86_64_nr = 254
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 27
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "inotify_rm_watch"
+status = "absent"
+group = "change_notification"
+target_tier = 1
+args = ["Fd", "Int"]
+x86_64_nr = 255
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 28
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "migrate_pages"
+status = "absent"
+group = "memory"
+args = ["Pid", "Size", "Ptr", "Ptr"]
+x86_64_nr = 256
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 238
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mknodat"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Mode", "U64"]
+x86_64_nr = 259
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 33
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fchownat"
+status = "absent"
+group = "paths_metadata"
+target_tier = 1
+args = ["DirFd", "CStr", "Id", "Id", "Flags"]
+x86_64_nr = 260
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 54
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "futimesat"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Ptr"]
+x86_64_nr = 261
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "linkat"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "DirFd", "CStr", "Flags"]
+x86_64_nr = 265
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 37
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "symlinkat"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["CStr", "DirFd", "CStr"]
+x86_64_nr = 266
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 36
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "readlinkat"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "MutPtr", "Size"]
+x86_64_nr = 267
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 78
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fchmodat"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Mode", "Flags"]
+x86_64_nr = 268
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 53
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "pselect6"
+status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["Int", "MutPtr", "MutPtr", "MutPtr", "Ptr", "Ptr"]
+x86_64_nr = 270
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 72
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "unshare"
+status = "absent"
+group = "namespaces"
+target_tier = 3
+args = ["Flags"]
+x86_64_nr = 272
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 97
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "set_robust_list"
+status = "absent"
+group = "threads"
+target_tier = 0
+args = ["Ptr", "Size"]
+x86_64_nr = 273
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 99
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "get_robust_list"
+status = "absent"
+group = "threads"
+target_tier = 0
+args = ["Pid", "MutPtr", "MutPtr"]
+x86_64_nr = 274
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 100
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "splice"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "MutPtr", "Fd", "MutPtr", "Size", "Flags"]
+x86_64_nr = 275
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 76
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "tee"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "Fd", "Size", "Flags"]
+x86_64_nr = 276
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 77
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sync_file_range"
+status = "absent"
+group = "durability"
+target_tier = 0
+args = ["Fd", "Offset", "Offset", "Flags"]
+x86_64_nr = 277
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 84
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "vmsplice"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "Ptr", "Size", "Flags"]
+x86_64_nr = 278
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 75
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "move_pages"
+status = "absent"
+group = "memory"
+args = ["Pid", "Size", "Ptr", "Ptr", "MutPtr", "Flags"]
+x86_64_nr = 279
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 239
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "utimensat"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Ptr", "Flags"]
+x86_64_nr = 280
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 88
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "signalfd"
+status = "absent"
+group = "event_descriptors"
+target_tier = 1
+args = ["Fd", "Ptr", "Size"]
+x86_64_nr = 282
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "fallocate"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "Flags", "Offset", "Offset"]
+x86_64_nr = 285
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 47
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "signalfd4"
+status = "absent"
+group = "event_descriptors"
+target_tier = 1
+args = ["Fd", "Ptr", "Size", "Flags"]
+x86_64_nr = 289
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 74
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "inotify_init1"
+status = "absent"
+group = "change_notification"
+target_tier = 1
+args = ["Flags"]
+x86_64_nr = 294
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 26
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "preadv"
+status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Ptr", "Size", "Offset", "Offset"]
+x86_64_nr = 295
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 69
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "pwritev"
+status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Ptr", "Size", "Offset", "Offset"]
+x86_64_nr = 296
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 70
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "rt_tgsigqueueinfo"
+status = "absent"
+group = "signals"
+target_tier = 1
+args = ["Pid", "Pid", "Signal", "Ptr"]
+x86_64_nr = 297
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 240
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "perf_event_open"
+tier = 4
+status = "refused"
+refusal_errno = "ENOSYS"
+group = "refused_by_design"
+target_tier = 4
+args = ["Ptr", "Pid", "Int", "Fd", "Flags"]
+x86_64_nr = 298
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 241
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "recvmmsg"
+status = "absent"
+group = "sockets"
+target_tier = 1
+args = ["Fd", "MutPtr", "U64", "Flags", "Ptr"]
+x86_64_nr = 299
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 243
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fanotify_init"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Flags", "Flags"]
+x86_64_nr = 300
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 262
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fanotify_mark"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Fd", "Flags", "U64", "DirFd", "CStr"]
+x86_64_nr = 301
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 263
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "prlimit64"
+status = "absent"
+group = "limits_info"
+target_tier = 0
+args = ["Pid", "Cmd", "Ptr", "MutPtr"]
+x86_64_nr = 302
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 261
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "name_to_handle_at"
+status = "absent"
+group = "unclassified_absent"
+args = ["DirFd", "CStr", "MutPtr", "MutPtr", "Flags"]
+x86_64_nr = 303
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 264
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "open_by_handle_at"
+status = "absent"
+group = "unclassified_absent"
+args = ["DirFd", "Ptr", "Flags"]
+x86_64_nr = 304
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 265
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "clock_adjtime"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Id", "MutPtr"]
+x86_64_nr = 305
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 266
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "syncfs"
+status = "absent"
+group = "durability"
+target_tier = 0
+args = ["Fd"]
+x86_64_nr = 306
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 267
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sendmmsg"
+status = "absent"
+group = "sockets"
+target_tier = 1
+args = ["Fd", "MutPtr", "U64", "Flags"]
+x86_64_nr = 307
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 269
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setns"
+status = "absent"
+group = "namespaces"
+target_tier = 3
+args = ["Fd", "Flags"]
+x86_64_nr = 308
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 268
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getcpu"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["MutPtr", "MutPtr", "Ptr"]
+x86_64_nr = 309
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 168
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "process_vm_readv"
+status = "absent"
+group = "debugging"
+target_tier = 3
+args = ["Pid", "Ptr", "Size", "Ptr", "Size", "Flags"]
+x86_64_nr = 310
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 270
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "process_vm_writev"
+status = "absent"
+group = "debugging"
+target_tier = 3
+args = ["Pid", "Ptr", "Size", "Ptr", "Size", "Flags"]
+x86_64_nr = 311
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 271
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "kcmp"
+status = "absent"
+group = "debugging"
+target_tier = 3
+args = ["Pid", "Pid", "Cmd", "U64", "U64"]
+x86_64_nr = 312
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 272
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "finit_module"
+tier = 4
+status = "refused"
+refusal_errno = "ENOSYS"
+group = "refused_by_design"
+target_tier = 4
+args = ["Fd", "CStr", "Flags"]
+x86_64_nr = 313
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 273
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_setattr"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Pid", "Ptr", "Flags"]
+x86_64_nr = 314
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 274
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "sched_getattr"
+status = "absent"
+group = "scheduling"
+target_tier = 1
+args = ["Pid", "MutPtr", "Size", "Flags"]
+x86_64_nr = 315
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 275
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "kexec_file_load"
+tier = 4
+status = "refused"
+refusal_errno = "ENOSYS"
+group = "refused_by_design"
+target_tier = 4
+args = ["Fd", "Fd", "Size", "CStr", "Flags"]
+x86_64_nr = 320
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 294
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "bpf"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Cmd", "Ptr", "Size"]
+x86_64_nr = 321
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 280
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "execveat"
+status = "absent"
+group = "process"
+target_tier = 1
+args = ["DirFd", "CStr", "Ptr", "Ptr", "Flags"]
+x86_64_nr = 322
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 281
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "userfaultfd"
+status = "absent"
+group = "unclassified_absent"
+args = ["Flags"]
+x86_64_nr = 323
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 282
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "membarrier"
+status = "absent"
+group = "memory"
+target_tier = 1
+args = ["Cmd", "Flags", "Int"]
+x86_64_nr = 324
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 283
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mlock2"
+status = "absent"
+group = "memory"
+target_tier = 2
+args = ["Ptr", "Size", "Flags"]
+x86_64_nr = 325
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 284
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "copy_file_range"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "MutPtr", "Fd", "MutPtr", "Size", "Flags"]
+x86_64_nr = 326
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 285
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "preadv2"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "Ptr", "Size", "Offset", "Offset", "Flags"]
+x86_64_nr = 327
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 286
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "pwritev2"
+status = "absent"
+group = "file_io"
+target_tier = 1
+args = ["Fd", "Ptr", "Size", "Offset", "Offset", "Flags"]
+x86_64_nr = 328
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 287
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "pkey_mprotect"
+status = "absent"
+group = "memory"
+args = ["Ptr", "Size", "Mode", "Int"]
+x86_64_nr = 329
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 288
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "pkey_alloc"
+status = "absent"
+group = "memory"
+args = ["Flags", "Flags"]
+x86_64_nr = 330
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 289
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "pkey_free"
+status = "absent"
+group = "memory"
+args = ["Int"]
+x86_64_nr = 331
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 290
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "statx"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Flags", "Flags", "MutPtr"]
+x86_64_nr = 332
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 291
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "io_pgetevents"
+status = "absent"
+group = "unclassified_absent"
+args = ["U64", "Int", "Int", "MutPtr", "Ptr", "Ptr"]
+x86_64_nr = 333
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 292
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "rseq"
+status = "absent"
+group = "threads"
+target_tier = 3
+args = ["MutPtr", "Size", "Flags", "U64"]
+x86_64_nr = 334
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 293
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "uretprobe"
+status = "absent"
+group = "unclassified_absent"
+args = []
+x86_64_nr = 335
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
+
+[[syscalls]]
+name = "pidfd_send_signal"
+status = "absent"
+group = "event_descriptors"
+target_tier = 1
+args = ["Fd", "Signal", "Ptr", "Flags"]
+x86_64_nr = 424
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 424
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "io_uring_setup"
+status = "absent"
+group = "io_uring"
+target_tier = 3
+args = ["U64", "MutPtr"]
+x86_64_nr = 425
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 425
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "io_uring_enter"
+status = "absent"
+group = "io_uring"
+target_tier = 3
+args = ["Fd", "U64", "U64", "Flags", "Ptr", "Size"]
+x86_64_nr = 426
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 426
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "io_uring_register"
+status = "absent"
+group = "io_uring"
+target_tier = 3
+args = ["Fd", "Cmd", "Ptr", "U64"]
+x86_64_nr = 427
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 427
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "open_tree"
+status = "absent"
+group = "mounts"
+target_tier = 3
+args = ["DirFd", "CStr", "Flags"]
+x86_64_nr = 428
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 428
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "move_mount"
+status = "absent"
+group = "mounts"
+target_tier = 3
+args = ["DirFd", "CStr", "DirFd", "CStr", "Flags"]
+x86_64_nr = 429
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 429
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fsopen"
+status = "absent"
+group = "mounts"
+target_tier = 3
+args = ["CStr", "Flags"]
+x86_64_nr = 430
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 430
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fsconfig"
+status = "absent"
+group = "mounts"
+target_tier = 3
+args = ["Fd", "Cmd", "CStr", "Ptr", "Int"]
+x86_64_nr = 431
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 431
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fsmount"
+status = "absent"
+group = "mounts"
+target_tier = 3
+args = ["Fd", "Flags", "Flags"]
+x86_64_nr = 432
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 432
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fspick"
+status = "absent"
+group = "mounts"
+target_tier = 3
+args = ["DirFd", "CStr", "Flags"]
+x86_64_nr = 433
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 433
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "pidfd_open"
+status = "absent"
+group = "event_descriptors"
+target_tier = 1
+args = ["Pid", "Flags"]
+x86_64_nr = 434
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 434
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "clone3"
+status = "absent"
+group = "threads"
+target_tier = 1
+args = ["Ptr", "Size"]
+x86_64_nr = 435
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 435
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "close_range"
+status = "absent"
+group = "file_io"
+target_tier = 0
+args = ["Fd", "Fd", "Flags"]
+x86_64_nr = 436
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 436
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "openat2"
+status = "absent"
+group = "paths_metadata"
+target_tier = 0
+args = ["DirFd", "CStr", "Ptr", "Size"]
+x86_64_nr = 437
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 437
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "pidfd_getfd"
+status = "absent"
+group = "event_descriptors"
+target_tier = 3
+args = ["Fd", "Fd", "Flags"]
+x86_64_nr = 438
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 438
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "faccessat2"
+status = "absent"
+group = "paths_metadata"
+target_tier = 1
+args = ["DirFd", "CStr", "Mode", "Flags"]
+x86_64_nr = 439
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 439
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "process_madvise"
+status = "absent"
+group = "memory"
+args = ["Fd", "Ptr", "Size", "Cmd", "Flags"]
+x86_64_nr = 440
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 440
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "epoll_pwait2"
+status = "absent"
+group = "readiness"
+target_tier = 0
+args = ["Fd", "MutPtr", "Int", "Ptr", "Ptr", "Size"]
+x86_64_nr = 441
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 441
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mount_setattr"
+status = "absent"
+group = "mounts"
+target_tier = 3
+args = ["DirFd", "CStr", "Flags", "Ptr", "Size"]
+x86_64_nr = 442
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 442
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "quotactl_fd"
+tier = 4
+status = "refused"
+refusal_errno = "EPERM"
+group = "refused_by_design"
+target_tier = 4
+args = ["Fd", "Cmd", "Id", "Ptr"]
+x86_64_nr = 443
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 443
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "memfd_secret"
+status = "absent"
+group = "memory_files"
+args = ["Flags"]
+x86_64_nr = 447
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 447
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "process_mrelease"
+status = "absent"
+group = "memory"
+args = ["Fd", "Flags"]
+x86_64_nr = 448
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 448
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "futex_waitv"
+status = "absent"
+group = "futex"
+target_tier = 2
+args = ["Ptr", "U64", "Flags", "Ptr", "Id"]
+x86_64_nr = 449
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 449
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "set_mempolicy_home_node"
+status = "absent"
+group = "memory"
+args = ["Ptr", "Size", "U64", "Flags"]
+x86_64_nr = 450
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 450
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "cachestat"
+status = "absent"
+group = "file_io"
+args = ["Fd", "Ptr", "MutPtr", "Flags"]
+x86_64_nr = 451
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 451
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "fchmodat2"
+status = "absent"
+group = "paths_metadata"
+target_tier = 1
+args = ["DirFd", "CStr", "Mode", "Flags"]
+x86_64_nr = 452
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 452
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "map_shadow_stack"
+status = "absent"
+group = "memory"
+target_tier = 2
+args = ["Ptr", "Size", "Flags"]
+x86_64_nr = 453
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 453
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "futex_wake"
+status = "absent"
+group = "futex"
+target_tier = 2
+args = ["Ptr", "U64", "Int", "Flags"]
+x86_64_nr = 454
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 454
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "futex_wait"
+status = "absent"
+group = "futex"
+target_tier = 2
+args = ["Ptr", "U64", "U64", "Flags", "Ptr", "Id"]
+x86_64_nr = 455
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 455
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "futex_requeue"
+status = "absent"
+group = "futex"
+target_tier = 2
+args = ["Ptr", "Flags", "Int", "Int"]
+x86_64_nr = 456
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 456
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "statmount"
+status = "absent"
+group = "mounts"
+target_tier = 3
+args = ["Ptr", "MutPtr", "Size", "Flags"]
+x86_64_nr = 457
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 457
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "listmount"
+status = "absent"
+group = "mounts"
+target_tier = 3
+args = ["Ptr", "MutPtr", "Size", "Flags"]
+x86_64_nr = 458
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 458
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "lsm_get_self_attr"
+status = "absent"
+group = "unclassified_absent"
+args = ["Id", "MutPtr", "MutPtr", "Flags"]
+x86_64_nr = 459
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 459
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "lsm_set_self_attr"
+status = "absent"
+group = "unclassified_absent"
+args = ["Id", "Ptr", "Size", "Flags"]
+x86_64_nr = 460
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 460
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "lsm_list_modules"
+status = "absent"
+group = "unclassified_absent"
+args = ["MutPtr", "MutPtr", "Flags"]
+x86_64_nr = 461
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 461
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "mseal"
+status = "absent"
+group = "memory"
+target_tier = 2
+args = ["Ptr", "Size", "Flags"]
+x86_64_nr = 462
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 462
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "setxattrat"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["DirFd", "CStr", "Flags", "CStr", "Ptr", "Size"]
+x86_64_nr = 463
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 463
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "getxattrat"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["DirFd", "CStr", "Flags", "CStr", "MutPtr", "Size"]
+x86_64_nr = 464
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 464
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "listxattrat"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["DirFd", "CStr", "Flags", "MutPtr", "Size"]
+x86_64_nr = 465
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 465
+aarch64_source = "probe:census-v1-aarch64"
+
+[[syscalls]]
+name = "removexattrat"
+status = "absent"
+group = "xattr"
+target_tier = 1
+args = ["DirFd", "CStr", "Flags", "CStr"]
+x86_64_nr = 466
+x86_64_source = "probe:census-v1-x86_64"
+aarch64_nr = 466
+aarch64_source = "probe:census-v1-aarch64"
 
 # struct stat, struct epoll_event, struct utsname, struct iovec and pipefd_pair layouts per ISA.
 # scripts/probe_linux_layouts.py produced the retained sentinel observations in linux_abi_layouts.json.

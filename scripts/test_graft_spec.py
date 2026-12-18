@@ -13,6 +13,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gen_linux_abi as gen
 import probe_linux_abi as probe
+import probe_linux_census as census_probe
 import probe_linux_constants as constant_probe
 import probe_linux_layouts as layout_probe
 
@@ -24,6 +25,7 @@ PATHS = ("status", "limits", "statm", "uid_map")
 REGISTRY = ROOT / "registries/linux_abi.toml"
 LAYOUTS = ROOT / "registries/linux_abi_layouts.json"
 CONSTANTS = ROOT / "registries/linux_abi_constants.json"
+CENSUS = ROOT / "registries/linux_abi_census.json"
 TIER0 = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0.rs"
 CONSUMER = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs"
 BOOT_SRC = ROOT / "crates/frame/fos-boot/src"
@@ -116,17 +118,54 @@ def check_registry(rows):
     if (set(rows) != {"schema", "reference", "paths", "policy", "flags", "syscalls", "layouts"}
             or type(rows["schema"]) is not int or rows["schema"] != 1 or rows["reference"] != "graft-v1"):
         raise ValueError("unsupported ABI registry")
-    numbered = [r for r in rows["syscalls"] if r.get("x86_64_source") == "probe:graft-v1-x86_64"]
-    allowed_syscall_keys = {
-        frozenset({"name", "status", "x86_64_nr", "x86_64_source", "aarch64_nr", "aarch64_source"}),
-        frozenset({"name", "status", "x86_64_nr", "x86_64_source", "aarch64_source"}),
-    }
-    if (len(numbered) != 22 or {r["name"] for r in numbered} != set(probe.CALLS)
-            or any(r["status"] != "absent" or frozenset(r) not in allowed_syscall_keys
-                   for r in rows["syscalls"])):
-        raise ValueError("wrong syscall inventory")
+    census = json.loads(CENSUS.read_text())
     observed = json.loads(CONSTANTS.read_text())
-    check_constant_rows([r for r in rows["syscalls"] if r not in numbered], observed, "syscalls",
+    census_union = set(census["x86_64"]["syscalls"]) | set(census["aarch64"]["syscalls"])
+    if len(rows["syscalls"]) != len(census_union) or {r["name"] for r in rows["syscalls"]} != census_union:
+        raise ValueError("wrong syscall inventory")
+    numbered = [r for r in rows["syscalls"] if r.get("x86_64_source") == "probe:graft-v1-x86_64"]
+    const_syscalls = [r for r in rows["syscalls"] if r.get("x86_64_source") == "probe:constants-v1-x86_64"]
+    census_syscalls = [r for r in rows["syscalls"] if r.get("x86_64_source") == "probe:census-v1-x86_64"]
+    if (len(numbered) != 22 or {r["name"] for r in numbered} != set(probe.CALLS)
+            or len(numbered) + len(const_syscalls) + len(census_syscalls) != len(census_union)):
+        raise ValueError("wrong syscall inventory")
+    for row in rows["syscalls"]:
+        name = row["name"]
+        group = row.get("group")
+        args = row.get("args")
+        if (group not in gen.VALID_SYSCALL_GROUPS
+                or not isinstance(args, list) or len(args) > 6
+                or any(a not in gen.VALID_ARG_KINDS for a in args)):
+            raise ValueError(f"wrong syscall classification {name}")
+        status = row.get("status")
+        if status == "refused":
+            if (row.get("tier") != 4 or row.get("target_tier") != 4
+                    or group != "refused_by_design"
+                    or row.get("refusal_errno") not in gen.VALID_REFUSAL_ERRNOS):
+                raise ValueError(f"wrong refused syscall {name}")
+            if row in numbered or row in const_syscalls:
+                raise ValueError("wrong syscall inventory")
+        elif status == "absent":
+            if ("tier" in row or "refusal_errno" in row or group == "refused_by_design"
+                    or ("target_tier" in row and (type(row["target_tier"]) is not int or not 0 <= row["target_tier"] <= 3))
+                    or (group == "unclassified_absent" and "target_tier" in row)):
+                raise ValueError(f"wrong absent syscall {name}")
+        else:
+            raise ValueError("wrong syscall inventory")
+        for isa in ARCHES:
+            isa_calls = census[isa]["syscalls"]
+            if name in isa_calls:
+                if row.get(f"{isa}_nr") != isa_calls[name]:
+                    raise ValueError(f"wrong census syscall {isa}.{name}")
+            else:
+                if f"{isa}_nr" in row or row.get(f"{isa}_source") != ABSENT_SYSCALL_SOURCE:
+                    raise ValueError(f"wrong absent ISA syscall {isa}.{name}")
+    # Strip classification keys when verifying exact constants-v1 provenance on the 63 constant syscalls.
+    stripped_const = [
+        {k: v for k, v in r.items() if k not in ("group", "target_tier", "args")}
+        for r in const_syscalls
+    ]
+    check_constant_rows(stripped_const, observed, "syscalls",
                         {"syscalls": constant_probe.expected_syscalls("x86_64")})
     flags = [r for r in rows["flags"] if r.get("group") == "open" and r.get("name") in ACCESS_PUBLISHED]
     check_constant_rows([r for r in rows["flags"] if r not in flags], observed, "flags",
@@ -358,13 +397,16 @@ def generated_modes(module, isa, digest):
 
 
 def check_dispatch(module, isa, reference):
-    """Walk the emitted number -> index -> entry chain, independently of extraction."""
+    """Walk the emitted number -> index -> entry chain, decoder, fuzzing, coverage and §14.2 reqs."""
     constants = re.findall(r"^pub const SYS_(\w+): u64 = (\d+);$", module, re.M)
     all_entries = re.findall(
-        r'^    SyscallEntry \{ name: "(\w+)", tier: None, status: "absent", number: (Some\(\d+\)|None), '
-        r'handler: "", probe: None, source: "([^"]+)" \},$', module, re.M)
+        r'^    SyscallEntry \{ name: "(\w+)", tier: (Some\(4\)|None), status: "(absent|refused)", '
+        r'number: (Some\(\d+\)|None), handler: "", probe: None, source: "([^"]+)", '
+        r'group: "(\w+)", target_tier: (?:Some\(\d+\)|None), '
+        r'refusal_errno: (?:Some\("(?:EPERM|ENOSYS)"\)|None), args: &\[[^\]]*\] \},$', module, re.M)
     arms = re.findall(r"^        SYS_(\w+) => SYSCALLS.get\((\d+)\),$", module, re.M)
-    expected_total = 22 + len(constant_probe.expected_syscalls("x86_64"))
+    census = json.loads(CENSUS.read_text())
+    expected_total = len(set(census["x86_64"]["syscalls"]) | set(census["aarch64"]["syscalls"]))
     if (not len(constants) == len(arms) == len(reference)
             or len(all_entries) != expected_total
             or len(dict(arms)) != len(arms) or len(dict(constants)) != len(constants)
@@ -376,19 +418,59 @@ def check_dispatch(module, isa, reference):
         symbol = name.upper()
         index = int(lookup.get(symbol, len(all_entries)))
         if (values.get(symbol) != str(number) or index >= len(all_entries)
-                or all_entries[index] != (name, f"Some({number})", source)):
+                or (all_entries[index][0], all_entries[index][3], all_entries[index][4])
+                != (name, f"Some({number})", source)):
             raise ValueError(f"wrong dispatch for {isa} {name}")
-    absent_entries = [name for name, nr, _ in all_entries if nr == "None"]
-    expected_absent = list(constant_probe.SYSCALLS_X86_ONLY) if isa == "aarch64" else []
-    if sorted(absent_entries) != sorted(expected_absent):
+    absent_entries = [entry[0] for entry in all_entries if entry[3] == "None"]
+    expected_absent = sorted(set(census["x86_64"]["syscalls"]) - set(census[isa]["syscalls"]))
+    if sorted(absent_entries) != expected_absent:
         raise ValueError(f"wrong absent syscalls for {isa}")
+    fuzz_entries = re.findall(r'^    FuzzSyscallDesc \{ name: "(\w+)", number: (\d+),', module, re.M)
+    if len(fuzz_entries) != len(reference):
+        raise ValueError(f"incomplete fuzz descriptions for {isa}")
+    req_ids = re.findall(r'^    NucleusInterfaceReq \{ id: "(GFT-REQ-\d+)",', module, re.M)
+    if len(req_ids) != len(gen.NUCLEUS_INTERFACE_REQUIREMENTS):
+        raise ValueError(f"incomplete nucleus interface requirements for {isa}")
+    if "pub fn decode_after_filter(" not in module or "pub const COVERAGE_TIERS:" not in module:
+        raise ValueError(f"missing decoder or coverage table for {isa}")
 
 
 def dispatch_reference(isa, numbers):
-    """The 22 traced numbers plus the retained constants-probe syscall numbers for this ISA."""
+    """The 22 traced numbers, constants-probe numbers, and remaining census numbers for this ISA."""
     extra = json.loads(CONSTANTS.read_text())[isa]["syscalls"]
-    return {**{n: (v, f"probe:graft-v1-{isa}") for n, v in numbers.items()},
-            **{n: (v, f"probe:constants-v1-{isa}") for n, v in extra.items()}}
+    census_calls = json.loads(CENSUS.read_text())[isa]["syscalls"]
+    out = {n: (v, f"probe:census-v1-{isa}") for n, v in census_calls.items()}
+    out.update({n: (v, f"probe:constants-v1-{isa}") for n, v in extra.items()})
+    out.update({n: (v, f"probe:graft-v1-{isa}") for n, v in numbers.items()})
+    return out
+
+
+def probe_census():
+    """Observe the full per-ISA Linux syscall census afresh and compare with retained and generated."""
+    expected_count = 0
+    try:
+        observation = census_probe.observe()
+        isa = observation["isa"]
+        retained = json.loads(CENSUS.read_text())[isa]
+        expected_count = len(retained["syscalls"])
+        rows, digest = gen.load_toml_strict(REGISTRY)
+        check_registry(rows)
+        module = gen.render_rust_module(gen.validate_and_extract(rows, isa), digest)
+        ref_v1 = gen.reference_numbers(isa)
+        check_dispatch(module, isa, dispatch_reference(isa, ref_v1))
+        first = next((k for k in sorted(retained) if retained[k] != observation[k]), None)
+    except (OSError, subprocess.TimeoutExpired):
+        print(json.dumps(dict(status="unavailable", expected=expected_count, verified=0)))
+        return 2
+    except (ValueError, gen.ValidationError, KeyError, TypeError) as error:
+        print(json.dumps(dict(status="failed", expected=expected_count, verified=0, reason=str(error).split(" ")[-1])))
+        return 1
+    print(json.dumps(dict(isa=isa, source=observation["source"], registry_sha256=digest,
+                          observer_sha256=observation["observer_sha256"],
+                          status="passed" if first is None else "failed", first_difference=first,
+                          expected=expected_count, verified=len(observation["syscalls"]) if first is None else 0,
+                          module_sha256=hashlib.sha256(module.encode()).hexdigest())))
+    return 0 if first is None else 1
 
 
 def probe_dispatch():
@@ -920,7 +1002,8 @@ class GraftSpec(unittest.TestCase):
                         continue
                     label = f"{section}.{row['group']}.{row['name']}" if section == "flags" else \
                         f"syscalls.{row['name']}"
-                    for field, value, reason in ((f"{isa}_{key}", row[f"{isa}_{key}"] + 1, "UntraceableConstant"),
+                    bad_val = 498 if section == "syscalls" else row[f"{isa}_{key}"] + 1
+                    for field, value, reason in ((f"{isa}_{key}", bad_val, "UntraceableConstant"),
                                                  (f"{isa}_source", f"probe:constants-v2-{isa}", "UntraceableConstant"),
                                                  (f"{isa}_source", f"probe:constants-v1-{other}",
                                                   "UnsupportedAbiSource")):
@@ -928,12 +1011,13 @@ class GraftSpec(unittest.TestCase):
                         rows[section][index][field] = value
                         with self.assertRaisesRegex(gen.ValidationError, f"{re.escape(label)} .*{reason}"):
                             gen.validate_and_extract(rows, isa)
-                        with self.assertRaisesRegex(ValueError, "wrong constant"):
+                        with self.assertRaisesRegex(ValueError, "wrong (?:constant|census syscall|syscall inventory)"):
                             check_registry(rows)
                         gen.validate_and_extract(rows, other)
                     rows = copy.deepcopy(self.rows)
                     del rows[section][index]
-                    with self.assertRaisesRegex(gen.ValidationError, "MissingConstant"):
+                    expected_missing = "MissingSyscall" if section == "syscalls" else "MissingConstant"
+                    with self.assertRaisesRegex(gen.ValidationError, expected_missing):
                         gen.validate_and_extract(rows, isa)
         self.assertEqual(observed["x86_64"]["errno"], observed["aarch64"]["errno"])
         self.assertNotEqual(observed["x86_64"]["syscalls"], observed["aarch64"]["syscalls"])
@@ -1028,11 +1112,131 @@ class GraftSpec(unittest.TestCase):
                         "linux_abi::aarch64::layout::pipefd_pair"):
             bypass = text.replace(removed, "/* removed */")
             self.assertIn(f"missing {removed}", consumer_bypasses(bypass))
-        # A status change is a registry fact the inventory check refuses.
+        # A status change on a non-refused call or Tier 4 refusal is rejected by the inventory check.
         rows = copy.deepcopy(self.rows)
-        next(r for r in rows["syscalls"] if r["name"] == "exit_group").update(status="refused", tier=4)
+        next(r for r in rows["syscalls"] if r["name"] == "exit_group").update(
+            status="refused", tier=4, target_tier=4, group="refused_by_design", refusal_errno="EPERM",
+        )
         with self.assertRaisesRegex(ValueError, "wrong syscall inventory"):
             check_registry(rows)
+
+    def test_census_rows_cover_every_assigned_syscall_per_isa(self):
+        """fos-sa9y: full per-ISA census binds every assigned syscall; Arm omissions fail coverage."""
+        census = json.loads(CENSUS.read_text())
+        self.assertEqual(len(census["x86_64"]["syscalls"]), 379)
+        self.assertEqual(len(census["aarch64"]["syscalls"]), 322)
+        for name in ("bpf", "io_uring_setup", "clone"):
+            idx = next(i for i, r in enumerate(self.rows["syscalls"]) if r["name"] == name)
+            # Omit Arm number while x86_64 remains valid.
+            omitted_arm = copy.deepcopy(self.rows)
+            del omitted_arm["syscalls"][idx]["aarch64_nr"]
+            self.assertEqual(len(gen.validate_and_extract(omitted_arm, "x86_64")["syscalls"]), 379)
+            with self.assertRaisesRegex(gen.ValidationError, f"syscalls.{name} .*(UntraceableCensus|MissingSyscallNumber)"):
+                gen.validate_and_extract(omitted_arm, "aarch64")
+            # Mutate Arm-only number to an unassigned slot while x86_64 remains valid.
+            mutated_arm = copy.deepcopy(self.rows)
+            mutated_arm["syscalls"][idx]["aarch64_nr"] = 498
+            self.assertEqual(len(gen.validate_and_extract(mutated_arm, "x86_64")["syscalls"]), 379)
+            with self.assertRaisesRegex(gen.ValidationError, f"syscalls.{name} .*(UntraceableCensus|WrongSyscallNumber)"):
+                gen.validate_and_extract(mutated_arm, "aarch64")
+            # Delete the row entirely: both ISAs reject with MissingSyscall.
+            deleted = copy.deepcopy(self.rows)
+            del deleted["syscalls"][idx]
+            for isa in ARCHES:
+                with self.assertRaisesRegex(gen.ValidationError, f"syscalls.{name} .*MissingSyscall"):
+                    gen.validate_and_extract(deleted, isa)
+        # Fabricate an aarch64 number on an x86_64-only Tier 4 call (`iopl`).
+        iopl_idx = next(i for i, r in enumerate(self.rows["syscalls"]) if r["name"] == "iopl")
+        fake_arm = copy.deepcopy(self.rows)
+        fake_arm["syscalls"][iopl_idx]["aarch64_nr"] = 172
+        fake_arm["syscalls"][iopl_idx]["aarch64_source"] = "probe:census-v1-aarch64"
+        with self.assertRaisesRegex(gen.ValidationError, "syscalls.iopl .*UntraceableCensus"):
+            gen.validate_and_extract(fake_arm, "aarch64")
+
+    def test_census_observation_rechecks_its_own_derivation(self):
+        """fos-sa9y: corrupted census JSON or malformed strace scan logs fail closed."""
+        import tempfile
+        original = json.loads(CENSUS.read_text())
+
+        def corrupt(edit):
+            data = copy.deepcopy(original)
+            edit(data)
+            return json.dumps(data)
+
+        cases = (
+            corrupt(lambda d: d["aarch64"].update(scan_limit=64)),
+            corrupt(lambda d: d["aarch64"].update(observer_sha256="0" * 64)),
+            corrupt(lambda d: d["aarch64"].update(source="probe:census-v1-x86_64")),
+            corrupt(lambda d: d["aarch64"]["syscalls"].update(bpf=d["aarch64"]["syscalls"]["read"])),
+            corrupt(lambda d: d["aarch64"]["syscalls"].update(bpf=512)),
+            corrupt(lambda d: d["aarch64"].update(syscalls={"read": 63, "write": 64})),
+            corrupt(lambda d: d.pop("x86_64")),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "census.json"
+            saved = gen.CENSUS_OBSERVATIONS
+            gen.CENSUS_OBSERVATIONS = path
+            try:
+                for text in cases:
+                    path.write_text(text)
+                    with self.assertRaisesRegex(gen.ValidationError, "census_reference .*InvalidObservation"):
+                        gen.validate_and_extract(self.rows, "aarch64")
+                path.write_text(json.dumps(original))
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["syscalls"]), 379)
+            finally:
+                gen.CENSUS_OBSERVATIONS = saved
+        # Unit-test parse_scan_log error handling.
+        baseline = {"read": 0, "write": 1, "exit_group": 231}
+        valid_lines = [f"[{i:4d}] call_{i}(-1) = -1 ENOSYS (INJECTED)" for i in range(2, 260) if i != 231]
+        parsed = census_probe.parse_scan_log("\n".join(valid_lines), baseline)
+        self.assertEqual(len(parsed), 260)
+        for bad_log, reason in (
+            ("\n".join(valid_lines[:10]), "census_too_small"),
+            ("\n".join(valid_lines + ["[   2] dup_call(-1) = -1 ENOSYS (INJECTED)"]), "duplicate_nr_2"),
+            ("\n".join(valid_lines + ["[ 512] oob_call(-1) = -1 ENOSYS (INJECTED)"]), "nr_out_of_range"),
+        ):
+            with self.assertRaisesRegex(census_probe.ProbeError, reason):
+                census_probe.parse_scan_log(bad_log, baseline)
+
+    def test_tier_boundaries_refusals_decoders_and_interface_requirements(self):
+        """fos-sa9y: tier boundaries, Tier 4 refusals, argument decoders, fuzzing, coverage, §14.2 reqs."""
+        bpf_idx = next(i for i, r in enumerate(self.rows["syscalls"]) if r["name"] == "bpf")
+        # Tier 4 refusal cannot be silently promoted or stripped of errno.
+        for mutate, reason in (
+            (lambda r: r.update(tier=0), "InvalidTier"),
+            (lambda r: r.update(refusal_errno="EINVAL"), "InvalidRefusalErrno"),
+            (lambda r: r.pop("refusal_errno"), "InvalidRefusalErrno"),
+            (lambda r: r.update(group="sockets"), "InvalidTier"),
+            (lambda r: r.update(args=["KernelPtr"]), "InvalidArgs"),
+            (lambda r: r.update(args=["U64"] * 7), "InvalidArgs"),
+        ):
+            bad = copy.deepcopy(self.rows)
+            mutate(bad["syscalls"][bpf_idx])
+            with self.assertRaisesRegex(gen.ValidationError, f"syscalls.bpf .*{reason}"):
+                gen.validate_and_extract(bad, "x86_64")
+        # Verify generated per-ISA tables cover decoders, LAB.09 fuzzing, Appendix B coverage, §14.2 reqs.
+        valid_groups = set(gen.VALID_SYSCALL_GROUPS)
+        for req_id, _sec, _summary, groups in gen.NUCLEUS_INTERFACE_REQUIREMENTS:
+            self.assertTrue(groups and set(groups) <= valid_groups, req_id)
+        for isa, expected_present in (("x86_64", 379), ("aarch64", 322)):
+            module = gen.render_rust_module(gen.validate_and_extract(self.rows, isa), self.digest)
+            fuzz_count = len(re.findall(r"^    FuzzSyscallDesc \{", module, re.M))
+            self.assertEqual(fuzz_count, expected_present)
+            tier_rows = re.findall(
+                r"^    CoverageTierRow \{ target_tier: (?:Some\(\d+\)|None), total_registered: (\d+), "
+                r"present_on_isa: (\d+), implemented: (\d+), partial: (\d+), refused: (\d+), absent: (\d+) \},$",
+                module, re.M,
+            )
+            self.assertEqual(len(tier_rows), 6)
+            self.assertEqual(sum(int(r[0]) for r in tier_rows), 379)
+            self.assertEqual(sum(int(r[1]) for r in tier_rows), expected_present)
+            self.assertEqual(sum(int(r[2]) for r in tier_rows), 0)
+            self.assertEqual(sum(int(r[4]) for r in tier_rows), 21)
+            self.assertEqual(sum(int(r[5]) for r in tier_rows), 358)
+            group_rows = re.findall(r"^    CoverageGroupRow \{", module, re.M)
+            self.assertEqual(len(group_rows), len(gen.VALID_SYSCALL_GROUPS))
+            self.assertIn("pub fn decode_after_filter(", module)
+            self.assertIn("pub const NUCLEUS_INTERFACE_REQUIREMENTS:", module)
 
     def test_fos_boot_consumes_only_generated_tables(self):
         """fos-58ky4: fos-boot holds zero handwritten Linux ABI constants, layouts, or syscall tables."""
@@ -1090,7 +1294,7 @@ class GraftSpec(unittest.TestCase):
             with self.assertRaisesRegex(gen.ValidationError, "WrongObservation"):
                 gen.validate_and_extract(rows, isa)
             rows = copy.deepcopy(self.rows)
-            rows["syscalls"][0].update(status="implemented", tier=0, handler="fixture::read")
+            rows["syscalls"][0].update(status="implemented", tier=0, target_tier=0, handler="fixture::read")
             rows["syscalls"][0][f"{isa}_probe"] = source
             with self.assertRaisesRegex(gen.ValidationError, "UnsupportedAbiSource"):
                 gen.validate_and_extract(rows, isa)
@@ -1140,4 +1344,6 @@ if __name__ == "__main__":
         sys.exit(probe_layouts())
     if sys.argv[1:] == ["--probe-constants"]:
         sys.exit(probe_constants())
+    if sys.argv[1:] == ["--probe-census"]:
+        sys.exit(probe_census())
     unittest.main()

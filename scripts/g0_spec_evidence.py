@@ -81,6 +81,9 @@ FROZEN_INPUT_PATHS: tuple[str, ...] = (
     "docs/spec/locking.md",
     "registries/linux_abi.toml",
     "registries/linux_abi_observations.json",
+    "registries/linux_abi_layouts.json",
+    "registries/linux_abi_constants.json",
+    "registries/linux_abi_census.json",
     "registries/unsafe-crates.toml",
     "registries/unsafe_ledger.toml",
     "crates/frame/fos-frame-sync/CONTRACT.md",
@@ -90,7 +93,7 @@ FROZEN_INPUT_PATHS: tuple[str, ...] = (
 CASES: tuple[tuple[str, int, str], ...] = (
     ("gov04-core-three-specs", 0, "specs=3/3 sections=7/7 links=ok"),
     ("gov04-all-package-contracts", 0, "contracts=ok defects=0"),
-    ("gft01-spec-and-abi-tables", 0, "spec=graft.md arches=x86_64,aarch64 syscalls=85 flags=93"),
+    ("gft01-spec-and-abi-tables", 0, "spec=graft.md arches=x86_64,aarch64 syscalls=379 flags=93"),
     ("sec01-spec-and-threat-matrix", 0, "spec=security.md actors=10 families=8 boundaries=15"),
     ("frm18-spec-and-sync-contract", 0, "spec=locking.md crate=fos-frame-sync ledger=ok"),
     ("neg-omit-failures-nerve", 1, "incomplete_contract=docs/spec/nerve.md reason=missing_failures"),

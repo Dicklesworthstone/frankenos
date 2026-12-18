@@ -135,9 +135,27 @@ their own ISA's retained value, and each observed value needs a row. The
 values agree on both ISAs except the exit numbers. The process-exit
 calls stay absent.
 
-The generator writes the module Tier 0 consumes,
-`crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`, for both ISAs
-at once. Each ISA gets a number-to-call lookup, and every flag is typed for the
+The generator writes the per-architecture tables (`x86_64.rs` and `aarch64.rs`)
+and the module Tier 0 and `fos-boot` consume,
+`crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`, from one
+registry (`registries/linux_abi.toml`). The full per-ISA Linux `6.12.121`
+syscall census is observed from the outside by `scripts/probe_linux_census.py`
+via `strace -n` fault-injected scanning across `0..512` (zero kernel handlers
+executed, plus direct unassigned-tail `ENOSYS` confirmation) and retained in
+`registries/linux_abi_census.json` (`379` `x86_64` calls, `322` `aarch64` calls,
+`57` `x86_64`-only calls citing `syscalls(2)` on `aarch64`). Every row carries
+its Appendix B functional group (`30` groups), planned delivery tier (`target_tier`),
+closed-vocabulary argument signature (`args`, `0..=6` `ArgKind` entries from
+POSIX and manual pages), and live status: the `21` permanent Tier 4 policy
+refusals of Appendix B.3 (`status = "refused"`, `tier = 4`, `refusal_errno` in
+`{"EPERM", "ENOSYS"}`), and all other `358` calls kept `status = "absent"` at G0
+until real handlers qualify. From that single registry, `scripts/gen_linux_abi.py`
+emits per-ISA number lookup (`lookup_after_filter`), typed argument decoders
+(`ArgKind`, `DecodedArg`, `DecodeOutcome`, `decode_after_filter`), `LAB.09`
+fuzzing descriptors (`FUZZ_DESCRIPTIONS`), Appendix B coverage summaries
+(`COVERAGE_TIERS`, `COVERAGE_GROUPS`), and the twelve §14.2 Nucleus interface
+requirements (`NUCLEUS_INTERFACE_REQUIREMENTS`, `GFT-REQ-01`..`GFT-REQ-12`).
+Each ISA gets a number-to-call lookup, and every flag is typed for the
 Graft boundary. A flag sits in the shared module only while both ISAs observe
 the same value. A divergent flag therefore stops compiling instead of borrowing
 the other ISA's value. Tier 0 re-exports the generated names and defines no
@@ -146,7 +164,9 @@ module and requires it byte for byte. It rejects a hand edit, a lookup missing
 one Arm row, a handwritten constant in Tier 0 and a changed call status.
 `fos-boot` consumes the same generated `linux_abi` module (`fos-58ky4`,
 enforced by `scripts/test_graft_spec.py`), with zero handwritten Linux ABI
-constants, layouts or numbered dispatch tables.
+constants, layouts or numbered dispatch tables. `registry-check` independently
+verifies `registries/linux_abi_census.json` against `registries/linux_abi.toml`,
+tier/refusal boundaries, argument kinds, and `FOS-INV-10` Graft dependency edges.
 
 Capture the raw entry including architecture, instruction pointer, call
 number and six full-width arguments. Run the inherited filter stack first,
@@ -210,6 +230,15 @@ On each Linux ISA, as root with devpts mounted, run
 consumed constant afresh. It compares them with the retained observation and
 with the generated consumer module, and names the first differing key or the
 stale module. A host without a pseudo-terminal, strace or root exits 2.
+On each Linux ISA, as root with strace installed, run
+`python3 -IB scripts/test_graft_spec.py --probe-census`. It runs the full
+fault-injected `0..512` syscall census afresh, checks unassigned tail numbers
+for `ENOSYS`, and compares every observed number with `registries/linux_abi_census.json`
+and the generated per-ISA tables.
+Run `python3 -IB scripts/test_gft01_e2e.py` (`fos-2zrp`) for the integrated
+GFT.01 end-to-end suite joining the `fos-bju3` and `fos-sa9y` rows, dual-arch
+`rustc -D warnings` compilation, live decoder/refusal/absent/unknown execution,
+`FOS-INV-10` forbidden Graft dependency-edge rejection, and clean replay.
 On each Linux ISA run `python3 -IB scripts/test_graft_spec.py --probe-open-modes`.
 The probe reports only the ISA, source and registry digests, case, operation, expected
 and observed result, and counts. Unsupported hosts exit 2.
@@ -224,5 +253,8 @@ give no Graft or Native credit.
 ## Open questions
 
 The owner retains the §32.7 header-licensing decision. Admit no header
-constants. GFT.01 still owes the complete registry, generated tables and
-interface requirements. LAB.07 and LAB.13 own workload and trace comparison.
+constants. GFT.01 delivers the clean-room specification, full two-ISA syscall
+census, generated tables, argument decoders, LAB.09 fuzzing descriptors,
+Appendix B coverage summaries, §14.2 interface requirements and `FOS-INV-10`
+edge checks; all non-refused calls remain `absent` until real handlers qualify
+at G1+. LAB.07 and LAB.13 own workload and trace comparison.
