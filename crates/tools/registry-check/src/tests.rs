@@ -998,8 +998,11 @@ aarch64_source = "probe:other-aarch64"
                 ParseError,
             ),
             (
-                live.linux_layouts
-                    .replacen("\"byte_identical\": true", "\"byte_identical\": false", 1),
+                live.linux_layouts.replacen(
+                    "\"byte_identical\": true",
+                    "\"byte_identical\": false",
+                    1,
+                ),
                 "layout_reference",
                 ParseError,
             ),
@@ -1116,7 +1119,11 @@ aarch64_source = "probe:other-aarch64"
         let err = check_registry_texts(&bad_census_nr.as_texts(), &[], &edges).unwrap_err();
         assert_eq!(
             (err.group, err.key.as_str(), err.reason),
-            (RegistryGroup::LinuxAbi, "syscalls.bpf:aarch64", UnsupportedAbiSource)
+            (
+                RegistryGroup::LinuxAbi,
+                "syscalls.bpf:aarch64",
+                UnsupportedAbiSource
+            )
         );
         // Deleting one Arm-present census syscall fails with MissingAbiSource.
         let bpf_pos = live
@@ -1133,21 +1140,31 @@ aarch64_source = "probe:other-aarch64"
         let err = check_registry_texts(&dropped_bpf.as_texts(), &[], &edges).unwrap_err();
         assert_eq!(
             (err.group, err.key.as_str(), err.reason),
-            (RegistryGroup::LinuxAbi, "syscalls.bpf:x86_64", MissingAbiSource)
+            (
+                RegistryGroup::LinuxAbi,
+                "syscalls.bpf:x86_64",
+                MissingAbiSource
+            )
         );
         // Invalid ArgKind or >6 args fails with ParseError.
         let mut bad_arg = live.clone();
-        bad_arg.linux_abi = bad_arg
-            .linux_abi
-            .replacen("args = [\"Cmd\", \"Ptr\", \"Size\"]", "args = [\"BogusArg\"]", 1);
+        bad_arg.linux_abi = bad_arg.linux_abi.replacen(
+            "args = [\"Cmd\", \"Ptr\", \"Size\"]",
+            "args = [\"BogusArg\"]",
+            1,
+        );
         assert_ne!(bad_arg.linux_abi, live.linux_abi);
         let err = check_registry_texts(&bad_arg.as_texts(), &[], &edges).unwrap_err();
-        assert_eq!((err.group, err.reason), (RegistryGroup::LinuxAbi, ParseError));
+        assert_eq!(
+            (err.group, err.reason),
+            (RegistryGroup::LinuxAbi, ParseError)
+        );
         // Corrupted census JSON fails closed on census_reference.
         let mut bad_census_json = live.clone();
-        bad_census_json.linux_census = bad_census_json
-            .linux_census
-            .replacen("\"scan_limit\": 512,", "\"scan_limit\": 64,", 1);
+        bad_census_json.linux_census =
+            bad_census_json
+                .linux_census
+                .replacen("\"scan_limit\": 512,", "\"scan_limit\": 64,", 1);
         let err = check_registry_texts(&bad_census_json.as_texts(), &[], &edges).unwrap_err();
         assert_eq!(
             (err.group, err.key.as_str(), err.reason),

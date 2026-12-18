@@ -8,6 +8,7 @@ use fos_nucleus_region::graft_signals::{
 
 #[test]
 fn fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn() {
+    fos_nucleus_region::graft_tier0::verify_generated_abi_dispatch_both_isas();
     let mut p = SignalProcess::new(10, 10, 10, 0x4000);
     // Block SIGUSR2, leave SIGUSR1 unblocked; handler for SIGUSR1 masks SIGINT while running
     p.set_blocked_mask(sig_bit(SIGUSR2));

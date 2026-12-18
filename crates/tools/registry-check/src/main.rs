@@ -807,11 +807,11 @@ fn run() -> ExitCode {
             Ok(s) => s,
             Err(code) => return code,
         };
-    let linux_census =
-        match read_registry(&root, "linux_abi_census.json", RegistryGroup::LinuxAbi) {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
+    let linux_census = match read_registry(&root, "linux_abi_census.json", RegistryGroup::LinuxAbi)
+    {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
 
     let Some(edges) = edges_path
         .as_deref()

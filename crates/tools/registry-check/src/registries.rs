@@ -607,10 +607,7 @@ fn is_dotted_version(s: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn sentinel_events_call(
-    events: &[json::Value],
-    expected_len: usize,
-) -> Option<(&str, u64)> {
+fn sentinel_events_call(events: &[json::Value], expected_len: usize) -> Option<(&str, u64)> {
     if events.len() != expected_len {
         return None;
     }
@@ -738,7 +735,11 @@ fn sentinel_layout(
         ("epoll_event", &SENTINEL_EPOLL_FIELDS, LayoutMode::Packed),
         ("utsname", &SENTINEL_UTSNAME_FIELDS, LayoutMode::ByteArray),
         ("iovec", &SENTINEL_IOVEC_FIELDS, LayoutMode::Natural),
-        ("pipefd_pair", &SENTINEL_PIPEFD_PAIR_FIELDS, LayoutMode::Natural),
+        (
+            "pipefd_pair",
+            &SENTINEL_PIPEFD_PAIR_FIELDS,
+            LayoutMode::Natural,
+        ),
     ];
     if layouts.len() != specs.len() {
         return None;
@@ -785,7 +786,8 @@ fn sentinel_layout(
             let comp = compilers.get(cname)?.as_obj()?;
             let version = comp.get("version").and_then(json::Value::as_str)?;
             let c_events = comp.get("events")?.as_arr()?;
-            let byte_identical = matches!(comp.get("byte_identical"), Some(json::Value::Bool(true)));
+            let byte_identical =
+                matches!(comp.get("byte_identical"), Some(json::Value::Bool(true)));
             let comp_stat_obj = comp.get("stat")?.as_obj()?;
             if comp.len() != 4 || !is_dotted_version(version) || !byte_identical {
                 return None;

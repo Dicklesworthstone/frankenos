@@ -4003,10 +4003,10 @@ impl GraftZoneExec {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
+/// Runtime verification helper invoked by `fos-nucleus-region` integration tests (`fos-zfp6a` + `fos-sa9y`):
+/// exercises generated `utsname`, `O_ACCMODE`, `pipefd_pair`, `iovec`, per-ISA census lookup,
+/// typed argument decoding, Tier 4 refusal dispositions, and §14.2 interface requirements on both ISAs.
+pub fn verify_generated_abi_dispatch_both_isas() {
     fn syscall_nr(isa: TargetIsa, target: Tier0Call) -> u64 {
         for nr in 0..512u64 {
             if decode_probed_syscall(isa, nr) == Some(target) {
@@ -4015,17 +4015,35 @@ mod tests {
         }
         panic!("missing syscall number for {isa:?} {target:?}");
     }
+    let mut budget = AllocBudget::unlimited();
+    let rw = PagePerm {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+        // fos-sa9y: verify generated census lookup, Tier 4 refusal disposition, argument decoder, and §14.2 reqs.
+        let bpf_nr = syscall_nr(isa, Tier0Call::Bpf);
+        assert_eq!(decode_probed_syscall(isa, bpf_nr), Some(Tier0Call::Bpf));
+        let bpf_meta = linux_abi::syscall_meta(Tier0Call::Bpf);
+        assert_eq!(
+            bpf_meta.disposition,
+            linux_abi::SyscallDisposition::Refused("EPERM")
+        );
+        assert_eq!(bpf_meta.target_tier, Some(4));
+        let (decoded_bpf, bpf_argc) = linux_abi::decode_args(Tier0Call::Bpf, [5, 0x1000, 64, 0, 0, 0]);
+        assert_eq!(bpf_argc, 3);
+        assert_eq!(decoded_bpf[0], Some(linux_abi::DecodedArg::Cmd(5)));
+        assert_eq!(decoded_bpf[1], Some(linux_abi::DecodedArg::Ptr(0x1000)));
+        assert_eq!(decoded_bpf[2], Some(linux_abi::DecodedArg::Size(64)));
+        assert_eq!(
+            linux_abi::syscall_meta(Tier0Call::InitModule).disposition,
+            linux_abi::SyscallDisposition::Refused("ENOSYS")
+        );
+        assert_eq!(linux_abi::NUCLEUS_INTERFACE_REQUIREMENTS.len(), 12);
+        assert_eq!(decode_probed_syscall(isa, 99_999), None);
 
-    #[test]
-    fn fos_zfp6a_generated_layouts_and_accmode_dispatch_both_isas() {
-        let mut budget = AllocBudget::unlimited();
-        let rw = PagePerm {
-            read: true,
-            write: true,
-            exec: false,
-        };
-        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
-            let mut exec = GraftZoneExec::try_new_confined_zone(
+        let mut exec = GraftZoneExec::try_new_confined_zone(
                 Rights::READ,
                 50,
                 10_000,
@@ -4224,5 +4242,4 @@ mod tests {
             let _ = exec.graft.sys_exit(pid, 0);
             let _ = exec.close(&mut budget).expect("close");
         }
-    }
 }
