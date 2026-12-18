@@ -59,6 +59,7 @@ dependencies = [
  "fos-boot",
  "fos-frame-sync",
  "fos-lab",
+ "fos-nucleus-collections",
  "fos-nucleus-region",
  "fos-nucleus-sched",
 ]
