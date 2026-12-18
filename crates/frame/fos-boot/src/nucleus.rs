@@ -50,8 +50,14 @@ use fos_nucleus_region::gateway::{
     encode_handle,
 };
 use fos_nucleus_region::net_proto::{
-    ArpPacket, ETHERTYPE_ARP, EthHeader, L2LinkConfig, NeighborTable, NetError, decode_arp,
-    decode_eth, encode_arp, encode_eth, http_get_l2, tcp_l2_request_response,
+    ArpPacket, ETHERTYPE_ARP, EthHeader, L2LinkConfig, NeighborTable, NetError, TcpAcceptedState,
+    decode_arp, decode_eth, encode_arp, encode_eth, http_get_l2, tcp_l2_accept_request,
+    tcp_l2_request_response, tcp_l2_send_reply_and_close, udp_l2_request_response,
+};
+use fos_nucleus_region::warden::{
+    DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity, EffectProposal,
+    ExecutionProvenance, IndependentReceiver, MediationPosture, ResolvedTarget, RetryResolution,
+    StandingGrant, WardenEngine, WardenError,
 };
 use fos_nucleus_region::virtio_pci;
 use fos_nucleus_region::virtio_ring_io::{
@@ -1187,6 +1193,8 @@ pub fn read_boot_disk_context(
 pub const LAB_IP: [u8; 4] = [10, 0, 2, 15];
 /// See [`LAB_IP`].
 pub const LAB_GATEWAY: [u8; 4] = [10, 0, 2, 2];
+/// QEMU SLIRP built-in DNS resolver address.
+pub const QEMU_DNS_IP: [u8; 4] = [10, 0, 2, 3];
 /// Polls of each used ring before the gateway's answer is abandoned.
 pub const NET_POLLS: u32 = 50_000_000;
 /// Bounded per-step RX poll window during multi-frame TCP/HTTP exchanges over QEMU SLIRP.
@@ -1702,6 +1710,144 @@ pub fn http_fetch_on_nic(
         let take = body.len().min(out.len());
         out[..take].copy_from_slice(&body[..take]);
         Ok((resp.status_code, take))
+    })
+}
+
+/// Complete a wire-format IPv4/UDP datagram exchange over the claimed virtio-net NIC,
+/// copying up to `out.len()` peer reply bytes into `out`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn udp_exchange_on_nic(
+    nic: &mut dyn Nic,
+    arp: Arp,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    local_port: u16,
+    payload: &[u8],
+    out: &mut [u8],
+    max_steps: usize,
+    tx_polls: u32,
+    rx_polls: u32,
+) -> Result<usize, &'static str> {
+    if payload.is_empty() || remote_port == 0 || local_port == 0 {
+        return Err("net_arg");
+    }
+    let cfg = L2LinkConfig {
+        local_mac: arp.mac,
+        gateway_mac: arp.gateway_mac,
+        local_ip: arp.ip,
+        remote_ip,
+        local_port,
+        remote_port,
+        seed: 0xF05B_0075_u64 ^ (u64::from(local_port) << 16) ^ u64::from(remote_port),
+    };
+    run_nic_session(nic, |session| {
+        let mut budget = AllocBudget::unlimited();
+        let mut probe_err: Option<ProbeError> = None;
+        let report = udp_l2_request_response(
+            cfg,
+            payload,
+            max_steps,
+            |tx, rx| match session.step(tx, rx, tx_polls, rx_polls) {
+                Ok(got) => Ok(got),
+                Err(e) => {
+                    probe_err = Some(e);
+                    Err(NetError::InvalidTcpState)
+                }
+            },
+            &mut budget,
+        );
+        if let Some(e) = probe_err {
+            return Err(probe_reason(e));
+        }
+        let report = report.map_err(net_err_reason)?;
+        let raw = report.response.as_slice();
+        let take = raw.len().min(out.len());
+        out[..take].copy_from_slice(&raw[..take]);
+        Ok(take)
+    })
+}
+
+/// Accept one passive inbound RFC 9293 TCP connection on `local_port` over the
+/// claimed virtio-net NIC, answering ARP probes and copying the client's initial
+/// request bytes into `req_out`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_accept_on_nic(
+    nic: &mut dyn Nic,
+    arp: Arp,
+    local_port: u16,
+    accept_seq: u32,
+    req_out: &mut [u8],
+    max_steps: usize,
+    tx_polls: u32,
+    rx_polls: u32,
+) -> Result<(TcpAcceptedState, usize), &'static str> {
+    if local_port == 0 {
+        return Err("net_arg");
+    }
+    let seed = 0xF05B_5E20_u64 ^ (u64::from(accept_seq) << 16) ^ u64::from(local_port);
+    run_nic_session(nic, |session| {
+        let mut budget = AllocBudget::unlimited();
+        let mut probe_err: Option<ProbeError> = None;
+        let report = tcp_l2_accept_request(
+            arp.mac,
+            arp.ip,
+            local_port,
+            seed,
+            max_steps,
+            |tx, rx| match session.step(tx, rx, tx_polls, rx_polls) {
+                Ok(got) => Ok(got),
+                Err(e) => {
+                    probe_err = Some(e);
+                    Err(NetError::InvalidTcpState)
+                }
+            },
+            &mut budget,
+        );
+        if let Some(e) = probe_err {
+            return Err(probe_reason(e));
+        }
+        let report = report.map_err(net_err_reason)?;
+        let req = report.request.as_slice();
+        let take = req.len().min(req_out.len());
+        req_out[..take].copy_from_slice(&req[..take]);
+        Ok((report.conn, take))
+    })
+}
+
+/// Send a passive-server TCP response over an accepted connection and drive clean
+/// RFC 9293 `FIN` teardown on the claimed virtio-net NIC.
+#[inline(never)]
+pub fn tcp_reply_on_nic(
+    nic: &mut dyn Nic,
+    conn: TcpAcceptedState,
+    response: &[u8],
+    max_steps: usize,
+    tx_polls: u32,
+    rx_polls: u32,
+) -> Result<usize, &'static str> {
+    run_nic_session(nic, |session| {
+        let mut budget = AllocBudget::unlimited();
+        let mut probe_err: Option<ProbeError> = None;
+        let report = tcp_l2_send_reply_and_close(
+            conn,
+            response,
+            max_steps,
+            |tx, rx| match session.step(tx, rx, tx_polls, rx_polls) {
+                Ok(got) => Ok(got),
+                Err(e) => {
+                    probe_err = Some(e);
+                    Err(NetError::InvalidTcpState)
+                }
+            },
+            &mut budget,
+        );
+        if let Some(e) = probe_err {
+            return Err(probe_reason(e));
+        }
+        let report = report.map_err(net_err_reason)?;
+        Ok(report.bytes_sent)
     })
 }
 
@@ -2228,6 +2374,8 @@ pub const WITNESS_KIND_EXT4_RENAME: u16 = 4;
 pub const WITNESS_KIND_NET_CONNECT: u16 = 5;
 pub const WITNESS_KIND_SLOT_COMMIT: u16 = 6;
 pub const WITNESS_KIND_POLICY_DENY: u16 = 7;
+pub const WITNESS_KIND_NET_UDP: u16 = 8;
+pub const WITNESS_KIND_NET_SERVE: u16 = 9;
 pub const WITNESS_DECISION_ALLOW: u8 = 1;
 pub const WITNESS_DECISION_DENY: u8 = 2;
 
@@ -3558,6 +3706,8 @@ fn witness_kind_name(kind: u16) -> &'static [u8] {
         WITNESS_KIND_NET_CONNECT => b"net_connect",
         WITNESS_KIND_SLOT_COMMIT => b"slot_commit",
         WITNESS_KIND_POLICY_DENY => b"policy_deny",
+        WITNESS_KIND_NET_UDP => b"net_udp",
+        WITNESS_KIND_NET_SERVE => b"net_serve",
         _ => b"unknown",
     }
 }
@@ -4713,6 +4863,24 @@ pub trait LoadedIo {
         path: &str,
         out: &mut [u8],
     ) -> Result<(u16, usize), &'static str>;
+    fn net_udp(
+        &mut self,
+        remote_ip: [u8; 4],
+        port: u16,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, &'static str>;
+    fn net_tcp_accept(
+        &mut self,
+        local_port: u16,
+        accept_seq: u32,
+        req_out: &mut [u8],
+    ) -> Result<(TcpAcceptedState, usize), &'static str>;
+    fn net_tcp_reply(
+        &mut self,
+        conn: TcpAcceptedState,
+        response: &[u8],
+    ) -> Result<usize, &'static str>;
     fn blk_info(&self) -> Option<(u64, u64)>;
     fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str>;
     fn blk_read(&mut self, rel_sector: u64, out: &mut [u8]) -> Result<usize, &'static str>;
@@ -4781,6 +4949,33 @@ impl LoadedIo for NoLoadedIo {
         _path: &str,
         _out: &mut [u8],
     ) -> Result<(u16, usize), &'static str> {
+        Err("no_dev")
+    }
+
+    fn net_udp(
+        &mut self,
+        _remote_ip: [u8; 4],
+        _port: u16,
+        _payload: &[u8],
+        _out: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        Err("no_dev")
+    }
+
+    fn net_tcp_accept(
+        &mut self,
+        _local_port: u16,
+        _accept_seq: u32,
+        _req_out: &mut [u8],
+    ) -> Result<(TcpAcceptedState, usize), &'static str> {
+        Err("no_dev")
+    }
+
+    fn net_tcp_reply(
+        &mut self,
+        _conn: TcpAcceptedState,
+        _response: &[u8],
+    ) -> Result<usize, &'static str> {
         Err("no_dev")
     }
 
@@ -4994,6 +5189,66 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
             NET_POLLS,
             NET_TCP_RX_POLLS,
         )
+    }
+
+    #[inline(never)]
+    fn net_udp(
+        &mut self,
+        remote_ip: [u8; 4],
+        port: u16,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        let local_port = self.alloc_local_port();
+        let Some((nic, arp)) = self.net.as_mut() else {
+            return Err("no_dev");
+        };
+        udp_exchange_on_nic(
+            *nic,
+            *arp,
+            remote_ip,
+            port,
+            local_port,
+            payload,
+            out,
+            64,
+            NET_POLLS,
+            NET_TCP_RX_POLLS,
+        )
+    }
+
+    #[inline(never)]
+    fn net_tcp_accept(
+        &mut self,
+        local_port: u16,
+        accept_seq: u32,
+        req_out: &mut [u8],
+    ) -> Result<(TcpAcceptedState, usize), &'static str> {
+        let Some((nic, arp)) = self.net.as_mut() else {
+            return Err("no_dev");
+        };
+        tcp_accept_on_nic(
+            *nic,
+            *arp,
+            local_port,
+            accept_seq,
+            req_out,
+            800,
+            NET_POLLS,
+            NET_TCP_RX_POLLS,
+        )
+    }
+
+    #[inline(never)]
+    fn net_tcp_reply(
+        &mut self,
+        conn: TcpAcceptedState,
+        response: &[u8],
+    ) -> Result<usize, &'static str> {
+        let Some((nic, _arp)) = self.net.as_mut() else {
+            return Err("no_dev");
+        };
+        tcp_reply_on_nic(*nic, conn, response, 256, NET_POLLS, NET_TCP_RX_POLLS)
     }
 
     fn blk_info(&self) -> Option<(u64, u64)> {
@@ -6585,6 +6840,40 @@ fn handle_service_send<I: LoadedIo>(
                 } else {
                     reply.push_bytes(b"ERR:BAD_ARG");
                 }
+            } else if let Some(rest) = body.strip_prefix(b"UDP:") {
+                if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Some(port) =
+                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
+                    && port > 0
+                    && !rest[colon + 1..].is_empty()
+                {
+                    let cap = MAX_LOADED_IO.saturating_sub(3);
+                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
+                        let dst_ip = if port == 53 { QEMU_DNS_IP } else { LAB_GATEWAY };
+                        match services.net_udp(
+                            dst_ip,
+                            port,
+                            &rest[colon + 1..],
+                            scratch.as_mut_slice(),
+                        ) {
+                            Ok(n) => {
+                                reply.push_bytes(b"OK:");
+                                reply.push_bytes(&scratch[..n.min(cap)]);
+                            }
+                            Err("no_dev") => {
+                                reply.push_bytes(b"ERR:NO_DEV");
+                            }
+                            Err(r) => {
+                                reply.push_bytes(b"ERR:NET:");
+                                reply.push_bytes(r.as_bytes());
+                            }
+                        }
+                    } else {
+                        reply.push_bytes(b"ERR:NOMEM");
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
             } else if let Some(rest) = body.strip_prefix(b"EXT4:WRITE:") {
                 if let Some(colon) = rest.iter().position(|&b| b == b':')
                     && let Ok(name) = core::str::from_utf8(&rest[..colon])
@@ -6698,6 +6987,40 @@ fn handle_service_send<I: LoadedIo>(
                             }
                             Err(r) => {
                                 reply.push_bytes(b"ERR:IO:");
+                                reply.push_bytes(r.as_bytes());
+                            }
+                        }
+                    } else {
+                        reply.push_bytes(b"ERR:NOMEM");
+                    }
+                } else {
+                    reply.push_bytes(b"ERR:BAD_ARG");
+                }
+            } else if let Some(rest) = body.strip_prefix(b"UDP:") {
+                if let Some(colon) = rest.iter().position(|&b| b == b':')
+                    && let Some(port) =
+                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
+                    && port > 0
+                    && !rest[colon + 1..].is_empty()
+                {
+                    let cap = MAX_LOADED_IO.saturating_sub(3);
+                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
+                        let dst_ip = if port == 53 { QEMU_DNS_IP } else { LAB_GATEWAY };
+                        match services.net_udp(
+                            dst_ip,
+                            port,
+                            &rest[colon + 1..],
+                            scratch.as_mut_slice(),
+                        ) {
+                            Ok(n) => {
+                                reply.push_bytes(b"OK:");
+                                reply.push_bytes(&scratch[..n.min(cap)]);
+                            }
+                            Err("no_dev") => {
+                                reply.push_bytes(b"ERR:NO_DEV");
+                            }
+                            Err(r) => {
+                                reply.push_bytes(b"ERR:NET:");
                                 reply.push_bytes(r.as_bytes());
                             }
                         }
@@ -7568,8 +7891,12 @@ const LINUX_EPIPE: i64 = 32;
 const LINUX_ERANGE: i64 = 34;
 const LINUX_ENOSYS: i64 = 38;
 const LINUX_ENOTEMPTY: i64 = 39;
+const LINUX_ENOTSOCK: i64 = 88;
+const LINUX_EDESTADDRREQ: i64 = 89;
 const LINUX_EPROTONOSUPPORT: i64 = 93;
+const LINUX_EOPNOTSUPP: i64 = 95;
 const LINUX_EAFNOSUPPORT: i64 = 97;
+const LINUX_EADDRINUSE: i64 = 98;
 const LINUX_EISCONN: i64 = 106;
 const LINUX_ENOTCONN: i64 = 107;
 const LINUX_ECONNREFUSED: i64 = 111;
@@ -7588,9 +7915,20 @@ const LINUX_O_DIRECTORY: u64 = 0x10000;
 const LINUX_O_CLOEXEC: u64 = 0x80000;
 const LINUX_AF_INET: u16 = 2;
 const LINUX_SOCK_STREAM: u64 = 1;
+const LINUX_SOCK_DGRAM: u64 = 2;
 const LINUX_MAX_FDS: usize = 16;
 const LINUX_MAX_PIPES: usize = 4;
 const LINUX_PIPE_CAP: usize = 2048;
+const LINUX_SERVER_TX_MAX: usize = 16_384;
+const LINUX_SERVER_RX_MAX: usize = 2048;
+const LINUX_UDP_MAX: usize = 1400;
+
+const WARDEN_BROKER_NET_ANY: u64 = 1;
+const WARDEN_BROKER_FS: u64 = 2;
+const WARDEN_BROKER_DENIED: u64 = 0xDEAD_0001;
+const WARDEN_BROKER_NET_PORT_BASE: u64 = 0x10_0000;
+const WARDEN_DEFAULT_NET_USES: u64 = 32;
+const WARDEN_DEFAULT_FS_USES: u64 = 64;
 
 const LINUX_DT_CHR: u8 = 2;
 const LINUX_DT_DIR: u8 = 4;
@@ -7639,9 +7977,16 @@ enum LinuxSyscall {
     Getpid,
     Socket,
     Connect,
+    Accept,
     Sendto,
     Recvfrom,
     Shutdown,
+    Bind,
+    Listen,
+    Getsockname,
+    Getpeername,
+    Setsockopt,
+    Getsockopt,
     Exit,
     Uname,
     Fcntl,
@@ -7670,6 +8015,7 @@ enum LinuxSyscall {
     Unlinkat,
     Renameat,
     Faccessat,
+    Accept4,
     Dup3,
     Pipe2,
     Renameat2,
@@ -7702,9 +8048,16 @@ const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
         (TargetIsa::X86_64, 39) | (TargetIsa::Aarch64, 172) => Some(LinuxSyscall::Getpid),
         (TargetIsa::X86_64, 41) | (TargetIsa::Aarch64, 198) => Some(LinuxSyscall::Socket),
         (TargetIsa::X86_64, 42) | (TargetIsa::Aarch64, 203) => Some(LinuxSyscall::Connect),
+        (TargetIsa::X86_64, 43) | (TargetIsa::Aarch64, 202) => Some(LinuxSyscall::Accept),
         (TargetIsa::X86_64, 44) | (TargetIsa::Aarch64, 206) => Some(LinuxSyscall::Sendto),
         (TargetIsa::X86_64, 45) | (TargetIsa::Aarch64, 207) => Some(LinuxSyscall::Recvfrom),
         (TargetIsa::X86_64, 48) | (TargetIsa::Aarch64, 210) => Some(LinuxSyscall::Shutdown),
+        (TargetIsa::X86_64, 49) | (TargetIsa::Aarch64, 200) => Some(LinuxSyscall::Bind),
+        (TargetIsa::X86_64, 50) | (TargetIsa::Aarch64, 201) => Some(LinuxSyscall::Listen),
+        (TargetIsa::X86_64, 51) | (TargetIsa::Aarch64, 204) => Some(LinuxSyscall::Getsockname),
+        (TargetIsa::X86_64, 52) | (TargetIsa::Aarch64, 205) => Some(LinuxSyscall::Getpeername),
+        (TargetIsa::X86_64, 54) | (TargetIsa::Aarch64, 208) => Some(LinuxSyscall::Setsockopt),
+        (TargetIsa::X86_64, 55) | (TargetIsa::Aarch64, 209) => Some(LinuxSyscall::Getsockopt),
         (TargetIsa::X86_64, 60) | (TargetIsa::Aarch64, 93) => Some(LinuxSyscall::Exit),
         (TargetIsa::X86_64, 63) | (TargetIsa::Aarch64, 160) => Some(LinuxSyscall::Uname),
         (TargetIsa::X86_64, 72) | (TargetIsa::Aarch64, 25) => Some(LinuxSyscall::Fcntl),
@@ -7733,11 +8086,427 @@ const fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
         (TargetIsa::X86_64, 263) | (TargetIsa::Aarch64, 35) => Some(LinuxSyscall::Unlinkat),
         (TargetIsa::X86_64, 264) | (TargetIsa::Aarch64, 38) => Some(LinuxSyscall::Renameat),
         (TargetIsa::X86_64, 269) | (TargetIsa::Aarch64, 48) => Some(LinuxSyscall::Faccessat),
+        (TargetIsa::X86_64, 288) | (TargetIsa::Aarch64, 242) => Some(LinuxSyscall::Accept4),
         (TargetIsa::X86_64, 292) | (TargetIsa::Aarch64, 24) => Some(LinuxSyscall::Dup3),
         (TargetIsa::X86_64, 293) | (TargetIsa::Aarch64, 59) => Some(LinuxSyscall::Pipe2),
         (TargetIsa::X86_64, 316) | (TargetIsa::Aarch64, 276) => Some(LinuxSyscall::Renameat2),
         (TargetIsa::X86_64, 318) | (TargetIsa::Aarch64, 278) => Some(LinuxSyscall::Getrandom),
         _ => None,
+    }
+}
+
+struct KernelWarden {
+    pid: u64,
+    manifest_digest: [u8; 32],
+    engine: WardenEngine,
+    receiver: IndependentReceiver,
+    next_op_seq: u64,
+    net_ports: [u16; 8],
+    net_ports_len: usize,
+    control_admin_refused: bool,
+    denied_count: u64,
+    last_dispatch_hash: [u8; 8],
+}
+
+impl KernelWarden {
+    #[inline(never)]
+    fn init(
+        os_release: Option<&[u8]>,
+        pid: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, &'static str> {
+        let raw = os_release.unwrap_or(b"");
+        let manifest_digest = fos_nucleus_region::bootfs::blake3_hash(raw);
+        let mut net_ports = [0u16; 8];
+        let mut net_ports_len = 0usize;
+        let mut net_uses = WARDEN_DEFAULT_NET_USES;
+        let mut fs_uses = WARDEN_DEFAULT_FS_USES;
+
+        // Parse optional sealed policy lines from Ed25519-verified `/etc/os-release`
+        // using pure byte slices (no `&str` slice indexing -> safe aarch64 stack bound).
+        for line in raw.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_NET_PORTS=") {
+                for tok in rest.split(|&b| b == b',') {
+                    if !tok.is_empty()
+                        && net_ports_len < net_ports.len()
+                        && let Some(p) = parse_u64_ascii(tok).and_then(|v| u16::try_from(v).ok())
+                        && p > 0
+                    {
+                        net_ports[net_ports_len] = p;
+                        net_ports_len += 1;
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_NET_USES=")
+                && let Some(v) = parse_u64_ascii(rest)
+                && v > 0
+            {
+                net_uses = v;
+            } else if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_FS_USES=")
+                && let Some(v) = parse_u64_ascii(rest)
+                && v > 0
+            {
+                fs_uses = v;
+            }
+        }
+
+        let mut engine = WardenEngine::new(1, 1, MediationPosture::Enforce);
+        let make_grant = |grant_id, family, broker_id, max_uses, max_bytes| StandingGrant {
+            grant_id,
+            family,
+            broker_id,
+            session_principal: 1,
+            session_id: pid,
+            zone_id: 1,
+            repo_scope_filter: None,
+            max_conf: 0,
+            forbidden_taint: 0,
+            policy_epoch: 1,
+            principal_generation: 1,
+            requires_full_coverage: true,
+            max_uses,
+            uses_remaining: max_uses,
+            max_bytes,
+            bytes_remaining: max_bytes,
+            max_cost: max_uses,
+            cost_remaining: max_uses,
+            expires_ns: u64::MAX,
+            revoked: false,
+        };
+
+        // `FOS-INV-39`: live verification that `ControlAdmin` standing grants are structurally refused.
+        let control_admin_refused = matches!(
+            engine.register_standing_grant(
+                make_grant(1, EffectFamily::ControlAdmin, 99, 1, 64),
+                budget,
+            ),
+            Err(WardenError::ControlAdminStandingForbidden)
+        );
+        if !control_admin_refused {
+            return Err("reason=loaded_warden");
+        }
+
+        let net_max_bytes = net_uses.saturating_mul(65_536).max(65_536);
+        if net_ports_len > 0 {
+            for (idx, &port) in net_ports[..net_ports_len].iter().enumerate() {
+                engine
+                    .register_standing_grant(
+                        make_grant(
+                            100 + idx as u64,
+                            EffectFamily::NetEgress,
+                            WARDEN_BROKER_NET_PORT_BASE + u64::from(port),
+                            net_uses,
+                            net_max_bytes,
+                        ),
+                        budget,
+                    )
+                    .map_err(|_| "reason=loaded_memory")?;
+            }
+        } else {
+            engine
+                .register_standing_grant(
+                    make_grant(
+                        100,
+                        EffectFamily::NetEgress,
+                        WARDEN_BROKER_NET_ANY,
+                        net_uses,
+                        net_max_bytes,
+                    ),
+                    budget,
+                )
+                .map_err(|_| "reason=loaded_memory")?;
+        }
+
+        let fs_max_bytes = fs_uses.saturating_mul(EXT4_MAX_FILE_BYTES as u64).max(262_144);
+        engine
+            .register_standing_grant(
+                make_grant(
+                    200,
+                    EffectFamily::FsPromote,
+                    WARDEN_BROKER_FS,
+                    fs_uses,
+                    fs_max_bytes,
+                ),
+                budget,
+            )
+            .map_err(|_| "reason=loaded_memory")?;
+
+        Ok(Self {
+            pid,
+            manifest_digest,
+            engine,
+            receiver: IndependentReceiver::new(),
+            next_op_seq: 1,
+            net_ports,
+            net_ports_len,
+            control_admin_refused,
+            denied_count: 0,
+            last_dispatch_hash: [0u8; 8],
+        })
+    }
+
+    #[inline(never)]
+    fn next_op_key(&mut self, tag: u8) -> (u64, [u8; 32]) {
+        let seq = self.next_op_seq;
+        self.next_op_seq = self.next_op_seq.saturating_add(1);
+        let mut key = [0u8; 32];
+        key[0] = tag;
+        key[1..9].copy_from_slice(&self.pid.to_le_bytes());
+        key[9..17].copy_from_slice(&seq.to_le_bytes());
+        (seq, key)
+    }
+
+    #[inline(never)]
+    fn authorize_net_egress(
+        &mut self,
+        ip: [u8; 4],
+        port: u16,
+        payload: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Result<(u64, u64, u64), WardenError> {
+        let (seq, op_key) = self.next_op_key(b'N');
+        let ip_ok = ip == LAB_GATEWAY || (ip == QEMU_DNS_IP && port == 53);
+        let broker_id = if !ip_ok {
+            WARDEN_BROKER_DENIED
+        } else if self.net_ports_len > 0 {
+            WARDEN_BROKER_NET_PORT_BASE + u64::from(port)
+        } else {
+            WARDEN_BROKER_NET_ANY
+        };
+        let mut pinned_addr = [0u8; 16];
+        pinned_addr[10] = 0xFF;
+        pinned_addr[11] = 0xFF;
+        pinned_addr[12..16].copy_from_slice(&ip);
+        let payload_digest = fos_nucleus_region::bootfs::blake3_hash(payload);
+        let qty_bytes = (payload.len() as u64).max(1);
+        let host_hash = u64::from_le_bytes([
+            ip[0],
+            ip[1],
+            ip[2],
+            ip[3],
+            (port & 0xFF) as u8,
+            (port >> 8) as u8,
+            0,
+            0,
+        ]);
+        let proposal = EffectProposal {
+            identity: EffectIdentity {
+                family: EffectFamily::NetEgress,
+                class: EffectClass::R3,
+                session_principal: 1,
+                session_id: self.pid,
+                zone_id: 1,
+                execution: ExecutionProvenance {
+                    principal_generation: 1,
+                    manifest_digest: self.manifest_digest,
+                    execution_generation: 1,
+                    full_coverage: true,
+                },
+                target: ResolvedTarget::NetEndpoint {
+                    pinned_addr,
+                    port,
+                    verified_host_hash: host_hash,
+                },
+                commitment: EffectCommitment::FrozenEffect {
+                    payload_digest,
+                    payload_size: qty_bytes,
+                },
+                broker_id,
+                contract_version: 1,
+            },
+            context: DecisionContext {
+                region_id: self.pid,
+                trace_id: seq,
+                effective_label_conf: 0,
+                effective_label_taint: 0,
+                qty_bytes,
+                qty_calls: 1,
+                qty_cost: 1,
+                operation_key: op_key,
+                has_compensation: false,
+                deadline_ns: u64::MAX,
+                policy_epoch: 1,
+                decision_snapshot_seq: 1,
+            },
+        };
+        match self
+            .engine
+            .reserve_permit_and_intent(&proposal, seq.saturating_mul(1_000), budget)
+        {
+            Ok(RetryResolution::FreshReservation {
+                permit_id,
+                intent_id,
+            }) => Ok((permit_id, intent_id, broker_id)),
+            Ok(RetryResolution::ExistingIntent { .. }) => {
+                self.denied_count += 1;
+                Err(WardenError::ConflictingRetry)
+            }
+            Err(e) => {
+                self.denied_count += 1;
+                Err(e)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn authorize_fs_promote(
+        &mut self,
+        ino: u32,
+        path: &str,
+        payload: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Result<(u64, u64, u64), WardenError> {
+        let (seq, op_key) = self.next_op_key(b'F');
+        let path_hash_full = fos_nucleus_region::bootfs::blake3_hash(path.as_bytes());
+        let display_path_hash = u64::from_le_bytes([
+            path_hash_full[0],
+            path_hash_full[1],
+            path_hash_full[2],
+            path_hash_full[3],
+            path_hash_full[4],
+            path_hash_full[5],
+            path_hash_full[6],
+            path_hash_full[7],
+        ]);
+        let payload_digest = fos_nucleus_region::bootfs::blake3_hash(payload);
+        let qty_bytes = (payload.len() as u64).max(1);
+        let proposal = EffectProposal {
+            identity: EffectIdentity {
+                family: EffectFamily::FsPromote,
+                class: EffectClass::R2,
+                session_principal: 1,
+                session_id: self.pid,
+                zone_id: 1,
+                execution: ExecutionProvenance {
+                    principal_generation: 1,
+                    manifest_digest: self.manifest_digest,
+                    execution_generation: 1,
+                    full_coverage: true,
+                },
+                target: ResolvedTarget::FsInode {
+                    mount_id: 1,
+                    inode_id: u64::from(ino),
+                    inode_gen: 1,
+                    display_path_hash,
+                },
+                commitment: EffectCommitment::FrozenEffect {
+                    payload_digest,
+                    payload_size: qty_bytes,
+                },
+                broker_id: WARDEN_BROKER_FS,
+                contract_version: 1,
+            },
+            context: DecisionContext {
+                region_id: self.pid,
+                trace_id: seq,
+                effective_label_conf: 0,
+                effective_label_taint: 0,
+                qty_bytes,
+                qty_calls: 1,
+                qty_cost: 1,
+                operation_key: op_key,
+                has_compensation: true,
+                deadline_ns: u64::MAX,
+                policy_epoch: 1,
+                decision_snapshot_seq: 1,
+            },
+        };
+        match self
+            .engine
+            .reserve_permit_and_intent(&proposal, seq.saturating_mul(1_000), budget)
+        {
+            Ok(RetryResolution::FreshReservation {
+                permit_id,
+                intent_id,
+            }) => Ok((permit_id, intent_id, WARDEN_BROKER_FS)),
+            Ok(RetryResolution::ExistingIntent { .. }) => {
+                self.denied_count += 1;
+                Err(WardenError::ConflictingRetry)
+            }
+            Err(e) => {
+                self.denied_count += 1;
+                Err(e)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn commit_effect(
+        &mut self,
+        permit_id: u64,
+        intent_id: u64,
+        broker_id: u64,
+        succeeded: bool,
+        budget: &mut AllocBudget,
+    ) {
+        if self.engine.witness_sync_intent(intent_id).is_ok()
+            && let Ok(receipt) = self.engine.broker_dispatch(
+                permit_id,
+                broker_id,
+                self.next_op_seq.saturating_mul(1_000),
+                !succeeded,
+                0,
+                &mut self.receiver,
+                budget,
+            )
+        {
+            self.last_dispatch_hash
+                .copy_from_slice(&receipt.result_digest[..8]);
+        }
+    }
+
+    #[inline(never)]
+    fn format_status(&self, budget: &mut AllocBudget) -> Result<Vec<u8>, i64> {
+        let Some(mut tmp) = alloc_zeroed_buf(512, budget) else {
+            return Err(-LINUX_ENOMEM);
+        };
+        let mut net_rem = 0u64;
+        let mut fs_rem = 0u64;
+        if let Ok(snap) = self.engine.capture_snapshot(budget) {
+            for g in snap.standing_grants.as_slice() {
+                match g.family {
+                    EffectFamily::NetEgress => net_rem = net_rem.saturating_add(g.uses_remaining),
+                    EffectFamily::FsPromote => fs_rem = fs_rem.saturating_add(g.uses_remaining),
+                    _ => {}
+                }
+            }
+        }
+        let mut bs = BoundedSlice::new(&mut tmp);
+        bs.push_bytes(b"mediation=enforce\npolicy_epoch=1\ncontrol_admin_refused=");
+        bs.push_u64(u64::from(self.control_admin_refused));
+        bs.push_bytes(b"\ndecisions=");
+        bs.push_u64(self.engine.decisions().len() as u64);
+        bs.push_bytes(b"\npermits=");
+        bs.push_u64(self.engine.permits().len() as u64);
+        bs.push_bytes(b"\nintents=");
+        bs.push_u64(self.engine.intents().len() as u64);
+        bs.push_bytes(b"\nreceipts=");
+        bs.push_u64(self.engine.receipts().len() as u64);
+        bs.push_bytes(b"\nobserved=");
+        bs.push_u64(self.receiver.dispatches().len() as u64);
+        bs.push_bytes(b"\ndenied=");
+        bs.push_u64(self.denied_count);
+        bs.push_bytes(b"\nnet_ports=");
+        if self.net_ports_len == 0 {
+            bs.push_bytes(b"any");
+        } else {
+            for (idx, &p) in self.net_ports[..self.net_ports_len].iter().enumerate() {
+                if idx > 0 {
+                    bs.push_bytes(b",");
+                }
+                bs.push_u64(u64::from(p));
+            }
+        }
+        bs.push_bytes(b"\nnet_uses_remaining=");
+        bs.push_u64(net_rem);
+        bs.push_bytes(b"\nfs_uses_remaining=");
+        bs.push_u64(fs_rem);
+        bs.push_bytes(b"\nlast_dispatch=");
+        bs.push_hex(&self.last_dispatch_hash);
+        bs.push_bytes(b"\n");
+        let used = bs.as_slice().len();
+        tmp.truncate(used);
+        Ok(tmp)
     }
 }
 
@@ -7776,11 +8545,30 @@ enum LinuxFd {
     TcpSocket {
         remote_port: u16,
         connected: bool,
+        bound_port: u16,
+        listening: bool,
+        accept_seq: u32,
         tx_buf: Vec<u8>,
         rx_buf: Vec<u8>,
         rx_pos: usize,
         exchanged: bool,
         shutdown_wr: bool,
+    },
+    TcpServerConn {
+        conn: TcpAcceptedState,
+        rx_buf: Vec<u8>,
+        rx_pos: usize,
+        tx_buf: Vec<u8>,
+        replied: bool,
+    },
+    UdpSocket {
+        remote_ip: [u8; 4],
+        remote_port: u16,
+        connected: bool,
+        rx_buf: Vec<u8>,
+        rx_pos: usize,
+        last_peer_ip: [u8; 4],
+        last_peer_port: u16,
     },
 }
 
@@ -7799,6 +8587,7 @@ struct LinuxProcState {
     sigmask: u64,
     fs_base: u64,
     ext4_ready: Option<bool>,
+    warden: KernelWarden,
     fds: [Option<LinuxFd>; LINUX_MAX_FDS],
     pipes: [Option<LinuxPipe>; LINUX_MAX_PIPES],
 }
@@ -7857,14 +8646,17 @@ impl LinuxProcState {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn alloc_linux_proc_state(
     pid: u64,
     brk_base: u64,
     brk_limit: u64,
     mmap_base: u64,
     mmap_pages: u8,
+    os_release: Option<&[u8]>,
     budget: &mut AllocBudget,
 ) -> Result<Vec<LinuxProcState>, &'static str> {
+    let warden = KernelWarden::init(os_release, pid, budget)?;
     budget.charge().map_err(|_| "reason=loaded_memory")?;
     let mut slot = Vec::new();
     slot.try_reserve_exact(1)
@@ -7903,6 +8695,7 @@ fn alloc_linux_proc_state(
         sigmask: 0,
         fs_base: 0,
         ext4_ready: None,
+        warden,
         fds,
         pipes,
     });
@@ -8179,6 +8972,7 @@ fn linux_virtual_dir(
                 (b"..", 7, EXT4_FT_DIR),
                 (b"status", 9, EXT4_FT_REG_FILE),
                 (b"witness", 10, EXT4_FT_REG_FILE),
+                (b"warden", 11, EXT4_FT_REG_FILE),
             ],
         ),
         _ => return Ok(None),
@@ -8300,7 +9094,9 @@ fn linux_stat_of_fd(proc: &LinuxProcState, fd: u64) -> Result<Ext4Stat, i64> {
             size: 0,
             blocks_512: 0,
         },
-        LinuxFd::TcpSocket { .. } => Ext4Stat {
+        LinuxFd::TcpSocket { .. }
+        | LinuxFd::TcpServerConn { .. }
+        | LinuxFd::UdpSocket { .. } => Ext4Stat {
             ino: 200,
             mode: 0xC180,
             nlink: 1,
@@ -8383,6 +9179,16 @@ fn linux_resolve_stat<I: LoadedIo>(
             nlink: 1,
             size: n as u32,
             blocks_512: n.div_ceil(SECTOR) as u32,
+        });
+    }
+    if norm == "proc/self/warden" {
+        let tmp = proc.warden.format_status(budget)?;
+        return Ok(Ext4Stat {
+            ino: 11,
+            mode: 0x8124,
+            nlink: 1,
+            size: tmp.len() as u32,
+            blocks_512: tmp.len().div_ceil(SECTOR) as u32,
         });
     }
     if norm == "data" || norm.starts_with("data/") {
@@ -8525,6 +9331,21 @@ fn linux_openat<I: LoadedIo>(
             Err(_) => return Ok(-LINUX_EIO),
         };
         tmp.truncate(n);
+        return Ok(proc
+            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
+            .map_or_else(|e| e, |f| f as i64));
+    }
+    if norm == "proc/self/warden" {
+        if want_dir {
+            return Ok(-LINUX_ENOTDIR);
+        }
+        if writable || creat || trunc {
+            return Ok(-LINUX_EROFS);
+        }
+        let tmp = match proc.warden.format_status(budget) {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
         return Ok(proc
             .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
             .map_or_else(|e| e, |f| f as i64));
@@ -8831,6 +9652,33 @@ fn linux_read_fd<I: LoadedIo>(
             {
                 return Ok(errno);
             }
+        LinuxFd::TcpServerConn { rx_buf, rx_pos, .. } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if *rx_pos >= rx_buf.len() || want == 0 {
+                return Ok(0);
+            }
+            let take = want.min(rx_buf.len() - *rx_pos);
+            if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])?
+            {
+                return Ok(errno);
+            }
+            *rx_pos += take;
+            Ok(take as i64)
+        }
+        LinuxFd::UdpSocket { rx_buf, rx_pos, .. } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if *rx_pos >= rx_buf.len() || want == 0 {
+                return Ok(0);
+            }
+            let take = want.min(rx_buf.len() - *rx_pos);
+            if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])?
+            {
+                return Ok(errno);
+            }
             *rx_pos += take;
             Ok(take as i64)
         }
@@ -9018,14 +9866,191 @@ fn linux_write_fd<I: LoadedIo>(
             *tx_buf = grown;
             Ok(take as i64)
         }
+        LinuxFd::TcpServerConn {
+            tx_buf, replied, ..
+        } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            if *replied {
+                return Ok(-LINUX_EPIPE);
+            }
+            let avail = LINUX_SERVER_TX_MAX.saturating_sub(tx_buf.len());
+            if avail == 0 {
+                return Ok(-LINUX_ENOSPC);
+            }
+            let take = want.min(avail);
+            if take == 0 {
+                return Ok(0);
+            }
+            let Some(mut tmp) = alloc_zeroed_buf(take, budget) else {
+                return Ok(-LINUX_ENOMEM);
+            };
+            if let Err(errno) = linux_read_user(enter, buf_va, &mut tmp)? {
+                return Ok(errno);
+            }
+            let new_len = tx_buf.len() + take;
+            let Some(mut grown) = alloc_zeroed_buf(new_len, budget) else {
+                return Ok(-LINUX_ENOMEM);
+            };
+            grown[..tx_buf.len()].copy_from_slice(tx_buf.as_slice());
+            grown[tx_buf.len()..].copy_from_slice(&tmp);
+            *tx_buf = grown;
+            Ok(take as i64)
+        }
+        LinuxFd::UdpSocket { .. } => {
+            if explicit_off.is_some() {
+                return Ok(-LINUX_ESPIPE);
+            }
+            linux_sendto(enter, proc, services, fd, buf_va, count, 0, 0, budget)
+        }
     }
 }
 
 #[inline(never)]
+fn format_ipv4_port(ip: [u8; 4], port: u16, buf: &mut [u8; 24]) -> &str {
+    let mut bs = BoundedSlice::new(buf);
+    bs.push_ipv4(ip);
+    bs.push_bytes(b":");
+    bs.push_u64(u64::from(port));
+    core::str::from_utf8(bs.as_slice()).unwrap_or("ipv4")
+}
+
+#[inline(never)]
+fn linux_write_sockaddr_in(
+    enter: &mut LoadedEntry<'_>,
+    addr_va: u64,
+    addrlen_va: u64,
+    ip: [u8; 4],
+    port: u16,
+) -> Result<Result<(), i64>, &'static str> {
+    if addr_va == 0 {
+        return Ok(Ok(()));
+    }
+    let mut cap = 16usize;
+    if addrlen_va != 0 {
+        let mut raw_len = [0u8; 4];
+        if let Err(errno) = linux_read_user(enter, addrlen_va, &mut raw_len)? {
+            return Ok(Err(errno));
+        }
+        cap = (u32::from_le_bytes(raw_len) as usize).min(16);
+    }
+    let mut sa = [0u8; 16];
+    sa[0..2].copy_from_slice(&LINUX_AF_INET.to_le_bytes());
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&ip);
+    if cap > 0
+        && let Err(errno) = linux_write_user(enter, addr_va, &sa[..cap])?
+    {
+        return Ok(Err(errno));
+    }
+    if addrlen_va != 0
+        && let Err(errno) = linux_write_user(enter, addrlen_va, &16u32.to_le_bytes())?
+    {
+        return Ok(Err(errno));
+    }
+    Ok(Ok(()))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn linux_connect<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     mut services: Option<&mut I>,
+    fd: u64,
+    addr_va: u64,
+    addr_len: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    if addr_len < 16 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let mut sa = [0u8; 16];
+    if let Err(errno) = linux_read_user(enter, addr_va, &mut sa)? {
+        return Ok(errno);
+    }
+    if u16::from_le_bytes([sa[0], sa[1]]) != LINUX_AF_INET {
+        return Ok(-LINUX_EAFNOSUPPORT);
+    }
+    let port = u16::from_be_bytes([sa[2], sa[3]]);
+    if port == 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let ip = [sa[4], sa[5], sa[6], sa[7]];
+    let idx = match usize::try_from(fd) {
+        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        _ => return Ok(-LINUX_EBADF),
+    };
+    if let Some(LinuxFd::UdpSocket {
+        remote_ip,
+        remote_port,
+        connected,
+        ..
+    }) = proc.fds[idx].as_mut()
+    {
+        *remote_ip = ip;
+        *remote_port = port;
+        *connected = true;
+        return Ok(0);
+    }
+    let mut target_buf = [0u8; 24];
+    let target_str = format_ipv4_port(ip, port, &mut target_buf);
+    // Live Bet-B4 `WardenEngine` evaluation (`FOS-INV-13`, `FOS-INV-29`):
+    // unauthorized IPs, unpinned ports, or exhausted standing grants are refused
+    // BEFORE touching `virtio-net` and recorded in `FOSWIT01`.
+    let (permit_id, intent_id, broker_id) =
+        match proc.warden.authorize_net_egress(ip, port, b"connect", budget) {
+            Ok(ids) => ids,
+            Err(_) => {
+                if let Err(e) = linux_witness_record(
+                    services.as_deref_mut(),
+                    WITNESS_KIND_POLICY_DENY,
+                    WITNESS_DECISION_DENY,
+                    LINUX_EACCES as u8,
+                    target_str,
+                ) {
+                    return Ok(e);
+                }
+                return Ok(-LINUX_EACCES);
+            }
+        };
+    if services.as_deref().and_then(|s| s.net_info()).is_none() {
+        return Ok(-LINUX_ECONNREFUSED);
+    }
+    let Some(LinuxFd::TcpSocket {
+        remote_port,
+        connected,
+        listening,
+        ..
+    }) = proc.fds[idx].as_mut()
+    else {
+        return Ok(-LINUX_EINVAL);
+    };
+    if *connected || *listening {
+        return Ok(-LINUX_EISCONN);
+    }
+    if let Err(e) = linux_witness_record(
+        services,
+        WITNESS_KIND_NET_CONNECT,
+        WITNESS_DECISION_ALLOW,
+        0,
+        target_str,
+    ) {
+        return Ok(e);
+    }
+    proc.warden
+        .commit_effect(permit_id, intent_id, broker_id, true, budget);
+    *remote_port = port;
+    *connected = true;
+    Ok(0)
+}
+
+#[inline(never)]
+fn linux_bind<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
     fd: u64,
     addr_va: u64,
     addr_len: u64,
@@ -9045,56 +10070,394 @@ fn linux_connect<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     }
     let ip = [sa[4], sa[5], sa[6], sa[7]];
-    let mut target_buf = [0u8; 24];
-    let mut bs = BoundedSlice::new(&mut target_buf);
-    bs.push_ipv4(ip);
-    bs.push_bytes(b":");
-    bs.push_u64(u64::from(port));
-    let target_str = core::str::from_utf8(bs.as_slice()).unwrap_or("ipv4");
-    // Confinement (`FOS-INV-10`, Bet B4/B5): only the granted SLIRP peer is reachable;
-    // every denial and allowed connection is Witness-audited (fail-closed if corrupt).
-    if ip != LAB_GATEWAY {
-        if let Err(e) = linux_witness_record(
-            services.as_deref_mut(),
-            WITNESS_KIND_POLICY_DENY,
-            WITNESS_DECISION_DENY,
-            LINUX_EACCES as u8,
-            target_str,
-        ) {
-            return Ok(e);
-        }
+    let guest_ip = services
+        .as_deref()
+        .and_then(|s| s.net_info())
+        .map_or(LAB_IP, |(local, _)| local);
+    if ip != [0, 0, 0, 0] && ip != guest_ip {
         return Ok(-LINUX_EACCES);
     }
-    if services.as_deref().and_then(|s| s.net_info()).is_none() {
-        return Ok(-LINUX_ECONNREFUSED);
+    let idx = match usize::try_from(fd) {
+        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        _ => return Ok(-LINUX_EBADF),
+    };
+    let in_use = proc.fds.iter().enumerate().any(|(other, slot)| {
+        other != idx
+            && matches!(slot, Some(LinuxFd::TcpSocket { bound_port, .. }) if *bound_port == port)
+    });
+    if in_use {
+        return Ok(-LINUX_EADDRINUSE);
     }
+    let Some(LinuxFd::TcpSocket {
+        connected,
+        bound_port,
+        ..
+    }) = proc.fds[idx].as_mut()
+    else {
+        return Ok(-LINUX_ENOTSOCK);
+    };
+    if *connected {
+        return Ok(-LINUX_EINVAL);
+    }
+    *bound_port = port;
+    Ok(0)
+}
+
+#[inline(never)]
+fn linux_listen(proc: &mut LinuxProcState, fd: u64) -> i64 {
     let entry = match proc.fd_mut(fd) {
         Ok(f) => f,
-        Err(e) => return Ok(e),
+        Err(e) => return e,
     };
     let LinuxFd::TcpSocket {
-        remote_port,
         connected,
+        bound_port,
+        listening,
         ..
     } = entry
     else {
-        return Ok(-LINUX_EINVAL);
+        return -LINUX_EOPNOTSUPP;
     };
-    if *connected {
-        return Ok(-LINUX_EISCONN);
+    if *connected || *bound_port == 0 {
+        return -LINUX_EINVAL;
     }
+    *listening = true;
+    0
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_accept<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    fd: u64,
+    addr_va: u64,
+    addrlen_va: u64,
+    flags: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    if (flags & !(LINUX_O_CLOEXEC | LINUX_O_NONBLOCK)) != 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let idx = match usize::try_from(fd) {
+        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        _ => return Ok(-LINUX_EBADF),
+    };
+    let (port, seq) = match proc.fds[idx].as_mut() {
+        Some(LinuxFd::TcpSocket {
+            bound_port,
+            listening,
+            accept_seq,
+            ..
+        }) if *listening && *bound_port != 0 => {
+            *accept_seq = accept_seq.wrapping_add(1);
+            (*bound_port, *accept_seq)
+        }
+        Some(LinuxFd::TcpSocket { .. }) => return Ok(-LINUX_EINVAL),
+        _ => return Ok(-LINUX_ENOTSOCK),
+    };
+    let Some(svc) = services.as_deref_mut() else {
+        return Ok(-LINUX_EIO);
+    };
+    if let Err(e) = linux_witness_preflight(svc) {
+        return Ok(e);
+    }
+    let Some(mut req_buf) = alloc_zeroed_buf(LINUX_SERVER_RX_MAX, budget) else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    let (conn, req_len) = match svc.net_tcp_accept(port, seq, req_buf.as_mut_slice()) {
+        Ok(pair) => pair,
+        Err("no_dev") => return Ok(-LINUX_ECONNREFUSED),
+        Err(_) => return Ok(-LINUX_EAGAIN),
+    };
+    req_buf.truncate(req_len);
+    let mut tbuf = [0u8; 24];
+    let mut bs = BoundedSlice::new(&mut tbuf);
+    bs.push_bytes(b"accept:");
+    bs.push_u64(u64::from(port));
+    let target_str = core::str::from_utf8(bs.as_slice()).unwrap_or("accept");
     if let Err(e) = linux_witness_record(
-        services,
-        WITNESS_KIND_NET_CONNECT,
+        Some(svc),
+        WITNESS_KIND_NET_SERVE,
         WITNESS_DECISION_ALLOW,
         0,
         target_str,
     ) {
         return Ok(e);
     }
-    *remote_port = port;
-    *connected = true;
-    Ok(0)
+    if let Err(errno) =
+        linux_write_sockaddr_in(enter, addr_va, addrlen_va, conn.remote_ip, conn.remote_port)?
+    {
+        return Ok(errno);
+    }
+    Ok(proc
+        .alloc_fd(LinuxFd::TcpServerConn {
+            conn,
+            rx_buf: req_buf,
+            rx_pos: 0,
+            tx_buf: Vec::new(),
+            replied: false,
+        })
+        .map_or_else(|e| e, |f| f as i64))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_sendto<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    fd: u64,
+    buf_va: u64,
+    len: u64,
+    dest_va: u64,
+    dest_len: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    let idx = match usize::try_from(fd) {
+        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        _ => return Ok(-LINUX_EBADF),
+    };
+    if !matches!(proc.fds[idx], Some(LinuxFd::UdpSocket { .. })) {
+        if dest_va != 0 {
+            return Ok(-LINUX_EISCONN);
+        }
+        return linux_write_fd(enter, proc, services, fd, buf_va, len, None, budget);
+    }
+    let (ip, port) = if dest_va != 0 {
+        if dest_len < 16 {
+            return Ok(-LINUX_EINVAL);
+        }
+        let mut sa = [0u8; 16];
+        if let Err(errno) = linux_read_user(enter, dest_va, &mut sa)? {
+            return Ok(errno);
+        }
+        if u16::from_le_bytes([sa[0], sa[1]]) != LINUX_AF_INET {
+            return Ok(-LINUX_EAFNOSUPPORT);
+        }
+        let p = u16::from_be_bytes([sa[2], sa[3]]);
+        if p == 0 {
+            return Ok(-LINUX_EINVAL);
+        }
+        ([sa[4], sa[5], sa[6], sa[7]], p)
+    } else if let Some(LinuxFd::UdpSocket {
+        remote_ip,
+        remote_port,
+        connected: true,
+        ..
+    }) = proc.fds[idx]
+    {
+        (remote_ip, remote_port)
+    } else {
+        return Ok(-LINUX_EDESTADDRREQ);
+    };
+    let take = match usize::try_from(len) {
+        Ok(n) if n > 0 && n <= LINUX_UDP_MAX => n,
+        _ => return Ok(-LINUX_EINVAL),
+    };
+    let Some(mut payload) = alloc_zeroed_buf(take, budget) else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    if let Err(errno) = linux_read_user(enter, buf_va, &mut payload)? {
+        return Ok(errno);
+    }
+    let mut target_buf = [0u8; 24];
+    let target_str = format_ipv4_port(ip, port, &mut target_buf);
+    let (permit_id, intent_id, broker_id) =
+        match proc
+            .warden
+            .authorize_net_egress(ip, port, payload.as_slice(), budget)
+        {
+            Ok(ids) => ids,
+            Err(_) => {
+                if let Err(e) = linux_witness_record(
+                    services.as_deref_mut(),
+                    WITNESS_KIND_POLICY_DENY,
+                    WITNESS_DECISION_DENY,
+                    LINUX_EACCES as u8,
+                    target_str,
+                ) {
+                    return Ok(e);
+                }
+                return Ok(-LINUX_EACCES);
+            }
+        };
+    let Some(svc) = services.as_deref_mut() else {
+        return Ok(-LINUX_EIO);
+    };
+    if svc.net_info().is_none() {
+        return Ok(-LINUX_ECONNREFUSED);
+    }
+    if let Err(e) = linux_witness_record(
+        Some(svc),
+        WITNESS_KIND_NET_UDP,
+        WITNESS_DECISION_ALLOW,
+        0,
+        target_str,
+    ) {
+        return Ok(e);
+    }
+    let Some(mut reply) = alloc_zeroed_buf(LINUX_UDP_MAX, budget) else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    let res = svc.net_udp(ip, port, payload.as_slice(), reply.as_mut_slice());
+    let ok = res.is_ok();
+    proc.warden
+        .commit_effect(permit_id, intent_id, broker_id, ok, budget);
+    match res {
+        Ok(n) => {
+            reply.truncate(n);
+            if let Some(LinuxFd::UdpSocket {
+                rx_buf,
+                rx_pos,
+                last_peer_ip,
+                last_peer_port,
+                ..
+            }) = proc.fds[idx].as_mut()
+            {
+                *rx_buf = reply;
+                *rx_pos = 0;
+                *last_peer_ip = ip;
+                *last_peer_port = port;
+            }
+            Ok(take as i64)
+        }
+        Err(_) => Ok(-LINUX_EIO),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_recvfrom<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    fd: u64,
+    buf_va: u64,
+    len: u64,
+    src_va: u64,
+    srclen_va: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    let idx = match usize::try_from(fd) {
+        Ok(i) if i < LINUX_MAX_FDS && proc.fds[i].is_some() => i,
+        _ => return Ok(-LINUX_EBADF),
+    };
+    let peer = match proc.fds[idx].as_ref() {
+        Some(LinuxFd::UdpSocket {
+            last_peer_ip,
+            last_peer_port,
+            ..
+        }) => Some((*last_peer_ip, *last_peer_port)),
+        Some(LinuxFd::TcpServerConn { conn, .. }) => Some((conn.remote_ip, conn.remote_port)),
+        Some(LinuxFd::TcpSocket {
+            remote_port,
+            connected: true,
+            ..
+        }) => Some((LAB_GATEWAY, *remote_port)),
+        _ => None,
+    };
+    let n = linux_read_fd(enter, proc, services, fd, buf_va, len, None, budget)?;
+    if n >= 0
+        && let Some((ip, port)) = peer
+        && let Err(errno) = linux_write_sockaddr_in(enter, src_va, srclen_va, ip, port)?
+    {
+        return Ok(errno);
+    }
+    Ok(n)
+}
+
+#[inline(never)]
+fn linux_getsock_or_peer_name<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &LinuxProcState,
+    services: Option<&I>,
+    fd: u64,
+    addr_va: u64,
+    addrlen_va: u64,
+    peer: bool,
+) -> Result<i64, &'static str> {
+    let idx = match usize::try_from(fd) {
+        Ok(i) if i < LINUX_MAX_FDS => i,
+        _ => return Ok(-LINUX_EBADF),
+    };
+    let guest_ip = services
+        .and_then(|s| s.net_info())
+        .map_or(LAB_IP, |(local, _)| local);
+    let pair = match proc.fds[idx].as_ref() {
+        Some(LinuxFd::TcpSocket {
+            bound_port,
+            remote_port,
+            connected,
+            ..
+        }) => {
+            if peer {
+                if !*connected {
+                    return Ok(-LINUX_ENOTCONN);
+                }
+                (LAB_GATEWAY, *remote_port)
+            } else {
+                (guest_ip, *bound_port)
+            }
+        }
+        Some(LinuxFd::TcpServerConn { conn, .. }) => {
+            if peer {
+                (conn.remote_ip, conn.remote_port)
+            } else {
+                (conn.local_ip, conn.local_port)
+            }
+        }
+        Some(LinuxFd::UdpSocket {
+            remote_ip,
+            remote_port,
+            connected,
+            ..
+        }) => {
+            if peer {
+                if !*connected {
+                    return Ok(-LINUX_ENOTCONN);
+                }
+                (*remote_ip, *remote_port)
+            } else {
+                (guest_ip, 0)
+            }
+        }
+        Some(_) => return Ok(-LINUX_ENOTSOCK),
+        None => return Ok(-LINUX_EBADF),
+    };
+    match linux_write_sockaddr_in(enter, addr_va, addrlen_va, pair.0, pair.1)? {
+        Ok(()) => Ok(0),
+        Err(errno) => Ok(errno),
+    }
+}
+
+#[inline(never)]
+fn linux_flush_server_reply<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    idx: usize,
+) -> i64 {
+    let Some(LinuxFd::TcpServerConn {
+        conn,
+        tx_buf,
+        replied,
+        ..
+    }) = proc.fds.get_mut(idx).and_then(Option::as_mut)
+    else {
+        return 0;
+    };
+    if *replied {
+        return 0;
+    }
+    *replied = true;
+    let Some(svc) = services else {
+        return -LINUX_EIO;
+    };
+    match svc.net_tcp_reply(*conn, tx_buf.as_slice()) {
+        Ok(_) => 0,
+        Err(_) => -LINUX_EIO,
+    }
 }
 
 #[inline(never)]
@@ -9136,10 +10499,15 @@ fn linux_fsync<I: LoadedIo>(
     proc: &mut LinuxProcState,
     services: Option<&mut I>,
     fd: u64,
+    budget: &mut AllocBudget,
 ) -> i64 {
-    let entry = match proc.fd_mut(fd) {
-        Ok(f) => f,
-        Err(e) => return e,
+    let idx = match usize::try_from(fd) {
+        Ok(i) if i < LINUX_MAX_FDS => i,
+        _ => return -LINUX_EBADF,
+    };
+    let LinuxProcState { fds, warden, .. } = proc;
+    let Some(entry) = fds.get_mut(idx).and_then(Option::as_mut) else {
+        return -LINUX_EBADF;
     };
     match entry {
         LinuxFd::Ext4File {
@@ -9162,6 +10530,22 @@ fn linux_fsync<I: LoadedIo>(
             if let Err(e) = linux_witness_preflight(svc) {
                 return e;
             }
+            let (permit_id, intent_id, broker_id) =
+                match warden.authorize_fs_promote(*ino, name_str, buf.as_slice(), budget) {
+                    Ok(ids) => ids,
+                    Err(_) => {
+                        if let Err(e) = linux_witness_record(
+                            Some(svc),
+                            WITNESS_KIND_POLICY_DENY,
+                            WITNESS_DECISION_DENY,
+                            LINUX_EACCES as u8,
+                            name_str,
+                        ) {
+                            return e;
+                        }
+                        return -LINUX_EACCES;
+                    }
+                };
             match svc.ext4_write_sync_file(name_str, buf.as_slice()) {
                 Ok(()) => {
                     *dirty = false;
@@ -9179,6 +10563,7 @@ fn linux_fsync<I: LoadedIo>(
                     ) {
                         return e;
                     }
+                    warden.commit_effect(permit_id, intent_id, broker_id, true, budget);
                     0
                 }
                 Err(e) => linux_map_ext4_err(e),
@@ -9329,6 +10714,22 @@ fn linux_mkdirat<I: LoadedIo>(
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
     }
+    let (permit_id, intent_id, broker_id) =
+        match proc.warden.authorize_fs_promote(0, rel, rel.as_bytes(), budget) {
+            Ok(ids) => ids,
+            Err(_) => {
+                if let Err(e) = linux_witness_record(
+                    Some(svc),
+                    WITNESS_KIND_POLICY_DENY,
+                    WITNESS_DECISION_DENY,
+                    LINUX_EACCES as u8,
+                    rel,
+                ) {
+                    return Ok(e);
+                }
+                return Ok(-LINUX_EACCES);
+            }
+        };
     if let Err(e) = svc.ext4_mkdir(rel) {
         return Ok(linux_map_ext4_err(e));
     }
@@ -9341,6 +10742,8 @@ fn linux_mkdirat<I: LoadedIo>(
     ) {
         return Ok(e);
     }
+    proc.warden
+        .commit_effect(permit_id, intent_id, broker_id, true, budget);
     Ok(0)
 }
 
@@ -9393,6 +10796,22 @@ fn linux_unlinkat<I: LoadedIo>(
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
     }
+    let (permit_id, intent_id, broker_id) =
+        match proc.warden.authorize_fs_promote(0, rel, rel.as_bytes(), budget) {
+            Ok(ids) => ids,
+            Err(_) => {
+                if let Err(e) = linux_witness_record(
+                    Some(svc),
+                    WITNESS_KIND_POLICY_DENY,
+                    WITNESS_DECISION_DENY,
+                    LINUX_EACCES as u8,
+                    rel,
+                ) {
+                    return Ok(e);
+                }
+                return Ok(-LINUX_EACCES);
+            }
+        };
     if let Err(e) = svc.ext4_unlink(rel, remove_dir) {
         return Ok(linux_map_ext4_err(e));
     }
@@ -9405,6 +10824,8 @@ fn linux_unlinkat<I: LoadedIo>(
     ) {
         return Ok(e);
     }
+    proc.warden
+        .commit_effect(permit_id, intent_id, broker_id, true, budget);
     Ok(0)
 }
 
@@ -9482,6 +10903,24 @@ fn linux_renameat<I: LoadedIo>(
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
     }
+    let (permit_id, intent_id, broker_id) = match proc
+        .warden
+        .authorize_fs_promote(0, new_rel, new_rel.as_bytes(), budget)
+    {
+        Ok(ids) => ids,
+        Err(_) => {
+            if let Err(e) = linux_witness_record(
+                Some(svc),
+                WITNESS_KIND_POLICY_DENY,
+                WITNESS_DECISION_DENY,
+                LINUX_EACCES as u8,
+                new_rel,
+            ) {
+                return Ok(e);
+            }
+            return Ok(-LINUX_EACCES);
+        }
+    };
     if let Err(e) = svc.ext4_rename(old_rel, new_rel) {
         return Ok(linux_map_ext4_err(e));
     }
@@ -9494,6 +10933,8 @@ fn linux_renameat<I: LoadedIo>(
     ) {
         return Ok(e);
     }
+    proc.warden
+        .commit_effect(permit_id, intent_id, broker_id, true, budget);
     Ok(0)
 }
 
@@ -9654,6 +11095,9 @@ fn linux_clone_fd(
         LinuxFd::TcpSocket {
             remote_port,
             connected,
+            bound_port,
+            listening,
+            accept_seq,
             tx_buf,
             rx_buf,
             rx_pos,
@@ -9662,11 +11106,44 @@ fn linux_clone_fd(
         } => LinuxFd::TcpSocket {
             remote_port: *remote_port,
             connected: *connected,
+            bound_port: *bound_port,
+            listening: *listening,
+            accept_seq: *accept_seq,
             tx_buf: linux_copy_vec(tx_buf, budget)?,
             rx_buf: linux_copy_vec(rx_buf, budget)?,
             rx_pos: *rx_pos,
             exchanged: *exchanged,
             shutdown_wr: *shutdown_wr,
+        },
+        LinuxFd::TcpServerConn {
+            conn,
+            rx_buf,
+            rx_pos,
+            tx_buf,
+            replied,
+        } => LinuxFd::TcpServerConn {
+            conn: *conn,
+            rx_buf: linux_copy_vec(rx_buf, budget)?,
+            rx_pos: *rx_pos,
+            tx_buf: linux_copy_vec(tx_buf, budget)?,
+            replied: *replied,
+        },
+        LinuxFd::UdpSocket {
+            remote_ip,
+            remote_port,
+            connected,
+            rx_buf,
+            rx_pos,
+            last_peer_ip,
+            last_peer_port,
+        } => LinuxFd::UdpSocket {
+            remote_ip: *remote_ip,
+            remote_port: *remote_port,
+            connected: *connected,
+            rx_buf: linux_copy_vec(rx_buf, budget)?,
+            rx_pos: *rx_pos,
+            last_peer_ip: *last_peer_ip,
+            last_peer_port: *last_peer_port,
         },
     };
     Ok(cloned)
@@ -9773,7 +11250,10 @@ fn linux_fcntl(
                 }
             }
             LinuxFd::PipeWrite(_) | LinuxFd::Console => LINUX_O_WRONLY as i64,
-            LinuxFd::TcpSocket { .. } | LinuxFd::DevNull => LINUX_O_RDWR as i64,
+            LinuxFd::TcpSocket { .. }
+            | LinuxFd::TcpServerConn { .. }
+            | LinuxFd::UdpSocket { .. }
+            | LinuxFd::DevNull => LINUX_O_RDWR as i64,
             LinuxFd::ConsoleIn
             | LinuxFd::StaticFile { .. }
             | LinuxFd::Dir { .. }
@@ -10135,11 +11615,11 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             let Ok(idx) = usize::try_from(args[0]) else {
                 return Ok(-LINUX_EBADF);
             };
-            Ok(if proc.close_fd_index(idx) {
-                0
-            } else {
-                -LINUX_EBADF
-            })
+            let flush_rc = linux_flush_server_reply(proc, services, idx);
+            if !proc.close_fd_index(idx) {
+                return Ok(-LINUX_EBADF);
+            }
+            Ok(flush_rc)
         }
         LinuxSyscall::Stat | LinuxSyscall::Lstat => linux_newfstatat(
             enter,
@@ -10383,40 +11863,131 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             *dirty = true;
             Ok(0)
         }
-        LinuxSyscall::Fsync | LinuxSyscall::Fdatasync => Ok(linux_fsync(proc, services, args[0])),
+        LinuxSyscall::Fsync | LinuxSyscall::Fdatasync => {
+            Ok(linux_fsync(proc, services, args[0], budget))
+        }
         LinuxSyscall::Socket => {
             if args[0] != u64::from(LINUX_AF_INET) {
                 return Ok(-LINUX_EAFNOSUPPORT);
             }
-            if (args[1] & 0xFF) != LINUX_SOCK_STREAM {
-                return Ok(-LINUX_EPROTONOSUPPORT);
+            let stype = args[1] & 0xFF;
+            if stype == LINUX_SOCK_STREAM {
+                if args[2] != 0 && args[2] != 6 {
+                    return Ok(-LINUX_EPROTONOSUPPORT);
+                }
+                Ok(proc
+                    .alloc_fd(LinuxFd::TcpSocket {
+                        remote_port: 0,
+                        connected: false,
+                        bound_port: 0,
+                        listening: false,
+                        accept_seq: 0,
+                        tx_buf: Vec::new(),
+                        rx_buf: Vec::new(),
+                        rx_pos: 0,
+                        exchanged: false,
+                        shutdown_wr: false,
+                    })
+                    .map_or_else(|e| e, |f| f as i64))
+            } else if stype == LINUX_SOCK_DGRAM {
+                if args[2] != 0 && args[2] != 17 {
+                    return Ok(-LINUX_EPROTONOSUPPORT);
+                }
+                Ok(proc
+                    .alloc_fd(LinuxFd::UdpSocket {
+                        remote_ip: [0; 4],
+                        remote_port: 0,
+                        connected: false,
+                        rx_buf: Vec::new(),
+                        rx_pos: 0,
+                        last_peer_ip: [0; 4],
+                        last_peer_port: 0,
+                    })
+                    .map_or_else(|e| e, |f| f as i64))
+            } else {
+                Ok(-LINUX_EPROTONOSUPPORT)
             }
-            if args[2] != 0 && args[2] != 6 {
-                return Ok(-LINUX_EPROTONOSUPPORT);
+        }
+        LinuxSyscall::Connect => {
+            linux_connect(enter, proc, services, args[0], args[1], args[2], budget)
+        }
+        LinuxSyscall::Bind => linux_bind(enter, proc, services, args[0], args[1], args[2]),
+        LinuxSyscall::Listen => Ok(linux_listen(proc, args[0])),
+        LinuxSyscall::Accept => {
+            linux_accept(enter, proc, services, args[0], args[1], args[2], 0, budget)
+        }
+        LinuxSyscall::Accept4 => linux_accept(
+            enter, proc, services, args[0], args[1], args[2], args[3], budget,
+        ),
+        LinuxSyscall::Getsockname => linux_getsock_or_peer_name(
+            enter,
+            proc,
+            services.as_deref(),
+            args[0],
+            args[1],
+            args[2],
+            false,
+        ),
+        LinuxSyscall::Getpeername => linux_getsock_or_peer_name(
+            enter,
+            proc,
+            services.as_deref(),
+            args[0],
+            args[1],
+            args[2],
+            true,
+        ),
+        LinuxSyscall::Setsockopt => match proc.fd_mut(args[0]) {
+            Ok(
+                LinuxFd::TcpSocket { .. }
+                | LinuxFd::TcpServerConn { .. }
+                | LinuxFd::UdpSocket { .. },
+            ) => Ok(0),
+            Ok(_) => Ok(-LINUX_ENOTSOCK),
+            Err(e) => Ok(e),
+        },
+        LinuxSyscall::Getsockopt => match proc.fd_mut(args[0]) {
+            Ok(
+                LinuxFd::TcpSocket { .. }
+                | LinuxFd::TcpServerConn { .. }
+                | LinuxFd::UdpSocket { .. },
+            ) => {
+                if args[3] != 0 {
+                    let zeros = [0u8; 4];
+                    if let Err(errno) = linux_write_user(enter, args[3], &zeros)? {
+                        return Ok(errno);
+                    }
+                }
+                if args[4] != 0
+                    && let Err(errno) = linux_write_user(enter, args[4], &4u32.to_le_bytes())?
+                {
+                    return Ok(errno);
+                }
+                Ok(0)
             }
-            Ok(proc
-                .alloc_fd(LinuxFd::TcpSocket {
-                    remote_port: 0,
-                    connected: false,
-                    tx_buf: Vec::new(),
-                    rx_buf: Vec::new(),
-                    rx_pos: 0,
-                    exchanged: false,
-                    shutdown_wr: false,
-                })
-                .map_or_else(|e| e, |f| f as i64))
-        }
-        LinuxSyscall::Connect => linux_connect(enter, proc, services, args[0], args[1], args[2]),
-        LinuxSyscall::Sendto => {
-            if args[4] != 0 {
-                return Ok(-LINUX_EISCONN);
-            }
-            linux_write_fd(enter, proc, services, args[0], args[1], args[2], None, budget)
-        }
-        LinuxSyscall::Recvfrom => {
-            linux_read_fd(enter, proc, services, args[0], args[1], args[2], None, budget)
-        }
+            Ok(_) => Ok(-LINUX_ENOTSOCK),
+            Err(e) => Ok(e),
+        },
+        LinuxSyscall::Sendto => linux_sendto(
+            enter, proc, services, args[0], args[1], args[2], args[4], args[5], budget,
+        ),
+        LinuxSyscall::Recvfrom => linux_recvfrom(
+            enter, proc, services, args[0], args[1], args[2], args[4], args[5], budget,
+        ),
         LinuxSyscall::Shutdown => {
+            let Ok(idx) = usize::try_from(args[0]) else {
+                return Ok(-LINUX_EBADF);
+            };
+            if matches!(
+                proc.fds.get(idx).and_then(Option::as_ref),
+                Some(LinuxFd::TcpServerConn { .. })
+            ) {
+                return match args[1] {
+                    0 => Ok(0),
+                    1 | 2 => Ok(linux_flush_server_reply(proc, services, idx)),
+                    _ => Ok(-LINUX_EINVAL),
+                };
+            }
             let entry = match proc.fd_mut(args[0]) {
                 Ok(f) => f,
                 Err(e) => return Ok(e),
@@ -10506,8 +12077,15 @@ fn run_linux_instance<I: LoadedIo>(
             .max()
             .unwrap_or(0)
     };
-    let mut proc_box =
-        alloc_linux_proc_state(thread, brk_base, brk_base, mmap_base, mmap_pages, budget)?;
+    let mut proc_box = alloc_linux_proc_state(
+        thread,
+        brk_base,
+        brk_base,
+        mmap_base,
+        mmap_pages,
+        services.as_deref().and_then(|s| s.os_release()),
+        budget,
+    )?;
     sched
         .spawn_thread(
             ThreadSpec {
@@ -11811,6 +13389,9 @@ mod tests {
         has_net: bool,
         tcp_seen: Vec<(u16, Vec<u8>)>,
         http_seen: Vec<(u16, std::string::String)>,
+        udp_seen: Vec<([u8; 4], u16, Vec<u8>)>,
+        pending_accepts: Vec<(u16, Vec<u8>)>,
+        server_replies: Vec<(u16, Vec<u8>)>,
         sectors: Vec<[u8; SECTOR]>,
         ext4_disk: SimDisk<SECTOR>,
         ext4_first_lba: u64,
@@ -11839,6 +13420,9 @@ mod tests {
                 has_net: true,
                 tcp_seen: Vec::new(),
                 http_seen: Vec::new(),
+                udp_seen: Vec::new(),
+                pending_accepts: Vec::new(),
+                server_replies: Vec::new(),
                 sectors: std::vec![[0u8; SECTOR]; 4],
                 ext4_disk: format_test_ext4_disk(ext4_first_lba, ext4_data_blocks),
                 ext4_first_lba,
@@ -11959,6 +13543,67 @@ mod tests {
             reply.push_bytes(b"NONCE:");
             reply.push_bytes(path.as_bytes());
             Ok((200, reply.as_slice().len()))
+        }
+
+        fn net_udp(
+            &mut self,
+            remote_ip: [u8; 4],
+            port: u16,
+            payload: &[u8],
+            out: &mut [u8],
+        ) -> Result<usize, &'static str> {
+            if !self.has_net {
+                return Err("no_dev");
+            }
+            self.udp_seen.push((remote_ip, port, payload.to_vec()));
+            let mut reply = BoundedSlice::new(out);
+            reply.push_bytes(b"UDP:");
+            reply.push_bytes(payload);
+            Ok(reply.as_slice().len())
+        }
+
+        fn net_tcp_accept(
+            &mut self,
+            local_port: u16,
+            accept_seq: u32,
+            req_out: &mut [u8],
+        ) -> Result<(TcpAcceptedState, usize), &'static str> {
+            if !self.has_net {
+                return Err("no_dev");
+            }
+            if self.pending_accepts.is_empty() {
+                return Err("net_tcp");
+            }
+            let (remote_port, req) = self.pending_accepts.remove(0);
+            let take = req.len().min(req_out.len());
+            req_out[..take].copy_from_slice(&req[..take]);
+            Ok((
+                TcpAcceptedState {
+                    local_mac: [0x52, 0x54, 0x00, 0x11, 0x22, 0x33],
+                    remote_mac: [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02],
+                    local_ip: LAB_IP,
+                    remote_ip: LAB_GATEWAY,
+                    local_port,
+                    remote_port,
+                    snd_una: 1000 + accept_seq,
+                    snd_nxt: 1000 + accept_seq,
+                    rcv_nxt: 2000 + take as u32,
+                    peer_fin: false,
+                },
+                take,
+            ))
+        }
+
+        fn net_tcp_reply(
+            &mut self,
+            conn: TcpAcceptedState,
+            response: &[u8],
+        ) -> Result<usize, &'static str> {
+            if !self.has_net {
+                return Err("no_dev");
+            }
+            self.server_replies.push((conn.local_port, response.to_vec()));
+            Ok(response.len())
         }
 
         fn blk_info(&self) -> Option<(u64, u64)> {
@@ -13259,6 +14904,175 @@ mod tests {
         );
         let ga_off = (gb_cwd1 - WINDOW.base) as usize;
         assert_eq!(&g_arm_ram[ga_off..ga_off + 6], b"/data\0");
+
+        // Track H (`FOS-INV-13`, `FOS-INV-29`, `FOS-INV-39`, Bet B4/B5):
+        // Live WardenEngine enforcement (port pinning, budget exhaustion, ControlAdmin refusal,
+        // /proc/self/warden), UDP SOCK_DGRAM sendto/recvfrom, and passive TCP server
+        // (setsockopt/bind/getsockname/listen/accept/getpeername/read/write/close) on BOTH arches!
+        let h_policy: &'static [u8] = b"NAME=FrankenOS\nID=frankenos\nFOS_WARDEN_NET_PORTS=18080,53\nFOS_WARDEN_NET_USES=1\nFOS_WARDEN_FS_USES=1\n";
+        let mut h_io = SimLoadedIo::new(h_policy);
+        h_io.pending_accepts
+            .push((54_321, b"GET /proc/self/warden HTTP/1.0\r\n\r\n".to_vec()));
+        let mut h_elf = three_segment_elf(62, 6);
+        h_elf.resize(0x2000 + 4096, 0);
+        h_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&4096u64.to_le_bytes());
+        h_elf[64 + 56 * 2 + 40..64 + 56 * 2 + 48].copy_from_slice(&0x2000u64.to_le_bytes());
+        let hp_warden = put_str(&mut h_elf, 0x00, b"/proc/self/warden\0");
+        let hp_dir1 = put_str(&mut h_elf, 0x20, b"/data/w1\0");
+        let hp_dir2 = put_str(&mut h_elf, 0x30, b"/data/w2\0");
+        let hp_udp_msg = put_str(&mut h_elf, 0x40, b"HELLO-UDP");
+        let hp_srv_resp = put_str(&mut h_elf, 0x60, b"HTTP/1.0 200 OK\r\n\r\nSERVED-BY-FOS");
+        let put_sa = |elf: &mut Vec<u8>, off: usize, ip: [u8; 4], port: u16| -> u64 {
+            let mut sa = [0u8; 16];
+            sa[0..2].copy_from_slice(&LINUX_AF_INET.to_le_bytes());
+            sa[2..4].copy_from_slice(&port.to_be_bytes());
+            sa[4..8].copy_from_slice(&ip);
+            elf[0x2000 + off..0x2000 + off + 16].copy_from_slice(&sa);
+            rw_va + off as u64
+        };
+        let hsa_udp_ok = put_sa(&mut h_elf, 0xA0, LAB_GATEWAY, 18_080);
+        let hsa_udp_denied_port = put_sa(&mut h_elf, 0xB0, LAB_GATEWAY, 9999);
+        let hsa_dns_ok = put_sa(&mut h_elf, 0xC0, QEMU_DNS_IP, 53);
+        let hsa_bind = put_sa(&mut h_elf, 0xD0, [0, 0, 0, 0], 8080);
+        let hsa_out = rw_va + 0x100;
+        let hsa_len = rw_va + 0x110;
+        h_elf[0x2000 + 0x110..0x2000 + 0x114].copy_from_slice(&16u32.to_le_bytes());
+        let h_optval = rw_va + 0x120;
+        h_elf[0x2000 + 0x120..0x2000 + 0x124].copy_from_slice(&1u32.to_le_bytes());
+        let h_udp_rx = rw_va + 0x200;
+        let h_srv_rx = rw_va + 0x300;
+        let h_warden_buf = rw_va + 0x400;
+
+        let mut h_ram = Vec::new();
+        let (h_res, h_seen, _) = boot_linux(
+            &h_elf,
+            TargetIsa::X86_64,
+            &[
+                // 1. UDP socket (fd 3): sendto 10.0.2.2:18080 allowed -> 9; recvfrom -> 13 ("UDP:HELLO-UDP")
+                lsys(41, [2, LINUX_SOCK_DGRAM, 17, 0, 0, 0], None, false),
+                lsys(44, [3, hp_udp_msg, 9, 0, hsa_udp_ok, 16], None, false),
+                lsys(45, [3, h_udp_rx, 64, 0, hsa_out, hsa_len], None, false),
+                // 2. Denied unpinned port 10.0.2.2:9999 -> -EACCES (0 packets!)
+                lsys(44, [3, hp_udp_msg, 9, 0, hsa_udp_denied_port, 16], None, false),
+                // 3. Exhausted budget on port 18080 (FOS_WARDEN_NET_USES=1) -> -EACCES!
+                lsys(44, [3, hp_udp_msg, 9, 0, hsa_udp_ok, 16], None, false),
+                // 4. Separate standing grant on DNS 10.0.2.3:53 still has 1 use -> 9!
+                lsys(44, [3, hp_udp_msg, 9, 0, hsa_dns_ok, 16], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // 5. FS budget exhaustion (FOS_WARDEN_FS_USES=1): /data/w1 succeeds, /data/w2 -> -EACCES!
+                lsys(83, [hp_dir1, 0o755, 0, 0, 0, 0], None, false),
+                lsys(83, [hp_dir2, 0o755, 0, 0, 0, 0], None, false),
+                // 6. Passive TCP server: socket(fd 3) -> setsockopt -> bind(:8080) -> listen -> accept(fd 4)
+                //    -> getpeername -> read -> write -> close(4) flushes reply!
+                lsys(41, [2, LINUX_SOCK_STREAM, 6, 0, 0, 0], None, false),
+                lsys(54, [3, 1, 2, h_optval, 4, 0], None, false),
+                lsys(49, [3, hsa_bind, 16, 0, 0, 0], None, false),
+                lsys(50, [3, 4, 0, 0, 0, 0], None, false),
+                lsys(43, [3, hsa_out, hsa_len, 0, 0, 0], None, false),
+                lsys(52, [4, hsa_out, hsa_len, 0, 0, 0], None, false),
+                lsys(0, [4, h_srv_rx, 128, 0, 0, 0], None, false),
+                lsys(1, [4, hp_srv_resp, 32, 0, 0, 0], None, false),
+                lsys(3, [4, 0, 0, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // 7. Read live /proc/self/warden telemetry!
+                lsys(257, [at_fdcwd, hp_warden, 0, 0, 0, 0], None, false),
+                lsys(0, [3, h_warden_buf, 512, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(231, [0; 6], Some(0), false),
+            ],
+            false,
+            Some(&mut h_io),
+            Some(&mut h_ram),
+        );
+        assert_eq!(h_res, Ok(()));
+        // Only the 2 authorized UDP packets (18080 and 10.0.2.3:53) ever touched the NIC!
+        assert_eq!(h_io.udp_seen.len(), 2);
+        assert_eq!(h_io.udp_seen[0].0, LAB_GATEWAY);
+        assert_eq!(h_io.udp_seen[0].1, 18_080);
+        assert_eq!(h_io.udp_seen[1].0, QEMU_DNS_IP);
+        assert_eq!(h_io.udp_seen[1].1, 53);
+        // Server reply flushed cleanly on close(4)!
+        assert_eq!(h_io.server_replies.len(), 1);
+        assert_eq!(h_io.server_replies[0].0, 8080);
+        assert_eq!(
+            h_io.server_replies[0].1.as_slice(),
+            b"HTTP/1.0 200 OK\r\n\r\nSERVED-BY-FOS"
+        );
+        // FS budget stopped /data/w2 BEFORE touching ext4!
+        assert!(h_io.ext4_stat("w1").is_ok());
+        assert_eq!(h_io.ext4_stat("w2"), Err("enoent"));
+        // Three Warden denials (port 9999, exhausted 18080, exhausted FS w2) all returned -EACCES!
+        assert_eq!(
+            h_seen
+                .iter()
+                .filter(|&&s| s == Seen::Linux((-LINUX_EACCES) as u64))
+                .count(),
+            3
+        );
+        let h_slice = |va: u64, len: usize| {
+            let off = (va - WINDOW.base) as usize;
+            &h_ram[off..off + len]
+        };
+        assert_eq!(h_slice(h_udp_rx, 13), b"UDP:HELLO-UDP");
+        assert_eq!(h_slice(h_srv_rx, 34), b"GET /proc/self/warden HTTP/1.0\r\n\r\n");
+        let w_raw = h_slice(h_warden_buf, 320);
+        let w_end = w_raw.iter().position(|&b| b == 0).unwrap_or(w_raw.len());
+        let w_txt = core::str::from_utf8(&w_raw[..w_end]).unwrap();
+        assert!(w_txt.contains("mediation=enforce"), "{w_txt}");
+        assert!(w_txt.contains("control_admin_refused=1"), "{w_txt}");
+        assert!(w_txt.contains("decisions=6"), "{w_txt}");
+        assert!(w_txt.contains("permits=3"), "{w_txt}");
+        assert!(w_txt.contains("intents=3"), "{w_txt}");
+        assert!(w_txt.contains("receipts=3"), "{w_txt}");
+        assert!(w_txt.contains("observed=3"), "{w_txt}");
+        assert!(w_txt.contains("denied=3"), "{w_txt}");
+        assert!(w_txt.contains("net_ports=18080,53"), "{w_txt}");
+        assert!(w_txt.contains("net_uses_remaining=0"), "{w_txt}");
+        assert!(w_txt.contains("fs_uses_remaining=0"), "{w_txt}");
+
+        // Verify aarch64 Track H socket/server syscalls (socket=198, bind=200, listen=201,
+        // accept4=242, getsockname=204, sendto=206, recvfrom=207)
+        let mut h_arm_elf = h_elf.clone();
+        h_arm_elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        h_io.pending_accepts.push((55_555, b"ARM-PING".to_vec()));
+        let mut h_arm_ram = Vec::new();
+        let (ha_res, ha_seen, _) = boot_linux(
+            &h_arm_elf,
+            TargetIsa::Aarch64,
+            &[
+                lsys(198, [2, LINUX_SOCK_STREAM, 6, 0, 0, 0], None, false),
+                lsys(200, [3, hsa_bind, 16, 0, 0, 0], None, false),
+                lsys(204, [3, hsa_out, hsa_len, 0, 0, 0], None, false),
+                lsys(201, [3, 2, 0, 0, 0, 0], None, false),
+                lsys(242, [3, hsa_out, hsa_len, LINUX_O_CLOEXEC, 0, 0], None, false),
+                lsys(63, [4, h_srv_rx, 64, 0, 0, 0], None, false),
+                lsys(64, [4, hp_srv_resp, 32, 0, 0, 0], None, false),
+                lsys(57, [4, 0, 0, 0, 0, 0], None, false),
+                lsys(57, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(94, [0; 6], Some(0), false),
+            ],
+            false,
+            Some(&mut h_io),
+            Some(&mut h_arm_ram),
+        );
+        assert_eq!(ha_res, Ok(()));
+        assert_eq!(
+            ha_seen,
+            [
+                Seen::Start,
+                Seen::Linux(3),
+                Seen::Linux(0),
+                Seen::Linux(0),
+                Seen::Linux(0),
+                Seen::Linux(4),
+                Seen::Linux(8),
+                Seen::Linux(32),
+                Seen::Linux(0),
+                Seen::Linux(0),
+                Seen::Retire,
+            ]
+        );
+        assert_eq!(h_io.server_replies.len(), 2);
     }
 
     #[test]

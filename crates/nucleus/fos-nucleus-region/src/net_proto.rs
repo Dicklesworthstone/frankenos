@@ -1239,6 +1239,40 @@ impl TcpEndpoint {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_established(
+        local_ip: [u8; 4],
+        local_port: u16,
+        remote_ip: [u8; 4],
+        remote_port: u16,
+        snd_una: u32,
+        snd_nxt: u32,
+        rcv_nxt: u32,
+        peer_fin: bool,
+    ) -> Self {
+        Self {
+            local_ip,
+            local_port,
+            remote_ip,
+            remote_port,
+            state: if peer_fin {
+                TcpState::CloseWait
+            } else {
+                TcpState::Established
+            },
+            snd_una,
+            snd_nxt,
+            rcv_nxt,
+            rto_ms: 200,
+            rto_deadline_ms: None,
+            retransmit_count: 0,
+            sent_queue: FallibleVec::new(),
+            ooo_queue: FallibleVec::new(),
+            delivered: FallibleVec::new(),
+            timer_history_ms: FallibleVec::new(),
+        }
+    }
+
     pub fn delivered_bytes(&self) -> &[u8] {
         self.delivered.as_slice()
     }
@@ -1301,7 +1335,7 @@ impl TcpEndpoint {
         now_ms: u64,
         budget: &mut AllocBudget,
     ) -> Result<TcpSegment, NetError> {
-        if self.state != TcpState::Established {
+        if !matches!(self.state, TcpState::Established | TcpState::CloseWait) {
             return Err(NetError::InvalidTcpState);
         }
         if data.is_empty() || data.len() > 128 {
@@ -1474,72 +1508,85 @@ impl TcpEndpoint {
                 if (h.flags & TCP_ACK) != 0 && h.ack == self.snd_nxt {
                     self.process_ack(h.ack, now_ms);
                     self.state = TcpState::Established;
+                    if seg.len > 0 || (h.flags & TCP_FIN) != 0 {
+                        return self.on_established_segment(seg, now_ms, budget);
+                    }
                 }
                 Ok(None)
             }
             TcpState::Established | TcpState::FinWait1 | TcpState::CloseWait => {
-                if (h.flags & TCP_ACK) != 0 {
-                    self.process_ack(h.ack, now_ms);
-                }
-                let mut need_ack = false;
-                if seg.len > 0 {
-                    let seg_end = h.seq.wrapping_add(seg.len as u32);
-                    if seq_le(seg_end, self.rcv_nxt) {
-                        // Exact or older duplicate -> do NOT redeliver bytes, just re-ACK!
-                        need_ack = true;
-                    } else if seq_le(h.seq, self.rcv_nxt) {
-                        // In-order (or partially overlapping) prefix -> deliver new tail atomically!
-                        let skip = self.rcv_nxt.wrapping_sub(h.seq) as usize;
-                        let before_len = self.delivered.len();
-                        for &b in &seg.payload[skip..seg.len] {
-                            if self.delivered.try_push(b, budget).is_err() {
-                                while self.delivered.len() > before_len {
-                                    let _ = self.delivered.pop();
-                                }
-                                return Err(NetError::OutOfMemory);
-                            }
-                        }
-                        self.rcv_nxt = seg_end;
-                        self.drain_ooo(budget)?;
-                        need_ack = true;
-                    } else {
-                        // Out-of-order future segment -> buffer for deterministic reassembly!
-                        let dup_ooo = self
-                            .ooo_queue
-                            .as_slice()
-                            .iter()
-                            .any(|o| o.valid && o.seq == h.seq && o.len == seg.len);
-                        if !dup_ooo {
-                            self.ooo_queue
-                                .try_push(
-                                    OooSeg {
-                                        seq: h.seq,
-                                        len: seg.len,
-                                        payload: seg.payload,
-                                        valid: true,
-                                    },
-                                    budget,
-                                )
-                                .map_err(|_| NetError::OutOfMemory)?;
-                        }
-                        need_ack = true;
-                    }
-                }
-                if (h.flags & TCP_FIN) != 0 && h.seq.wrapping_add(seg.len as u32) == self.rcv_nxt {
-                    self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-                    self.state = match self.state {
-                        TcpState::FinWait1 => TcpState::Closed,
-                        _ => TcpState::CloseWait,
-                    };
-                    need_ack = true;
-                }
-                if need_ack {
-                    return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
-                }
-                Ok(None)
+                self.on_established_segment(seg, now_ms, budget)
             }
             TcpState::Closed => Ok(None),
         }
+    }
+
+    fn on_established_segment(
+        &mut self,
+        seg: &TcpSegment,
+        now_ms: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<TcpSegment>, NetError> {
+        let h = seg.hdr;
+        if (h.flags & TCP_ACK) != 0 {
+            self.process_ack(h.ack, now_ms);
+        }
+        let mut need_ack = false;
+        if seg.len > 0 {
+            let seg_end = h.seq.wrapping_add(seg.len as u32);
+            if seq_le(seg_end, self.rcv_nxt) {
+                // Exact or older duplicate -> do NOT redeliver bytes, just re-ACK!
+                need_ack = true;
+            } else if seq_le(h.seq, self.rcv_nxt) {
+                // In-order (or partially overlapping) prefix -> deliver new tail atomically!
+                let skip = self.rcv_nxt.wrapping_sub(h.seq) as usize;
+                let before_len = self.delivered.len();
+                for &b in &seg.payload[skip..seg.len] {
+                    if self.delivered.try_push(b, budget).is_err() {
+                        while self.delivered.len() > before_len {
+                            let _ = self.delivered.pop();
+                        }
+                        return Err(NetError::OutOfMemory);
+                    }
+                }
+                self.rcv_nxt = seg_end;
+                self.drain_ooo(budget)?;
+                need_ack = true;
+            } else {
+                // Out-of-order future segment -> buffer for deterministic reassembly!
+                let dup_ooo = self
+                    .ooo_queue
+                    .as_slice()
+                    .iter()
+                    .any(|o| o.valid && o.seq == h.seq && o.len == seg.len);
+                if !dup_ooo {
+                    self.ooo_queue
+                        .try_push(
+                            OooSeg {
+                                seq: h.seq,
+                                len: seg.len,
+                                payload: seg.payload,
+                                valid: true,
+                            },
+                            budget,
+                        )
+                        .map_err(|_| NetError::OutOfMemory)?;
+                }
+                need_ack = true;
+            }
+        }
+        if (h.flags & TCP_FIN) != 0 && h.seq.wrapping_add(seg.len as u32) == self.rcv_nxt {
+            self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+            self.state = match self.state {
+                TcpState::FinWait1 => TcpState::Closed,
+                _ => TcpState::CloseWait,
+            };
+            need_ack = true;
+        }
+        if need_ack {
+            return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
+        }
+        Ok(None)
     }
 
     /// `fos-rfua`: Advance virtual clock to `now_ms` — if RTO deadline expired with unacked data,
@@ -1927,5 +1974,607 @@ where
         body_offset,
         frames_sent: report.frames_sent,
         frames_received: report.frames_received,
+    })
+}
+
+/// If `rx` is an Ethernet ARP Who-Has request for `local_ip`, write a valid
+/// ARP reply into `out` and return its length.
+pub fn maybe_reply_arp_frame(
+    local_mac: [u8; 6],
+    local_ip: [u8; 4],
+    rx: &[u8],
+    out: &mut [u8],
+) -> Result<Option<usize>, NetError> {
+    let Ok((eth, payload)) = decode_eth(rx) else {
+        return Ok(None);
+    };
+    if eth.ethertype != ETHERTYPE_ARP {
+        return Ok(None);
+    }
+    let Ok(req) = decode_arp(payload) else {
+        return Ok(None);
+    };
+    if req.oper != 1 || req.tpa != local_ip {
+        return Ok(None);
+    }
+    let mut arp_buf = [0u8; ARP_LEN];
+    let arp_len = encode_arp(
+        ArpPacket {
+            oper: 2,
+            sha: local_mac,
+            spa: local_ip,
+            tha: req.sha,
+            tpa: req.spa,
+        },
+        &mut arp_buf,
+    )?;
+    let frame_len = encode_eth(
+        EthHeader {
+            dst: req.sha,
+            src: local_mac,
+            ethertype: ETHERTYPE_ARP,
+        },
+        &arp_buf[..arp_len],
+        out,
+    )?;
+    Ok(Some(frame_len))
+}
+
+/// Encode an Ethernet+IPv4+UDP datagram into `out` with real IPv4 and UDP checksums.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_udp_eth_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    ident: u16,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+    out: &mut [u8],
+    budget: &mut AllocBudget,
+) -> Result<usize, NetError> {
+    let udp_cap = UDP_HEADER_LEN
+        .checked_add(payload.len())
+        .ok_or(NetError::OversizedLength)?;
+    let ip_cap = IPV4_MIN_HEADER_LEN
+        .checked_add(udp_cap)
+        .ok_or(NetError::OversizedLength)?;
+    let eth_cap = ETH_HEADER_LEN
+        .checked_add(ip_cap)
+        .ok_or(NetError::OversizedLength)?;
+    if eth_cap > MAX_ETH_FRAME_BYTES || out.len() < eth_cap {
+        return Err(NetError::BufferFull);
+    }
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut udp_buf = alloc::vec::Vec::new();
+    udp_buf
+        .try_reserve_exact(udp_cap)
+        .map_err(|_| NetError::OutOfMemory)?;
+    udp_buf.resize(udp_cap, 0);
+    let udp_len = encode_udp_ipv4(
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        payload,
+        udp_buf.as_mut_slice(),
+    )?;
+
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut ip_buf = alloc::vec::Vec::new();
+    ip_buf
+        .try_reserve_exact(ip_cap)
+        .map_err(|_| NetError::OutOfMemory)?;
+    ip_buf.resize(ip_cap, 0);
+    let ip_len = encode_ipv4(
+        Ipv4Header {
+            src: src_ip,
+            dst: dst_ip,
+            proto: PROTO_UDP,
+            ttl: 64,
+            ident,
+            frag_offset: 0,
+            more_fragments: false,
+            payload_len: udp_len as u16,
+        },
+        &udp_buf.as_slice()[..udp_len],
+        ip_buf.as_mut_slice(),
+    )?;
+    encode_eth(
+        EthHeader {
+            dst: dst_mac,
+            src: src_mac,
+            ethertype: ETHERTYPE_IPV4,
+        },
+        &ip_buf.as_slice()[..ip_len],
+        out,
+    )
+}
+
+/// Decode an Ethernet+IPv4+UDP datagram, validating Ethernet, IPv4, and UDP checksums.
+pub fn decode_udp_eth_frame(frame: &[u8]) -> Result<(EthHeader, Ipv4Header, u16, u16, &[u8]), NetError> {
+    let (eth, ip_bytes) = decode_eth(frame)?;
+    if eth.ethertype != ETHERTYPE_IPV4 {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let (ip, udp_bytes) = decode_ipv4(ip_bytes)?;
+    if ip.proto != PROTO_UDP {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let (src_port, dst_port, payload) = decode_udp_ipv4(ip.src, ip.dst, udp_bytes)?;
+    Ok((eth, ip, src_port, dst_port, payload))
+}
+
+/// Result of a wire-format L2 Ethernet+IPv4+UDP datagram exchange.
+pub struct UdpL2ExchangeReport {
+    pub response: FallibleVec<u8>,
+    pub frames_sent: u32,
+    pub frames_received: u32,
+}
+
+/// Send one IPv4/UDP datagram over raw L2 frames and wait for the peer's UDP reply,
+/// answering ARP probes for `cfg.local_ip` and retransmitting at bounded intervals.
+pub fn udp_l2_request_response<F>(
+    cfg: L2LinkConfig,
+    payload: &[u8],
+    max_steps: usize,
+    mut transport: F,
+    budget: &mut AllocBudget,
+) -> Result<UdpL2ExchangeReport, NetError>
+where
+    F: FnMut(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError>,
+{
+    if payload.is_empty() || cfg.local_port == 0 || cfg.remote_port == 0 {
+        return Err(NetError::InvalidIpHeader);
+    }
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut tx_frame = alloc::vec::Vec::new();
+    tx_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    tx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut rx_frame = alloc::vec::Vec::new();
+    rx_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    rx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut arp_frame = alloc::vec::Vec::new();
+    arp_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    arp_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    let mut ip_ident = 1u16;
+    let mut frames_sent = 0u32;
+    let mut frames_received = 0u32;
+    let mut pending_arp_len: Option<usize> = None;
+
+    for step in 0..max_steps {
+        let maybe_rx = if let Some(alen) = pending_arp_len.take() {
+            frames_sent += 1;
+            transport(Some(&arp_frame.as_slice()[..alen]), rx_frame.as_mut_slice())?
+        } else if step == 0 || step % 16 == 0 {
+            let n = encode_udp_eth_frame(
+                cfg.local_mac,
+                cfg.gateway_mac,
+                cfg.local_ip,
+                cfg.remote_ip,
+                ip_ident,
+                cfg.local_port,
+                cfg.remote_port,
+                payload,
+                tx_frame.as_mut_slice(),
+                budget,
+            )?;
+            ip_ident = ip_ident.wrapping_add(1);
+            frames_sent += 1;
+            transport(Some(&tx_frame.as_slice()[..n]), rx_frame.as_mut_slice())?
+        } else {
+            transport(None, rx_frame.as_mut_slice())?
+        };
+
+        if let Some(rx_len) = maybe_rx
+            && rx_len <= rx_frame.len()
+        {
+            let rx = &rx_frame.as_slice()[..rx_len];
+            if let Ok(Some(alen)) =
+                maybe_reply_arp_frame(cfg.local_mac, cfg.local_ip, rx, arp_frame.as_mut_slice())
+            {
+                pending_arp_len = Some(alen);
+                continue;
+            }
+            if let Ok((_eth, ip, sport, dport, resp)) = decode_udp_eth_frame(rx)
+                && ip.src == cfg.remote_ip
+                && ip.dst == cfg.local_ip
+                && sport == cfg.remote_port
+                && dport == cfg.local_port
+            {
+                frames_received += 1;
+                let mut out = FallibleVec::try_with_capacity(resp.len(), budget)
+                    .map_err(|_| NetError::OutOfMemory)?;
+                out.try_extend_from_slice(resp, budget)
+                    .map_err(|_| NetError::OutOfMemory)?;
+                return Ok(UdpL2ExchangeReport {
+                    response: out,
+                    frames_sent,
+                    frames_received,
+                });
+            }
+        }
+    }
+
+    Err(NetError::InvalidTcpState)
+}
+
+/// Saved passive-server TCP connection state handed off between `accept` and
+/// response transmission + `FIN` teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpAcceptedState {
+    pub local_mac: [u8; 6],
+    pub remote_mac: [u8; 6],
+    pub local_ip: [u8; 4],
+    pub remote_ip: [u8; 4],
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub snd_una: u32,
+    pub snd_nxt: u32,
+    pub rcv_nxt: u32,
+    pub peer_fin: bool,
+}
+
+/// Accepted inbound TCP connection plus initial client request payload.
+pub struct TcpServerAcceptReport {
+    pub conn: TcpAcceptedState,
+    pub request: FallibleVec<u8>,
+    pub frames_sent: u32,
+    pub frames_received: u32,
+}
+
+/// Completed passive-server TCP reply + FIN teardown report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpServerReplyReport {
+    pub bytes_sent: usize,
+    pub frames_sent: u32,
+    pub frames_received: u32,
+    pub peer_closed: bool,
+}
+
+fn http_request_headers_complete(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == b"\r\n\r\n")
+}
+
+/// Accept one inbound RFC 9293 passive TCP connection (`Listen -> SynReceived -> Established`)
+/// over raw L2 Ethernet frames, answering ARP probes for `local_ip` and buffering the peer's
+/// initial request bytes with ACK acknowledgement.
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_l2_accept_request<F>(
+    local_mac: [u8; 6],
+    local_ip: [u8; 4],
+    local_port: u16,
+    seed: u64,
+    max_steps: usize,
+    mut transport: F,
+    budget: &mut AllocBudget,
+) -> Result<TcpServerAcceptReport, NetError>
+where
+    F: FnMut(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError>,
+{
+    if local_port == 0 {
+        return Err(NetError::InvalidIpHeader);
+    }
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut tx_frame = alloc::vec::Vec::new();
+    tx_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    tx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut rx_frame = alloc::vec::Vec::new();
+    rx_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    rx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut arp_frame = alloc::vec::Vec::new();
+    arp_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    arp_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    let mut ep: Option<TcpEndpoint> = None;
+    let mut remote_mac = [0u8; 6];
+    let mut pending_tx: Option<TcpSegment> = None;
+    let mut pending_arp_len: Option<usize> = None;
+    let mut ip_ident = 1u16;
+    let mut frames_sent = 0u32;
+    let mut frames_received = 0u32;
+    let mut idle_with_data = 0u32;
+    let mut idle_established = 0u32;
+
+    for step in 0..max_steps {
+        let now_ms = (step as u64) * 50;
+        let maybe_rx = if let Some(alen) = pending_arp_len.take() {
+            frames_sent += 1;
+            transport(Some(&arp_frame.as_slice()[..alen]), rx_frame.as_mut_slice())?
+        } else if let (Some(endpoint), Some(seg)) = (ep.as_ref(), pending_tx.take()) {
+            let n = encode_tcp_eth_frame(
+                local_mac,
+                remote_mac,
+                local_ip,
+                endpoint.remote_ip,
+                ip_ident,
+                seg.hdr,
+                seg.payload_slice(),
+                tx_frame.as_mut_slice(),
+            )?;
+            ip_ident = ip_ident.wrapping_add(1);
+            frames_sent += 1;
+            transport(Some(&tx_frame.as_slice()[..n]), rx_frame.as_mut_slice())?
+        } else {
+            transport(None, rx_frame.as_mut_slice())?
+        };
+
+        let mut got_tcp = false;
+        if let Some(rx_len) = maybe_rx
+            && rx_len <= rx_frame.len()
+        {
+            let rx = &rx_frame.as_slice()[..rx_len];
+            if let Ok(Some(alen)) =
+                maybe_reply_arp_frame(local_mac, local_ip, rx, arp_frame.as_mut_slice())
+            {
+                pending_arp_len = Some(alen);
+                continue;
+            }
+            if let Ok((eth, ip, tcp, payload)) = decode_tcp_eth_frame(rx)
+                && ip.dst == local_ip
+                && tcp.dst_port == local_port
+            {
+                if ep.is_none() && (tcp.flags & TCP_SYN) != 0 && (tcp.flags & TCP_ACK) == 0 {
+                    remote_mac = eth.src;
+                    let mut listener =
+                        TcpEndpoint::new(seed, local_ip, local_port, ip.src, tcp.src_port, true);
+                    if let Some(reply) =
+                        ingest_large_tcp_payload(&mut listener, tcp, payload, now_ms, budget)?
+                    {
+                        pending_tx = Some(reply);
+                    }
+                    ep = Some(listener);
+                    frames_received += 1;
+                    got_tcp = true;
+                } else if let Some(endpoint) = ep.as_mut()
+                    && ip.src == endpoint.remote_ip
+                    && tcp.src_port == endpoint.remote_port
+                {
+                    frames_received += 1;
+                    got_tcp = true;
+                    if (tcp.flags & TCP_RST) != 0 {
+                        return Err(NetError::InvalidTcpState);
+                    }
+                    let before_len = endpoint.delivered_bytes().len();
+                    if let Some(reply) =
+                        ingest_large_tcp_payload(endpoint, tcp, payload, now_ms, budget)?
+                    {
+                        pending_tx = Some(reply);
+                    }
+                    if endpoint.delivered_bytes().len() > before_len {
+                        idle_with_data = 0;
+                    }
+                }
+            }
+        }
+
+        if let Some(endpoint) = ep.as_mut() {
+            if !got_tcp && pending_tx.is_none() {
+                if let Some(retx) = endpoint.on_timer(now_ms, budget)? {
+                    pending_tx = Some(retx);
+                } else if matches!(endpoint.state, TcpState::Established | TcpState::CloseWait) {
+                    idle_established += 1;
+                    if !endpoint.delivered_bytes().is_empty() {
+                        idle_with_data += 1;
+                    }
+                }
+            }
+            let ready = pending_tx.is_none()
+                && pending_arp_len.is_none()
+                && matches!(endpoint.state, TcpState::Established | TcpState::CloseWait)
+                && (endpoint.state == TcpState::CloseWait
+                    || (http_request_headers_complete(endpoint.delivered_bytes())
+                        && idle_with_data >= 1)
+                    || (!endpoint.delivered_bytes().is_empty() && idle_with_data >= 6)
+                    || idle_established >= 24);
+            if ready {
+                let mut req = FallibleVec::try_with_capacity(endpoint.delivered_bytes().len(), budget)
+                    .map_err(|_| NetError::OutOfMemory)?;
+                req.try_extend_from_slice(endpoint.delivered_bytes(), budget)
+                    .map_err(|_| NetError::OutOfMemory)?;
+                let conn = TcpAcceptedState {
+                    local_mac,
+                    remote_mac,
+                    local_ip,
+                    remote_ip: endpoint.remote_ip,
+                    local_port,
+                    remote_port: endpoint.remote_port,
+                    snd_una: endpoint.snd_una,
+                    snd_nxt: endpoint.snd_nxt,
+                    rcv_nxt: endpoint.rcv_nxt,
+                    peer_fin: endpoint.state == TcpState::CloseWait,
+                };
+                return Ok(TcpServerAcceptReport {
+                    conn,
+                    request: req,
+                    frames_sent,
+                    frames_received,
+                });
+            }
+        }
+    }
+
+    Err(NetError::InvalidTcpState)
+}
+
+/// Transmit a passive-server TCP response over an accepted connection and drive
+/// clean RFC 9293 `FIN` teardown, answering ARP probes and pacing in-flight segments.
+pub fn tcp_l2_send_reply_and_close<F>(
+    conn: TcpAcceptedState,
+    response: &[u8],
+    max_steps: usize,
+    mut transport: F,
+    budget: &mut AllocBudget,
+) -> Result<TcpServerReplyReport, NetError>
+where
+    F: FnMut(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError>,
+{
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut tx_frame = alloc::vec::Vec::new();
+    tx_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    tx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut rx_frame = alloc::vec::Vec::new();
+    rx_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    rx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut arp_frame = alloc::vec::Vec::new();
+    arp_frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    arp_frame.resize(MAX_ETH_FRAME_BYTES, 0);
+
+    let mut ep = TcpEndpoint::resume_established(
+        conn.local_ip,
+        conn.local_port,
+        conn.remote_ip,
+        conn.remote_port,
+        conn.snd_una,
+        conn.snd_nxt,
+        conn.rcv_nxt,
+        conn.peer_fin,
+    );
+    let mut pending_tx: Option<TcpSegment> = None;
+    let mut pending_arp_len: Option<usize> = None;
+    let mut sent_offset = 0usize;
+    let mut fin_sent = false;
+    let mut ip_ident = 1u16;
+    let mut frames_sent = 0u32;
+    let mut frames_received = 0u32;
+    let mut idle_after_fin = 0u32;
+
+    for step in 0..max_steps {
+        let now_ms = (step as u64) * 50;
+        let in_flight = ep.snd_nxt.wrapping_sub(ep.snd_una);
+
+        if pending_tx.is_none()
+            && sent_offset < response.len()
+            && in_flight <= 1024
+            && matches!(ep.state, TcpState::Established | TcpState::CloseWait)
+        {
+            let end = (sent_offset + 128).min(response.len());
+            let seg = ep.send_data(&response[sent_offset..end], now_ms, budget)?;
+            sent_offset = end;
+            pending_tx = Some(seg);
+        }
+
+        if pending_tx.is_none()
+            && !fin_sent
+            && sent_offset == response.len()
+            && ep.snd_una == ep.snd_nxt
+            && matches!(ep.state, TcpState::Established | TcpState::CloseWait)
+        {
+            pending_tx = Some(ep.close(now_ms, budget)?);
+            fin_sent = true;
+        }
+
+        let maybe_rx = if let Some(alen) = pending_arp_len.take() {
+            frames_sent += 1;
+            transport(Some(&arp_frame.as_slice()[..alen]), rx_frame.as_mut_slice())?
+        } else if let Some(seg) = pending_tx.take() {
+            let n = encode_tcp_eth_frame(
+                conn.local_mac,
+                conn.remote_mac,
+                conn.local_ip,
+                conn.remote_ip,
+                ip_ident,
+                seg.hdr,
+                seg.payload_slice(),
+                tx_frame.as_mut_slice(),
+            )?;
+            ip_ident = ip_ident.wrapping_add(1);
+            frames_sent += 1;
+            transport(Some(&tx_frame.as_slice()[..n]), rx_frame.as_mut_slice())?
+        } else {
+            transport(None, rx_frame.as_mut_slice())?
+        };
+
+        let mut got_tcp = false;
+        if let Some(rx_len) = maybe_rx
+            && rx_len <= rx_frame.len()
+        {
+            let rx = &rx_frame.as_slice()[..rx_len];
+            if let Ok(Some(alen)) = maybe_reply_arp_frame(
+                conn.local_mac,
+                conn.local_ip,
+                rx,
+                arp_frame.as_mut_slice(),
+            ) {
+                pending_arp_len = Some(alen);
+                continue;
+            }
+            if let Ok((_eth, ip, tcp, payload)) = decode_tcp_eth_frame(rx)
+                && ip.src == conn.remote_ip
+                && ip.dst == conn.local_ip
+                && tcp.src_port == conn.remote_port
+                && tcp.dst_port == conn.local_port
+            {
+                frames_received += 1;
+                got_tcp = true;
+                if (tcp.flags & TCP_RST) != 0 {
+                    break;
+                }
+                if let Some(reply) =
+                    ingest_large_tcp_payload(&mut ep, tcp, payload, now_ms, budget)?
+                {
+                    pending_tx = Some(reply);
+                }
+            }
+        }
+
+        if !got_tcp && pending_tx.is_none() {
+            if let Some(retx) = ep.on_timer(now_ms, budget)? {
+                pending_tx = Some(retx);
+            } else if fin_sent {
+                idle_after_fin += 1;
+            }
+        }
+
+        if fin_sent
+            && pending_tx.is_none()
+            && pending_arp_len.is_none()
+            && ((ep.state == TcpState::Closed && (ep.snd_una == ep.snd_nxt || idle_after_fin >= 2))
+                || (ep.snd_una == ep.snd_nxt && idle_after_fin >= 4))
+        {
+            break;
+        }
+    }
+
+    if sent_offset != response.len() || !fin_sent {
+        return Err(NetError::InvalidTcpState);
+    }
+    Ok(TcpServerReplyReport {
+        bytes_sent: sent_offset,
+        frames_sent,
+        frames_received,
+        peer_closed: ep.state == TcpState::Closed,
     })
 }

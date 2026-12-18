@@ -3571,6 +3571,295 @@ fn verify_net01_l2_tcp_and_http_exchange() {
         &mut alloc,
     );
     assert_eq!(rst_res.err(), Some(NetError::InvalidTcpState));
+
+    // 4. L2 UDP request/response with live ARP Who-Has responder + checksum validation.
+    {
+        use fos_nucleus_region::net_proto::{
+            ARP_LEN, ArpPacket, ETHERTYPE_ARP, EthHeader, decode_arp, decode_eth,
+            decode_udp_eth_frame, encode_arp, encode_eth, encode_udp_eth_frame,
+            tcp_l2_accept_request, tcp_l2_send_reply_and_close, udp_l2_request_response,
+        };
+        let udp_cfg = L2LinkConfig {
+            local_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            gateway_mac: [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02],
+            local_ip: [10, 0, 2, 15],
+            remote_ip: [10, 0, 2, 2],
+            local_port: 49_210,
+            remote_port: 18_530,
+            seed: 0x0D0B_0001,
+        };
+        let mut arp_probed = false;
+        let mut arp_replied = false;
+        let mut out_q: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+        let udp_rep = udp_l2_request_response(
+            udp_cfg,
+            b"dns-or-udp-ping",
+            32,
+            |tx_opt, rx_buf| {
+                if let Some(tx) = tx_opt {
+                    if let Ok((eth, pay)) = decode_eth(tx)
+                        && eth.ethertype == ETHERTYPE_ARP
+                        && let Ok(arp) = decode_arp(pay)
+                        && arp.oper == 2
+                        && arp.spa == udp_cfg.local_ip
+                        && arp.sha == udp_cfg.local_mac
+                    {
+                        arp_replied = true;
+                    } else if let Ok((_eth, ip, sport, dport, pay)) = decode_udp_eth_frame(tx) {
+                        assert_eq!(ip.src, udp_cfg.local_ip);
+                        assert_eq!(ip.dst, udp_cfg.remote_ip);
+                        assert_eq!(sport, udp_cfg.local_port);
+                        assert_eq!(dport, udp_cfg.remote_port);
+                        if !arp_probed {
+                            arp_probed = true;
+                            let mut ab = [0u8; ARP_LEN];
+                            let al = encode_arp(
+                                ArpPacket {
+                                    oper: 1,
+                                    sha: udp_cfg.gateway_mac,
+                                    spa: udp_cfg.remote_ip,
+                                    tha: [0; 6],
+                                    tpa: udp_cfg.local_ip,
+                                },
+                                &mut ab,
+                            )?;
+                            let mut af = [0u8; 64];
+                            let fl = encode_eth(
+                                EthHeader {
+                                    dst: [0xff; 6],
+                                    src: udp_cfg.gateway_mac,
+                                    ethertype: ETHERTYPE_ARP,
+                                },
+                                &ab[..al],
+                                &mut af,
+                            )?;
+                            out_q.push_back(af[..fl].to_vec());
+                        }
+                        let mut reply_payload = b"PONG:".to_vec();
+                        reply_payload.extend_from_slice(pay);
+                        let mut uf = [0u8; 512];
+                        let mut ualloc = AllocBudget::unlimited();
+                        let ulen = encode_udp_eth_frame(
+                            udp_cfg.gateway_mac,
+                            udp_cfg.local_mac,
+                            udp_cfg.remote_ip,
+                            udp_cfg.local_ip,
+                            9,
+                            udp_cfg.remote_port,
+                            udp_cfg.local_port,
+                            &reply_payload,
+                            &mut uf,
+                            &mut ualloc,
+                        )?;
+                        out_q.push_back(uf[..ulen].to_vec());
+                    }
+                }
+                if let Some(next_f) = out_q.pop_front() {
+                    rx_buf[..next_f.len()].copy_from_slice(&next_f);
+                    Ok(Some(next_f.len()))
+                } else {
+                    Ok(None)
+                }
+            },
+            &mut alloc,
+        )
+        .expect("L2 UDP exchange with ARP responder must succeed");
+        assert!(arp_probed && arp_replied);
+        assert_eq!(udp_rep.response.as_slice(), b"PONG:dns-or-udp-ping");
+
+        // 5. Passive inbound L2 TCP server (ARP reply + SYN/SYN-ACK/ACK + HTTP request + multi-chunk reply + FIN).
+        let server_mac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+        let client_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+        let server_ip = [10, 0, 2, 15];
+        let client_ip = [10, 0, 2, 2];
+        let server_port = 8080u16;
+        let client_port = 51_234u16;
+        let mut client_ep =
+            TcpEndpoint::new(0xC11E_0001, client_ip, client_port, server_ip, server_port, false);
+        let mut s_q: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+        // Queue an initial ARP probe followed by client's SYN.
+        let mut ab = [0u8; ARP_LEN];
+        let al = encode_arp(
+            ArpPacket {
+                oper: 1,
+                sha: client_mac,
+                spa: client_ip,
+                tha: [0; 6],
+                tpa: server_ip,
+            },
+            &mut ab,
+        )
+        .unwrap();
+        let mut af = [0u8; 64];
+        let fl = encode_eth(
+            EthHeader {
+                dst: [0xff; 6],
+                src: client_mac,
+                ethertype: ETHERTYPE_ARP,
+            },
+            &ab[..al],
+            &mut af,
+        )
+        .unwrap();
+        s_q.push_back(af[..fl].to_vec());
+        let mut c_alloc = AllocBudget::unlimited();
+        let syn = client_ep.connect(0, &mut c_alloc).unwrap();
+        let mut sf = [0u8; 256];
+        let sl = encode_tcp_eth_frame(
+            client_mac,
+            server_mac,
+            client_ip,
+            server_ip,
+            1,
+            syn.hdr,
+            syn.payload_slice(),
+            &mut sf,
+        )
+        .unwrap();
+        s_q.push_back(sf[..sl].to_vec());
+
+        let http_req = b"GET /proc/self/warden HTTP/1.0\r\nHost: 10.0.2.15\r\n\r\n";
+        let mut req_sent = false;
+        let mut server_arp_ok = false;
+        let mut c_ident = 2u16;
+        let accepted = tcp_l2_accept_request(
+            server_mac,
+            server_ip,
+            server_port,
+            0x5E20_0001,
+            64,
+            |tx_opt, rx_buf| {
+                if let Some(tx) = tx_opt {
+                    if let Ok((eth, pay)) = decode_eth(tx)
+                        && eth.ethertype == ETHERTYPE_ARP
+                        && let Ok(arp) = decode_arp(pay)
+                        && arp.oper == 2
+                    {
+                        server_arp_ok = true;
+                    } else if let Ok((_eth, _ip, tcp, payload)) = decode_tcp_eth_frame(tx) {
+                        let mut seg_pay = [0u8; 128];
+                        seg_pay[..payload.len()].copy_from_slice(payload);
+                        let seg = TcpSegment {
+                            hdr: tcp,
+                            len: payload.len(),
+                            payload: seg_pay,
+                        };
+                        if let Some(reply) = client_ep.on_segment(&seg, 50, &mut c_alloc)? {
+                            let mut f = [0u8; 256];
+                            let n = encode_tcp_eth_frame(
+                                client_mac,
+                                server_mac,
+                                client_ip,
+                                server_ip,
+                                c_ident,
+                                reply.hdr,
+                                reply.payload_slice(),
+                                &mut f,
+                            )?;
+                            c_ident = c_ident.wrapping_add(1);
+                            s_q.push_back(f[..n].to_vec());
+                        }
+                        if !req_sent && client_ep.state == TcpState::Established {
+                            let data_seg = client_ep.send_data(http_req, 100, &mut c_alloc)?;
+                            let mut f = [0u8; 256];
+                            let n = encode_tcp_eth_frame(
+                                client_mac,
+                                server_mac,
+                                client_ip,
+                                server_ip,
+                                c_ident,
+                                data_seg.hdr,
+                                data_seg.payload_slice(),
+                                &mut f,
+                            )?;
+                            c_ident = c_ident.wrapping_add(1);
+                            s_q.push_back(f[..n].to_vec());
+                            req_sent = true;
+                        }
+                    }
+                }
+                if let Some(next_f) = s_q.pop_front() {
+                    rx_buf[..next_f.len()].copy_from_slice(&next_f);
+                    Ok(Some(next_f.len()))
+                } else {
+                    Ok(None)
+                }
+            },
+            &mut alloc,
+        )
+        .expect("passive L2 TCP accept must succeed");
+        assert!(server_arp_ok);
+        assert_eq!(accepted.request.as_slice(), http_req);
+        assert_eq!(accepted.conn.remote_port, client_port);
+
+        // Multi-chunk (>256 B) server reply + clean FIN teardown!
+        let mut resp_bytes = b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n".to_vec();
+        for i in 0..320u32 {
+            resp_bytes.push(b'A' + (i % 26) as u8);
+        }
+        let mut client_fin_sent = false;
+        let rep = tcp_l2_send_reply_and_close(
+            accepted.conn,
+            &resp_bytes,
+            96,
+            |tx_opt, rx_buf| {
+                if let Some(tx) = tx_opt
+                    && let Ok((_eth, _ip, tcp, payload)) = decode_tcp_eth_frame(tx)
+                {
+                    let mut seg_pay = [0u8; 128];
+                    seg_pay[..payload.len()].copy_from_slice(payload);
+                    let seg = TcpSegment {
+                        hdr: tcp,
+                        len: payload.len(),
+                        payload: seg_pay,
+                    };
+                    if let Some(reply) = client_ep.on_segment(&seg, 200, &mut c_alloc)? {
+                        let mut f = [0u8; 256];
+                        let n = encode_tcp_eth_frame(
+                            client_mac,
+                            server_mac,
+                            client_ip,
+                            server_ip,
+                            c_ident,
+                            reply.hdr,
+                            reply.payload_slice(),
+                            &mut f,
+                        )?;
+                        c_ident = c_ident.wrapping_add(1);
+                        s_q.push_back(f[..n].to_vec());
+                    }
+                    if !client_fin_sent && client_ep.state == TcpState::CloseWait {
+                        let fin = client_ep.close(250, &mut c_alloc)?;
+                        let mut f = [0u8; 256];
+                        let n = encode_tcp_eth_frame(
+                            client_mac,
+                            server_mac,
+                            client_ip,
+                            server_ip,
+                            c_ident,
+                            fin.hdr,
+                            fin.payload_slice(),
+                            &mut f,
+                        )?;
+                        c_ident = c_ident.wrapping_add(1);
+                        s_q.push_back(f[..n].to_vec());
+                        client_fin_sent = true;
+                    }
+                }
+                if let Some(next_f) = s_q.pop_front() {
+                    rx_buf[..next_f.len()].copy_from_slice(&next_f);
+                    Ok(Some(next_f.len()))
+                } else {
+                    Ok(None)
+                }
+            },
+            &mut alloc,
+        )
+        .expect("passive L2 TCP reply and FIN teardown must succeed");
+        assert_eq!(rep.bytes_sent, resp_bytes.len());
+        assert!(rep.peer_closed);
+        assert_eq!(client_ep.delivered_bytes(), resp_bytes.as_slice());
+    }
 }
 
 fn verify_gft02_unit_suite() {
