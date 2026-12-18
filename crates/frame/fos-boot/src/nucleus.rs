@@ -8314,12 +8314,44 @@ struct KernelWarden {
     manifest_digest: [u8; 32],
     engine: WardenEngine,
     receiver: IndependentReceiver,
+    labels: LabelPolicyEngine,
+    secret_prefix: [u8; 32],
+    secret_prefix_len: usize,
+    protected_prefix: [u8; 32],
+    protected_prefix_len: usize,
+    label_allows: u64,
+    label_denies: u64,
     next_op_seq: u64,
     net_ports: [u16; 8],
     net_ports_len: usize,
     control_admin_refused: bool,
     denied_count: u64,
     last_dispatch_hash: [u8; 8],
+}
+
+fn copy_label_prefix(raw: &[u8], dst: &mut [u8; 32]) -> usize {
+    let trimmed = raw
+        .strip_prefix(b"/data/")
+        .or_else(|| raw.strip_prefix(b"data/"))
+        .or_else(|| raw.strip_prefix(b"/"))
+        .unwrap_or(raw);
+    let n = trimmed.len().min(dst.len());
+    dst[..n].copy_from_slice(&trimmed[..n]);
+    n
+}
+
+fn rel_matches_prefix(rel: &[u8], prefix: &[u8]) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let clean = prefix.strip_suffix(b"/").unwrap_or(prefix);
+    if clean.is_empty() {
+        return false;
+    }
+    if rel == clean {
+        return true;
+    }
+    rel.len() > clean.len() && &rel[..clean.len()] == clean && rel[clean.len()] == b'/'
 }
 
 impl KernelWarden {
@@ -8335,6 +8367,10 @@ impl KernelWarden {
         let mut net_ports_len = 0usize;
         let mut net_uses = WARDEN_DEFAULT_NET_USES;
         let mut fs_uses = WARDEN_DEFAULT_FS_USES;
+        let mut secret_prefix = [0u8; 32];
+        let mut secret_prefix_len = copy_label_prefix(b"secret/", &mut secret_prefix);
+        let mut protected_prefix = [0u8; 32];
+        let mut protected_prefix_len = copy_label_prefix(b"protected/", &mut protected_prefix);
 
         // Parse optional sealed policy lines from Ed25519-verified `/etc/os-release`
         // using pure byte slices (no `&str` slice indexing -> safe aarch64 stack bound).
@@ -8361,11 +8397,21 @@ impl KernelWarden {
                 && v > 0
             {
                 fs_uses = v;
+            } else if let Some(rest) = line.strip_prefix(b"FOS_LABEL_SECRET_PREFIX=")
+                && !rest.is_empty()
+            {
+                secret_prefix.fill(0);
+                secret_prefix_len = copy_label_prefix(rest, &mut secret_prefix);
+            } else if let Some(rest) = line.strip_prefix(b"FOS_LABEL_PROTECTED_PREFIX=")
+                && !rest.is_empty()
+            {
+                protected_prefix.fill(0);
+                protected_prefix_len = copy_label_prefix(rest, &mut protected_prefix);
             }
         }
 
         let mut engine = WardenEngine::new(1, 1, MediationPosture::NativeBrokeredEffects);
-        let make_grant = |grant_id, family, broker_id, max_uses, max_bytes| StandingGrant {
+        let make_grant = |grant_id, family, broker_id, max_conf, max_uses, max_bytes| StandingGrant {
             grant_id,
             family,
             broker_id,
@@ -8373,7 +8419,7 @@ impl KernelWarden {
             session_id: pid,
             zone_id: 1,
             repo_scope_filter: None,
-            max_conf: 0,
+            max_conf,
             forbidden_taint: 0,
             policy_epoch: 1,
             principal_generation: 1,
@@ -8391,7 +8437,7 @@ impl KernelWarden {
         // `FOS-INV-39`: live verification that `ControlAdmin` standing grants are structurally refused.
         let control_admin_refused = matches!(
             engine.register_standing_grant(
-                make_grant(1, EffectFamily::ControlAdmin, 99, 1, 64),
+                make_grant(1, EffectFamily::ControlAdmin, 99, 0, 1, 64),
                 budget,
             ),
             Err(WardenError::ControlAdminStandingForbidden)
@@ -8409,6 +8455,7 @@ impl KernelWarden {
                             100 + idx as u64,
                             EffectFamily::NetEgress,
                             WARDEN_BROKER_NET_PORT_BASE + u64::from(port),
+                            CAT_PUBLIC,
                             net_uses,
                             net_max_bytes,
                         ),
@@ -8423,6 +8470,7 @@ impl KernelWarden {
                         100,
                         EffectFamily::NetEgress,
                         WARDEN_BROKER_NET_ANY,
+                        CAT_PUBLIC,
                         net_uses,
                         net_max_bytes,
                     ),
@@ -8438,9 +8486,61 @@ impl KernelWarden {
                     200,
                     EffectFamily::FsPromote,
                     WARDEN_BROKER_FS,
+                    CAT_PUBLIC | CAT_SECRET_CRED,
                     fs_uses,
                     fs_max_bytes,
                 ),
+                budget,
+            )
+            .map_err(|_| "reason=loaded_memory")?;
+
+        // `SEC.04 G1` (`FOS-INV-12`): live `(C, I, T)` lattice + sink policy table.
+        let mut labels = LabelPolicyEngine::new(1);
+        labels
+            .add_node(
+                LABEL_PROC_NODE,
+                InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE),
+                Clearance {
+                    max_conf: CAT_PUBLIC | CAT_SECRET_CRED,
+                    min_integrity: Integrity::Untrusted,
+                    allowed_taint: TAINT_NET_RAW,
+                },
+                budget,
+            )
+            .map_err(|_| "reason=loaded_memory")?;
+        labels
+            .add_sink(
+                SinkPolicy {
+                    sink_id: LABEL_SINK_NET,
+                    max_conf: CAT_PUBLIC,
+                    min_integrity: Integrity::Untrusted,
+                    forbidden_taint: 0,
+                    allows_endorsement: true,
+                },
+                budget,
+            )
+            .map_err(|_| "reason=loaded_memory")?;
+        labels
+            .add_sink(
+                SinkPolicy {
+                    sink_id: LABEL_SINK_FS_PROTECTED,
+                    max_conf: CAT_PUBLIC | CAT_SECRET_CRED,
+                    min_integrity: Integrity::Agent,
+                    forbidden_taint: TAINT_NET_RAW,
+                    allows_endorsement: true,
+                },
+                budget,
+            )
+            .map_err(|_| "reason=loaded_memory")?;
+        labels
+            .add_sink(
+                SinkPolicy {
+                    sink_id: LABEL_SINK_FS_GENERAL,
+                    max_conf: CAT_PUBLIC | CAT_SECRET_CRED,
+                    min_integrity: Integrity::Untrusted,
+                    forbidden_taint: 0,
+                    allows_endorsement: true,
+                },
                 budget,
             )
             .map_err(|_| "reason=loaded_memory")?;
@@ -8450,6 +8550,13 @@ impl KernelWarden {
             manifest_digest,
             engine,
             receiver: IndependentReceiver::new(),
+            labels,
+            secret_prefix,
+            secret_prefix_len,
+            protected_prefix,
+            protected_prefix_len,
+            label_allows: 0,
+            label_denies: 0,
             next_op_seq: 1,
             net_ports,
             net_ports_len,
@@ -8457,6 +8564,49 @@ impl KernelWarden {
             denied_count: 0,
             last_dispatch_hash: [0u8; 8],
         })
+    }
+
+    fn is_secret_rel(&self, rel: &str) -> bool {
+        rel_matches_prefix(rel.as_bytes(), &self.secret_prefix[..self.secret_prefix_len])
+    }
+
+    fn is_protected_rel(&self, rel: &str) -> bool {
+        rel_matches_prefix(
+            rel.as_bytes(),
+            &self.protected_prefix[..self.protected_prefix_len],
+        )
+    }
+
+    #[inline(never)]
+    fn record_secret_read(&mut self, budget: &mut AllocBudget) -> bool {
+        matches!(
+            self.labels.private_read_and_propagate(
+                LABEL_PROC_NODE,
+                InfoLabel::new(CAT_SECRET_CRED, Integrity::Agent, TAINT_NONE),
+                budget,
+            ),
+            Ok(rep) if rep.nodes_raised > 0
+        )
+    }
+
+    #[inline(never)]
+    fn record_net_read(&mut self, budget: &mut AllocBudget) -> bool {
+        matches!(
+            self.labels.private_read_and_propagate(
+                LABEL_PROC_NODE,
+                InfoLabel::new(CAT_PUBLIC, Integrity::Untrusted, TAINT_NET_RAW),
+                budget,
+            ),
+            Ok(rep) if rep.nodes_raised > 0
+        )
+    }
+
+    fn current_label(&self) -> InfoLabel {
+        self.labels
+            .node(LABEL_PROC_NODE)
+            .map_or(InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE), |n| {
+                n.effective_label
+            })
     }
 
     #[inline(never)]
@@ -8492,6 +8642,26 @@ impl KernelWarden {
         pinned_addr[11] = 0xFF;
         pinned_addr[12..16].copy_from_slice(&ip);
         let payload_digest = fos_nucleus_region::bootfs::blake3_hash(payload);
+        let artifact_digest = u64::from_le_bytes([
+            payload_digest[0],
+            payload_digest[1],
+            payload_digest[2],
+            payload_digest[3],
+            payload_digest[4],
+            payload_digest[5],
+            payload_digest[6],
+            payload_digest[7],
+        ]);
+        if self
+            .labels
+            .evaluate_sink(LABEL_PROC_NODE, LABEL_SINK_NET, artifact_digest, None, budget)
+            .is_err()
+        {
+            self.label_denies += 1;
+            self.denied_count += 1;
+            return Err(WardenError::UnmatchedEffectDenied);
+        }
+        let eff = self.current_label();
         let qty_bytes = (payload.len() as u64).max(1);
         let host_hash = u64::from_le_bytes([
             ip[0],
@@ -8531,8 +8701,8 @@ impl KernelWarden {
             context: DecisionContext {
                 region_id: self.pid,
                 trace_id: seq,
-                effective_label_conf: 0,
-                effective_label_taint: 0,
+                effective_label_conf: eff.conf,
+                effective_label_taint: u64::from(eff.taint),
                 qty_bytes,
                 qty_calls: 1,
                 qty_cost: 1,
@@ -8550,7 +8720,10 @@ impl KernelWarden {
             Ok(RetryResolution::FreshReservation {
                 permit_id,
                 intent_id,
-            }) => Ok((permit_id, intent_id, broker_id)),
+            }) => {
+                self.label_allows += 1;
+                Ok((permit_id, intent_id, broker_id))
+            }
             Ok(RetryResolution::ExistingIntent { .. }) => {
                 self.denied_count += 1;
                 Err(WardenError::ConflictingRetry)
@@ -8582,6 +8755,21 @@ impl KernelWarden {
             path_hash_full[6],
             path_hash_full[7],
         ]);
+        let sink_id = if self.is_protected_rel(path) {
+            LABEL_SINK_FS_PROTECTED
+        } else {
+            LABEL_SINK_FS_GENERAL
+        };
+        if self
+            .labels
+            .evaluate_sink(LABEL_PROC_NODE, sink_id, display_path_hash, None, budget)
+            .is_err()
+        {
+            self.label_denies += 1;
+            self.denied_count += 1;
+            return Err(WardenError::UnmatchedEffectDenied);
+        }
+        let eff = self.current_label();
         let payload_digest = fos_nucleus_region::bootfs::blake3_hash(payload);
         let qty_bytes = (payload.len() as u64).max(1);
         let proposal = EffectProposal {
@@ -8613,8 +8801,8 @@ impl KernelWarden {
             context: DecisionContext {
                 region_id: self.pid,
                 trace_id: seq,
-                effective_label_conf: 0,
-                effective_label_taint: 0,
+                effective_label_conf: eff.conf,
+                effective_label_taint: u64::from(eff.taint),
                 qty_bytes,
                 qty_calls: 1,
                 qty_cost: 1,
@@ -8632,7 +8820,10 @@ impl KernelWarden {
             Ok(RetryResolution::FreshReservation {
                 permit_id,
                 intent_id,
-            }) => Ok((permit_id, intent_id, WARDEN_BROKER_FS)),
+            }) => {
+                self.label_allows += 1;
+                Ok((permit_id, intent_id, WARDEN_BROKER_FS))
+            }
             Ok(RetryResolution::ExistingIntent { .. }) => {
                 self.denied_count += 1;
                 Err(WardenError::ConflictingRetry)
@@ -8642,6 +8833,59 @@ impl KernelWarden {
                 Err(e)
             }
         }
+    }
+
+    #[inline(never)]
+    fn format_labels(
+        &self,
+        sandbox: &KernelSandbox,
+        budget: &mut AllocBudget,
+    ) -> Result<Vec<u8>, i64> {
+        let Some(mut tmp) = alloc_zeroed_buf(512, budget) else {
+            return Err(-LINUX_ENOMEM);
+        };
+        let node = self.labels.node(LABEL_PROC_NODE).ok();
+        let eff = node.map_or(InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE), |n| {
+            n.effective_label
+        });
+        let epoch = node.map_or(0, |n| n.transition_epoch);
+        let integrity_str: &[u8] = match eff.integrity {
+            Integrity::Untrusted => b"untrusted",
+            Integrity::Vetted => b"vetted",
+            Integrity::Agent => b"agent",
+            Integrity::Operator => b"operator",
+            Integrity::System => b"system",
+        };
+        let inv_ok = u64::from(self.labels.verify_invariants().is_ok());
+        let mut bs = BoundedSlice::new(&mut tmp);
+        bs.push_bytes(b"conf=");
+        bs.push_u64(eff.conf);
+        bs.push_bytes(b"\nintegrity=");
+        bs.push_bytes(integrity_str);
+        bs.push_bytes(b"\ntaint=");
+        bs.push_u64(u64::from(eff.taint));
+        bs.push_bytes(b"\nepoch=");
+        bs.push_u64(epoch);
+        bs.push_bytes(b"\nlabel_allows=");
+        bs.push_u64(self.label_allows);
+        bs.push_bytes(b"\nlabel_denies=");
+        bs.push_u64(self.label_denies);
+        bs.push_bytes(b"\ninvariant_ok=");
+        bs.push_u64(inv_ok);
+        bs.push_bytes(b"\nno_new_privs=");
+        bs.push_u64(u64::from(sandbox.no_new_privs));
+        bs.push_bytes(b"\nseccomp_filters=");
+        bs.push_u64(sandbox.seccomp_filters.len() as u64);
+        bs.push_bytes(b"\nseccomp_denies=");
+        bs.push_u64(sandbox.seccomp_denies);
+        bs.push_bytes(b"\nlandlock_layers=");
+        bs.push_u64(sandbox.landlock_layers.len() as u64);
+        bs.push_bytes(b"\nlandlock_denies=");
+        bs.push_u64(sandbox.landlock_denies);
+        bs.push_bytes(b"\nnative_gateway_dispatches=0\n");
+        let used = bs.as_slice().len();
+        tmp.truncate(used);
+        Ok(tmp)
     }
 
     #[inline(never)]
@@ -8724,6 +8968,140 @@ impl KernelWarden {
     }
 }
 
+#[derive(Clone, Copy)]
+struct KernelLandlockLayer {
+    restrict_fs: bool,
+    restrict_net_bind: bool,
+    restrict_net_connect: bool,
+    paths: [[u8; 64]; 8],
+    path_lens: [u8; 8],
+    path_count: u8,
+    bind_ports: [u16; 4],
+    bind_count: u8,
+    connect_ports: [u16; 4],
+    connect_count: u8,
+}
+
+impl KernelLandlockLayer {
+    const fn empty(restrict_fs: bool, restrict_net_bind: bool, restrict_net_connect: bool) -> Self {
+        Self {
+            restrict_fs,
+            restrict_net_bind,
+            restrict_net_connect,
+            paths: [[0u8; 64]; 8],
+            path_lens: [0u8; 8],
+            path_count: 0,
+            bind_ports: [0u16; 4],
+            bind_count: 0,
+            connect_ports: [0u16; 4],
+            connect_count: 0,
+        }
+    }
+
+    fn add_path(&mut self, norm: &[u8]) -> Result<(), i64> {
+        let idx = usize::from(self.path_count);
+        if idx >= self.paths.len() || norm.len() > 64 {
+            return Err(-LINUX_ENOMEM);
+        }
+        self.paths[idx][..norm.len()].copy_from_slice(norm);
+        self.path_lens[idx] = norm.len() as u8;
+        self.path_count += 1;
+        Ok(())
+    }
+
+    fn add_port(&mut self, port: u16, allow_bind: bool, allow_connect: bool) -> Result<(), i64> {
+        if allow_bind {
+            let idx = usize::from(self.bind_count);
+            if idx >= self.bind_ports.len() {
+                return Err(-LINUX_ENOMEM);
+            }
+            self.bind_ports[idx] = port;
+            self.bind_count += 1;
+        }
+        if allow_connect {
+            let idx = usize::from(self.connect_count);
+            if idx >= self.connect_ports.len() {
+                return Err(-LINUX_ENOMEM);
+            }
+            self.connect_ports[idx] = port;
+            self.connect_count += 1;
+        }
+        Ok(())
+    }
+
+    fn allows_path(&self, norm: &[u8]) -> bool {
+        if !self.restrict_fs {
+            return true;
+        }
+        for i in 0..usize::from(self.path_count) {
+            let pre = &self.paths[i][..usize::from(self.path_lens[i])];
+            if pre.is_empty() {
+                return true;
+            }
+            if norm == pre
+                || (norm.len() > pre.len() && &norm[..pre.len()] == pre && norm[pre.len()] == b'/')
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn allows_bind(&self, port: u16) -> bool {
+        !self.restrict_net_bind || self.bind_ports[..usize::from(self.bind_count)].contains(&port)
+    }
+
+    fn allows_connect(&self, port: u16) -> bool {
+        !self.restrict_net_connect
+            || self.connect_ports[..usize::from(self.connect_count)].contains(&port)
+    }
+}
+
+struct KernelSandbox {
+    no_new_privs: bool,
+    seccomp_filters: Vec<VerifiedBpfProgram>,
+    seccomp_denies: u64,
+    landlock_layers: Vec<KernelLandlockLayer>,
+    landlock_builders: [Option<KernelLandlockLayer>; 2],
+    landlock_denies: u64,
+    next_filter_id: u64,
+}
+
+impl KernelSandbox {
+    const fn new() -> Self {
+        Self {
+            no_new_privs: false,
+            seccomp_filters: Vec::new(),
+            seccomp_denies: 0,
+            landlock_layers: Vec::new(),
+            landlock_builders: [None, None],
+            landlock_denies: 0,
+            next_filter_id: 1,
+        }
+    }
+
+    fn allows_path(&self, norm: &[u8]) -> bool {
+        self.landlock_layers.iter().all(|l| l.allows_path(norm))
+    }
+
+    fn allows_bind(&self, port: u16) -> bool {
+        self.landlock_layers.iter().all(|l| l.allows_bind(port))
+    }
+
+    fn allows_connect(&self, port: u16) -> bool {
+        self.landlock_layers.iter().all(|l| l.allows_connect(port))
+    }
+
+    #[inline(never)]
+    fn eval_seccomp(&self, data: &SeccompData) -> u32 {
+        let mut combined = SECCOMP_RET_ALLOW;
+        for f in &self.seccomp_filters {
+            combined = compose_seccomp_actions(combined, f.eval(data));
+        }
+        combined
+    }
+}
+
 struct LinuxPipe {
     buf: Vec<u8>,
     pos: usize,
@@ -8740,6 +9118,8 @@ enum LinuxFd {
         pos: usize,
     },
     Dir {
+        path: [u8; 64],
+        path_len: u8,
         entries: Vec<Ext4DirEntry>,
         pos: usize,
         stat: Ext4Stat,
@@ -8753,9 +9133,11 @@ enum LinuxFd {
         readable: bool,
         writable: bool,
         dirty: bool,
+        is_secret: bool,
     },
     PipeRead(usize),
     PipeWrite(usize),
+    LandlockRuleset(usize),
     TcpSocket {
         remote_port: u16,
         connected: bool,
@@ -8802,6 +9184,7 @@ struct LinuxProcState {
     fs_base: u64,
     ext4_ready: Option<bool>,
     warden: KernelWarden,
+    sandbox: KernelSandbox,
     fds: [Option<LinuxFd>; LINUX_MAX_FDS],
     pipes: [Option<LinuxPipe>; LINUX_MAX_PIPES],
 }
@@ -8851,6 +9234,11 @@ impl LinuxProcState {
                     if pipe.readers == 0 && pipe.writers == 0 {
                         self.pipes[p] = None;
                     }
+                }
+            }
+            LinuxFd::LandlockRuleset(slot) => {
+                if let Some(b) = self.sandbox.landlock_builders.get_mut(slot) {
+                    *b = None;
                 }
             }
             _ => {}
@@ -8910,6 +9298,7 @@ fn alloc_linux_proc_state(
         fs_base: 0,
         ext4_ready: None,
         warden,
+        sandbox: KernelSandbox::new(),
         fds,
         pipes,
     });
@@ -9187,6 +9576,7 @@ fn linux_virtual_dir(
                 (b"status", 9, EXT4_FT_REG_FILE),
                 (b"witness", 10, EXT4_FT_REG_FILE),
                 (b"warden", 11, EXT4_FT_REG_FILE),
+                (b"labels", 12, EXT4_FT_REG_FILE),
             ],
         ),
         _ => return Ok(None),
@@ -9399,6 +9789,16 @@ fn linux_resolve_stat<I: LoadedIo>(
         let tmp = proc.warden.format_status(budget)?;
         return Ok(Ext4Stat {
             ino: 11,
+            mode: 0x8124,
+            nlink: 1,
+            size: tmp.len() as u32,
+            blocks_512: tmp.len().div_ceil(SECTOR) as u32,
+        });
+    }
+    if norm == "proc/self/labels" {
+        let tmp = proc.warden.format_labels(&proc.sandbox, budget)?;
+        return Ok(Ext4Stat {
+            ino: 12,
             mode: 0x8124,
             nlink: 1,
             size: tmp.len() as u32,
