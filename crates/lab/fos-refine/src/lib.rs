@@ -852,6 +852,21 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                 }
                 continue;
             }
+            if idx == 10 {
+                // Premature closure (`fos-vn5h`): with ticket #0 still reserved, a Finalize
+                // reported as done with the child moved to Finalizing is caught at that
+                // transition, before the real Abort runs.
+                let before = project_state(&pair.nucleus);
+                let mut corrupted = before.clone();
+                corrupted.accounts[1].phase = RefPhase::Finalizing;
+                let seen =
+                    oracle::check(&before, RefOp::Finalize(1), Ok(RefReply::Done), &corrupted);
+                if seen != Err(Fault::Quiescence) {
+                    return Err(format!(
+                        "oracle failed to catch seeded premature closure on Nucleus: {seen:?}"
+                    ));
+                }
+            }
             if idx == 11 {
                 // Settlement: forging a second transition on already-Aborted ticket #0!
                 let before = project_state(&pair.nucleus);
@@ -1174,6 +1189,106 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
 
 /// Differential verification of funded-close, guest scopes, metered grace, deadlines,
 /// service turns, memory guarantees, and leak detection (`ObligationLeaked`) against `fos-reference`.
+/// `fos-we21`: home membership, guest presence and custody, compared with
+/// `fos-reference` and checked by the LAB.04 oracle at every step. A nested guest may
+/// only enter a child of the region it is in, a member away cannot spend at home,
+/// closing a region refuses new guests but keeps the way out for every guest already
+/// inside (innermost first, each exactly once), and closing it leaves the members of
+/// unrelated regions at home. While guests are inside, three forged states must each
+/// be named by the oracle: a guest dropped without leaving (an early zero), a guest
+/// moved to another home, and a guest counted into a finalizing region. Returns the
+/// replies in order.
+pub fn run_guest_transitions_differential(page_size: u32) -> Result<Vec<String>, String> {
+    let traffic = |io_bytes, io_ops| RefTraffic {
+        io_bytes,
+        io_ops,
+        network_bytes: 0,
+        audit_bytes: 0,
+    };
+    let budget = |cost, cpu, io_bytes, io_ops| RefBudget {
+        cost,
+        cpu,
+        traffic: traffic(io_bytes, io_ops),
+        memory_guarantee: 0,
+        memory_limit: 8,
+        priority_ceiling: 4,
+        deadline: 100,
+    };
+    let (a, r, c, u) = (1, 2, 3, 4);
+    let ops = [
+        RefOp::CarveBudget(ROOT, budget(4, 6, 10, 1)),
+        RefOp::CarveBudget(ROOT, budget(8, 12, 10, 1)),
+        RefOp::CarveBudget(r, budget(4, 6, 5, 1)),
+        RefOp::CarveBudget(ROOT, budget(4, 6, 10, 1)),
+        RefOp::EnterGuest { home: a, region: r },
+        RefOp::EnterGuest { home: a, region: u },
+        RefOp::EnterGuest { home: a, region: c },
+        RefOp::EnterGuest { home: u, region: r },
+        RefOp::Spend(a, 1),
+        RefOp::Cancel(r),
+        RefOp::EnterGuest { home: u, region: c },
+        RefOp::EnterGuest {
+            home: ROOT,
+            region: r,
+        },
+        RefOp::Drain(c),
+        RefOp::Finalize(c),
+        RefOp::LeaveGuest(RefGuestId(0)),
+        RefOp::LeaveGuest(RefGuestId(1)),
+        RefOp::LeaveGuest(RefGuestId(1)),
+        RefOp::LeaveGuest(RefGuestId(0)),
+        RefOp::LeaveGuest(RefGuestId(0)),
+        RefOp::LeaveGuest(RefGuestId(2)),
+        RefOp::Spend(a, 1),
+        RefOp::Spend(u, 1),
+        RefOp::Finalize(c),
+        RefOp::Close(c),
+        RefOp::Drain(r),
+        RefOp::Finalize(r),
+        RefOp::Close(r),
+    ];
+    let root = budget(30, 30, 100, 10);
+    let mut pair = DifferentialPair::with_budget(
+        RefBudget {
+            memory_guarantee: 8,
+            ..root
+        },
+        true,
+        page_size,
+    )?;
+    let mut replies = Vec::new();
+    for (idx, op) in ops.into_iter().enumerate() {
+        let before = project_state(&pair.nucleus);
+        let reply = pair
+            .step_checked(2_100, idx + 1, op, false)
+            .map_err(|d| format!("{d:?}"))?;
+        replies.push(format!("{op:?} -> {reply:?}"));
+        // After `Drain(c)`, guests 0 (a in r), 1 (a in c) and 2 (u in r) are inside.
+        if op == RefOp::Drain(c) {
+            let after = project_state(&pair.nucleus);
+            let mut early_zero = after.clone();
+            early_zero.guests[1].active = false;
+            let mut moved = after.clone();
+            moved.guests[2].home = a;
+            let mut finalizing = after.clone();
+            finalizing.accounts[c].phase = RefPhase::Finalizing;
+            for (name, forged, fault) in [
+                ("early zero", early_zero, Fault::Quiescence),
+                ("moved home", moved, Fault::Ownership),
+                ("guest in finalizing region", finalizing, Fault::Quiescence),
+            ] {
+                let seen = oracle::check(&before, op, reply, &forged);
+                if seen != Err(fault) {
+                    return Err(format!(
+                        "forged {name}: oracle returned {seen:?}, not {fault:?}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(replies)
+}
+
 /// `fos-8s40`: cooperative close with a live ticket and a held guest, compared with
 /// `fos-reference` and checked by the LAB.04 oracle at every step. Cleanup read, write
 /// and revoke work in Draining while admission (carve, reserve, commit) stays fenced.

@@ -5,8 +5,8 @@
 use fos_refine::OBJECTS_V1_SEEDS;
 use fos_refine::{
     minimal_objects_v1_divergence, minimize, run_close_with_held_guest_differential,
-    run_funded_guests_grace_differential, run_hand_worked_and_seeded_faults,
-    run_objects_v1_differential,
+    run_funded_guests_grace_differential, run_guest_transitions_differential,
+    run_hand_worked_and_seeded_faults, run_objects_v1_differential,
 };
 
 #[cfg(miri)]
@@ -92,4 +92,46 @@ fn fos_8s40_close_with_held_guest_agrees_with_reference_at_both_granules() {
     assert_eq!(reply("LeaveGuest("), ["Ok(Done)"]);
     assert_eq!(reply("Abort("), ["Ok(Done)", "Err(Settled)"]);
     assert_eq!(reply("Close("), ["Ok(Done)"]);
+}
+
+/// `fos-we21`: guest transitions agree with `fos-reference` at both granules, the
+/// oracle names each forged guest state, and the replies are the ones the spec
+/// requires: no entry outside the current region's subtree, no home spend while away,
+/// no new guest into a closing region, and every guest leaves innermost first, once.
+#[test]
+fn fos_we21_guest_transitions_agree_with_reference_and_forged_zeros_are_caught() {
+    let small = run_guest_transitions_differential(4096).unwrap();
+    assert_eq!(small, run_guest_transitions_differential(16384).unwrap());
+    let replies: Vec<&str> = small
+        .iter()
+        .map(|line| line.split(" -> ").nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        replies[4..],
+        [
+            "Ok(Entered(GuestId(0)))",
+            "Err(Denied)",
+            "Ok(Entered(GuestId(1)))",
+            "Ok(Entered(GuestId(2)))",
+            "Err(Busy)",
+            "Ok(Done)",
+            "Err(Closing)",
+            "Err(Closing)",
+            "Ok(Done)",
+            "Err(Busy)",
+            "Err(Busy)",
+            "Ok(Done)",
+            "Err(Stale)",
+            "Ok(Done)",
+            "Err(Stale)",
+            "Ok(Done)",
+            "Ok(Done)",
+            "Ok(Done)",
+            "Ok(Done)",
+            "Ok(Done)",
+            "Ok(Done)",
+            "Ok(Done)",
+            "Ok(Done)",
+        ]
+    );
 }
