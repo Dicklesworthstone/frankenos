@@ -211,7 +211,232 @@ def _decode_unique(text: str) -> dict:
     return decoded
 
 
+def bal(phase: str, free: int, cpu: int, reserve: int, mem: int, io_bytes: int, io_ops: int) -> str:
+    return f"{phase} free={free} cpu={cpu} reserve={reserve} mem={mem} io={io_bytes}/{io_ops}"
+
+
+# fos-7t7q, from the funding rules: a funded region withholds 1 CPU unit of its own
+# grant as its close reserve, a carve takes the child's whole grant (cost, CPU,
+# traffic, memory guarantee) from the parent, and each closure consumes its region's
+# reserve once. Root: cost 12, CPU 6, guarantee 8, traffic 100/10. p: cost 6, CPU 5,
+# guarantee 2, traffic 10/1. c (under p): cost 1, CPU 4, traffic 10/1.
+CLOSE_RESERVE_STEPS = [
+    ("root", bal("Open", 12, 6 - 1, 1, 8, 100, 10)),
+    ("carve p", "Ok(Child(1))"),
+    ("root after p", bal("Open", 12 - 6, 5 - 5, 1, 8 - 2, 90, 9)),
+    ("p", bal("Open", 6, 5 - 1, 1, 2, 10, 1)),
+    ("carve c", "Ok(Child(2))"),
+    ("p after c", bal("Open", 6 - 1, 4 - 4, 1, 2, 0, 0)),
+    ("c", bal("Open", 1, 4 - 1, 1, 0, 10, 1)),
+    # p has 5 ordinary units but no CPU: it cannot pay a child's CPU, and a child
+    # granted none cannot set aside its own close reserve.
+    ("carve cpu 1 from p", "Err(Exhausted)"),
+    ("carve cpu 0 from p", "Err(Exhausted)"),
+    ("carve guarantee 1 from p", "Err(Exhausted)"),
+    ("carve with grace from p", "Err(Exhausted)"),
+    ("carve cost 1 from p", "Err(Exhausted)"),
+    ("tree unchanged", "true"),
+    ("cancel p", "Ok(Done)"),
+    ("carve from closing c", "Err(Closing)"),
+    ("carve from closing p", "Err(Closing)"),
+    ("tree unchanged while closing", "true"),
+    ("drain p", "Ok(Done)"),
+    ("finalize p, c open", "Err(Busy)"),
+    ("drain c", "Ok(Done)"),
+    ("finalize p, c draining", "Err(Busy)"),
+    ("finalize c", "Ok(Done)"),
+    ("finalize p, c finalizing", "Err(Busy)"),
+    ("close c", "Ok(Done)"),
+    ("finalize p", "Ok(Done)"),
+    ("close p", "Ok(Done)"),
+    ("root after close", bal("Open", 12, 5 - 2, 1, 8, 100, 10)),
+    ("p closed", bal("Closed", 0, 0, 0, 0, 0, 0)),
+    ("c closed", bal("Closed", 0, 0, 0, 0, 0, 0)),
+    ("invariants", "Ok(())"),
+]
+
+
+def terms(free: int, escrow: int, spent: int, carved: int) -> str:
+    return f"free={free} escrow={escrow} spent={spent} carved={carved}"
+
+
+# fos-u2qg, unfunded root of 12: carved, reserved (escrow), free and spent are
+# separate terms and an open region's grant is their sum. A ticket settles once;
+# an abort returns its amount to free, a commit moves it to spent. Closing a child
+# returns its free units to the parent and reports its spend in the parent's total.
+CARVE_SPEND_STEPS = [
+    ("root", terms(12, 0, 0, 0)),
+    ("carve 5 of 12", "Ok(Child(1))"),
+    ("root after carve", terms(12 - 5, 0, 0, 5)),
+    ("carve 8", "Err(Exhausted)"),
+    ("root after refusal", terms(7, 0, 0, 5)),
+    ("carve 2 from c", "Ok(Child(2))"),
+    ("c", terms(5 - 2, 0, 0, 2)),
+    ("g", terms(2, 0, 0, 0)),
+    ("reserve 2", "Ok(Permit(0))"),
+    ("c reserved", terms(3 - 2, 2, 0, 2)),
+    ("reserve 2 more", "Err(Exhausted)"),
+    ("c after refusal", terms(1, 2, 0, 2)),
+    ("abort", "Ok(Done)"),
+    ("c aborted", terms(1 + 2, 0, 0, 2)),
+    ("abort again", "Err(Settled)"),
+    ("commit aborted", "Err(Settled)"),
+    ("c after duplicates", terms(3, 0, 0, 2)),
+    ("commit", "Ok(Done)"),
+    ("c committed", terms(3 - 1, 0, 1, 2)),
+    ("commit again", "Err(Settled)"),
+    ("abort committed", "Err(Settled)"),
+    ("c after duplicates 2", terms(2, 0, 1, 2)),
+    ("spend 1", "Ok(Done)"),
+    ("spend 2 of 1", "Err(Exhausted)"),
+    ("spend last 1", "Ok(Done)"),
+    ("c exhausted", terms(0, 0, 1 + 1 + 1, 2)),
+    ("spend past exhaustion", "Err(Exhausted)"),
+    ("spend g 1", "Ok(Done)"),
+    ("g partly spent", terms(2 - 1 - 1, 1, 1, 0)),
+    ("cancel c", "Ok(Done)"),
+    ("g first cancel", "Some(ParentCancelled)"),
+    ("drain g", "Ok(Done)"),
+    ("finalize g, ticket live", "Err(Busy)"),
+    ("abort g ticket", "Ok(Done)"),
+    ("g after abort", terms(1, 0, 1, 0)),
+    ("finalize g", "Ok(Done)"),
+    ("close g", "Ok(Done)"),
+    ("c after g closed", terms(0 + 1, 0, 3 + 1, 0)),
+    ("drain c", "Ok(Done)"),
+    ("finalize c", "Ok(Done)"),
+    ("close c", "Ok(Done)"),
+    ("abort g ticket again", "Err(Settled)"),
+    ("root after close", terms(7 + 1, 0, 4, 0)),
+    ("invariants", "Ok(())"),
+]
+
+
+def closing(phase: str, cleanup: str, free: int, escrow: int, cpu: int, reserve: int, grace, cpu_spent: int) -> str:
+    return (
+        f"{phase} {cleanup} free={free} escrow={escrow} cpu={cpu} reserve={reserve} "
+        f"grace={grace} cpu_spent={cpu_spent}"
+    )
+
+
+# fos-8s40. c: cost 8, CPU 8 with grace 2 under a funded root (cost 20, CPU 12). c
+# withholds 1 close-reserve unit and the 2 grace units, leaving 5 CPU. An object and
+# its entry, the ticket and the guest each fund 1 teardown unit from c's free CPU into
+# its reserve. Cleanup spends grace. Close consumes the reserve (close 1, object 1,
+# entry 1) and returns the rest; the ticket's and guest's units were refunded when
+# they settled.
+HELD_GUEST_CLOSE_STEPS = [
+    ("carve c with grace 2", "Ok(Child(1))"),
+    ("c", closing("Open", "Untimed", 8, 0, 8 - 1 - 2, 1, 2, 0)),
+    ("create in c", "Ok(Handle(HandleValue { slot: 0, generation: SlotGeneration(1) }))"),
+    ("enter guest", "Ok(Entered(GuestId(0)))"),
+    ("c with object, ticket and guest", closing("Open", "Untimed", 8 - 1, 1, 5 - 2 - 1 - 1, 1 + 2 + 1 + 1, 2, 0)),
+    ("cancel c", "Ok(Done)"),
+    ("drain without deadline", "Err(WrongPhase)"),
+    ("drain until 50", "Ok(Done)"),
+    ("carve from draining c", "Err(Closing)"),
+    ("cleanup read", "Ok(Value(41))"),
+    ("cleanup write", "Ok(Done)"),
+    ("cleanup read again", "Ok(Value(42))"),
+    ("reserve in draining c", "Err(Closing)"),
+    ("commit in draining c", "Err(Closing)"),
+    ("spend cleanup 1", "Ok(Done)"),
+    ("c draining", closing("Draining", "PendingUntil(50)", 7, 1, 1, 5, 2 - 1, 1)),
+    ("finalize, cleanup pending", "Err(Busy)"),
+    ("finish cleanup, ticket live", "Err(Busy)"),
+    ("cleanup revoke", "Ok(Done)"),
+    ("read revoked", "Err(Revoked)"),
+    ("abort during drain", "Ok(Done)"),
+    ("finish cleanup", "Ok(Done)"),
+    # The ticket's amount and teardown unit come back; the guest keeps cleanup open.
+    ("c cleanup finished", closing("Draining", "GuestsUntil(50)", 7 + 1, 0, 1 + 1, 5 - 1, 1, 1)),
+    ("finalize, guest held", "Err(Busy)"),
+    ("leave guest", "Ok(Done)"),
+    ("finalize", "Ok(Done)"),
+    ("abort again", "Err(Settled)"),
+    ("close", "Ok(Done)"),
+    ("read after close", "Err(Stale)"),
+    ("carve from closed c", "Err(Closing)"),
+    ("c closed", closing("Closed", "Finished", 0, 0, 0, 0, "none", 1 + 3)),
+    # Root: CPU 12 - 1 reserve - 8 carved = 3, plus c's 3 free and 1 unused grace.
+    ("root", closing("Open", "Untimed", 12 + 8, 0, 3 + 3 + 1, 1, "none", 4)),
+    ("invariants", "Ok(())"),
+]
+
+
+def census(live: int, tombstones: int, reserved: int, leaked: int, handles: int) -> str:
+    return (
+        f"RegionCensus {{ live_regions: {live}, closed_tombstones: {tombstones}, active_guests: 0, "
+        f"reserved_obligations: {reserved}, leaked_obligations: {leaked}, live_handles: {handles}, "
+        "active_consumers_on_revoked: 0 }"
+    )
+
+
+# fos-5f7m, unfunded root of 30 with child a (6). a holds a live ticket of 2, an
+# object h it keeps, and an object it transferred to root (a new handle; the old one
+# goes stale). Member exit with the ticket live reports the leak and returns its
+# amount; home close removes a's entries and revokes a's objects for other holders.
+# After the close every resurrection attempt is refused and nothing changes.
+RESURRECTION_STEPS = [
+    ("transfer a's object to root", "Ok(Handle(HandleValue { slot: 2, generation: SlotGeneration(1) }))"),
+    ("root reads a's object", "Ok(Value(7))"),
+    # Root and a live; the ticket reserved; h, the transferred handle and root's own.
+    ("census before close", census(2, 0, 1, 0, 3)),
+    ("cancel a", "Ok(Done)"),
+    ("drain a until 10", "Ok(Done)"),
+    ("finish cleanup, ticket live", "Err(Busy)"),
+    ("member exits with the ticket live", "Ok(Exited { leaked: 1 })"),
+    ("finalize a", "Ok(Done)"),
+    ("close a", "Ok(Done)"),
+    ("tombstone outcome", "Some(Cancelled(User))"),
+    ("tombstone leaks", "Some(1)"),
+    ("tombstone cost spent", "Some(0)"),
+    ("census after close", census(1, 1, 0, 1, 3 - 1)),
+    ("root reads a's revoked object", "Err(Revoked)"),
+    ("read stale handle", "Err(Stale)"),
+    ("write stale handle", "Err(Stale)"),
+    ("abort settled ticket", "Err(Settled)"),
+    ("commit settled ticket", "Err(Settled)"),
+    ("carve from closed a", "Err(Closing)"),
+    ("reserve in closed a", "Err(Closing)"),
+    ("spend in closed a", "Err(Closing)"),
+    ("create in closed a", "Err(Closing)"),
+    ("guest into closed a", "Err(Closing)"),
+    ("cancel closed a", "Err(Closing)"),
+    ("drain closed a", "Err(WrongPhase)"),
+    ("close closed a", "Err(WrongPhase)"),
+    ("transfer into closed a", "Err(Closing)"),
+    ("source keeps its handle", "Ok(Value(9))"),
+    ("tree unchanged", "true"),
+    ("census unchanged", "true"),
+    # a returned all 6: nothing was spent, and the leaked ticket's 2 came back at exit.
+    ("root", terms(30, 0, 0, 0)),
+    ("invariants", "Ok(())"),
+]
+
+EXPECTED_STEPS: dict[str, list[tuple[str, str]]] = {
+    "fos_5f7m_resurrection": RESURRECTION_STEPS,
+    "fos_8s40_held_guest_close": HELD_GUEST_CLOSE_STEPS,
+    "fos_7t7q_close_reserve": CLOSE_RESERVE_STEPS,
+    "fos_u2qg_carve_spend": CARVE_SPEND_STEPS,
+}
+
+
+def first_step_divergence(expected: list[tuple[str, str]], payload: object) -> str | None:
+    steps = payload.get("steps") if isinstance(payload, dict) else None
+    if not isinstance(steps, list):
+        return f"no steps in payload: {payload!r}"
+    observed = [tuple(step) if isinstance(step, list) else step for step in steps]
+    for index in range(max(len(expected), len(observed))):
+        want = expected[index] if index < len(expected) else None
+        got = observed[index] if index < len(observed) else None
+        if want != got:
+            return f"step {index}: expected {want!r}, observed {got!r}"
+    return None
+
 def validate_cli_payload(name: str, payload: dict, expected_seeds: int) -> str | None:
+    if name in EXPECTED_STEPS:
+        return first_step_divergence(EXPECTED_STEPS[name], payload)
     if name == "fos_vn5h_two_granule_hand_worked":
         if (
             payload.get("check") != "hand-worked"
@@ -459,6 +684,10 @@ def main() -> int:
 
     events.extend(
         [
+            run_cli_case(args.region_bin, "fos_7t7q_close_reserve", ["nuc02", "close-reserve"]),
+            run_cli_case(args.region_bin, "fos_u2qg_carve_spend", ["nuc02", "carve-spend"]),
+            run_cli_case(args.region_bin, "fos_8s40_held_guest_close", ["nuc02", "held-guest-close"]),
+            run_cli_case(args.region_bin, "fos_5f7m_resurrection", ["nuc02", "resurrection"]),
             run_cli_case(args.region_bin, "fos_vn5h_two_granule_hand_worked", ["hand-worked"]),
             run_cli_case(args.region_bin, "fos_wcev_integrated_scenario", ["scenario"]),
             run_cli_case(args.region_bin, "fos_r8g6_120_order_permit_matrix", ["permit-matrix"]),

@@ -4,6 +4,8 @@
 use std::env;
 use std::process::ExitCode;
 
+mod nuc02_steps;
+
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{HandleValue, ObjectKind, RegionPhase, Rights};
 use fos_nucleus_region::bootfs::{
@@ -11400,6 +11402,10 @@ fn main() -> ExitCode {
         Some("hand-worked") => cmd_hand_worked(),
         Some("scenario") => cmd_scenario(),
         Some("permit-matrix") => cmd_permit_matrix(),
+        Some("nuc02") => match args.get(2).map(String::as_str) {
+            Some(c) => nuc02_steps::run(c),
+            None => Err(format!("usage: fos-nucleus-region nuc02 <{}>", nuc02_steps::CASES)),
+        },
         Some("nuc13") => match args.get(2).map(String::as_str) {
             Some(c) => cmd_nuc13(c),
             None => Err("usage: fos-nucleus-region nuc13 <case>".into()),
@@ -11530,7 +11536,7 @@ fn main() -> ExitCode {
         },
         Some("first-breath") => cmd_first_breath(&args[2..]),
         _ => Err(
-            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03|sto04|sto06|drv01|sta03|agt04|agt06|agt05|gft07|first-breath>"
+            "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc02|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03|sto04|sto06|drv01|sta03|agt04|agt06|agt05|gft07|first-breath>"
                 .into(),
         ),
     };

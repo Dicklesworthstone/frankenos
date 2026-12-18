@@ -1,0 +1,397 @@
+//! Focused `NUC.02` unit tests (`fos-yvfi6`), one per work unit. Expected values
+//! follow from the funding rules in `docs/spec/nucleus-regions.md` rather than from
+//! running the code: a funded region withholds 1 CPU unit of its own grant as its
+//! close reserve, a carve takes the child's whole grant from the parent, and each
+//! closure consumes its region's reserve once.
+#![forbid(unsafe_code)]
+
+use fos_frame_sync::AllocBudget;
+use fos_nucleus_object::{HandleValue, RegionPhase};
+use fos_nucleus_region::{
+    Budget, CancelKind, ROOT_REGION, RegionAccount, RegionError, RegionOp, RegionReply,
+    RegionRuntime, Traffic,
+};
+
+fn traffic(io_bytes: u64, io_ops: u64) -> Traffic {
+    Traffic {
+        io_bytes,
+        io_ops,
+        network_bytes: 0,
+        audit_bytes: 0,
+    }
+}
+
+fn grant(cost: u64, cpu: u64, memory_guarantee: u64) -> Budget {
+    Budget {
+        cost,
+        cpu,
+        traffic: traffic(10, 1),
+        memory_guarantee,
+        memory_limit: 8,
+        priority_ceiling: 4,
+        deadline: 100,
+    }
+}
+
+fn child(reply: Result<RegionReply, RegionError>) -> usize {
+    match reply {
+        Ok(RegionReply::Child(id)) => id,
+        other => panic!("expected a child, got {other:?}"),
+    }
+}
+
+/// (phase, free, cpu_free, cpu_protected, memory_unassigned, traffic_free)
+fn balances(a: &RegionAccount) -> (RegionPhase, u64, u64, Option<u64>, u64, Traffic) {
+    (
+        a.phase,
+        a.free,
+        a.cpu_free,
+        a.cpu_protected,
+        a.memory_unassigned,
+        a.traffic_free,
+    )
+}
+
+/// `fos-7t7q`: a child is published only after its close reserve is set aside.
+/// With the parent's CPU gone but ordinary funds left, every carve is refused
+/// and the tree is unchanged: no child, no moved grant, no detached budget. A
+/// parent that has begun closing publishes nothing. An accepted child keeps its
+/// parent from finalizing until the child itself is closed.
+#[test]
+fn fos_7t7q_close_reserve_precedes_publication_and_children_count_until_closed() {
+    let mut b = AllocBudget::unlimited();
+    let root = Budget {
+        cost: 12,
+        cpu: 6,
+        traffic: traffic(100, 10),
+        memory_guarantee: 8,
+        memory_limit: 8,
+        priority_ceiling: 4,
+        deadline: 100,
+    };
+    let mut rt = RegionRuntime::with_budget(root, true, 4096, &mut b).unwrap();
+    let open = RegionPhase::Open;
+    assert_eq!(
+        balances(&rt.accounts()[ROOT_REGION]),
+        (open, 12, 6 - 1, Some(1), 8, traffic(100, 10))
+    );
+
+    let p = child(rt.step(RegionOp::CarveBudget(ROOT_REGION, grant(6, 5, 2)), &mut b));
+    assert_eq!(
+        balances(&rt.accounts()[ROOT_REGION]),
+        (open, 12 - 6, 5 - 5, Some(1), 8 - 2, traffic(90, 9))
+    );
+    assert_eq!(
+        balances(&rt.accounts()[p]),
+        (open, 6, 5 - 1, Some(1), 2, traffic(10, 1))
+    );
+    let c = child(rt.step(RegionOp::CarveBudget(p, grant(1, 4, 0)), &mut b));
+    assert_eq!(
+        balances(&rt.accounts()[p]),
+        (open, 6 - 1, 4 - 4, Some(1), 2, traffic(0, 0))
+    );
+    assert_eq!(
+        balances(&rt.accounts()[c]),
+        (open, 1, 4 - 1, Some(1), 0, traffic(10, 1))
+    );
+
+    // `p` keeps 5 ordinary units but no CPU: the parent cannot pay a child's
+    // CPU, and a child granted none cannot set aside its own close reserve.
+    let tree = rt.accounts().to_vec();
+    let mut no_traffic = grant(1, 0, 0);
+    no_traffic.traffic = Traffic::ZERO;
+    for refused in [
+        RegionOp::CarveBudget(p, grant(1, 1, 0)),
+        RegionOp::CarveBudget(p, no_traffic),
+        RegionOp::CarveBudget(
+            p,
+            Budget {
+                memory_guarantee: 1,
+                ..no_traffic
+            },
+        ),
+        RegionOp::CarveWithGrace(p, no_traffic, 0),
+        RegionOp::Carve(p, 1),
+    ] {
+        assert_eq!(
+            rt.step(refused, &mut b),
+            Err(RegionError::Exhausted),
+            "{refused:?}"
+        );
+        assert_eq!(rt.accounts(), &tree[..], "{refused:?} changed the tree");
+    }
+
+    // A parent that has begun closing publishes no child.
+    rt.step(RegionOp::Cancel(p), &mut b).unwrap();
+    assert_eq!(rt.accounts()[p].first_cancel, Some(CancelKind::User));
+    assert_eq!(
+        rt.accounts()[c].first_cancel,
+        Some(CancelKind::ParentCancelled)
+    );
+    let closing = rt.accounts().to_vec();
+    assert_eq!(
+        rt.step(RegionOp::CarveBudget(c, grant(1, 1, 0)), &mut b),
+        Err(RegionError::Closing)
+    );
+    assert_eq!(
+        rt.step(RegionOp::CarveBudget(p, grant(1, 1, 0)), &mut b),
+        Err(RegionError::Closing)
+    );
+    assert_eq!(rt.accounts(), &closing[..]);
+
+    // The accepted child counts against `p` through every phase of its own
+    // closure, and only its Close lets `p` finalize.
+    rt.step(RegionOp::Drain(p), &mut b).unwrap();
+    assert_eq!(
+        rt.step(RegionOp::Finalize(p), &mut b),
+        Err(RegionError::Busy)
+    );
+    rt.step(RegionOp::Drain(c), &mut b).unwrap();
+    assert_eq!(
+        rt.step(RegionOp::Finalize(p), &mut b),
+        Err(RegionError::Busy)
+    );
+    rt.step(RegionOp::Finalize(c), &mut b).unwrap();
+    assert_eq!(
+        rt.step(RegionOp::Finalize(p), &mut b),
+        Err(RegionError::Busy)
+    );
+    rt.step(RegionOp::Close(c), &mut b).unwrap();
+    rt.step(RegionOp::Finalize(p), &mut b).unwrap();
+    rt.step(RegionOp::Close(p), &mut b).unwrap();
+
+    // Everything returns to the root except one reserve unit per closed region.
+    assert_eq!(
+        balances(&rt.accounts()[ROOT_REGION]),
+        (open, 12, 5 - 2, Some(1), 8, traffic(100, 10))
+    );
+    for id in [p, c] {
+        let a = &rt.accounts()[id];
+        assert_eq!(
+            balances(a),
+            (RegionPhase::Closed, 0, 0, Some(0), 0, Traffic::ZERO)
+        );
+    }
+    rt.verify_invariants().unwrap();
+}
+
+/// (free, escrow, spent, carved to children that are not yet closed)
+fn terms(rt: &RegionRuntime, id: usize) -> (u64, u64, u64, u64) {
+    let carved = rt
+        .accounts()
+        .iter()
+        .filter(|c| c.parent == Some(id) && c.phase != RegionPhase::Closed)
+        .map(|c| c.grant.cost)
+        .sum();
+    let a = &rt.accounts()[id];
+    (a.free, a.escrow, a.spent, carved)
+}
+
+fn permit(reply: Result<RegionReply, RegionError>) -> fos_nucleus_region::TicketId {
+    match reply {
+        Ok(RegionReply::Permit(t)) => t,
+        other => panic!("expected a permit, got {other:?}"),
+    }
+}
+
+/// `fos-u2qg`: carved, reserved, free and spent stay separate terms, and an open
+/// region's grant always equals their sum. A refusal changes no term, a ticket is
+/// settled once (a second abort or commit is refused), exact exhaustion is
+/// allowed and one more unit is not, and cancelling after a partial spend
+/// returns only the unspent remainder to the parent.
+#[test]
+fn fos_u2qg_terms_stay_separate_and_each_ticket_settles_once() {
+    let mut b = AllocBudget::unlimited();
+    let mut rt = RegionRuntime::new_cost(12, 4096, &mut b).unwrap();
+    let ok = Ok(RegionReply::Done);
+    let conserved = |rt: &RegionRuntime, id: usize| {
+        let (free, escrow, spent, carved) = terms(rt, id);
+        assert_eq!(
+            free + escrow + spent + carved,
+            rt.accounts()[id].grant.cost,
+            "{id}"
+        );
+    };
+    assert_eq!(terms(&rt, ROOT_REGION), (12, 0, 0, 0));
+
+    // Carve five of twelve, then request eight: refused, nothing moves.
+    let c = child(rt.step(RegionOp::Carve(ROOT_REGION, 5), &mut b));
+    assert_eq!(terms(&rt, ROOT_REGION), (12 - 5, 0, 0, 5));
+    assert_eq!(
+        rt.step(RegionOp::Carve(ROOT_REGION, 8), &mut b),
+        Err(RegionError::Exhausted)
+    );
+    assert_eq!(terms(&rt, ROOT_REGION), (7, 0, 0, 5));
+    let g = child(rt.step(RegionOp::Carve(c, 2), &mut b));
+    assert_eq!(terms(&rt, c), (5 - 2, 0, 0, 2));
+    assert_eq!(terms(&rt, g), (2, 0, 0, 0));
+
+    // A failed reservation changes nothing; an abort refunds once.
+    let t0 = permit(rt.step(RegionOp::Reserve(c, 2), &mut b));
+    assert_eq!(terms(&rt, c), (3 - 2, 2, 0, 2));
+    assert_eq!(
+        rt.step(RegionOp::Reserve(c, 2), &mut b),
+        Err(RegionError::Exhausted)
+    );
+    assert_eq!(terms(&rt, c), (1, 2, 0, 2));
+    assert_eq!(rt.step(RegionOp::Abort(t0), &mut b), ok);
+    assert_eq!(terms(&rt, c), (3, 0, 0, 2));
+    for again in [RegionOp::Abort(t0), RegionOp::Commit(t0)] {
+        assert_eq!(rt.step(again, &mut b), Err(RegionError::Settled));
+        assert_eq!(terms(&rt, c), (3, 0, 0, 2));
+    }
+
+    // A commit consumes once.
+    let t1 = permit(rt.step(RegionOp::Reserve(c, 1), &mut b));
+    assert_eq!(rt.step(RegionOp::Commit(t1), &mut b), ok);
+    assert_eq!(terms(&rt, c), (3 - 1, 0, 1, 2));
+    for again in [RegionOp::Commit(t1), RegionOp::Abort(t1)] {
+        assert_eq!(rt.step(again, &mut b), Err(RegionError::Settled));
+        assert_eq!(terms(&rt, c), (2, 0, 1, 2));
+    }
+
+    // Exact exhaustion is allowed; one more unit is not.
+    assert_eq!(rt.step(RegionOp::Spend(c, 1), &mut b), ok);
+    assert_eq!(
+        rt.step(RegionOp::Spend(c, 2), &mut b),
+        Err(RegionError::Exhausted)
+    );
+    assert_eq!(rt.step(RegionOp::Spend(c, 1), &mut b), ok);
+    assert_eq!(terms(&rt, c), (0, 0, 1 + 1 + 1, 2));
+    assert_eq!(
+        rt.step(RegionOp::Spend(c, 1), &mut b),
+        Err(RegionError::Exhausted)
+    );
+    for id in [ROOT_REGION, c, g] {
+        conserved(&rt, id);
+    }
+
+    // Cancel after a partial spend: g holds a live ticket and has spent 1.
+    let t2 = permit(rt.step(RegionOp::Reserve(g, 1), &mut b));
+    assert_eq!(rt.step(RegionOp::Spend(g, 1), &mut b), ok);
+    assert_eq!(terms(&rt, g), (0, 1, 1, 0));
+    assert_eq!(rt.step(RegionOp::Cancel(c), &mut b), ok);
+    assert_eq!(
+        rt.accounts()[g].first_cancel,
+        Some(CancelKind::ParentCancelled)
+    );
+    assert_eq!(rt.step(RegionOp::Drain(g), &mut b), ok);
+    assert_eq!(
+        rt.step(RegionOp::Finalize(g), &mut b),
+        Err(RegionError::Busy)
+    );
+    assert_eq!(rt.step(RegionOp::Abort(t2), &mut b), ok);
+    assert_eq!(terms(&rt, g), (1, 0, 1, 0));
+    for op in [RegionOp::Finalize(g), RegionOp::Close(g)] {
+        assert_eq!(rt.step(op, &mut b), ok);
+    }
+    // g's unspent unit returns to c, and its spend is reported in c's total.
+    assert_eq!(terms(&rt, c), (1, 0, 3 + 1, 0));
+    for op in [
+        RegionOp::Drain(c),
+        RegionOp::Finalize(c),
+        RegionOp::Close(c),
+    ] {
+        assert_eq!(rt.step(op, &mut b), ok);
+    }
+    assert_eq!(
+        rt.step(RegionOp::Abort(t2), &mut b),
+        Err(RegionError::Settled)
+    );
+    // Root: 7 free + the 1 unit c never spent; the 4 spent stay spent.
+    assert_eq!(terms(&rt, ROOT_REGION), (7 + 1, 0, 4, 0));
+    conserved(&rt, ROOT_REGION);
+    rt.verify_invariants().unwrap();
+}
+
+fn handle(reply: Result<RegionReply, RegionError>) -> HandleValue {
+    match reply {
+        Ok(RegionReply::Handle(h)) => h,
+        other => panic!("expected a handle, got {other:?}"),
+    }
+}
+
+/// `fos-5f7m`: a ticket left live at member exit is reported as a leak in the reply,
+/// the census and the tombstone, and an object homed in the closing region is revoked
+/// for its other holder. After the close, stale handles, late admissions, double
+/// settlement and a transfer into the closed region are refused with no accounting
+/// change, and the transfer's source keeps its handle.
+#[test]
+fn fos_5f7m_leaks_are_reported_and_a_closed_region_stays_closed() {
+    let mut b = AllocBudget::unlimited();
+    let mut rt = RegionRuntime::new_cost(30, 4096, &mut b).unwrap();
+    let a = child(rt.step(RegionOp::Carve(ROOT_REGION, 6), &mut b));
+    let t = permit(rt.step(RegionOp::Reserve(a, 2), &mut b));
+    let h = handle(rt.step(RegionOp::Create(a, 5), &mut b));
+    let x = handle(rt.step(RegionOp::Create(a, 7), &mut b));
+    let held = handle(rt.step(RegionOp::Transfer(x, ROOT_REGION), &mut b));
+    assert_eq!(rt.step(RegionOp::Read(x), &mut b), Err(RegionError::Stale));
+    assert_eq!(
+        rt.step(RegionOp::Read(held), &mut b),
+        Ok(RegionReply::Value(7))
+    );
+    let root_obj = handle(rt.step(RegionOp::Create(ROOT_REGION, 9), &mut b));
+
+    rt.step(RegionOp::Cancel(a), &mut b).unwrap();
+    rt.step(RegionOp::DrainUntil(a, 10), &mut b).unwrap();
+    assert_eq!(
+        rt.step(RegionOp::FinishCleanup(a), &mut b),
+        Err(RegionError::Busy)
+    );
+    assert_eq!(
+        rt.step(RegionOp::ExitMember(a), &mut b),
+        Ok(RegionReply::Exited { leaked: 1 })
+    );
+    rt.step(RegionOp::Finalize(a), &mut b).unwrap();
+    rt.step(RegionOp::Close(a), &mut b).unwrap();
+    let tomb = rt.accounts()[a].tombstone.unwrap();
+    assert_eq!(tomb.leaked_obligations, 1);
+    assert_eq!(tomb.final_cost_spent, 0);
+    let census = rt.census();
+    assert_eq!(
+        (
+            census.leaked_obligations,
+            census.reserved_obligations,
+            census.live_handles
+        ),
+        (1, 0, 2)
+    );
+    assert_eq!(
+        rt.step(RegionOp::Read(held), &mut b),
+        Err(RegionError::Revoked)
+    );
+
+    let tree = rt.accounts().to_vec();
+    for (op, refusal) in [
+        (RegionOp::Read(h), RegionError::Stale),
+        (RegionOp::Write(h, 1), RegionError::Stale),
+        (RegionOp::Abort(t), RegionError::Settled),
+        (RegionOp::Commit(t), RegionError::Settled),
+        (RegionOp::Carve(a, 1), RegionError::Closing),
+        (RegionOp::Reserve(a, 1), RegionError::Closing),
+        (RegionOp::Spend(a, 1), RegionError::Closing),
+        (RegionOp::Create(a, 3), RegionError::Closing),
+        (
+            RegionOp::EnterGuest {
+                home: ROOT_REGION,
+                region: a,
+            },
+            RegionError::Closing,
+        ),
+        (RegionOp::Cancel(a), RegionError::Closing),
+        (RegionOp::Drain(a), RegionError::WrongPhase),
+        (RegionOp::Close(a), RegionError::WrongPhase),
+        (RegionOp::Transfer(root_obj, a), RegionError::Closing),
+    ] {
+        assert_eq!(rt.step(op, &mut b), Err(refusal), "{op:?}");
+        assert_eq!(rt.accounts(), &tree[..], "{op:?} changed the tree");
+        assert_eq!(rt.census(), census, "{op:?} changed the census");
+    }
+    assert_eq!(
+        rt.step(RegionOp::Read(root_obj), &mut b),
+        Ok(RegionReply::Value(9))
+    );
+    // a spent nothing and the leaked ticket's 2 came back at exit: root has all 30.
+    assert_eq!(terms(&rt, ROOT_REGION), (30, 0, 0, 0));
+    rt.verify_invariants().unwrap();
+}
