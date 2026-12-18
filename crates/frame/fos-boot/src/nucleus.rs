@@ -61,8 +61,7 @@ use fos_nucleus_region::net_proto::{
 };
 use fos_nucleus_region::seccomp_landlock::{
     SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA, SECCOMP_RET_ERRNO,
-    SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG, SECCOMP_RET_TRAP,
-    SeccompData, SockFilter, VerifiedBpfProgram, compose_seccomp_actions,
+    SECCOMP_RET_LOG, SeccompData, SockFilter, VerifiedBpfProgram, compose_seccomp_actions,
 };
 use fos_nucleus_region::warden::{
     DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity, EffectProposal,
@@ -1796,10 +1795,10 @@ pub fn dns_resolve_on_nic(
     if remote_port == 0 || local_port == 0 || host.is_empty() {
         return Err("bad_arg");
     }
-    let cfg = fos_nucleus_region::net_proto::L2TcpConfig {
-        local_mac: nic.mac(),
+    let cfg = L2LinkConfig {
+        local_mac: arp.mac,
         gateway_mac: arp.gateway_mac,
-        local_ip: LAB_IP,
+        local_ip: arp.ip,
         remote_ip,
         local_port,
         remote_port,
@@ -8702,7 +8701,7 @@ impl KernelWarden {
                 region_id: self.pid,
                 trace_id: seq,
                 effective_label_conf: eff.conf,
-                effective_label_taint: u64::from(eff.taint),
+                effective_label_taint: eff.taint,
                 qty_bytes,
                 qty_calls: 1,
                 qty_cost: 1,
@@ -8802,7 +8801,7 @@ impl KernelWarden {
                 region_id: self.pid,
                 trace_id: seq,
                 effective_label_conf: eff.conf,
-                effective_label_taint: u64::from(eff.taint),
+                effective_label_taint: eff.taint,
                 qty_bytes,
                 qty_calls: 1,
                 qty_cost: 1,
@@ -9513,6 +9512,77 @@ fn linux_witness_record<I: LoadedIo>(
     }
 }
 
+fn pack_dir_path(norm: &str) -> ([u8; 64], u8) {
+    let mut out = [0u8; 64];
+    let nb = norm.as_bytes();
+    let n = nb.len().min(out.len());
+    out[..n].copy_from_slice(&nb[..n]);
+    (out, n as u8)
+}
+
+#[inline(never)]
+fn linux_landlock_check_path<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    norm: &str,
+) -> Result<(), i64> {
+    if proc.sandbox.landlock_layers.is_empty() || proc.sandbox.allows_path(norm.as_bytes()) {
+        return Ok(());
+    }
+    proc.sandbox.landlock_denies += 1;
+    let mut tbuf = [0u8; 80];
+    let mut bs = BoundedSlice::new(&mut tbuf);
+    bs.push_bytes(b"landlock:/");
+    bs.push_bytes(norm.as_bytes());
+    let target = core::str::from_utf8(bs.as_slice()).unwrap_or("landlock");
+    linux_witness_record(
+        services,
+        WITNESS_KIND_POLICY_DENY,
+        WITNESS_DECISION_DENY,
+        LINUX_EACCES as u8,
+        target,
+    )?;
+    Err(-LINUX_EACCES)
+}
+
+#[inline(never)]
+fn linux_landlock_check_port<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    port: u16,
+    is_bind: bool,
+) -> Result<(), i64> {
+    if proc.sandbox.landlock_layers.is_empty() {
+        return Ok(());
+    }
+    let ok = if is_bind {
+        proc.sandbox.allows_bind(port)
+    } else {
+        proc.sandbox.allows_connect(port)
+    };
+    if ok {
+        return Ok(());
+    }
+    proc.sandbox.landlock_denies += 1;
+    let mut tbuf = [0u8; 32];
+    let mut bs = BoundedSlice::new(&mut tbuf);
+    bs.push_bytes(if is_bind {
+        b"landlock:bind:"
+    } else {
+        b"landlock:conn:"
+    });
+    bs.push_u64(u64::from(port));
+    let target = core::str::from_utf8(bs.as_slice()).unwrap_or("landlock:net");
+    linux_witness_record(
+        services,
+        WITNESS_KIND_POLICY_DENY,
+        WITNESS_DECISION_DENY,
+        LINUX_EACCES as u8,
+        target,
+    )?;
+    Err(-LINUX_EACCES)
+}
+
 fn make_dirent(ino: u32, file_type: u8, name: &[u8]) -> Ext4DirEntry {
     let mut nm = [0u8; 64];
     let n = name.len().min(64);
@@ -9698,6 +9768,13 @@ fn linux_stat_of_fd(proc: &LinuxProcState, fd: u64) -> Result<Ext4Stat, i64> {
             size: 0,
             blocks_512: 0,
         },
+        LinuxFd::LandlockRuleset(s) => Ext4Stat {
+            ino: 300 + *s as u32,
+            mode: 0x8180,
+            nlink: 1,
+            size: 0,
+            blocks_512: 0,
+        },
         LinuxFd::TcpSocket { .. }
         | LinuxFd::TcpServerConn { .. }
         | LinuxFd::UdpSocket { .. } => Ext4Stat {
@@ -9864,6 +9941,9 @@ fn linux_openat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
+    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm) {
+        return Ok(errno);
+    }
     let acc = flags & LINUX_O_ACCMODE;
     let readable = acc == 0 || acc == LINUX_O_RDWR;
     let writable = acc == LINUX_O_WRONLY || acc == LINUX_O_RDWR;
@@ -9879,8 +9959,11 @@ fn linux_openat<I: LoadedIo>(
         if writable || creat || trunc {
             return Ok(-LINUX_EISDIR);
         }
+        let (path, path_len) = pack_dir_path(norm);
         return Ok(proc
             .alloc_fd(LinuxFd::Dir {
+                path,
+                path_len,
                 entries,
                 pos: 0,
                 stat,
@@ -9964,6 +10047,21 @@ fn linux_openat<I: LoadedIo>(
             .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
             .map_or_else(|e| e, |f| f as i64));
     }
+    if norm == "proc/self/labels" {
+        if want_dir {
+            return Ok(-LINUX_ENOTDIR);
+        }
+        if writable || creat || trunc {
+            return Ok(-LINUX_EROFS);
+        }
+        let tmp = match proc.warden.format_labels(&proc.sandbox, budget) {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
+        return Ok(proc
+            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
+            .map_or_else(|e| e, |f| f as i64));
+    }
     if norm == "data" {
         if writable || creat || trunc {
             return Ok(-LINUX_EISDIR);
@@ -9982,8 +10080,11 @@ fn linux_openat<I: LoadedIo>(
             Ok(v) => v,
             Err(e) => return Ok(linux_map_ext4_err(e)),
         };
+        let (path, path_len) = pack_dir_path("data");
         return Ok(proc
             .alloc_fd(LinuxFd::Dir {
+                path,
+                path_len,
                 entries,
                 pos: 0,
                 stat,
@@ -10009,8 +10110,11 @@ fn linux_openat<I: LoadedIo>(
                     Ok(v) => v,
                     Err(e) => return Ok(linux_map_ext4_err(e)),
                 };
+                let (path, path_len) = pack_dir_path(norm);
                 return Ok(proc
                     .alloc_fd(LinuxFd::Dir {
+                        path,
+                        path_len,
                         entries,
                         pos: 0,
                         stat: st,
@@ -10042,6 +10146,7 @@ fn linux_openat<I: LoadedIo>(
                 let mut name_arr = [0u8; 64];
                 let nb = rel.as_bytes();
                 name_arr[..nb.len()].copy_from_slice(nb);
+                let is_secret = proc.warden.is_secret_rel(rel);
                 return Ok(proc
                     .alloc_fd(LinuxFd::Ext4File {
                         name: name_arr,
@@ -10052,6 +10157,7 @@ fn linux_openat<I: LoadedIo>(
                         readable,
                         writable,
                         dirty,
+                        is_secret,
                     })
                     .map_or_else(|e| e, |f| f as i64));
             }
@@ -10072,6 +10178,7 @@ fn linux_openat<I: LoadedIo>(
                 let mut name_arr = [0u8; 64];
                 let nb = rel.as_bytes();
                 name_arr[..nb.len()].copy_from_slice(nb);
+                let is_secret = proc.warden.is_secret_rel(rel);
                 return Ok(proc
                     .alloc_fd(LinuxFd::Ext4File {
                         name: name_arr,
@@ -10082,6 +10189,7 @@ fn linux_openat<I: LoadedIo>(
                         readable,
                         writable,
                         dirty: true,
+                        is_secret,
                     })
                     .map_or_else(|e| e, |f| f as i64));
             }
@@ -10145,6 +10253,7 @@ fn linux_read_fd<I: LoadedIo>(
         }
         return Ok(if pipe.writers == 0 { 0 } else { -LINUX_EAGAIN });
     }
+    let warden = &mut proc.warden;
     let Some(entry) = proc.fds[idx].as_mut() else {
         return Ok(-LINUX_EBADF);
     };
@@ -10177,8 +10286,9 @@ fn linux_read_fd<I: LoadedIo>(
             }
         }
         LinuxFd::Dir { .. } => Ok(-LINUX_EISDIR),
-        LinuxFd::PipeWrite(_) => Ok(-LINUX_EBADF),
-        LinuxFd::PipeRead(_) => Ok(-LINUX_EBADF),
+        LinuxFd::PipeWrite(_) | LinuxFd::PipeRead(_) | LinuxFd::LandlockRuleset(_) => {
+            Ok(-LINUX_EBADF)
+        }
         LinuxFd::StaticFile { data, pos } => {
             let start = match explicit_off {
                 Some(o) if o < 0 => return Ok(-LINUX_EINVAL),
@@ -10201,6 +10311,7 @@ fn linux_read_fd<I: LoadedIo>(
             buf,
             pos,
             readable,
+            is_secret,
             ..
         } => {
             if !*readable {
@@ -10215,6 +10326,19 @@ fn linux_read_fd<I: LoadedIo>(
                 return Ok(0);
             }
             let take = want.min(buf.len() - start);
+            // `DEC-61` / `NUC.14`: raise effective confidentiality BEFORE delivering secret bytes!
+            if *is_secret
+                && warden.record_secret_read(budget)
+                && let Err(e) = linux_witness_record(
+                    services,
+                    WITNESS_KIND_LABEL_RAISE,
+                    WITNESS_DECISION_ALLOW,
+                    0,
+                    "conf=secret",
+                )
+            {
+                return Ok(e);
+            }
             if let Err(errno) = linux_write_user(enter, buf_va, &buf[start..start + take])? {
                 return Ok(errno);
             }
@@ -10238,11 +10362,12 @@ fn linux_read_fd<I: LoadedIo>(
             if !*connected {
                 return Ok(-LINUX_ENOTCONN);
             }
+            let mut services = services;
             if !*exchanged {
                 if tx_buf.is_empty() {
                     return Ok(0);
                 }
-                let Some(svc) = services else {
+                let Some(svc) = services.as_deref_mut() else {
                     return Ok(-LINUX_EIO);
                 };
                 let Some(mut tmp) = alloc_zeroed_buf(MAX_LOADED_IO, budget) else {
@@ -10262,6 +10387,17 @@ fn linux_read_fd<I: LoadedIo>(
                 return Ok(0);
             }
             let take = want.min(rx_buf.len() - *rx_pos);
+            if warden.record_net_read(budget)
+                && let Err(e) = linux_witness_record(
+                    services,
+                    WITNESS_KIND_LABEL_RAISE,
+                    WITNESS_DECISION_ALLOW,
+                    0,
+                    "taint=net_raw",
+                )
+            {
+                return Ok(e);
+            }
             if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])?
             {
                 return Ok(errno);
@@ -10277,6 +10413,17 @@ fn linux_read_fd<I: LoadedIo>(
                 return Ok(0);
             }
             let take = want.min(rx_buf.len() - *rx_pos);
+            if warden.record_net_read(budget)
+                && let Err(e) = linux_witness_record(
+                    services,
+                    WITNESS_KIND_LABEL_RAISE,
+                    WITNESS_DECISION_ALLOW,
+                    0,
+                    "taint=net_raw",
+                )
+            {
+                return Ok(e);
+            }
             if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])?
             {
                 return Ok(errno);
@@ -10292,6 +10439,17 @@ fn linux_read_fd<I: LoadedIo>(
                 return Ok(0);
             }
             let take = want.min(rx_buf.len() - *rx_pos);
+            if warden.record_net_read(budget)
+                && let Err(e) = linux_witness_record(
+                    services,
+                    WITNESS_KIND_LABEL_RAISE,
+                    WITNESS_DECISION_ALLOW,
+                    0,
+                    "taint=net_raw",
+                )
+            {
+                return Ok(e);
+            }
             if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])?
             {
                 return Ok(errno);
@@ -10395,7 +10553,8 @@ fn linux_write_fd<I: LoadedIo>(
         LinuxFd::ConsoleIn
         | LinuxFd::StaticFile { .. }
         | LinuxFd::Dir { .. }
-        | LinuxFd::PipeRead(_) => Ok(-LINUX_EBADF),
+        | LinuxFd::PipeRead(_)
+        | LinuxFd::LandlockRuleset(_) => Ok(-LINUX_EBADF),
         LinuxFd::PipeWrite(_) => Ok(-LINUX_EBADF),
         LinuxFd::Ext4File {
             buf,
@@ -10614,6 +10773,9 @@ fn linux_connect<I: LoadedIo>(
         *connected = true;
         return Ok(0);
     }
+    if let Err(errno) = linux_landlock_check_port(proc, services.as_deref_mut(), port, false) {
+        return Ok(errno);
+    }
     let mut target_buf = [0u8; 24];
     let target_str = format_ipv4_port(ip, port, &mut target_buf);
     // Live Bet-B4 `WardenEngine` evaluation (`FOS-INV-13`, `FOS-INV-29`):
@@ -10690,6 +10852,10 @@ fn linux_bind<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     }
     let ip = [sa[4], sa[5], sa[6], sa[7]];
+    let mut services = services;
+    if let Err(errno) = linux_landlock_check_port(proc, services.as_deref_mut(), port, true) {
+        return Ok(errno);
+    }
     let guest_ip = services
         .as_deref()
         .and_then(|s| s.net_info())
@@ -10853,7 +11019,7 @@ fn linux_sendto<I: LoadedIo>(
 fn linux_udp_sendto<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    services: Option<&mut I>,
+    mut services: Option<&mut I>,
     idx: usize,
     buf_va: u64,
     len: u64,
@@ -10896,6 +11062,9 @@ fn linux_udp_sendto<I: LoadedIo>(
         return Ok(-LINUX_ENOMEM);
     };
     if let Err(errno) = linux_read_user(enter, buf_va, &mut payload)? {
+        return Ok(errno);
+    }
+    if let Err(errno) = linux_landlock_check_port(proc, services.as_deref_mut(), port, false) {
         return Ok(errno);
     }
     let mut target_buf = [0u8; 24];
@@ -11215,7 +11384,7 @@ fn linux_fsync<I: LoadedIo>(
 fn linux_newfstatat<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    services: Option<&mut I>,
+    mut services: Option<&mut I>,
     isa: TargetIsa,
     dirfd: u64,
     path_va: u64,
@@ -11249,6 +11418,9 @@ fn linux_newfstatat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
+    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm) {
+        return Ok(errno);
+    }
     let st = match linux_resolve_stat(proc, services, norm, budget) {
         Ok(s) => s,
         Err(e) => return Ok(e),
@@ -11311,7 +11483,7 @@ fn linux_getdents64(
 fn linux_mkdirat<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    services: Option<&mut I>,
+    mut services: Option<&mut I>,
     dirfd: u64,
     path_va: u64,
     budget: &mut AllocBudget,
@@ -11335,6 +11507,9 @@ fn linux_mkdirat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
+    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm) {
+        return Ok(errno);
+    }
     let Some(rel) = norm.strip_prefix("data/") else {
         return Ok(-LINUX_EROFS);
     };
@@ -11388,7 +11563,7 @@ fn linux_mkdirat<I: LoadedIo>(
 fn linux_unlinkat<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    services: Option<&mut I>,
+    mut services: Option<&mut I>,
     dirfd: u64,
     path_va: u64,
     flags: u64,
@@ -11417,6 +11592,9 @@ fn linux_unlinkat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
+    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm) {
+        return Ok(errno);
+    }
     let Some(rel) = norm.strip_prefix("data/") else {
         return Ok(-LINUX_EROFS);
     };
@@ -11470,7 +11648,7 @@ fn linux_unlinkat<I: LoadedIo>(
 fn linux_renameat<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    services: Option<&mut I>,
+    mut services: Option<&mut I>,
     olddirfd: u64,
     oldpath_va: u64,
     newdirfd: u64,
@@ -11517,6 +11695,12 @@ fn linux_renameat<I: LoadedIo>(
     ) else {
         return Ok(-LINUX_EINVAL);
     };
+    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), old_norm) {
+        return Ok(errno);
+    }
+    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), new_norm) {
+        return Ok(errno);
+    }
     let (Some(old_rel), Some(new_rel)) = (
         old_norm.strip_prefix("data/"),
         new_norm.strip_prefix("data/"),
@@ -11579,7 +11763,7 @@ fn linux_renameat<I: LoadedIo>(
 fn linux_faccessat<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    services: Option<&mut I>,
+    mut services: Option<&mut I>,
     dirfd: u64,
     path_va: u64,
     mode: u64,
@@ -11607,6 +11791,9 @@ fn linux_faccessat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
+    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm) {
+        return Ok(errno);
+    }
     let st = match linux_resolve_stat(proc, services, norm, budget) {
         Ok(s) => s,
         Err(e) => return Ok(e),
@@ -11683,13 +11870,21 @@ fn linux_clone_fd(
             data: linux_copy_vec(data, budget)?,
             pos: *pos,
         },
-        LinuxFd::Dir { entries, pos, stat } => {
+        LinuxFd::Dir {
+            path,
+            path_len,
+            entries,
+            pos,
+            stat,
+        } => {
             budget.charge().map_err(|_| -LINUX_ENOMEM)?;
             let mut copy = Vec::new();
             copy.try_reserve_exact(entries.len())
                 .map_err(|_| -LINUX_ENOMEM)?;
             copy.extend_from_slice(entries);
             LinuxFd::Dir {
+                path: *path,
+                path_len: *path_len,
                 entries: copy,
                 pos: *pos,
                 stat: *stat,
@@ -11704,6 +11899,7 @@ fn linux_clone_fd(
             readable,
             writable,
             dirty,
+            is_secret,
         } => LinuxFd::Ext4File {
             name: *name,
             name_len: *name_len,
@@ -11713,7 +11909,9 @@ fn linux_clone_fd(
             readable: *readable,
             writable: *writable,
             dirty: *dirty,
+            is_secret: *is_secret,
         },
+        LinuxFd::LandlockRuleset(_) => return Err(-LINUX_EINVAL),
         LinuxFd::PipeRead(p) => {
             let p_idx = *p;
             if let Some(pipe) = proc.pipes.get_mut(p_idx).and_then(Option::as_mut) {
@@ -11893,7 +12091,8 @@ fn linux_fcntl(
             LinuxFd::ConsoleIn
             | LinuxFd::StaticFile { .. }
             | LinuxFd::Dir { .. }
-            | LinuxFd::PipeRead(_) => 0,
+            | LinuxFd::PipeRead(_)
+            | LinuxFd::LandlockRuleset(_) => 0,
         },
         _ => -LINUX_EINVAL,
     }
@@ -11981,6 +12180,323 @@ fn linux_arch_prctl(
     }
 }
 
+/// Verify and stack a classic BPF (`cBPF`) seccomp filter via
+/// `fos_nucleus_region::seccomp_landlock::VerifiedBpfProgram::verify`.
+#[inline(never)]
+fn linux_install_seccomp_filter<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    fprog_va: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    if !proc.sandbox.no_new_privs {
+        return Ok(-LINUX_EACCES);
+    }
+    let mut fprog = [0u8; 16];
+    if let Err(errno) = linux_read_user(enter, fprog_va, &mut fprog)? {
+        return Ok(errno);
+    }
+    let count = usize::from(u16::from_le_bytes([fprog[0], fprog[1]]));
+    let filter_va = u64::from_le_bytes([
+        fprog[8], fprog[9], fprog[10], fprog[11], fprog[12], fprog[13], fprog[14], fprog[15],
+    ]);
+    if count == 0 || count > LINUX_SECCOMP_MAX_INSNS || filter_va == 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let byte_len = count * 8;
+    let Some(mut raw) = alloc_zeroed_buf(byte_len, budget) else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    if let Err(errno) = linux_read_user(enter, filter_va, &mut raw)? {
+        return Ok(errno);
+    }
+    if budget.charge().is_err() {
+        return Ok(-LINUX_ENOMEM);
+    }
+    let mut insns = Vec::new();
+    if insns.try_reserve_exact(count).is_err() {
+        return Ok(-LINUX_ENOMEM);
+    }
+    for i in 0..count {
+        let base = i * 8;
+        insns.push(SockFilter {
+            code: u16::from_le_bytes([raw[base], raw[base + 1]]),
+            jt: raw[base + 2],
+            jf: raw[base + 3],
+            k: u32::from_le_bytes([raw[base + 4], raw[base + 5], raw[base + 6], raw[base + 7]]),
+        });
+    }
+    let id = proc.sandbox.next_filter_id;
+    let Ok(verified) = VerifiedBpfProgram::verify(id, insns) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    if budget.charge().is_err() || proc.sandbox.seccomp_filters.try_reserve(1).is_err() {
+        return Ok(-LINUX_ENOMEM);
+    }
+    proc.sandbox.next_filter_id = proc.sandbox.next_filter_id.saturating_add(1);
+    proc.sandbox.seccomp_filters.push(verified);
+    let mut tbuf = [0u8; 32];
+    let mut bs = BoundedSlice::new(&mut tbuf);
+    bs.push_bytes(b"seccomp:insns=");
+    bs.push_u64(count as u64);
+    let target = core::str::from_utf8(bs.as_slice()).unwrap_or("seccomp");
+    if let Err(e) = linux_witness_record(
+        services,
+        WITNESS_KIND_SANDBOX_LOAD,
+        WITNESS_DECISION_ALLOW,
+        0,
+        target,
+    ) {
+        return Ok(e);
+    }
+    Ok(0)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_prctl<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    option: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    match option {
+        LINUX_PR_SET_NO_NEW_PRIVS => {
+            if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Ok(-LINUX_EINVAL);
+            }
+            proc.sandbox.no_new_privs = true;
+            Ok(0)
+        }
+        LINUX_PR_GET_NO_NEW_PRIVS => Ok(i64::from(proc.sandbox.no_new_privs)),
+        LINUX_PR_GET_SECCOMP => Ok(if proc.sandbox.seccomp_filters.is_empty() {
+            0
+        } else {
+            2
+        }),
+        LINUX_PR_SET_SECCOMP => {
+            if arg2 != LINUX_SECCOMP_MODE_FILTER {
+                return Ok(-LINUX_EINVAL);
+            }
+            linux_install_seccomp_filter(enter, proc, services, arg3, budget)
+        }
+        _ => Ok(-LINUX_EINVAL),
+    }
+}
+
+#[inline(never)]
+fn linux_seccomp<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    operation: u64,
+    flags: u64,
+    args_va: u64,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    if operation != LINUX_SECCOMP_SET_MODE_FILTER {
+        return Ok(-LINUX_EINVAL);
+    }
+    if (flags & !LINUX_SECCOMP_FILTER_FLAG_TSYNC) != 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    linux_install_seccomp_filter(enter, proc, services, args_va, budget)
+}
+
+#[inline(never)]
+fn linux_landlock_create_ruleset(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    attr_va: u64,
+    size: u64,
+    flags: u64,
+) -> Result<i64, &'static str> {
+    if flags == LINUX_LANDLOCK_CREATE_RULESET_VERSION {
+        if attr_va != 0 || size != 0 {
+            return Ok(-LINUX_EINVAL);
+        }
+        return Ok(LINUX_LANDLOCK_ABI_VERSION);
+    }
+    if flags != 0 || attr_va == 0 || !(8..=64).contains(&size) {
+        return Ok(-LINUX_EINVAL);
+    }
+    let read_len = (size as usize).min(16);
+    let mut attr = [0u8; 16];
+    if let Err(errno) = linux_read_user(enter, attr_va, &mut attr[..read_len])? {
+        return Ok(errno);
+    }
+    let handled_fs = u64::from_le_bytes([
+        attr[0], attr[1], attr[2], attr[3], attr[4], attr[5], attr[6], attr[7],
+    ]);
+    let handled_net = if read_len >= 16 {
+        u64::from_le_bytes([
+            attr[8], attr[9], attr[10], attr[11], attr[12], attr[13], attr[14], attr[15],
+        ])
+    } else {
+        0
+    };
+    if handled_fs == 0 && handled_net == 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let Some(slot) = proc
+        .sandbox
+        .landlock_builders
+        .iter()
+        .position(Option::is_none)
+    else {
+        return Ok(-LINUX_EMFILE);
+    };
+    let layer = KernelLandlockLayer::empty(
+        handled_fs != 0,
+        (handled_net & 1) != 0,
+        (handled_net & 2) != 0,
+    );
+    proc.sandbox.landlock_builders[slot] = Some(layer);
+    match proc.alloc_fd(LinuxFd::LandlockRuleset(slot)) {
+        Ok(fd) => Ok(fd as i64),
+        Err(e) => {
+            proc.sandbox.landlock_builders[slot] = None;
+            Ok(e)
+        }
+    }
+}
+
+#[inline(never)]
+fn linux_landlock_add_rule(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    ruleset_fd: u64,
+    rule_type: u64,
+    rule_attr_va: u64,
+    flags: u64,
+) -> Result<i64, &'static str> {
+    if flags != 0 || rule_attr_va == 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let Ok(ridx) = usize::try_from(ruleset_fd) else {
+        return Ok(-LINUX_EBADF);
+    };
+    let Some(LinuxFd::LandlockRuleset(slot)) = proc.fds.get(ridx).and_then(Option::as_ref) else {
+        return Ok(-LINUX_EBADF);
+    };
+    let slot = *slot;
+    let mut attr = [0u8; 16];
+    if let Err(errno) = linux_read_user(enter, rule_attr_va, &mut attr)? {
+        return Ok(errno);
+    }
+    let allowed_access = u64::from_le_bytes([
+        attr[0], attr[1], attr[2], attr[3], attr[4], attr[5], attr[6], attr[7],
+    ]);
+    if allowed_access == 0 {
+        return Ok(-LINUX_EINVAL);
+    }
+    match rule_type {
+        LINUX_LANDLOCK_RULE_PATH_BENEATH => {
+            let parent_fd = i32::from_le_bytes([attr[8], attr[9], attr[10], attr[11]]);
+            let Ok(pidx) = usize::try_from(parent_fd) else {
+                return Ok(-LINUX_EBADF);
+            };
+            let (path_buf, path_len) = match proc.fds.get(pidx).and_then(Option::as_ref) {
+                Some(LinuxFd::Dir { path, path_len, .. }) => (*path, usize::from(*path_len)),
+                Some(_) => return Ok(-LINUX_EINVAL),
+                None => return Ok(-LINUX_EBADF),
+            };
+            let Some(builder) = proc
+                .sandbox
+                .landlock_builders
+                .get_mut(slot)
+                .and_then(Option::as_mut)
+            else {
+                return Ok(-LINUX_EBADF);
+            };
+            match builder.add_path(&path_buf[..path_len.min(64)]) {
+                Ok(()) => Ok(0),
+                Err(e) => Ok(e),
+            }
+        }
+        LINUX_LANDLOCK_RULE_NET_PORT => {
+            let port_raw = u64::from_le_bytes([
+                attr[8], attr[9], attr[10], attr[11], attr[12], attr[13], attr[14], attr[15],
+            ]);
+            let Ok(port) = u16::try_from(port_raw) else {
+                return Ok(-LINUX_EINVAL);
+            };
+            if port == 0 {
+                return Ok(-LINUX_EINVAL);
+            }
+            let Some(builder) = proc
+                .sandbox
+                .landlock_builders
+                .get_mut(slot)
+                .and_then(Option::as_mut)
+            else {
+                return Ok(-LINUX_EBADF);
+            };
+            match builder.add_port(port, (allowed_access & 1) != 0, (allowed_access & 2) != 0) {
+                Ok(()) => Ok(0),
+                Err(e) => Ok(e),
+            }
+        }
+        _ => Ok(-LINUX_EINVAL),
+    }
+}
+
+#[inline(never)]
+fn linux_landlock_restrict_self<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    ruleset_fd: u64,
+    flags: u64,
+    budget: &mut AllocBudget,
+) -> i64 {
+    if flags != 0 {
+        return -LINUX_EINVAL;
+    }
+    if !proc.sandbox.no_new_privs {
+        return -LINUX_EPERM;
+    }
+    let Ok(ridx) = usize::try_from(ruleset_fd) else {
+        return -LINUX_EBADF;
+    };
+    let Some(LinuxFd::LandlockRuleset(slot)) = proc.fds.get(ridx).and_then(Option::as_ref) else {
+        return -LINUX_EBADF;
+    };
+    let Some(layer) = proc
+        .sandbox
+        .landlock_builders
+        .get(*slot)
+        .and_then(Option::as_ref)
+        .copied()
+    else {
+        return -LINUX_EBADF;
+    };
+    if budget.charge().is_err() || proc.sandbox.landlock_layers.try_reserve(1).is_err() {
+        return -LINUX_ENOMEM;
+    }
+    proc.sandbox.landlock_layers.push(layer);
+    let mut tbuf = [0u8; 32];
+    let mut bs = BoundedSlice::new(&mut tbuf);
+    bs.push_bytes(b"landlock:paths=");
+    bs.push_u64(u64::from(layer.path_count));
+    let target = core::str::from_utf8(bs.as_slice()).unwrap_or("landlock");
+    if let Err(e) = linux_witness_record(
+        services,
+        WITNESS_KIND_SANDBOX_LOAD,
+        WITNESS_DECISION_ALLOW,
+        0,
+        target,
+    ) {
+        return e;
+    }
+    0
+}
+
 #[inline(never)]
 fn linux_getcwd(
     enter: &mut LoadedEntry<'_>,
@@ -12055,6 +12571,9 @@ fn linux_chdir<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
+    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm) {
+        return Ok(errno);
+    }
     let st = match linux_resolve_stat(proc, services, norm, budget) {
         Ok(s) => s,
         Err(e) => return Ok(e),
@@ -12355,7 +12874,22 @@ fn linux_dispatch_syscall<I: LoadedIo>(
         LinuxSyscall::RtSigprocmask => {
             linux_rt_sigprocmask(enter, proc, args[0], args[1], args[2], args[3])
         }
+        LinuxSyscall::Prctl => linux_prctl(
+            enter, proc, services, args[0], args[1], args[2], args[3], args[4], budget,
+        ),
         LinuxSyscall::ArchPrctl => linux_arch_prctl(enter, proc, args[0], args[1]),
+        LinuxSyscall::Seccomp => {
+            linux_seccomp(enter, proc, services, args[0], args[1], args[2], budget)
+        }
+        LinuxSyscall::LandlockCreateRuleset => {
+            linux_landlock_create_ruleset(enter, proc, args[0], args[1], args[2])
+        }
+        LinuxSyscall::LandlockAddRule => {
+            linux_landlock_add_rule(enter, proc, args[0], args[1], args[2], args[3])
+        }
+        LinuxSyscall::LandlockRestrictSelf => Ok(linux_landlock_restrict_self(
+            proc, services, args[0], args[1], budget,
+        )),
         LinuxSyscall::Read => {
             linux_read_fd(enter, proc, services, args[0], args[1], args[2], None, budget)
         }
@@ -12832,6 +13366,85 @@ fn run_linux_instance<I: LoadedIo>(
         ) || dispatcher.privileged_dispatches() != 0
         {
             break Err("reason=loaded_gateway");
+        }
+        // `GFT.17 G2`: evaluate stacked classic BPF (`cBPF`) seccomp filters BEFORE
+        // syscall decoding or dispatch!
+        if let Some(proc_state) = proc_box.first_mut()
+            && !proc_state.sandbox.seccomp_filters.is_empty()
+        {
+            let arch = match isa {
+                TargetIsa::X86_64 => LINUX_AUDIT_ARCH_X86_64,
+                TargetIsa::Aarch64 => LINUX_AUDIT_ARCH_AARCH64,
+            };
+            let sdata = SeccompData {
+                nr: nr as u32,
+                arch,
+                instruction_pointer: instruction,
+                args,
+            };
+            let raw_action = proc_state.sandbox.eval_seccomp(&sdata);
+            let act = raw_action & SECCOMP_RET_ACTION_FULL;
+            let data = (raw_action & SECCOMP_RET_DATA) as u16;
+            match act {
+                SECCOMP_RET_ALLOW => {}
+                SECCOMP_RET_LOG => {
+                    let mut tbuf = [0u8; 24];
+                    let mut bs = BoundedSlice::new(&mut tbuf);
+                    bs.push_bytes(b"seccomp_log:");
+                    bs.push_u64(nr);
+                    let target = core::str::from_utf8(bs.as_slice()).unwrap_or("seccomp_log");
+                    if linux_witness_record(
+                        services.as_deref_mut(),
+                        WITNESS_KIND_SANDBOX_LOAD,
+                        WITNESS_DECISION_ALLOW,
+                        0,
+                        target,
+                    )
+                    .is_err()
+                    {
+                        break Err("reason=loaded_refused");
+                    }
+                }
+                SECCOMP_RET_ERRNO => {
+                    proc_state.sandbox.seccomp_denies += 1;
+                    let mut tbuf = [0u8; 28];
+                    let mut bs = BoundedSlice::new(&mut tbuf);
+                    bs.push_bytes(b"seccomp_errno:");
+                    bs.push_u64(nr);
+                    let target = core::str::from_utf8(bs.as_slice()).unwrap_or("seccomp_errno");
+                    if linux_witness_record(
+                        services.as_deref_mut(),
+                        WITNESS_KIND_POLICY_DENY,
+                        WITNESS_DECISION_DENY,
+                        data as u8,
+                        target,
+                    )
+                    .is_err()
+                    {
+                        break Err("reason=loaded_refused");
+                    }
+                    let errno_ret = -(i64::from(data));
+                    stop = enter(LoadedStep::AfterLinuxSyscall(errno_ret as u64))?;
+                    continue;
+                }
+                // SECCOMP_RET_KILL_PROCESS / KILL_THREAD / TRAP / unknown actions all fail closed.
+                _ => {
+                    proc_state.sandbox.seccomp_denies += 1;
+                    let mut tbuf = [0u8; 28];
+                    let mut bs = BoundedSlice::new(&mut tbuf);
+                    bs.push_bytes(b"seccomp_kill:");
+                    bs.push_u64(nr);
+                    let target = core::str::from_utf8(bs.as_slice()).unwrap_or("seccomp_kill");
+                    let _ = linux_witness_record(
+                        services.as_deref_mut(),
+                        WITNESS_KIND_POLICY_DENY,
+                        WITNESS_DECISION_DENY,
+                        LINUX_EPERM as u8,
+                        target,
+                    );
+                    break Err("reason=loaded_refused");
+                }
+            }
         }
         if let Some(code) = exit_status {
             match sched.exit_current(0, budget, &NoopYield) {
@@ -14196,6 +14809,22 @@ mod tests {
             reply.push_bytes(b"UDP:");
             reply.push_bytes(payload);
             Ok(reply.as_slice().len())
+        }
+
+        fn net_dns(
+            &mut self,
+            remote_ip: [u8; 4],
+            port: u16,
+            host: &[u8],
+        ) -> Result<DnsARecord, &'static str> {
+            if !self.has_net {
+                return Err("no_dev");
+            }
+            self.udp_seen.push((remote_ip, port, host.to_vec()));
+            Ok(DnsARecord {
+                ip: [93, 184, 216, 34],
+                ttl: 300,
+            })
         }
 
         fn net_tcp_accept(
@@ -15709,6 +16338,247 @@ mod tests {
             ]
         );
         assert_eq!(h_io.server_replies.len(), 2);
+
+        // Track I: live `LabelPolicyEngine` IFC (secret exfil + untrusted-net taint protection),
+        // classic BPF `seccomp(2)` + `prctl(2)`, and Landlock (`444`/`445`/`446`) on BOTH ISAs!
+        let mut i_data = std::vec![0u8; PAGE];
+        let mut i_off = 0usize;
+        let mut put_i_cstr = |s: &[u8]| -> u64 {
+            let va = WINDOW.base + 2 * PAGE as u64 + i_off as u64;
+            i_data[i_off..i_off + s.len()].copy_from_slice(s);
+            i_data[i_off + s.len()] = 0;
+            i_off += s.len() + 1;
+            va
+        };
+        let ip_labels = put_i_cstr(b"/proc/self/labels");
+        let ip_secret = put_i_cstr(b"/data/secret/api.key");
+        let ip_prot_dir = put_i_cstr(b"/data/protected/pwn");
+        let ip_sandbox = put_i_cstr(b"/data/sandbox");
+        let ip_proc_self = put_i_cstr(b"/proc/self");
+        let ip_sb_ok = put_i_cstr(b"/data/sandbox/ok.txt");
+        let ip_outside = put_i_cstr(b"/data/outside.txt");
+        let ip_udp_msg = put_i_cstr(b"DNS-PROBE");
+        let i_align = |off: &mut usize| *off = (*off + 7) & !7;
+        let mut put_i_sa = |ip: [u8; 4], port: u16| -> u64 {
+            i_align(&mut i_off);
+            let va = WINDOW.base + 2 * PAGE as u64 + i_off as u64;
+            let mut sa = [0u8; 16];
+            sa[0..2].copy_from_slice(&LINUX_AF_INET.to_le_bytes());
+            sa[2..4].copy_from_slice(&port.to_be_bytes());
+            sa[4..8].copy_from_slice(&ip);
+            i_data[i_off..i_off + 16].copy_from_slice(&sa);
+            i_off += 16;
+            va
+        };
+        let isa_udp_ok = put_i_sa(LAB_GATEWAY, 18_080);
+        let isa_tcp_exfil = put_i_sa(LAB_GATEWAY, 8080);
+        let isa_bind_8080 = put_i_sa([0, 0, 0, 0], 8080);
+        let isa_bind_9090 = put_i_sa([0, 0, 0, 0], 9090);
+
+        // Classic BPF program: reject `getrandom` (`318` x86_64) with `SECCOMP_RET_ERRNO | EPERM`, allow all else.
+        let mut put_i_bpf = |insns: &[(u16, u8, u8, u32)]| -> u64 {
+            i_align(&mut i_off);
+            let arr_va = WINDOW.base + 2 * PAGE as u64 + i_off as u64;
+            for &(code, jt, jf, k) in insns {
+                i_data[i_off..i_off + 2].copy_from_slice(&code.to_le_bytes());
+                i_data[i_off + 2] = jt;
+                i_data[i_off + 3] = jf;
+                i_data[i_off + 4..i_off + 8].copy_from_slice(&k.to_le_bytes());
+                i_off += 8;
+            }
+            i_align(&mut i_off);
+            let fprog_va = WINDOW.base + 2 * PAGE as u64 + i_off as u64;
+            i_data[i_off..i_off + 2].copy_from_slice(&(insns.len() as u16).to_le_bytes());
+            i_data[i_off + 8..i_off + 16].copy_from_slice(&arr_va.to_le_bytes());
+            i_off += 16;
+            fprog_va
+        };
+        let i_bpf_bad = put_i_bpf(&[(0x20, 0, 0, 0)]); // non-terminating -> -EINVAL
+        let i_bpf_x86 = put_i_bpf(&[
+            (0x20, 0, 0, 0),                             // LD W ABS [0] (nr)
+            (0x15, 0, 1, 318),                           // JEQ 318 (getrandom)
+            (0x06, 0, 0, SECCOMP_RET_ERRNO | 1),         // RET ERRNO(EPERM)
+            (0x06, 0, 0, SECCOMP_RET_ALLOW),             // RET ALLOW
+        ]);
+        let i_bpf_arm = put_i_bpf(&[
+            (0x20, 0, 0, 0),                             // LD W ABS [0] (nr)
+            (0x15, 0, 1, 278),                           // JEQ 278 (aarch64 getrandom)
+            (0x06, 0, 0, SECCOMP_RET_ERRNO | 1),         // RET ERRNO(EPERM)
+            (0x06, 0, 0, SECCOMP_RET_ALLOW),             // RET ALLOW
+        ]);
+
+        // Landlock structs: ruleset attr (fs=1, net_bind=1), path_beneath attrs for fd 4 (/data/sandbox) & fd 5 (/proc/self), net_port=8080.
+        let mut put_i_bytes = |raw: &[u8]| -> u64 {
+            i_align(&mut i_off);
+            let va = WINDOW.base + 2 * PAGE as u64 + i_off as u64;
+            i_data[i_off..i_off + raw.len()].copy_from_slice(raw);
+            i_off += raw.len();
+            va
+        };
+        let mut ll_attr = [0u8; 16];
+        ll_attr[0..8].copy_from_slice(&1u64.to_le_bytes()); // handled_access_fs = 1
+        ll_attr[8..16].copy_from_slice(&1u64.to_le_bytes()); // handled_access_net = bind(1)
+        let i_ll_attr = put_i_bytes(&ll_attr);
+        let mut ll_path_sb = [0u8; 16];
+        ll_path_sb[0..8].copy_from_slice(&1u64.to_le_bytes());
+        ll_path_sb[8..12].copy_from_slice(&4i32.to_le_bytes()); // fd 4 = /data/sandbox
+        let i_ll_path_sb = put_i_bytes(&ll_path_sb);
+        let mut ll_path_proc = [0u8; 16];
+        ll_path_proc[0..8].copy_from_slice(&1u64.to_le_bytes());
+        ll_path_proc[8..12].copy_from_slice(&5i32.to_le_bytes()); // fd 5 = /proc/self
+        let i_ll_path_proc = put_i_bytes(&ll_path_proc);
+        let mut ll_port_8080 = [0u8; 16];
+        ll_port_8080[0..8].copy_from_slice(&1u64.to_le_bytes()); // bind
+        ll_port_8080[8..16].copy_from_slice(&8080u64.to_le_bytes());
+        let i_ll_port_8080 = put_i_bytes(&ll_port_8080);
+
+        let i_scratch = WINDOW.base + 2 * PAGE as u64 + 1024;
+        let i_labels_buf = WINDOW.base + 2 * PAGE as u64 + 1280;
+        let mut i_elf = three_segment_elf(62, 6);
+        i_elf.resize(0x2000 + 4096, 0);
+        i_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&4096u64.to_le_bytes());
+        i_elf[64 + 56 * 2 + 40..64 + 56 * 2 + 48].copy_from_slice(&0x2000u64.to_le_bytes());
+        i_elf[0x2000..0x2000 + PAGE].copy_from_slice(&i_data);
+
+        let mut i_io = SimLoadedIo::new(b"NAME=FrankenOS\nID=frankenos\n");
+        i_io.ext4_mkdir("secret").unwrap();
+        i_io.ext4_mkdir("protected").unwrap();
+        i_io.ext4_write_sync_file("secret/api.key", b"TOP-SECRET-TOKEN")
+            .unwrap();
+
+        let mut i_ram = Vec::new();
+        let (i_res, i_seen, _) = boot_linux(
+            &i_elf,
+            TargetIsa::X86_64,
+            &[
+                // 1. Pre-secret UDP sendto -> allowed (9), recvfrom -> taints TAINT_NET_RAW!
+                lsys(41, [2, LINUX_SOCK_DGRAM, 17, 0, 0, 0], None, false),
+                lsys(44, [3, ip_udp_msg, 9, 0, isa_udp_ok, 16], None, false),
+                lsys(45, [3, i_scratch, 64, 0, 0, 0], None, false),
+                // 2. Network-tainted mkdir under /data/protected -> -EACCES! General /data/sandbox -> 0!
+                lsys(83, [ip_prot_dir, 0o755, 0, 0, 0, 0], None, false),
+                lsys(83, [ip_sandbox, 0o755, 0, 0, 0, 0], None, false),
+                // 3. Read /data/secret/api.key -> raises CAT_SECRET_CRED BEFORE delivering bytes!
+                lsys(257, [at_fdcwd, ip_secret, 0, 0, 0, 0], None, false), // fd 4
+                lsys(0, [4, i_scratch, 32, 0, 0, 0], None, false),
+                lsys(3, [4, 0, 0, 0, 0, 0], None, false),
+                // 4. Secret exfiltration over UDP AND TCP -> BOTH refused -EACCES (0 packets!)
+                lsys(44, [3, ip_udp_msg, 9, 0, isa_udp_ok, 16], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(41, [2, LINUX_SOCK_STREAM, 6, 0, 0, 0], None, false), // fd 3
+                lsys(42, [3, isa_tcp_exfil, 16, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // 5. seccomp: refused without no_new_privs (-EACCES), invalid BPF (-EINVAL), valid filter (0)!
+                lsys(317, [1, 0, i_bpf_x86, 0, 0, 0], None, false),
+                lsys(157, [LINUX_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0], None, false),
+                lsys(157, [LINUX_PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0, 0], None, false),
+                lsys(317, [1, 0, i_bpf_bad, 0, 0, 0], None, false),
+                lsys(317, [1, 0, i_bpf_x86, 0, 0, 0], None, false),
+                lsys(157, [LINUX_PR_GET_SECCOMP, 0, 0, 0, 0, 0], None, false),
+                // getrandom -> intercepted by cBPF -> -EPERM (-1); getpid -> allowed (4)!
+                lsys(318, [i_scratch, 8, 0, 0, 0, 0], None, false),
+                lsys(39, [0; 6], None, false),
+                // 6. Landlock: ABI version(3), create ruleset (fd 3), open /data/sandbox (fd 4) & /proc/self (fd 5),
+                //    add rules + port 8080, restrict_self!
+                lsys(444, [0, 0, LINUX_LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0], None, false),
+                lsys(444, [i_ll_attr, 16, 0, 0, 0, 0], None, false), // fd 3
+                lsys(257, [at_fdcwd, ip_sandbox, LINUX_O_DIRECTORY, 0, 0, 0], None, false), // fd 4
+                lsys(257, [at_fdcwd, ip_proc_self, LINUX_O_DIRECTORY, 0, 0, 0], None, false), // fd 5
+                lsys(445, [3, LINUX_LANDLOCK_RULE_PATH_BENEATH, i_ll_path_sb, 0, 0, 0], None, false),
+                lsys(445, [3, LINUX_LANDLOCK_RULE_PATH_BENEATH, i_ll_path_proc, 0, 0, 0], None, false),
+                lsys(445, [3, LINUX_LANDLOCK_RULE_NET_PORT, i_ll_port_8080, 0, 0, 0], None, false),
+                lsys(446, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(3, [5, 0, 0, 0, 0, 0], None, false),
+                lsys(3, [4, 0, 0, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // Inside /data/sandbox -> allowed (fd 3); /data/outside.txt -> -EACCES!
+                lsys(257, [at_fdcwd, ip_sb_ok, LINUX_O_CREAT | LINUX_O_RDWR, 0o644, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(257, [at_fdcwd, ip_outside, LINUX_O_CREAT | LINUX_O_RDWR, 0o644, 0, 0], None, false),
+                // Bind port 9090 -> -EACCES; bind port 8080 -> 0!
+                lsys(41, [2, LINUX_SOCK_STREAM, 6, 0, 0, 0], None, false), // fd 3
+                lsys(49, [3, isa_bind_9090, 16, 0, 0, 0], None, false),
+                lsys(49, [3, isa_bind_8080, 16, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // 7. Read live /proc/self/labels!
+                lsys(257, [at_fdcwd, ip_labels, 0, 0, 0, 0], None, false), // fd 3
+                lsys(0, [3, i_labels_buf, 512, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(231, [0; 6], Some(0), false),
+            ],
+            false,
+            Some(&mut i_io),
+            Some(&mut i_ram),
+        );
+        assert_eq!(i_res, Ok(()));
+        // Only the 1 pre-secret UDP packet ever reached the NIC; exfil blocked!
+        assert_eq!(i_io.udp_seen.len(), 1);
+        // /data/protected/pwn was blocked BEFORE ext4; /data/sandbox succeeded!
+        assert_eq!(i_io.ext4_stat("protected/pwn"), Err("enoent"));
+        assert!(i_io.ext4_stat("sandbox").is_ok());
+        // Verify exact syscall return sequence highlights:
+        assert!(i_seen.contains(&Seen::Linux((-LINUX_EPERM) as u64)));
+        assert!(i_seen.contains(&Seen::Linux((-LINUX_EINVAL) as u64)));
+        assert_eq!(
+            i_seen
+                .iter()
+                .filter(|&&s| s == Seen::Linux((-LINUX_EACCES) as u64))
+                .count(),
+            6, // protected mkdir, udp exfil, tcp exfil, seccomp w/o nnp, outside open, bind 9090
+            "{i_seen:?}"
+        );
+        let i_slice = |va: u64, len: usize| {
+            let off = (va - WINDOW.base) as usize;
+            &i_ram[off..off + len]
+        };
+        let lbl_raw = i_slice(i_labels_buf, 320);
+        let lbl_end = lbl_raw.iter().position(|&b| b == 0).unwrap_or(lbl_raw.len());
+        let lbl_txt = core::str::from_utf8(&lbl_raw[..lbl_end]).unwrap();
+        assert!(lbl_txt.contains("conf=2\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("integrity=untrusted\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("taint=2\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("label_allows=2\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("label_denies=3\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("invariant_ok=1\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("no_new_privs=1\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("seccomp_filters=1\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("seccomp_denies=1\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("landlock_layers=1\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("landlock_denies=2\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("native_gateway_dispatches=0\n"), "{lbl_txt}");
+
+        // Verify aarch64 Track I syscalls (prctl=167, seccomp=277, getrandom=278, landlock=444/445/446)!
+        let mut i_arm_elf = i_elf.clone();
+        i_arm_elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        let mut i_arm_ram = Vec::new();
+        let (ia_res, ia_seen, _) = boot_linux(
+            &i_arm_elf,
+            TargetIsa::Aarch64,
+            &[
+                lsys(167, [LINUX_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0], None, false),
+                lsys(277, [1, 0, i_bpf_arm, 0, 0, 0], None, false),
+                lsys(278, [i_scratch, 8, 0, 0, 0, 0], None, false), // blocked -> -EPERM
+                lsys(172, [0; 6], None, false),                     // getpid -> 4
+                lsys(444, [0, 0, LINUX_LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0], None, false),
+                lsys(94, [0; 6], Some(0), false),
+            ],
+            false,
+            Some(&mut i_io),
+            Some(&mut i_arm_ram),
+        );
+        assert_eq!(ia_res, Ok(()));
+        assert_eq!(
+            ia_seen,
+            [
+                Seen::Start,
+                Seen::Linux(0),
+                Seen::Linux(0),
+                Seen::Linux((-LINUX_EPERM) as u64),
+                Seen::Linux(4),
+                Seen::Linux(LINUX_LANDLOCK_ABI_VERSION as u64),
+                Seen::Retire,
+            ]
+        );
     }
 
     #[test]

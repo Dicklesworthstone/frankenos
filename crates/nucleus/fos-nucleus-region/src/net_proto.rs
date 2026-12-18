@@ -2714,7 +2714,7 @@ pub fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Result<DnsARe
 
 /// Perform a real wire-format RFC 1035 DNS `A` lookup over L2 Ethernet/IPv4/UDP.
 pub fn dns_l2_resolve_a<F>(
-    cfg: L2TcpConfig,
+    cfg: L2LinkConfig,
     txid: u16,
     host: &[u8],
     max_steps: usize,

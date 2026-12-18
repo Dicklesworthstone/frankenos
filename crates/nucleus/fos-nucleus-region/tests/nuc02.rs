@@ -3860,6 +3860,7 @@ fn verify_net01_l2_tcp_and_http_exchange() {
         assert!(rep.peer_closed);
         assert_eq!(client_ep.delivered_bytes(), resp_bytes.as_slice());
     }
+    verify_track_i_rfc1035_dns_l2_resolver_and_controls();
 }
 
 fn verify_gft02_unit_suite() {
@@ -5382,11 +5383,11 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     assert_eq!(closed_zones.witness_log().len(), 3);
 }
 
-#[test]
-fn track_i_rfc1035_dns_l2_resolver_and_controls() {
+fn verify_track_i_rfc1035_dns_l2_resolver_and_controls() {
     use fos_nucleus_region::net_proto::{
-        DnsARecord, L2TcpConfig, NetError, decode_dns_a_response, decode_udp_eth_frame,
-        dns_l2_resolve_a, encode_arp_eth_frame, encode_dns_a_query, encode_udp_eth_frame,
+        ARP_LEN, ArpPacket, DnsARecord, ETHERTYPE_ARP, EthHeader, L2LinkConfig, NetError,
+        decode_dns_a_response, decode_udp_eth_frame, dns_l2_resolve_a, encode_arp,
+        encode_dns_a_query, encode_eth, encode_udp_eth_frame,
     };
 
     let mut qbuf = [0u8; 300];
@@ -5445,7 +5446,7 @@ fn track_i_rfc1035_dns_l2_resolver_and_controls() {
     let gw_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x03];
     let local_ip = [10, 0, 2, 15];
     let dns_ip = [10, 0, 2, 3];
-    let cfg = L2TcpConfig {
+    let cfg = L2LinkConfig {
         local_mac,
         gateway_mac: gw_mac,
         local_ip,
@@ -5493,7 +5494,26 @@ fn track_i_rfc1035_dns_l2_resolver_and_controls() {
             }
             if !arp_sent {
                 arp_sent = true;
-                let n = encode_arp_eth_frame(gw_mac, [0xFF; 6], 1, gw_mac, dns_ip, [0; 6], local_ip, rx)?;
+                let mut ab = [0u8; ARP_LEN];
+                let al = encode_arp(
+                    ArpPacket {
+                        oper: 1,
+                        sha: gw_mac,
+                        spa: dns_ip,
+                        tha: [0; 6],
+                        tpa: local_ip,
+                    },
+                    &mut ab,
+                )?;
+                let n = encode_eth(
+                    EthHeader {
+                        dst: [0xFF; 6],
+                        src: gw_mac,
+                        ethertype: ETHERTYPE_ARP,
+                    },
+                    &ab[..al],
+                    rx,
+                )?;
                 return Ok(Some(n));
             }
             if arp_answered
