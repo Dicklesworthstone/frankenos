@@ -36,6 +36,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -617,10 +618,33 @@ class Lab06UnitTests(unittest.TestCase):
                 res = x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / f"{name}.img",
                                         "max", [], "one", timeout_s=5.0)
                 self.assertEqual(res["timed_out"], pause > 0)
+                self.assertEqual(res["stop"], "quiet" if pause else None)
                 self.assertIs(res["unreached"], stalled)
                 if pause:
                     self.assertEqual(x86.case_divergence(res, "aarch64", "one", "pass", ()),
-                                     "guest shutdown timed out")
+                                     "guest fell silent before shutdown")
+            # fos-t9jbc: a loaded host stretches a guest's wall time, not its silences. A guest that keeps
+            # printing past the silence limit and exits is judged on its output; the cap still ends a
+            # guest that never stops, which is exactly what the old fixed deadline did to this one.
+            fake = Path(scratch) / "qemu-slowed"
+            fake.write_text("#!/usr/bin/env python3\nimport os, time\n"
+                            f"os.write(1, {(chatter + handoff).encode()!r})\n"
+                            "for _ in range(8):\n    time.sleep(1); os.write(1, b'FOS_BOOT:loader arch=aarch64\\r\\n')\n")
+            fake.chmod(0o755)
+            res = x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / "slowed.img",
+                                    "max", [], "one", timeout_s=5.0)
+            self.assertEqual((res["timed_out"], res["stop"], res["returncode"], res["unreached"]), (False, None, 0, False))
+            self.assertGreater(res["elapsed_ms"], 5000)
+            self.assertNotIn(x86.case_divergence(res, "aarch64", "one", "pass", ()),
+                             ("guest fell silent before shutdown", "guest shutdown timed out"))
+            res = x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / "capped.img",
+                                    "max", [], "one", timeout_s=5.0, cap_s=5.0)
+            self.assertEqual((res["timed_out"], res["stop"], res["unreached"]), (True, "cap", False))
+            self.assertEqual(x86.case_divergence(res, "aarch64", "one", "pass", ()), "guest shutdown timed out")
+            for timeout_s, cap_s in ((5.0, 4.0), (5.0, math.inf), (math.nan, 120.0), (0.0, 120.0)):
+                with self.assertRaises(ValueError):
+                    x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / "limits.img",
+                                      "max", [], "one", timeout_s=timeout_s, cap_s=cap_s)
 
         # A case that never reached its guest must leave its disk exactly as built, whatever its mode.
         image = bytes(range(256)) * 64

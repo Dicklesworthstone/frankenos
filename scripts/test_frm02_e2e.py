@@ -492,10 +492,13 @@ def run_qemu_case(
     attempt: str,
     timeout_s: float = 20.0,
     *,
+    cap_s: float = 120.0,
     rel01_selector: bytes | None = None,
 ) -> dict[str, object]:
-    if not math.isfinite(timeout_s) or timeout_s <= 0:
-        raise ValueError("expected a positive finite timeout")
+    """Boot one case. The guest fails once its serial stream stays silent for timeout_s, or at cap_s
+    in all (fos-t9jbc): a loaded host stretches a TCG guest's run, not the silences of a healthy one."""
+    if not all(math.isfinite(limit) and limit > 0 for limit in (timeout_s, cap_s)) or cap_s < timeout_s:
+        raise ValueError("expected a positive finite timeout within the cap")
     if any(ch in str(img_path) for ch in ",\n\r"):
         raise ValueError("invalid QEMU drive filename")
     console = console_path(img_path)
@@ -526,7 +529,7 @@ def run_qemu_case(
         *extra_args,
     ]
     t0 = time.monotonic()
-    rc, raw_out = lab06.capture_qemu_serial(argv, timeout_s)
+    rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     clean_out = lab06.serial_text(raw_out)
     # Judge the original framing, before filtering firmware noise for the log.
@@ -546,6 +549,7 @@ def run_qemu_case(
     return {
         "argv": argv,
         "timed_out": rc is None,
+        "stop": stop,
         "unreached": unreached(rc is None, clean_out, printed),
         "returncode": rc,
         "elapsed_ms": elapsed_ms,
@@ -1111,7 +1115,7 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
                     inventory: tuple[str, ...] | None = None,
                     disk_read: tuple | None = None) -> str | None:
     if res["timed_out"]:
-        return "guest shutdown timed out"
+        return "guest fell silent before shutdown" if res["stop"] == "quiet" else "guest shutdown timed out"
     if res["returncode"] != 0:
         return f"QEMU exit {res['returncode']}"
     judged = res["judged"]
@@ -1267,7 +1271,8 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
 def main() -> int:
     parser = argparse.ArgumentParser(description="FRM.02 live QEMU x86_64 E2E harness (fos-2u1kb).")
     parser.add_argument("--efi", type=Path, default=DEFAULT_EFI)
-    parser.add_argument("--timeout", type=float, default=20.0)
+    parser.add_argument("--timeout", type=float, default=20.0,
+                        help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
     args = parser.parse_args()
 
     run_id = suite_run("frm02")

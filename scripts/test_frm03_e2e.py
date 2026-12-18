@@ -68,7 +68,8 @@ EXPECTED = (
 def main() -> int:
     parser = argparse.ArgumentParser(description="FRM.03 live QEMU aarch64 E2E harness (fos-whf6d).")
     parser.add_argument("--efi", type=Path, default=DEFAULT_EFI)
-    parser.add_argument("--timeout", type=float, default=20.0)
+    parser.add_argument("--timeout", type=float, default=20.0,
+                        help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
     args = parser.parse_args()
 
     run_id = suite_run("frm03")

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import selectors
@@ -405,19 +406,48 @@ def judge_serial(arch: str, attempt: str, raw: bytes, *, timed_out: bool,
 
 def capture_qemu_serial(argv: list[str], timeout_sec: float) -> tuple[int | None, bytes]:
     """Return the child status (None on deadline) and the exact serial stream."""
+    rc, raw, _ = watch_qemu_serial(argv, timeout_sec, None)
+    return rc, raw
+
+
+def watch_qemu_serial(argv: list[str], cap_sec: float,
+                      quiet_sec: float | None) -> tuple[int | None, bytes, str | None]:
+    """Run QEMU to its exit, to cap_sec, or (fos-t9jbc) until its serial stream has not grown for
+    quiet_sec. Under TCG a loaded host slows a guest without silencing it, while a hung guest falls
+    silent, so only silence or the absolute cap ends a run early. Return the child status (None on
+    either limit), the exact serial stream and the limit that ended it: "quiet", "cap" or None."""
     # QEMU's stdio backend can drop bytes if a pipe fills while the host
-    # reader is descheduled. Give it a private seekable stream instead.
-    # subprocess.run reaps the child before we read, even on timeout.
+    # reader is descheduled. Give it a private seekable stream instead. The
+    # child shares its file offset, so watch the size and never seek until
+    # the child is reaped. Its diagnostics are never judged.
     with tempfile.TemporaryFile() as serial:
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=serial, stderr=subprocess.DEVNULL)
+        rc = stop = None
         try:
-            rc = subprocess.run(
-                argv, stdin=subprocess.DEVNULL, stdout=serial, stderr=subprocess.PIPE,
-                timeout=timeout_sec, check=False,
-            ).returncode
-        except subprocess.TimeoutExpired:
-            rc = None
+            start = last = time.monotonic()
+            seen = 0
+            while True:
+                now = time.monotonic()
+                size = os.fstat(serial.fileno()).st_size
+                if size != seen:
+                    seen, last = size, now
+                stop, limit = "cap", start + cap_sec
+                if quiet_sec is not None and last + quiet_sec < limit:
+                    stop, limit = "quiet", last + quiet_sec
+                if now >= limit:
+                    break
+                try:
+                    rc = child.wait(timeout=min(0.1, limit - now))
+                    stop = None
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if rc is None:
+                child.kill()
+                child.wait()
         serial.seek(0)
-        return rc, serial.read()
+        return rc, serial.read(), stop
 
 
 def run_qemu_boot_attempt(

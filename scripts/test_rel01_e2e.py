@@ -22,8 +22,10 @@ Landing lane (fos-h47gg.1):
   loader must be the checked EFI byte for byte, and the static stack bound is
   recomputed on those bytes. Under FOS_FRAME_RUN each case prints one
   `row=rel01` line bound to the run, the tree, the EFI, the builder, the
-  firmware and the variable-store template. A guest that runs past its deadline
-  fails; QEMU stopped by a signal the harness did not send did not run.
+  firmware and the variable-store template. After the firmware hands over, a
+  guest whose serial output stays silent for --timeout seconds, or that runs past
+  the 120 s cap, fails (fos-t9jbc); QEMU stopped by a signal the harness did not
+  send did not run.
 """
 
 from __future__ import annotations
@@ -471,7 +473,8 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         if deadline_unrun(result, before, after):
             event["detail"] = "deadline passed before the firmware handed over"
             return
-        raise ValueError(f"guest deadline: no shutdown within the cap, first stage {event['first_stage']}")
+        why = "serial fell silent" if result["stop"] == "quiet" else "no shutdown within the cap"
+        raise ValueError(f"guest deadline: {why}, first stage {event['first_stage']}")
     grant = "authority=execute init=sealed" if case in DEV_ROOT_CASES else "authority=validate init=withheld"
     expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
                       f"{grant} ok"] if event["mode"] in ("pass", "loaded") else [])
@@ -817,7 +820,8 @@ def main() -> int:
     # The landing gate's per-ISA lane: only the Native generated-disk cases, one row each.
     parser.add_argument("--arch", choices=("x86_64", "aarch64"))
     parser.add_argument("--efi", type=Path)
-    parser.add_argument("--timeout", type=float, default=20.0, help="Per-guest deadline in seconds")
+    parser.add_argument("--timeout", type=float, default=20.0,
+                        help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
     args = parser.parse_args()
     if bool(args.efi_x86_64) != bool(args.efi_aarch64):
         parser.error("provide both --efi-x86_64 and --efi-aarch64")
