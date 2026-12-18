@@ -178,56 +178,88 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
 
 
 def parse_cargo_test_log(log_text: str, target_stem: str = "divergences") -> dict[str, object]:
-    """Parse cargo test output for `tests/<target_stem>.rs`, failing closed on any failure/ignore."""
-    lines = log_text.splitlines()
-    banner_re = re.compile(
-        rf"^\s*Running tests/{re.escape(target_stem)}\.rs \(.*{re.escape(target_stem)}-[0-9a-f]+\)"
-    )
-    other_banner_re = re.compile(r"^\s*Running ")
-    pass_re = re.compile(r"^test ([A-Za-z0-9_:]+) \.\.\. ok[ \t]*$")
-    fail_re = re.compile(r"^test ([A-Za-z0-9_:]+) \.\.\. (FAILED|ignored)\b")
+    """Parse cargo test output for `tests/<target_stem>.rs`, pairing banners and blocks by ordinal.
+
+    Cargo runs test harnesses serially, while RCH may emit stdout result blocks separately from
+    stderr `Running ...` / `Doc-tests ...` banners. Pairing banners with `running N tests` blocks
+    by ordinal handles both interleaved local logs and split-stream RCH logs cleanly and fails
+    closed on malformed, missing, failed, or ignored runs.
+    """
+    banner_re = re.compile(r"^\s*Running (.+) \(.*/([\w-]+)-[0-9a-f]+\)\s*$")
+    doctest_re = re.compile(r"^\s*Doc-tests\s+\S+")
+    start_re = re.compile(r"^running (\d+) tests?$")
+    case_re = re.compile(r"^test ([A-Za-z0-9_:]+) \.\.\. (ok|FAILED|ignored.*)$")
     result_re = re.compile(
         r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;"
     )
 
-    in_target = False
-    banner_count = 0
-    passed_tests: list[str] = []
-    failed_or_ignored: list[str] = []
-    summary_passed: int | None = None
-    summary_failed: int = 0
-    summary_ignored: int = 0
-    summary_status: str | None = None
+    banners: list[str] = []
+    blocks: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    malformed = False
 
-    for line in lines:
-        if banner_re.match(line):
-            in_target = True
-            banner_count += 1
-            continue
-        if other_banner_re.match(line):
-            in_target = False
-            continue
-        if not in_target:
-            continue
-        if m := pass_re.match(line):
-            passed_tests.append(m.group(1))
-        elif m := fail_re.match(line):
-            failed_or_ignored.append(f"{m.group(1)}:{m.group(2)}")
+    for raw in log_text.splitlines():
+        line = raw.strip()
+        if m := banner_re.match(raw):
+            banners.append(f"{m.group(1)} {m.group(2)}")
+        elif doctest_re.match(raw):
+            banners.append(line)
+        elif start_re.match(line):
+            if current is not None:
+                malformed = True
+            current = dict(
+                passed_tests=[],
+                failed_or_ignored=[],
+                summary_status=None,
+                summary_passed=None,
+                summary_failed=0,
+                summary_ignored=0,
+            )
+        elif m := case_re.match(line):
+            if current is None:
+                malformed = True
+            elif m.group(2) == "ok":
+                current["passed_tests"].append(m.group(1))
+            else:
+                current["failed_or_ignored"].append(f"{m.group(1)}:{m.group(2)}")
         elif m := result_re.match(line):
-            summary_status = m.group(1)
-            summary_passed = int(m.group(2))
-            summary_failed = int(m.group(3))
-            summary_ignored = int(m.group(4))
-            in_target = False
+            if current is None:
+                malformed = True
+            else:
+                current["summary_status"] = m.group(1)
+                current["summary_passed"] = int(m.group(2))
+                current["summary_failed"] = int(m.group(3))
+                current["summary_ignored"] = int(m.group(4))
+                blocks.append(current)
+                current = None
 
+    if current is not None or len(banners) != len(blocks):
+        malformed = True
+
+    want_banner = f"tests/{target_stem}.rs {target_stem.replace('-', '_')}"
+    matched_indices = [i for i, b in enumerate(banners) if b == want_banner]
+    if malformed or len(matched_indices) != 1:
+        return dict(
+            banner_count=len(matched_indices),
+            malformed=malformed,
+            passed_tests=[],
+            failed_or_ignored=[],
+            summary_status=None,
+            summary_passed=None,
+            summary_failed=0,
+            summary_ignored=0,
+        )
+
+    block = blocks[matched_indices[0]]
     return dict(
-        banner_count=banner_count,
-        passed_tests=passed_tests,
-        failed_or_ignored=failed_or_ignored,
-        summary_status=summary_status,
-        summary_passed=summary_passed,
-        summary_failed=summary_failed,
-        summary_ignored=summary_ignored,
+        banner_count=1,
+        malformed=False,
+        passed_tests=block["passed_tests"],
+        failed_or_ignored=block["failed_or_ignored"],
+        summary_status=block["summary_status"],
+        summary_passed=block["summary_passed"],
+        summary_failed=block["summary_failed"],
+        summary_ignored=block["summary_ignored"],
     )
 
 
@@ -689,6 +721,25 @@ class DivergencesUnitTests(unittest.TestCase):
         self.assertEqual(res["row_count"], 8)
         self.assertEqual(res["ids"], list(EXPECTED_IDS))
         self.assertEqual(check_fos_reference_independence(REF_CRATE), [])
+        # Also verify split-stream RCH stdout-then-stderr ordinal pairing.
+        split_log = "\n".join(
+            [
+                "running 1 test",
+                "test tests::unit_one ... ok",
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+                f"running {len(self.div_tests)} tests",
+                *(f"test {name} ... ok" for name in sorted(self.div_tests)),
+                f"test result: ok. {len(self.div_tests)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+                "     Running unittests src/lib.rs (target/debug/deps/fos_reference-11111111)",
+                "     Running tests/divergences.rs (target/debug/deps/divergences-22222222)",
+            ]
+        )
+        split_res = validate_registry(
+            self.registry_toml,
+            {"divergences": self.div_tests},
+            cargo_test_log=split_log,
+        )
+        self.assertEqual(split_res["status"], "passed", split_res["errors"])
 
     def test_seeded_control_removed_test_fails(self) -> None:
         removed = "div_asy_01_forced_finalization_at_trap_boundaries"
