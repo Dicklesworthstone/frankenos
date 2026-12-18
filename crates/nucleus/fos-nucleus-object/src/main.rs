@@ -9,10 +9,11 @@ use std::thread;
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 use fos_nucleus_object::{
-    AtomicRevocationObject, ConsumerKind, ConsumerSpec, CreateOptions, DeriveOptions, EntryFlags,
-    HandleSlot, HandleTableSnapshot, HandleValue, LinearizationEvent, MAX_REVOCATION_CHAIN_DEPTH,
-    ObjectError, ObjectKind, ObjectManager, RegionId, RegionPhase, RevokeOutcome, Rights,
-    SimpleRegionLedger, SlotState, TableId, TransferSpec,
+    AtomicRevocationObject, ConsumerKind, ConsumerSpec, CreateOptions, DeriveOptions,
+    DescriptorAliasManager, DescriptorError, EntryFlags, Fd, HandleSlot, HandleTableSnapshot,
+    HandleValue, LinearizationEvent, MAX_REVOCATION_CHAIN_DEPTH, ObjectError, ObjectKind,
+    ObjectManager, RegionId, RegionPhase, RevokeOutcome, Rights, SimpleRegionLedger, SlotState,
+    TableId, TransferSpec,
 };
 
 struct SplitMix64(u64);
@@ -659,7 +660,7 @@ fn run_steps(check: &str, body: fn(&mut Steps) -> Result<(), String>) -> Result<
     Ok(())
 }
 
-fn fail(what: &str, err: ObjectError) -> String {
+fn fail(what: &str, err: impl std::fmt::Debug) -> String {
     format!("{what}: {err:?}")
 }
 
@@ -1686,6 +1687,1136 @@ fn grant_race(steps: &mut Steps) -> Result<(), String> {
     Ok(())
 }
 
+/// `fos-37ycc` (G2): intra-process `dup` / `dup2` / `FD_CLOEXEC` / slot-reuse / revocation
+/// lifecycle repeating `fos-vet`, `fos-s4e`, and `fos-07u` through Linux descriptor aliases.
+fn descriptor_dup_lifecycle(steps: &mut Steps) -> Result<(), String> {
+    let Fixture {
+        mut budget,
+        mut ledger,
+        home,
+        receiver,
+        mut mgr,
+    } = fixture()?;
+    let table_a = mgr
+        .create_table(1, 8, u64::MAX, &mut budget)
+        .map_err(|e| fail("table_a", e))?;
+    let mut dm = DescriptorAliasManager::new();
+    let proc_a = dm
+        .create_process(&mgr, 1, table_a, home, 8, &mut budget)
+        .map_err(|e| fail("proc_a", e))?;
+
+    let h0 = mgr
+        .create_object(
+            &mut ledger,
+            table_a,
+            home,
+            CreateOptions::memory_object(42, 1),
+            None,
+            &mut budget,
+        )
+        .map_err(|e| fail("create", e))?;
+    let fd0 = dm
+        .install_handle(&mgr, proc_a, h0, false, &mut budget)
+        .map_err(|e| fail("install", e))?;
+    let ofd0 = dm.ofd_id(proc_a, fd0).map_err(|e| fail("ofd", e))?;
+
+    let fd1 = dm
+        .dup(&mgr, &ledger, proc_a, fd0, false, &mut budget)
+        .map_err(|e| fail("dup", e))?;
+    steps.text(
+        "dup_alias",
+        format!(
+            "fd={fd1} same_raw={} refcount={:?} charges={:?}",
+            dm.raw_handle(proc_a, fd1) == Ok(h0),
+            dm.ofd_refcount(ofd0),
+            charges(&ledger, [home, receiver])
+        ),
+    );
+
+    let fd2 = dm
+        .dup2(&mut mgr, &mut ledger, proc_a, fd0, 2, true, &mut budget)
+        .map_err(|e| fail("dup2", e))?;
+    let noop_fd0 = dm
+        .dup2(&mut mgr, &mut ledger, proc_a, fd0, fd0, true, &mut budget)
+        .map_err(|e| fail("dup2_noop", e))?;
+    steps.text(
+        "dup2_and_noop",
+        format!(
+            "fd2={fd2} cloexec2={:?} noop={noop_fd0} cloexec0={:?} refcount={:?}",
+            dm.get_cloexec(proc_a, fd2),
+            dm.get_cloexec(proc_a, fd0),
+            dm.ofd_refcount(ofd0)
+        ),
+    );
+
+    dm.close_fd(&mut mgr, &mut ledger, proc_a, fd0, &mut budget)
+        .map_err(|e| fail("close fd0", e))?;
+    steps.text(
+        "close_fd0_siblings_live",
+        format!(
+            "fd0={:?} fd1={:?} fd2={:?} refcount={:?} charges={:?}",
+            dm.read_fd(&mgr, &ledger, proc_a, fd0),
+            dm.read_fd(&mgr, &ledger, proc_a, fd1),
+            dm.read_fd(&mgr, &ledger, proc_a, fd2),
+            dm.ofd_refcount(ofd0),
+            charges(&ledger, [home, receiver])
+        ),
+    );
+
+    let fd0_reused = dm
+        .dup(&mgr, &ledger, proc_a, fd1, false, &mut budget)
+        .map_err(|e| fail("dup reuse", e))?;
+    steps.text(
+        "fd0_reused",
+        format!(
+            "fd={fd0_reused} gen={:?} refcount={:?}",
+            dm.fd_generation(proc_a, fd0_reused),
+            dm.ofd_refcount(ofd0)
+        ),
+    );
+
+    // Overwrite an occupied fd via dup2 -> releases displaced target handle (StaleHandle).
+    let h_victim = mgr
+        .create_object(
+            &mut ledger,
+            table_a,
+            home,
+            CreateOptions::value_cell(99),
+            None,
+            &mut budget,
+        )
+        .map_err(|e| fail("create victim", e))?;
+    let fd3 = dm
+        .install_handle(&mgr, proc_a, h_victim, false, &mut budget)
+        .map_err(|e| fail("install victim", e))?;
+    let _ = dm
+        .dup2(&mut mgr, &mut ledger, proc_a, fd1, fd3, false, &mut budget)
+        .map_err(|e| fail("dup2 overwrite", e))?;
+    steps.text(
+        "dup2_overwrites_target",
+        format!(
+            "fd3={:?} displaced_raw={:?} refcount={:?}",
+            dm.read_fd(&mgr, &ledger, proc_a, fd3),
+            mgr.read_value(&ledger, table_a, h_victim),
+            dm.ofd_refcount(ofd0)
+        ),
+    );
+
+    // exec_cloexec closes only fd2 (cloexec=true).
+    let closed_exec = dm
+        .exec_cloexec(&mut mgr, &mut ledger, proc_a, &mut budget)
+        .map_err(|e| fail("exec_cloexec", e))?;
+    steps.text(
+        "exec_cloexec",
+        format!(
+            "closed={closed_exec} fd2={:?} fd0={:?} fd1={:?} fd3={:?}",
+            dm.read_fd(&mgr, &ledger, proc_a, fd2),
+            dm.read_fd(&mgr, &ledger, proc_a, fd0_reused),
+            dm.read_fd(&mgr, &ledger, proc_a, fd1),
+            dm.read_fd(&mgr, &ledger, proc_a, fd3),
+        ),
+    );
+
+    // Whole-object revoke through fd0 fences EVERY intra-process dup alias and blocks further dup.
+    let revoke_res = dm.revoke_whole_fd(&mut mgr, &mut ledger, proc_a, fd0_reused, 16, &mut budget);
+    steps.note("revoke_whole", revoke_res);
+    steps.text(
+        "revoked_aliases",
+        format!(
+            "fd0={:?} fd1={:?} fd3_write={:?} dup_revoked={:?}",
+            dm.read_fd(&mgr, &ledger, proc_a, fd0_reused),
+            dm.read_fd(&mgr, &ledger, proc_a, fd1),
+            dm.write_fd(&mut mgr, &ledger, proc_a, fd3, 77),
+            dm.dup(&mgr, &ledger, proc_a, fd1, false, &mut budget),
+        ),
+    );
+
+    for fd in [fd0_reused, fd1, fd3] {
+        dm.close_fd(&mut mgr, &mut ledger, proc_a, fd, &mut budget)
+            .map_err(|e| fail("close remaining", e))?;
+    }
+    steps.text(
+        "final_close_and_stale",
+        format!(
+            "raw_h0={:?} fd1={:?} refcount={:?} retired={} invariants={:?}",
+            mgr.read_value(&ledger, table_a, h0),
+            dm.read_fd(&mgr, &ledger, proc_a, fd1),
+            dm.ofd_refcount(ofd0),
+            mgr.objects()[0].retired,
+            dm.verify_invariants()
+        ),
+    );
+
+    // Bounded handle-slot generation exhaustion (max_gen=2) through descriptor open/close reuse.
+    let lim_table = mgr
+        .create_table(2, 2, 2, &mut budget)
+        .map_err(|e| fail("lim_table", e))?;
+    let proc_lim = dm
+        .create_process(&mgr, 2, lim_table, receiver, 4, &mut budget)
+        .map_err(|e| fail("proc_lim", e))?;
+    let g1 = mgr
+        .create_object(
+            &mut ledger,
+            lim_table,
+            receiver,
+            CreateOptions::value_cell(11),
+            None,
+            &mut budget,
+        )
+        .map_err(|e| fail("g1", e))?;
+    let lfd1 = dm
+        .install_handle(&mgr, proc_lim, g1, false, &mut budget)
+        .map_err(|e| fail("lfd1", e))?;
+    dm.close_fd(&mut mgr, &mut ledger, proc_lim, lfd1, &mut budget)
+        .map_err(|e| fail("close lfd1", e))?;
+    let g2 = mgr
+        .create_object(
+            &mut ledger,
+            lim_table,
+            receiver,
+            CreateOptions::value_cell(22),
+            None,
+            &mut budget,
+        )
+        .map_err(|e| fail("g2", e))?;
+    let lfd2 = dm
+        .install_handle(&mgr, proc_lim, g2, false, &mut budget)
+        .map_err(|e| fail("lfd2", e))?;
+    dm.close_fd(&mut mgr, &mut ledger, proc_lim, lfd2, &mut budget)
+        .map_err(|e| fail("close lfd2", e))?;
+    let g3 = mgr
+        .create_object(
+            &mut ledger,
+            lim_table,
+            receiver,
+            CreateOptions::value_cell(33),
+            None,
+            &mut budget,
+        )
+        .map_err(|e| fail("g3", e))?;
+    steps.text(
+        "slot_exhaustion_via_fd",
+        format!(
+            "g1={g1:?} g2={g2:?} g3={g3:?} old_reads=[{:?}, {:?}]",
+            mgr.read_value(&ledger, lim_table, g1),
+            mgr.read_value(&ledger, lim_table, g2),
+        ),
+    );
+    Ok(())
+}
+
+/// `fos-37ycc` (G2): `fork` inheritance + `exec` `FD_CLOEXEC` + atomic rollback + selective
+/// revocation + home-region close across parent and child descriptor tables.
+fn descriptor_fork_inheritance(steps: &mut Steps) -> Result<(), String> {
+    let Fixture {
+        mut budget,
+        mut ledger,
+        home,
+        receiver,
+        mut mgr,
+    } = fixture()?;
+    let poor = ledger
+        .open_child(0, 3, 1, 0, 16, &mut budget)
+        .map_err(|e| fail("poor", e))?;
+    let table_parent = mgr
+        .create_table(1, 16, u64::MAX, &mut budget)
+        .map_err(|e| fail("table_parent", e))?;
+    let table_child = mgr
+        .create_table(2, 16, u64::MAX, &mut budget)
+        .map_err(|e| fail("table_child", e))?;
+    let table_poor = mgr
+        .create_table(3, 16, u64::MAX, &mut budget)
+        .map_err(|e| fail("table_poor", e))?;
+
+    let mut dm = DescriptorAliasManager::new();
+    let parent = dm
+        .create_process(&mgr, 1, table_parent, home, 16, &mut budget)
+        .map_err(|e| fail("parent", e))?;
+
+    let h_root = mgr
+        .create_object(
+            &mut ledger,
+            table_parent,
+            home,
+            CreateOptions::memory_object(77, 1),
+            None,
+            &mut budget,
+        )
+        .map_err(|e| fail("create", e))?;
+    let p_fd0 = dm
+        .install_handle(&mgr, parent, h_root, false, &mut budget)
+        .map_err(|e| fail("p_fd0", e))?;
+    let p_fd1 = dm
+        .dup(&mgr, &ledger, parent, p_fd0, true, &mut budget)
+        .map_err(|e| fail("p_fd1", e))?;
+    let (p_fd2_der, revoker) = dm
+        .derive_revocable_fd(
+            &mut mgr,
+            &mut ledger,
+            parent,
+            p_fd0,
+            Rights::READ
+                .union(Rights::DUPLICATE)
+                .union(Rights::TRANSFER)
+                .union(Rights::MAP_READ),
+            DeriveOptions { unmaps: true },
+            false,
+            &mut budget,
+        )
+        .map_err(|e| fail("derive_fd", e))?;
+    let h_sib = mgr
+        .duplicate(
+            &mut ledger,
+            table_parent,
+            h_root,
+            Rights::READ
+                .union(Rights::DUPLICATE)
+                .union(Rights::TRANSFER),
+            &mut budget,
+        )
+        .map_err(|e| fail("dup sib", e))?;
+    let p_fd3_sib = dm
+        .install_handle(&mgr, parent, h_sib, false, &mut budget)
+        .map_err(|e| fail("p_fd3", e))?;
+
+    // Negative control: fork into unfunded poor region rolls back atomically with zero leakage.
+    let poor_fork = dm.fork_process(
+        &mut mgr,
+        &mut ledger,
+        parent,
+        3,
+        table_poor,
+        poor,
+        &mut budget,
+    );
+    steps.text(
+        "unfunded_fork_rollback",
+        format!(
+            "res={poor_fork:?} poor_mem={} table_poor_occupied={}",
+            ledger.region(poor).unwrap().memory_local,
+            mgr.table(table_poor).unwrap().occupied_count()
+        ),
+    );
+
+    // Fork into funded child process.
+    let child = dm
+        .fork_process(
+            &mut mgr,
+            &mut ledger,
+            parent,
+            2,
+            table_child,
+            receiver,
+            &mut budget,
+        )
+        .map_err(|e| fail("fork child", e))?;
+    let child_ofd0 = dm.ofd_id(child, p_fd0).map_err(|e| fail("c_ofd0", e))?;
+    let child_ofd1 = dm.ofd_id(child, p_fd1).map_err(|e| fail("c_ofd1", e))?;
+    let child_raw0 = dm.raw_handle(child, p_fd0).map_err(|e| fail("c_raw0", e))?;
+    let child_raw2 = dm
+        .raw_handle(child, p_fd2_der)
+        .map_err(|e| fail("c_raw2", e))?;
+    let child_raw3 = dm
+        .raw_handle(child, p_fd3_sib)
+        .map_err(|e| fail("c_raw3", e))?;
+    steps.text(
+        "child_inherited",
+        format!(
+            "shared_ofd={} rc={:?} cloexec1={:?} der_depth={:?} der_write={:?} child_mem={}",
+            child_ofd0 == child_ofd1,
+            dm.ofd_refcount(child_ofd0),
+            dm.get_cloexec(child, p_fd1),
+            dm.revocation_depth_fd(&mgr, &ledger, child, p_fd2_der),
+            dm.write_fd(&mut mgr, &ledger, child, p_fd2_der, 999),
+            ledger.region(receiver).unwrap().memory_local
+        ),
+    );
+
+    // Child registers a persistent Mapping consumer through inherited derived fd2.
+    let _child_map = dm
+        .register_consumer_fd(
+            &mut mgr,
+            &mut ledger,
+            child,
+            p_fd2_der,
+            ConsumerKind::Mapping,
+            false,
+            &mut budget,
+        )
+        .map_err(|e| fail("child map", e))?;
+
+    // Parent closes p_fd0 & p_fd1 -> parent raw handle stale, child fd0/fd1 still live.
+    dm.close_fd(&mut mgr, &mut ledger, parent, p_fd0, &mut budget)
+        .map_err(|e| fail("close p_fd0", e))?;
+    dm.close_fd(&mut mgr, &mut ledger, parent, p_fd1, &mut budget)
+        .map_err(|e| fail("close p_fd1", e))?;
+    steps.text(
+        "parent_closed_child_live",
+        format!(
+            "parent_fd0={:?} parent_raw={:?} child_fd0={:?} child_fd1={:?}",
+            dm.read_fd(&mgr, &ledger, parent, p_fd0),
+            mgr.read_value(&ledger, table_parent, h_root),
+            dm.read_fd(&mgr, &ledger, child, p_fd0),
+            dm.read_fd(&mgr, &ledger, child, p_fd1),
+        ),
+    );
+
+    // Child exec closes cloexec fd1 while keeping fd0, fd2, fd3.
+    let child_exec_closed = dm
+        .exec_cloexec(&mut mgr, &mut ledger, child, &mut budget)
+        .map_err(|e| fail("child exec", e))?;
+    steps.text(
+        "child_exec_cloexec",
+        format!(
+            "closed={child_exec_closed} fd1={:?} fd0={:?}",
+            dm.read_fd(&mgr, &ledger, child, p_fd1),
+            dm.read_fd(&mgr, &ledger, child, p_fd0)
+        ),
+    );
+
+    // Pause child, selectively revoke cell via parent's revoker, resume child.
+    ledger
+        .set_member_away(receiver, true)
+        .map_err(|e| fail("pause child", e))?;
+    let sel_outcome = mgr
+        .revoke_cell(&mut ledger, table_parent, revoker, 16, &mut budget)
+        .map_err(|e| fail("revoke_cell", e))?;
+    ledger
+        .set_member_away(receiver, false)
+        .map_err(|e| fail("resume child", e))?;
+    steps.text(
+        "selective_revoke_child",
+        format!(
+            "outcome={sel_outcome:?} fd2_read={:?} fd2_dup={:?} sib_fd0={:?} sib_fd3={:?} cell_active={}",
+            dm.read_fd(&mgr, &ledger, child, p_fd2_der),
+            dm.dup(&mgr, &ledger, child, p_fd2_der, false, &mut budget),
+            dm.read_fd(&mgr, &ledger, child, p_fd0),
+            dm.read_fd(&mgr, &ledger, child, p_fd3_sib),
+            mgr.census().active_consumers_on_revoked_cells
+        ),
+    );
+
+    // Home region close invalidates child's remaining inherited aliases (fd0, fd3).
+    ledger
+        .set_phase(home, RegionPhase::Finalizing)
+        .map_err(|e| fail("home finalizing", e))?;
+    let home_retire = mgr
+        .retire_region_objects(&mut ledger, home, 16, &mut budget)
+        .map_err(|e| fail("home retire", e))?;
+    ledger
+        .set_phase(home, RegionPhase::Closed)
+        .map_err(|e| fail("home closed", e))?;
+    steps.text(
+        "home_close_fences_child",
+        format!(
+            "retire={home_retire:?} fd0={:?} fd3={:?}",
+            dm.read_fd(&mgr, &ledger, child, p_fd0),
+            dm.read_fd(&mgr, &ledger, child, p_fd3_sib),
+        ),
+    );
+
+    // Child closes all three inert fds -> refunds all child charges and retires every raw handle.
+    for fd in [p_fd0, p_fd2_der, p_fd3_sib] {
+        dm.close_fd(&mut mgr, &mut ledger, child, fd, &mut budget)
+            .map_err(|e| fail("child close", e))?;
+    }
+    steps.text(
+        "child_cleanup_stale",
+        format!(
+            "child_mem={} raw=[{:?}, {:?}, {:?}] invariants={:?}",
+            ledger.region(receiver).unwrap().memory_local,
+            mgr.read_value(&ledger, table_child, child_raw0),
+            mgr.read_value(&ledger, table_child, child_raw2),
+            mgr.read_value(&ledger, table_child, child_raw3),
+            dm.verify_invariants()
+        ),
+    );
+    Ok(())
+}
+
+/// `fos-37ycc` (G2): `AF_UNIX` `SCM_RIGHTS` cross-process descriptor passing, `TRANSFER`
+/// enforcement, send-then-close in-flight survival, in-flight revocation, full-table rollback,
+/// unread channel-close cleanup, and home-close revocation across delivered aliases.
+fn descriptor_scm_rights(steps: &mut Steps) -> Result<(), String> {
+    let Fixture {
+        mut budget,
+        mut ledger,
+        home,
+        receiver,
+        mut mgr,
+    } = fixture()?;
+    let stranger_reg = ledger
+        .open_child(0, 3, 16, 0, 16, &mut budget)
+        .map_err(|e| fail("stranger_reg", e))?;
+    let flight_reg = ledger
+        .open_child(0, 4, 16, 0, 16, &mut budget)
+        .map_err(|e| fail("flight_reg", e))?;
+    let table_a = mgr
+        .create_table(1, 16, u64::MAX, &mut budget)
+        .map_err(|e| fail("table_a", e))?;
+    let table_b = mgr
+        .create_table(2, 16, u64::MAX, &mut budget)
+        .map_err(|e| fail("table_b", e))?;
+    let table_c = mgr
+        .create_table(3, 16, u64::MAX, &mut budget)
+        .map_err(|e| fail("table_c", e))?;
+    let flight_table = mgr
+        .create_table(4, 16, u64::MAX, &mut budget)
+        .map_err(|e| fail("flight_table", e))?;
+
+    let mut dm = DescriptorAliasManager::new();
+    let proc_a = dm
+        .create_process(&mgr, 1, table_a, home, 16, &mut budget)
+        .map_err(|e| fail("proc_a", e))?;
+    let proc_b = dm
+        .create_process(&mgr, 2, table_b, receiver, 16, &mut budget)
+        .map_err(|e| fail("proc_b", e))?;
+    let proc_full = dm
+        .create_process(&mgr, 3, table_c, stranger_reg, 0, &mut budget)
+        .map_err(|e| fail("proc_full", e))?;
+    let chan = dm
+        .create_scm_channel(&mgr, flight_table, flight_reg, 2, &mut budget)
+        .map_err(|e| fail("chan", e))?;
+
+    let h0 = mgr
+        .create_object(
+            &mut ledger,
+            table_a,
+            home,
+            CreateOptions::memory_object(55, 1),
+            None,
+            &mut budget,
+        )
+        .map_err(|e| fail("create h0", e))?;
+    let fd0 = dm
+        .install_handle(&mgr, proc_a, h0, false, &mut budget)
+        .map_err(|e| fail("fd0", e))?;
+
+    // C12 negative control: descriptor lacking TRANSFER cannot be sent via SCM_RIGHTS.
+    let h_notx = mgr
+        .duplicate(
+            &mut ledger,
+            table_a,
+            h0,
+            Rights::READ.union(Rights::DUPLICATE),
+            &mut budget,
+        )
+        .map_err(|e| fail("dup notx", e))?;
+    let fd_notx = dm
+        .install_handle(&mgr, proc_a, h_notx, false, &mut budget)
+        .map_err(|e| fail("fd_notx", e))?;
+    let refused_send = dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan,
+        proc_a,
+        fd_notx,
+        None,
+        &mut budget,
+    );
+    steps.text(
+        "send_without_transfer",
+        format!(
+            "res={refused_send:?} in_flight={:?}",
+            dm.scm_in_flight(chan)
+        ),
+    );
+    dm.close_fd(&mut mgr, &mut ledger, proc_a, fd_notx, &mut budget)
+        .map_err(|e| fail("close fd_notx", e))?;
+
+    // Send with attenuation, then sender closes its own fd while descriptor is in flight.
+    dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan,
+        proc_a,
+        fd0,
+        Some(
+            Rights::READ
+                .union(Rights::DUPLICATE)
+                .union(Rights::TRANSFER)
+                .union(Rights::MAP_READ),
+        ),
+        &mut budget,
+    )
+    .map_err(|e| fail("scm_send", e))?;
+    dm.close_fd(&mut mgr, &mut ledger, proc_a, fd0, &mut budget)
+        .map_err(|e| fail("close sender fd0", e))?;
+    steps.text(
+        "sender_closed_in_flight",
+        format!(
+            "sender_fd0={:?} sender_raw={:?} in_flight={:?} flight_mem={}",
+            dm.read_fd(&mgr, &ledger, proc_a, fd0),
+            mgr.read_value(&ledger, table_a, h0),
+            dm.scm_in_flight(chan),
+            ledger.region(flight_reg).unwrap().memory_local
+        ),
+    );
+
+    // Negative control: full receiver fd table leaves in-flight descriptor intact.
+    let full_recv = dm.scm_recv_fd(&mut mgr, &mut ledger, chan, proc_full, false, &mut budget);
+    steps.text(
+        "full_receiver_preserves_flight",
+        format!("res={full_recv:?} in_flight={:?}", dm.scm_in_flight(chan)),
+    );
+
+    // Receiver B receives attenuated fd with MSG_CMSG_CLOEXEC, dup's it, and maps it.
+    let fd_b = dm
+        .scm_recv_fd(&mut mgr, &mut ledger, chan, proc_b, true, &mut budget)
+        .map_err(|e| fail("scm_recv", e))?;
+    let raw_b = dm.raw_handle(proc_b, fd_b).map_err(|e| fail("raw_b", e))?;
+    let fd_b2 = dm
+        .dup(&mgr, &ledger, proc_b, fd_b, false, &mut budget)
+        .map_err(|e| fail("dup b", e))?;
+    let _map_b = dm
+        .register_consumer_fd(
+            &mut mgr,
+            &mut ledger,
+            proc_b,
+            fd_b2,
+            ConsumerKind::Mapping,
+            false,
+            &mut budget,
+        )
+        .map_err(|e| fail("map_b", e))?;
+    steps.text(
+        "delivered_attenuated",
+        format!(
+            "fd_b={fd_b} cloexec={:?} read={:?} write={:?} flight_mem={} recv_mem={} obj_home={}",
+            dm.get_cloexec(proc_b, fd_b),
+            dm.read_fd(&mgr, &ledger, proc_b, fd_b),
+            dm.write_fd(&mut mgr, &ledger, proc_b, fd_b, 99),
+            ledger.region(flight_reg).unwrap().memory_local,
+            ledger.region(receiver).unwrap().memory_local,
+            mgr.objects()[0].home
+        ),
+    );
+
+    // In-flight selective revocation: revoke cell while fd sits queued in AF_UNIX channel.
+    let h1 = mgr
+        .create_object(
+            &mut ledger,
+            table_a,
+            home,
+            CreateOptions::memory_object(88, 1),
+            None,
+            &mut budget,
+        )
+        .map_err(|e| fail("create h1", e))?;
+    let fd_h1 = dm
+        .install_handle(&mgr, proc_a, h1, false, &mut budget)
+        .map_err(|e| fail("fd_h1", e))?;
+    let (fd_h1_der, revoker1) = dm
+        .derive_revocable_fd(
+            &mut mgr,
+            &mut ledger,
+            proc_a,
+            fd_h1,
+            Rights::READ
+                .union(Rights::DUPLICATE)
+                .union(Rights::TRANSFER),
+            DeriveOptions { unmaps: true },
+            false,
+            &mut budget,
+        )
+        .map_err(|e| fail("derive h1", e))?;
+    dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan,
+        proc_a,
+        fd_h1_der,
+        None,
+        &mut budget,
+    )
+    .map_err(|e| fail("send h1_der", e))?;
+    let _ = mgr
+        .revoke_cell(&mut ledger, table_a, revoker1, 16, &mut budget)
+        .map_err(|e| fail("revoke in-flight", e))?;
+    let recv_revoked = dm.scm_recv_fd(&mut mgr, &mut ledger, chan, proc_b, false, &mut budget);
+    steps.text(
+        "in_flight_revocation_rejected",
+        format!(
+            "res={recv_revoked:?} in_flight={:?} flight_mem={}",
+            dm.scm_in_flight(chan),
+            ledger.region(flight_reg).unwrap().memory_local
+        ),
+    );
+
+    // Unread in-flight descriptor is cleanly released when AF_UNIX channel closes.
+    dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan,
+        proc_a,
+        fd_h1,
+        None,
+        &mut budget,
+    )
+    .map_err(|e| fail("send h1", e))?;
+    let released_on_close = dm
+        .scm_close_channel(&mut mgr, &mut ledger, chan, &mut budget)
+        .map_err(|e| fail("close chan", e))?;
+    let send_closed = dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan,
+        proc_a,
+        fd_h1,
+        None,
+        &mut budget,
+    );
+    steps.text(
+        "channel_close_drains_flight",
+        format!(
+            "released={released_on_close} flight_mem={} send_after_close={send_closed:?}",
+            ledger.region(flight_reg).unwrap().memory_local
+        ),
+    );
+
+    // Home close fences proc B's delivered SCM_RIGHTS aliases and tears down B's mapping.
+    ledger
+        .set_phase(home, RegionPhase::Finalizing)
+        .map_err(|e| fail("home fin", e))?;
+    let retire_res = mgr
+        .retire_region_objects(&mut ledger, home, 16, &mut budget)
+        .map_err(|e| fail("home retire", e))?;
+    ledger
+        .set_phase(home, RegionPhase::Closed)
+        .map_err(|e| fail("home closed", e))?;
+    steps.text(
+        "home_close_fences_scm_aliases",
+        format!(
+            "retire={retire_res:?} fd_b={:?} fd_b2={:?} active_revoked_maps={}",
+            dm.read_fd(&mgr, &ledger, proc_b, fd_b),
+            dm.read_fd(&mgr, &ledger, proc_b, fd_b2),
+            mgr.census().active_consumers_on_revoked_objects
+        ),
+    );
+
+    dm.close_fd(&mut mgr, &mut ledger, proc_b, fd_b, &mut budget)
+        .map_err(|e| fail("close fd_b", e))?;
+    dm.close_fd(&mut mgr, &mut ledger, proc_b, fd_b2, &mut budget)
+        .map_err(|e| fail("close fd_b2", e))?;
+    steps.text(
+        "receiver_cleanup_stale",
+        format!(
+            "recv_mem={} raw_b={:?} fd_b={:?} invariants={:?}",
+            ledger.region(receiver).unwrap().memory_local,
+            mgr.read_value(&ledger, table_b, raw_b),
+            dm.read_fd(&mgr, &ledger, proc_b, fd_b),
+            dm.verify_invariants()
+        ),
+    );
+    Ok(())
+}
+
+/// `fos-37ycc` (G2): deterministic randomized multi-process alias campaign across `dup`, `dup2`,
+/// `exec_cloexec`, `fork_process`, `SCM_RIGHTS`, selective & whole-object revocation, verifying
+/// zero rights gains, zero active mappings on revoked objects, and strict stale-handle refusal.
+fn cmd_descriptor_alias_fuzz(steps: usize, seed: u64) -> Result<(), String> {
+    let mut rng = SplitMix64(seed);
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(1024, 1024, 1024, true, &mut budget)
+        .map_err(|e| fail("root", e))?;
+    let r_a = ledger
+        .open_child(0, 1, 256, 64, 256, &mut budget)
+        .map_err(|e| fail("r_a", e))?;
+    let r_b = ledger
+        .open_child(0, 2, 256, 64, 256, &mut budget)
+        .map_err(|e| fail("r_b", e))?;
+    let r_flight = ledger
+        .open_child(0, 3, 256, 64, 256, &mut budget)
+        .map_err(|e| fail("r_flight", e))?;
+
+    let mut mgr = ObjectManager::new(false);
+    let t_a = mgr
+        .create_table(1, 64, u64::MAX, &mut budget)
+        .map_err(|e| fail("t_a", e))?;
+    let t_b = mgr
+        .create_table(2, 64, u64::MAX, &mut budget)
+        .map_err(|e| fail("t_b", e))?;
+    let t_flight = mgr
+        .create_table(3, 64, u64::MAX, &mut budget)
+        .map_err(|e| fail("t_flight", e))?;
+
+    let mut dm = DescriptorAliasManager::new();
+    let p_a = dm
+        .create_process(&mgr, 1, t_a, r_a, 16, &mut budget)
+        .map_err(|e| fail("p_a", e))?;
+    let p_b = dm
+        .create_process(&mgr, 2, t_b, r_b, 16, &mut budget)
+        .map_err(|e| fail("p_b", e))?;
+    let chan = dm
+        .create_scm_channel(&mgr, t_flight, r_flight, 8, &mut budget)
+        .map_err(|e| fail("chan", e))?;
+
+    let mut procs = vec![(p_a, t_a, r_a), (p_b, t_b, r_b)];
+    let mut revokers: Vec<(TableId, HandleValue)> = Vec::new();
+    let mut closed_raws: Vec<(TableId, HandleValue)> = Vec::new();
+    let mut accepted = 0usize;
+    let mut refused = 0usize;
+    let mut stale_refusals = 0usize;
+    let mut revoked_refusals = 0usize;
+    let mut rights_gains = 0usize;
+    let mut forks = 0usize;
+    let mut scm_transfers = 0usize;
+    let mut next_pid = 10u64;
+
+    let base_rights = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::DUPLICATE)
+        .union(Rights::TRANSFER)
+        .union(Rights::REVOKE)
+        .union(Rights::DERIVE_REVOCABLE)
+        .union(Rights::MAP_READ);
+
+    for step in 0..steps {
+        let p_idx = (rng.next_u64() as usize) % procs.len();
+        let (proc_id, table_id, reg_id) = procs[p_idx];
+        let fd = (rng.next_u64() % 16) as Fd;
+        let op = rng.next_u64() % 12;
+
+        match op {
+            0 => {
+                // Create object + install as fd.
+                let mut opts = CreateOptions::memory_object(step as u64, 0);
+                opts.initial_rights = base_rights;
+                match mgr.create_object(&mut ledger, table_id, reg_id, opts, None, &mut budget) {
+                    Ok(hv) => {
+                        match dm.install_handle(
+                            &mgr,
+                            proc_id,
+                            hv,
+                            (rng.next_u64() & 1) == 1,
+                            &mut budget,
+                        ) {
+                            Ok(_) => accepted += 1,
+                            Err(_) => {
+                                let _ = mgr.release(&mut ledger, table_id, hv, &mut budget);
+                                refused += 1;
+                            }
+                        }
+                    }
+                    Err(_) => refused += 1,
+                }
+            }
+            1 => {
+                // dup
+                let before_rights = dm.rights_fd(&mgr, &ledger, proc_id, fd).ok();
+                match dm.dup(
+                    &mgr,
+                    &ledger,
+                    proc_id,
+                    fd,
+                    (rng.next_u64() & 1) == 1,
+                    &mut budget,
+                ) {
+                    Ok(new_fd) => {
+                        accepted += 1;
+                        if let (Some(br), Ok(ar)) =
+                            (before_rights, dm.rights_fd(&mgr, &ledger, proc_id, new_fd))
+                            && !ar.is_subset_of(br)
+                        {
+                            rights_gains += 1;
+                        }
+                    }
+                    Err(DescriptorError::Object(ObjectError::Revoked)) => {
+                        refused += 1;
+                        revoked_refusals += 1;
+                    }
+                    Err(DescriptorError::BadFd) => {
+                        refused += 1;
+                        stale_refusals += 1;
+                    }
+                    Err(_) => refused += 1,
+                }
+            }
+            2 => {
+                // dup2
+                let target_fd = (rng.next_u64() % 16) as Fd;
+                let displaced_raw = dm.raw_handle(proc_id, target_fd).ok();
+                let displaced_ofd = dm.ofd_id(proc_id, target_fd).ok();
+                let displaced_rc = displaced_ofd.and_then(|o| dm.ofd_refcount(o)).unwrap_or(0);
+                match dm.dup2(
+                    &mut mgr,
+                    &mut ledger,
+                    proc_id,
+                    fd,
+                    target_fd,
+                    (rng.next_u64() & 1) == 1,
+                    &mut budget,
+                ) {
+                    Ok(_) => {
+                        accepted += 1;
+                        if fd != target_fd
+                            && displaced_rc == 1
+                            && let Some(hv) = displaced_raw
+                            && dm.ofd_id(proc_id, target_fd).ok() != displaced_ofd
+                        {
+                            closed_raws.push((table_id, hv));
+                        }
+                    }
+                    Err(DescriptorError::Object(ObjectError::Revoked)) => {
+                        refused += 1;
+                        revoked_refusals += 1;
+                    }
+                    Err(DescriptorError::BadFd) => {
+                        refused += 1;
+                        stale_refusals += 1;
+                    }
+                    Err(_) => refused += 1,
+                }
+            }
+            3 => {
+                // close_fd and record retired raw handle for stale-slot probe.
+                let raw = dm.raw_handle(proc_id, fd).ok();
+                let rc = dm
+                    .ofd_id(proc_id, fd)
+                    .ok()
+                    .and_then(|o| dm.ofd_refcount(o))
+                    .unwrap_or(0);
+                match dm.close_fd(&mut mgr, &mut ledger, proc_id, fd, &mut budget) {
+                    Ok(()) => {
+                        accepted += 1;
+                        if rc == 1
+                            && let Some(hv) = raw
+                        {
+                            closed_raws.push((table_id, hv));
+                        }
+                    }
+                    Err(DescriptorError::BadFd) => {
+                        refused += 1;
+                        stale_refusals += 1;
+                    }
+                    Err(_) => refused += 1,
+                }
+            }
+            4 => {
+                // exec_cloexec
+                match dm.exec_cloexec(&mut mgr, &mut ledger, proc_id, &mut budget) {
+                    Ok(n) if n > 0 => accepted += 1,
+                    Ok(_) => {}
+                    Err(_) => refused += 1,
+                }
+            }
+            5 => {
+                // fork_process (bounded to keep total processes small)
+                if procs.len() < 8 {
+                    let pid = next_pid;
+                    next_pid += 1;
+                    if let Ok(ct) = mgr.create_table(pid, 64, u64::MAX, &mut budget) {
+                        match dm.fork_process(
+                            &mut mgr,
+                            &mut ledger,
+                            proc_id,
+                            pid,
+                            ct,
+                            r_b,
+                            &mut budget,
+                        ) {
+                            Ok(cp) => {
+                                procs.push((cp, ct, r_b));
+                                forks += 1;
+                                accepted += 1;
+                            }
+                            Err(DescriptorError::Object(ObjectError::Revoked)) => {
+                                refused += 1;
+                                revoked_refusals += 1;
+                            }
+                            Err(_) => refused += 1,
+                        }
+                    }
+                }
+            }
+            6 => {
+                // scm_send_fd with attenuated mask
+                let mask = Rights::from_bits(rng.next_u64() & base_rights.bits());
+                match dm.scm_send_fd(
+                    &mut mgr,
+                    &mut ledger,
+                    chan,
+                    proc_id,
+                    fd,
+                    Some(mask),
+                    &mut budget,
+                ) {
+                    Ok(()) => accepted += 1,
+                    Err(DescriptorError::Object(ObjectError::Revoked)) => {
+                        refused += 1;
+                        revoked_refusals += 1;
+                    }
+                    Err(DescriptorError::BadFd) => {
+                        refused += 1;
+                        stale_refusals += 1;
+                    }
+                    Err(_) => refused += 1,
+                }
+            }
+            7 => {
+                // scm_recv_fd
+                match dm.scm_recv_fd(
+                    &mut mgr,
+                    &mut ledger,
+                    chan,
+                    proc_id,
+                    (rng.next_u64() & 1) == 1,
+                    &mut budget,
+                ) {
+                    Ok(rec_fd) => {
+                        accepted += 1;
+                        scm_transfers += 1;
+                        if let Ok(r) = dm.rights_fd(&mgr, &ledger, proc_id, rec_fd)
+                            && !r.is_subset_of(base_rights)
+                        {
+                            rights_gains += 1;
+                        }
+                    }
+                    Err(DescriptorError::Object(ObjectError::Revoked)) => {
+                        refused += 1;
+                        revoked_refusals += 1;
+                    }
+                    Err(_) => refused += 1,
+                }
+            }
+            8 => {
+                // derive_revocable_fd
+                let before_rights = dm.rights_fd(&mgr, &ledger, proc_id, fd).ok();
+                let mask = Rights::from_bits(rng.next_u64() & base_rights.bits());
+                match dm.derive_revocable_fd(
+                    &mut mgr,
+                    &mut ledger,
+                    proc_id,
+                    fd,
+                    mask,
+                    DeriveOptions { unmaps: true },
+                    false,
+                    &mut budget,
+                ) {
+                    Ok((der_fd, rev_h)) => {
+                        accepted += 1;
+                        revokers.push((table_id, rev_h));
+                        if let (Some(br), Ok(ar)) =
+                            (before_rights, dm.rights_fd(&mgr, &ledger, proc_id, der_fd))
+                            && (!ar.is_subset_of(br) || ar.contains(Rights::REHOME))
+                        {
+                            rights_gains += 1;
+                        }
+                    }
+                    Err(DescriptorError::Object(ObjectError::Revoked)) => {
+                        refused += 1;
+                        revoked_refusals += 1;
+                    }
+                    Err(DescriptorError::BadFd) => {
+                        refused += 1;
+                        stale_refusals += 1;
+                    }
+                    Err(_) => refused += 1,
+                }
+            }
+            9 => {
+                // revoke (selective or whole-object)
+                if !revokers.is_empty() && (rng.next_u64() & 1) == 0 {
+                    let idx = (rng.next_u64() as usize) % revokers.len();
+                    let (rt, rh) = revokers[idx];
+                    match mgr.revoke_cell(&mut ledger, rt, rh, 16, &mut budget) {
+                        Ok(_) => accepted += 1,
+                        Err(_) => refused += 1,
+                    }
+                } else {
+                    match dm.revoke_whole_fd(&mut mgr, &mut ledger, proc_id, fd, 16, &mut budget) {
+                        Ok(_) => accepted += 1,
+                        Err(DescriptorError::Object(ObjectError::Revoked)) => {
+                            refused += 1;
+                            revoked_refusals += 1;
+                        }
+                        Err(DescriptorError::BadFd) => {
+                            refused += 1;
+                            stale_refusals += 1;
+                        }
+                        Err(_) => refused += 1,
+                    }
+                }
+            }
+            10 => {
+                // read_fd / register_consumer_fd
+                if (rng.next_u64() & 3) == 0 {
+                    match dm.register_consumer_fd(
+                        &mut mgr,
+                        &mut ledger,
+                        proc_id,
+                        fd,
+                        ConsumerKind::Mapping,
+                        false,
+                        &mut budget,
+                    ) {
+                        Ok(_) => accepted += 1,
+                        Err(DescriptorError::Object(ObjectError::Revoked)) => {
+                            refused += 1;
+                            revoked_refusals += 1;
+                        }
+                        Err(DescriptorError::BadFd) => {
+                            refused += 1;
+                            stale_refusals += 1;
+                        }
+                        Err(_) => refused += 1,
+                    }
+                } else {
+                    match dm.read_fd(&mgr, &ledger, proc_id, fd) {
+                        Ok(_) => accepted += 1,
+                        Err(DescriptorError::Object(ObjectError::Revoked)) => {
+                            refused += 1;
+                            revoked_refusals += 1;
+                        }
+                        Err(DescriptorError::BadFd) => {
+                            refused += 1;
+                            stale_refusals += 1;
+                        }
+                        Err(_) => refused += 1,
+                    }
+                }
+            }
+            _ => {
+                // Probe previously retired raw handle -> MUST fail with StaleHandle.
+                if let Some(&(ct, ch)) = closed_raws.last() {
+                    match mgr.read_value(&ledger, ct, ch) {
+                        Err(ObjectError::StaleHandle) => {
+                            refused += 1;
+                            stale_refusals += 1;
+                        }
+                        other => {
+                            return Err(format!(
+                                "closed raw handle {ch:?} unexpectedly returned {other:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        dm.verify_invariants()
+            .map_err(|e| format!("step {step}: descriptor invariant failed: {e:?}"))?;
+        let census = mgr.census();
+        if census.active_consumers_on_revoked_objects != 0
+            || census.active_consumers_on_revoked_cells != 0
+        {
+            return Err(format!(
+                "step {step}: active consumer survived revocation: {census:?}"
+            ));
+        }
+    }
+
+    let _ = dm.scm_close_channel(&mut mgr, &mut ledger, chan, &mut budget);
+    dm.verify_invariants()
+        .map_err(|e| format!("final descriptor invariant failed: {e:?}"))?;
+    let census = mgr.census();
+    println!(
+        "{{\"check\":\"descriptor-alias-fuzz\",\"status\":\"passed\",\"steps\":{steps},\"seed\":{seed},\"accepted\":{accepted},\"refused\":{refused},\"forks\":{forks},\"scm_transfers\":{scm_transfers},\"stale_refusals\":{stale_refusals},\"revoked_refusals\":{revoked_refusals},\"rights_gains\":{rights_gains},\"revoked_object_mappings\":{},\"revoked_cell_mappings\":{}}}",
+        census.active_consumers_on_revoked_objects, census.active_consumers_on_revoked_cells
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -1696,6 +2827,24 @@ fn main() -> ExitCode {
         Some("selective-drain") => run_steps("selective-drain", selective_drain),
         Some("rehome-moves") => run_steps("rehome-moves", rehome_moves),
         Some("grant-race") => run_steps("grant-race", grant_race),
+        Some("descriptor-dup-lifecycle") => {
+            run_steps("descriptor-dup-lifecycle", descriptor_dup_lifecycle)
+        }
+        Some("descriptor-fork-inheritance") => {
+            run_steps("descriptor-fork-inheritance", descriptor_fork_inheritance)
+        }
+        Some("descriptor-scm-rights") => run_steps("descriptor-scm-rights", descriptor_scm_rights),
+        Some("descriptor-alias-fuzz") => {
+            let steps = args
+                .get(2)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2_000);
+            let seed = args
+                .get(3)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0x37CC_2026);
+            cmd_descriptor_alias_fuzz(steps, seed)
+        }
         Some("scenario") => cmd_scenario(),
         Some("revocation-race") => {
             let n = args
@@ -1718,7 +2867,7 @@ fn main() -> ExitCode {
             cmd_fuzz_rights(steps, seed)
         }
         _ => Err(
-            "usage: fos-nucleus-object <lifetime-trace|slot-reuse|lookup-checks|attenuation|selective-drain|rehome-moves|grant-race|scenario|revocation-race [N]|rehome|gen-exhaust|fuzz-rights [steps] [seed]>"
+            "usage: fos-nucleus-object <lifetime-trace|slot-reuse|lookup-checks|attenuation|selective-drain|rehome-moves|grant-race|descriptor-dup-lifecycle|descriptor-fork-inheritance|descriptor-scm-rights|descriptor-alias-fuzz [steps] [seed]|scenario|revocation-race [N]|rehome|gen-exhaust|fuzz-rights [steps] [seed]>"
                 .into(),
         ),
     };

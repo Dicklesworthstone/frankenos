@@ -7,10 +7,10 @@ use std::thread;
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{
     AtomicRevocationObject, CellDrainState, ConsumerKind, ConsumerSpec, CreateOptions,
-    DeriveOptions, EntryFlags, HandleSlot, HandleTable, HandleTableSnapshot, HandleValue,
-    LinearizationEvent, MAX_REVOCATION_CHAIN_DEPTH, ObjectError, ObjectGeneration, ObjectKind,
-    ObjectManager, RegionPhase, RevokeOutcome, Rights, SimpleRegionLedger, SlotGeneration,
-    SlotState, TicketClaimant, TransferSpec,
+    DeriveOptions, DescriptorAliasManager, DescriptorError, EntryFlags, HandleSlot, HandleTable,
+    HandleTableSnapshot, HandleValue, LinearizationEvent, MAX_REVOCATION_CHAIN_DEPTH, ObjectError,
+    ObjectGeneration, ObjectKind, ObjectManager, RegionPhase, RevokeOutcome, Rights,
+    SimpleRegionLedger, SlotGeneration, SlotState, TicketClaimant, TransferSpec,
 };
 
 #[cfg(miri)]
@@ -1788,4 +1788,194 @@ fn fos_574_unfunded_entry_promotion_is_refused_without_state_change() {
     assert_eq!(reserve(&ledger, parent), (4, 0, 5));
     assert_eq!(reserve(&ledger, child), (1, 2, 2));
     assert_eq!(mgr.read_value(&ledger, table, entry), Ok(5));
+
+    // `fos-37ycc` (NUC.01 G2): Linux descriptor aliases (`dup`/`dup2`, `fork`/`exec`, `SCM_RIGHTS`)
+    // including OOM rollback sweep, revocation through every alias, and stale-slot refusal.
+    verify_fos_37ycc_descriptor_aliases_unit_suite();
+}
+
+fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
+    // 1. OOM rollback sweep on `fork_process`: failing at every allocation site leaves child
+    //    region memory_local == 0, child handle table empty, and parent untouched.
+    for fail_at in 1..=10 {
+        let mut init_budget = AllocBudget::unlimited();
+        let mut ledger =
+            SimpleRegionLedger::new_root(128, 128, 128, true, &mut init_budget).unwrap();
+        let r_parent = ledger
+            .open_child(0, 1, 32, 0, 32, &mut init_budget)
+            .unwrap();
+        let r_child = ledger
+            .open_child(0, 2, 32, 0, 32, &mut init_budget)
+            .unwrap();
+        let mut mgr = ObjectManager::new(false);
+        let t_parent = mgr.create_table(1, 16, u64::MAX, &mut init_budget).unwrap();
+        let t_child = mgr.create_table(2, 16, u64::MAX, &mut init_budget).unwrap();
+        let mut dm = DescriptorAliasManager::new();
+        let p_parent = dm
+            .create_process(&mgr, 1, t_parent, r_parent, 16, &mut init_budget)
+            .unwrap();
+        let h0 = mgr
+            .create_object(
+                &mut ledger,
+                t_parent,
+                r_parent,
+                CreateOptions::memory_object(10, 1),
+                None,
+                &mut init_budget,
+            )
+            .unwrap();
+        let h1 = mgr
+            .create_object(
+                &mut ledger,
+                t_parent,
+                r_parent,
+                CreateOptions::memory_object(20, 1),
+                None,
+                &mut init_budget,
+            )
+            .unwrap();
+        let fd0 = dm
+            .install_handle(&mgr, p_parent, h0, false, &mut init_budget)
+            .unwrap();
+        let _fd0_dup = dm
+            .dup(&mgr, &ledger, p_parent, fd0, true, &mut init_budget)
+            .unwrap();
+        let _fd1 = dm
+            .install_handle(&mgr, p_parent, h1, false, &mut init_budget)
+            .unwrap();
+
+        let mut oom_budget = AllocBudget::fail_on(fail_at);
+        let res = dm.fork_process(
+            &mut mgr,
+            &mut ledger,
+            p_parent,
+            2,
+            t_child,
+            r_child,
+            &mut oom_budget,
+        );
+        dm.verify_invariants().unwrap();
+        match res {
+            Ok(_) => {
+                assert_eq!(ledger.region(r_child).unwrap().memory_local, 2);
+                break;
+            }
+            Err(DescriptorError::Object(ObjectError::OutOfMemory)) => {
+                assert_eq!(ledger.region(r_child).unwrap().memory_local, 0);
+                assert_eq!(mgr.table(t_child).unwrap().occupied_count(), 0);
+                assert_eq!(dm.read_fd(&mgr, &ledger, p_parent, fd0), Ok(10));
+            }
+            other => panic!("unexpected fork OOM result at fail_at={fail_at}: {other:?}"),
+        }
+    }
+
+    // 2. Non-duplicable object kind (`Lease`) and non-transferable handle refuse `dup`/`SCM_RIGHTS`.
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(128, 128, 128, true, &mut budget).unwrap();
+    let r_a = ledger.open_child(0, 1, 32, 0, 32, &mut budget).unwrap();
+    let r_b = ledger.open_child(0, 2, 32, 0, 32, &mut budget).unwrap();
+    let r_fl = ledger.open_child(0, 3, 32, 0, 32, &mut budget).unwrap();
+    let mut mgr = ObjectManager::new(true);
+    let t_a = mgr.create_table(1, 16, u64::MAX, &mut budget).unwrap();
+    let t_b = mgr.create_table(2, 16, u64::MAX, &mut budget).unwrap();
+    let t_fl = mgr.create_table(3, 16, u64::MAX, &mut budget).unwrap();
+    let mut dm = DescriptorAliasManager::new();
+    let p_a = dm
+        .create_process(&mgr, 1, t_a, r_a, 8, &mut budget)
+        .unwrap();
+    let p_b = dm
+        .create_process(&mgr, 2, t_b, r_b, 8, &mut budget)
+        .unwrap();
+    let chan = dm
+        .create_scm_channel(&mgr, t_fl, r_fl, 2, &mut budget)
+        .unwrap();
+
+    let mut lease_opts = CreateOptions::value_cell(1);
+    lease_opts.kind = ObjectKind::Lease;
+    lease_opts.initial_rights = Rights::READ
+        .union(Rights::DUPLICATE)
+        .union(Rights::TRANSFER);
+    let h_lease = mgr
+        .create_object(&mut ledger, t_a, r_a, lease_opts, None, &mut budget)
+        .unwrap();
+    let fd_lease = dm
+        .install_handle(&mgr, p_a, h_lease, false, &mut budget)
+        .unwrap();
+    assert_eq!(
+        dm.dup(&mgr, &ledger, p_a, fd_lease, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::RightsDenied))
+    );
+    assert_eq!(
+        dm.scm_send_fd(
+            &mut mgr,
+            &mut ledger,
+            chan,
+            p_a,
+            fd_lease,
+            None,
+            &mut budget
+        ),
+        Err(DescriptorError::Object(ObjectError::RightsDenied))
+    );
+    dm.close_fd(&mut mgr, &mut ledger, p_a, fd_lease, &mut budget)
+        .unwrap();
+
+    // 3. Full `dup2` self-alias preserves `cloexec`, and `dup2` into another slot sharing the SAME
+    //    OFD keeps exact refcount while updating `cloexec` and bumping slot generation.
+    let h_mem = mgr
+        .create_object(
+            &mut ledger,
+            t_a,
+            r_a,
+            CreateOptions::memory_object(314, 1),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let f0 = dm
+        .install_handle(&mgr, p_a, h_mem, false, &mut budget)
+        .unwrap();
+    let f1 = dm.dup(&mgr, &ledger, p_a, f0, false, &mut budget).unwrap();
+    let ofd = dm.ofd_id(p_a, f0).unwrap();
+    assert_eq!(dm.ofd_refcount(ofd), Some(2));
+    assert_eq!(
+        dm.dup2(&mut mgr, &mut ledger, p_a, f0, f1, true, &mut budget),
+        Ok(f1)
+    );
+    assert_eq!(dm.ofd_refcount(ofd), Some(2));
+    assert_eq!(dm.get_cloexec(p_a, f1), Ok(true));
+    assert_eq!(dm.fd_generation(p_a, f1), Some(2));
+
+    // 4. `SCM_RIGHTS` send while live + whole-object revoke while in flight + stale-flight close.
+    dm.scm_send_fd(&mut mgr, &mut ledger, chan, p_a, f0, None, &mut budget)
+        .unwrap();
+    assert_eq!(dm.scm_in_flight(chan), Ok(1));
+    assert_eq!(
+        dm.revoke_whole_fd(&mut mgr, &mut ledger, p_a, f0, 8, &mut budget),
+        Ok(RevokeOutcome::Retired)
+    );
+    assert_eq!(
+        dm.scm_recv_fd(&mut mgr, &mut ledger, chan, p_b, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::Revoked))
+    );
+    assert_eq!(dm.scm_in_flight(chan), Ok(0));
+    assert_eq!(ledger.region(r_fl).unwrap().memory_local, 0);
+    // Closing inert revoked aliases succeeds and makes raw handle stale.
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f0, &mut budget)
+        .unwrap();
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f1, &mut budget)
+        .unwrap();
+    assert_eq!(
+        mgr.read_value(&ledger, t_a, h_mem),
+        Err(ObjectError::StaleHandle)
+    );
+    assert_eq!(
+        dm.read_fd(&mgr, &ledger, p_a, f0),
+        Err(DescriptorError::BadFd)
+    );
+    assert_eq!(
+        dm.scm_close_channel(&mut mgr, &mut ledger, chan, &mut budget),
+        Ok(0)
+    );
+    assert_eq!(dm.verify_invariants(), Ok(()));
 }

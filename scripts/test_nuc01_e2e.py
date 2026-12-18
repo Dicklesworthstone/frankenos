@@ -4,7 +4,7 @@
 Prerequisite: the `fos-nucleus-object` CLI, built by
 `cargo build --manifest-path crates/nucleus/fos-nucleus-object/Cargo.toml` (or pass
 `--bin`); the miri lane also needs the pinned nightly with Miri. Invocation:
-`python3 scripts/test_nuc01_e2e.py --lane simulated|miri|full [--bin PATH]`. Each run
+`python3 scripts/test_nuc01_e2e.py --lane simulated|descriptor-aliases|miri|full [--bin PATH]`. Each run
 writes `events.jsonl` to a fresh directory under BIG_SCRATCH (never the checkout) and
 keeps it for replay; there is nothing else to tear down.
 
@@ -258,6 +258,72 @@ GRANT_RACE_STEPS: list[tuple[str, str]] = [
     ("atomic_fence_first_grants", f"[{REVOKED}, {REVOKED}]"),
     ("atomic_fence_first_state", "([false, false], (0, 0), 0, true)"),
 ]
+
+# `fos-37ycc` (NUC.01 G2): Linux descriptor aliases (`dup`/`dup2`, `fork`/`exec`, `SCM_RIGHTS`).
+DESCRIPTOR_DUP_STEPS: list[tuple[str, str]] = [
+    ("dup_alias", "fd=1 same_raw=true refcount=Some(2) charges=[3, 0]"),
+    ("dup2_and_noop", "fd2=2 cloexec2=Ok(true) noop=0 cloexec0=Ok(false) refcount=Some(3)"),
+    ("close_fd0_siblings_live", "fd0=Err(BadFd) fd1=Ok(42) fd2=Ok(42) refcount=Some(2) charges=[3, 0]"),
+    ("fd0_reused", "fd=0 gen=Some(2) refcount=Some(3)"),
+    ("dup2_overwrites_target", "fd3=Ok(42) displaced_raw=Err(StaleHandle) refcount=Some(4)"),
+    ("exec_cloexec", "closed=1 fd2=Err(BadFd) fd0=Ok(42) fd1=Ok(42) fd3=Ok(42)"),
+    ("revoke_whole", "Ok(Retired)"),
+    (
+        "revoked_aliases",
+        "fd0=Err(Object(Revoked)) fd1=Err(Object(Revoked)) fd3_write=Err(Object(Revoked)) dup_revoked=Err(Object(Revoked))",
+    ),
+    (
+        "final_close_and_stale",
+        "raw_h0=Err(StaleHandle) fd1=Err(BadFd) refcount=Some(0) retired=true invariants=Ok(())",
+    ),
+    (
+        "slot_exhaustion_via_fd",
+        f"g1={handle(0, 1)} g2={handle(0, 2)} g3={handle(1, 1)} old_reads=[{STALE}, {STALE}]",
+    ),
+]
+DESCRIPTOR_FORK_STEPS: list[tuple[str, str]] = [
+    ("unfunded_fork_rollback", "res=Err(Object(BudgetExhausted)) poor_mem=0 table_poor_occupied=0"),
+    (
+        "child_inherited",
+        "shared_ofd=true rc=Some(2) cloexec1=Ok(true) der_depth=Ok(1) der_write=Err(Object(RightsDenied)) child_mem=3",
+    ),
+    (
+        "parent_closed_child_live",
+        "parent_fd0=Err(BadFd) parent_raw=Err(StaleHandle) child_fd0=Ok(77) child_fd1=Ok(77)",
+    ),
+    ("child_exec_cloexec", "closed=1 fd1=Err(BadFd) fd0=Ok(77)"),
+    (
+        "selective_revoke_child",
+        "outcome=Retired fd2_read=Err(Object(Revoked)) fd2_dup=Err(Object(Revoked)) sib_fd0=Ok(77) sib_fd3=Ok(77) cell_active=0",
+    ),
+    ("home_close_fences_child", "retire=Retired fd0=Err(Object(Revoked)) fd3=Err(Object(Revoked))"),
+    (
+        "child_cleanup_stale",
+        f"child_mem=0 raw=[{STALE}, {STALE}, {STALE}] invariants=Ok(())",
+    ),
+]
+DESCRIPTOR_SCM_STEPS: list[tuple[str, str]] = [
+    ("send_without_transfer", "res=Err(Object(RightsDenied)) in_flight=Ok(0)"),
+    (
+        "sender_closed_in_flight",
+        "sender_fd0=Err(BadFd) sender_raw=Err(StaleHandle) in_flight=Ok(1) flight_mem=1",
+    ),
+    ("full_receiver_preserves_flight", "res=Err(FdTableFull) in_flight=Ok(1)"),
+    (
+        "delivered_attenuated",
+        "fd_b=0 cloexec=Ok(true) read=Ok(55) write=Err(Object(RightsDenied)) flight_mem=0 recv_mem=1 obj_home=1",
+    ),
+    ("in_flight_revocation_rejected", "res=Err(Object(Revoked)) in_flight=Ok(0) flight_mem=0"),
+    ("channel_close_drains_flight", "released=1 flight_mem=0 send_after_close=Err(ChannelClosed)"),
+    (
+        "home_close_fences_scm_aliases",
+        "retire=Retired fd_b=Err(Object(Revoked)) fd_b2=Err(Object(Revoked)) active_revoked_maps=0",
+    ),
+    (
+        "receiver_cleanup_stale",
+        "recv_mem=0 raw_b=Err(StaleHandle) fd_b=Err(BadFd) invariants=Ok(())",
+    ),
+]
 EXPECTED_STEPS: dict[str, list[tuple[str, str]]] = {
     "fos_vet_lifetime_trace": LIFETIME_STEPS,
     "fos_s4e_slot_reuse": SLOT_REUSE_STEPS,
@@ -266,6 +332,9 @@ EXPECTED_STEPS: dict[str, list[tuple[str, str]]] = {
     "fos_58i_selective_drain": SELECTIVE_DRAIN_STEPS,
     "fos_574_rehome_moves": REHOME_STEPS,
     "fos_heu_grant_race": GRANT_RACE_STEPS,
+    "fos_37ycc_descriptor_dup_lifecycle": DESCRIPTOR_DUP_STEPS,
+    "fos_37ycc_descriptor_fork_inheritance": DESCRIPTOR_FORK_STEPS,
+    "fos_37ycc_descriptor_scm_rights": DESCRIPTOR_SCM_STEPS,
 }
 
 
@@ -273,6 +342,7 @@ EXPECTED_STEPS: dict[str, list[tuple[str, str]]] = {
 # the charge rules: an object charges 1 + pages, and each table entry charges 1.
 RACE_MAPPINGS = 5000
 FUZZ_STEPS, FUZZ_SEED = 10000, 9001
+ALIAS_FUZZ_STEPS, ALIAS_FUZZ_SEED = 2000, 0x37CC_2026
 EXPECTED_FIELDS: dict[str, dict[str, object]] = {
     # memory_object(42, 2) homed in region 1 with one home entry; the receiver
     # holds one transferred entry until it releases it.
@@ -315,6 +385,14 @@ EXPECTED_FIELDS: dict[str, dict[str, object]] = {
         "rights_gains": 0,
         "revoked_object_mappings": 0,
     },
+    "fos_37ycc_descriptor_alias_fuzz_2000_steps": {
+        "check": "descriptor-alias-fuzz",
+        "steps": ALIAS_FUZZ_STEPS,
+        "seed": ALIAS_FUZZ_SEED,
+        "rights_gains": 0,
+        "revoked_object_mappings": 0,
+        "revoked_cell_mappings": 0,
+    },
 }
 
 
@@ -338,9 +416,19 @@ def fuzz_relations(p: dict) -> list[tuple[str, bool]]:
             ("accepted + refused <= steps", accepted + refused <= FUZZ_STEPS)]
 
 
+def alias_fuzz_relations(p: dict) -> list[tuple[str, bool]]:
+    accepted, refused = p.get("accepted", 0), p.get("refused", 0)
+    return [
+        ("accepted > 0 and refused > 0", accepted > 0 and refused > 0),
+        ("forks > 0 and scm_transfers > 0", p.get("forks", 0) > 0 and p.get("scm_transfers", 0) > 0),
+        ("stale_refusals > 0 and revoked_refusals > 0", p.get("stale_refusals", 0) > 0 and p.get("revoked_refusals", 0) > 0),
+    ]
+
+
 RELATIONS = {
     "fos_heu_58i_revocation_race_5000_mappings": race_relations,
     "fos_93u_fuzz_rights_10000_steps": fuzz_relations,
+    "fos_37ycc_descriptor_alias_fuzz_2000_steps": alias_fuzz_relations,
 }
 
 
@@ -401,6 +489,18 @@ UNIT_TESTS: dict[str, list[str]] = {
     ],
     "fos_93u_fuzz_rights_10000_steps": [
         "fos_93u_fuzz_handle_calls_finds_no_rights_gain_and_preserves_census",
+    ],
+    "fos_37ycc_descriptor_dup_lifecycle": [
+        "fos_574_unfunded_entry_promotion_is_refused_without_state_change",
+    ],
+    "fos_37ycc_descriptor_fork_inheritance": [
+        "fos_574_unfunded_entry_promotion_is_refused_without_state_change",
+    ],
+    "fos_37ycc_descriptor_scm_rights": [
+        "fos_574_unfunded_entry_promotion_is_refused_without_state_change",
+    ],
+    "fos_37ycc_descriptor_alias_fuzz_2000_steps": [
+        "fos_574_unfunded_entry_promotion_is_refused_without_state_change",
     ],
     "live_miri_weak_memory": ["fos_heu_publication_and_whole_object_fence_in_both_orders"],
 }
@@ -506,11 +606,14 @@ def check_static_hygiene() -> list[str]:
         errors.append("src/lib.rs missing #![no_std]")
     if "#![forbid(unsafe_code)]" not in src:
         errors.append("src/lib.rs missing #![forbid(unsafe_code)]")
-    cleaned = strip_rust_comments_and_literals(src)
-    for lineno, line in enumerate(cleaned.splitlines(), start=1):
-        for pat, label in FORBIDDEN_ALLOC_PATTERNS:
-            if pat.search(line):
-                errors.append(f"src/lib.rs:{lineno}: forbidden infallible allocation ({label})")
+    for rs_path in sorted((CRATE_DIR / "src").glob("*.rs")):
+        if rs_path.name == "main.rs":
+            continue
+        cleaned = strip_rust_comments_and_literals(rs_path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            for pat, label in FORBIDDEN_ALLOC_PATTERNS:
+                if pat.search(line):
+                    errors.append(f"src/{rs_path.name}:{lineno}: forbidden infallible allocation ({label})")
 
     cargo_toml = (CRATE_DIR / "Cargo.toml").read_text(encoding="utf-8")
     in_deps = False
@@ -651,7 +754,11 @@ def run_live_miri(target_dir: Path) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="NUC.01 E2E verification harness")
-    parser.add_argument("--lane", choices=("simulated", "miri", "full"), default="simulated")
+    parser.add_argument(
+        "--lane",
+        choices=("simulated", "descriptor-aliases", "miri", "full"),
+        default="simulated",
+    )
     parser.add_argument("--bin", dest="binary", type=Path, default=DEFAULT_BIN)
     args = parser.parse_args()
 
@@ -684,7 +791,7 @@ def main() -> int:
         }
     )
 
-    cli_cases = [
+    base_cli_cases = [
         ("fos_vet_lifetime_trace", ["lifetime-trace"]),
         ("fos_s4e_slot_reuse", ["slot-reuse"]),
         ("fos_07u_lookup_checks", ["lookup-checks"]),
@@ -698,6 +805,21 @@ def main() -> int:
         ("fos_s4e_gen_exhaust_and_restore", ["gen-exhaust"]),
         ("fos_93u_fuzz_rights_10000_steps", ["fuzz-rights", str(FUZZ_STEPS), str(FUZZ_SEED)]),
     ]
+    descriptor_alias_cases = [
+        ("fos_37ycc_descriptor_dup_lifecycle", ["descriptor-dup-lifecycle"]),
+        ("fos_37ycc_descriptor_fork_inheritance", ["descriptor-fork-inheritance"]),
+        ("fos_37ycc_descriptor_scm_rights", ["descriptor-scm-rights"]),
+        (
+            "fos_37ycc_descriptor_alias_fuzz_2000_steps",
+            ["descriptor-alias-fuzz", str(ALIAS_FUZZ_STEPS), str(ALIAS_FUZZ_SEED)],
+        ),
+    ]
+    if args.lane == "descriptor-aliases":
+        cli_cases = descriptor_alias_cases
+    elif args.lane == "full":
+        cli_cases = base_cli_cases + descriptor_alias_cases
+    else:
+        cli_cases = base_cli_cases
     canary = f"nuc01-canary-{uuid.uuid4().hex}"
     for name, cli_args in cli_cases:
         event = run_cli_case(args.binary, name, cli_args, canary)
@@ -742,7 +864,10 @@ def main() -> int:
     gaps += [f"duplicate result: {case}" for case in frozen if seen[case] > 1]
     gaps += [f"foreign result: {case}" for case in seen if case not in frozen]
     negative_controls = sum(
-        1 for steps in EXPECTED_STEPS.values() for _, observed in steps if observed.startswith("Err(")
+        1
+        for case_name in frozen
+        for _, observed in EXPECTED_STEPS.get(case_name, ())
+        if "Err(" in observed
     )
     if negative_controls == 0:
         gaps.append("no negative controls")
@@ -761,7 +886,16 @@ def main() -> int:
     unrun += [gap.removeprefix("missing result: ") for gap in gaps if gap.startswith("missing result")]
     missing_lanes: list[str] = list(unrun)
     if args.lane == "full":
-        missing_lanes.extend(["g1_nuc05_real_mappings", "g2_linux_descriptor_aliases"])
+        missing_lanes.append("g1_nuc05_real_mappings")
+
+    alias_case_names = {name for name, _ in descriptor_alias_cases}
+    alias_events = [ev for ev in events if ev["case"] in alias_case_names]
+    qualifies_g2_descriptor_aliases = (
+        len(alias_events) == len(descriptor_alias_cases)
+        and all(ev["status"] == "passed" for ev in alias_events)
+        and not hygiene_errors
+        and not gaps
+    )
 
     if failures:
         status = "failed"
@@ -798,7 +932,7 @@ def main() -> int:
         "live_miri_weak_memory": miri_status,
         "missing_lanes": missing_lanes,
         "qualifies_g1_real_mappings": False,
-        "qualifies_g2_descriptor_aliases": False,
+        "qualifies_g2_descriptor_aliases": qualifies_g2_descriptor_aliases,
         "qualifies_miri_weak_memory": miri_status == "passed",
         "run": run_id,
         "status": status,

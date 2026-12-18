@@ -110,13 +110,13 @@ fn nuc01_e2e_harness_passes_controls() {
 #[cfg(not(miri))]
 fn fos_27m_scripted_rows_match_independent_expectations() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let run = |bin: &str| {
+    let run_lane = |lane: &str, bin: &str| {
         Command::new("python3")
             .args([
                 "-IB",
                 "scripts/test_nuc01_e2e.py",
                 "--lane",
-                "simulated",
+                lane,
                 "--bin",
                 bin,
             ])
@@ -124,7 +124,7 @@ fn fos_27m_scripted_rows_match_independent_expectations() {
             .output()
             .expect("launch NUC.01 harness")
     };
-    let output = run(env!("CARGO_BIN_EXE_fos-nucleus-object"));
+    let output = run_lane("simulated", env!("CARGO_BIN_EXE_fos-nucleus-object"));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -146,7 +146,37 @@ fn fos_27m_scripted_rows_match_independent_expectations() {
         );
     }
 
-    let missing = run("crates/nucleus/fos-nucleus-object/no-such-binary");
+    // `fos-37ycc` (G2): verify the descriptor-alias lane (`dup`/`dup2`, `fork`/`exec`, `SCM_RIGHTS`).
+    let alias_out = run_lane(
+        "descriptor-aliases",
+        env!("CARGO_BIN_EXE_fos-nucleus-object"),
+    );
+    let alias_stdout = String::from_utf8_lossy(&alias_out.stdout);
+    let alias_stderr = String::from_utf8_lossy(&alias_out.stderr);
+    assert!(
+        alias_out.status.success(),
+        "NUC.01 descriptor-aliases harness failed (exit {:?}):\nstdout:\n{alias_stdout}\nstderr:\n{alias_stderr}",
+        alias_out.status.code()
+    );
+    for field in [
+        "\"status\": \"passed\"",
+        "\"cases_expected\": 5",
+        "\"cases_passed\": 5",
+        "\"cases_failed\": 0",
+        "\"cases_unrun\": 0",
+        "\"gaps\": []",
+        "\"qualifies_g2_descriptor_aliases\": true",
+    ] {
+        assert!(
+            alias_stdout.contains(field),
+            "NUC.01 descriptor-aliases summary lacks {field}:\n{alias_stdout}"
+        );
+    }
+
+    let missing = run_lane(
+        "simulated",
+        "crates/nucleus/fos-nucleus-object/no-such-binary",
+    );
     let missing_out = String::from_utf8_lossy(&missing.stdout);
     assert_eq!(
         missing.status.code(),

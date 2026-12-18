@@ -10,6 +10,11 @@
 
 extern crate alloc;
 
+pub mod descriptor;
+pub use descriptor::{
+    DescProcessId, DescriptorAliasManager, DescriptorError, Fd, OfdId, ScmChannelId,
+};
+
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
@@ -1944,6 +1949,87 @@ impl ObjectManager {
                 old_owner: entry.owner,
                 new_owner: dst_region,
                 home,
+            },
+            budget,
+        );
+        Ok(new_handle)
+    }
+
+    /// Duplicate a handle directly into another table and region (atomic `duplicate` + `transfer`
+    /// without consuming a transient slot in `src_table`, used by `fork` and `SCM_RIGHTS` aliases).
+    /// Requires `DUPLICATE | TRANSFER`, monotone rights attenuation, and an `Open` destination region.
+    pub fn duplicate_to<A: RegionAccounting>(
+        &mut self,
+        accounting: &mut A,
+        spec: TransferSpec,
+        budget: &mut AllocBudget,
+    ) -> Result<HandleValue, ObjectError> {
+        let TransferSpec {
+            src_table,
+            handle,
+            dst_table,
+            dst_region,
+            mask,
+        } = spec;
+        let (entry, obj) = self.authorize(
+            accounting,
+            src_table,
+            handle,
+            None,
+            Rights::DUPLICATE.union(Rights::TRANSFER),
+        )?;
+        if !obj.kind.allows_duplicate() || !obj.kind.allows_transfer() {
+            return Err(ObjectError::RightsDenied);
+        }
+        let _ = self.table(dst_table)?;
+        if accounting.region_phase(dst_region)? != RegionPhase::Open {
+            return Err(ObjectError::RegionClosing);
+        }
+
+        let new_rights = match mask {
+            Some(m) => entry.rights.intersect(m),
+            None => entry.rights,
+        };
+        debug_assert!(new_rights.is_subset_of(entry.rights));
+
+        let slot_res = self
+            .tables
+            .get_mut(dst_table)
+            .ok_or(ObjectError::NoTable)?
+            .reserve_slot(None, budget)?;
+
+        if let Err(err) = accounting.charge_local(dst_region, 1, 1) {
+            if let Some(tbl) = self.tables.get_mut(dst_table) {
+                tbl.rollback_reservation(slot_res);
+            }
+            return Err(err);
+        }
+
+        let new_entry = HandleEntry {
+            owner: dst_region,
+            object_id: entry.object_id,
+            object_generation: entry.object_generation,
+            slot_generation: SlotGeneration(0),
+            rights: new_rights,
+            revocation_chain: entry.revocation_chain,
+            flags: entry.flags,
+        };
+        let new_handle = self
+            .tables
+            .get_mut(dst_table)
+            .expect("dst_table checked")
+            .commit_reservation(slot_res, new_entry);
+        if let Some(obj_mut) = self.objects.get_mut(entry.object_id) {
+            obj_mut.refcount += 1;
+        }
+        self.emit_event(
+            LinearizationEvent::HandlePublished {
+                table_id: dst_table,
+                handle: new_handle,
+                object_id: entry.object_id,
+                owner: dst_region,
+                rights: new_rights,
+                revocation_depth: entry.revocation_chain.len(),
             },
             budget,
         );
