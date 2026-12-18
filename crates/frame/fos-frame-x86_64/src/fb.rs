@@ -477,7 +477,7 @@ impl FbConsole {
 
     fn advance_line(&mut self, sink: &mut impl PixelSink) {
         self.col = 0;
-        self.row += 1;
+        self.row = self.row.saturating_add(1);
         self.lines_drawn = self.lines_drawn.saturating_add(1);
         if self.row >= self.fb.rows {
             self.row = BANNER_ROWS;
@@ -487,10 +487,10 @@ impl FbConsole {
         // so wrapped output is always visually separated from older lines below it.
         self.clear_text_row(self.row, self.palette.bg, sink);
         if self.wraps > 0 {
-            let next_row = if self.row + 1 >= self.fb.rows {
+            let next_row = if self.row.saturating_add(1) >= self.fb.rows {
                 BANNER_ROWS
             } else {
-                self.row + 1
+                self.row.saturating_add(1)
             };
             if next_row != self.row {
                 self.clear_text_row(next_row, self.palette.bg, sink);
@@ -498,13 +498,17 @@ impl FbConsole {
         }
     }
 
-    fn pick_color(&self, s: &str) -> u32 {
-        let trimmed = s.trim_end_matches(['\r', '\n']);
-        if trimmed.ends_with(" fail") || (trimmed.contains("reason=") && trimmed.contains("fail")) {
+    fn pick_color(&self, raw: &[u8]) -> u32 {
+        let trimmed = trim_line_end(raw);
+        if bytes_ends_with(trimmed, b" fail")
+            || (bytes_contains(trimmed, b"reason=") && bytes_contains(trimmed, b"fail"))
+        {
             self.palette.fail
-        } else if trimmed.ends_with(" ok") {
+        } else if bytes_ends_with(trimmed, b" ok") {
             self.palette.ok
-        } else if trimmed.starts_with("FOS_BOOT:") || trimmed.starts_with("FOS_PCI:") {
+        } else if bytes_starts_with(trimmed, b"FOS_BOOT:")
+            || bytes_starts_with(trimmed, b"FOS_PCI:")
+        {
             self.palette.accent
         } else {
             self.palette.fg
@@ -512,12 +516,26 @@ impl FbConsole {
     }
 
     /// Write a UTF-8/ASCII string (one or more `FOS_BOOT:` / `FOS_PCI:` lines) to the console.
+    /// Strictly panic-free (pure byte iteration via `split_at_checked` / `split_last`) so
+    /// `#[panic_handler]` can emit to `com1_write_str` without introducing a call-graph cycle.
     #[inline(never)]
     pub fn write_str(&mut self, s: &str, sink: &mut impl PixelSink) {
-        for chunk in s.split_inclusive('\n') {
+        let mut rest = s.as_bytes();
+        while !rest.is_empty() {
+            let mut split = 0usize;
+            for &b in rest {
+                split = split.saturating_add(1);
+                if b == b'\n' {
+                    break;
+                }
+            }
+            let Some((chunk, tail)) = rest.split_at_checked(split) else {
+                break;
+            };
+            rest = tail;
             let fg = self.pick_color(chunk);
             let bg = self.palette.bg;
-            for b in chunk.bytes() {
+            for &b in chunk {
                 match b {
                     b'\r' => {
                         self.col = 0;
@@ -526,10 +544,10 @@ impl FbConsole {
                         self.advance_line(sink);
                     }
                     b'\t' => {
-                        let next = (self.col + 4) & !3;
+                        let next = self.col.saturating_add(4) & !3;
                         while self.col < next && self.col < self.fb.cols {
                             self.draw_glyph(self.col, self.row, b' ', fg, bg, sink);
-                            self.col += 1;
+                            self.col = self.col.saturating_add(1);
                         }
                         if self.col >= self.fb.cols {
                             self.advance_line(sink);
@@ -540,7 +558,7 @@ impl FbConsole {
                             self.advance_line(sink);
                         }
                         self.draw_glyph(self.col, self.row, ch, fg, bg, sink);
-                        self.col += 1;
+                        self.col = self.col.saturating_add(1);
                     }
                 }
             }
@@ -554,16 +572,16 @@ impl FbConsole {
             self.advance_line(sink);
         }
         let msg = if ok {
-            "=== FrankenOS x86_64 bring-up COMPLETE (ready) — CPU halted; power cycle to reboot ===\n"
+            "=== FrankenOS x86_64 bring-up COMPLETE (ready) - CPU halted; power cycle to reboot ===\n"
         } else {
-            "=== FrankenOS x86_64 bring-up HALTED (fail) — inspect line above; power cycle to reboot ===\n"
+            "=== FrankenOS x86_64 bring-up HALTED (fail) - inspect line above; power cycle to reboot ===\n"
         };
         let fg = if ok {
             self.palette.ok
         } else {
             self.palette.fail
         };
-        for b in msg.bytes() {
+        for &b in msg.as_bytes() {
             if b == b'\n' {
                 self.advance_line(sink);
             } else {
@@ -571,10 +589,57 @@ impl FbConsole {
                     self.advance_line(sink);
                 }
                 self.draw_glyph(self.col, self.row, b, fg, self.palette.bg, sink);
-                self.col += 1;
+                self.col = self.col.saturating_add(1);
             }
         }
     }
+}
+
+fn trim_line_end(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last == b'\r' || last == b'\n' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn bytes_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    let Some((head, _)) = haystack.split_at_checked(prefix.len()) else {
+        return false;
+    };
+    head == prefix
+}
+
+fn bytes_ends_with(haystack: &[u8], suffix: &[u8]) -> bool {
+    let Some(start) = haystack.len().checked_sub(suffix.len()) else {
+        return false;
+    };
+    let Some((_, tail)) = haystack.split_at_checked(start) else {
+        return false;
+    };
+    tail == suffix
+}
+
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let Some(max_start) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let mut i = 0usize;
+    while i <= max_start {
+        if let Some((_, rest)) = haystack.split_at_checked(i)
+            && bytes_starts_with(rest, needle)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Format an OQ-60 firmware probe line describing UEFI GOP availability and geometry.
@@ -597,6 +662,31 @@ pub fn format_gop_oq60(fb: Option<FramebufferInfo>, out: &mut MarkerBuf) -> core
         }
         None => writeln!(out, "FOS_OQ60:gop present=0"),
     }
+}
+
+/// Format an OQ-60 firmware probe line describing x86_64 CPUID features and physical width.
+#[inline(never)]
+pub fn format_cpu_oq60(
+    features: crate::cpuid::X86Features,
+    phys_bits: u32,
+    out: &mut MarkerBuf,
+) -> core::fmt::Result {
+    let req_ok = u8::from(features.check_required().is_ok());
+    writeln!(
+        out,
+        "FOS_OQ60:cpu req_ok={} lm={} nx={} smep={} smap={} x2apic={} rdrand={} rdseed={} tsc_deadline={} invtsc={} phys_bits={}",
+        req_ok,
+        u8::from(features.long_mode),
+        u8::from(features.nx),
+        u8::from(features.smep),
+        u8::from(features.smap),
+        u8::from(features.x2apic),
+        u8::from(features.rdrand),
+        u8::from(features.rdseed),
+        u8::from(features.tsc_deadline),
+        u8::from(features.invtsc),
+        phys_bits,
+    )
 }
 
 /// Look up an 8x16 bitmap for printable ASCII (`0x20..=0x7E`), falling back to `?`.
@@ -825,6 +915,40 @@ pub fn verify_simulator_contracts() -> Result<(), &'static str> {
     format_gop_oq60(None, &mut oq0).map_err(|_| "oq60_none")?;
     if oq0.as_str() != "FOS_OQ60:gop present=0\n" {
         return Err("oq60_none_text");
+    }
+
+    // 6. OQ-60 CPUID feature probe formatting (required pass + fail-closed missing SMAP).
+    let full_cpu = crate::cpuid::X86Features {
+        long_mode: true,
+        nx: true,
+        smep: true,
+        smap: true,
+        x2apic: true,
+        tsc_deadline: true,
+        rdrand: true,
+        rdseed: true,
+        umip: false,
+        invtsc: true,
+        pcid: true,
+    };
+    let mut cpu_ok = MarkerBuf::new();
+    format_cpu_oq60(full_cpu, 39, &mut cpu_ok).map_err(|_| "oq60_cpu_ok")?;
+    if cpu_ok.as_str()
+        != "FOS_OQ60:cpu req_ok=1 lm=1 nx=1 smep=1 smap=1 x2apic=1 rdrand=1 rdseed=1 tsc_deadline=1 invtsc=1 phys_bits=39\n"
+    {
+        return Err("oq60_cpu_ok_text");
+    }
+    let mut cpu_bad = MarkerBuf::new();
+    let missing_smap = crate::cpuid::X86Features {
+        smap: false,
+        ..full_cpu
+    };
+    format_cpu_oq60(missing_smap, 36, &mut cpu_bad).map_err(|_| "oq60_cpu_bad")?;
+    if !cpu_bad
+        .as_str()
+        .starts_with("FOS_OQ60:cpu req_ok=0 lm=1 nx=1 smep=1 smap=0 ")
+    {
+        return Err("oq60_cpu_bad_text");
     }
     Ok(())
 }

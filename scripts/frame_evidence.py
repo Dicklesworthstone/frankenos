@@ -693,6 +693,7 @@ def stack_depth_x86(efi):
             base, code = section(start)
             end = min(end, base + len(code))
             pc, insns, out = start, [], set()
+            farthest, indirect_jmp = start, False
             while pc < end and code[pc - base] != 0xCC:
                 n = _x86_decode(code, pc - base)
                 if pc + n.length > end:
@@ -700,9 +701,22 @@ def stack_depth_x86(efi):
                 insns.append((pc, n))
                 target = n.target + base if n.target is not None else None
                 probe = n.op == 0xE8 and pc + n.length < end and code[pc + n.length - base:pc + n.length - base + 3] in (b"\x48\x29\xc4", b"\x48\x2b\xe0")
-                if target is not None and (not probe if n.op == 0xE8 else not start <= target < end):
-                    out.add(target)
+                if target is not None:
+                    if n.op == 0xE8:
+                        if not probe:
+                            out.add(target)
+                    elif not start <= target < end:
+                        out.add(target)
+                    elif target > farthest:
+                        farthest = target
+                if n.op == 0xFF and n.reg == 4:
+                    indirect_jmp = True
                 pc += n.length
+                # A 16-byte-aligned function ending in RET/JMP/UD2 leaves zero INT3 padding
+                # before the next function in .text; stop once no interior branch or indirect
+                # jump can reach past the terminator.
+                if _x86_ends_block(n) and not indirect_jmp and pc > farthest:
+                    break
             through = pc >= end and bool(insns) and not _x86_ends_block(insns[-1][1])
             cache[start, end] = (*_x86_frame(insns), out, through)
         return cache[start, end]

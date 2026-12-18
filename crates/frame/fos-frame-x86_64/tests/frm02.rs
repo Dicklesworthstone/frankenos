@@ -10,6 +10,7 @@ use fos_frame_x86_64::acpi;
 use fos_frame_x86_64::acpi::Nodes as _;
 use fos_frame_x86_64::cpuid::{MissingFeature, RawCpuid, X86Features};
 use fos_frame_x86_64::entropy::{EntropyError, condition_boot_entropy, scrub_transfer_buffer};
+use fos_frame_x86_64::fb::{FramebufferInfo, PixelFormat, verify_simulator_contracts};
 use fos_frame_x86_64::idt::{
     FaultFixup, Idt, IdtEntry, VECTOR_BP, VECTOR_DF, VECTOR_MC, VECTOR_NMI, VECTOR_PF,
     lookup_fixup, validate_return_rip,
@@ -351,6 +352,155 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         ),
         Err(PagingError::WritableAndExecutable)
     );
+
+    // UEFI GOP framebuffer simulator contracts + EarlyPageTables::map_framebuffer coverage.
+    verify_simulator_contracts().unwrap();
+    let (mut fb_tables, fb_root) = early_tables();
+    let fb_2g = FramebufferInfo {
+        base: 0x8000_0000,
+        size: 1280 * 800 * 4,
+        width: 1280,
+        height: 800,
+        stride: 1280,
+        format: PixelFormat::Bgrx8888,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(fb_tables.map_framebuffer(fb_root, fb_2g, 39), Ok(()));
+    assert!(fb_tables.maps_framebuffer(fb_root, fb_2g));
+    assert!(fb_tables.fb_pdpt.entries.iter().all(|&e| e == 0));
+    assert!(fb_tables.fb_pd.entries.iter().all(|&e| e == 0));
+
+    // Non-page-aligned raw size (800x600x4 = 1_920_000, % 4096 == 3072) rounds up cleanly.
+    let fb_800 = FramebufferInfo {
+        base: 0x8100_0000,
+        size: 800 * 600 * 4,
+        width: 800,
+        height: 600,
+        stride: 800,
+        format: PixelFormat::Rgbx8888,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(fb_800.page_aligned_size(), 1_921_024);
+    assert_eq!(fb_tables.map_framebuffer(fb_root, fb_800, 39), Ok(()));
+    assert!(fb_tables.maps_framebuffer(fb_root, fb_800));
+
+    // 3..4 GiB MMIO aperture (e.g., Skylake Surface Book 3000x2000 at 0xC000_0000).
+    let fb_3g = FramebufferInfo {
+        base: 0xC000_0000,
+        size: 3000 * 2000 * 4,
+        width: 3000,
+        height: 2000,
+        stride: 3000,
+        format: PixelFormat::Bgrx8888,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(fb_tables.map_framebuffer(fb_root, fb_3g, 39), Ok(()));
+    assert!(fb_tables.maps_framebuffer(fb_root, fb_3g));
+
+    // >= 4 GiB aperture uses dedicated fb_pd, coexisting cleanly with hi_pd PCI MMIO in another GiB.
+    let fb_hi = FramebufferInfo {
+        base: 0x40_0000_0000,
+        size: 3000 * 2000 * 4,
+        width: 3000,
+        height: 2000,
+        stride: 3000,
+        format: PixelFormat::Bgrx8888,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(fb_tables.map_framebuffer(fb_root, fb_hi, 39), Ok(()));
+    assert!(fb_tables.maps_framebuffer(fb_root, fb_hi));
+    assert_eq!(
+        fb_tables.map_mmio_high(fb_root, 0x40_4000_0000, 0x20_0000),
+        Ok(())
+    );
+    assert!(fb_tables.maps_framebuffer(fb_root, fb_hi));
+    assert!(fb_tables.maps_mmio(fb_root, 0x40_4000_0000, 0x20_0000));
+    // Same 1 GiB slot collision with PCI hi_pd fails closed without corrupting framebuffer mapping.
+    let before_conflict = snapshot(&fb_tables);
+    assert_eq!(
+        fb_tables.map_mmio_high(fb_root, 0x40_1000_0000, 0x20_0000),
+        Err(PagingError::MmioWindowInUse)
+    );
+    assert_eq!(snapshot(&fb_tables), before_conflict);
+    assert!(fb_tables.maps_framebuffer(fb_root, fb_hi));
+
+    // >= 512 GiB (PML4 index 1) via dedicated fb_pdpt + fb_pd; rejected when phys_bits is too small.
+    let (mut fb_tables_hi4, _) = early_tables();
+    let fb_512g = FramebufferInfo {
+        base: 0x80_0000_0000,
+        size: 1280 * 800 * 4,
+        width: 1280,
+        height: 800,
+        stride: 1280,
+        format: PixelFormat::Bgrx8888,
+    }
+    .validate()
+    .unwrap();
+    let pristine = snapshot(&fb_tables_hi4);
+    assert_eq!(
+        fb_tables_hi4.map_framebuffer(fb_root, fb_512g, 39),
+        Err(PagingError::OutOfEarlyIdentityRange)
+    );
+    assert_eq!(snapshot(&fb_tables_hi4), pristine);
+    assert_eq!(fb_tables_hi4.map_framebuffer(fb_root, fb_512g, 46), Ok(()));
+    assert!(fb_tables_hi4.maps_framebuffer(fb_root, fb_512g));
+
+    // Negative controls: split kernel window overlap, 4 GiB / 1 GiB boundary crossings, bad root/phys_bits.
+    let fb_split_overlap = FramebufferInfo {
+        base: 0x0620_0000,
+        size: 800 * 600 * 4,
+        width: 800,
+        height: 600,
+        stride: 800,
+        format: PixelFormat::Bgrx8888,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(
+        fb_tables.map_framebuffer(fb_root, fb_split_overlap, 39),
+        Err(PagingError::MmioWindowInUse)
+    );
+    assert!(!fb_tables.maps_framebuffer(fb_root, fb_split_overlap));
+    let fb_cross_4g = FramebufferInfo {
+        base: 0xFFE0_0000,
+        size: 1280 * 800 * 4,
+        width: 1280,
+        height: 800,
+        stride: 1280,
+        format: PixelFormat::Bgrx8888,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(
+        fb_tables.map_framebuffer(fb_root, fb_cross_4g, 39),
+        Err(PagingError::OutOfEarlyIdentityRange)
+    );
+    let fb_cross_1g = FramebufferInfo {
+        base: 0x40_3FE0_0000,
+        size: 1280 * 800 * 4,
+        width: 1280,
+        height: 800,
+        stride: 1280,
+        format: PixelFormat::Bgrx8888,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(
+        fb_tables.map_framebuffer(fb_root, fb_cross_1g, 39),
+        Err(PagingError::OutOfEarlyIdentityRange)
+    );
+    assert_eq!(
+        fb_tables.map_framebuffer(fb_root + 1, fb_2g, 39),
+        Err(PagingError::MisalignedAddress)
+    );
+    assert_eq!(
+        fb_tables.map_framebuffer(fb_root, fb_2g, 31),
+        Err(PagingError::OutOfEarlyIdentityRange)
+    );
     assert_eq!(PAGE_SIZE_4K, 4096);
 }
 
@@ -485,6 +635,7 @@ fn snapshot(t: &EarlyPageTables) -> Vec<[u64; 512]> {
     ]
     .into_iter()
     .chain(&t.pds)
+    .chain([&t.fb_pdpt, &t.fb_pd])
     .map(|table| table.entries)
     .collect()
 }
