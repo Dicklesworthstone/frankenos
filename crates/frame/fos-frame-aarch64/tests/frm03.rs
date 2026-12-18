@@ -4360,7 +4360,7 @@ fn fos_m65l_aarch64_discovery_names_each_listed_processor() {
 #[test]
 fn fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly() {
     use fos_frame_aarch64::mmu::*;
-    use fos_frame_api::trap::{LOADED_PAGES, LoadedImage, LoadedPage, PageAccess};
+    use fos_frame_api::trap::{LOADED_PAGES, LoadedImage, LoadedPage, PageAccess, Personality};
     let root = 0x4100_0000;
     let info = 0x4420_8000;
     let mut tables = EarlyArmTables::empty();
@@ -4401,6 +4401,7 @@ fn fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly() {
         sp: base + 9 * 4096 - 0x50,
         initial_handle: 0,
         service_handle: 0,
+        personality: Personality::Native,
     };
     let leaf = |t: &EarlyArmTables, addr: u64| t.l3_a.entries[((addr >> 12) & 511) as usize];
     let snapshot = |t: &EarlyArmTables| {
@@ -4568,6 +4569,41 @@ fn fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly() {
             .make_loaded(root, &twice, LoadedLeaves::User)
             .is_err()
     );
+
+    // FOS-INV-11: Personality::Linux (gateway == 0) never maps the native gateway for EL0.
+    let mut tables_linux = EarlyArmTables::empty();
+    tables_linux
+        .build_virt_early(
+            root + 4096,
+            root + 8192,
+            root + 12288,
+            0x441f_f000,
+            0x4420_2000,
+            [0x4420_4000, 0x4420_5000],
+            info,
+        )
+        .unwrap();
+    let gw_before = leaf(&tables_linux, image.gateway);
+    let linux_img = LoadedImage {
+        personality: Personality::Linux,
+        gateway: 0,
+        ..image
+    };
+    tables_linux
+        .break_loaded(root, &linux_img, LoadedLeaves::Kernel)
+        .unwrap();
+    tables_linux
+        .make_loaded(root, &linux_img, LoadedLeaves::User)
+        .unwrap();
+    assert!(tables_linux.maps_loaded(root, &linux_img));
+    assert_eq!(leaf(&tables_linux, image.gateway), gw_before);
+    tables_linux
+        .break_loaded(root, &linux_img, LoadedLeaves::User)
+        .unwrap();
+    tables_linux
+        .make_loaded(root, &linux_img, LoadedLeaves::Kernel)
+        .unwrap();
+    assert!(tables_linux.holds_loaded(root, &linux_img, LoadedLeaves::Kernel));
 }
 
 /// `fos-jotdz`: the loaded program enters with only the gateway in X0,
@@ -4576,14 +4612,14 @@ fn fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly() {
 #[test]
 fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
     use fos_frame_aarch64::vectors::{
-        EntryPlan, SVC_SYNDROME, UserTrap, loaded_resume, loaded_resume_call, loaded_start,
-        loaded_stop,
+        EntryPlan, SVC_SYNDROME, UserTrap, loaded_resume, loaded_resume_call, loaded_resume_linux,
+        loaded_start, loaded_stop,
     };
     use fos_frame_api::trap::{
         ABI_QUERY_ID, CHANNEL_CREATE_ID, CHANNEL_RECEIVE_ID, CHANNEL_SEND_ID, HANDLE_CLOSE_ID,
         HANDLE_DUPLICATE_ID, HANDLE_REPLACE_ID, HANDLE_REVOKE_ID, LOADED_PAGES, LoadedImage,
-        LoadedPage, LoadedStop, PageAccess, REGION_CLOSE_ID, REGION_OPEN_ID, THREAD_EXIT_ID,
-        THREAD_YIELD_ID,
+        LoadedPage, LoadedStop, PageAccess, Personality, REGION_CLOSE_ID, REGION_OPEN_ID,
+        THREAD_EXIT_ID, THREAD_YIELD_ID,
     };
     let base = 0x4421_0000;
     let gateway = 0x4420_1000;
@@ -4600,6 +4636,7 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         sp: base + 0x8FB0,
         initial_handle: 0,
         service_handle: 0,
+        personality: Personality::Native,
     };
     let (plan, regs) = loaded_start(&image).unwrap();
     assert_eq!(
@@ -4818,4 +4855,69 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         ),
         None
     );
+
+    // FOS-INV-11 + AArch64 Linux SVC #0 syscall trap decoding & resume.
+    let linux_img = LoadedImage {
+        personality: Personality::Linux,
+        gateway: 0,
+        ..image
+    };
+    let (_, lstart_regs) = loaded_start(&linux_img).unwrap();
+    assert_eq!(lstart_regs, [0u64; 31]);
+    let mut lregs = saved;
+    lregs[8] = 64; // write(1, buf, len)
+    let ltrap = UserTrap {
+        pc: base + 0x1020 + 4,
+        regs: lregs,
+        ..yielded
+    };
+    assert_eq!(
+        loaded_stop(&linux_img, &ltrap, root),
+        LoadedStop::LinuxSyscall {
+            root,
+            instruction: base + 0x1020,
+            nr: 64,
+            args: [lregs[0], lregs[1], lregs[2], lregs[3], lregs[4], lregs[5]],
+            exit_status: None,
+            is_yield: false,
+        }
+    );
+    let (lplan, lres_regs) = loaded_resume_linux(&linux_img, &ltrap, 22).unwrap();
+    assert_eq!(
+        lplan,
+        EntryPlan {
+            pc: base + 0x1024,
+            sp: image.sp
+        }
+    );
+    assert_eq!(lres_regs[0], 22);
+    assert_eq!(lres_regs[1..], lregs[1..]);
+    // SVC #0 from unmapped native gateway VA is refused under Personality::Linux!
+    assert_eq!(
+        loaded_stop(&linux_img, &yielded, root),
+        LoadedStop::Refused {
+            pc: yielded.pc,
+            syndrome: yielded.syndrome,
+        }
+    );
+    // exit_group(0) (nr=94) decodes exit_status=Some(0) and cannot resume.
+    let mut eregs = lregs;
+    eregs[8] = 94;
+    eregs[0] = 0;
+    let etrap = UserTrap {
+        regs: eregs,
+        ..ltrap
+    };
+    assert_eq!(
+        loaded_stop(&linux_img, &etrap, root),
+        LoadedStop::LinuxSyscall {
+            root,
+            instruction: base + 0x1020,
+            nr: 94,
+            args: [eregs[0], eregs[1], eregs[2], eregs[3], eregs[4], eregs[5]],
+            exit_status: Some(0),
+            is_yield: false,
+        }
+    );
+    assert_eq!(loaded_resume_linux(&linux_img, &etrap, 0), None);
 }
