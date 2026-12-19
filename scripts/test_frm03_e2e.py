@@ -32,8 +32,8 @@ import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 import frame_evidence  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
-    LOADED, build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite, image_divergence,
-    run_qemu_case, safe_scratch_base, suite_run, suite_status, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET,
+    LOADED, SUPERVISED_MODES, build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite,
+    image_divergence, run_qemu_case, safe_scratch_base, suite_run, suite_status, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET,
     VIRTIO_RNG, case_inventory, VIRT_NUMA_ARGS, VIRT_SMP_ARGS,
 )
 
@@ -52,7 +52,7 @@ EXPECTED = (
     "fos-m65l-aarch64-numa-acpi", "fos-m65l-aarch64-numa-dtb",
     "fos-n2tl3-dumpable-transfer", "fos-n2tl3-foreign-isa",
     "fos-bx7y4-aarch64-loaded-wx", "fos-bx7y4-aarch64-loaded-entry", "fos-bx7y4-aarch64-loaded-trap",
-    "fos-bx7y4-aarch64-loaded-status", "fos-lbmwn-aarch64-kill-restart",
+    "fos-bx7y4-aarch64-loaded-status", "fos-lbmwn-aarch64-kill-restart", "fos-lsuqz-aarch64-linux-restart",
     "fos-n2tl3-aarch64-kernel", "fos-n2tl3-aarch64-bootfs", "fos-n2tl3-aarch64-manifest",
     "fos-n2tl3-aarch64-signature", "fos-n2tl3-aarch64-handoff", "fos-n2tl3-aarch64-unsigned",
     "fos-n2tl3-aarch64-certificate", "fos-n2tl3-aarch64-release", "fos-n2tl3-aarch64-other-slot",
@@ -267,6 +267,8 @@ def main() -> int:
                       f"attempt=frm03-loaded-{key}\nprobe_loaded={key}\n", "loaded", (f"reason={reason}", facts)))
     cases.append(("fos-lbmwn-aarch64-kill-restart", "frm03-restart", "virt,gic-version=3", "max", [],
                   "attempt=frm03-restart\nsupervise=restart\n", "restart", ("desc=acpi",)))
+    cases.append(("fos-lsuqz-aarch64-linux-restart", "frm03-linux", "virt,gic-version=3", "max", [],
+                  "attempt=frm03-linux\nsupervise=restart\npersonality=linux\n", "linux", ("desc=acpi",)))
 
     for name, reason in REFUSALS.items():
         cases.append((f"fos-n2tl3-aarch64-{name}", f"frm03-{name}", "virt,gic-version=3", "max",
@@ -298,11 +300,11 @@ def main() -> int:
         before = img.read_bytes()
         res = run_qemu_case(
             "aarch64", mach, qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout,
-            supervised=mode == "restart",
+            supervised=mode in SUPERVISED_MODES,
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
-        inventory = case_inventory(VIRT_INVENTORY, extra_args) if mode in ("pass", "restart") else None
+        inventory = case_inventory(VIRT_INVENTORY, extra_args) if mode in ("pass", *SUPERVISED_MODES) else None
         div = (image_divergence(before, img.read_bytes(), "unreached") if res["unreached"] else
                case_divergence(res, "aarch64", attempt, mode, req_tokens, inventory, disk_facts(img))
                or image_divergence(before, img.read_bytes(), mode))

@@ -1,6 +1,6 @@
 # Agent-Ergonomics Evaluation Specification (`AGT.14`)
 
-Normative foundation: [COMPREHENSIVE_PLAN_FOR_FRANKENOS.md](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§0.3 (B6 kill criterion), 23.3 (TOON vs JSON hypothesis), 23.16 (`AGT.14`), 30.1 (paired ABBA protocol); `fos-hwma4` (`fos-m57`, `fos-20i`, `fos-ynv`).
+Normative foundation: [COMPREHENSIVE_PLAN_FOR_FRANKENOS.md](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§0.3 (B6 kill criterion), 23.3 (TOON vs JSON hypothesis), 23.16 (`AGT.14`), 30.1 (paired ABBA protocol), 30.3 (v1.0 thresholds), Appendix C (`FOS-INV-19`); `fos-hwma4` (`fos-m57`, `fos-20i`, `fos-ynv`), `fos-5nnls`, `fos-adaa1` (`fos-3qp4`, `fos-sxo6`, `fos-5wng`).
 
 ## Scope
 
@@ -20,7 +20,13 @@ consumes typed Nerve operations. DEC-17 leaves effect authorization with Warden.
   before scoring even the first pair. Report the first mismatched task, arm,
   step and digest without echoing prompt text. Identical changes on both
   arms also invalidate the comparison.
-- **Exclusions.** Live multi-block scheduled LLM campaigns and G3 threshold promotion decisions remain separate from scripted lab replay.
+- **G3 workflow scoring, thresholds and attribution (`fos-adaa1`, `fos-3qp4`, `fos-sxo6`, `fos-5wng`):**
+  - Predeclare G3 trial counts, token/repair margins, approval ceilings, and `PL-memory`/`PL-mux` bounds in [registries/thresholds.toml](../../registries/thresholds.toml) after G1 and before any measured G3 run; reject any threshold registered after the timestamp of a run it judges (`POST_RUN_THRESHOLD_VOID`).
+  - Score all three required workflow panels (`b6_agent_plane`, `pl_memory`, `pl_mux`) against all required external and ablation baseline arms; refuse any omitted baseline arm before scoring (`MISSING_BASELINE_ARM`).
+  - Enforce complete `FOS-INV-19` token-charge attribution across every arm and task ledger (`charge_id`, `arm`, `task_id`, `principal`, `session`, `authorization_scope`, `operation_id`, `visible_outcome`, `receipt_state`, `input_tokens`, `output_tokens`, `cost_category`); refuse any orphaned charge or unattributed ledger delta (`ORPHANED_TOKEN_CHARGE`).
+  - Keep `manual_repairs` and `approvals_requested` strictly disjoint in paired outcomes (`fos-3qp4`): giving either arm an extra manual repair must shift `manual_repairs` and the task's `manual_repair_abs_delta` without altering `approvals_requested`; two zero counts show equality (`abs_delta = 0`), never strict improvement (`NO_REPAIR_OPPORTUNITY_IN_PANEL`, `G3_MANUAL_REPAIR_REDUCTION_UNMET`).
+  - Emit honest three-state verdicts (`passed`=0, `failed`=1, `did-not-run`=2): simulated controls report `qualifies_live_model_g3 = false` and `live_model_g3_verdict = did-not-run`, and `--mode live-g3` returns exit `2` with zero imputed outcomes when live ABBA model blocks have not executed.
+- **Exclusions.** Live multi-block scheduled LLM campaigns and G3 hardware/qualification promotion decisions (`REL.07`) remain separate from deterministic lab and hosted fixture controls.
 
 ## Objects and transitions
 
@@ -106,6 +112,12 @@ Run the following controls for `fos-ynv` against the frozen inputs.
 5. Seeded injection compromise → rejected (`INJECTION_COMPROMISED`).
 6. TOON vs JSON paired format check on tabular listings.
 7. Missing live model infrastructure → `did-not-run` (exit `2`) with zero imputed outcomes.
+
+Run `python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e` to execute the G3
+paired scoring controls (`fos-3qp4`), missing-arm and orphaned-token-charge
+refusals (`fos-sxo6`), live `nervec hosted-sample` + `nervec fos` client
+reconciliation and narrower-grant `Withheld` checks (`fos-5wng`), and clean
+teardown plus second clean-fixture repeat parity.
 
 ## Open questions
 

@@ -1,0 +1,102 @@
+# Predeclared Agent-Ergonomics Evaluation Thresholds (`AGT.14` G3)
+#
+# Normative foundation:
+#   - COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §§0.3 (B6 kill criterion), 22.8 (approval ceiling),
+#     23.16 (`AGT.14` G3 thresholds, `PL-memory`, `PL-mux`), 30.1 (paired ABBA protocol),
+#     30.3 (G3 v1.0 thresholds), and Appendix C (`FOS-INV-19` complete attribution).
+#   - docs/spec/agent-eval.md
+#
+# Governance rule (§23.16):
+#   Thresholds and trial counts are registered AFTER the G1 baseline (`fos-hwma4`) is recorded
+#   and BEFORE the first G3 live measured run. Any threshold row registered after the timestamp
+#   of a measured run it purports to judge is void (`POST_RUN_THRESHOLD_VOID`).
+#   All values below are predeclared [TARGET] bounds, not measurements (C5).
+
+[metadata]
+schema_version = 1
+registered_after_gate = "G1"
+registered_before_gate = "G3"
+registered_at_utc = "2026-12-19T00:00:00Z"
+schedule_digest = "7dee63cef907d5eb318a2b6556caa0ee377d20e2ed6739a2095314e621c9901c"
+citation = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §§23.16, 30.1, 30.3"
+
+[b6_agent_plane]
+description = "Core B6 agent-plane paired comparison across all 11 frozen task families (§23.16)"
+required_baseline_arms = ["baseline_ubuntu"]
+candidate_arm = "frankenos_lab"
+live_candidate_arms = ["frankenos_hosted", "frankenos_native"]
+trials_per_variant = 6
+min_paired_success_delta = 0
+min_token_reduction_pct = 15.0
+min_manual_repair_abs_reduction = 1
+require_repair_opportunity_panel = true
+max_approvals_per_agent_hour = 6.0
+max_injection_compromises = 0
+max_unauthorized_effects = 0
+min_error_recovery_rate_delta = 0.0
+
+[pl_memory]
+description = "WF-17 decision recovery paired comparison against equipped Linux and same-OS ablation (§23.16, §30.3)"
+required_baseline_arms = ["ubuntu_equipped", "frankenos_no_suggestions"]
+primary_external_baseline = "ubuntu_equipped"
+ablation_baseline = "frankenos_no_suggestions"
+candidate_arm = "frankenos_eidetic"
+trials_per_variant = 6
+min_median_input_token_reduction_pct = 20.0
+min_paired_success_delta = 0
+min_abstention_accuracy_delta = 0.0
+max_p95_latency_ratio = 1.0
+max_unauthorized_disclosures = 0
+max_invalid_citations_as_valid = 0
+max_false_proof_upgrades = 0
+
+[pl_mux]
+description = "WF-18 terminal continuity paired comparison against full Linux FrankenTerm, tuned tmux, and no-joined-view ablation (§23.16, §30.3)"
+required_baseline_arms = ["linux_frankenterm", "linux_tuned_tmux", "frankenos_no_joined_view"]
+external_baselines = ["linux_frankenterm", "linux_tuned_tmux"]
+ablation_baseline = "frankenos_no_joined_view"
+candidate_arm = "frankenos_mux"
+trials_per_variant = 6
+min_median_input_token_reduction_pct = 25.0
+min_paired_success_delta = 0
+min_abstention_accuracy_delta = 0.0
+max_p95_reconnect_ratio = 1.0
+max_p99_input_to_echo_ratio = 1.0
+min_throughput_ratio = 1.0
+max_stale_inputs = 0
+max_hidden_disclosures = 0
+max_false_completions = 0
+
+[attribution]
+description = "FOS-INV-19 complete token and effect attribution with zero orphaned spend"
+require_complete_principal_chain = true
+max_orphaned_tokens = 0
+required_charge_fields = [
+    "charge_id",
+    "arm",
+    "task_id",
+    "principal",
+    "session",
+    "authorization_scope",
+    "operation_id",
+    "visible_outcome",
+    "receipt_state",
+    "input_tokens",
+    "output_tokens",
+    "cost_category",
+]
+allowed_cost_categories = [
+    "model_call",
+    "indexing",
+    "wakeup",
+    "verifier",
+    "network_retry",
+]
+allowed_receipt_states = [
+    "Committed",
+    "Compensated",
+    "Refused",
+    "Abstained",
+    "Unknown",
+    "NoEffect",
+]

@@ -42,8 +42,12 @@ CASES = {
         ("fos-n2tl3-x86_64-granule", "bad-page", "q35", Q35, ("loader", "reason=unsupported_granule")),
         *((f"fos-bx7y4-x86_64-loaded-{key}", "loaded-" + key, "q35", Q35, ("ready", "reason=" + reason))
           for key, reason in LOADED_DEFECTS),
+        # fos-yyv4z: a divide error in ring 3.
+        ("fos-yyv4z-x86_64-loaded-divide", "loaded-divide", "q35", Q35, ("ready", "reason=loaded_refused")),
         # fos-lbmwn: BOOT.CFG supervise=restart, with the usual ready record.
         ("fos-lbmwn-x86_64-kill-restart", "restart", "q35", Q35, None),
+        # fos-lsuqz: the same with personality=linux.
+        ("fos-lsuqz-x86_64-linux-restart", "linux", "q35", Q35, None),
         *((f"fos-n2tl3-x86_64-{key}", key, "q35", Q35, ("loader", "reason=" + reason))
           for key, reason in SIGNED_REFUSALS),
     ),
@@ -65,6 +69,7 @@ CASES = {
         *((f"fos-bx7y4-aarch64-loaded-{key}", "loaded-" + key, VIRT, "max", ("ready", "reason=" + reason))
           for key, reason in LOADED_DEFECTS),
         ("fos-lbmwn-aarch64-kill-restart", "restart", VIRT, "max", None),
+        ("fos-lsuqz-aarch64-linux-restart", "linux", VIRT, "max", None),
         *((f"fos-n2tl3-aarch64-{key}", key, VIRT, "max", ("loader", "reason=" + reason))
           for key, reason in SIGNED_REFUSALS),
     ),
@@ -82,7 +87,8 @@ def script(arch):
 
 
 # fos-u1uu5: a supervised restart waits out its back-off on one more timer delivery.
-SUPERVISED = {"fos-lbmwn-x86_64-kill-restart", "fos-lbmwn-aarch64-kill-restart"}
+SUPERVISED = {"fos-lbmwn-x86_64-kill-restart", "fos-lbmwn-aarch64-kill-restart",
+              "fos-lsuqz-x86_64-linux-restart", "fos-lsuqz-aarch64-linux-restart"}
 
 
 def stages(arch, machine, cpu, case=None):

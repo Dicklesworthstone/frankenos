@@ -715,7 +715,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 38), ("aarch64", arm.EXPECTED, 42)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 40), ("aarch64", arm.EXPECTED, 43)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -937,7 +937,7 @@ class Lab06UnitTests(unittest.TestCase):
                   topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None,
                   proc: list[str] | None = None, mode: str = "pass", svc: list[str] | None = None) -> str | None:
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
-                          svc_lines=(svc_good if mode == "restart" else []) if svc is None else svc,
+                          svc_lines=(svc_good if mode in x86.SUPERVISED_MODES else []) if svc is None else svc,
                           acpi_lines=acpi_good if acpi is None else acpi,
                           topology_lines=topo_good if topo is None else topo,
                           proc_lines=proc_good if proc is None else proc,
@@ -1112,6 +1112,13 @@ class Lab06UnitTests(unittest.TestCase):
                     [kill.replace(":kill", ":exit"), *proc_good], [kill + " extra", *proc_good]):
             self.assertEqual(judge(good, proc=bad, mode="restart"), "loaded program line missing, repeated or different")
         self.assertEqual(judge(good, proc=[kill, *proc_good]), "loaded program line missing, repeated or different")
+        # fos-lsuqz: a Linux boot says so in both lines, and no other boot does.
+        linux = [line.replace("pages=335", "pages=510").replace(" ok", " personality=linux ok")
+                 for line in (kill, *proc_good)]
+        self.assertIsNone(judge(good, proc=linux, mode="linux"))
+        for proc, mode in (([kill, *proc_good], "linux"), ([linux[0], *proc_good], "linux"), ([kill, linux[1]], "linux"),
+                           (linux[1:], "linux"), (linux, "restart"), (linux[1:], "pass")):
+            self.assertEqual(judge(good, proc=proc, mode=mode), "loaded program line missing, repeated or different")
         # fos-u1uu5: its supervisor's eight records, in order, with the back-off between the two regions;
         # the judge names the first that differs. Any other boot reports none.
         def supervised(svc: list[str]) -> str | None:

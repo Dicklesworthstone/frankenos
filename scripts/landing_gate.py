@@ -666,6 +666,7 @@ ISOLATED = {
                 "fos_w4qs_x86_smp_line_reports_counts_missing_and_refusals",
                 "fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly",
                 "fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact",
+                "fos_lsuqz_x86_thread_state_starts_clear_and_takes_only_user_fs_bases",
             ],
         },
     ),

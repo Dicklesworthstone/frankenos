@@ -111,7 +111,7 @@ CASES = {
             "status=failed",
             "group=UnsafeLedger",
             "row=115",
-            "key=fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1423",
+            "key=fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1472",
             "reason=UnledgeredUnsafeSite",
         ),
     ),
