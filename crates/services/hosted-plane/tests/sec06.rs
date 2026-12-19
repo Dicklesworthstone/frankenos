@@ -79,6 +79,28 @@ fn fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer() {
         b.submit_vote(&sup_child_vote),
         Err(ApprovalError::DependentReviewerRefused { .. })
     ));
+
+    // Regression: re-issuing an operation_id with changed terms MUST invalidate prior admitted
+    // votes, and empty reviewer principal or empty nonce MUST fail closed!
+    let ch_changed = b.issue_challenge("op-1", "prop", "eff-NEW", "tgt", "comp", "n4", 13_000, 5_000);
+    assert_eq!(b.admitted_count("op-1"), 0);
+    let empty_rev_vote = ApprovalVote {
+        operation_id: "op-1".into(),
+        presented_compensation_summary: "comp".into(),
+        signed_challenge_digest: ch_changed.canonical_digest,
+        presence_nonce: "n4".into(),
+        reviewer: ReviewerIdentity {
+            principal_id: String::new(),
+            controller_chain: vec!["console".into()],
+            spawner_id: "init.supervisor".into(),
+        },
+        approved: true,
+        cast_at_ms: 13_500,
+    };
+    assert!(matches!(
+        b.submit_vote(&empty_rev_vote),
+        Err(ApprovalError::DependentReviewerRefused { .. })
+    ));
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -206,6 +206,34 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
     assert_eq!(cap3.fields["future_pub"].tag(), "Unknown");
     assert!(!String::from_utf8(cap3.canonical_bytes).unwrap().contains("unverified-future"));
 
+    // Regression: duplicate field keys MUST fail closed (preventing a later Public spec from
+    // overwriting a Secret/Withheld field), and mutating in-memory receipt fields MUST fail verify!
+    let dup_specs = vec![
+        CapsuleFieldSpec {
+            key: "dup".into(),
+            required_clearance: Clearance::Secret,
+            present: true,
+            value: canary.into(),
+            observed_cut: 2,
+            capture_lost: false,
+        },
+        CapsuleFieldSpec {
+            key: "dup".into(),
+            required_clearance: Clearance::Public,
+            present: true,
+            value: "spoof".into(),
+            observed_cut: 2,
+            capture_lost: false,
+        },
+    ];
+    assert!(matches!(
+        assemble_situation_capsule(&witness, Clearance::Public, &live2, 2, &dup_specs),
+        Err(PlaneError::InvalidInput(ref m)) if m.contains("duplicate capsule field key")
+    ));
+    let mut tampered_cap = cap2.clone();
+    tampered_cap.live_budget_spent = 0;
+    assert!(!verify_capsule_receipt(&tampered_cap));
+
     let _ = fs::remove_dir_all(&root);
 }
 

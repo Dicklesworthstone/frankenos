@@ -401,6 +401,11 @@ impl IdentityAuthority {
                             })
                     };
                     let enrollment_id = req("enrollment_id")?;
+                    if self.enrolled || self.consumed_enrollments.contains(&enrollment_id) {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness replay: duplicate first-authority enrollment `{enrollment_id}`"
+                        )));
+                    }
                     let record_host_id = req("host_id")?;
                     if record_host_id != self.host_id {
                         return Err(IdentityError::AuthorityUnavailable(format!(
@@ -414,6 +419,17 @@ impl IdentityAuthority {
                     let approval_fp = req("approval_pubkey_fp")?;
                     let recovery_key_id = req("recovery_key_id")?;
                     let recovery_fp = req("recovery_pubkey_fp")?;
+                    if login_key_id == approval_key_id
+                        || login_key_id == recovery_key_id
+                        || approval_key_id == recovery_key_id
+                        || login_fp == approval_fp
+                        || login_fp == recovery_fp
+                        || approval_fp == recovery_fp
+                    {
+                        return Err(IdentityError::AuthorityUnavailable(
+                            "corrupt Witness enroll record reuses key id or fingerprint".into(),
+                        ));
+                    }
                     let ep = rec
                         .payload
                         .get("epoch")
@@ -481,6 +497,13 @@ impl IdentityAuthority {
                     let principal_id = req("principal_id")?;
                     let pubkey_fp = req("pubkey_fp")?;
                     let delegator_key_id = req("delegator_key_id")?;
+                    if self.keys.contains_key(&key_id)
+                        || self.keys.values().any(|k| k.pubkey_fingerprint == pubkey_fp)
+                    {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness replay: duplicate delegated key `{key_id}` or fingerprint"
+                        )));
+                    }
                     let chain = rec
                         .payload
                         .get("delegator_chain")

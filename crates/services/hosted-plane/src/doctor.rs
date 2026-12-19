@@ -14,7 +14,7 @@ use crate::witness::{
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -70,26 +70,64 @@ impl ReadOnlyObserver {
         self.writes_attempted
     }
 
+    fn safe_join(&self, rel: &str) -> Result<PathBuf, PlaneError> {
+        let p = Path::new(rel);
+        if p.is_absolute() || rel.contains('\0') {
+            return Err(PlaneError::InvalidInput(format!(
+                "absolute or nul relative path refused: {rel}"
+            )));
+        }
+        let mut out = self.root.clone();
+        for comp in p.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    out.push(seg);
+                    if let Ok(meta) = fs::symlink_metadata(&out)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err(PlaneError::InvalidInput(format!(
+                            "symlink traversal refused during readonly diagnosis: {rel}"
+                        )));
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(PlaneError::InvalidInput(format!(
+                        "parent traversal refused during readonly diagnosis: {rel}"
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn read_bytes(&mut self, rel: &str) -> Result<Vec<u8>, PlaneError> {
         self.reads_performed = self.reads_performed.saturating_add(1);
-        fs::read(self.root.join(rel)).map_err(|e| PlaneError::Io(format!("read {rel}: {e}")))
+        let path = self.safe_join(rel)?;
+        fs::read(&path).map_err(|e| PlaneError::Io(format!("read {rel}: {e}")))
     }
 
     pub fn exists(&mut self, rel: &str) -> bool {
         self.reads_performed = self.reads_performed.saturating_add(1);
-        self.root.join(rel).exists()
+        self.safe_join(rel)
+            .ok()
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .is_some()
     }
 
     pub fn list_dir_files(&mut self, rel: &str) -> Result<Vec<String>, PlaneError> {
         self.reads_performed = self.reads_performed.saturating_add(1);
-        let dir = self.root.join(rel);
-        if !dir.is_dir() {
+        let Ok(dir) = self.safe_join(rel) else {
+            return Ok(Vec::new());
+        };
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return Ok(Vec::new());
         }
         let mut names = Vec::new();
         for ent in fs::read_dir(&dir).map_err(|e| PlaneError::Io(e.to_string()))? {
             let ent = ent.map_err(|e| PlaneError::Io(e.to_string()))?;
-            if ent.path().is_file()
+            let path = ent.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
                 && let Some(name) = ent.file_name().to_str()
             {
                 names.push(name.to_string());
@@ -101,14 +139,17 @@ impl ReadOnlyObserver {
 
     pub fn list_dir_subdirs(&mut self, rel: &str) -> Result<Vec<String>, PlaneError> {
         self.reads_performed = self.reads_performed.saturating_add(1);
-        let dir = self.root.join(rel);
-        if !dir.is_dir() {
+        let Ok(dir) = self.safe_join(rel) else {
+            return Ok(Vec::new());
+        };
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return Ok(Vec::new());
         }
         let mut names = Vec::new();
         for ent in fs::read_dir(&dir).map_err(|e| PlaneError::Io(e.to_string()))? {
             let ent = ent.map_err(|e| PlaneError::Io(e.to_string()))?;
-            if ent.path().is_dir()
+            let path = ent.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
                 && let Some(name) = ent.file_name().to_str()
             {
                 names.push(name.to_string());
@@ -151,14 +192,20 @@ pub fn snapshot_tree(root: &Path) -> Result<TreeDigestSnapshot, PlaneError> {
         entries.sort_by_key(|e| e.file_name());
         for ent in entries {
             let p = ent.path();
-            if p.is_dir() {
+            let meta = fs::symlink_metadata(&p).map_err(|e| PlaneError::Io(e.to_string()))?;
+            let rel = p
+                .strip_prefix(base)
+                .map_err(|e| PlaneError::InvalidInput(e.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&p).map_err(|e| PlaneError::Io(e.to_string()))?;
+                let target_s = target.to_string_lossy();
+                let digest = blake3_hex(format!("symlink:{target_s}").as_bytes());
+                out.insert(rel, (target_s.len(), digest));
+            } else if meta.is_dir() {
                 walk(base, &p, out)?;
-            } else if p.is_file() {
-                let rel = p
-                    .strip_prefix(base)
-                    .map_err(|e| PlaneError::InvalidInput(e.to_string()))?
-                    .to_string_lossy()
-                    .replace('\\', "/");
+            } else if meta.is_file() {
                 let bytes = fs::read(&p).map_err(|e| PlaneError::Io(e.to_string()))?;
                 let digest = blake3_hex(&bytes);
                 out.insert(rel, (bytes.len(), digest));
@@ -252,36 +299,43 @@ pub fn diagnose_profile_readonly(
         });
     } else {
         let raw = obs.read_bytes(witness_file)?;
-        let text = String::from_utf8_lossy(&raw);
         let mut prev_hash = GENESIS_HASH.to_string();
         let mut seq_expected = 1u64;
         let mut chain_err: Option<String> = None;
-        for (idx, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
+        match std::str::from_utf8(&raw) {
+            Err(_) => {
+                chain_err = Some("witness log contains invalid UTF-8 bytes".into());
             }
-            let Ok(doc) = parse_json(line) else {
-                chain_err = Some(format!("malformed json at line {}", idx + 1));
-                break;
-            };
-            let rec = match WitnessRecord::from_json(&doc) {
-                Ok(r) => r,
-                Err(e) => {
-                    chain_err = Some(format!("invalid witness record at line {}: {e}", idx + 1));
-                    break;
+            Ok(text) => {
+                for (idx, line) in text.lines().enumerate() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let Ok(doc) = parse_json(line) else {
+                        chain_err = Some(format!("malformed json at line {}", idx + 1));
+                        break;
+                    };
+                    let rec = match WitnessRecord::from_json(&doc) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            chain_err =
+                                Some(format!("invalid witness record at line {}: {e}", idx + 1));
+                            break;
+                        }
+                    };
+                    if rec.seq != seq_expected || rec.prev_hash != prev_hash {
+                        chain_err = Some(format!(
+                            "hash/sequence discontinuity at line {} (expected seq={seq_expected})",
+                            idx + 1
+                        ));
+                        break;
+                    }
+                    prev_hash = rec.record_hash.clone();
+                    verified_records.push(rec);
+                    seq_expected += 1;
+                    witness_count += 1;
                 }
-            };
-            if rec.seq != seq_expected || rec.prev_hash != prev_hash {
-                chain_err = Some(format!(
-                    "hash/sequence discontinuity at line {} (expected seq={seq_expected})",
-                    idx + 1
-                ));
-                break;
             }
-            prev_hash = rec.record_hash.clone();
-            verified_records.push(rec);
-            seq_expected += 1;
-            witness_count += 1;
         }
         if let Some(err) = chain_err {
             let mut missing = Vec::new();
@@ -325,8 +379,9 @@ pub fn diagnose_profile_readonly(
         });
     } else if obs.exists("atlas/projection.json") {
         let raw = obs.read_bytes("atlas/projection.json")?;
-        let text = String::from_utf8_lossy(&raw);
-        let parsed = parse_json(&text).ok();
+        let parsed = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|text| parse_json(text).ok());
         let proj_head = parsed
             .as_ref()
             .and_then(|v| v.get("witness_head"))
@@ -374,8 +429,9 @@ pub fn diagnose_profile_readonly(
         }
     } else if obs.exists("atlas.view") {
         let raw = obs.read_bytes("atlas.view")?;
-        let text = String::from_utf8_lossy(&raw);
-        let parsed = parse_json(&text).ok();
+        let parsed = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|text| parse_json(text).ok());
         let view_head = parsed
             .as_ref()
             .and_then(|v| v.get("witness_head_hash"))
@@ -459,7 +515,7 @@ pub fn diagnose_profile_readonly(
                 let actual = blake3_hex(&bytes);
                 let actual_hex = actual.strip_prefix("blake3:").unwrap_or(&actual);
                 verified_obj_count += 1;
-                if actual_hex != fname {
+                if actual_hex != fname || !actual_hex.starts_with(&fan) {
                     corrupt_objects.push(format!("{domain}/{fname}"));
                 }
             }

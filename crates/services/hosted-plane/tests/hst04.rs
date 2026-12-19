@@ -108,12 +108,27 @@ fn fos_koil_omitting_one_interval_from_two_week_shadow_run_withholds_credit() {
     assert_eq!(div_rep.divergent_intervals, vec![10]);
 
     // Legacy service mutation on day 2 -> MUST withhold credit!
-    let mut mutd = full;
+    let mut mutd = full.clone();
     mutd[1].legacy_service_mutated = true;
     let mut_rep = evaluate_shadow_window(&mutd);
     assert!(!mut_rep.agreement_credit_granted);
     assert_eq!(mut_rep.verdict, ShadowVerdict::LegacyServiceMutated);
     assert_eq!(mut_rep.mutated_intervals, vec![2]);
+
+    // Regression: legacy service mutation on a duplicate interval MUST NOT be masked by duplicate handling!
+    let mut dup_mut = full;
+    dup_mut.push(ShadowInterval {
+        day: 3,
+        checked_ops: 30,
+        agreed_ops: 30,
+        divergent_ops: 0,
+        legacy_service_mutated: true,
+    });
+    let dup_mut_rep = evaluate_shadow_window(&dup_mut);
+    assert!(!dup_mut_rep.agreement_credit_granted);
+    assert_eq!(dup_mut_rep.verdict, ShadowVerdict::LegacyServiceMutated);
+    assert_eq!(dup_mut_rep.mutated_intervals, vec![3]);
+    assert_eq!(dup_mut_rep.duplicate_intervals, vec![3]);
 }
 
 #[test]

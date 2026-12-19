@@ -9,7 +9,19 @@ use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::hint::black_box;
 use std::path::Path;
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    black_box(diff) == 0
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewerIdentity {
@@ -148,6 +160,15 @@ impl ApprovalBroker {
             expires_at_ms,
             canonical_digest,
         };
+        let terms_changed = self.challenges.get(operation_id).is_some_and(|prev| {
+            prev.proposer_id != proposer_id
+                || prev.effect_identity != effect_identity
+                || prev.target_summary != target_summary
+                || prev.compensation_summary != compensation_summary
+        });
+        if terms_changed {
+            self.admitted_votes.remove(operation_id);
+        }
         self.challenges.insert(operation_id.to_string(), ch.clone());
         ch
     }
@@ -171,7 +192,10 @@ impl ApprovalBroker {
         }
 
         // Reject stale or replayed presence vote (`fos-x5o8`)
-        if vote.presence_nonce != ch.presence_nonce || self.spent_nonces.contains(&vote.presence_nonce) {
+        if vote.presence_nonce.is_empty()
+            || !ct_eq(vote.presence_nonce.as_bytes(), ch.presence_nonce.as_bytes())
+            || self.spent_nonces.contains(&vote.presence_nonce)
+        {
             return Err(ApprovalError::StalePresenceReplay {
                 nonce: vote.presence_nonce.clone(),
             });
@@ -187,15 +211,26 @@ impl ApprovalBroker {
             &vote.presence_nonce,
             ch.expires_at_ms,
         );
-        if recomputed != ch.canonical_digest || vote.signed_challenge_digest != ch.canonical_digest {
+        if !ct_eq(recomputed.as_bytes(), ch.canonical_digest.as_bytes())
+            || !ct_eq(
+                vote.signed_challenge_digest.as_bytes(),
+                ch.canonical_digest.as_bytes(),
+            )
+        {
             return Err(ApprovalError::ChallengeSummaryMismatch {
                 expected_digest: ch.canonical_digest.clone(),
                 observed_digest: recomputed,
             });
         }
 
-        // Reject proposer itself or any reviewer controlled by proposer (`fos-x5o8`)!
+        // Reject empty reviewer identity, proposer itself, or any reviewer controlled by proposer (`fos-x5o8`)!
         // Sharing ONLY a registered neutral spawner is explicitly permitted.
+        if vote.reviewer.principal_id.is_empty() {
+            return Err(ApprovalError::DependentReviewerRefused {
+                reviewer: String::new(),
+                reason: "empty reviewer principal_id".into(),
+            });
+        }
         if vote.reviewer.principal_id == ch.proposer_id {
             return Err(ApprovalError::DependentReviewerRefused {
                 reviewer: vote.reviewer.principal_id.clone(),

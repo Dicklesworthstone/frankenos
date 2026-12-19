@@ -281,6 +281,9 @@ pub fn evaluate_shadow_window(intervals: &[ShadowInterval]) -> ShadowComparisonR
     let mut total_agreed_ops = 0u64;
 
     for iv in intervals {
+        if iv.legacy_service_mutated {
+            mutated_intervals.push(iv.day);
+        }
         if iv.day == 0 || iv.day > SHADOW_DAYS {
             divergent_intervals.push(iv.day);
             continue;
@@ -291,12 +294,9 @@ pub fn evaluate_shadow_window(intervals: &[ShadowInterval]) -> ShadowComparisonR
         }
         total_checked_ops = total_checked_ops.saturating_add(iv.checked_ops);
         total_agreed_ops = total_agreed_ops.saturating_add(iv.agreed_ops);
-        if iv.legacy_service_mutated {
-            mutated_intervals.push(iv.day);
-        }
         if iv.checked_ops == 0
             || iv.divergent_ops > 0
-            || iv.agreed_ops.saturating_add(iv.divergent_ops) != iv.checked_ops
+            || iv.agreed_ops.checked_add(iv.divergent_ops) != Some(iv.checked_ops)
         {
             divergent_intervals.push(iv.day);
         }

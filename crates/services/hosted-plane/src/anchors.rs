@@ -8,7 +8,24 @@ use crate::json::{JsonValue, parse_json};
 use crate::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hint::black_box;
 use std::path::Path;
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    black_box(diff) == 0
+}
+
+fn u64_to_json_i64(val: u64, field: &str) -> Result<i64, PlaneError> {
+    i64::try_from(val)
+        .map_err(|_| PlaneError::InvalidInput(format!("{field} exceeds i64::MAX: {val}")))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnknownReason {
@@ -168,7 +185,7 @@ pub fn verify_anchor(
         )
         .as_bytes(),
     );
-    if expected_anchor != anchor.anchor_digest {
+    if !ct_eq(expected_anchor.as_bytes(), anchor.anchor_digest.as_bytes()) {
         return Err(PlaneError::ChainTampered("anchor_digest corrupted".into()));
     }
     let outcome = query_as_of(witness, retention_floor_seq, anchor.cut_seq, &anchor.table)?;
@@ -179,13 +196,13 @@ pub fn verify_anchor(
             result_hash,
             ..
         } => {
-            if cut_hash != &anchor.cut_hash {
+            if !ct_eq(cut_hash.as_bytes(), anchor.cut_hash.as_bytes()) {
                 return Err(PlaneError::ChainTampered(format!(
                     "DivergentChainAtSequence: seq {cut_seq} expected {} observed {cut_hash}",
                     anchor.cut_hash
                 )));
             }
-            if result_hash != &anchor.result_hash {
+            if !ct_eq(result_hash.as_bytes(), anchor.result_hash.as_bytes()) {
                 return Err(PlaneError::ChainTampered(format!(
                     "AnchorResultHashMismatch: seq {cut_seq} expected {} observed {result_hash}",
                     anchor.result_hash
@@ -245,13 +262,14 @@ impl AllowanceLedger {
                 self.remaining()
             )));
         }
+        let units_i64 = u64_to_json_i64(units, "allowance_units")?;
         witness.append(
             op_id,
             principal,
             WitnessKind::OpIntent,
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("allowance.spend")),
-                ("allowance_units", JsonValue::Int(units as i64)),
+                ("allowance_units", JsonValue::Int(units_i64)),
             ]),
         )?;
         witness.append(
@@ -260,7 +278,7 @@ impl AllowanceLedger {
             WitnessKind::OpCommit,
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("allowance.spend")),
-                ("allowance_units", JsonValue::Int(units as i64)),
+                ("allowance_units", JsonValue::Int(units_i64)),
                 ("effect_result", JsonValue::str_val("allowance_spent")),
             ]),
         )?;
@@ -339,11 +357,14 @@ pub fn export_checkpoint_closure(
         .as_bytes(),
     );
 
+    let prefix_seq_i64 = u64_to_json_i64(prefix_seq, "prefix_seq")?;
+    let granted_units_i64 = u64_to_json_i64(granted_units, "granted_units")?;
+    let _ = u64_to_json_i64(allowance.spent_units, "spent_units")?;
     let bundle_json = JsonValue::obj(vec![
         ("schema", JsonValue::Int(1)),
-        ("prefix_seq", JsonValue::Int(prefix_seq as i64)),
+        ("prefix_seq", JsonValue::Int(prefix_seq_i64)),
         ("head_hash", JsonValue::str_val(&head_hash)),
-        ("granted_units", JsonValue::Int(granted_units as i64)),
+        ("granted_units", JsonValue::Int(granted_units_i64)),
         ("component_digests", component_digests),
         ("closure_digest", JsonValue::str_val(&closure_digest)),
         (
@@ -401,14 +422,25 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
     let components = doc
         .get("components")
         .ok_or_else(|| PlaneError::InvalidInput("missing components".into()))?;
+    if let JsonValue::Object(map) = comp_digests {
+        for k in map.keys() {
+            if !EXPORT_REQUIRED_COMPONENTS.contains(&k.as_str()) {
+                return Err(PlaneError::ChainTampered(format!(
+                    "UnexpectedCheckpointComponentDigest: {k}"
+                )));
+            }
+        }
+    } else {
+        return Err(PlaneError::InvalidInput(
+            "component_digests must be an object".into(),
+        ));
+    }
     if let JsonValue::Object(map) = components {
-        if map.len() > EXPORT_REQUIRED_COMPONENTS.len() {
-            for k in map.keys() {
-                if !EXPORT_REQUIRED_COMPONENTS.contains(&k.as_str()) {
-                    return Err(PlaneError::ChainTampered(format!(
-                        "UnexpectedCheckpointComponent: {k}"
-                    )));
-                }
+        for k in map.keys() {
+            if !EXPORT_REQUIRED_COMPONENTS.contains(&k.as_str()) {
+                return Err(PlaneError::ChainTampered(format!(
+                    "UnexpectedCheckpointComponent: {k}"
+                )));
             }
         }
     } else {
@@ -428,7 +460,7 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
                 PlaneError::ChainTampered(format!("MissingCheckpointComponentDigest: {name}"))
             })?;
         let actual = blake3_hex(comp.to_canonical_string().as_bytes());
-        if actual != declared {
+        if !ct_eq(actual.as_bytes(), declared.as_bytes()) {
             return Err(PlaneError::ChainTampered(format!(
                 "ComponentDigestMismatch:{name}"
             )));
@@ -448,7 +480,7 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
         )
         .as_bytes(),
     );
-    if recomputed_closure != declared_closure {
+    if !ct_eq(recomputed_closure.as_bytes(), declared_closure.as_bytes()) {
         return Err(PlaneError::ChainTampered("ClosureDigestMismatch".into()));
     }
 
@@ -468,19 +500,25 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
         records.push(WitnessRecord::from_json(item)?);
     }
     let replayed_head = verify_prefix_chain(&records, prefix_seq)?;
-    if replayed_head != head_hash {
+    if !ct_eq(replayed_head.as_bytes(), head_hash.as_bytes()) {
         return Err(PlaneError::ChainTampered("ReplayedHeadHashMismatch".into()));
     }
 
     // Independently rebuild Atlas & AllowanceLedger from the verified Witness prefix!
     let replayed_atlas = HostedAtlas::rebuild_from_records(&records)?;
     let replayed_atlas_digest = blake3_hex(replayed_atlas.to_query_json().to_canonical_string().as_bytes());
-    if replayed_atlas_digest != verified_digests["atlas_checkpoint"] {
+    if !ct_eq(
+        replayed_atlas_digest.as_bytes(),
+        verified_digests["atlas_checkpoint"].as_bytes(),
+    ) {
         return Err(PlaneError::ChainTampered("AtlasCheckpointReplayMismatch".into()));
     }
     let replayed_allowance = AllowanceLedger::replay_from_records(&records, granted_units);
     let replayed_al_digest = blake3_hex(replayed_allowance.to_json().to_canonical_string().as_bytes());
-    if replayed_al_digest != verified_digests["allowance_ledger"] {
+    if !ct_eq(
+        replayed_al_digest.as_bytes(),
+        verified_digests["allowance_ledger"].as_bytes(),
+    ) {
         return Err(PlaneError::ChainTampered("AllowanceLedgerReplayMismatch".into()));
     }
 

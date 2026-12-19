@@ -137,6 +137,12 @@ impl HostedAtlas {
                 rec.seq
             )));
         }
+        if rec.prev_hash != self.witness_head_hash {
+            return Err(PlaneError::ChainTampered(format!(
+                "atlas hash chain discontinuity at seq {}: expected prev_hash {}, got {}",
+                rec.seq, self.witness_head_hash, rec.prev_hash
+            )));
+        }
         match rec.kind {
             WitnessKind::SessionRegister => {
                 let session_id = req_str(&rec.payload, "session_id")?;

@@ -4,11 +4,28 @@
 //! unknown-usage cancellation reconciliation, clearance-scoped situation
 //! capsules, and four strictly distinct epistemic states.
 
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
+use std::hint::black_box;
 use std::path::Path;
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    black_box(diff) == 0
+}
+
+fn u64_to_json_i64(val: u64, field: &str) -> Result<i64, PlaneError> {
+    i64::try_from(val)
+        .map_err(|_| PlaneError::InvalidInput(format!("{field} exceeds i64::MAX: {val}")))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BudgetError {
@@ -95,7 +112,10 @@ impl BudgetLedger {
     }
 
     pub fn carved_total(&self) -> u64 {
-        self.child_carves.values().copied().sum()
+        self.child_carves
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add)
     }
 
     pub fn unsettled_exposure_total(&self) -> u64 {
@@ -107,7 +127,7 @@ impl BudgetLedger {
                 }
                 ReservationState::Settled { .. } => None,
             })
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Available spendable/carvable slice excluding protected cleanup & final-turn reserves.
@@ -248,7 +268,10 @@ impl BudgetLedger {
                 available: avail,
             });
         }
-        self.spent += amount;
+        self.spent = self
+            .spent
+            .checked_add(amount)
+            .ok_or_else(|| BudgetError::ConservationViolation("spent overflow".into()))?;
         self.verify_conservation()?;
         Ok(self.spent)
     }
@@ -377,11 +400,23 @@ pub fn assemble_situation_capsule(
         )));
     }
     let current_cut = witness.head_seq();
+    let current_cut_i64 = u64_to_json_i64(current_cut, "witness_seq")?;
+    let live_capture_seq_i64 = u64_to_json_i64(live_state.capture_seq, "live_capture_seq")?;
+    let live_budget_spent_i64 = u64_to_json_i64(live_state.budget_spent, "live_budget_spent")?;
+    let live_budget_available_i64 =
+        u64_to_json_i64(live_state.budget_available, "live_budget_available")?;
     let witness_hash = witness.head_hash().to_string();
     let mut fields = BTreeMap::new();
     let mut json_fields = Vec::new();
 
     for spec in specs {
+        if fields.contains_key(&spec.key) {
+            return Err(PlaneError::InvalidInput(format!(
+                "duplicate capsule field key `{}`",
+                spec.key
+            )));
+        }
+        let _ = u64_to_json_i64(spec.observed_cut, "observed_cut")?;
         let ev = if caller_clearance < spec.required_clearance {
             // Strictly omit secret value AND existence/staleness oracle (`FOS-INV-38`).
             EpistemicValue::Withheld {
@@ -416,11 +451,11 @@ pub fn assemble_situation_capsule(
 
     let doc = JsonValue::obj(vec![
         ("schema", JsonValue::Int(1)),
-        ("witness_seq", JsonValue::Int(current_cut as i64)),
+        ("witness_seq", JsonValue::Int(current_cut_i64)),
         ("witness_hash", JsonValue::str_val(&witness_hash)),
-        ("live_capture_seq", JsonValue::Int(live_state.capture_seq as i64)),
-        ("live_budget_spent", JsonValue::Int(live_state.budget_spent as i64)),
-        ("live_budget_available", JsonValue::Int(live_state.budget_available as i64)),
+        ("live_capture_seq", JsonValue::Int(live_capture_seq_i64)),
+        ("live_budget_spent", JsonValue::Int(live_budget_spent_i64)),
+        ("live_budget_available", JsonValue::Int(live_budget_available_i64)),
         ("fields", JsonValue::obj(json_fields)),
     ]);
     let canonical_bytes = doc.to_canonical_string().into_bytes();
@@ -437,7 +472,38 @@ pub fn assemble_situation_capsule(
 }
 
 pub fn verify_capsule_receipt(receipt: &SituationCapsuleReceipt) -> bool {
-    blake3_hex(&receipt.canonical_bytes) == receipt.receipt_digest
+    let actual = blake3_hex(&receipt.canonical_bytes);
+    if !ct_eq(actual.as_bytes(), receipt.receipt_digest.as_bytes()) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&receipt.canonical_bytes) else {
+        return false;
+    };
+    let Ok(doc) = parse_json(text) else {
+        return false;
+    };
+    if doc.get("schema").and_then(JsonValue::as_u64) != Some(1)
+        || doc.get("witness_seq").and_then(JsonValue::as_u64) != Some(receipt.witness_seq)
+        || doc.get("witness_hash").and_then(JsonValue::as_str) != Some(receipt.witness_hash.as_str())
+        || doc.get("live_capture_seq").and_then(JsonValue::as_u64)
+            != Some(receipt.live_capture_seq)
+        || doc.get("live_budget_spent").and_then(JsonValue::as_u64)
+            != Some(receipt.live_budget_spent)
+    {
+        return false;
+    }
+    let Some(JsonValue::Object(encoded_fields)) = doc.get("fields") else {
+        return false;
+    };
+    if encoded_fields.len() != receipt.fields.len() {
+        return false;
+    }
+    for (k, ev) in &receipt.fields {
+        if encoded_fields.get(k) != Some(&ev.to_json()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Integrated `AGT.08` + `AGT.09` runner (`fos-ocvk`, `fos-dbon`, `fos-gy2p`, `fos-iqra`).

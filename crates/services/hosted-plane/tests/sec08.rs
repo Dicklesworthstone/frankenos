@@ -240,6 +240,69 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
         reopened.describe_session_json(&bound.session_id),
         Err(IdentityError::AuthorityUnavailable(_))
     ));
+
+    // Regression: a forged Witness log attempting a second enroll or re-registering a revoked
+    // delegated key ID MUST fail closed on replay rather than un-revoking keys!
+    let dir3 = env::temp_dir().join(format!("fos-sec08-replay-dup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir3);
+    fs::create_dir_all(&dir3).unwrap();
+    let jail3 = ProfileJail::open(&dir3).unwrap();
+    let mut w3 = HostedWitness::open(&jail3, "witness.log").unwrap();
+    w3.append(
+        "sec08-1",
+        "system/init",
+        hosted_plane::witness::WitnessKind::OpCommit,
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val("identity.enroll_first_authority")),
+            ("epoch", JsonValue::Int(1)),
+            ("enrollment_id", JsonValue::str_val("e1")),
+            ("host_id", JsonValue::str_val("h1")),
+            ("login_key_id", JsonValue::str_val("k-login")),
+            ("login_pubkey_fp", JsonValue::str_val("fp-1")),
+            ("approval_key_id", JsonValue::str_val("k-appr")),
+            ("approval_pubkey_fp", JsonValue::str_val("fp-2")),
+            ("recovery_key_id", JsonValue::str_val("k-rec")),
+            ("recovery_pubkey_fp", JsonValue::str_val("fp-3")),
+        ]),
+    )
+    .unwrap();
+    w3.append(
+        "sec08-2",
+        "human/admin",
+        hosted_plane::witness::WitnessKind::OpCommit,
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val("identity.revoke_key")),
+            ("epoch", JsonValue::Int(2)),
+            ("key_id", JsonValue::str_val("k-login")),
+        ]),
+    )
+    .unwrap();
+    w3.append(
+        "sec08-3",
+        "human/admin",
+        hosted_plane::witness::WitnessKind::OpCommit,
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val("identity.register_delegated_key")),
+            ("epoch", JsonValue::Int(2)),
+            ("delegator_key_id", JsonValue::str_val("k-appr")),
+            ("key_id", JsonValue::str_val("k-login")),
+            ("principal_id", JsonValue::str_val("agent/resurrect")),
+            ("pubkey_fp", JsonValue::str_val("fp-new")),
+            (
+                "delegator_chain",
+                JsonValue::Array(vec![
+                    JsonValue::str_val("human/admin"),
+                    JsonValue::str_val("agent/resurrect"),
+                ]),
+            ),
+        ]),
+    )
+    .unwrap();
+    assert!(matches!(
+        IdentityAuthority::try_open("h1", "ch1", w3),
+        Err(IdentityError::AuthorityUnavailable(ref m)) if m.contains("duplicate delegated key")
+    ));
+    let _ = fs::remove_dir_all(&dir3);
     let _ = fs::remove_dir_all(&dir2);
     let _ = fs::remove_dir_all(&dir);
 }

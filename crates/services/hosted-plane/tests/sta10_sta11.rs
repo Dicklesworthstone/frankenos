@@ -128,6 +128,14 @@ fn fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons() {
         }
     );
 
+    // Regression: HostedAtlas::apply MUST reject hash-chain prev_hash discontinuities!
+    let mut bad_records = witness.records().to_vec();
+    bad_records[1].prev_hash = "blake3:0000000000000000000000000000000000000000000000000000000000000000".into();
+    assert!(matches!(
+        HostedAtlas::rebuild_from_records(&bad_records),
+        Err(PlaneError::ChainTampered(ref m)) if m.contains("hash chain discontinuity")
+    ));
+
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&div_root);
 }
@@ -173,6 +181,24 @@ fn fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_resto
     assert!(matches!(
         restored.allowance.spend(&mut restored.witness, "spend-dup", "agent:a", 1, false),
         Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceExhausted")
+    ));
+
+    // Regression: unexpected extra component_digests entry MUST fail closed, AND
+    // allowance units > i64::MAX MUST fail closed instead of wrapping negative!
+    let mut extra_digest = parse_json(std::str::from_utf8(&e1.canonical_bytes).unwrap()).unwrap();
+    if let JsonValue::Object(ref mut obj) = extra_digest
+        && let Some(JsonValue::Object(digs)) = obj.get_mut("component_digests")
+    {
+        digs.insert("rogue_component".into(), JsonValue::str_val("blake3:deadbeef"));
+    }
+    assert!(matches!(
+        verify_export_closure(extra_digest.to_canonical_string().as_bytes()),
+        Err(PlaneError::ChainTampered(ref m)) if m.contains("UnexpectedCheckpointComponentDigest")
+    ));
+    let mut huge_ledger = AllowanceLedger::replay_from_records(&[], u64::MAX);
+    assert!(matches!(
+        huge_ledger.spend(&mut witness, "spend-overflow", "agent:a", (i64::MAX as u64) + 1, false),
+        Err(PlaneError::InvalidInput(ref m)) if m.contains("i64::MAX")
     ));
 
     let _ = fs::remove_dir_all(&src_root);
