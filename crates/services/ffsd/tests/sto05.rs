@@ -735,6 +735,7 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         l_acq.contains("\"ok\":true")
             && l_acq.contains("\"lease_id\":1")
             && l_acq.contains("\"token\":\"e1:g3:s1\"")
+            && l_acq.contains("\"live\":true")
             && l_acq.contains("\"replayed\":false"),
         "{l_acq}"
     );
@@ -744,7 +745,9 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         "{\"op\":\"lease_acquire\",\"client_id\":\"c2\",\"mount_gen\":3,\"op_id\":\"la-1\",\"path\":\"/home/agent/sub\",\"reason\":\"edit-sub\"}",
     );
     assert!(
-        l_dup.contains("\"replayed\":true") && l_dup.contains("\"token\":\"e1:g3:s1\""),
+        l_dup.contains("\"replayed\":true")
+            && l_dup.contains("\"live\":true")
+            && l_dup.contains("\"token\":\"e1:g3:s1\""),
         "{l_dup}"
     );
     assert!(
@@ -754,13 +757,17 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         .contains("IDEMPOTENCY_CONFLICT")
     );
     // Foreign client `watcher` is fenced on direct write, `..`-aliased write, ancestor rename,
-    // move into leased subtree, overlapping ancestor lease, and foreign release!
+    // move into leased subtree, overlapping ancestor lease, and foreign release, and errors
+    // redact foreign principal identity (`FOS-INV-38`).
+    let fenced_write = srv.handle_line(&format!(
+        "{{\"op\":\"write\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent/sub/intrude.txt\",\"data_hex\":\"{}\"}}",
+        encode_hex(b"bad")
+    ));
     assert!(
-        srv.handle_line(&format!(
-            "{{\"op\":\"write\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent/sub/intrude.txt\",\"data_hex\":\"{}\"}}",
-            encode_hex(b"bad")
-        ))
-        .contains("LEASE_CONFLICT")
+        fenced_write.contains("LEASE_CONFLICT")
+            && !fenced_write.contains("\"c2\"")
+            && !fenced_write.contains("`c2`"),
+        "expected redacted LEASE_CONFLICT without foreign holder: {fenced_write}"
     );
     assert!(
         srv.handle_line(&format!(
@@ -781,11 +788,12 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         )
         .contains("LEASE_CONFLICT")
     );
+    let fenced_acq = srv.handle_line(
+        "{\"op\":\"lease_acquire\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent\"}",
+    );
     assert!(
-        srv.handle_line(
-            "{\"op\":\"lease_acquire\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent\"}"
-        )
-        .contains("LEASE_CONFLICT")
+        fenced_acq.contains("LEASE_CONFLICT") && !fenced_acq.contains("`c2`"),
+        "expected redacted lease_acquire conflict: {fenced_acq}"
     );
     assert!(
         srv.handle_line(
@@ -837,12 +845,15 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
     );
     assert_eq!(srv.active_watch_count(), 1);
     assert_eq!(srv.active_lease_count(), 0);
-    // Successor `watcher` can now acquire `/home/agent/sub` and release it cleanly!
+    // Successor `watcher` can now acquire `/home/agent/sub` with op_id, release it, and a stale
+    // op_id replay after release MUST honestly report `"live":false` instead of a live lease!
     let l_succ = srv.handle_line(
-        "{\"op\":\"lease_acquire\",\"client_id\":\"watcher\",\"mount_gen\":3,\"path\":\"/home/agent/sub\",\"reason\":\"takeover\"}",
+        "{\"op\":\"lease_acquire\",\"client_id\":\"watcher\",\"mount_gen\":3,\"op_id\":\"la-succ\",\"path\":\"/home/agent/sub\",\"reason\":\"takeover\"}",
     );
     assert!(
-        l_succ.contains("\"ok\":true") && l_succ.contains("\"lease_id\":2"),
+        l_succ.contains("\"ok\":true")
+            && l_succ.contains("\"lease_id\":2")
+            && l_succ.contains("\"live\":true"),
         "{l_succ}"
     );
     assert!(
@@ -852,6 +863,32 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         .contains("\"released\":true")
     );
     assert_eq!(srv.active_lease_count(), 0);
+    let l_stale_replay = srv.handle_line(
+        "{\"op\":\"lease_acquire\",\"client_id\":\"watcher\",\"mount_gen\":3,\"op_id\":\"la-succ\",\"path\":\"/home/agent/sub\",\"reason\":\"takeover\"}",
+    );
+    assert!(
+        l_stale_replay.contains("\"ok\":true")
+            && l_stale_replay.contains("\"replayed\":true")
+            && l_stale_replay.contains("\"live\":false")
+            && srv.active_lease_count() == 0,
+        "replayed released lease must report live=false without resurrecting: {l_stale_replay}"
+    );
+    // Fingerprint delimiter collision control: embedded `|` in path vs dst MUST trigger IDEMPOTENCY_CONFLICT!
+    assert!(
+        srv.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"watcher\",\"mount_gen\":3,\"op_id\":\"pipe-fp\",\"path\":\"/home/agent/a|b\",\"data_hex\":\"{}\"}}",
+            encode_hex(b"ok")
+        ))
+        .contains("\"ok\":true")
+    );
+    let fp_collide = srv.handle_line(&format!(
+        "{{\"op\":\"write\",\"client_id\":\"watcher\",\"mount_gen\":3,\"op_id\":\"pipe-fp\",\"path\":\"/home/agent/a\",\"dst\":\"b\",\"data_hex\":\"{}\"}}",
+        encode_hex(b"ok")
+    ));
+    assert!(
+        fp_collide.contains("IDEMPOTENCY_CONFLICT"),
+        "pipe-delimited field boundary collision must fail closed: {fp_collide}"
+    );
     let refused = srv.handle_line("{\"op\":\"ping\",\"client_id\":\"c2\",\"mount_gen\":3}");
     assert!(refused.contains("ACTIVATION_CANCELLED"), "{refused}");
     drop(srv);
@@ -1029,4 +1066,139 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
     raw[1024 + 0x39] = 0;
     std::fs::write(&img.0, &raw).expect("write corrupt");
     assert!(Ext4SocketServer::open(&img.0, 4).is_err());
+}
+
+#[test]
+fn ext4_corrupt_inode_extent_and_append_fail_closed() {
+    use ffsd::device::BLOCK_SIZE;
+    use ffsd::ext4_fs::{
+        EXT4_INODE_SIZE, Ext4Volume, FIRST_DATA_BLOCK_NUM, INODE_TABLE_START_BLOCK,
+    };
+
+    let mut vol = Ext4Volume::format_memory(64, "corrupt-guard").expect("format");
+    let ino = vol
+        .write_file("/hello.txt", b"original-payload")
+        .expect("write");
+    assert_eq!(
+        vol.read_file("/hello.txt").expect("read"),
+        b"original-payload"
+    );
+    // Appending to a genuinely missing file creates it cleanly.
+    vol.append_file("/created_by_append.txt", b"fresh")
+        .expect("append create");
+    assert_eq!(
+        vol.read_file("/created_by_append.txt").expect("read fresh"),
+        b"fresh"
+    );
+
+    let base_bytes = vol.to_bytes();
+    let inode_off =
+        (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + ((ino as usize) - 1) * EXT4_INODE_SIZE;
+
+    // 1. Out-of-bounds directory entry inode (`0x10_0000`, far beyond 4 KiB inode bitmap)
+    // must return Err rather than panicking in `get_bitmap_bit`.
+    let mut bad_dir_ino = base_bytes.clone();
+    let root_blk_off = (FIRST_DATA_BLOCK_NUM as usize) * BLOCK_SIZE;
+    // Third entry after `.` (12) and `..` (12) is `/hello.txt` at offset 24.
+    assert_eq!(
+        u32::from_le_bytes(
+            bad_dir_ino[root_blk_off + 24..root_blk_off + 28]
+                .try_into()
+                .unwrap()
+        ),
+        ino
+    );
+    bad_dir_ino[root_blk_off + 24..root_blk_off + 28]
+        .copy_from_slice(&0x0010_0000u32.to_le_bytes());
+    let v_bad_dir = Ext4Volume::open_bytes(&bad_dir_ino).expect("open bytes");
+    assert!(
+        v_bad_dir.read_file("/hello.txt").is_err(),
+        "OOB inode must fail closed"
+    );
+    assert!(
+        v_bad_dir.stat("/hello.txt").is_err(),
+        "OOB stat must fail closed"
+    );
+
+    // 2. Out-of-range extent physical start (`999_999`, `0` superblock, and `u32::MAX` overflow)
+    // must fail closed without panicking or reading metadata blocks.
+    for bad_phys in [999_999u32, 0u32, u32::MAX] {
+        let mut bad_ext = base_bytes.clone();
+        bad_ext[inode_off + 0x3C..inode_off + 0x40].copy_from_slice(&bad_phys.to_le_bytes());
+        let v_ext = Ext4Volume::open_bytes(&bad_ext).expect("open bytes");
+        assert!(
+            v_ext.read_file("/hello.txt").is_err(),
+            "bad phys_start={bad_phys} must fail closed"
+        );
+    }
+
+    // 3. Unwritten extent (`ee_len = 0x8001 > 32768`) must fail closed.
+    let mut bad_unwritten = base_bytes.clone();
+    bad_unwritten[inode_off + 0x38..inode_off + 0x3A].copy_from_slice(&0x8001u16.to_le_bytes());
+    let v_unwritten = Ext4Volume::open_bytes(&bad_unwritten).expect("open bytes");
+    assert!(v_unwritten.read_file("/hello.txt").is_err());
+
+    // 4. `append_file` on a corrupt existing file must fail closed instead of silently
+    // swallowing the error and overwriting the file with just the suffix!
+    let mut bad_magic = base_bytes.clone();
+    bad_magic[inode_off + 0x28..inode_off + 0x2A].copy_from_slice(&0xDEADu16.to_le_bytes());
+    let mut v_corrupt = Ext4Volume::open_bytes(&bad_magic).expect("open bytes");
+    assert!(
+        v_corrupt.append_file("/hello.txt", b"-appended").is_err(),
+        "append_file must not silently overwrite a corrupt existing file"
+    );
+    assert!(
+        v_corrupt.read_file("/hello.txt").is_err(),
+        "corrupt inode must remain untouched after refused append_file"
+    );
+}
+
+#[test]
+fn ffsd_json_parser_linear_on_large_payload_and_decodes_surrogate_pairs() {
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::server::Ext4SocketServer;
+
+    let img = CleanupFile(temp_img("json-linear"));
+    let _vol = Ext4Volume::create_file(&img.0, 256, "json-linear").expect("format");
+    let mut srv = Ext4SocketServer::open(&img.0, 1).expect("open server");
+    let mg = srv.mount_gen();
+
+    // 1. Writing a 128 KiB file (`262,144`-char hex JSON string) must complete in linear time
+    //    (formerly O(N^2) UTF-8 tail rescan took tens of seconds for a single large write!).
+    let big_hex = "41".repeat(131_072);
+    let write_req = format!(
+        r#"{{"op":"write","client_id":"bench","mount_gen":{mg},"op_id":"op-big-1","path":"/big.bin","data_hex":"{big_hex}"}}"#
+    );
+    let t0 = std::time::Instant::now();
+    let reply = srv.handle_line(&write_req);
+    let elapsed = t0.elapsed();
+    assert!(reply.contains("\"ok\":true"), "large write failed: {reply}");
+    assert!(
+        elapsed.as_secs() < 5,
+        "128 KiB JSON write took {elapsed:?} (quadratic parse regression?)"
+    );
+
+    // 2. Valid UTF-16 surrogate pair (`\uD83D\uDE00` = 😀) in reason decodes cleanly,
+    //    while unpaired surrogates fail closed!
+    let ok_surrogate = format!(
+        r#"{{"op":"lease_acquire","client_id":"c1","mount_gen":{mg},"op_id":"op-surr-1","path":"/big.bin","reason":"hi \uD83D\uDE00"}}"#
+    );
+    let rep_ok = srv.handle_line(&ok_surrogate);
+    assert!(
+        rep_ok.contains("\"ok\":true"),
+        "valid surrogate pair rejected: {rep_ok}"
+    );
+    assert!(
+        rep_ok.contains("hi 😀"),
+        "surrogate pair not decoded: {rep_ok}"
+    );
+
+    let bad_surrogate = format!(
+        r#"{{"op":"lease_acquire","client_id":"c1","mount_gen":{mg},"op_id":"op-surr-2","path":"/big.bin","reason":"bad \uD83D"}}"#
+    );
+    let rep_bad = srv.handle_line(&bad_surrogate);
+    assert!(
+        rep_bad.contains("\"ok\":false"),
+        "unpaired surrogate must fail closed: {rep_bad}"
+    );
 }

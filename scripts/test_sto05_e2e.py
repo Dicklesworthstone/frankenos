@@ -404,10 +404,18 @@ def main() -> int:
                 )
                 return 1
             rep = json.loads(proc.stdout.strip())
-            if not rep.get("all_passed") or not all(rep.get(k) is True for k in REQUIRED_KEYS):
+            if (
+                not isinstance(rep, dict)
+                or rep.get("all_passed") is not True
+                or not all(rep.get(k) is True for k in REQUIRED_KEYS)
+            ):
                 print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "report": rep}))
                 return 1
-            digests.append(rep.get("fixture_digest"))
+            digest = rep.get("fixture_digest")
+            if not isinstance(digest, str) or not digest:
+                print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "reason": "missing_fixture_digest"}))
+                return 1
+            digests.append(digest)
 
         if len(digests) != 2 or digests[0] != digests[1]:
             print(

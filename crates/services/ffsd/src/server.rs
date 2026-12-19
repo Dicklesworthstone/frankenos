@@ -256,6 +256,13 @@ pub struct SocketRequest {
     pub reason: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct AppliedOp {
+    fingerprint: String,
+    response: String,
+    lease_id: Option<u64>,
+}
+
 /// Stateful in-process handler for the live `ffsd serve` daemon.
 pub struct Ext4SocketServer {
     vol: Ext4Volume,
@@ -265,7 +272,7 @@ pub struct Ext4SocketServer {
     next_watch_id: u64,
     next_lease_id: u64,
     activations: BTreeMap<String, ClientActivation>,
-    applied_ops: BTreeMap<String, (String, String)>,
+    applied_ops: BTreeMap<String, AppliedOp>,
     watches: BTreeMap<u64, SocketWatch>,
     leases: BTreeMap<u64, SocketLease>,
     shutdown_requested: bool,
@@ -305,11 +312,12 @@ impl Ext4SocketServer {
     fn check_lease_fence(&self, caller: &str, target_norm: &str) -> Option<String> {
         for lease in self.leases.values() {
             if lease.client_id != caller && paths_overlap(&lease.prefix, target_norm) {
+                // Redact foreign holder identity (`FOS-INV-38`: zero foreign principal text).
                 return Some(error_json(
                     "LEASE_CONFLICT",
                     &format!(
-                        "path `{target_norm}` fenced by lease {} ({}) held by `{}` on `{}`",
-                        lease.lease_id, lease.token, lease.client_id, lease.prefix
+                        "path `{target_norm}` fenced by active lease {} ({}) on `{}`",
+                        lease.lease_id, lease.token, lease.prefix
                     ),
                     self.mount_gen,
                     self.durable_seq,
@@ -424,10 +432,18 @@ impl Ext4SocketServer {
             && let Some(op_id) = req.op_id.as_deref()
             && !op_id.is_empty()
         {
-            let dedup_key = format!("{}:{op_id}", req.client_id);
-            if let Some((saved_fp, cached)) = self.applied_ops.get(&dedup_key) {
-                if saved_fp == &req_fp {
-                    return mark_replayed(cached);
+            let dedup_key = format!("{}:{}:{op_id}", req.client_id.len(), req.client_id);
+            if let Some(saved) = self.applied_ops.get(&dedup_key) {
+                if saved.fingerprint == req_fp {
+                    let replayed = mark_replayed(&saved.response);
+                    if let Some(lid) = saved.lease_id {
+                        let still_live = self
+                            .leases
+                            .get(&lid)
+                            .is_some_and(|l| l.client_id == req.client_id);
+                        return mark_lease_liveness(&replayed, still_live);
+                    }
+                    return replayed;
                 }
                 return error_json(
                     "IDEMPOTENCY_CONFLICT",
@@ -982,14 +998,12 @@ impl Ext4SocketServer {
                 };
                 for existing in self.leases.values() {
                     if paths_overlap(&existing.prefix, &prefix) {
+                        // Redact foreign holder identity (`FOS-INV-38`: zero foreign principal text).
                         return error_json(
                             "LEASE_CONFLICT",
                             &format!(
-                                "lease on `{prefix}` conflicts with active lease {} ({}) held by `{}` on `{}`",
-                                existing.lease_id,
-                                existing.token,
-                                existing.client_id,
-                                existing.prefix
+                                "lease on `{prefix}` conflicts with active lease {} ({}) on `{}`",
+                                existing.lease_id, existing.token, existing.prefix
                             ),
                             self.mount_gen,
                             self.durable_seq,
@@ -1027,7 +1041,7 @@ impl Ext4SocketServer {
                     },
                 );
                 format!(
-                    "{{\"ok\":true,\"op\":\"lease_acquire\",\"mount_gen\":{},\"durable_seq\":{},\"lease_id\":{},\"token\":\"{}\",\"holder\":\"{}\",\"path\":\"{}\",\"reason\":\"{}\",\"replayed\":false}}",
+                    "{{\"ok\":true,\"op\":\"lease_acquire\",\"mount_gen\":{},\"durable_seq\":{},\"lease_id\":{},\"token\":\"{}\",\"holder\":\"{}\",\"path\":\"{}\",\"reason\":\"{}\",\"live\":true,\"replayed\":false}}",
                     self.mount_gen,
                     self.durable_seq,
                     lease_id,
@@ -1186,24 +1200,44 @@ impl Ext4SocketServer {
             && let Some(op_id) = req.op_id.as_deref()
             && !op_id.is_empty()
         {
-            let dedup_key = format!("{}:{op_id}", req.client_id);
-            self.applied_ops
-                .insert(dedup_key, (req_fp, response.clone()));
+            let dedup_key = format!("{}:{}:{op_id}", req.client_id.len(), req.client_id);
+            let lease_id = if req.op == "lease_acquire" {
+                parse_flat_json_object(&response)
+                    .ok()
+                    .and_then(|m| match m.get("lease_id") {
+                        Some(FlatVal::U64(id)) => Some(*id),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            self.applied_ops.insert(
+                dedup_key,
+                AppliedOp {
+                    fingerprint: req_fp,
+                    response: response.clone(),
+                    lease_id,
+                },
+            );
         }
         response
     }
 }
 
+fn push_len_prefixed(buf: &mut String, val: &str) {
+    use std::fmt::Write as _;
+    let _ = write!(buf, "{}:{val};", val.len());
+}
+
 fn request_fingerprint(req: &SocketRequest) -> String {
-    format!(
-        "{}|{}|{}|{}|{}|{}",
-        req.op,
-        req.path.as_deref().unwrap_or(""),
-        req.dst.as_deref().unwrap_or(""),
-        req.parents,
-        req.data_hex.as_deref().unwrap_or(""),
-        req.reason.as_deref().unwrap_or(""),
-    )
+    let mut out = String::new();
+    push_len_prefixed(&mut out, &req.op);
+    push_len_prefixed(&mut out, req.path.as_deref().unwrap_or(""));
+    push_len_prefixed(&mut out, req.dst.as_deref().unwrap_or(""));
+    push_len_prefixed(&mut out, if req.parents { "1" } else { "0" });
+    push_len_prefixed(&mut out, req.data_hex.as_deref().unwrap_or(""));
+    push_len_prefixed(&mut out, req.reason.as_deref().unwrap_or(""));
+    out
 }
 
 /// Run the live blocking `ffsd serve` Unix-socket daemon until a client requests `shutdown`.
@@ -1428,6 +1462,23 @@ fn mark_replayed(cached: &str) -> String {
         format!("{prefix},\"replayed\":true}}")
     } else {
         cached.to_owned()
+    }
+}
+
+fn mark_lease_liveness(reply: &str, still_live: bool) -> String {
+    let target = if still_live {
+        "\"live\":true"
+    } else {
+        "\"live\":false"
+    };
+    if reply.contains("\"live\":true") {
+        reply.replacen("\"live\":true", target, 1)
+    } else if reply.contains("\"live\":false") {
+        reply.replacen("\"live\":false", target, 1)
+    } else if let Some(prefix) = reply.strip_suffix('}') {
+        format!("{prefix},{target}}}")
+    } else {
+        reply.to_owned()
     }
 }
 
@@ -1674,6 +1725,20 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
     }
 }
 
+fn parse_hex4(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
+    if *pos + 4 > bytes.len() {
+        return Err("truncated \\u escape".into());
+    }
+    let hex =
+        std::str::from_utf8(&bytes[*pos..*pos + 4]).map_err(|_| "invalid \\u escape".to_owned())?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid \\u hex".into());
+    }
+    let code = u32::from_str_radix(hex, 16).map_err(|_| "invalid \\u hex".to_owned())?;
+    *pos += 4;
+    Ok(code)
+}
+
 fn parse_json_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     if *pos >= bytes.len() || bytes[*pos] != b'"' {
         return Err("expected JSON string".into());
@@ -1682,10 +1747,13 @@ fn parse_json_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     let mut out = String::new();
     while *pos < bytes.len() {
         let b = bytes[*pos];
-        *pos += 1;
         match b {
-            b'"' => return Ok(out),
+            b'"' => {
+                *pos += 1;
+                return Ok(out);
+            }
             b'\\' => {
+                *pos += 1;
                 if *pos >= bytes.len() {
                     return Err("unterminated escape sequence".into());
                 }
@@ -1695,37 +1763,55 @@ fn parse_json_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
                     b'"' => out.push('"'),
                     b'\\' => out.push('\\'),
                     b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        if *pos + 4 > bytes.len() {
-                            return Err("truncated \\u escape".into());
+                        let code = parse_hex4(bytes, pos)?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if *pos + 2 > bytes.len()
+                                || bytes[*pos] != b'\\'
+                                || bytes[*pos + 1] != b'u'
+                            {
+                                return Err("unpaired UTF-16 high surrogate".into());
+                            }
+                            *pos += 2;
+                            let low = parse_hex4(bytes, pos)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid UTF-16 low surrogate".into());
+                            }
+                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            let ch = char::from_u32(combined)
+                                .ok_or_else(|| "invalid unicode scalar".to_owned())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unpaired UTF-16 low surrogate".into());
+                        } else {
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| "invalid unicode scalar".to_owned())?;
+                            out.push(ch);
                         }
-                        let hex = std::str::from_utf8(&bytes[*pos..*pos + 4])
-                            .map_err(|_| "invalid \\u escape".to_owned())?;
-                        let code = u32::from_str_radix(hex, 16)
-                            .map_err(|_| "invalid \\u hex".to_owned())?;
-                        let ch = char::from_u32(code)
-                            .ok_or_else(|| "invalid unicode scalar".to_owned())?;
-                        out.push(ch);
-                        *pos += 4;
                     }
                     _ => return Err("unsupported JSON escape".into()),
                 }
             }
             c if c < 0x20 => return Err("unescaped control character in JSON string".into()),
             _ => {
-                // Decode multi-byte UTF-8 sequence cleanly.
-                let start = *pos - 1;
-                let rest = std::str::from_utf8(&bytes[start..])
+                // Consume the entire contiguous unescaped run in O(run_len) instead of
+                // rescanning the tail of the 16 MiB frame per byte (avoids O(N^2) CPU DoS).
+                let start = *pos;
+                while *pos < bytes.len() {
+                    let nb = bytes[*pos];
+                    if nb == b'"' || nb == b'\\' || nb < 0x20 {
+                        break;
+                    }
+                    *pos += 1;
+                }
+                let seg = std::str::from_utf8(&bytes[start..*pos])
                     .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
-                let ch = rest
-                    .chars()
-                    .next()
-                    .ok_or_else(|| "empty UTF-8 char".to_owned())?;
-                out.push(ch);
-                *pos = start + ch.len_utf8();
+                out.push_str(seg);
             }
         }
     }
