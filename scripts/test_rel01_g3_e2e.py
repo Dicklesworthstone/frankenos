@@ -373,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "did-not-run", "code": "MISSING_FOS_IMAGE_BIN"}, indent=2))
         return 2
 
-    bin_path = Path(args.bin)
+    bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "code": "MISSING_FOS_IMAGE_BIN"}, indent=2))
         return 2
@@ -386,20 +386,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.peer_host == local_host_label():
             print(json.dumps({"status": "did-not-run", "code": "PEER_HOST_NOT_DISTINCT"}, indent=2))
             return 2
-        peer_x86 = Path(args.peer_x86_64)
-        peer_arm = Path(args.peer_aarch64)
+        peer_x86 = Path(args.peer_x86_64).resolve()
+        peer_arm = Path(args.peer_aarch64).resolve()
         if not (peer_x86.is_file() and peer_arm.is_file()):
             print(json.dumps({"status": "did-not-run", "code": "MISSING_PEER_IMAGES"}, indent=2))
             return 2
         if bool(args.efi_x86_64) != bool(args.efi_aarch64):
             print(json.dumps({"status": "did-not-run", "code": "INCOMPLETE_EFI_ARGS"}, indent=2))
             return 2
-        efi_x86 = Path(args.efi_x86_64) if args.efi_x86_64 else None
-        efi_arm = Path(args.efi_aarch64) if args.efi_aarch64 else None
+        efi_x86 = Path(args.efi_x86_64).resolve() if args.efi_x86_64 else None
+        efi_arm = Path(args.efi_aarch64).resolve() if args.efi_aarch64 else None
         if (efi_x86 and not efi_x86.is_file()) or (efi_arm and not efi_arm.is_file()):
             print(json.dumps({"status": "did-not-run", "code": "MISSING_EFI_INPUT"}, indent=2))
             return 2
-        lock_path = Path(args.lock) if args.lock else None
+        lock_path = Path(args.lock).resolve() if args.lock else None
         if lock_path is not None and not lock_path.is_file():
             print(json.dumps({"status": "did-not-run", "code": "MISSING_LOCK_INPUT"}, indent=2))
             return 2
