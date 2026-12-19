@@ -15,7 +15,7 @@
 //! - Mappings flagged `wipe_on_clone` receive a fresh zero-filled anonymous
 //!   object in the child, preserving `no_dump` monotonically.
 
-use crate::cow::{FrameEpoch, FrameMeta};
+use crate::cow::{FrameEpoch, FrameMeta, MAX_PENDING_CPUS};
 use crate::{
     AreaId, FrameId, MapRequest, MappingId, Object, ObjectHandle, ObjectId, ObjectKind, RegionId,
     Rights, Seed, Sharing, SpaceId, Vm, VmError,
@@ -50,10 +50,12 @@ impl Vm {
         }
 
         // Preflight: collect committed pages, check external writers on pinned frames,
+        // verify unpinned Mutable frames fit within MAX_PENDING_CPUS for COW freeze,
         // and compute exact eager-copy charge before any state mutation!
         let mut pages_to_clone: FallibleVec<(u64, FrameId, bool, u64, bool)> =
             FallibleVec::default();
         let mut eager_bytes: u64 = 0;
+        let mut pinned_count: usize = 0;
         for &((oid, page_idx), frame) in self.committed.as_slice() {
             if oid != source.object.0 {
                 continue;
@@ -66,9 +68,23 @@ impl Vm {
                 eager_bytes = eager_bytes
                     .checked_add(src.page_size)
                     .ok_or(VmError::NoMemory)?;
+                pinned_count += 1;
                 pages_to_clone
                     .try_push((page_idx, frame, true, meta.content, meta.no_dump), alloc)?;
             } else {
+                if matches!(meta.epoch, FrameEpoch::Mutable { .. }) {
+                    let mut seen = [None; MAX_PENDING_CPUS];
+                    let mut seen_len = 0usize;
+                    for t in self.active_writable_tlbs.as_slice() {
+                        if t.frame == frame && !seen[..seen_len].contains(&Some(t.cpu)) {
+                            if seen_len >= MAX_PENDING_CPUS {
+                                return Err(VmError::Limit);
+                            }
+                            seen[seen_len] = Some(t.cpu);
+                            seen_len += 1;
+                        }
+                    }
+                }
                 pages_to_clone
                     .try_push((page_idx, frame, false, meta.content, meta.no_dump), alloc)?;
             }
@@ -76,6 +92,13 @@ impl Vm {
         if eager_bytes > 0 {
             self.afford(home, eager_bytes)?;
         }
+
+        // Pre-reserve rollback tracking vectors BEFORE mutating `self.objects`, `self.frames`,
+        // or `self.committed` so an OOM can never drop a newly inserted entry from rollback!
+        let mut inserted_keys: FallibleVec<(usize, u64)> = FallibleVec::default();
+        inserted_keys.try_reserve(pages_to_clone.len(), alloc)?;
+        let mut created_frames: FallibleVec<FrameId> = FallibleVec::default();
+        created_frames.try_reserve(pinned_count, alloc)?;
 
         let child_id = ObjectId(self.objects.len());
         let child_obj = Object {
@@ -92,9 +115,7 @@ impl Vm {
             return Err(e);
         }
 
-        // Track created frames and committed entries for clean rollback on allocation failure.
-        let mut inserted_keys: FallibleVec<(usize, u64)> = FallibleVec::default();
-        let mut created_frames: FallibleVec<FrameId> = FallibleVec::default();
+        let saved_next_frame = self.next_frame;
         let mut charged_so_far: u64 = 0;
 
         let commit_res: Result<(), VmError> = (|| {
@@ -114,7 +135,7 @@ impl Vm {
                         epoch: FrameEpoch::Mutable { generation: 1 },
                     };
                     self.frames.try_insert(new_frame, new_meta, alloc)?;
-                    created_frames.try_push(new_frame, alloc)?;
+                    let _ = created_frames.try_push(new_frame, &mut AllocBudget::unlimited());
                     self.next_frame += 1;
 
                     if self.seeded(Seed::RedirectParentPinnedFrame) {
@@ -127,7 +148,8 @@ impl Vm {
                         self.committed
                             .try_insert((child_id.0, page_idx), new_frame, alloc)?;
                     }
-                    inserted_keys.try_push((child_id.0, page_idx), alloc)?;
+                    let _ = inserted_keys
+                        .try_push((child_id.0, page_idx), &mut AllocBudget::unlimited());
                     self.charge(home, src.page_size);
                     charged_so_far += src.page_size;
                 } else {
@@ -135,7 +157,8 @@ impl Vm {
                     // fallible allocations succeed so a failed clone touches nothing.
                     self.committed
                         .try_insert((child_id.0, page_idx), parent_frame, alloc)?;
-                    inserted_keys.try_push((child_id.0, page_idx), alloc)?;
+                    let _ = inserted_keys
+                        .try_push((child_id.0, page_idx), &mut AllocBudget::unlimited());
                 }
             }
             Ok(())
@@ -148,6 +171,7 @@ impl Vm {
             for &fid in created_frames.as_slice() {
                 self.frames.remove(&fid);
             }
+            self.next_frame = saved_next_frame;
             if charged_so_far > 0 {
                 self.refund(home, charged_so_far);
             }

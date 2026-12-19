@@ -4,9 +4,9 @@
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_vm::{
-    AREA_BYTES, AreaId, AreaRights, CensusFault, MAPPING_BYTES, MAX_SPACE_MAPPINGS, MapRequest,
-    Mapping, ObjectHandle, ObjectKind, PAGE, Perm, RegionId, Rights, Seed, Sharing, SpaceId, Vm,
-    VmError,
+    AREA_BYTES, Access, AreaId, AreaRights, CensusFault, MAPPING_BYTES, MAX_SPACE_MAPPINGS,
+    MapRequest, Mapping, ObjectHandle, ObjectKind, PAGE, Perm, RegionId, Rights, Seed, Sharing,
+    SpaceId, Vm, VmError,
 };
 
 const BASE: u64 = 0x1000_0000;
@@ -667,6 +667,68 @@ fn nuc05_limits_budget_and_allocation_failure() {
         assert_eq!(w.vm.census(), Ok(()));
     }
 
+    // Exhaustive OOM rollback sweep across every allocation site of `vmo_clone`
+    // (mixed stabilized pinned + unpinned pages) must leak zero frames, zero committed
+    // entries, and zero region charge.
+    for nth in 1..=14 {
+        let mut c = world();
+        let child_home = c.vm.region_open(PAGE * 64, &mut alloc()).unwrap();
+        let src =
+            c.vm.vmo_create(c.home, 2, ObjectKind::Anonymous, false, &mut alloc())
+                .unwrap();
+        c.vm.vm_map(c.root, src, req(BASE, 2, Perm::RW, c.owner), &mut alloc())
+            .unwrap();
+        c.vm.fault(c.space, BASE, Access::Write, &mut alloc())
+            .unwrap();
+        c.vm.fault(c.space, BASE + PAGE, Access::Write, &mut alloc())
+            .unwrap();
+        let _pinned = c.vm.frame_pin(src.object, 0, &mut alloc()).unwrap();
+        let mut fail = AllocBudget::fail_on(nth);
+        let res = c.vm.vmo_clone(src, child_home, &mut fail);
+        assert_eq!(
+            c.vm.census(),
+            Ok(()),
+            "vmo_clone census failed at fail_on({nth})"
+        );
+        if res.is_err() {
+            assert_eq!(res, Err(VmError::NoMemory));
+            assert_eq!(c.vm.region_charged(child_home), Some(0));
+            // A clean retry after rollback must succeed and keep census green.
+            let _ok = c.vm.vmo_clone(src, child_home, &mut alloc()).unwrap();
+            assert_eq!(c.vm.census(), Ok(()));
+        }
+    }
+
+    // `vmo_clone` must pre-check MAX_PENDING_CPUS before mutating state so exceeding
+    // the freeze CPU tracking cap fails closed with `VmError::Limit` and zero leaks.
+    {
+        let mut lim = world();
+        let child_home = lim.vm.region_open(PAGE * 64, &mut alloc()).unwrap();
+        let src = lim
+            .vm
+            .vmo_create(lim.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        lim.vm
+            .vm_map(
+                lim.root,
+                src,
+                req(BASE, 1, Perm::RW, lim.owner),
+                &mut alloc(),
+            )
+            .unwrap();
+        for cpu in 0u16..9 {
+            lim.vm
+                .fault_on_cpu(cpu, lim.space, BASE, Access::Write, &mut alloc())
+                .unwrap();
+        }
+        assert_eq!(
+            lim.vm.vmo_clone(src, child_home, &mut alloc()),
+            Err(VmError::Limit)
+        );
+        assert_eq!(lim.vm.region_charged(child_home), Some(0));
+        assert_eq!(lim.vm.census(), Ok(()));
+    }
+
     fos_r0w8_multi_root_atomicity_and_lock_disjointness();
 }
 
@@ -886,6 +948,73 @@ fn nuc05_fault_commits_on_first_touch_and_invalidates_on_change() {
             page: BASE
         })
     );
+
+    // COW break on one mapping of an object must invalidate sibling read-only
+    // translations of the same object page so they never read the stale pre-COW frame
+    // or trip `CensusFault::StaleTranslation`.
+    {
+        let mut cow_sib = world();
+        let clone_home = cow_sib.vm.region_open(PAGE * 64, &mut alloc()).unwrap();
+        cow_sib
+            .vm
+            .vm_map(
+                cow_sib.root,
+                cow_sib.anon,
+                req(BASE, 1, Perm::RW, cow_sib.owner),
+                &mut alloc(),
+            )
+            .unwrap();
+        cow_sib
+            .vm
+            .vm_map(
+                cow_sib.root,
+                cow_sib.anon,
+                req(BASE + PAGE, 1, Perm::R, cow_sib.owner),
+                &mut alloc(),
+            )
+            .unwrap();
+        let Resolved::Mapped { frame: f0, .. } = cow_sib
+            .vm
+            .fault(cow_sib.space, BASE, Access::Read, &mut alloc())
+            .unwrap()
+        else {
+            panic!("expected read mapping");
+        };
+        let Resolved::Mapped { frame: f0_sib, .. } = cow_sib
+            .vm
+            .fault(cow_sib.space, BASE + PAGE, Access::Read, &mut alloc())
+            .unwrap()
+        else {
+            panic!("expected sibling read mapping");
+        };
+        assert_eq!(f0, f0_sib);
+        let child = cow_sib
+            .vm
+            .vmo_clone(cow_sib.anon, clone_home, &mut alloc())
+            .unwrap();
+        // Write fault on `BASE` triggers COW break to a fresh frame `f1`.
+        let Resolved::Mapped { frame: f1, .. } = cow_sib
+            .vm
+            .fault(cow_sib.space, BASE, Access::Write, &mut alloc())
+            .unwrap()
+        else {
+            panic!("expected COW write mapping");
+        };
+        assert_ne!(f1, f0);
+        assert_eq!(cow_sib.vm.translation(cow_sib.space, BASE + PAGE), None);
+        assert_eq!(cow_sib.vm.committed_frame(child.object, 0), Some(f0));
+        assert_eq!(cow_sib.vm.census(), Ok(()));
+        // Re-faulting the sibling mapping now observes `f1` cleanly.
+        let Resolved::Mapped { frame: f1_sib, .. } = cow_sib
+            .vm
+            .fault(cow_sib.space, BASE + PAGE, Access::Read, &mut alloc())
+            .unwrap()
+        else {
+            panic!("expected refreshed sibling mapping");
+        };
+        assert_eq!(f1_sib, f1);
+        assert_eq!(cow_sib.vm.census(), Ok(()));
+    }
 
     fos_molk_delay_writer_shootdown_through_cow_and_frame_freeze();
 }

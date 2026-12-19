@@ -117,7 +117,11 @@ impl Vm {
                     Err(e) => {
                         if committed {
                             self.committed.remove(&key);
-                            self.frames.remove(&frame);
+                            if let Some(removed) = self.frames.remove(&frame)
+                                && let Some(payer) = removed.payer
+                            {
+                                self.refund(payer, removed.page_size);
+                            }
                             self.next_frame -= 1;
                         }
                         match prev_trans {
@@ -294,6 +298,24 @@ impl Vm {
             self.next_frame += 1;
             if charged {
                 self.charge(object.home, page_size);
+            }
+            // Invalidate any sibling mapping's cached translation of `m.object` at `obj_page`
+            // that still points at `old_frame` (while leaving other objects' shared COW
+            // mappings of `old_frame` and our own freshly installed `(space, page)` intact).
+            let byte_off = obj_page * page_size;
+            for idx in 0..self.mappings.len() {
+                let Some(other) = self.mapping(crate::MappingId(idx)).copied() else {
+                    continue;
+                };
+                if other.object == m.object
+                    && other.offset <= byte_off
+                    && byte_off < other.offset + (other.end - other.start)
+                {
+                    let other_page = other.start + (byte_off - other.offset);
+                    if (other.space, other_page) != (space, page) {
+                        self.invalidate(other.space, other_page, other_page + page_size);
+                    }
+                }
             }
             // Reclaim `old_frame` if this COW break removed the last committed reference to it.
             let old_still_referenced = self
