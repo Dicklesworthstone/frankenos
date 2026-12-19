@@ -144,6 +144,15 @@ def complete(log, manifest, decode, interrupted):
         summary = decode(lines.pop().partition(" ")[2])
     count = len(CASES)
     if not lines or not count:
+        if summary is not None:
+            if (
+                not isinstance(summary, dict)
+                or type(summary.get("passed")) is not int
+                or summary.get("passed") != 0
+                or type(summary.get("expected")) is not int
+                or summary.get("expected") != count
+            ):
+                raise ValueError("forged MIR summary for zero rows")
         return False
     receipts, seen = {}, set()
     identity = None
@@ -279,6 +288,15 @@ def complete_g1(log, manifest, decode, interrupted):
         summary = decode(lines.pop().partition(" ")[2])
     count = len(G1_CASES)
     if not lines or not count:
+        if summary is not None:
+            if (
+                not isinstance(summary, dict)
+                or type(summary.get("passed")) is not int
+                or summary.get("passed") != 0
+                or type(summary.get("expected")) is not int
+                or summary.get("expected") != count
+            ):
+                raise ValueError("forged G1 summary for zero rows")
         return False
     seen = set()
     identity = None
@@ -365,6 +383,13 @@ def judge_g2(log, rc, manifest, decode, interrupted):
     count = len(G2_CASES)
     if not lines:
         if rc == 1 or rc == 0:
+            return "failed"
+        if summary is not None and (
+            type(summary.get("passed")) is not int
+            or summary.get("passed") != 0
+            or type(summary.get("expected")) is not int
+            or summary.get("expected") != count
+        ):
             return "failed"
         return "did not run"
     seen = set()

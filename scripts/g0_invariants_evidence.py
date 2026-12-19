@@ -571,6 +571,8 @@ def run_case(
         if row is None:
             return 1, f"invariant={inv_id} reason=Unchecked", "failed", 0, f"{inv_id} not evaluated"
         checks = int(row["executed_checks"])
+        if row["status"] == "failed":
+            return 1, row["diagnostic"], "failed", checks, row["diagnostic"]
         if row["status"] == "withheld" or checks == 0:
             return 2, row["diagnostic"], "withheld", 0, f"{inv_id} has zero executed checks"
         if row["status"] != "passed":
@@ -752,9 +754,16 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             raise ValueError(f"invalid g0-invariants observation at step {step}")
 
         # Exact fos-ov2g6 Notes enforcement: ANY live registered invariant with zero executed
-        # checks or a withheld status MUST withhold the gate verdict (even if child exited 0).
-        if case_id in LIVE_INVARIANT_CASES and (
-            row["executed_checks"] == 0 or row["verdict"] == "withheld"
+        # checks or a withheld status MUST withhold the gate verdict (even if child exited 0),
+        # while a genuine live failure (verdict="failed" / observed=1) stays a hard failure.
+        if (
+            case_id in LIVE_INVARIANT_CASES
+            and (row["executed_checks"] == 0 or row["verdict"] == "withheld")
+            and type(row["expected"]) is int
+            and row["expected"] == expected_rc
+            and type(row["observed"]) is int
+            and row["observed"] in (0, 2)
+            and row["verdict"] in ("passed", "withheld")
         ):
             inv_id = case_id.removeprefix("inv-")
             withheld_live.append(inv_id)
@@ -871,7 +880,11 @@ def run_cli(root: Path, tree: str, run_id: str) -> int:
                 and div is None
                 and not leaked
             )
-            if case_id in LIVE_INVARIANT_CASES and (verdict_tag == "withheld" or executed_checks == 0):
+            if leaked:
+                failed.append(case_id)
+            elif case_id in LIVE_INVARIANT_CASES and verdict_tag == "failed":
+                failed.append(case_id)
+            elif case_id in LIVE_INVARIANT_CASES and (verdict_tag == "withheld" or executed_checks == 0):
                 unrun.append(case_id)
             elif matched:
                 passed += 1
@@ -1043,6 +1056,69 @@ class G0InvariantsEvidenceTests(unittest.TestCase):
             judge(SUMMARY_PREFIX + json.dumps(zero_sum, sort_keys=True) + "\n", 0, manifest, lane_row),
             "failed",
         )
+
+        # 7. Hard failure on a live invariant with executed_checks=0 must stay "failed"
+        # (never downgraded to "did not run" by run_case / run_cli / complete).
+        failed_live_lines = []
+        for line in lines:
+            if line.startswith(ROW_PREFIX):
+                row = json.loads(line[len(ROW_PREFIX):])
+                if row["case"] == "inv-FOS-INV-09":
+                    row["observed"] = 1
+                    row["verdict"] = "failed"
+                    row["executed_checks"] = 0
+                    row["matched"] = False
+                    row["diagnostic"] = "invariant=FOS-INV-09 reason=MissingRegisteredInvariant"
+                    row["first_divergence"] = row["diagnostic"]
+                failed_live_lines.append(ROW_PREFIX + json.dumps(row, sort_keys=True))
+            else:
+                failed_live_lines.append(line)
+        self.assertEqual(judge("\n".join(failed_live_lines), 2, manifest, lane_row), "failed")
+
+        # 8. Running the CLI against a live sandbox missing FOS-INV-09 or Fault::Budget
+        # must record the broken live invariant in `failed` (not `unrun`) and exit 1.
+        scratch_base = os.environ.get("BIG_SCRATCH")
+        with tempfile.TemporaryDirectory(prefix="fos-g0-inv-test-", dir=scratch_base) as tmp:
+            box = Path(tmp) / "broken"
+            _copy_invariants_sandbox(ROOT, box)
+            inv_toml = box / "registries/invariants.toml"
+            orig = inv_toml.read_text("utf-8")
+            inv_toml.write_text(orig[:orig.find('[[invariants]]\nid = "FOS-INV-09"')], "utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(Path(__file__).resolve()),
+                 "--root", str(box), "--tree", tree, "--run", run_id],
+                cwd=ROOT, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            box_rows = [
+                json.loads(line[len(ROW_PREFIX):])
+                for line in proc.stdout.splitlines()
+                if line.startswith(ROW_PREFIX)
+            ]
+            inv09_row = next(r for r in box_rows if r["case"] == "inv-FOS-INV-09")
+            self.assertEqual(inv09_row["observed"], 1)
+            self.assertEqual(inv09_row["verdict"], "failed")
+            box_summary = json.loads(
+                next(line for line in proc.stdout.splitlines() if line.startswith(SUMMARY_PREFIX))[len(SUMMARY_PREFIX):]
+            )
+            self.assertIn("inv-FOS-INV-09", box_summary["failed"])
+            self.assertNotIn("inv-FOS-INV-09", box_summary["unrun"])
+            box_manifest = dict(
+                run=run_id,
+                tree=tree,
+                subjects={
+                    OBLIGATION: dict(
+                        embedding=EMBEDDING,
+                        target=TARGET,
+                        fixture=fixture_digest(box),
+                        cases=[c for c, _, _ in CASES],
+                    )
+                },
+            )
+            self.assertEqual(
+                judge(proc.stdout, proc.returncode, box_manifest, box_manifest["subjects"][OBLIGATION]),
+                "failed",
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
