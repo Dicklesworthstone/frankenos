@@ -225,55 +225,67 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
             return validate_publication(publication_expectation(WM_CASES[case_id]), payload)
         except (OSError, ValueError):
             return "missing or invalid publication fixture"
+    def is_pos_int(v: object, minimum: int = 1) -> bool:
+        return type(v) is int and v >= minimum
+
+    def is_trace(v: object) -> bool:
+        return isinstance(v, list) and bool(v) and all(isinstance(item, str) and item for item in v)
+
     checks: dict[str, Callable[[dict[str, object]], bool]] = {
         "fos-9me-m1-clean": lambda p: (
             p.get("status") == "passed"
-            and isinstance(p.get("states_explored"), int)
-            and int(p["states_explored"]) > 10
-            and int(p.get("closed_states_reached", 0)) > 0
-            and int(p.get("forced_finalize_reached", 0)) > 0
-            and int(p.get("guests_exercised", 0)) > 0
+            and is_pos_int(p.get("states_explored"), 11)
+            and is_pos_int(p.get("closed_states_reached"))
+            and is_pos_int(p.get("forced_finalize_reached"))
+            and is_pos_int(p.get("guests_exercised"))
         ),
         "fos-9me-m1-premature-close-mutant": lambda p: (
             p.get("status") == "failed"
-            and "InvQuiescenceAtClose" in str(p.get("violated_invariant", ""))
+            and isinstance(p.get("violated_invariant"), str)
+            and "InvQuiescenceAtClose" in p["violated_invariant"]
             and p.get("first_bad_transition") == "CloseRegion(1)"
-            and bool(p.get("minimized_trace"))
+            and is_trace(p.get("minimized_trace"))
         ),
         "fos-9me-m1-duplicate-settle-mutant": lambda p: (
             p.get("status") == "failed"
-            and "InvObligationLinearity" in str(p.get("violated_invariant", ""))
-            and bool(p.get("minimized_trace"))
+            and isinstance(p.get("violated_invariant"), str)
+            and "InvObligationLinearity" in p["violated_invariant"]
+            and is_trace(p.get("minimized_trace"))
         ),
         "fos-9me-m1-close-with-guest-mutant": lambda p: (
             p.get("status") == "failed"
-            and "InvQuiescenceAtClose" in str(p.get("violated_invariant", ""))
+            and isinstance(p.get("violated_invariant"), str)
+            and "InvQuiescenceAtClose" in p["violated_invariant"]
             and p.get("first_bad_transition") == "CloseRegion(1)"
-            and bool(p.get("minimized_trace"))
+            and is_trace(p.get("minimized_trace"))
         ),
         "fos-eo8-m2-clean": lambda p: (
             p.get("status") == "passed"
-            and int(p.get("transfers_explored", 0)) > 0
-            and int(p.get("slot_reuses_explored", 0)) > 0
-            and int(p.get("tier2_revocations_explored", 0)) > 0
-            and int(p.get("stale_probes_refused", 0)) > 0
-            and int(p.get("revoked_probes_refused", 0)) > 0
+            and is_pos_int(p.get("transfers_explored"))
+            and is_pos_int(p.get("slot_reuses_explored"))
+            and is_pos_int(p.get("tier2_revocations_explored"))
+            and is_pos_int(p.get("stale_probes_refused"))
+            and is_pos_int(p.get("revoked_probes_refused"))
         ),
         "fos-eo8-m2-amplify-on-transfer-mutant": lambda p: (
             p.get("status") == "failed"
-            and "InvRightsNeverGrow" in str(p.get("violated_invariant", ""))
-            and bool(p.get("minimized_trace"))
+            and isinstance(p.get("violated_invariant"), str)
+            and "InvRightsNeverGrow" in p["violated_invariant"]
+            and is_trace(p.get("minimized_trace"))
         ),
         "fos-eo8-m2-accept-stale-gen-mutant": lambda p: (
             p.get("status") == "failed"
-            and "InvNoStaleOrRevokedAccess" in str(p.get("violated_invariant", ""))
-            and bool(p.get("minimized_trace"))
+            and isinstance(p.get("violated_invariant"), str)
+            and "InvNoStaleOrRevokedAccess" in p["violated_invariant"]
+            and is_trace(p.get("minimized_trace"))
         ),
         "fos-eo8-m2-accept-revoked-object-mutant": lambda p: (
             p.get("status") == "failed"
-            and "InvNoStaleOrRevokedAccess" in str(p.get("violated_invariant", ""))
-            and "Access_MUTANT_REVOKED" in str(p.get("first_bad_transition", ""))
-            and bool(p.get("minimized_trace"))
+            and isinstance(p.get("violated_invariant"), str)
+            and "InvNoStaleOrRevokedAccess" in p["violated_invariant"]
+            and isinstance(p.get("first_bad_transition"), str)
+            and "Access_MUTANT_REVOKED" in p["first_bad_transition"]
+            and is_trace(p.get("minimized_trace"))
         ),
         "fos-czq-refine-valid-history": lambda p: (
             p.get("status") == "passed"
@@ -283,7 +295,8 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
         "fos-czq-refine-empty-rejected": lambda p: p.get("error_code") == "EmptyOrIncompleteHistory",
         "fos-czq-refine-drop-required-rejected": lambda p: (
             p.get("error_code") == "EmptyOrIncompleteHistory"
-            and "TransferHandle" in list(p.get("missing_required_kinds", []))
+            and isinstance(p.get("missing_required_kinds"), list)
+            and "TransferHandle" in p["missing_required_kinds"]
         ),
         "fos-czq-refine-premature-close-rejected": lambda p: p.get("error_code") == "PrematureClose",
         "fos-czq-refine-duplicate-commit-rejected": lambda p: p.get("error_code") == "DuplicateCommit",
@@ -983,6 +996,44 @@ class Lab10UnitTests(unittest.TestCase):
                             log.replace(f'{row["distinct"]} distinct states found', "0 distinct states found")):
                 with self.assertRaises(oracle.Invalid):
                     search_counts(changed, work / source.name)
+
+    def test_validate_case_rejects_bool_as_int_and_non_list_traces(self) -> None:
+        clean_m1 = {
+            "status": "passed",
+            "states_explored": 12,
+            "closed_states_reached": 1,
+            "forced_finalize_reached": 1,
+            "guests_exercised": 1,
+        }
+        self.assertIsNone(validate_case("fos-9me-m1-clean", clean_m1))
+        self.assertIsNotNone(validate_case("fos-9me-m1-clean", dict(clean_m1, closed_states_reached=True)))
+        self.assertIsNotNone(validate_case("fos-9me-m1-clean", dict(clean_m1, guests_exercised="1")))
+
+        clean_m2 = {
+            "status": "passed",
+            "transfers_explored": 1,
+            "slot_reuses_explored": 1,
+            "tier2_revocations_explored": 1,
+            "stale_probes_refused": 1,
+            "revoked_probes_refused": 1,
+        }
+        self.assertIsNone(validate_case("fos-eo8-m2-clean", clean_m2))
+        self.assertIsNotNone(validate_case("fos-eo8-m2-clean", dict(clean_m2, transfers_explored=True)))
+
+        mutant = {
+            "status": "failed",
+            "violated_invariant": "InvQuiescenceAtClose",
+            "first_bad_transition": "CloseRegion(1)",
+            "minimized_trace": ["CloseRegion(1)"],
+        }
+        self.assertIsNone(validate_case("fos-9me-m1-premature-close-mutant", mutant))
+        self.assertIsNotNone(validate_case("fos-9me-m1-premature-close-mutant", dict(mutant, minimized_trace="none")))
+        self.assertIsNotNone(validate_case("fos-9me-m1-premature-close-mutant", dict(mutant, minimized_trace=[""])))
+        self.assertIsNotNone(validate_case("fos-9me-m1-premature-close-mutant", dict(mutant, violated_invariant=["InvQuiescenceAtClose"])))
+
+        self.assertIsNotNone(
+            validate_case("fos-czq-refine-drop-required-rejected", {"error_code": "EmptyOrIncompleteHistory", "missing_required_kinds": None})
+        )
 
     def test_full_external_lane_exits_2_when_tlc_or_genmc_unrun(self) -> None:
         proc = subprocess.run(

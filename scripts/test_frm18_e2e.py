@@ -103,7 +103,7 @@ def validate_cli(case_id: str, payload: dict[str, object]) -> str | None:
             "payload_matched": True, "double_publish_refused": True, "yield_points": 2},
         # Each of the 256 items yields once per push attempt (at least one) and once
         # at its pop commit; only contention retries vary the total above 512.
-        "fos-3s1-mpsc-inbox-conservation": lambda p: isinstance(p.get("yield_points"), int)
+        "fos-3s1-mpsc-inbox-conservation": lambda p: type(p.get("yield_points")) is int
             and p["yield_points"] >= 512 and {k: v for k, v in p.items() if k != "yield_points"} == {
                 "unit": "fos-3s1", "status": "passed", "producers": 4, "items_total": 256,
                 "conservation_exact": True},

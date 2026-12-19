@@ -243,7 +243,7 @@ def run_suite(run: Cases) -> None:
         def check_exec_red(payload: dict[str, Any], expected_arch: str = arch) -> str | None:
             orig = payload.get("original_len", 0)
             mini = payload.get("minimized_len", 0)
-            if not (isinstance(orig, int) and isinstance(mini, int) and 0 < mini < orig):
+            if not (type(orig) is int and type(mini) is int and 0 < mini < orig):
                 return f"expected 0 < minimized_len < original_len, got {mini}/{orig}"
             if payload.get("violated_transition") != f"BootOrderViolation:{expected_arch}:ready_before_paging":
                 return f"wrong violated_transition: {payload.get('violated_transition')!r}"
