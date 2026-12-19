@@ -41,6 +41,7 @@ VALID_C_POLICIES = frozenset(
     {"temporary-with-exit", "confined-zone", "excluded-native", "out-of-scope"}
 )
 HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 FORBIDDEN_ID_CHARS = frozenset("(),; \t`\u2020")
 
 
@@ -722,6 +723,25 @@ def validate_lock_and_plan(
                     state=state,
                 )
             )
+        elif state == "verified":
+            prod_ev = ucr.get("producer_evidence")
+            prod_commit = ucr.get("producer_commit")
+            prod_lock = ucr.get("producer_lock_sha256")
+            if (
+                not isinstance(prod_ev, str)
+                or not prod_ev.strip()
+                or not isinstance(prod_commit, str)
+                or not HEX_COMMIT_RE.fullmatch(prod_commit)
+                or not isinstance(prod_lock, str)
+                or not HEX_SHA256_RE.fullmatch(prod_lock)
+            ):
+                errors.append(
+                    make_error(
+                        "UnprovenUcrVerification",
+                        f"{uid} claims state='verified' without valid producer_evidence, producer_commit, and producer_lock_sha256",
+                        ucr=uid,
+                    )
+                )
         elif state == "closed-with-consumer-evidence" and not str(
             ucr.get("consumer_evidence", "")
         ).strip():

@@ -163,6 +163,27 @@ class Gov03UnitTests(unittest.TestCase):
         self.assertNotIn("MultipleAsupersyncLines", codes_r)
         self.assertNotIn("AsupersyncVersionMismatch", codes_r)
 
+    def test_ucr_verified_requires_producer_evidence_commit_and_lock_sha(self) -> None:
+        plan_text = PLAN_FILE.read_text(encoding="utf-8")
+        base_lock = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+        # Clean repo lock with verified UCR-21 & UCR-22 must pass.
+        ok_errs, _ = cc.validate_lock_and_plan(base_lock, plan_text)
+        self.assertEqual(ok_errs, [])
+
+        for mut_name, patch in (
+            ("missing_evidence", {"producer_evidence": ""}),
+            ("bad_commit", {"producer_commit": "not-a-hex-sha"}),
+            ("bad_lock_sha", {"producer_lock_sha256": "deadbeef"}),
+        ):
+            with self.subTest(case=mut_name):
+                mut_lock = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+                for u in mut_lock["ucr"]:
+                    if u["id"] == "UCR-22":
+                        u.update(patch)
+                mut_errs, _ = cc.validate_lock_and_plan(mut_lock, plan_text)
+                codes = {e["code"] for e in mut_errs}
+                self.assertIn("UnprovenUcrVerification", codes)
+
     def test_pass1_fresh_eyes_hardening(self) -> None:
         lock_data = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
         plan_text = PLAN_FILE.read_text(encoding="utf-8")
@@ -837,10 +858,34 @@ def run_e2e_suite(events_path: Path | None) -> int:
         ),
     )
 
-    # 17. Clean-fixture repeat + repository lock immutability verification
-    final_lock_sha = sha256_bytes(LOCK_FILE.read_bytes())
+    # 17. Unproven UCR verification rejected (state="verified" requires producer evidence, commit, lock sha256)
+    c17_dir = scratch / "case17"
+    c17_dir.mkdir()
+    c17_lock = c17_dir / "constellation.lock"
+    mut_c17 = lock_text.replace(
+        'id = "UCR-19"\nstate = "open"',
+        'id = "UCR-19"\nstate = "verified"',
+        1,
+    )
+    assert mut_c17 != lock_text, "case17 mutation must modify lock"
+    c17_lock.write_text(mut_c17, encoding="utf-8")
     exec_case(
         17,
+        "unproven-ucr-verification-rejected",
+        ["--check", "--lock", str(c17_lock)],
+        mut_c17.encode("utf-8"),
+        1,
+        lambda _p, c: (
+            None
+            if "UnprovenUcrVerification" in c
+            else f"expected UnprovenUcrVerification, got {c}"
+        ),
+    )
+
+    # 18. Clean-fixture repeat + repository lock immutability verification
+    final_lock_sha = sha256_bytes(LOCK_FILE.read_bytes())
+    exec_case(
+        18,
         "clean-fixture-repeat",
         ["--check"],
         LOCK_FILE.read_bytes(),
