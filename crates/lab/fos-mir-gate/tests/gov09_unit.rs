@@ -321,6 +321,105 @@ pub fn spawns_closure() {
     .expect("control must run");
     assert!(clean.passed(), "control findings: {:?}", clean.findings);
 
+    // Fresh-eyes regressions: unbalanced parentheses or quote char literals in
+    // call arguments and `->` arrows inside generic fn-item / type arguments must
+    // never bypass MIR call parsing or generic instantiation resolution.
+    let parser_bypass = write_file(
+        &dir,
+        "parser_bypass.rs",
+        r#"
+pub fn read_close_paren() {
+    let _ = std::fs::read(")");
+}
+
+pub fn read_open_paren() {
+    let _ = std::fs::read("(");
+}
+
+fn take_quote_char(_c: char, _s: &str) {
+    let _ = std::fs::read("a = b");
+}
+
+pub fn call_with_quote_char_and_comma() {
+    take_quote_char('"', "a, b");
+}
+
+fn leaky_ret() -> u8 {
+    let _ = std::fs::read("x");
+    0
+}
+
+fn invoke_ret<F: FnOnce() -> u8>(f: F) -> u8 {
+    f()
+}
+
+pub fn generic_fn_item_with_arrow() -> u8 {
+    invoke_ret(leaky_ret)
+}
+
+fn invoke_with_marker<T, F: FnOnce()>(_m: core::marker::PhantomData<T>, f: F) {
+    f();
+}
+
+pub fn generic_type_with_arrow() {
+    invoke_with_marker::<fn() -> u8, _>(core::marker::PhantomData, || {
+        let _ = std::fs::read(")");
+    });
+}
+"#,
+    );
+    let bypass_report = verify_source(&GateConfig {
+        source_path: parser_bypass,
+        ..cfg("fos-service-demo")
+    })
+    .expect("parser bypass regression must run");
+    let bypass_owners: Vec<&str> = bypass_report
+        .findings
+        .iter()
+        .filter(|f| f.rule == Rule::HostedApiEscape)
+        .map(|f| f.owner.as_str())
+        .collect();
+    for entry in [
+        "read_close_paren",
+        "read_open_paren",
+        "call_with_quote_char_and_comma",
+        "generic_fn_item_with_arrow",
+        "generic_type_with_arrow",
+    ] {
+        assert!(
+            bypass_owners.iter().any(|o| o.contains(entry)),
+            "{entry} bypassed MIR parser/generic resolution: {:?}",
+            bypass_report.findings
+        );
+    }
+
+    // Fresh-eyes regression: `assert(...) -> [success: bb1, unwind: bb2]` terminators
+    // (e.g. checked addition `n + 1`) must parse as Assert (not Call), preserving CFG
+    // reachability without inflating call yield points.
+    let assert_only = write_file(
+        &dir,
+        "assert_only.rs",
+        r#"
+pub fn checked_add(n: u32) -> u32 {
+    n + 1
+}
+"#,
+    );
+    let assert_report = verify_source(&GateConfig {
+        source_path: assert_only,
+        ..cfg("fos-service-demo")
+    })
+    .expect("assert terminator check must run");
+    assert!(
+        assert_report.passed(),
+        "unexpected findings: {:?}",
+        assert_report.findings
+    );
+    assert_eq!(
+        assert_report.yield_points, 0,
+        "checked_add has no calls or back-edges; Assert terminator must not be misparsed as Call"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

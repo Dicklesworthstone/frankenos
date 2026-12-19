@@ -588,22 +588,35 @@ fn parse_fn_header(header: &str, strip_prefix: &str) -> Result<(String, String, 
     let after_fn = header
         .strip_prefix("fn ")
         .ok_or_else(|| "missing fn header".to_owned())?;
-    // Find the parameter list `(` respecting `<...>` and `{...}`.
+    // Find the parameter list `(` respecting `<...>` and `{...}` while
+    // ignoring `>` inside `->` / `=>` arrows and string/char literals.
+    let bytes = after_fn.as_bytes();
     let mut angle = 0usize;
     let mut brace = 0usize;
     let mut paren_start = None;
-    for (idx, ch) in after_fn.char_indices() {
-        match ch {
-            '<' => angle += 1,
-            '>' => angle = angle.saturating_sub(1),
-            '{' => brace += 1,
-            '}' => brace = brace.saturating_sub(1),
-            '(' if angle == 0 && brace == 0 => {
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next) = skip_string_literal(after_fn, idx) {
+            idx = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(after_fn, idx) {
+            idx = next;
+            continue;
+        }
+        match bytes[idx] {
+            b'<' => angle += 1,
+            b'>' if !is_arrow_gt(bytes, idx) => angle = angle.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'(' if angle == 0 && brace == 0 => {
                 paren_start = Some(idx);
                 break;
             }
             _ => {}
         }
+        let ch = after_fn[idx..].chars().next().unwrap();
+        idx += ch.len_utf8();
     }
     let Some(p_start) = paren_start else {
         return Err(format!("malformed fn header: {header}"));
@@ -712,19 +725,21 @@ fn parse_bb_header(trimmed: &str) -> Result<(usize, bool), String> {
 }
 
 fn split_code_and_span<'a>(trimmed: &'a str, strip_prefix: &str) -> (&'a str, Option<Span>) {
-    // Find `//` outside string literals so `"//"` inside string constants is preserved.
-    let mut in_str = false;
+    // Find `//` outside string and char literals so `"//"` and `'"'` constants
+    // never corrupt comment/span extraction.
     let bytes = trimmed.as_bytes();
     let mut comment_pos = None;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && in_str {
-            i += 2;
+        if let Some(next) = skip_string_literal(trimmed, i) {
+            i = next;
             continue;
         }
-        if bytes[i] == b'"' {
-            in_str = !in_str;
-        } else if !in_str && bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+        if let Some(next) = skip_char_literal(trimmed, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             comment_pos = Some(i);
             break;
         }
@@ -856,8 +871,10 @@ fn parse_terminator(
         let targets = extract_all_bb_refs(clean);
         return Some(MirTerminator::SwitchInt { targets });
     }
-    if clean.starts_with("assert(") {
-        let (ret, unw) = parse_arrow_targets(clean);
+    if clean.starts_with("assert(")
+        && let Some((_, arrow_part)) = clean.rsplit_once(" -> ")
+    {
+        let (ret, unw) = parse_arrow_targets(arrow_part);
         if let Some(target) = ret {
             return Some(MirTerminator::Assert {
                 target,
@@ -892,8 +909,10 @@ fn parse_terminator(
     // Function call terminator: `[dst = ] callee(args) -> ...`
     if let Some((call_lhs, arrow_part)) = clean.rsplit_once(" -> ") {
         let (return_bb, unwind_bb) = parse_arrow_targets(arrow_part);
-        let (dst, call_expr) = if let Some((lhs, rhs)) = call_lhs.split_once(" = ") {
-            (parse_local_id(lhs.trim()), rhs.trim())
+        let (dst, call_expr) = if let Some((lhs, rhs)) = call_lhs.split_once(" = ")
+            && let Some(id) = parse_local_id(lhs.trim())
+        {
+            (Some(id), rhs.trim())
         } else {
             (None, call_lhs.trim())
         };
@@ -999,67 +1018,102 @@ fn is_foreign_extern_abi(ty: &str) -> bool {
 
 pub fn strip_generics(callee: &str) -> String {
     let mut out = String::with_capacity(callee.len());
+    let bytes = callee.as_bytes();
     let mut depth = 0usize;
-    let chars: Vec<char> = callee.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == ':'
-            && i + 2 < chars.len()
-            && chars[i + 1] == ':'
-            && chars[i + 2] == '<'
-            && depth == 0
-        {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(callee, i) {
+            if depth == 0 {
+                out.push_str(&callee[i..next]);
+            }
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(callee, i) {
+            if depth == 0 {
+                out.push_str(&callee[i..next]);
+            }
+            i = next;
+            continue;
+        }
+        if depth == 0 && bytes[i..].starts_with(b"::<") {
             depth = 1;
             i += 3;
             continue;
         }
         if depth > 0 {
-            if chars[i] == '<' {
+            if bytes[i] == b'<' {
                 depth += 1;
-            } else if chars[i] == '>' {
+            } else if bytes[i] == b'>' && !is_arrow_gt(bytes, i) {
                 depth -= 1;
             }
-            i += 1;
+            let ch = callee[i..].chars().next().unwrap();
+            i += ch.len_utf8();
             continue;
         }
-        out.push(chars[i]);
-        i += 1;
+        let ch = callee[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
 
 fn extract_generic_args(callee: &str) -> Vec<GenericArg> {
     let mut out = Vec::new();
-    let Some(start) = callee.find("::<") else {
-        return out;
-    };
-    let rest = &callee[start + 3..];
-    let mut depth = 1usize;
-    let mut end = None;
-    for (idx, ch) in rest.char_indices() {
-        match ch {
-            '<' => depth += 1,
-            '>' => {
+    let bytes = callee.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(callee, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(callee, i) {
+            i = next;
+            continue;
+        }
+        if !bytes[i..].starts_with(b"::<") {
+            let ch = callee[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        let inner_start = i + 3;
+        let mut j = inner_start;
+        let mut depth = 1usize;
+        let mut inner_end = None;
+        while j < bytes.len() {
+            if let Some(next) = skip_string_literal(callee, j) {
+                j = next;
+                continue;
+            }
+            if let Some(next) = skip_char_literal(callee, j) {
+                j = next;
+                continue;
+            }
+            if bytes[j] == b'<' {
+                depth += 1;
+            } else if bytes[j] == b'>' && !is_arrow_gt(bytes, j) {
                 depth -= 1;
                 if depth == 0 {
-                    end = Some(idx);
+                    inner_end = Some(j);
                     break;
                 }
             }
-            _ => {}
+            let ch = callee[j..].chars().next().unwrap();
+            j += ch.len_utf8();
         }
-    }
-    let Some(end) = end else {
-        return out;
-    };
-    let inner = &rest[..end];
-    for arg in split_top_level(inner, ',') {
-        let t = arg.trim();
-        if let Some(key) = extract_closure_key(t) {
-            out.push(GenericArg::Closure(key));
-        } else if let Some(fn_name) = extract_fn_item_from_ty(t) {
-            out.push(GenericArg::FnItem(fn_name));
+        let Some(end) = inner_end else {
+            break;
+        };
+        let inner = &callee[inner_start..end];
+        for arg in split_top_level(inner, ',') {
+            let t = arg.trim();
+            if let Some(key) = extract_closure_key(t) {
+                out.push(GenericArg::Closure(key));
+            } else if let Some(fn_name) = extract_fn_item_from_ty(t) {
+                out.push(GenericArg::FnItem(fn_name));
+            }
         }
+        i = end + 1;
     }
     out
 }
@@ -1124,22 +1178,46 @@ fn split_call_callee_args(expr: &str) -> Option<(&str, &str)> {
     if !expr.ends_with(')') {
         return None;
     }
+    // Scan forward while skipping string and char literals so unbalanced `(` or `)`
+    // inside `const ")"`, `const "("`, or `const ')'` never hides or splits a call.
+    let bytes = expr.as_bytes();
     let mut depth = 0usize;
-    let mut open_idx = None;
-    for (idx, ch) in expr.char_indices().rev() {
-        match ch {
-            ')' => depth += 1,
-            '(' => {
-                depth -= 1;
+    let mut matching_open = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(expr, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(expr, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
                 if depth == 0 {
-                    open_idx = Some(idx);
-                    break;
+                    matching_open = Some(i);
+                }
+                depth += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 && i + 1 < bytes.len() {
+                    matching_open = None;
                 }
             }
             _ => {}
         }
+        let ch = expr[i..].chars().next().unwrap();
+        i += ch.len_utf8();
     }
-    let open = open_idx?;
+    if depth != 0 {
+        return None;
+    }
+    let open = matching_open?;
     let callee = expr[..open].trim();
     let args = &expr[open + 1..expr.len() - 1];
     if callee.is_empty() {
@@ -1277,13 +1355,73 @@ fn extract_all_bb_refs(s: &str) -> Vec<usize> {
 }
 
 fn extract_asm_template(asm_part: &str) -> String {
-    if let Some(first_q) = asm_part.find('"') {
-        let rest = &asm_part[first_q + 1..];
-        if let Some(end_q) = rest.find('"') {
-            return rest[..end_q].to_owned();
-        }
+    if let Some(first_q) = asm_part.find('"')
+        && let Some(end_after) = skip_string_literal(asm_part, first_q)
+        && end_after >= first_q + 2
+        && asm_part.as_bytes()[end_after - 1] == b'"'
+    {
+        return asm_part[first_q + 1..end_after - 1].to_owned();
     }
     "asm".to_owned()
+}
+
+fn is_arrow_gt(bytes: &[u8], idx: usize) -> bool {
+    idx > 0 && matches!(bytes[idx - 1], b'-' | b'=')
+}
+
+/// If `s[start..]` starts with `"`, return the byte index immediately after the
+/// matching unescaped closing `"` (or `s.len()` if unterminated).
+fn skip_string_literal(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+/// If `s[start..]` begins a Rust char literal (`'x'`, `'"'`, `'\''`, `'\u{...}'`),
+/// return the byte index immediately after its closing `'`. Returns `None` for
+/// lifetimes such as `'a` or `'static`.
+fn skip_char_literal(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'\'') || start + 2 >= bytes.len() {
+        return None;
+    }
+    if bytes[start + 1] == b'\\' {
+        let mut i = start + 2;
+        if i < bytes.len() {
+            let ch = s[i..].chars().next()?;
+            i += ch.len_utf8();
+        }
+        let limit = (start + 16).min(bytes.len());
+        while i < limit {
+            if bytes[i] == b'\'' {
+                return Some(i + 1);
+            }
+            if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                return None;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let ch = s[start + 1..].chars().next()?;
+    if ch == '\'' || ch == '\n' || ch == '\r' {
+        return None;
+    }
+    let close = start + 1 + ch.len_utf8();
+    (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
 }
 
 pub fn parse_local_id(s: &str) -> Option<usize> {
@@ -1296,15 +1434,26 @@ pub fn parse_local_id(s: &str) -> Option<usize> {
 
 fn split_top_level(s: &str, delim: char) -> Vec<&str> {
     let mut parts = Vec::new();
+    let bytes = s.as_bytes();
     let mut start = 0usize;
     let mut angle = 0usize;
     let mut paren = 0usize;
     let mut brace = 0usize;
     let mut bracket = 0usize;
-    for (idx, ch) in s.char_indices() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(s, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(s, i) {
+            i = next;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
         match ch {
             '<' => angle += 1,
-            '>' => angle = angle.saturating_sub(1),
+            '>' if !is_arrow_gt(bytes, i) => angle = angle.saturating_sub(1),
             '(' => paren += 1,
             ')' => paren = paren.saturating_sub(1),
             '{' => brace += 1,
@@ -1312,11 +1461,12 @@ fn split_top_level(s: &str, delim: char) -> Vec<&str> {
             '[' => bracket += 1,
             ']' => bracket = bracket.saturating_sub(1),
             c if c == delim && angle == 0 && paren == 0 && brace == 0 && bracket == 0 => {
-                parts.push(&s[start..idx]);
-                start = idx + c.len_utf8();
+                parts.push(&s[start..i]);
+                start = i + c.len_utf8();
             }
             _ => {}
         }
+        i += ch.len_utf8();
     }
     parts.push(&s[start..]);
     parts
