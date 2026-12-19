@@ -199,6 +199,60 @@ pub fn clean_looking_caller(x: &u8) -> u8 {
         stale_report.findings
     );
 
+    // 6. Multi-module crate with identical basenames (`a/mod.rs` vs `b/mod.rs`):
+    //    a ledger row for `a/mod.rs:1` must never admit an unledgered site in `b/mod.rs:1`
+    //    or deduplicate them as the same span.
+    let mod_dir = dir.join("multi_mod");
+    fs::create_dir_all(mod_dir.join("a")).expect("create mod a");
+    fs::create_dir_all(mod_dir.join("b")).expect("create mod b");
+    let root_rs = write_file(&mod_dir, "lib.rs", "pub mod a;\npub mod b;\n");
+    write_file(
+        &mod_dir,
+        "a/mod.rs",
+        "pub fn ok(p: *const u8) -> u8 { unsafe { core::ptr::read_volatile(p) } }\n",
+    );
+    write_file(
+        &mod_dir,
+        "b/mod.rs",
+        "pub fn unledgered(p: *const u8) -> u8 { unsafe { core::ptr::read_volatile(p) } }\n",
+    );
+    let mod_ledger = write_file(
+        &mod_dir,
+        "mod_ledger.toml",
+        r#"
+schema = 1
+
+[[sites]]
+id = "SITE-MOD-A-001"
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "subject"
+path = "a/mod.rs"
+line = 1
+"#,
+    );
+    let mod_report = verify_source(&GateConfig {
+        source_path: root_rs,
+        package: "fos-frame-mm".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        unsafe_crates_path: Some(allow),
+        unsafe_ledger_path: Some(mod_ledger),
+        ..GateConfig::default()
+    })
+    .expect("multi-module unsafe check must run");
+    assert!(!mod_report.passed());
+    assert_eq!(mod_report.unsafe_sites, 1);
+    assert!(
+        mod_report.findings.iter().any(|f| {
+            f.rule == Rule::HiddenUnsafe
+                && f.span.starts_with("b/mod.rs:1:")
+                && f.detail.contains("ledger=missing_row")
+        }),
+        "expected HiddenUnsafe on b/mod.rs:1, got: {:?}",
+        mod_report.findings
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -718,6 +772,134 @@ pub fn path_ba_via_indirect(b: &LockB, cb: fn()) {
             .any(|f| f.rule == Rule::LockOrderInversion),
         "expected LockOrderInversion via indirect summary: {:?}",
         opaque_lock_report.findings
+    );
+
+    // 5. Passing a held guard by move into an intra-crate helper that leaks it
+    //    must fail with `LockNotReleased`; a helper that drops the moved guard
+    //    before acquiring another lock must not report a false inversion.
+    let helper_leak_src = write_file(
+        &dir,
+        "helper_leak.rs",
+        r#"
+pub struct LockA;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+fn consume_and_leak(g: Guard<'_, LockA>) {
+    core::mem::forget(g);
+}
+
+pub fn leaks_via_helper(a: &LockA) {
+    let g = a.lock();
+    consume_and_leak(g);
+}
+"#,
+    );
+    let helper_leak_report = verify_source(&GateConfig {
+        source_path: helper_leak_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("helper leak check must run");
+    assert!(
+        helper_leak_report.findings.iter().any(|f| {
+            f.rule == Rule::LockNotReleased
+                && f.owner.contains("leaks_via_helper->consume_and_leak")
+                && f.detail.contains("lock=LockA")
+        }),
+        "expected LockNotReleased through helper call: {:?}",
+        helper_leak_report.findings
+    );
+
+    let helper_drop_src = write_file(
+        &dir,
+        "helper_drop_then_lock.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+fn release_then_lock_b(ga: Guard<'_, LockA>, b: &LockB) {
+    drop(ga);
+    let _gb = b.lock();
+}
+
+pub fn legal_ba(a: &LockA, b: &LockB) {
+    let _gb = b.lock();
+    let _ga = a.lock();
+}
+
+pub fn legal_handoff(a: &LockA, b: &LockB) {
+    let ga = a.lock();
+    release_then_lock_b(ga, b);
+}
+"#,
+    );
+    let helper_drop_report = verify_source(&GateConfig {
+        source_path: helper_drop_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("helper drop-then-lock check must run");
+    assert!(
+        helper_drop_report.passed(),
+        "drop-then-lock helper must not trigger false inversion: {:?}",
+        helper_drop_report.findings
+    );
+
+    // 6. `&dyn Fn()` callback with an `IndirectCall` lock summary must participate
+    //    in cycle detection just like a raw function pointer.
+    let dyn_lock_src = write_file(
+        &dir,
+        "dyn_lock_inv.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn path_ab(a: &LockA, b: &LockB) {
+    let _ga = a.lock();
+    let _gb = b.lock();
+}
+
+pub fn path_ba_via_dyn(b: &LockB, cb: &dyn Fn()) {
+    let _gb = b.lock();
+    cb();
+}
+"#,
+    );
+    let dyn_lock_sum = write_file(
+        &dir,
+        "dyn_lock_summaries.tsv",
+        "IndirectCall\t*\tlock:LockA\n",
+    );
+    let dyn_lock_report = verify_source(&GateConfig {
+        source_path: dyn_lock_src,
+        package: "fos-nucleus-lock".into(),
+        summaries_tsv_path: Some(dyn_lock_sum),
+        ..GateConfig::default()
+    })
+    .expect("dyn Fn indirect lock inversion must run");
+    assert!(
+        dyn_lock_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockOrderInversion),
+        "expected LockOrderInversion via dyn Fn summary: {:?}",
+        dyn_lock_report.findings
     );
 
     let _ = fs::remove_dir_all(&dir);

@@ -23,7 +23,7 @@ use ledger::{
     PolicyInputs, parse_opaque_summaries_tsv, parse_trace_annotations_tsv,
     parse_unsafe_crates_toml, parse_unsafe_ledger_toml,
 };
-use mir::{MirFunction, parse_mir_file, parse_unsafe_diagnostics};
+use mir::{MirFunction, parse_mir_file, parse_unsafe_diagnostics_with_prefix};
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -212,7 +212,7 @@ pub fn verify_source(config: &GateConfig) -> Result<AnalysisReport, GateUnavaila
     })?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let unsafe_diags = parse_unsafe_diagnostics(&stderr);
+    let unsafe_diags = parse_unsafe_diagnostics_with_prefix(&stderr, &strip_prefix);
 
     // If compilation failed with non-unsafe errors (e.g., syntax/type error), report unavailable.
     if !output.status.success() && !unsafe_diags.iter().any(|d| d.is_error) {

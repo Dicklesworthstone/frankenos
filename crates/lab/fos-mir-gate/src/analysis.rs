@@ -343,6 +343,7 @@ pub fn run_analysis(
 
     // 3. CFG- and callback-aware lock-order & release-path checks (fos-2d8).
     let mut lock_edges: Vec<LockEdge> = Vec::new();
+    let no_param_guards: BTreeMap<usize, HeldLock> = BTreeMap::new();
     for f in functions {
         let mut call_path = vec![f.name.clone()];
         let mut active_fns = BTreeSet::new();
@@ -352,6 +353,7 @@ pub fn run_analysis(
             f,
             &[],
             &[],
+            &no_param_guards,
             &mut call_path,
             &mut active_fns,
             &mut lock_edges,
@@ -365,7 +367,7 @@ pub fn run_analysis(
 
     // 5. GOV.09 G1 conservative conflict ranges & typed trace events (fos-zw9, fos-1w3).
     let (conflict_ranges, trace_events) =
-        extract_memory_and_sync_events(functions, policy, &closure_map);
+        extract_memory_and_sync_events(functions, policy, &closure_map, &instantiated_generics);
     if let Some(ref expected_annotations) = policy.expected_annotations {
         compare_trace_with_annotations(&target, &trace_events, expected_annotations, &mut findings);
     }
@@ -888,6 +890,7 @@ fn analyze_locks_in_fn(
     func: &MirFunction,
     subst: &[ResolvedCallable],
     inherited: &[HeldLock],
+    param_guards: &BTreeMap<usize, HeldLock>,
     call_path: &mut Vec<String>,
     active_fns: &mut BTreeSet<String>,
     lock_edges: &mut Vec<LockEdge>,
@@ -909,7 +912,7 @@ fn analyze_locks_in_fn(
     let mut visited_states: BTreeSet<StateKey> = BTreeSet::new();
     let mut stack: Vec<LockWorkItem> = vec![LockWorkItem {
         bb_id: 0,
-        guards: BTreeMap::new(),
+        guards: param_guards.clone(),
     }];
 
     while let Some(LockWorkItem { bb_id, mut guards }) = stack.pop() {
@@ -1065,13 +1068,31 @@ fn analyze_locks_in_fn(
                             ));
                         }
                     } else {
-                        // Direct intra-crate helper call: propagate all currently held locks!
+                        // Direct intra-crate helper call: transfer moved guard arguments into
+                        // callee parameter locals `_1, _2, ...` and keep remaining held locks
+                        // in `inherited` so helper leaks are caught and drop-then-lock ordering
+                        // is tracked accurately.
                         let base = strip_generics(callee);
                         if let Some(callee_fn) = ctx.fn_map.get(&base)
                             && active_fns.insert(base.clone())
                         {
+                            let mut moved_locals: BTreeSet<usize> = BTreeSet::new();
+                            let mut callee_param_guards: BTreeMap<usize, HeldLock> =
+                                BTreeMap::new();
+                            for (arg_idx, arg) in args.iter().enumerate() {
+                                if let CallArg::MoveLocal(id) = arg
+                                    && let Some(g) = guards.get(id)
+                                {
+                                    moved_locals.insert(*id);
+                                    callee_param_guards.insert(arg_idx + 1, g.clone());
+                                }
+                            }
                             let mut combined: Vec<HeldLock> = inherited.to_vec();
-                            combined.extend(guards.values().cloned());
+                            for (id, g) in &guards {
+                                if !moved_locals.contains(id) {
+                                    combined.push(g.clone());
+                                }
+                            }
                             let next_subst = match target {
                                 CallTarget::Direct { generic_args, .. } => {
                                     resolve_call_subst(generic_args, args, func, ctx.closure_map)
@@ -1084,6 +1105,7 @@ fn analyze_locks_in_fn(
                                 callee_fn,
                                 &next_subst,
                                 &combined,
+                                &callee_param_guards,
                                 call_path,
                                 active_fns,
                                 lock_edges,
@@ -1096,40 +1118,75 @@ fn analyze_locks_in_fn(
                             }
                         }
                     }
-                } else if let CallTarget::GenericFnTrait { receiver_local, .. } = target {
-                    // Propagate currently held locks into the instantiated callback/closure!
-                    let mut targets_to_visit: Vec<String> = Vec::new();
-                    if let Some(id) = receiver_local
-                        && let Some(CallableState::Known(c)) = callables.get(id)
-                    {
-                        targets_to_visit.push(c.clone());
+                } else if let CallTarget::GenericFnTrait {
+                    trait_call,
+                    receiver_local,
+                } = target
+                {
+                    let is_dyn = trait_call.contains("dyn ");
+                    if is_dyn {
+                        record_opaque_summary_locks(
+                            ctx.policy,
+                            OpaqueKind::IndirectCall,
+                            &safe_ident(trait_call),
+                            inherited,
+                            &guards,
+                            span,
+                            &owner_path,
+                            lock_edges,
+                        );
                     } else {
-                        for item in subst {
-                            let ResolvedCallable::FnName(n) = item;
-                            targets_to_visit.push(n.clone());
-                        }
-                    }
-                    let mut combined: Vec<HeldLock> = inherited.to_vec();
-                    combined.extend(guards.values().cloned());
-                    for target_name in targets_to_visit {
-                        if let Some(callee_fn) = ctx.fn_map.get(&target_name)
-                            && active_fns.insert(target_name.clone())
+                        // Propagate currently held locks into the instantiated callback/closure!
+                        let mut targets_to_visit: Vec<String> = Vec::new();
+                        if let Some(id) = receiver_local
+                            && let Some(CallableState::Known(c)) = callables.get(id)
                         {
-                            call_path.push(target_name.clone());
-                            let ret_lock = analyze_locks_in_fn(
-                                ctx,
-                                callee_fn,
-                                &[],
-                                &combined,
-                                call_path,
-                                active_fns,
+                            targets_to_visit.push(c.clone());
+                        } else {
+                            for item in subst {
+                                let ResolvedCallable::FnName(n) = item;
+                                targets_to_visit.push(n.clone());
+                            }
+                        }
+                        if targets_to_visit.is_empty()
+                            && !ctx.instantiated_generics.contains(&func.name)
+                        {
+                            record_opaque_summary_locks(
+                                ctx.policy,
+                                OpaqueKind::IndirectCall,
+                                &safe_ident(trait_call),
+                                inherited,
+                                &guards,
+                                span,
+                                &owner_path,
                                 lock_edges,
-                                findings,
                             );
-                            call_path.pop();
-                            active_fns.remove(&target_name);
-                            if let (Some(dst_id), Some(g)) = (dst, ret_lock) {
-                                produced_guard = Some((*dst_id, g));
+                        } else {
+                            let mut combined: Vec<HeldLock> = inherited.to_vec();
+                            combined.extend(guards.values().cloned());
+                            let no_param_guards: BTreeMap<usize, HeldLock> = BTreeMap::new();
+                            for target_name in targets_to_visit {
+                                if let Some(callee_fn) = ctx.fn_map.get(&target_name)
+                                    && active_fns.insert(target_name.clone())
+                                {
+                                    call_path.push(target_name.clone());
+                                    let ret_lock = analyze_locks_in_fn(
+                                        ctx,
+                                        callee_fn,
+                                        &[],
+                                        &combined,
+                                        &no_param_guards,
+                                        call_path,
+                                        active_fns,
+                                        lock_edges,
+                                        findings,
+                                    );
+                                    call_path.pop();
+                                    active_fns.remove(&target_name);
+                                    if let (Some(dst_id), Some(g)) = (dst, ret_lock) {
+                                        produced_guard = Some((*dst_id, g));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1142,14 +1199,29 @@ fn analyze_locks_in_fn(
                         && let Some(callee_fn) = ctx.fn_map.get(&target_name)
                         && active_fns.insert(target_name.clone())
                     {
+                        let mut moved_locals: BTreeSet<usize> = BTreeSet::new();
+                        let mut callee_param_guards: BTreeMap<usize, HeldLock> = BTreeMap::new();
+                        for (arg_idx, arg) in args.iter().enumerate() {
+                            if let CallArg::MoveLocal(id) = arg
+                                && let Some(g) = guards.get(id)
+                            {
+                                moved_locals.insert(*id);
+                                callee_param_guards.insert(arg_idx + 1, g.clone());
+                            }
+                        }
                         let mut combined: Vec<HeldLock> = inherited.to_vec();
-                        combined.extend(guards.values().cloned());
+                        for (id, g) in &guards {
+                            if !moved_locals.contains(id) {
+                                combined.push(g.clone());
+                            }
+                        }
                         call_path.push(target_name.clone());
                         let ret_lock = analyze_locks_in_fn(
                             ctx,
                             callee_fn,
                             &[],
                             &combined,
+                            &callee_param_guards,
                             call_path,
                             active_fns,
                             lock_edges,
@@ -1409,7 +1481,8 @@ fn resolve_unsafe_owner(
     // 3. Fallback when `#![forbid(unsafe_code)]` stopped compilation before MIR dump:
     // find the nearest enclosing `fn <name>(` declaration before `call_site_span.line`.
     for (rel_path, bytes) in sources {
-        if crate::ledger::path_basename(rel_path) == diag.call_site_span.file
+        if (crate::ledger::normalize_rel_path(rel_path) == diag.call_site_span.file
+            || crate::ledger::path_basename(rel_path) == diag.call_site_span.file)
             && let Ok(text) = std::str::from_utf8(bytes)
         {
             let mut last_fn: Option<String> = None;
@@ -1715,10 +1788,70 @@ fn compute_conservative_origins_and_orderings(
     (BTreeMap::new(), BTreeMap::new())
 }
 
+fn compute_conservative_local_locks(f: &MirFunction) -> BTreeMap<usize, String> {
+    let mut locks: BTreeMap<usize, Option<String>> = BTreeMap::new();
+    for _ in 0..8 {
+        let mut changed = false;
+        for bb in f.blocks.values() {
+            if bb.is_cleanup {
+                continue;
+            }
+            for stmt in &bb.stmts {
+                if let MirStmt::Move { dst, src, .. } = stmt
+                    && let Some(incoming) = locks.get(src).cloned()
+                {
+                    match locks.get(dst) {
+                        None => {
+                            locks.insert(*dst, incoming);
+                            changed = true;
+                        }
+                        Some(existing) if *existing == incoming => {}
+                        Some(None) => {}
+                        Some(_) => {
+                            locks.insert(*dst, None);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if let MirTerminator::Call {
+                dst: Some(dst_id),
+                target: CallTarget::Direct { callee, .. },
+                ..
+            } = &bb.terminator
+                && let Some(lock_cls) =
+                    extract_lock_class(callee, f.local_types.get(dst_id).map(String::as_str))
+            {
+                let incoming = Some(lock_cls);
+                match locks.get(dst_id) {
+                    None => {
+                        locks.insert(*dst_id, incoming);
+                        changed = true;
+                    }
+                    Some(existing) if *existing == incoming => {}
+                    Some(None) => {}
+                    Some(_) => {
+                        locks.insert(*dst_id, None);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    locks
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|cls| (k, cls)))
+        .collect()
+}
+
 fn extract_memory_and_sync_events(
     functions: &[MirFunction],
     policy: &PolicyInputs,
     closure_map: &BTreeMap<String, String>,
+    instantiated_generics: &BTreeSet<String>,
 ) -> (Vec<ConflictRange>, Vec<TraceEvent>) {
     let mut sorted_fns: Vec<&MirFunction> = functions.iter().collect();
     sorted_fns.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1729,19 +1862,12 @@ fn extract_memory_and_sync_events(
     for f in sorted_fns {
         let (local_origins, local_orderings) = compute_conservative_origins_and_orderings(f);
         let callables = compute_conservative_callables(f, closure_map);
-        let mut local_locks: BTreeMap<usize, String> = BTreeMap::new();
+        let local_locks = compute_conservative_local_locks(f);
         let mut seq = 0usize;
 
         for (&bb_id, bb) in &f.blocks {
             if bb.is_cleanup {
                 continue;
-            }
-            for stmt in &bb.stmts {
-                if let MirStmt::Move { dst, src, .. } = stmt
-                    && let Some(l) = local_locks.remove(src)
-                {
-                    local_locks.insert(*dst, l);
-                }
             }
 
             let mut push_event = |span: &Span,
@@ -1784,13 +1910,13 @@ fn extract_memory_and_sync_events(
                     }
                 }
                 MirTerminator::Drop { local, span, .. } => {
-                    if let Some(cls) = local_locks.remove(local) {
+                    if let Some(cls) = local_locks.get(local) {
                         push_event(
                             span,
                             "LockRelease",
                             "Release",
                             AccessKind::ReadWrite,
-                            cls,
+                            cls.clone(),
                             false,
                         );
                     }
@@ -1833,14 +1959,14 @@ fn extract_memory_and_sync_events(
                         if is_mem_drop(callee) {
                             for arg in args {
                                 if let CallArg::MoveLocal(id) = arg
-                                    && let Some(cls) = local_locks.remove(id)
+                                    && let Some(cls) = local_locks.get(id)
                                 {
                                     push_event(
                                         span,
                                         "LockRelease",
                                         "Release",
                                         AccessKind::ReadWrite,
-                                        cls,
+                                        cls.clone(),
                                         false,
                                     );
                                 }
@@ -1849,9 +1975,6 @@ fn extract_memory_and_sync_events(
                             callee,
                             dst.and_then(|d| f.local_types.get(&d).map(String::as_str)),
                         ) {
-                            if let Some(dst_id) = dst {
-                                local_locks.insert(*dst_id, lock_cls.clone());
-                            }
                             push_event(
                                 span,
                                 "LockAcquire",
@@ -1896,7 +2019,25 @@ fn extract_memory_and_sync_events(
                             push_event(span, kind, "None", access, "*".to_owned(), true);
                         }
                     }
-                    CallTarget::GenericFnTrait { .. } => {}
+                    CallTarget::GenericFnTrait {
+                        trait_call,
+                        receiver_local,
+                    } => {
+                        let is_dyn = trait_call.contains("dyn ");
+                        let is_known_local = receiver_local.is_some_and(|id| {
+                            matches!(callables.get(&id), Some(CallableState::Known(_)))
+                        });
+                        if is_dyn || (!is_known_local && !instantiated_generics.contains(&f.name)) {
+                            let ranges = lookup_opaque_mem_ranges(
+                                policy,
+                                OpaqueKind::IndirectCall,
+                                &safe_ident(trait_call),
+                            );
+                            for (region, access) in ranges {
+                                push_event(span, "OpaqueIndirect", "Opaque", access, region, true);
+                            }
+                        }
+                    }
                 },
                 _ => {}
             }

@@ -228,6 +228,72 @@ line = 5
     assert_eq!(ffi_ok.conflict_ranges[0].access, AccessKind::Write);
     assert!(ffi_ok.conflict_ranges[0].conservative);
 
+    // Branched lock release must emit LockRelease on every CFG drop branch, and
+    // `&dyn Fn()` must emit an `OpaqueIndirect` conservative conflict range.
+    let branch_dyn_src = write_file(
+        &dir,
+        "branch_and_dyn.rs",
+        r#"pub struct LockA;
+pub struct Guard<'a>(&'a LockA);
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {}
+}
+impl LockA {
+    pub fn lock(&self) -> Guard<'_> { Guard(self) }
+}
+
+pub fn branched_release(a: &LockA, fail: bool) -> Result<(), ()> {
+    let _g = a.lock();
+    if fail {
+        return Err(());
+    }
+    Ok(())
+}
+
+pub fn call_dyn(cb: &dyn Fn()) {
+    cb();
+}
+"#,
+    );
+    let dyn_sums = write_file(
+        &dir,
+        "dyn_mem_summaries.tsv",
+        "IndirectCall\t*\tmem:cb_state:rw\n",
+    );
+    let branch_dyn_report = verify_source(&GateConfig {
+        source_path: branch_dyn_src,
+        package: "fos-frame-sync".into(),
+        summaries_tsv_path: Some(dyn_sums),
+        ..GateConfig::default()
+    })
+    .expect("branched lock and dyn Fn conflict range extraction must run");
+    assert!(
+        branch_dyn_report.passed(),
+        "unexpected findings: {:?}",
+        branch_dyn_report.findings
+    );
+    let releases = branch_dyn_report
+        .trace_events
+        .iter()
+        .filter(|e| e.func == "branched_release" && e.kind == "LockRelease" && e.region == "LockA")
+        .count();
+    assert_eq!(
+        releases, 2,
+        "both early-return and normal drop branches must emit LockRelease: {:?}",
+        branch_dyn_report.trace_events
+    );
+    assert!(
+        branch_dyn_report.conflict_ranges.iter().any(|c| {
+            c.func == "call_dyn"
+                && c.kind == "OpaqueIndirect"
+                && c.region == "cb_state"
+                && c.access == AccessKind::ReadWrite
+                && c.conservative
+        }),
+        "expected OpaqueIndirect conflict range for &dyn Fn(): {:?}",
+        branch_dyn_report.conflict_ranges
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -191,6 +191,16 @@ pub struct MirFunction {
 
 /// Parse all `unsafe_code` diagnostics from `rustc --error-format=json` stderr.
 pub fn parse_unsafe_diagnostics(stderr: &str) -> Vec<UnsafeDiagnostic> {
+    parse_unsafe_diagnostics_with_prefix(stderr, "")
+}
+
+/// Parse all `unsafe_code` diagnostics while preserving sub-module relative
+/// paths beneath `strip_prefix` so sibling modules with the same basename
+/// (e.g. `a/mod.rs` vs `b/mod.rs`) never alias one another in the ledger.
+pub fn parse_unsafe_diagnostics_with_prefix(
+    stderr: &str,
+    strip_prefix: &str,
+) -> Vec<UnsafeDiagnostic> {
     let mut out = Vec::new();
     for line in stderr.lines() {
         let trimmed = line.trim();
@@ -223,7 +233,7 @@ pub fn parse_unsafe_diagnostics(stderr: &str) -> Vec<UnsafeDiagnostic> {
         let Some(primary) = primary else {
             continue;
         };
-        let expanded_span = json_span(primary);
+        let expanded_span = json_span(primary, strip_prefix);
         let mut call_site_span = expanded_span.clone();
         let mut macro_name = None;
         let mut cur_exp = primary.get("expansion");
@@ -239,7 +249,7 @@ pub fn parse_unsafe_diagnostics(stderr: &str) -> Vec<UnsafeDiagnostic> {
             if let Some(exp_span) = exp.get("span")
                 && exp_span != &Value::Null
             {
-                call_site_span = json_span(exp_span);
+                call_site_span = json_span(exp_span, strip_prefix);
                 cur_exp = exp_span.get("expansion");
             } else {
                 break;
@@ -256,11 +266,29 @@ pub fn parse_unsafe_diagnostics(stderr: &str) -> Vec<UnsafeDiagnostic> {
     out
 }
 
-fn json_span(obj: &Value) -> Span {
+fn normalize_span_file(raw: &str, strip_prefix: &str) -> String {
+    let raw_norm = raw.replace('\\', "/");
+    if !strip_prefix.is_empty() {
+        let prefix_norm = strip_prefix.replace('\\', "/");
+        let prefix_slash = if prefix_norm.ends_with('/') {
+            prefix_norm
+        } else {
+            format!("{prefix_norm}/")
+        };
+        if let Some(rel) = raw_norm.strip_prefix(&prefix_slash)
+            && !rel.is_empty()
+        {
+            return rel.to_owned();
+        }
+    }
+    path_basename(raw).to_owned()
+}
+
+fn json_span(obj: &Value, strip_prefix: &str) -> Span {
     let file = obj
         .get("file_name")
         .and_then(Value::as_str)
-        .map(|s| path_basename(s).to_owned())
+        .map(|s| normalize_span_file(s, strip_prefix))
         .unwrap_or_else(|| "<unknown>".to_owned());
     let line = obj.get("line_start").and_then(Value::as_u64).unwrap_or(0);
     let col = obj.get("column_start").and_then(Value::as_u64).unwrap_or(0);
@@ -308,7 +336,7 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
         }
         // Parse local variable declarations before basic blocks.
         if current_bb.is_none() {
-            if let Some(span) = extract_line_span(line) {
+            if let Some(span) = extract_line_span(line, strip_prefix) {
                 if file == "<unknown>" && span.file != "<unknown>" {
                     file = span.file.clone();
                 }
@@ -372,7 +400,7 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
                 i += 1;
                 continue;
             }
-            let (code, span_opt) = split_code_and_span(trimmed);
+            let (code, span_opt) = split_code_and_span(trimmed, strip_prefix);
             let span = span_opt.unwrap_or_else(Span::unknown);
             if span.line > 0 {
                 if file == "<unknown>" && span.file != "<unknown>" {
@@ -683,7 +711,7 @@ fn parse_bb_header(trimmed: &str) -> Result<(usize, bool), String> {
     Ok((id, is_cleanup))
 }
 
-fn split_code_and_span(trimmed: &str) -> (&str, Option<Span>) {
+fn split_code_and_span<'a>(trimmed: &'a str, strip_prefix: &str) -> (&'a str, Option<Span>) {
     // Find `//` outside string literals so `"//"` inside string constants is preserved.
     let mut in_str = false;
     let bytes = trimmed.as_bytes();
@@ -703,12 +731,15 @@ fn split_code_and_span(trimmed: &str) -> (&str, Option<Span>) {
         i += 1;
     }
     match comment_pos {
-        Some(pos) => (trimmed[..pos].trim(), extract_line_span(&trimmed[pos..])),
+        Some(pos) => (
+            trimmed[..pos].trim(),
+            extract_line_span(&trimmed[pos..], strip_prefix),
+        ),
         None => (trimmed, None),
     }
 }
 
-fn extract_line_span(line: &str) -> Option<Span> {
+fn extract_line_span(line: &str, strip_prefix: &str) -> Option<Span> {
     let idx = line.rfind(" at ")?;
     let span_part = line[idx + 4..].trim();
     // Format: `/path/to/file.rs:12:34: 12:56`
@@ -721,7 +752,7 @@ fn extract_line_span(line: &str) -> Option<Span> {
     let line_num = line_str.parse::<u64>().ok()?;
     let col_num = col_str.parse::<u64>().ok()?;
     Some(Span {
-        file: path_basename(file_part).to_owned(),
+        file: normalize_span_file(file_part, strip_prefix),
         line: line_num,
         col: col_num,
     })
