@@ -216,8 +216,8 @@ REL_CASES = (
 # sealed init runs and exits 0, and a sealed init with its first data byte inverted exits 6.
 REL_DEV_CASES = (("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")))
 REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", "firmware_sha256", "init_sha256")
-REL_PROC = {"clean-1": "pages=5 yields=2 status=0 ok", "clean-2": "pages=5 yields=2 status=0 ok",
-            "dev-root": "pages=5 yields=2 status=0 ok", "dev-root-init": "pages=5 yields=0 status=6 ok"}
+REL_PROC = {"clean-1": "pages=335 yields=2 status=0 ok", "clean-2": "pages=335 yields=2 status=0 ok",
+            "dev-root": "pages=335 yields=2 status=0 ok", "dev-root-init": "pages=335 yields=0 status=6 ok"}
 DEV_ROOT_SOURCE = "crates/frame/fos-boot/src/cold.rs"
 
 

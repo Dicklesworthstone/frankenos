@@ -2319,7 +2319,8 @@ class Landing(unittest.TestCase):
                 grant = "execute init=sealed" if case.startswith("dev-") else "validate init=withheld"
                 slot = [f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
                         f"authority={grant} ok"] if case in gate.frame.REL_PROC else []
-                exits = {"dev-root-init": "pages=5 yields=0 status=6 ok"}.get(case, "pages=5 yields=2 status=0 ok")
+                exits = {"dev-root-init": "pages=335 yields=0 status=6 ok"}.get(
+                    case, "pages=335 yields=2 status=0 ok")
                 proc = [f"FOS_PROC:exit arch={arch} attempt={attempt} {exits}"] if case in gate.frame.REL_PROC else []
                 rows.append(dict(
                     run=run, tree="a", arch=arch, case=case, step=step, attempt=attempt, embedding="Native",

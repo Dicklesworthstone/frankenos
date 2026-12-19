@@ -984,8 +984,8 @@ def virt_processors(argv: list[str]) -> int | None:
 
 
 # fos-jotdz: the static program linked into the loader, staged by Nucleus's ELF path in its own window:
-# four image pages and a stack, two yields that must preserve every register, then a zero exit.
-LOADED_FACTS = "pages=5 yields=2 status=0 ok"
+# 303 image pages and 32 of stack (fos-xm6wm), two yields that must preserve every register, then a zero exit.
+LOADED_FACTS = "pages=335 yields=2 status=0 ok"
 # fos-bx7y4: each BOOT.CFG `probe_loaded` control runs a defective copy of the loaded program. The
 # boot reaches ready and fails there with the defect's own reason. Only a program that exits gets
 # its FOS_PROC line: the inverted data byte fails check 6 before either yield.
@@ -993,14 +993,14 @@ LOADED = {
     "wx": ("loaded_elf", None),
     "entry": ("loaded_elf", None),
     "trap": ("loaded_refused", None),
-    "status": ("loaded_status", "pages=5 yields=0 status=6 ok"),
+    "status": ("loaded_status", "pages=335 yields=0 status=6 ok"),
 }
 
 
 # fos-lbmwn: a `restart` case sets `supervise=restart`. Nucleus kills the loaded program at its
 # first yield, refuses ready unless the killed program's handle died with its region, and runs a
 # fresh load to the usual exit. Frame reports the killed run first.
-KILLED_FACTS = "pages=5 yields=1 ok"
+KILLED_FACTS = "pages=335 yields=1 ok"
 
 
 def loaded_divergence(lines: list[str], arch: str, attempt: str, killed: bool = False) -> str | None:

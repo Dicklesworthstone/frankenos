@@ -577,6 +577,7 @@ ISOLATED = {
         root="frame/fos-frame-mm",
         targets={"src/lib.rs": ("lib", "fos_frame_mm", "fos-frame-mm")},
         cases={"fos-frame-mm": [
+            "tests::carves_one_aligned_user_run_for_good",
             "tests::holes_exhaustion_and_reuse",
             "tests::refuses_bad_ranges_and_detects_lost_page",
         ]},
@@ -691,7 +692,7 @@ ISOLATED = {
                 "fos_m65l_aarch64_topology_refuses_damaged_pptt_and_cpu_map",
                 "fos_m65l_aarch64_numa_from_srat_and_slit_and_from_the_tree",
                 "fos_m65l_aarch64_discovery_names_each_listed_processor",
-                "fos_jotdz_arm_loaded_leaves_break_make_and_retire_exactly",
+                "fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly",
                 "fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact",
             ],
         },

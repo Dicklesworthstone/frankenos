@@ -777,9 +777,9 @@ class Lab06UnitTests(unittest.TestCase):
                    f"FOS_BOOT:trap {head} ok", f"FOS_BOOT:timer {head} ok"]
             elf = f"FOS_BOOT:ready {head} reason=loaded_elf fail"
             status = f"FOS_BOOT:ready {head} reason=loaded_status fail"
-            exited = f"FOS_PROC:exit {head} pages=5 yields=0 status=6 ok"
+            exited = f"FOS_PROC:exit {head} pages=335 yields=0 status=6 ok"
             elf_required = ("reason=loaded_elf", None)
-            status_required = ("reason=loaded_status", "pages=5 yields=0 status=6 ok")
+            status_required = ("reason=loaded_status", "pages=335 yields=0 status=6 ok")
 
             def loaded(lines, proc, required, passed=stages, error="BootStageFailed", rc=0):
                 result = dict(marker_lines=lines, returncode=rc, timed_out=False, proc_lines=proc,
@@ -1096,7 +1096,7 @@ class Lab06UnitTests(unittest.TestCase):
         # zero status, under this boot's attempt and architecture.
         self.assertIsNone(judge(good, proc=proc_good))
         for bad in ([], proc_good * 2, [proc_good[0].replace("status=0", "status=9")],
-                    [proc_good[0].replace("yields=2", "yields=1")], [proc_good[0].replace("pages=5", "pages=4")],
+                    [proc_good[0].replace("yields=2", "yields=1")], [proc_good[0].replace("pages=335", "pages=334")],
                     [proc_good[0].replace("attempt=one", "attempt=old")],
                     [proc_good[0].replace("arch=x86_64", "arch=aarch64")], [proc_good[0].replace(" ok", " fail")],
                     [proc_good[0] + " extra"]):
@@ -1104,10 +1104,10 @@ class Lab06UnitTests(unittest.TestCase):
         # fos-lbmwn: a supervised boot reports the run it killed at its first yield, then the restart's exit,
         # in that order; any other boot reports no kill.
         kill = f"FOS_PROC:kill arch=x86_64 attempt=one {x86.KILLED_FACTS}"
-        self.assertEqual(x86.KILLED_FACTS, "pages=5 yields=1 ok")
+        self.assertEqual(x86.KILLED_FACTS, "pages=335 yields=1 ok")
         self.assertIsNone(judge(good, proc=[kill, *proc_good], mode="restart"))
         for bad in (proc_good, [kill], [*proc_good, kill], [kill, kill, *proc_good],
-                    [kill.replace("yields=1", "yields=2"), *proc_good], [kill.replace("pages=5", "pages=4"), *proc_good],
+                    [kill.replace("yields=1", "yields=2"), *proc_good], [kill.replace("pages=335", "pages=334"), *proc_good],
                     [kill.replace("attempt=one", "attempt=old"), *proc_good], [kill.replace(" ok", " fail"), *proc_good],
                     [kill.replace(":kill", ":exit"), *proc_good], [kill + " extra", *proc_good]):
             self.assertEqual(judge(good, proc=bad, mode="restart"), "loaded program line missing, repeated or different")
