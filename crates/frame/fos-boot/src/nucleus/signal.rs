@@ -13,7 +13,9 @@ use linux_abi::common::{
     errno::{EINTR, ESRCH},
     itimer::ITIMER_REAL,
     msg::MSG_NOSIGNAL,
-    sa_flag::{SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_SIGINFO},
+    sa_flag::{
+        SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO,
+    },
     si_code::{CLD_EXITED, CLD_KILLED, SI_KERNEL, SI_TKILL, SI_USER},
     sig_handler::{SIG_DFL, SIG_IGN},
     sigaction::{SIGACTION_FLAGS, SIGACTION_HANDLER, SIGACTION_MASK, SIGACTION_RESTORER},
@@ -27,6 +29,22 @@ use linux_abi::common::{
     },
     ss_flag::{SS_DISABLE, SS_ONSTACK},
 };
+
+/// AArch64 `rt_sigreturn` trampoline (`fos-uspjr`): `movz x8, #<rt_sigreturn>; svc #0; brk #3`.
+/// Derived directly from the registered `linux_abi::aarch64::lookup` table so no syscall number
+/// is hand-coded (`§32.7`).
+pub(super) fn arm_sigreturn_trampoline() -> Option<[u8; 12]> {
+    let nr =
+        (0u64..512).find(|&n| linux_abi::aarch64::lookup(n) == Some(LinuxSyscall::RtSigreturn))?;
+    let imm = u32::try_from(nr).ok().filter(|&n| n <= 0xFFFF)?;
+    let mov = (0xD280_0008u32 | (imm << 5)).to_le_bytes();
+    let svc = 0xD400_0001u32.to_le_bytes();
+    let brk = 0xD420_0060u32.to_le_bytes();
+    Some([
+        mov[0], mov[1], mov[2], mov[3], svc[0], svc[1], svc[2], svc[3], brk[0], brk[1], brk[2],
+        brk[3],
+    ])
+}
 
 /// The signals there are, from 1 up.
 const SIGNALS: u64 = 64;
@@ -93,23 +111,40 @@ impl Actions {
         own.map_or_else(Action::default, |own| own.2)
     }
 
-    /// Whether there was room.
-    fn set(&mut self, pid: u64, signal: u64, action: Action, budget: &mut AllocBudget) -> bool {
+    /// Reserve room if `(pid, signal)` will require a new entry.
+    fn reserve_entry(
+        &mut self,
+        pid: u64,
+        signal: u64,
+        action: Action,
+        budget: &mut AllocBudget,
+    ) -> bool {
+        if self.0.iter().any(|own| (own.0, own.1) == (pid, signal)) || action == Action::default() {
+            return true;
+        }
+        budget.charge().is_ok() && self.0.try_reserve(1).is_ok()
+    }
+
+    /// Commit `action` into already-reserved storage.
+    fn set_reserved(&mut self, pid: u64, signal: u64, action: Action) {
         if let Some(own) = self
             .0
             .iter_mut()
             .find(|own| (own.0, own.1) == (pid, signal))
         {
             own.2 = action;
-            return true;
+        } else if action != Action::default() {
+            self.0.push((pid, signal, action));
         }
-        if action == Action::default() {
-            return true;
-        }
-        if budget.charge().is_err() || self.0.try_reserve(1).is_err() {
+    }
+
+    /// Whether there was room.
+    #[cfg(test)]
+    fn set(&mut self, pid: u64, signal: u64, action: Action, budget: &mut AllocBudget) -> bool {
+        if !self.reserve_entry(pid, signal, action, budget) {
             return false;
         }
-        self.0.push((pid, signal, action));
+        self.set_reserved(pid, signal, action);
         true
     }
 
@@ -338,11 +373,18 @@ impl LinuxProcState {
                 .find(|task| task.signals.alarm.is_some_and(|alarm| alarm.0 == at));
             let Some(task) = due else { return };
             let every = task.signals.alarm.map_or(0, |alarm| alarm.1);
-            // It waits once however often it was due.
-            task.signals.alarm = (every != 0).then(|| {
-                let missed = (now - at) / every;
-                (at.saturating_add((missed + 1).saturating_mul(every)), every)
-            });
+            // It waits once however often it was due. Disarm if the next deadline
+            // would overflow `u64::MAX` so `ring()` never panics or loops forever.
+            task.signals.alarm = (every != 0)
+                .then(|| {
+                    let missed = (now - at) / every;
+                    missed
+                        .checked_add(1)
+                        .and_then(|steps| steps.checked_mul(every))
+                        .and_then(|delta| at.checked_add(delta))
+                        .map(|next| (next, every))
+                })
+                .flatten();
             let pid = task.pid;
             let info = Info {
                 code: SI_KERNEL,
@@ -465,23 +507,29 @@ fn rt_sigaction(
     }
     let pid = proc.task.pid;
     let old = proc.actions.get(pid, signal);
-    if new_va != 0 {
+    let new_action = if new_va != 0 {
         let mut wire = [0; ACTION_BYTES];
         if let Err(errno) = linux_read_user(enter, new_va, &mut wire)? {
             return Ok(errno);
         }
         let action = Action::from_wire(&wire);
-        if !proc.actions.set(pid, signal, action, budget) {
+        if !proc.actions.reserve_entry(pid, signal, action, budget) {
             return Ok(-LINUX_ENOMEM);
         }
-        if proc.ignores(pid, signal) {
-            proc.task.signals.take(signal);
-        }
-    }
+        Some(action)
+    } else {
+        None
+    };
     if old_va != 0
         && let Err(errno) = linux_write_user(enter, old_va, &old.to_wire())?
     {
         return Ok(errno);
+    }
+    if let Some(action) = new_action {
+        proc.actions.set_reserved(pid, signal, action);
+        if proc.ignores(pid, signal) {
+            proc.task.signals.take(signal);
+        }
     }
     Ok(0)
 }
@@ -496,7 +544,7 @@ fn rt_sigprocmask(
         return Ok(-LINUX_EINVAL);
     }
     let old = proc.task.signals.mask;
-    if new_va != 0 {
+    let next_mask = if new_va != 0 {
         let mut wire = [0; 8];
         if let Err(errno) = linux_read_user(enter, new_va, &mut wire)? {
             return Ok(errno);
@@ -508,12 +556,17 @@ fn rt_sigprocmask(
             SIG_SETMASK => set,
             _ => return Ok(-LINUX_EINVAL),
         };
-        proc.task.signals.mask = mask & !ALWAYS;
-    }
+        Some(mask & !ALWAYS)
+    } else {
+        None
+    };
     if old_va != 0
         && let Err(errno) = linux_write_user(enter, old_va, &old.to_le_bytes())?
     {
         return Ok(errno);
+    }
+    if let Some(mask) = next_mask {
+        proc.task.signals.mask = mask;
     }
     Ok(0)
 }
@@ -536,7 +589,7 @@ fn sigaltstack(
     let mut context = LoadedContext::ZERO;
     linux_move(enter, LoadedStep::Context(&mut context))?;
     let old = proc.task.signals.stack;
-    if new_va != 0 {
+    let next_stack = if new_va != 0 {
         let mut wire = [0; STACK_BYTES];
         if let Err(errno) = linux_read_user(enter, new_va, &mut wire)? {
             return Ok(errno);
@@ -545,14 +598,19 @@ fn sigaltstack(
             return Ok(-LINUX_EPERM);
         }
         match OtherStack::from_wire(&wire, least_stack(proc.isa)) {
-            Ok(stack) => proc.task.signals.stack = stack,
+            Ok(stack) => Some(stack),
             Err(errno) => return Ok(errno),
         }
-    }
+    } else {
+        None
+    };
     if old_va != 0
         && let Err(errno) = linux_write_user(enter, old_va, &old.to_wire(context.sp))?
     {
         return Ok(errno);
+    }
+    if let Some(stack) = next_stack {
+        proc.task.signals.stack = stack;
     }
     Ok(0)
 }
@@ -568,7 +626,7 @@ fn alarm(
     proc.read_clock(enter, 0)?;
     let now = proc.now;
     let alarm = &mut proc.task.signals.alarm;
-    let old = alarm.map_or((0, 0), |(at, every)| (at - now, every));
+    let old = alarm.map_or((0, 0), |(at, every)| (at.saturating_sub(now), every));
     if let Some((after, every)) = new {
         *alarm = (after != 0).then(|| (now.saturating_add(after), every));
     }
@@ -608,7 +666,7 @@ fn itimer(
     let (Some(every), Some(after)) = (time(0), time(16)) else {
         return Ok(-LINUX_EINVAL);
     };
-    let (left, between) = alarm(enter, proc, new_va.map(|_| (after, every)))?;
+    let (left, between) = alarm(enter, proc, None)?;
     if old_va != 0 {
         let mut wire = [0; 32];
         for (at, time) in [(0, between), (16, left)] {
@@ -618,6 +676,10 @@ fn itimer(
         if let Err(errno) = linux_write_user(enter, old_va, &wire)? {
             return Ok(errno);
         }
+    }
+    if new_va.is_some() {
+        let now = proc.now;
+        proc.task.signals.alarm = (after != 0).then(|| (now.saturating_add(after), every));
     }
     Ok(0)
 }
@@ -797,8 +859,14 @@ fn handle(
         // A handler runs with what the wait blocked, and then that is over.
         let before = signals.before.take().unwrap_or(signals.mask);
         let stack = signals.stack;
-        let Some(frame) = Frame::build(proc.isa, context, (signal, info), &action, (before, stack))
-        else {
+        let Some(frame) = Frame::build(
+            proc.isa,
+            context,
+            (signal, info),
+            &action,
+            (before, stack),
+            proc.task.restorer,
+        ) else {
             return Ok(proc.ends_by(SIGSEGV, context.pc));
         };
         if linux_write_user(enter, frame.at, &frame.bytes[..frame.len])?.is_err() {
@@ -954,17 +1022,29 @@ struct Frame {
 }
 
 impl Frame {
-    /// `None` if there is no room below the stack pointer at all.
+    /// `None` if there is no room below the stack pointer, the alternate stack
+    /// cannot hold the frame, or no return path exists (`SA_RESTORER` absent on
+    /// x86_64 or no kernel trampoline on aarch64, `fos-uspjr`).
     fn build(
         isa: TargetIsa,
         context: &LoadedContext,
         (signal, info): (u64, Info),
         action: &Action,
         (mask, stack): (u64, OtherStack),
+        default_restorer: Option<u64>,
     ) -> Option<Self> {
         let arm = isa == TargetIsa::Aarch64;
+        let restorer = if action.flags & SA_RESTORER != 0 {
+            action.restorer
+        } else if arm {
+            default_restorer?
+        } else {
+            return None;
+        };
         let places = Places::of(isa);
-        let top = if action.flags & SA_ONSTACK != 0 && stack.size != 0 && !stack.holds(context.sp) {
+        let on_other =
+            action.flags & SA_ONSTACK != 0 && stack.size != 0 && !stack.holds(context.sp);
+        let top = if on_other {
             stack.sp.checked_add(stack.size)?
         } else if arm {
             context.sp
@@ -981,6 +1061,9 @@ impl Frame {
             let fp = (image - at) as usize;
             (at, fp + FXSAVE, fp)
         };
+        if on_other && at < stack.sp {
+            return None;
+        }
         let mut bytes = [0; FRAME_MOST];
         let start = places.info;
         put(
@@ -1033,10 +1116,10 @@ impl Frame {
                 (1, first),
                 (2, second),
                 (29, at + pair as u64),
-                (30, action.restorer),
+                (30, restorer),
             ]
         } else {
-            put(&mut bytes, 0, &action.restorer.to_le_bytes());
+            put(&mut bytes, 0, &restorer.to_le_bytes());
             put(&mut bytes, places.fp, &(at + fp as u64).to_le_bytes());
             put(&mut bytes, fp, &context.fp[..FXSAVE]);
             [(0, 0), (4, at), (7, signal), (6, info_at), (2, context_at)]
@@ -1130,10 +1213,11 @@ mod tests {
 
     const ACTION: Action = Action {
         handler: 0x40_2000,
-        flags: SA_SIGINFO,
+        flags: SA_SIGINFO | SA_RESTORER,
         restorer: 0x40_3000,
         mask: 0,
     };
+    const DEFAULT_RESTORER: u64 = 0x5E_E000;
     const CHILD: Info = Info {
         code: CLD_EXITED,
         pid: 7,
@@ -1144,6 +1228,12 @@ mod tests {
     /// them, and the return finds every register again.
     #[test]
     fn fos_m9w0_frame_gives_back_what_it_took() {
+        assert_eq!(
+            arm_sigreturn_trampoline(),
+            Some([
+                0x68, 0x11, 0x80, 0xD2, 0x01, 0x00, 0x00, 0xD4, 0x60, 0x00, 0x20, 0xD4
+            ])
+        );
         for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
             let arm = isa == TargetIsa::Aarch64;
             let old = context();
@@ -1152,14 +1242,21 @@ mod tests {
                 size: 0x2000,
             };
             for (flags, stack) in [
-                (SA_SIGINFO, OtherStack::default()),
-                (SA_SIGINFO, other),
-                (SA_SIGINFO | SA_ONSTACK, other),
-                (0, other),
+                (SA_SIGINFO | SA_RESTORER, OtherStack::default()),
+                (SA_SIGINFO | SA_RESTORER, other),
+                (SA_SIGINFO | SA_ONSTACK | SA_RESTORER, other),
+                (SA_RESTORER, other),
             ] {
                 let action = Action { flags, ..ACTION };
-                let frame =
-                    Frame::build(isa, &old, (SIGCHLD, CHILD), &action, (0xF0F0, stack)).unwrap();
+                let frame = Frame::build(
+                    isa,
+                    &old,
+                    (SIGCHLD, CHILD),
+                    &action,
+                    (0xF0F0, stack),
+                    arm.then_some(DEFAULT_RESTORER),
+                )
+                .unwrap();
                 let mut new = old;
                 frame.enter(&mut new);
                 assert_eq!(new.pc, action.handler);
@@ -1238,7 +1335,74 @@ mod tests {
             let mut low = old;
             low.sp = 64;
             let none = (0, OtherStack::default());
-            assert!(Frame::build(isa, &low, (SIGCHLD, CHILD), &ACTION, none).is_none());
+            assert!(
+                Frame::build(
+                    isa,
+                    &low,
+                    (SIGCHLD, CHILD),
+                    &ACTION,
+                    none,
+                    arm.then_some(DEFAULT_RESTORER)
+                )
+                .is_none()
+            );
+            // `fos-uspjr`: without `SA_RESTORER`, aarch64 returns through the
+            // kernel-supplied trampoline page (and fails closed without one),
+            // while x86_64 refuses the frame even with a non-zero `restorer`.
+            let no_restorer = Action {
+                flags: 0,
+                restorer: 0x40_3000,
+                ..ACTION
+            };
+            if arm {
+                let built = Frame::build(
+                    isa,
+                    &old,
+                    (SIGCHLD, CHILD),
+                    &no_restorer,
+                    none,
+                    Some(DEFAULT_RESTORER),
+                )
+                .unwrap();
+                let mut entered = old;
+                built.enter(&mut entered);
+                assert_eq!(entered.regs[30], DEFAULT_RESTORER);
+                assert!(
+                    Frame::build(isa, &old, (SIGCHLD, CHILD), &no_restorer, none, None).is_none()
+                );
+            } else {
+                assert!(
+                    Frame::build(
+                        isa,
+                        &old,
+                        (SIGCHLD, CHILD),
+                        &no_restorer,
+                        none,
+                        Some(DEFAULT_RESTORER),
+                    )
+                    .is_none()
+                );
+            }
+            // Undersized `SA_ONSTACK` altstack must fail closed instead of underflowing below `sp`.
+            let tiny = OtherStack {
+                sp: SP + 0x1000,
+                size: 64,
+            };
+            let on_tiny = Action {
+                flags: SA_ONSTACK | SA_RESTORER,
+                ..ACTION
+            };
+            assert!(
+                Frame::build(
+                    isa,
+                    &old,
+                    (SIGCHLD, CHILD),
+                    &on_tiny,
+                    (0, tiny),
+                    arm.then_some(DEFAULT_RESTORER),
+                )
+                .is_none()
+            );
         }
     }
 

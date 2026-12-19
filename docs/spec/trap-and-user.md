@@ -295,8 +295,13 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   floating-point unit that would fault or that programs may not set, and
   refuses an address that no program can have. Such a frame ends the process
   with `SIGSEGV`.
-* An action must name its restorer, as every x86_64 C library does and musl
-  does on aarch64. There is no vDSO to return through without one.
+* On x86_64 an action must name its restorer with `SA_RESTORER`, as every
+  x86_64 C library does; delivering a handler without it ends the process with
+  `SIGSEGV`. On aarch64, where glibc installs handlers without `SA_RESTORER`
+  (`fos-uspjr`), Nucleus maps one read-execute (non-writable) trampoline page
+  below the stack guard holding `mov x8, #<rt_sigreturn>; svc #0; brk #3` and
+  uses it as `x30` whenever `SA_RESTORER` is absent; an action with
+  `SA_RESTORER` still uses its own restorer. There is still no vDSO.
 * A signal whose default is to end a process ends it, and `wait4` says which.
   If that is the first process, the boot fails with `reason=loaded_signal`.
   No process can be stopped: sending a signal that would stop one is `ENOSYS`.

@@ -7374,6 +7374,8 @@ pub struct ComposedProgram<'a> {
     stack: Vec<u8>,
     /// The `Linux` program's anonymous pages: base and count.
     mmap: (u64, u16),
+    /// The kernel-supplied `rt_sigreturn` trampoline page on aarch64 Linux (`fos-uspjr`).
+    restorer: Option<u64>,
     /// The window it was composed for, which the next program also gets.
     window: LoadedWindow,
 }
@@ -7435,6 +7437,10 @@ impl ComposedProgram<'_> {
                     return Err("reason=loaded_digest");
                 }
             }
+        }
+        if let Some(at) = self.restorer {
+            let trampoline = signal::arm_sigreturn_trampoline().ok_or(STAGE)?;
+            put(at, &trampoline)?;
         }
         put(self.image.sp, &self.stack)
     }
@@ -7510,7 +7516,9 @@ fn compose_program<'a>(
     )
     .map_err(|_| "reason=loaded_elf")?;
     let stack = window.base + ((LOADED_WINDOW - LOADED_STACK_PAGES) * PAGE) as u64;
-    let image_end = stack - PAGE as u64;
+    let restorer =
+        (linux_personality && isa == TargetIsa::Aarch64).then_some(stack - 2 * PAGE as u64);
+    let image_end = restorer.unwrap_or(stack - PAGE as u64);
     let mut spans = [None; LOADED_SPANS];
     let mut pieces = [None; LOADED_SPANS];
     let mut pool = window.base;
@@ -7552,6 +7560,14 @@ fn compose_program<'a>(
     } else {
         (0, 0)
     };
+    if let Some(at) = restorer {
+        let slot = spans.iter_mut().find(|span| span.is_none()).ok_or(SPAN)?;
+        *slot = Some(LoadedSpan {
+            base: at,
+            pages: 1,
+            access: PageAccess::ReadExecute,
+        });
+    }
     let top = window.base + LoadedWindow::BYTES as u64;
     let (pinned, count) = file.argv();
     let pinned = pinned.map(str::as_bytes);
@@ -7615,6 +7631,7 @@ fn compose_program<'a>(
         pieces,
         stack: bytes,
         mmap,
+        restorer,
         window: home,
     })
 }
@@ -11707,6 +11724,8 @@ struct LinuxTask {
     brk_limit: u64,
     mmap_base: u64,
     mmap_pages: u16,
+    /// Kernel-supplied `rt_sigreturn` trampoline page on aarch64 Linux (`fos-uspjr`).
+    restorer: Option<u64>,
     /// One bit per page of the pool handed out by `mmap`.
     mmap_used: [u64; LOADED_WINDOW.div_ceil(64)],
     cwd: [u8; 64],
@@ -11727,8 +11746,9 @@ struct LinuxTask {
 }
 
 impl LinuxTask {
-    /// Give `image` the process's memory, with `mmap` for its anonymous pages.
-    fn runs(&mut self, image: LoadedImage, mmap: (u64, u16)) {
+    /// Give `image` the process's memory, with `mmap` for its anonymous pages
+    /// and `restorer` for its kernel-supplied signal trampoline if any.
+    fn runs(&mut self, image: LoadedImage, mmap: (u64, u16), restorer: Option<u64>) {
         // With no anonymous pages the heap is empty, at the end of the data.
         let brk = if mmap.0 != 0 {
             mmap.0
@@ -11739,6 +11759,7 @@ impl LinuxTask {
         };
         (self.brk_base, self.brk_cur, self.brk_limit) = (brk, brk, brk);
         (self.mmap_base, self.mmap_pages) = mmap;
+        self.restorer = restorer;
         self.mmap_used = [0; LOADED_WINDOW.div_ceil(64)];
         self.fs_base = 0;
         self.image = image;
@@ -12162,7 +12183,7 @@ impl LinuxProcState {
 #[inline(never)]
 fn alloc_linux_proc_state(
     (pid, isa): (u64, TargetIsa),
-    (image, mmap, window): (LoadedImage, (u64, u16), LoadedWindow),
+    (image, mmap, restorer, window): (LoadedImage, (u64, u16), Option<u64>, LoadedWindow),
     os_release: Option<&[u8]>,
     csprng: Option<fos_kernel_crypto::csprng::ProcessCsprng>,
     budget: &mut AllocBudget,
@@ -12203,6 +12224,7 @@ fn alloc_linux_proc_state(
         brk_limit: 0,
         mmap_base: 0,
         mmap_pages: 0,
+        restorer: None,
         mmap_used: [0; LOADED_WINDOW.div_ceil(64)],
         cwd: [0u8; 64],
         cwd_len: 0,
@@ -12214,7 +12236,7 @@ fn alloc_linux_proc_state(
         cloexec: 0,
         umask: 0o022,
     };
-    task.runs(image, mmap);
+    task.runs(image, mmap, restorer);
     slot.push(LinuxProcState {
         isa,
         task,
@@ -17217,9 +17239,11 @@ fn linux_mprotect<I: LoadedIo>(
         } else if proc.task.image.access(at).is_none() {
             return Ok(-LINUX_ENOMEM);
         } else {
-            // The stack keeps what it has.
+            // The stack and kernel sigreturn trampoline page keep what they have.
             let own = proc.task.image.image_spans().any(|span| span.contains(at));
+            let sigreturn = proc.task.restorer == Some(at);
             denied |= access.is_none() || (!own && access != Some(PageAccess::ReadWrite));
+            denied |= sigreturn && access != Some(PageAccess::ReadExecute);
             denied |= access == Some(PageAccess::ReadExecute) && !proc.task.image.exec_contains(at);
         }
     }
@@ -19356,9 +19380,9 @@ fn linux_execve<I: LoadedIo>(
         return refuse(errno);
     }
     linux_move(enter, LoadedStep::Replace { slot })?;
-    let (image, mmap) = (composed.image, composed.mmap);
+    let (image, mmap, restorer) = (composed.image, composed.mmap, composed.restorer);
     drop(composed);
-    proc.task.runs(image, mmap);
+    proc.task.runs(image, mmap, restorer);
     proc.task.signals.exec();
     proc.actions.exec(proc.task.pid);
     for number in 0..BOOT_MAX_FDS as u64 {
@@ -19431,7 +19455,7 @@ fn run_linux_instance<I: LoadedIo>(
     }
     let mut proc_box = alloc_linux_proc_state(
         (thread, isa),
-        (image, composed.mmap, composed.window),
+        (image, composed.mmap, composed.restorer, composed.window),
         services.as_deref().and_then(|s| s.os_release()),
         csprng,
         budget,
@@ -21559,6 +21583,41 @@ mod tests {
         assert_eq!(bytes[random..random + 16], at_random_a);
         assert_eq!(linux_bytes[random..random + 16], at_random_b);
         assert_ne!(bytes[random..random + 16], linux_bytes[random..random + 16]);
+
+        // `fos-uspjr`: aarch64 Linux reserves one `ReadExecute` page right below
+        // the stack's guard for the kernel-supplied `rt_sigreturn` trampoline.
+        let arm_elf = three_segment_elf(183, 6);
+        let (arm_linux, arm_bytes) =
+            composed_window(&arm_elf, TargetIsa::Aarch64, true, at_random_a);
+        let arm_spans: std::vec::Vec<_> = arm_linux.image_spans().collect();
+        let arm_pool = pool - 1;
+        let arm_tramp = arm_linux.stack - 2 * PAGE as u64;
+        assert_eq!(arm_spans[..3], segments);
+        assert_eq!(
+            arm_spans[3..],
+            [
+                span(0x4000, arm_pool, PageAccess::ReadWrite),
+                LoadedSpan {
+                    base: arm_tramp,
+                    pages: 1,
+                    access: PageAccess::ReadExecute,
+                },
+            ]
+        );
+        assert_eq!(
+            arm_linux.access(arm_linux.stack - 1),
+            None,
+            "the stack's guard"
+        );
+        assert_eq!(arm_linux.page_count(), LOADED_WINDOW - 1);
+        let tramp_off = (arm_tramp - base) as usize;
+        let tramp = signal::arm_sigreturn_trampoline().unwrap();
+        assert_eq!(&arm_bytes[tramp_off..tramp_off + tramp.len()], &tramp);
+        assert!(
+            arm_bytes[tramp_off + tramp.len()..tramp_off + PAGE]
+                .iter()
+                .all(|&b| b == 0)
+        );
     }
 
     #[test]
@@ -23115,9 +23174,16 @@ mod tests {
                         return Ok(LoadedStop::MemoryOk(0));
                     }
                     LoadedStep::ResumeAt(at) => {
-                        assert!(live_image.is_some());
+                        let img = live_image.expect("live image on ResumeAt");
                         regs = *at;
                         seen.push(if at.pc == rx_va + HANDLER {
+                            if arm {
+                                assert!(
+                                    img.exec_contains(at.regs[30]),
+                                    "aarch64 handler x30 must be RX: {:#x}",
+                                    at.regs[30]
+                                );
+                            }
                             Seen::Handles(at.regs[if arm { 0 } else { 7 }])
                         } else {
                             Seen::Back(at.pc, at.regs[0])
@@ -27049,6 +27115,148 @@ mod tests {
                 p_ram[at(b_old) + 8..at(b_old) + 16],
                 10_000u64.to_le_bytes()
             );
+
+            // `fos-uspjr`: aarch64 handlers without `SA_RESTORER` return through
+            // the kernel's `ReadExecute` trampoline page, which the program cannot
+            // make writable or unmap, while x86_64 refuses handlers without `SA_RESTORER`.
+            let act_no_restorer = |handler: u64, flags: u64, restorer: u64| {
+                let mut wire = std::vec::Vec::new();
+                for word in [handler, flags, restorer, 0] {
+                    wire.extend_from_slice(&word.to_le_bytes());
+                }
+                wire
+            };
+            let a_no_restorer = put_str(&mut p_elf, 0x460, &act_no_restorer(rx_va + HANDLER, 0, 0));
+            let a_x86_no_flag = put_str(
+                &mut p_elf,
+                0x480,
+                &act_no_restorer(rx_va + HANDLER, 0, rx_va + 0x30),
+            );
+            p_arm_elf.clone_from(&p_elf);
+            p_arm_elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+            let arm_tramp_va =
+                WINDOW.base + ((LOADED_WINDOW - LOADED_STACK_PAGES - 2) * PAGE) as u64;
+            let (res, seen, _) = boot_linux(
+                &p_arm_elf,
+                TargetIsa::Aarch64,
+                &[
+                    sys(134, [usr1, a_no_restorer, 0, 8, 0, 0]),
+                    // Trampoline page is RX, not writable, and cannot be re-protected or unmapped.
+                    sys(134, [usr1, 0, arm_tramp_va, 8, 0, 0]),
+                    sys(
+                        226,
+                        [
+                            arm_tramp_va,
+                            PAGE as u64,
+                            LINUX_PROT_READ | LINUX_PROT_WRITE,
+                            0,
+                            0,
+                            0,
+                        ],
+                    ),
+                    sys(226, [arm_tramp_va, PAGE as u64, LINUX_PROT_READ, 0, 0, 0]),
+                    sys(226, [arm_tramp_va, PAGE as u64, 0, 0, 0, 0]),
+                    sys(
+                        226,
+                        [
+                            arm_tramp_va,
+                            PAGE as u64,
+                            LINUX_PROT_READ | LINUX_PROT_EXEC,
+                            0,
+                            0,
+                            0,
+                        ],
+                    ),
+                    sys(215, [arm_tramp_va, PAGE as u64, 0, 0, 0, 0]),
+                    // Trigger handler without SA_RESTORER, run inside handler, return via rt_sigreturn.
+                    sys(129, [4, usr1, 0, 0, 0, 0]),
+                    sys(172, [0; 6]),
+                    lsys(139, [0; 6], None, false),
+                    exit(93, 0),
+                ],
+                false,
+                None,
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    Seen::Linux(0),
+                    errno(LINUX_EFAULT),
+                    errno(LINUX_EACCES),
+                    errno(LINUX_EACCES),
+                    errno(LINUX_EACCES),
+                    Seen::Linux(0),
+                    errno(LINUX_EINVAL),
+                    Seen::Handles(usr1),
+                    Seen::Linux(4),
+                    Seen::Back(call + 4, 0),
+                    Seen::Retire,
+                ]
+            );
+            // x86_64 refuses delivery without SA_RESTORER (killing child with SIGSEGV before handler runs).
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    sys(57, [0; 6]),
+                    sys(61, [any, b_st, 0, 0, 0, 0]),
+                    action(usr1, a_x86_no_flag), // child
+                    kill(5, usr1),               // child dies with SIGSEGV
+                    exit(60, 0),
+                ],
+                false,
+                None,
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    Seen::Fork(0, 0),
+                    Seen::Linux(5),
+                    Seen::Swap(0),
+                    Seen::Linux(0),
+                    Seen::Linux(0),
+                    Seen::Reap,
+                    Seen::Swap(0),
+                    Seen::Linux(5),
+                    Seen::Retire,
+                ]
+            );
+            assert_eq!(p_ram[at(b_st)..at(b_st) + 4], [11, 0, 0, 0]);
+            // Fail-closed old_va EFAULT: rt_sigaction and rt_sigprocmask must not mutate state on EFAULT.
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    sys(13, [usr1, a_plain, rx_va, 8, 0, 0]), // bad RO old_va -> EFAULT
+                    sys(13, [usr1, 0, b_old, 8, 0, 0]),       // still SIG_DFL
+                    sys(14, [SIG_BLOCK, m_both, rx_va, 8, 0, 0]), // bad RO old_va -> EFAULT
+                    sys(14, [SIG_BLOCK, 0, b_rem, 8, 0, 0]),  // mask still 0
+                    exit(60, 0),
+                ],
+                false,
+                None,
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    errno(LINUX_EFAULT),
+                    Seen::Linux(0),
+                    errno(LINUX_EFAULT),
+                    Seen::Linux(0),
+                    Seen::Retire,
+                ]
+            );
+            assert_eq!(p_ram[at(b_old)..at(b_old) + 32], [0u8; 32]);
+            assert_eq!(p_ram[at(b_rem)..at(b_rem) + 8], [0u8; 8]);
 
             // Writes to a pipe (`fos-v9b8e`), which holds 8192 bytes. They come
             // from the program's own four pages and are read into fresh ones.
