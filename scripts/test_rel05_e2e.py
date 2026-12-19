@@ -64,7 +64,9 @@ def run_attempt(bin_path: Path, run_id: str, attempt: int, canary: str) -> tuple
             or payload.get("all_passed") is not True
             or payload.get("fos_3yqs") is not True
             or payload.get("fos_bmkt") is not True
+            or isinstance(payload.get("healthy_writes"), bool)
             or payload.get("healthy_writes") != 0
+            or isinstance(payload.get("damaged_writes"), bool)
             or payload.get("damaged_writes") != 0
         ):
             divergence = "rel05 zero-write or fault diagnosis assertion failed"

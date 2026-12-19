@@ -68,13 +68,24 @@ def main() -> int:
         if proc.returncode != 0:
             detail = f"rc={proc.returncode} err={err[:200]!r}"
         else:
-            payload = json.loads(out)
-            missing = [k for k in REQUIRED_FLAGS if not payload.get(k)]
-            if not missing:
-                ok = not leaked
-                digests.append(payload.get("fixture_digest"))
-            else:
-                detail = f"failed unit checks: {missing}"
+            try:
+                parsed = json.loads(out)
+            except json.JSONDecodeError as exc:
+                parsed = None
+                detail = f"malformed JSON: {exc}"
+            if isinstance(parsed, dict):
+                payload = parsed
+                missing = [k for k in REQUIRED_FLAGS if payload.get(k) is not True]
+                digest = payload.get("fixture_digest")
+                if not missing and isinstance(digest, str) and digest:
+                    ok = not leaked
+                    digests.append(digest)
+                elif missing:
+                    detail = f"failed unit checks: {missing}"
+                else:
+                    detail = "missing/non-string fixture_digest"
+            elif parsed is not None:
+                detail = f"non-object JSON payload: {type(parsed).__name__}"
         if leaked:
             detail = "canary leaked"
         if not ok:
@@ -95,7 +106,13 @@ def main() -> int:
             }
         )
 
-    if len(digests) != 2 or digests[0] != digests[1]:
+    det_ok = (
+        len(digests) == 2
+        and isinstance(digests[0], str)
+        and bool(digests[0])
+        and digests[0] == digests[1]
+    )
+    if not det_ok:
         failed = True
 
     print(
@@ -105,7 +122,7 @@ def main() -> int:
                 "status": "failed" if failed else "passed",
                 "evidence_class": "Simulated",
                 "attempts": 2,
-                "deterministic_digests_match": len(digests) == 2 and digests[0] == digests[1],
+                "deterministic_digests_match": det_ok,
                 "events": events,
             },
             indent=2,

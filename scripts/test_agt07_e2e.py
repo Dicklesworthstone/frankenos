@@ -49,18 +49,26 @@ def run_e2e(bin_path: Path) -> int:
         payload = None
         if ok:
             try:
-                payload = json.loads(proc.stdout.decode("utf-8"))
-                if not (
-                    payload.get("all_passed") is True
-                    and payload.get("fos_nyqv") is True
-                    and payload.get("fos_pth3") is True
-                    and payload.get("fos_q3mj") is True
-                    and payload.get("fos_fytb") is True
-                ):
+                parsed = json.loads(proc.stdout.decode("utf-8"))
+                if not isinstance(parsed, dict):
                     ok = False
-                    detail = "one or more AGT.07 controls failed"
+                    detail = f"non-object JSON payload: {type(parsed).__name__}"
                 else:
-                    digests.append(payload.get("fixture_digest"))
+                    payload = parsed
+                    digest = payload.get("fixture_digest")
+                    if not (
+                        payload.get("all_passed") is True
+                        and payload.get("fos_nyqv") is True
+                        and payload.get("fos_pth3") is True
+                        and payload.get("fos_q3mj") is True
+                        and payload.get("fos_fytb") is True
+                        and isinstance(digest, str)
+                        and digest
+                    ):
+                        ok = False
+                        detail = "one or more AGT.07 controls failed"
+                    else:
+                        digests.append(digest)
             except (ValueError, UnicodeDecodeError) as exc:
                 ok = False
                 detail = f"invalid JSON: {exc}"

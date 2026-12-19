@@ -33,15 +33,40 @@ def main():
         if proc.returncode != 0 or not proc.stdout.strip():
             print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "stderr": proc.stderr.strip()}))
             return 1
-        rep = json.loads(proc.stdout.strip())
-        if not (rep.get("all_passed") and rep.get("fos_zhab") and rep.get("fos_iyxc") and rep.get("fos_8het")):
+        try:
+            rep = json.loads(proc.stdout.strip())
+        except json.JSONDecodeError as exc:
+            print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "reason": f"malformed_json: {exc}"}))
+            return 1
+        if not isinstance(rep, dict):
+            print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "reason": "non_object_report"}))
+            return 1
+        if not (
+            rep.get("all_passed") is True
+            and rep.get("fos_zhab") is True
+            and rep.get("fos_iyxc") is True
+            and rep.get("fos_8het") is True
+        ):
             print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "report": rep}))
             return 1
-        if rep.get("cuts_expected", 0) <= 0 or rep.get("cuts_executed") != rep.get("cuts_expected"):
+        cuts_expected = rep.get("cuts_expected")
+        cuts_executed = rep.get("cuts_executed")
+        if (
+            isinstance(cuts_expected, bool)
+            or not isinstance(cuts_expected, int)
+            or isinstance(cuts_executed, bool)
+            or not isinstance(cuts_executed, int)
+            or cuts_expected <= 0
+            or cuts_executed != cuts_expected
+        ):
             print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "reason": "omitted_cuts"}))
             return 1
-        cuts = rep["cuts_executed"]
-        digests.append(rep.get("campaign_digest"))
+        digest = rep.get("campaign_digest")
+        if not isinstance(digest, str) or not digest:
+            print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "reason": "missing_campaign_digest"}))
+            return 1
+        cuts = cuts_executed
+        digests.append(digest)
 
     if len(digests) != 2 or digests[0] != digests[1]:
         print(json.dumps({"run": run_id, "result": "failed", "reason": "non_deterministic_campaign_digest"}))

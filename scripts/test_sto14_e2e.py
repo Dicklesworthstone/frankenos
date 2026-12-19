@@ -56,12 +56,28 @@ def main() -> int:
         if proc.returncode != 0:
             detail = f"rc={proc.returncode} err={err[:200]!r}"
         else:
-            payload = json.loads(out)
-            if payload.get("all_passed") and payload.get("fos_isds") and payload.get("fos_ynad") and payload.get("fos_ae5k"):
-                ok = not leaked
-                digests.append(payload.get("fixture_digest"))
-            else:
-                detail = f"unit failure: {payload}"
+            try:
+                parsed = json.loads(out)
+            except json.JSONDecodeError as exc:
+                parsed = None
+                detail = f"malformed JSON: {exc}"
+            if isinstance(parsed, dict):
+                payload = parsed
+                digest = payload.get("fixture_digest")
+                if (
+                    payload.get("all_passed") is True
+                    and payload.get("fos_isds") is True
+                    and payload.get("fos_ynad") is True
+                    and payload.get("fos_ae5k") is True
+                    and isinstance(digest, str)
+                    and digest
+                ):
+                    ok = not leaked
+                    digests.append(digest)
+                else:
+                    detail = f"unit failure: {payload}"
+            elif parsed is not None:
+                detail = f"non-object JSON payload: {type(parsed).__name__}"
         if leaked:
             detail = "canary leaked"
         if not ok:
@@ -82,7 +98,13 @@ def main() -> int:
             }
         )
 
-    if len(digests) != 2 or digests[0] != digests[1]:
+    det_ok = (
+        len(digests) == 2
+        and isinstance(digests[0], str)
+        and bool(digests[0])
+        and digests[0] == digests[1]
+    )
+    if not det_ok:
         failed = True
 
     print(
@@ -92,7 +114,7 @@ def main() -> int:
                 "status": "failed" if failed else "passed",
                 "evidence_class": "Simulated",
                 "attempts": 2,
-                "deterministic_digests_match": len(digests) == 2 and digests[0] == digests[1],
+                "deterministic_digests_match": det_ok,
                 "events": events,
             },
             indent=2,
