@@ -4733,12 +4733,44 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
-            // 3c. Clearance tightened below obj_label while transfer is pending -> ClearanceExceedsParent!
+            // 3c. Fresh dst4: clearance tightened below obj_label while transfer is pending
+            //     -> ClearanceExceedsParent (isolated from dst3's zero memory_limit)!
+            let dst4 = plane
+                .create_child_zone(
+                    ZoneId(0),
+                    &ChildZoneSpec {
+                        name_hash: 0x5105,
+                        template_hash: 0x7105,
+                        owner_principal: 14,
+                        personality: Personality::Native,
+                        role: ZoneRole::Helper,
+                        depot_image_digest: 0xD105,
+                        capabilities: &caps_all,
+                        budget: Budget {
+                            memory_guarantee: 0,
+                            memory_limit: 4,
+                            ..zone_budget
+                        },
+                        clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
+                        initial_label: root_init,
+                        allow_zone_create: false,
+                        mediation_level: 1,
+                    },
+                    ZoneLimits {
+                        max_descriptors: 2,
+                        max_children: 4,
+                        executable_policy: ExecutablePolicy::SealedOnly,
+                        autonomy_grades: AutonomyGrades::READONLY,
+                        domain_split: DomainIsolationMask::ALL,
+                    },
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
             let race_clr = plane
                 .race_transfer_and_limit_change(
                     &DescriptorTransferRequest {
                         src,
-                        dst: dst3,
+                        dst: dst4,
                         src_handle: h2,
                         requested_rights: Rights::READ,
                         standing_grant: false,
@@ -4746,7 +4778,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         transfer_cpu: 10,
                     },
                     &ZoneLimitUpdate {
-                        new_epoch: 4,
+                        new_epoch: 2,
                         max_descriptors: None,
                         max_children: None,
                         memory_limit: None,
@@ -4760,6 +4792,24 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
+            // Subsequent transfer attempt into memory_limit=0 dst3 MUST fail fast at Phase 1!
+            if plane.begin_descriptor_transfer(
+                &DescriptorTransferRequest {
+                    src,
+                    dst: dst3,
+                    src_handle: h2,
+                    requested_rights: Rights::READ,
+                    standing_grant: false,
+                    transfer_cost: 10,
+                    transfer_cpu: 10,
+                },
+                &mut alloc,
+            ) != Err(ZoneError::BudgetExceedsParent)
+            {
+                return Err(
+                    "zero-memory-limit dst3 did not fail fast at begin_descriptor_transfer".into(),
+                );
+            }
             if race_stale.transfer_result != Err(ZoneError::StalePolicyEpoch)
                 || race_mem.transfer_result != Err(ZoneError::BudgetExceedsParent)
                 || race_clr.transfer_result != Err(ZoneError::ClearanceExceedsParent)
@@ -4785,6 +4835,9 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             plane
                 .close_zone(dst3, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            plane
+                .close_zone(dst4, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             plane
                 .close_zone(src, &mut alloc)

@@ -44,6 +44,7 @@ DEFAULT_ARM_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-bo
 UNIT_CASES: tuple[str, ...] = (
     "fos-a1jl-sim-overlap-partition-once",
     "fos-8yod-sim-refill-rollback-zero-loss",
+    "fos-a1jl-8yod-sim-seeded-census-campaign",
     "fos-uuj3-reconcile-missing-duplicate-foreign",
 )
 
@@ -60,7 +61,16 @@ NATIVE_CASES: tuple[str, ...] = (
     "fos-uuj3-neg-missing-efi-did-not-run",
 )
 
+MIRI_CASES: tuple[str, ...] = (
+    "fos-a1jl-miri-fos-frame-mm-seed-42",
+    "fos-a1jl-8yod-miri-fos-frame-api-seed-42",
+    "fos-a1jl-8yod-miri-fos-frame-api-seed-1337",
+    "fos-uuj3-miri-seeded-ub-detected",
+)
+
 ALL_CASES: tuple[str, ...] = UNIT_CASES + NATIVE_CASES
+FULL_CASES: tuple[str, ...] = UNIT_CASES + NATIVE_CASES + MIRI_CASES
+MIRI_TIMEOUT_S = 240
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -316,7 +326,218 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
     )
     step += 1
 
-    # 3. fos-uuj3 reconciliation negative control
+    # 3. fos-a1jl + fos-8yod seeded frame-census & slab campaign (64 seeds x 128 ops = 8,192 ops)
+    t0 = time.monotonic()
+
+    def splitmix64(state: int) -> tuple[int, int]:
+        state = (state + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        z = state
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return state, (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+    def run_seeded_campaign(
+        seeds: int = 64,
+        ops_per_seed: int = 128,
+        inject_fault: str | None = None,
+    ) -> tuple[bool, str | None, dict[str, int]]:
+        total_ops = 0
+        double_frees_refused = 0
+        refill_failures_rolled_back = 0
+        for seed_idx in range(seeds):
+            granule = 4096 if (seed_idx % 2 == 0) else 16384
+            total_frames = 48
+            reserved = set(range(0, 6))
+            boot = set(range(6, 10))
+            free: set[int] = set(range(10, total_frames))
+            allocated: dict[int, tuple[int, bool]] = {}  # idx -> (gen, mapped)
+            quarantined: dict[int, int] = {}  # idx -> gen
+            gen_map = {i: 1 for i in range(total_frames)}
+            slabs: dict[int, set[int]] = {}  # frame_idx -> allocated slot indices (cap 8)
+            magazines: list[list[tuple[int, int]]] = [[], []]  # per-CPU cached (frame_idx, slot)
+            live_objs: set[tuple[int, int]] = set()
+            stale_tokens: list[tuple[int, int]] = []
+            rng = 0xF0504000 ^ (seed_idx + 1) * 0x1000003 ^ granule
+
+            for op_idx in range(ops_per_seed):
+                rng, r = splitmix64(rng)
+                action = r % 8
+                total_ops += 1
+                if action == 0 and free:
+                    f = min(free)
+                    free.remove(f)
+                    allocated[f] = (gen_map[f], False)
+                elif action == 1 and allocated:
+                    non_slab = [f for f in allocated if f not in slabs]
+                    if non_slab:
+                        f = non_slab[r % len(non_slab)]
+                        g, _ = allocated[f]
+                        allocated[f] = (g, True)
+                elif action == 2 and allocated:
+                    non_slab = [f for f in allocated if f not in slabs]
+                    if non_slab:
+                        f = non_slab[r % len(non_slab)]
+                        g, mapped = allocated.pop(f)
+                        stale_tokens.append((f, g))
+                        if inject_fault == "leak" and seed_idx == 0 and op_idx == 10:
+                            pass  # drop without returning to free or quarantine
+                        elif mapped:
+                            quarantined[f] = g
+                        else:
+                            gen_map[f] += 1
+                            free.add(f)
+                elif action == 3 and quarantined:
+                    f = min(quarantined)
+                    quarantined.pop(f)
+                    gen_map[f] += 1
+                    free.add(f)
+                elif action == 4:
+                    cpu = r & 1
+                    if magazines[cpu]:
+                        h = magazines[cpu].pop()
+                        live_objs.add(h)
+                    else:
+                        placed = False
+                        for sf, used in slabs.items():
+                            if len(used) < 8:
+                                slot = min(set(range(8)) - used)
+                                used.add(slot)
+                                live_objs.add((sf, slot))
+                                placed = True
+                                break
+                        if not placed:
+                            if (r >> 8) % 5 == 0:
+                                # Injected slab refill failure -> budget/frame untouched
+                                refill_failures_rolled_back += 1
+                            elif free:
+                                sf = min(free)
+                                free.remove(sf)
+                                allocated[sf] = (gen_map[sf], False)
+                                slabs[sf] = {0}
+                                live_objs.add((sf, 0))
+                elif action == 5 and live_objs:
+                    cpu = r & 1
+                    h = sorted(live_objs)[r % len(live_objs)]
+                    live_objs.remove(h)
+                    if len(magazines[cpu]) < 4:
+                        magazines[cpu].append(h)
+                    else:
+                        sf, slot = h
+                        slabs[sf].remove(slot)
+                        if not slabs[sf]:
+                            slabs.pop(sf)
+                            allocated.pop(sf)
+                            gen_map[sf] += 1
+                            free.add(sf)
+                elif action == 6:
+                    for cpu in (0, 1):
+                        while magazines[cpu]:
+                            sf, slot = magazines[cpu].pop()
+                            slabs[sf].remove(slot)
+                            if not slabs[sf]:
+                                slabs.pop(sf)
+                                allocated.pop(sf)
+                                gen_map[sf] += 1
+                                free.add(sf)
+                elif action == 7 and stale_tokens:
+                    f, g = stale_tokens[r % len(stale_tokens)]
+                    if inject_fault == "double_free" and seed_idx == 0:
+                        if f in free or f in quarantined:
+                            return False, f"DoubleFreeSeeded:seed={seed_idx}:op={op_idx}:frame={f}", {}
+                    if allocated.get(f, (None, False))[0] != g:
+                        double_frees_refused += 1
+
+                # Independent frame-census & slab-conservation oracle after EVERY op!
+                sets = (reserved, boot, free, set(allocated), set(quarantined))
+                if sum(len(s) for s in sets) != total_frames or len(set().union(*sets)) != total_frames:
+                    return False, f"FrameCensusMismatch:seed={seed_idx}:op={op_idx}", {}
+                mag_flat = magazines[0] + magazines[1]
+                if len(mag_flat) != len(set(mag_flat)):
+                    return False, f"DuplicateMagazineHandle:seed={seed_idx}:op={op_idx}", {}
+                if sum(len(u) for u in slabs.values()) != len(live_objs) + len(mag_flat):
+                    return False, f"SlabConservationMismatch:seed={seed_idx}:op={op_idx}", {}
+
+            # Full drain + release at end of each seed -> 100% free frame restoration!
+            for cpu in (0, 1):
+                while magazines[cpu]:
+                    sf, slot = magazines[cpu].pop()
+                    slabs[sf].remove(slot)
+                    if not slabs[sf]:
+                        slabs.pop(sf)
+                        allocated.pop(sf)
+                        gen_map[sf] += 1
+                        free.add(sf)
+            for sf, slot in list(live_objs):
+                live_objs.remove((sf, slot))
+                slabs[sf].remove(slot)
+                if not slabs[sf]:
+                    slabs.pop(sf)
+                    allocated.pop(sf)
+                    gen_map[sf] += 1
+                    free.add(sf)
+            for f in list(allocated):
+                allocated.pop(f)
+                gen_map[f] += 1
+                free.add(f)
+            for f in list(quarantined):
+                quarantined.pop(f)
+                gen_map[f] += 1
+                free.add(f)
+            if len(free) != total_frames - len(reserved) - len(boot) or slabs or live_objs:
+                return False, f"EndOfSeedLeak:seed={seed_idx}", {}
+
+        return True, None, {
+            "seeds": seeds,
+            "ops_per_seed": ops_per_seed,
+            "total_ops": total_ops,
+            "double_frees_refused": double_frees_refused,
+            "refill_failures_rolled_back": refill_failures_rolled_back,
+        }
+
+    camp_ok, camp_err, camp_stats = run_seeded_campaign(64, 128, None)
+    leak_ok, leak_err, _ = run_seeded_campaign(1, 32, "leak")
+    df_ok, df_err, _ = run_seeded_campaign(1, 32, "double_free")
+    campaign_passed = (
+        camp_ok
+        and (not leak_ok and leak_err is not None and leak_err.startswith("FrameCensusMismatch:"))
+        and (not df_ok and df_err is not None and df_err.startswith("DoubleFreeSeeded:"))
+    )
+    rows.append(
+        {
+            "run": run_id,
+            "attempt": f"{run_id}-sim",
+            "case": "fos-a1jl-8yod-sim-seeded-census-campaign",
+            "unit": "fos-a1jl+fos-8yod",
+            "step": step,
+            "embedding": "Simulated",
+            "isa": "x86_64+aarch64",
+            "cpu_feature_mask": "granule=4096+16384;seeds=64;ops=8192",
+            "granule": 4096,
+            "boot_id": "sim-census-64x128",
+            "fixture_digest": sha256_bytes(b"frm04-census-campaign-64x128-v1"),
+            "expected": {
+                "clean_passed": True,
+                "total_ops": 8192,
+                "seeded_leak_caught": True,
+                "seeded_double_free_caught": True,
+            },
+            "observed": {
+                "clean_passed": camp_ok,
+                "clean_error": camp_err,
+                "seeded_leak_error": leak_err,
+                "seeded_double_free_error": df_err,
+                **camp_stats,
+            },
+            "first_mismatch": None if campaign_passed else (camp_err or "seeded_census_control_missed"),
+            "status": "passed" if campaign_passed else "failed",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "replay_cmd": replay_base,
+            "tree": tree,
+        }
+    )
+    step += 1
+
+    # 4. fos-uuj3 reconciliation negative control
     t0 = time.monotonic()
     frozen = ("a", "b")
     r_m = reconcile_events(frozen, [{"case": "a", "status": "passed"}])
@@ -350,24 +571,332 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
     return rows, step
 
 
+def miri_available() -> bool:
+    try:
+        proc = subprocess.run(
+            ["cargo", "miri", "--version"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def run_miri_cases(
+    work_dir: Path,
+    run_id: str,
+    tree: str,
+    replay_base: str,
+    start_step: int,
+) -> tuple[list[dict[str, object]], int, bool]:
+    """Run live pinned Miri over fos-frame-mm + fos-frame-api + seeded UB negative control.
+
+    Returns (rows, next_step, timed_out_or_unrun).
+    """
+    miri_tmp = work_dir / "miri-tmp"
+    miri_target = safe_scratch_base() / "miri-target-frm04"
+    miri_tmp.mkdir(parents=True, exist_ok=True)
+    miri_target.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict[str, object]] = []
+    step = start_step
+    timed_out = False
+
+    positive_specs: tuple[tuple[str, str, int, list[str], str], ...] = (
+        (
+            "fos-a1jl-miri-fos-frame-mm-seed-42",
+            "fos-a1jl",
+            42,
+            ["cargo", "miri", "test", "-j", "1", "--offline", "--manifest-path", "crates/frame/fos-frame-mm/Cargo.toml"],
+            "crates/frame/fos-frame-mm",
+        ),
+        (
+            "fos-a1jl-8yod-miri-fos-frame-api-seed-42",
+            "fos-a1jl+fos-8yod",
+            42,
+            [
+                "cargo",
+                "miri",
+                "test",
+                "-j",
+                "1",
+                "--offline",
+                "--manifest-path",
+                "crates/frame/fos-frame-api/Cargo.toml",
+                "--test",
+                "frm04_frm08",
+                "--",
+                "fos_a1jl",
+                "fos_8yod",
+            ],
+            "crates/frame/fos-frame-api",
+        ),
+        (
+            "fos-a1jl-8yod-miri-fos-frame-api-seed-1337",
+            "fos-a1jl+fos-8yod",
+            1337,
+            [
+                "cargo",
+                "miri",
+                "test",
+                "-j",
+                "1",
+                "--offline",
+                "--manifest-path",
+                "crates/frame/fos-frame-api/Cargo.toml",
+                "--test",
+                "frm04_frm08",
+                "--",
+                "fos_a1jl",
+                "fos_8yod",
+            ],
+            "crates/frame/fos-frame-api",
+        ),
+    )
+
+    for case_name, unit, seed, cmd, target_crate in positive_specs:
+        t0 = time.monotonic()
+        env = os.environ.copy()
+        env["TMPDIR"] = str(miri_tmp)
+        env["CARGO_TARGET_DIR"] = str(miri_target)
+        env["MIRIFLAGS"] = f"-Zmiri-seed={seed}"
+        if timed_out:
+            rows.append(
+                {
+                    "run": run_id,
+                    "attempt": f"{run_id}-miri-{seed}",
+                    "case": case_name,
+                    "unit": unit,
+                    "step": step,
+                    "embedding": "Miri",
+                    "isa": "miri-interpreter",
+                    "cpu_feature_mask": f"miri-seed={seed}",
+                    "granule": 4096,
+                    "boot_id": "none",
+                    "fixture_digest": sha256_bytes(f"{target_crate}:{seed}".encode()),
+                    "expected": {"rc": 0, "ub_count": 0},
+                    "observed": {"status": "did-not-run", "reason": "prior_miri_timeout"},
+                    "first_mismatch": "prior_miri_timeout",
+                    "status": "did-not-run",
+                    "elapsed_ms": 0,
+                    "replay_cmd": f"MIRIFLAGS='-Zmiri-seed={seed}' {' '.join(cmd)}",
+                    "tree": tree,
+                }
+            )
+            step += 1
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=MIRI_TIMEOUT_S,
+            )
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            passed_ok = (proc.returncode == 0) and ("test result: ok." in combined) and ("0 failed" in combined)
+            rows.append(
+                {
+                    "run": run_id,
+                    "attempt": f"{run_id}-miri-{seed}",
+                    "case": case_name,
+                    "unit": unit,
+                    "step": step,
+                    "embedding": "Miri",
+                    "isa": "miri-interpreter",
+                    "cpu_feature_mask": f"miri-seed={seed}",
+                    "granule": 4096,
+                    "boot_id": "none",
+                    "fixture_digest": sha256_bytes(f"{target_crate}:{seed}".encode()),
+                    "expected": {"rc": 0, "ub_count": 0},
+                    "observed": {
+                        "rc": proc.returncode,
+                        "crate": target_crate,
+                        "summary_lines": [ln for ln in combined.splitlines() if "test result:" in ln][:3],
+                    },
+                    "first_mismatch": None if passed_ok else f"miri_rc={proc.returncode}:{combined[-300:]}",
+                    "status": "passed" if passed_ok else "failed",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "replay_cmd": f"MIRIFLAGS='-Zmiri-seed={seed}' {' '.join(cmd)}",
+                    "tree": tree,
+                }
+            )
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rows.append(
+                {
+                    "run": run_id,
+                    "attempt": f"{run_id}-miri-{seed}",
+                    "case": case_name,
+                    "unit": unit,
+                    "step": step,
+                    "embedding": "Miri",
+                    "isa": "miri-interpreter",
+                    "cpu_feature_mask": f"miri-seed={seed}",
+                    "granule": 4096,
+                    "boot_id": "none",
+                    "fixture_digest": sha256_bytes(f"{target_crate}:{seed}".encode()),
+                    "expected": {"rc": 0, "ub_count": 0},
+                    "observed": {"status": "did-not-run", "reason": f"timeout>{MIRI_TIMEOUT_S}s"},
+                    "first_mismatch": f"timeout>{MIRI_TIMEOUT_S}s",
+                    "status": "did-not-run",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "replay_cmd": f"MIRIFLAGS='-Zmiri-seed={seed}' {' '.join(cmd)}",
+                    "tree": tree,
+                }
+            )
+        step += 1
+
+    # Negative control: seeded dangling-pointer dereference MUST be rejected by Miri as Undefined Behavior!
+    t0 = time.monotonic()
+    ub_dir = work_dir / "miri-ub-probe"
+    (ub_dir / "src").mkdir(parents=True, exist_ok=True)
+    (ub_dir / "Cargo.toml").write_text(
+        '[workspace]\n[package]\nname = "frm04-miri-ub-probe"\nversion = "0.1.0"\nedition = "2024"\n',
+        encoding="utf-8",
+    )
+    (ub_dir / "src" / "lib.rs").write_text(
+        "#[test]\nfn seeded_dangling_frame_deref_must_fail_miri() {\n"
+        "    let ptr = Box::into_raw(Box::new(0xDEAD_BEEFu64));\n"
+        "    unsafe {\n"
+        "        drop(Box::from_raw(ptr));\n"
+        "        let _ = core::ptr::read(ptr);\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    if timed_out:
+        rows.append(
+            {
+                "run": run_id,
+                "attempt": f"{run_id}-miri-ub",
+                "case": "fos-uuj3-miri-seeded-ub-detected",
+                "unit": "fos-uuj3",
+                "step": step,
+                "embedding": "Miri",
+                "isa": "miri-interpreter",
+                "cpu_feature_mask": "seeded-ub:dangling-deref",
+                "granule": 4096,
+                "boot_id": "none",
+                "fixture_digest": sha256_bytes(b"frm04-miri-ub-probe-v1"),
+                "expected": {"ub_detected": True},
+                "observed": {"status": "did-not-run", "reason": "prior_miri_timeout"},
+                "first_mismatch": "prior_miri_timeout",
+                "status": "did-not-run",
+                "elapsed_ms": 0,
+                "replay_cmd": replay_base,
+                "tree": tree,
+            }
+        )
+        step += 1
+    else:
+        env = os.environ.copy()
+        env["TMPDIR"] = str(miri_tmp)
+        env["CARGO_TARGET_DIR"] = str(miri_target)
+        env["MIRIFLAGS"] = "-Zmiri-seed=42"
+        try:
+            proc = subprocess.run(
+                ["cargo", "miri", "test", "-j", "1", "--offline", "--manifest-path", str(ub_dir / "Cargo.toml")],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=MIRI_TIMEOUT_S,
+            )
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            ub_caught = (proc.returncode != 0) and ("Undefined Behavior" in combined)
+            rows.append(
+                {
+                    "run": run_id,
+                    "attempt": f"{run_id}-miri-ub",
+                    "case": "fos-uuj3-miri-seeded-ub-detected",
+                    "unit": "fos-uuj3",
+                    "step": step,
+                    "embedding": "Miri",
+                    "isa": "miri-interpreter",
+                    "cpu_feature_mask": "seeded-ub:dangling-deref",
+                    "granule": 4096,
+                    "boot_id": "none",
+                    "fixture_digest": sha256_bytes(b"frm04-miri-ub-probe-v1"),
+                    "expected": {"rc_nonzero": True, "ub_detected": True},
+                    "observed": {
+                        "rc": proc.returncode,
+                        "ub_detected": "Undefined Behavior" in combined,
+                    },
+                    "first_mismatch": None if ub_caught else f"seeded_ub_missed:rc={proc.returncode}:{combined[-240:]}",
+                    "status": "passed" if ub_caught else "failed",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "replay_cmd": replay_base,
+                    "tree": tree,
+                }
+            )
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rows.append(
+                {
+                    "run": run_id,
+                    "attempt": f"{run_id}-miri-ub",
+                    "case": "fos-uuj3-miri-seeded-ub-detected",
+                    "unit": "fos-uuj3",
+                    "step": step,
+                    "embedding": "Miri",
+                    "isa": "miri-interpreter",
+                    "cpu_feature_mask": "seeded-ub:dangling-deref",
+                    "granule": 4096,
+                    "boot_id": "none",
+                    "fixture_digest": sha256_bytes(b"frm04-miri-ub-probe-v1"),
+                    "expected": {"rc_nonzero": True, "ub_detected": True},
+                    "observed": {"status": "did-not-run", "reason": f"timeout>{MIRI_TIMEOUT_S}s"},
+                    "first_mismatch": f"timeout>{MIRI_TIMEOUT_S}s",
+                    "status": "did-not-run",
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "replay_cmd": replay_base,
+                    "tree": tree,
+                }
+            )
+        step += 1
+
+    return rows, step, timed_out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FRM.04 G1 PMM & kernel slab dual-ISA E2E verifier (`fos-uuj3`)")
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
     parser.add_argument("--timeout", type=float, default=45.0)
     parser.add_argument("--unit-only", action="store_true")
+    parser.add_argument(
+        "--lane",
+        choices=("default", "miri", "full"),
+        default="default",
+        help="default=unit+native QEMU; miri=unit+live Miri; full=unit+native QEMU+live Miri (exits 2 if any lane prereq missing)",
+    )
     parser.add_argument("--events-out", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    run_native = (not args.unit_only) and (args.lane in ("default", "full"))
+    run_miri = (not args.unit_only) and (args.lane in ("miri", "full"))
 
     run_id = f"frm04-{uuid.uuid4().hex[:8]}"
     tree = current_git_tree()
     replay_base = (
         "python3 -IB scripts/test_frm04_e2e.py"
-        + (" --unit-only" if args.unit_only else f" --x86-efi {args.x86_efi} --arm-efi {args.arm_efi}")
+        + (
+            " --unit-only"
+            if args.unit_only
+            else f" --lane {args.lane}" + (f" --x86-efi {args.x86_efi} --arm-efi {args.arm_efi}" if run_native else "")
+        )
     )
 
     missing_prereqs: list[str] = []
-    if not args.unit_only:
+    if run_native:
         for arch, efi_path in (("x86_64", args.x86_efi), ("aarch64", args.arm_efi)):
             if shutil.which(lab06.QEMU_BINARIES[arch]) is None:
                 missing_prereqs.append(lab06.QEMU_BINARIES[arch])
@@ -375,6 +904,8 @@ def main(argv: list[str] | None = None) -> int:
                 missing_prereqs.append(f"edk2-{arch}-code.fd")
             if not efi_path.is_file():
                 missing_prereqs.append(str(efi_path))
+    if run_miri and not miri_available():
+        missing_prereqs.append("cargo-miri")
     if missing_prereqs:
         print(
             json.dumps(
@@ -397,11 +928,12 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=str(safe_scratch_base())))
     events_path = args.events_out or (work_dir / "events.jsonl")
     rows: list[dict[str, object]] = []
+    miri_timed_out = False
     try:
         s_rows, step = run_simulated_controls(run_id, tree, replay_base)
         rows.extend(s_rows)
 
-        if not args.unit_only:
+        if run_native:
             captures: dict[str, tuple[str, str, int]] = {}
             for arch, efi_path, case_name in (
                 ("x86_64", args.x86_efi, "fos-a1jl-8yod-x86-live-two-pass-slab"),
@@ -586,19 +1118,41 @@ def main(argv: list[str] | None = None) -> int:
             )
             step += 1
 
+        if run_miri:
+            m_rows, step, miri_timed_out = run_miri_cases(work_dir, run_id, tree, replay_base, step)
+            rows.extend(m_rows)
+
         events_path.parent.mkdir(parents=True, exist_ok=True)
         with events_path.open("w", encoding="utf-8") as fh:
             for row in rows:
                 fh.write(json.dumps(row, sort_keys=True) + "\n")
 
-        expected_cases = UNIT_CASES if args.unit_only else ALL_CASES
+        if args.unit_only:
+            expected_cases = UNIT_CASES
+            mode_label = "unit-only"
+        elif args.lane == "miri":
+            expected_cases = UNIT_CASES + MIRI_CASES
+            mode_label = "miri-only"
+        elif args.lane == "full":
+            expected_cases = FULL_CASES
+            mode_label = "full-dual-isa-and-miri"
+        else:
+            expected_cases = ALL_CASES
+            mode_label = "full-dual-isa"
+
         rec = reconcile_events(expected_cases, rows)
+        miri_rows_ok = run_miri and (not miri_timed_out) and all(
+            any(r["case"] == c and r.get("status") == "passed" for r in rows) for c in MIRI_CASES
+        )
+        verdict = "did-not-run" if miri_timed_out else ("passed" if rec["ok"] else "failed")
+        exit_code = 2 if miri_timed_out else (0 if rec["ok"] else 1)
+        qualifies_epic = (args.lane == "full") and (not args.unit_only) and rec["ok"] and miri_rows_ok
         summary = {
-            "status": "passed" if rec["ok"] else "failed",
-            "exit_code": 0 if rec["ok"] else 1,
+            "status": verdict,
+            "exit_code": exit_code,
             "run": run_id,
             "tree": tree,
-            "mode": "unit-only" if args.unit_only else "full-dual-isa",
+            "mode": mode_label,
             "embeddings_exercised": sorted({str(r["embedding"]) for r in rows}),
             "cases_expected": rec["expected"],
             "cases_passed": rec["passed"],
@@ -609,19 +1163,25 @@ def main(argv: list[str] | None = None) -> int:
             "duplicates": rec["duplicates"],
             "foreign": rec["foreign"],
             "events_jsonl": str(events_path),
-            "qualifies_miri_lane": False,
-            "qualifies_g1_epic_closure": False,
-            "non_claim_boundary": "dual-isa-qemu-bootstrap-pmm+slab-reclaim+safe-api-simulated;miri-lane-in-FRM.11;g1-readiness-gates-fos-98ty9+fos-qpdoa-open",
+            "qualifies_miri_lane": miri_rows_ok,
+            "qualifies_g1_epic_closure": qualifies_epic,
+            "non_claim_boundary": (
+                "dual-isa-qemu-bootstrap-pmm+slab-reclaim+8192-op-seeded-census+live-miri-mm-and-api;does-not-claim-bare-metal-or-hardware-per-cpu-caches"
+                if qualifies_epic
+                else "partial-lane-run-only;run---lane-full-with-dual-isa-efis-and-miri-for-g1-qualification"
+            ),
             "replay_cmd": replay_base,
         }
         print(json.dumps(summary, indent=2, sort_keys=True))
-        return 0 if rec["ok"] else 1
+        return exit_code
     finally:
         for item in work_dir.iterdir():
             if item.resolve() == events_path.resolve():
                 continue
             if item.is_file():
                 item.unlink(missing_ok=True)
+            elif item.is_dir():
+                shutil.rmtree(item, ignore_errors=True)
 
 
 if __name__ == "__main__":

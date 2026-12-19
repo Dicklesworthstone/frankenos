@@ -11,6 +11,7 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Agent evaluation](agent-eval.md) defines the paired baseline, independent outcome checks and orientation replay (`AGT.14`).
 * [Registry checks](registries.md) specifies the first GOV.02 failure controls.
 * [Security](security.md) maps principals and effect boundaries to independent observations.
+* [Label model and policy](labels.md) fixes the §22.6 `(C, I, T)` lattice, DEC-61 transitive alias closure and scoped sink endorsement receipts (`SEC.04`).
 * [Boot and handoff](boot.md) defines `BootInfo` ownership, signed image verification, and early marker grammar.
 * [Physical memory, slab and fallible kernel heap](memory.md) fixes typed frame range accounting, fallible size-class slabs, and allocation-free probes.
 * [Address spaces, areas and mappings](vm.md) fixes the first `NUC.05` increment: area trees, region mapping lists, map limits and the writable-or-executable rules.

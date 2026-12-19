@@ -308,7 +308,7 @@ impl ZoneTemplate {
         {
             return Err(ZoneError::InvalidTemplate);
         }
-        if self.signature_tag != self.compute_signature_tag() {
+        if !ct_eq_u64(self.signature_tag, self.compute_signature_tag()) {
             return Err(ZoneError::InvalidTemplate);
         }
         Ok(())
@@ -608,6 +608,17 @@ fn chain_hash(prev: u64, seq: u64, zone_id: usize, epoch: u64, kind: u64, detail
 
 fn label_tag(label: LabelSet) -> u64 {
     label.interned_id ^ label.epoch.rotate_left(17)
+}
+
+/// Constant-time 64-bit tag equality without short-circuit branching (`#no_std`, zero deps).
+#[inline(never)]
+fn ct_eq_u64(a: u64, b: u64) -> bool {
+    let diff = a ^ b;
+    let mut acc = 0u8;
+    for byte in diff.to_le_bytes() {
+        acc |= byte;
+    }
+    acc == 0
 }
 
 /// `SEC.02 G1→G2` Zone Hierarchy, Capability-Monotonicity, Limit Enforcement, Budget Carving,
@@ -2735,10 +2746,17 @@ impl NativeZonePlane {
             record_refusal(&mut self.zones, 6, alloc);
             return Err(ZoneError::DescriptorLimitExceeded);
         }
-        // 6. Transfer budget availability on source!
+        // 6. Transfer budget & destination memory/teardown-CPU availability!
         if src_free_cost < req.transfer_cost || src_free_cpu < req.transfer_cpu {
             record_refusal(&mut self.zones, 7, alloc);
             return Err(ZoneError::BudgetExceedsParent);
+        }
+        if let Err(err) = self
+            .zones
+            .can_accept_memory_transfer(req.src, req.dst, 1, 1)
+        {
+            record_refusal(&mut self.zones, 8, alloc);
+            return Err(err);
         }
 
         // Pre-check checked arithmetic & pre-reserve transfer slot before mutating ANY counter!
