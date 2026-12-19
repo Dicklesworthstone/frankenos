@@ -153,7 +153,7 @@ fn serve(
         .set_read_timeout(Some(Duration::from_secs(60)))
         .is_err()
         || stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
+            .set_write_timeout(Some(Duration::from_secs(30)))
             .is_err()
     {
         return;
@@ -572,10 +572,10 @@ pub fn serve_stdio(profile: &std::path::Path) -> Result<(), PlaneError> {
     let jail = super::ProfileJail::open_existing(profile)?;
     let stream = UnixStream::connect(jail.resolve_rel(super::MCP_SOCK)?).map_err(interrupted)?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(interrupted)?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
+        .set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(interrupted)?;
     let mut peer = BufReader::new(stream);
     let mut input = io::stdin().lock();
@@ -633,10 +633,10 @@ pub(super) fn operator_request(
 ) -> Result<J, PlaneError> {
     let stream = UnixStream::connect(server.mcp_socket()).map_err(interrupted)?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(interrupted)?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
+        .set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(interrupted)?;
     let mut peer = BufReader::new(stream);
     let init = J::obj(vec![

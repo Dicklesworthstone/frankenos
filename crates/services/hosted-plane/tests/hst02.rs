@@ -3475,7 +3475,7 @@ fn verify_scoped_mcp(server: &HostedServer) {
     fn connect(server: &HostedServer) -> BufReader<UnixStream> {
         let stream = UnixStream::connect(server.mcp_socket()).unwrap();
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
             .unwrap();
         BufReader::new(stream)
     }

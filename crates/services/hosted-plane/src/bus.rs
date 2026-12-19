@@ -2447,8 +2447,8 @@ impl HostedState {
     fn ping_service_sock(sock: &Path, expected_pid: u32) -> Result<String, String> {
         let mut stream =
             UnixStream::connect(sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         stream
             .write_all(b"{\"op\":\"ping\"}\n")
             .map_err(|e| format!("write ping: {e}"))?;
@@ -7715,8 +7715,8 @@ fn spawn_listener(
             let Ok(mut stream) = incoming else {
                 continue;
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             let mut reader = BufReader::new(match stream.try_clone() {
                 Ok(s) => s,
                 Err(_) => continue,
@@ -7811,8 +7811,8 @@ impl PendingCallTable {
 fn roundtrip_unix(sock_path: &Path, payload: &JsonValue) -> Result<JsonValue, PlaneError> {
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| PlaneError::TransportInterrupted(format!("connect failed: {e}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut wire = payload.to_canonical_string();
     wire.push('\n');
     stream
