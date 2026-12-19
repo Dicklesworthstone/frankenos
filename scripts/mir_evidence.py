@@ -90,6 +90,8 @@ SPAN = r"subject\.rs:[1-9][0-9]*:[1-9][0-9]*"
 
 def diagnostic(case, code, tokens, output, receipts):
     """Check the verifier's observation, including links between executions."""
+    if not isinstance(output, str):
+        return False
     if code == 2:
         return output == f"fos-mir-gate status=unavailable {tokens}"
     if code == 0:
@@ -226,6 +228,43 @@ G2_CASES = (
 )
 
 
+G1_EXACT_PREFIXES = (
+    "status=",
+    "rule=",
+    "reason=",
+    "conflict_ranges=",
+    "trace_events=",
+    "owner=",
+    "target=",
+)
+
+
+def _extract_hex_token(output, key):
+    if not isinstance(output, str):
+        return None
+    prefix = f"{key}="
+    vals = [f[len(prefix):] for f in output.split() if f.startswith(prefix)]
+    if len(vals) != 1 or not re.fullmatch("[a-f0-9]{64}", vals[0]):
+        return None
+    return vals[0]
+
+
+def _g1_tokens_ok(output, required):
+    if not isinstance(output, str):
+        return False
+    fields = set(output.split())
+    for tok in required:
+        if tok == "receipt=":
+            if _extract_hex_token(output, "receipt") is None:
+                return False
+        elif tok.startswith(G1_EXACT_PREFIXES):
+            if tok not in fields:
+                return False
+        elif tok not in output:
+            return False
+    return True
+
+
 def complete_g1(log, manifest, decode, interrupted):
     """Independently verify all 19 GOV.09 G1 rows and summary inside a fos-mir-gate log."""
     base = manifest["base"]
@@ -243,6 +282,7 @@ def complete_g1(log, manifest, decode, interrupted):
         return False
     seen = set()
     identity = None
+    clean_receipt = None
     exact = len(lines) == count and summary is not None
     for position, line in enumerate(lines, 1):
         if not line.startswith("row=gov09-g1 "):
@@ -273,8 +313,14 @@ def complete_g1(log, manifest, decode, interrupted):
                 or row["first_divergence"] is not None or row["matched"] is not True
                 or row["leaked_canary"] is not False
                 or row["reason"] != ",".join(tokens)
-                or not all(tok in row["diagnostic"] for tok in tokens)):
+                or not _g1_tokens_ok(row["diagnostic"], tokens)):
             raise ValueError(f"invalid G1 observation at step {step}")
+        if case == "g1-clean-atomic-and-unsafecell-control":
+            clean_receipt = _extract_hex_token(row["diagnostic"], "receipt")
+        elif case == "g1-repeat-clean-determinism-control":
+            repeat_receipt = _extract_hex_token(row["diagnostic"], "receipt")
+            if clean_receipt is None or repeat_receipt != clean_receipt:
+                raise ValueError(f"G1 repeat receipt mismatch at step {step}")
     if summary is not None and (
             not isinstance(summary, dict)
             or type(summary.get("passed")) is not int or type(summary.get("expected")) is not int
@@ -323,6 +369,7 @@ def judge_g2(log, rc, manifest, decode, interrupted):
         return "did not run"
     seen = set()
     attempt = None
+    control_record = None
     matched_cases = 0
     unrun_cases = []
     # The replay names the binary this lane actually ran (fos-486xw).
@@ -373,6 +420,12 @@ def judge_g2(log, rc, manifest, decode, interrupted):
                     or not isinstance(row.get("diagnostic"), str)
                     or not _g2_tokens_ok(row["diagnostic"], tokens)):
                 return "failed"
+            if case == "control-bounded-clean":
+                control_record = _extract_hex_token(row["diagnostic"], "record")
+            elif case in ("repeat-control-same-record", "stored-record-current"):
+                rec_val = _extract_hex_token(row["diagnostic"], "record")
+                if control_record is None or rec_val != control_record:
+                    return "failed"
             matched_cases += 1
         else:
             return "failed"

@@ -15,6 +15,7 @@ import ast
 from collections import Counter
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -298,8 +299,9 @@ def strip_rust_comments_and_strings(src):
             continue
         # Char literal (distinguish from lifetime like 'a).
         if ch == "'":
-            if i + 2 < n and src[i + 1] == "\\":
-                j = i + 2
+            if i + 2 < n and src[i + 1] == "\\" and src[i + 2] != "\n":
+                # Skip the escaped character (e.g. '\'' or '\\') before searching for closing quote.
+                j = i + 3
                 while j < n and src[j] != "'" and src[j] != "\n":
                     j += 1
                 if j < n and src[j] == "'":
@@ -318,11 +320,27 @@ def strip_rust_comments_and_strings(src):
 def scan_crate_unsafe_sites(root, pkg_dir):
     """Lexical scan of production src/**/*.rs files for real `unsafe` keyword occurrences."""
     src_dir = pkg_dir / "src"
+    if src_dir.is_symlink():
+        return [], [f"{src_dir.relative_to(root).as_posix()}: symlink-escaped source directory"]
     if not src_dir.is_dir():
         return [], []
     sites = []
     symlink_defects = []
-    for path in sorted(src_dir.rglob("*.rs")):
+    rs_files = []
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        dir_p = Path(dirpath)
+        kept_dirs = []
+        for dname in sorted(dirnames):
+            sub = dir_p / dname
+            if sub.is_symlink():
+                symlink_defects.append(f"{sub.relative_to(root).as_posix()}: symlink-escaped source directory")
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if fname.endswith(".rs"):
+                rs_files.append(dir_p / fname)
+    for path in sorted(rs_files):
         if path.is_symlink() or not local_file(root, path):
             symlink_defects.append(f"{path.relative_to(root).as_posix()}: symlink-escaped source file")
             continue
@@ -398,20 +416,36 @@ def discover_packages(root):
                         defects.append(f"Cargo.toml: missing workspace member {member}")
 
     crates_dir = root / "crates"
+    if crates_dir.is_symlink():
+        defects.append("crates: symlink-escaped crates directory")
+        return packages, virtual_manifests, excluded_testdata, None, defects
     if not crates_dir.is_dir():
         defects.append("crates: missing crates directory")
         return packages, virtual_manifests, excluded_testdata, None, defects
 
-    # First pass: collect all Cargo.toml manifests under crates/ (excluding target* build dirs).
+    # First pass: collect all Cargo.toml manifests under crates/ (excluding target* build dirs)
+    # and reject any symlinked subdirectories that would hide crates or source trees from rglob.
     manifests = []
-    for manifest in sorted(crates_dir.rglob("Cargo.toml")):
-        rel = manifest.relative_to(root)
-        if any(part.startswith("target") for part in rel.parts):
-            continue
-        if manifest.is_symlink() or not local_file(root, manifest):
-            defects.append(f"{rel.as_posix()}: symlink-escaped or unreadable Cargo.toml")
-            continue
-        manifests.append((rel, manifest))
+    for dirpath, dirnames, filenames in os.walk(crates_dir, followlinks=False):
+        dir_p = Path(dirpath)
+        kept_dirs = []
+        for dname in sorted(dirnames):
+            if dname.startswith("target"):
+                continue
+            sub = dir_p / dname
+            if sub.is_symlink():
+                defects.append(f"{sub.relative_to(root).as_posix()}: symlink-escaped directory under crates/")
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        if "Cargo.toml" in filenames:
+            manifest = dir_p / "Cargo.toml"
+            rel = manifest.relative_to(root)
+            if manifest.is_symlink() or not local_file(root, manifest):
+                defects.append(f"{rel.as_posix()}: symlink-escaped or unreadable Cargo.toml")
+                continue
+            manifests.append((rel, manifest))
+    manifests.sort(key=lambda item: item[0])
 
     # Track any nested virtual workspace members declared under crates/.
     nested_ws_members = set()
@@ -1257,9 +1291,17 @@ class SpecTemplate(unittest.TestCase):
                "- **Effects:** R0 (read-only only).")
         # Stale/unknown invariant on standalone tool.
         mutate(self.tmp, "crates/tools/fos-sh/CONTRACT.md", "`FOS-INV-01`", "`FOS-INV-99`")
-        # Unledgered unsafe boundary in non-admitted safe crate.
+        # Unledgered unsafe boundary in non-admitted safe crate (including after '\'' char literal).
         sh_lib = self.tmp / "crates/tools/fos-sh/src/lib.rs"
-        sh_lib.write_text(sh_lib.read_text("utf-8") + "\nfn stealth() { unsafe {} }\n", "utf-8")
+        sh_lib.write_text(
+            sh_lib.read_text("utf-8") + "\nfn stealth() -> char { let _ = '\\''; unsafe {} '\\'' }\n",
+            "utf-8",
+        )
+        # Symlinked subdirectory inside src/ must fail closed rather than being skipped by rglob.
+        outside_src = self.tmp.parent / "outside-src"
+        outside_src.mkdir()
+        (outside_src / "hidden.rs").write_text("pub fn evil() { unsafe {} }\n", "utf-8")
+        (self.tmp / "crates/tools/fos-utils/src/linked").symlink_to(outside_src)
 
         defects = self.judge("hidden target dep, mismatched service grant/effect, stale inv, unledgered unsafe")
         self.assertIn("crates/frame/fos-frame-pci: CONTRACT.md omits hidden target-only dependency 'fos-frame-mm'", defects)
@@ -1267,6 +1309,8 @@ class SpecTemplate(unittest.TestCase):
         self.assertIn("crates/services/depotd: stateful service CONTRACT.md Effects mismatches service write role", defects)
         self.assertIn("crates/tools/fos-sh: CONTRACT.md cites stale or unknown FOS-INV-99", defects)
         self.assertTrue(any("crates/tools/fos-sh: unledgered unsafe boundary" in d for d in defects))
+        self.assertIn("crates/tools/fos-utils/src/linked: symlink-escaped source directory", defects)
+        self.assertEqual(strip_rust_comments_and_strings("let c = '\\''; let s = \"unsafe\"; unsafe {}").count("unsafe"), 1)
 
     def test_virtual_manifest_testdata_unexpected_standalone_and_workspace_only_scan(self):
         # Virtual manifest under crates/ with zero packages of its own is distinguished (not missing CONTRACT.md).

@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -282,7 +283,7 @@ def tokens_present(output: str, required: tuple[str, ...]) -> bool:
     fields = set(output.split())
     for token in required:
         if token == "record=":
-            if len(token_value(output, "record")) != 64:
+            if not re.fullmatch("[a-f0-9]{64}", token_value(output, "record")):
                 return False
         elif token not in fields:
             return False
