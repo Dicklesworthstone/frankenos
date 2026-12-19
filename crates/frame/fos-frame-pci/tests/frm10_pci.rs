@@ -2116,8 +2116,20 @@ fn frm10_lent_disk_checks_every_access_and_ends_with_bus_mastering_off() {
     assert_eq!(lent.volume(), Err("volume_gpt"));
 
     // Poisoned: nothing more reaches the device or the pages, and bus
-    // mastering can only be cleared.
+    // mastering can only be cleared. Re-enabling bus mastering after a prior
+    // close must also clear the stopped latch so `volume`/`data` fail closed
+    // while DMA is live.
     lent.bus_master(true).unwrap();
+    assert_eq!(
+        lent.volume(),
+        Err("bus_master_on"),
+        "after re-enabling bus master"
+    );
+    assert_eq!(
+        lent.data(),
+        Err("bus_master_on"),
+        "after re-enabling bus master"
+    );
     lent.poison();
     let writes = cell.borrow().writes;
     assert!(lent.bus_master(true).is_err());
@@ -2484,6 +2496,18 @@ fn frm10_loan_routes_one_msix_entry_and_masks_it_again_at_close() {
     bus.borrow_mut().funcs.get_mut(&blk).unwrap().stuck = (4, 4);
     assert_eq!(lent.close(), Err("bus_master_on"));
     assert_eq!((seen.borrow().memory[&(entry + 12)], control(&bus)), (1, 4));
+    // An all-ones (`u32::MAX`) MSI-X capability readback (vanished/unresponsive
+    // function) must fail closed rather than falsely matching `ENABLE | MASK`.
+    let (bus, seen, c) = fresh(&|f, _| {
+        f.regs[0x98 / 4] = u32::MAX;
+        f.msix = Some((0x98, 0));
+    });
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    assert!(matches!(
+        lent.route_msix(MSIX_TABLE, route),
+        Err(RouteError::Control { read: u16::MAX, .. })
+    ));
+    assert_eq!(lent.msix_entry(), None);
 }
 
 #[test]

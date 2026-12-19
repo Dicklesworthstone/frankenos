@@ -1370,10 +1370,17 @@ fn msix_control(
     let mut cfg = Config { ecam, port };
     let offset = u16::from(at);
     let dword = cfg.read32(f, offset);
+    if dword == u32::MAX {
+        return Err(RouteError::Control {
+            wanted: bits,
+            read: u16::MAX,
+        });
+    }
     let wanted = ((dword >> 16) as u16 & !(MSIX_ENABLE | MSIX_FUNCTION_MASK)) | bits;
     cfg.write32(f, offset, (u32::from(wanted) << 16) | (dword & 0xFFFF));
-    let read = (cfg.read32(f, offset) >> 16) as u16;
-    if read & (MSIX_ENABLE | MSIX_FUNCTION_MASK) != bits {
+    let after = cfg.read32(f, offset);
+    let read = (after >> 16) as u16;
+    if after == u32::MAX || read & (MSIX_ENABLE | MSIX_FUNCTION_MASK) != bits {
         return Err(RouteError::Control { wanted, read });
     }
     Ok(())
@@ -1576,6 +1583,9 @@ impl<P: Port> LentNvme<P> {
         }
         let ecam = self.claim.ecam;
         let bridges = self.records.bridges;
+        if bridges.iter().any(Option::is_some) {
+            self.stopped = false;
+        }
         let mut enabled = [None; nvme::MAX_BRIDGES];
         for (n, bridge) in bridges.into_iter().rev().flatten().enumerate() {
             let mut cfg = Config {
@@ -1621,6 +1631,9 @@ impl<P: Port> LentNvme<P> {
     pub fn close(&mut self) -> Result<nvme::NvmeProbe, &'static str> {
         let stop_res = self.stop();
         let bridge_res = self.disable_bridges();
+        if bridge_res.is_err() {
+            self.stopped = false;
+        }
         stop_res?;
         bridge_res.map_err(|_| "bridge_bus_master_on")?;
         self.records.probe.unwrap_or(Err("not_probed"))
@@ -1686,6 +1699,7 @@ impl<P: Port, R, const N: usize> Loan<P, R, N> {
     /// confirmed by readback and each tried whatever the other did; after
     /// that the records may be read, unless the pages were poisoned.
     fn stop(&mut self) -> Result<(), &'static str> {
+        self.stopped = false;
         let master = self.bus_master(false);
         let msix = match (self.route, self.claim.msix) {
             (Some((_, entry_va)), Some(m)) => {
@@ -1780,6 +1794,9 @@ impl<P: Port, R, const N: usize> Device for Loan<P, R, N> {
     fn bus_master(&mut self, on: bool) -> Result<(), PciError> {
         if on && self.poisoned {
             return Err(PciError::CommandBits(COMMAND_BUS_MASTER));
+        }
+        if on {
+            self.stopped = false;
         }
         let mut cfg = Config {
             ecam: self.claim.ecam,

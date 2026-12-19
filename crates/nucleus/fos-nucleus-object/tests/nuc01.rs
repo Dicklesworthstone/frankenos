@@ -2272,4 +2272,79 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
     dm.close_fd(&mut mgr, &mut ledger, p_a, f_keep, &mut budget)
         .unwrap();
     assert_eq!(dm.verify_invariants(), Ok(()));
+
+    // Pass-6 regressions (Doctrine C12):
+    // 1. `dup` and `dup2` MUST refuse `one_shot` and `nondelegable` handles just like `ObjectManager::duplicate`.
+    // 2. `scm_send_fd` MUST refuse `borrowed`/`per_activation`/`custody_bound` handles even when
+    //    the channel's flight table and region alias the sender's table and region.
+    let mut oneshot_opts = CreateOptions::memory_object(88, 0);
+    oneshot_opts.entry_flags.one_shot = true;
+    let h_oneshot = mgr
+        .create_object(&mut ledger, t_a, r_a, oneshot_opts, None, &mut budget)
+        .unwrap();
+    let f_oneshot = dm
+        .install_handle(&mgr, p_a, h_oneshot, false, &mut budget)
+        .unwrap();
+    assert_eq!(
+        dm.dup(&mgr, &ledger, p_a, f_oneshot, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::RightsDenied))
+    );
+    assert_eq!(
+        dm.dup2(&mut mgr, &mut ledger, p_a, f_oneshot, 4, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::RightsDenied))
+    );
+
+    let mut nondeleg_opts = CreateOptions::memory_object(89, 0);
+    nondeleg_opts.entry_flags.nondelegable = true;
+    let h_nondeleg = mgr
+        .create_object(&mut ledger, t_a, r_a, nondeleg_opts, None, &mut budget)
+        .unwrap();
+    let f_nondeleg = dm
+        .install_handle(&mgr, p_a, h_nondeleg, false, &mut budget)
+        .unwrap();
+    assert_eq!(
+        dm.dup(&mgr, &ledger, p_a, f_nondeleg, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::RightsDenied))
+    );
+    assert_eq!(
+        dm.dup2(&mut mgr, &mut ledger, p_a, f_nondeleg, 4, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::RightsDenied))
+    );
+
+    let mut borrowed_opts = CreateOptions::memory_object(90, 0);
+    borrowed_opts.entry_flags.borrowed = true;
+    let h_borrowed = mgr
+        .create_object(&mut ledger, t_a, r_a, borrowed_opts, None, &mut budget)
+        .unwrap();
+    let f_borrowed = dm
+        .install_handle(&mgr, p_a, h_borrowed, false, &mut budget)
+        .unwrap();
+    let chan_same_scope = dm
+        .create_scm_channel(&mgr, t_a, r_a, 2, &mut budget)
+        .unwrap();
+    assert_eq!(
+        dm.scm_send_fd(
+            &mut mgr,
+            &mut ledger,
+            chan_same_scope,
+            p_a,
+            f_borrowed,
+            None,
+            &mut budget
+        ),
+        Err(DescriptorError::Object(ObjectError::RightsDenied))
+    );
+    assert_eq!(dm.scm_in_flight(chan_same_scope), Ok(0));
+    assert_eq!(
+        dm.scm_close_channel(&mut mgr, &mut ledger, chan_same_scope, &mut budget),
+        Ok(0)
+    );
+
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f_oneshot, &mut budget)
+        .unwrap();
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f_nondeleg, &mut budget)
+        .unwrap();
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f_borrowed, &mut budget)
+        .unwrap();
+    assert_eq!(dm.verify_invariants(), Ok(()));
 }

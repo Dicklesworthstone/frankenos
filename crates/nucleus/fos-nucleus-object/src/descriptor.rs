@@ -384,8 +384,8 @@ impl DescriptorAliasManager {
         budget: &mut AllocBudget,
     ) -> Result<Fd, DescriptorError> {
         let (table_id, handle, ofd_id, _) = self.resolve_fd(proc_id, oldfd)?;
-        let (_, obj) = mgr.authorize(accounting, table_id, handle, None, Rights::DUPLICATE)?;
-        if !obj.kind.allows_duplicate() {
+        let (entry, obj) = mgr.authorize(accounting, table_id, handle, None, Rights::DUPLICATE)?;
+        if !obj.kind.allows_duplicate() || entry.flags.one_shot || entry.flags.nondelegable {
             return Err(DescriptorError::Object(ObjectError::RightsDenied));
         }
         let next_ref = self
@@ -434,8 +434,8 @@ impl DescriptorAliasManager {
         budget: &mut AllocBudget,
     ) -> Result<Fd, DescriptorError> {
         let (table_id, handle, src_ofd_id, _) = self.resolve_fd(proc_id, oldfd)?;
-        let (_, obj) = mgr.authorize(accounting, table_id, handle, None, Rights::DUPLICATE)?;
-        if !obj.kind.allows_duplicate() {
+        let (entry, obj) = mgr.authorize(accounting, table_id, handle, None, Rights::DUPLICATE)?;
+        if !obj.kind.allows_duplicate() || entry.flags.one_shot || entry.flags.nondelegable {
             return Err(DescriptorError::Object(ObjectError::RightsDenied));
         }
         let max_fds = self
@@ -645,6 +645,20 @@ impl DescriptorAliasManager {
                         .get(parent_ofd_id)
                         .ok_or(DescriptorError::BadFd)?
                         .handle;
+                    let (entry, obj) = mgr.authorize(
+                        accounting,
+                        parent_table,
+                        parent_handle,
+                        None,
+                        Rights::DUPLICATE.union(Rights::TRANSFER),
+                    )?;
+                    if entry.flags.borrowed
+                        || entry.flags.per_activation
+                        || entry.flags.custody_bound
+                        || obj.custody_bound
+                    {
+                        return Err(DescriptorError::Object(ObjectError::RightsDenied));
+                    }
                     let child_handle = mgr.duplicate_to(
                         accounting,
                         TransferSpec {
@@ -803,6 +817,23 @@ impl DescriptorAliasManager {
             }
             (ch.flight_table, ch.flight_region)
         };
+        // `SCM_RIGHTS` always escapes the sender's activation/custody scope, even when the
+        // flight table/region aliases the sender's. Reject scope-bound handles before queueing
+        // so they cannot be accepted into flight or wedge another receiver (Doctrine C12).
+        let (entry, obj) = mgr.authorize(
+            accounting,
+            src_table,
+            src_handle,
+            None,
+            Rights::DUPLICATE.union(Rights::TRANSFER),
+        )?;
+        if entry.flags.borrowed
+            || entry.flags.per_activation
+            || entry.flags.custody_bound
+            || obj.custody_bound
+        {
+            return Err(DescriptorError::Object(ObjectError::RightsDenied));
+        }
         // Retain TRANSFER only on the kernel-owned flight handle so delivery can attenuate it away
         // at receipt (`scm_recv_fd`) without wedging the channel; `duplicate_to` intersects with
         // `src_handle.rights`, so rights never widen beyond the sender's handle.
