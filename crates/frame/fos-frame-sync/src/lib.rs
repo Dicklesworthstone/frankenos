@@ -331,7 +331,18 @@ const SLOT_LIVE: u8 = 1;
 const SLOT_RETIRED: u8 = 2;
 const SLOT_RECLAIMING: u8 = 3;
 const SLOT_CLAIMING: u8 = 4;
+const SLOT_STATE_SHIFT: u32 = 56;
 const MAX_SAFE_GENERATION: u64 = (1u64 << 47) - 1;
+
+#[inline]
+const fn pack_slot_meta(state: u8, generation: u64) -> u64 {
+    ((state as u64) << SLOT_STATE_SHIFT) | (generation & MAX_SAFE_GENERATION)
+}
+
+#[inline]
+const fn unpack_slot_meta(meta: u64) -> (u8, u64) {
+    ((meta >> SLOT_STATE_SHIFT) as u8, meta & MAX_SAFE_GENERATION)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReclaimOutcome {
@@ -344,8 +355,7 @@ enum ReclaimOutcome {
 pub struct EpochDomain {
     global_epoch: AtomicU64,
     reader_pins: Box<[AtomicU64]>,
-    slot_states: Box<[AtomicU8]>,
-    slot_generations: Box<[AtomicU64]>,
+    slot_meta: Box<[AtomicU64]>,
     slot_payloads: Box<[AtomicU64]>,
 }
 
@@ -500,28 +510,22 @@ impl EpochDomain {
         for _ in 0..max_readers {
             reader_pins.push(AtomicU64::new(0));
         }
-        let mut slot_states = Vec::new();
-        let mut slot_generations = Vec::new();
+        let mut slot_meta = Vec::new();
         let mut slot_payloads = Vec::new();
-        slot_states
-            .try_reserve_exact(num_slots)
-            .map_err(|_| SyncError::AllocFailed)?;
-        slot_generations
+        slot_meta
             .try_reserve_exact(num_slots)
             .map_err(|_| SyncError::AllocFailed)?;
         slot_payloads
             .try_reserve_exact(num_slots)
             .map_err(|_| SyncError::AllocFailed)?;
         for _ in 0..num_slots {
-            slot_states.push(AtomicU8::new(SLOT_FREE));
-            slot_generations.push(AtomicU64::new(1));
+            slot_meta.push(AtomicU64::new(pack_slot_meta(SLOT_FREE, 1)));
             slot_payloads.push(AtomicU64::new(0));
         }
         Ok(Self {
             global_epoch: AtomicU64::new(1),
             reader_pins: reader_pins.into_boxed_slice(),
-            slot_states: slot_states.into_boxed_slice(),
-            slot_generations: slot_generations.into_boxed_slice(),
+            slot_meta: slot_meta.into_boxed_slice(),
             slot_payloads: slot_payloads.into_boxed_slice(),
         })
     }
@@ -531,7 +535,7 @@ impl EpochDomain {
     }
 
     pub fn slot_count(&self) -> usize {
-        self.slot_states.len()
+        self.slot_meta.len()
     }
 
     /// Pin `reader_slot` at the current global epoch, returning a lifetime-bound guard.
@@ -565,42 +569,46 @@ impl EpochDomain {
     }
 
     /// Publish a payload into a free slot, returning its current generation.
-    /// Claims exclusive ownership (`SLOT_FREE -> SLOT_CLAIMING`) BEFORE writing
-    /// the payload so a concurrent or duplicate call can never overwrite a live slot.
+    /// Claims exclusive ownership (`SLOT_FREE -> SLOT_CLAIMING`) atomically with the
+    /// slot generation BEFORE writing the payload so a concurrent or duplicate call
+    /// can never overwrite a live slot.
     pub fn publish_slot(
         &self,
         slot_idx: usize,
         payload: u64,
         hook: &dyn YieldHook,
     ) -> Result<u64, SyncError> {
-        if slot_idx >= self.slot_states.len() {
+        if slot_idx >= self.slot_meta.len() {
             return Err(SyncError::InvalidSlotIndex);
         }
-        self.slot_states[slot_idx]
+        let meta = self.slot_meta[slot_idx].load(Ordering::Acquire);
+        let (state, generation) = unpack_slot_meta(meta);
+        if state != SLOT_FREE {
+            return Err(SyncError::SlotNotLive { slot: slot_idx });
+        }
+        if generation == 0 || generation > MAX_SAFE_GENERATION {
+            return Err(SyncError::GenerationExhausted);
+        }
+        self.slot_meta[slot_idx]
             .compare_exchange(
-                SLOT_FREE,
-                SLOT_CLAIMING,
+                meta,
+                pack_slot_meta(SLOT_CLAIMING, generation),
                 Ordering::Acquire,
                 Ordering::Relaxed,
             )
             .map_err(|_| SyncError::SlotNotLive { slot: slot_idx })?;
-        let generation = self.slot_generations[slot_idx].load(Ordering::Acquire);
-        if generation == 0 || generation > MAX_SAFE_GENERATION {
-            self.slot_states[slot_idx].store(SLOT_FREE, Ordering::Release);
-            return Err(SyncError::GenerationExhausted);
-        }
         self.slot_payloads[slot_idx].store(payload, Ordering::Relaxed);
         hook.yield_at("epoch_publish_slot");
-        self.slot_states[slot_idx].store(SLOT_LIVE, Ordering::Release);
+        self.slot_meta[slot_idx].store(pack_slot_meta(SLOT_LIVE, generation), Ordering::Release);
         Ok(generation)
     }
 
     fn read_slot_pinned(&self, slot_idx: usize, expected_gen: u64) -> Result<u64, SyncError> {
-        if slot_idx >= self.slot_states.len() {
+        if slot_idx >= self.slot_meta.len() {
             return Err(SyncError::InvalidSlotIndex);
         }
-        let state = self.slot_states[slot_idx].load(Ordering::Acquire);
-        let actual_gen = self.slot_generations[slot_idx].load(Ordering::Acquire);
+        let (state, actual_gen) =
+            unpack_slot_meta(self.slot_meta[slot_idx].load(Ordering::Acquire));
         if state == SLOT_FREE || state == SLOT_RECLAIMING || state == SLOT_CLAIMING {
             return Err(SyncError::UseAfterReclaim {
                 slot: slot_idx,
@@ -618,8 +626,7 @@ impl EpochDomain {
         let payload = self.slot_payloads[slot_idx].load(Ordering::Relaxed);
         // Post-read validation rejects a stale/unpinned reader racing with finish_reclaim.
         fence(Ordering::Acquire);
-        let state2 = self.slot_states[slot_idx].load(Ordering::Acquire);
-        let gen2 = self.slot_generations[slot_idx].load(Ordering::Acquire);
+        let (state2, gen2) = unpack_slot_meta(self.slot_meta[slot_idx].load(Ordering::Acquire));
         if state2 == SLOT_FREE || state2 == SLOT_RECLAIMING || state2 == SLOT_CLAIMING {
             return Err(SyncError::UseAfterReclaim {
                 slot: slot_idx,
@@ -643,21 +650,43 @@ impl EpochDomain {
         expected_gen: u64,
         hook: &dyn YieldHook,
     ) -> Result<u64, SyncError> {
-        if slot_idx >= self.slot_states.len() {
+        if slot_idx >= self.slot_meta.len() {
             return Err(SyncError::InvalidSlotIndex);
         }
-        let actual_gen = self.slot_generations[slot_idx].load(Ordering::Acquire);
-        if actual_gen != expected_gen {
+        if expected_gen == 0 || expected_gen > MAX_SAFE_GENERATION {
+            let (_, actual_gen) =
+                unpack_slot_meta(self.slot_meta[slot_idx].load(Ordering::Acquire));
             return Err(SyncError::StaleGeneration {
                 slot: slot_idx,
                 expected_gen,
                 actual_gen,
             });
         }
+        let (_, pre_gen) = unpack_slot_meta(self.slot_meta[slot_idx].load(Ordering::Acquire));
+        if pre_gen != expected_gen {
+            return Err(SyncError::StaleGeneration {
+                slot: slot_idx,
+                expected_gen,
+                actual_gen: pre_gen,
+            });
+        }
         hook.yield_at("epoch_retire_slot");
-        self.slot_states[slot_idx]
-            .compare_exchange(SLOT_LIVE, SLOT_RETIRED, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| SyncError::SlotNotLive { slot: slot_idx })?;
+        if let Err(seen) = self.slot_meta[slot_idx].compare_exchange(
+            pack_slot_meta(SLOT_LIVE, expected_gen),
+            pack_slot_meta(SLOT_RETIRED, expected_gen),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            let (_, actual_gen) = unpack_slot_meta(seen);
+            if actual_gen != expected_gen {
+                return Err(SyncError::StaleGeneration {
+                    slot: slot_idx,
+                    expected_gen,
+                    actual_gen,
+                });
+            }
+            return Err(SyncError::SlotNotLive { slot: slot_idx });
+        }
         let retire_epoch = self.global_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(retire_epoch)
     }
@@ -678,13 +707,16 @@ impl EpochDomain {
     }
 
     fn finish_reclaim(&self, slot_idx: usize, expected_gen: u64) -> ReclaimOutcome {
-        let Some(state) = self.slot_states.get(slot_idx) else {
+        let Some(meta_atom) = self.slot_meta.get(slot_idx) else {
             return ReclaimOutcome::Ignored;
         };
-        if state
+        if expected_gen == 0 || expected_gen > MAX_SAFE_GENERATION {
+            return ReclaimOutcome::Ignored;
+        }
+        if meta_atom
             .compare_exchange(
-                SLOT_RETIRED,
-                SLOT_RECLAIMING,
+                pack_slot_meta(SLOT_RETIRED, expected_gen),
+                pack_slot_meta(SLOT_RECLAIMING, expected_gen),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -692,33 +724,33 @@ impl EpochDomain {
         {
             return ReclaimOutcome::Ignored;
         }
-        let cur = self.slot_generations[slot_idx].load(Ordering::Acquire);
-        if cur != expected_gen {
-            state.store(SLOT_RETIRED, Ordering::Release);
-            return ReclaimOutcome::Ignored;
-        }
-        if cur >= MAX_SAFE_GENERATION {
+        if expected_gen >= MAX_SAFE_GENERATION {
             // Do not wrap generation; leave permanently retired.
-            state.store(SLOT_RETIRED, Ordering::Release);
+            meta_atom.store(
+                pack_slot_meta(SLOT_RETIRED, expected_gen),
+                Ordering::Release,
+            );
             return ReclaimOutcome::PermanentlyRetired;
         }
         fence(Ordering::SeqCst);
-        self.slot_generations[slot_idx].store(cur + 1, Ordering::Release);
         self.slot_payloads[slot_idx].store(0, Ordering::Relaxed);
-        state.store(SLOT_FREE, Ordering::Release);
+        meta_atom.store(
+            pack_slot_meta(SLOT_FREE, expected_gen + 1),
+            Ordering::Release,
+        );
         ReclaimOutcome::Freed
     }
 
     pub fn slot_is_free(&self, slot_idx: usize) -> Option<bool> {
-        self.slot_states
+        self.slot_meta
             .get(slot_idx)
-            .map(|s| s.load(Ordering::Acquire) == SLOT_FREE)
+            .map(|m| unpack_slot_meta(m.load(Ordering::Acquire)).0 == SLOT_FREE)
     }
 
     pub fn slot_generation(&self, slot_idx: usize) -> Option<u64> {
-        self.slot_generations
+        self.slot_meta
             .get(slot_idx)
-            .map(|g| g.load(Ordering::Acquire))
+            .map(|m| unpack_slot_meta(m.load(Ordering::Acquire)).1)
     }
 }
 
@@ -1022,8 +1054,12 @@ impl CpuLockState {
         use LockClass::*;
         let frame = self.current_frame();
 
-        // Deliver cancellation before taking a new outer lock when unpinned.
-        if self.cancel_requested && self.holds.is_empty() && frame == ExecFrame::Normal {
+        // Deliver cancellation before taking a new outer lock when unpinned and unmasked.
+        if self.cancel_requested
+            && self.holds.is_empty()
+            && frame == ExecFrame::Normal
+            && !self.effective_irq_masked()
+        {
             return Err(SyncError::CancelledBeforeAcquire);
         }
 

@@ -281,6 +281,68 @@ fn fos_tv9_epoch_reclamation_oracle_and_lock_order_refusals() {
     assert_eq!(rq_foreign.try_reclaim(&domain, hook.as_ref()), 1);
     assert_eq!(rq_foreign.pending_len(), 0);
 
+    // Stale retire racing with retire+reclaim+republish at the yield point MUST fail
+    // atomically with StaleGeneration without retiring the newly published generation!
+    struct RepublishAtRetire<'a> {
+        domain: &'a EpochDomain,
+        slot: usize,
+        old_gen: u64,
+        fired: std::sync::atomic::AtomicBool,
+    }
+    impl fos_frame_sync::YieldHook for RepublishAtRetire<'_> {
+        fn yield_at(&self, point: &'static str) {
+            if point == "epoch_retire_slot"
+                && !self.fired.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let mut inner_rq = ReclaimQueue::new();
+                let mut inner_budget = AllocBudget::unlimited();
+                inner_rq
+                    .retire(
+                        self.domain,
+                        self.slot,
+                        self.old_gen,
+                        &mut inner_budget,
+                        &NoopYield,
+                    )
+                    .expect("concurrent retire");
+                assert_eq!(inner_rq.try_reclaim(self.domain, &NoopYield), 1);
+                let new_gen = self
+                    .domain
+                    .publish_slot(self.slot, 0xF00D_2222, &NoopYield)
+                    .expect("concurrent republish");
+                assert_eq!(new_gen, self.old_gen + 1);
+            }
+        }
+    }
+    let gen2 = domain
+        .publish_slot(2, 0xF00D_1111, &NoopYield)
+        .expect("publish slot 2");
+    let racer = RepublishAtRetire {
+        domain: &domain,
+        slot: 2,
+        old_gen: gen2,
+        fired: std::sync::atomic::AtomicBool::new(false),
+    };
+    let mut rq_race = ReclaimQueue::new();
+    let mut b_race = AllocBudget::unlimited();
+    assert_eq!(
+        rq_race.retire(&domain, 2, gen2, &mut b_race, &racer),
+        Err(SyncError::StaleGeneration {
+            slot: 2,
+            expected_gen: gen2,
+            actual_gen: gen2 + 1,
+        })
+    );
+    assert_eq!(rq_race.pending_len(), 0);
+    // The republished slot at gen2 + 1 MUST still be live (not mistakenly retired).
+    let g_race = domain.pin(0, &NoopYield).expect("pin after race");
+    assert_eq!(g_race.read_slot(2, gen2 + 1), Ok(0xF00D_2222));
+    drop(g_race);
+    rq_race
+        .retire(&domain, 2, gen2 + 1, &mut b_race, &NoopYield)
+        .expect("retire live gen2+1 succeeds");
+    assert_eq!(rq_race.try_reclaim(&domain, &NoopYield), 1);
+
     // 2. Lock-order graph (`docs/spec/locking.md`): 2 -> 5 -> list(7) valid; inversions refused.
     let mut cpu = CpuLockState::try_new(0, 16, 8).expect("cpu");
     let mut budget = AllocBudget::unlimited();
@@ -894,13 +956,22 @@ fn fos_pkf_deferred_cancel_is_observed_only_after_the_protected_region() {
     cpu.exit_irq().expect("irq exit");
     assert_eq!(cpu.poll_cancel_boundary(), cancelled);
 
-    // A caller entering masked is inside a protected region until it unmasks.
+    // A caller entering masked is inside a protected region until it unmasks:
+    // neither poll_cancel_boundary nor acquire may deliver cancellation while masked.
     let mut cpu = CpuLockState::try_new(0, 8, 8).expect("cpu");
     cpu.set_explicit_irq_mask(true);
     cpu.request_cancel();
     assert_eq!(cpu.poll_cancel_boundary(), inside);
+    cpu.acquire(IrqShared(1), &mut budget, &NoopYield)
+        .expect("acquire under explicit IRQ mask must defer cancel");
+    cpu.release(IrqShared(1), &NoopYield)
+        .expect("release under explicit IRQ mask");
     cpu.set_explicit_irq_mask(false);
     assert_eq!(cpu.poll_cancel_boundary(), cancelled);
+    assert_eq!(
+        cpu.acquire(PageTable(2), &mut budget, &NoopYield),
+        cancelled
+    );
 
     // Refused insertions inside the region publish no partial entry.
     let mut cpu = CpuLockState::try_new(0, 2, 8).expect("cpu");
