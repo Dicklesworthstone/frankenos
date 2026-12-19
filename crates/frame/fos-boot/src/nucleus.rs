@@ -6506,10 +6506,12 @@ fn consume_boot_csprng(
 ) -> Option<fos_kernel_crypto::csprng::BootCsprng> {
     let slot = boot_entropy?;
     let mut raw = fos_kernel_crypto::csprng::take_handoff_seed(slot).ok()?;
-    let derived =
+    let mut derived =
         fos_kernel_crypto::csprng::derive_boot_csprng_seed(&raw, b"nucleus.user-csprng.v1");
     fos_kernel_crypto::sha256::wipe_bytes(&mut raw);
-    fos_kernel_crypto::csprng::BootCsprng::from_boot_seed(Some(derived)).ok()
+    let rng = fos_kernel_crypto::csprng::BootCsprng::from_boot_seed(Some(derived)).ok();
+    fos_kernel_crypto::sha256::wipe_bytes(&mut derived);
+    rng
 }
 
 fn run_loaded<I: LoadedIo>(
