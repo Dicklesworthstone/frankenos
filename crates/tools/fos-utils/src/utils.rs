@@ -935,6 +935,7 @@ fn cmd_tail(args: &[String], stdin_override: Option<&str>, json: bool, limit: Op
                 return CmdOutput::err("tail", json, 2, "USAGE_ERROR", &format!("invalid -n `{v}`"));
             };
             count = n;
+            from_start = None;
         }
         i += 1;
     }

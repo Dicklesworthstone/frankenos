@@ -301,10 +301,17 @@ fn fos_rlps_extended_option_boundaries_and_sha256_vectors() {
     assert_eq!(h0.exit_code, 0);
     assert_eq!(h0.stdout, "");
 
-    // tail -n +2 boundary
+    // tail -n +2 boundary and later -n N override clearing from_start
     let t2 = run_utility("tail", &["-n".into(), "+2".into()], Some("a\nb\nc\n"));
     assert_eq!(t2.exit_code, 0);
     assert_eq!(t2.stdout, "b\nc\n");
+    let t_override = run_utility(
+        "tail",
+        &["-n".into(), "+1".into(), "-n".into(), "1".into()],
+        Some("a\nb\nc\n"),
+    );
+    assert_eq!(t_override.exit_code, 0);
+    assert_eq!(t_override.stdout, "c\n");
 
     // sort -n -r -u boundary
     let s = run_utility(

@@ -559,6 +559,70 @@ impl ShellState {
         Ok(cur)
     }
 
+    /// Resolve a link/directory entry inside `self.zone_host_root` without
+    /// following a final symlink component (for `rm`, `rmdir`, and `mv`). Every
+    /// parent component is still canonicalized and checked against `canon_root`,
+    /// and modifying `/` itself is refused when `allow_root` is false.
+    fn resolve_host_zone_entry_path(&self, raw: &str, allow_root: bool) -> Result<PathBuf, String> {
+        let root = self
+            .zone_host_root
+            .as_deref()
+            .ok_or_else(|| "no host zone root mounted".to_string())?;
+        let canon_root = fs::canonicalize(root)
+            .map_err(|e| format!("zone host root `{}` unavailable: {e}", root.display()))?;
+        let (logical, _) = self.resolve_logical_and_physical(raw)?;
+        let segs: Vec<&str> = logical
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some((leaf, parents)) = segs.split_last() else {
+            if allow_root {
+                return Ok(canon_root);
+            }
+            return Err("PERMISSION_DENIED: refusing to modify zone root `/`".to_string());
+        };
+        let mut cur = canon_root.clone();
+        let mut iter = parents.iter().copied();
+        while let Some(seg) = iter.next() {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    let is_symlink = meta.file_type().is_symlink();
+                    match fs::canonicalize(&cur) {
+                        Ok(canon) => {
+                            if !canon.starts_with(&canon_root) {
+                                return Err(format!(
+                                    "PERMISSION_DENIED: symlink escape outside zone `{}` refused",
+                                    root.display()
+                                ));
+                            }
+                            if is_symlink {
+                                cur = canon;
+                            }
+                        }
+                        Err(_) if is_symlink => {
+                            return Err(format!(
+                                "PERMISSION_DENIED: dangling symlink escape risk inside zone `{}` refused",
+                                root.display()
+                            ));
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    for rest in iter {
+                        cur.push(rest);
+                    }
+                    break;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        cur.push(leaf);
+        Ok(cur)
+    }
+
     fn open_ext4(&self) -> Result<Ext4Backend, String> {
         if let Some(client) = &self.ffsd_client {
             return Ok(Ext4Backend::FfsdSocket(client.clone()));
@@ -1152,9 +1216,9 @@ impl ShellState {
                     0
                 }
             }
-            "wc" => builtin_wc(args, stdin, stdout),
+            "wc" => self.builtin_wc(args, stdin, stdout, stderr),
             "tr" => builtin_tr(args, stdin, stdout),
-            "grep" => builtin_grep(args, stdin, stdout),
+            "grep" => self.builtin_grep(args, stdin, stdout, stderr),
             "sort" => self.builtin_sort(args, stdin, stdout, stderr),
             "uniq" => self.builtin_uniq(args, stdin, stdout, stderr),
             "cut" => self.builtin_cut(args, stdin, stdout, stderr),
@@ -1626,12 +1690,28 @@ impl ShellState {
     }
 
     fn builtin_rm(&self, args: &[String], stderr: &mut String) -> i32 {
-        let force = args.iter().any(|a| a == "-f");
-        let files: Vec<&str> = args
-            .iter()
-            .filter(|a| !a.starts_with('-'))
-            .map(String::as_str)
-            .collect();
+        let mut force = false;
+        let mut end_of_opts = false;
+        let mut files: Vec<&str> = Vec::new();
+        for a in args {
+            if !end_of_opts && a == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if !end_of_opts && a.starts_with('-') && a.len() > 1 {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'f' => force = true,
+                        other => {
+                            stderr.push_str(&format!("rm: unsupported option `-{other}`\n"));
+                            return 2;
+                        }
+                    }
+                }
+            } else {
+                files.push(a.as_str());
+            }
+        }
         if files.is_empty() {
             if force {
                 return 0;
@@ -1654,7 +1734,7 @@ impl ShellState {
                 };
                 self.open_ext4().and_then(|mut vol| vol.unlink(&resolved))
             } else if self.zone_host_root.is_some() {
-                let hp = match self.resolve_host_zone_path(f) {
+                let hp = match self.resolve_host_zone_entry_path(f, false) {
                     Ok(p) => p,
                     Err(e) => {
                         stderr.push_str(&format!("rm: {f}: {e}\n"));
@@ -1686,7 +1766,7 @@ impl ShellState {
                     let resolved = self.resolve_ext4_path_checked(d)?;
                     self.open_ext4().and_then(|mut vol| vol.rmdir(&resolved))
                 } else if self.zone_host_root.is_some() {
-                    let hp = self.resolve_host_zone_path(d)?;
+                    let hp = self.resolve_host_zone_entry_path(d, false)?;
                     fs::remove_dir(&hp).map_err(|e| e.to_string())
                 } else {
                     fs::remove_dir(d).map_err(|e| e.to_string())
@@ -1827,9 +1907,9 @@ impl ShellState {
             } else if self.zone_host_root.is_some() {
                 let (src_log, _) = self.resolve_logical_and_physical(&args[0])?;
                 let (dst_log, _) = self.resolve_logical_and_physical(&args[1])?;
-                let src = self.resolve_host_zone_path(&args[0])?;
-                let mut dst = self.resolve_host_zone_path(&args[1])?;
-                if dst.is_dir()
+                let src = self.resolve_host_zone_entry_path(&args[0], false)?;
+                let dst = if let Ok(existing_dir) = self.resolve_host_zone_path(&args[1])
+                    && existing_dir.is_dir()
                     && let Some(base) = src_log.rsplit('/').next().filter(|s| !s.is_empty())
                 {
                     let nested = if dst_log == "/" {
@@ -1837,11 +1917,20 @@ impl ShellState {
                     } else {
                         format!("{dst_log}/{base}")
                     };
-                    dst = self.resolve_host_zone_path(&nested)?;
-                }
+                    self.resolve_host_zone_entry_path(&nested, false)?
+                } else {
+                    self.resolve_host_zone_entry_path(&args[1], false)?
+                };
                 fs::rename(&src, &dst).map_err(|e| e.to_string())
             } else {
-                fs::rename(&args[0], &args[1]).map_err(|e| e.to_string())
+                let dst = if Path::new(&args[1]).is_dir()
+                    && let Some(base) = Path::new(&args[0]).file_name()
+                {
+                    Path::new(&args[1]).join(base)
+                } else {
+                    PathBuf::from(&args[1])
+                };
+                fs::rename(&args[0], &dst).map_err(|e| e.to_string())
             }
         });
         if let Err(e) = res {
@@ -1859,44 +1948,64 @@ impl ShellState {
         stderr: &mut String,
         is_head: bool,
     ) -> i32 {
+        let cmd = if is_head { "head" } else { "tail" };
         let mut count = 10usize;
-        let mut file: Option<&str> = None;
+        let mut from_start: Option<usize> = None;
+        let mut end_of_opts = false;
+        let mut files: Vec<&str> = Vec::new();
         let mut i = 0;
         while i < args.len() {
-            if args[i] == "-n" {
+            if !end_of_opts && args[i] == "--" {
+                end_of_opts = true;
                 i += 1;
-                let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) else {
+                continue;
+            }
+            let raw_opt = if !end_of_opts && args[i] == "-n" {
+                i += 1;
+                args.get(i).map(String::as_str)
+            } else if !end_of_opts
+                && let Some(rest) = args[i].strip_prefix("-n")
+            {
+                Some(rest)
+            } else if !end_of_opts && args[i].starts_with('-') && args[i] != "-" {
+                stderr.push_str(&format!("{cmd}: unsupported option `{}`\n", args[i]));
+                return 2;
+            } else {
+                files.push(args[i].as_str());
+                i += 1;
+                continue;
+            };
+            let Some(v) = raw_opt else {
+                stderr.push_str("head/tail: invalid -n count\n");
+                return 2;
+            };
+            if !is_head
+                && let Some(plus) = v.strip_prefix('+')
+            {
+                let Ok(k) = plus.parse::<usize>() else {
                     stderr.push_str("head/tail: invalid -n count\n");
-                    return 1;
+                    return 2;
+                };
+                from_start = Some(k.saturating_sub(1));
+            } else {
+                let Ok(n) = v.parse::<usize>() else {
+                    stderr.push_str("head/tail: invalid -n count\n");
+                    return 2;
                 };
                 count = n;
-            } else if let Some(rest) = args[i].strip_prefix("-n") {
-                let Ok(n) = rest.parse::<usize>() else {
-                    stderr.push_str("head/tail: invalid -n count\n");
-                    return 1;
-                };
-                count = n;
-            } else if file.is_none() {
-                file = Some(&args[i]);
+                from_start = None;
             }
             i += 1;
         }
-        let text = match file {
-            Some(p) => match self.fs_read_string(p) {
-                Ok(s) => s,
-                Err(e) => {
-                    stderr.push_str(&format!(
-                        "{}: {p}: {e}\n",
-                        if is_head { "head" } else { "tail" }
-                    ));
-                    return 1;
-                }
-            },
-            None => stdin.to_string(),
+        let text = match self.collect_text_inputs(&files, stdin, cmd, stderr) {
+            Ok(s) => s,
+            Err(c) => return c,
         };
         let lines: Vec<&str> = text.lines().collect();
         let selected: &[&str] = if is_head {
             &lines[..count.min(lines.len())]
+        } else if let Some(skip) = from_start {
+            &lines[skip.min(lines.len())..]
         } else {
             let start = lines.len().saturating_sub(count);
             &lines[start..]
@@ -7612,7 +7721,12 @@ impl ShellState {
                         }
                         "--ro" => rights = String::from("ro"),
                         "--overwrite" => overwrite = true,
-                        _ => {}
+                        other => {
+                            stderr.push_str(&format!(
+                                "fos zone create: unknown option `{other}`\n"
+                            ));
+                            return 2;
+                        }
                     }
                     i += 1;
                 }
@@ -7877,6 +7991,11 @@ impl ShellState {
                         ));
                         return 1;
                     }
+                } else {
+                    stderr.push_str(
+                        "fos zone install-elf: zone has no mounted ext4 or host root\n",
+                    );
+                    return 1;
                 }
                 stdout.push_str(&format!(
                     "installed_elf={name} path={zone_dst} bytes={}\n",
@@ -8502,22 +8621,6 @@ fn builtin_printf(args: &[String], stdout: &mut String, stderr: &mut String) -> 
     0
 }
 
-fn builtin_wc(args: &[String], stdin: &str, stdout: &mut String) -> i32 {
-    let lines = stdin.bytes().filter(|&b| b == b'\n').count();
-    let words = stdin.split_whitespace().count();
-    let bytes = stdin.len();
-    if args.iter().any(|a| a == "-l") {
-        stdout.push_str(&format!("{lines}\n"));
-    } else if args.iter().any(|a| a == "-w") {
-        stdout.push_str(&format!("{words}\n"));
-    } else if args.iter().any(|a| a == "-c") {
-        stdout.push_str(&format!("{bytes}\n"));
-    } else {
-        stdout.push_str(&format!("{lines} {words} {bytes}\n"));
-    }
-    0
-}
-
 fn builtin_tr(args: &[String], stdin: &str, stdout: &mut String) -> i32 {
     if args.len() >= 2 && args[0] == "a-z" && args[1] == "A-Z" {
         stdout.push_str(&stdin.to_ascii_uppercase());
@@ -8544,21 +8647,82 @@ fn builtin_tr(args: &[String], stdin: &str, stdout: &mut String) -> i32 {
     0
 }
 
-fn builtin_grep(args: &[String], stdin: &str, stdout: &mut String) -> i32 {
-    let invert = args.iter().any(|a| a == "-v");
-    let Some(pat) = args.iter().find(|a| !a.starts_with('-')) else {
-        return 2;
-    };
-    let mut matched = false;
-    for line in stdin.lines() {
-        let hit = line.contains(pat.as_str());
-        if hit != invert {
-            stdout.push_str(line);
-            stdout.push('\n');
-            matched = true;
+fn parse_leading_i64(s: &str) -> i64 {
+    let trimmed = s.trim_start();
+    let end = trimmed
+        .char_indices()
+        .take_while(|&(idx, c)| c.is_ascii_digit() || (idx == 0 && (c == '-' || c == '+')))
+        .map(|(idx, c)| idx + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    trimmed[..end].parse::<i64>().unwrap_or(0)
+}
+
+fn parse_cut_field_ranges(spec: &str) -> Result<Vec<(usize, Option<usize>)>, String> {
+    let mut out = Vec::new();
+    for raw_piece in spec.split(',') {
+        let piece = raw_piece.trim();
+        if piece.is_empty() {
+            return Err(format!("invalid field `{raw_piece}`"));
+        }
+        if let Some((a, b)) = piece.split_once('-') {
+            let start = if a.is_empty() {
+                1
+            } else {
+                a.parse::<usize>()
+                    .map_err(|_| format!("invalid field `{piece}`"))?
+            };
+            let end = if b.is_empty() {
+                None
+            } else {
+                Some(
+                    b.parse::<usize>()
+                        .map_err(|_| format!("invalid field `{piece}`"))?,
+                )
+            };
+            if start == 0 || end.is_some_and(|e| e < start) || (a.is_empty() && b.is_empty()) {
+                return Err(format!("invalid field range `{piece}`"));
+            }
+            out.push((start, end));
+        } else {
+            let idx = piece
+                .parse::<usize>()
+                .map_err(|_| format!("invalid field `{piece}`"))?;
+            if idx == 0 {
+                return Err("fields are 1-based".to_string());
+            }
+            out.push((idx, Some(idx)));
         }
     }
-    if matched { 0 } else { 1 }
+    Ok(out)
+}
+
+fn match_name_glob(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 impl ShellState {
@@ -8573,7 +8737,15 @@ impl ShellState {
             return Ok(stdin.to_string());
         }
         let mut combined = String::new();
+        let mut stdin_used = false;
         for f in files {
+            if *f == "-" {
+                if !stdin_used {
+                    combined.push_str(stdin);
+                    stdin_used = true;
+                }
+                continue;
+            }
             match self.fs_read_string(f) {
                 Ok(s) => combined.push_str(&s),
                 Err(e) => {
@@ -8583,6 +8755,204 @@ impl ShellState {
             }
         }
         Ok(combined)
+    }
+
+    fn builtin_wc(
+        &self,
+        args: &[String],
+        stdin: &str,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
+        let mut fl = false;
+        let mut fw = false;
+        let mut fc = false;
+        let mut end_of_opts = false;
+        let mut files: Vec<&str> = Vec::new();
+        for a in args {
+            if !end_of_opts && a == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if !end_of_opts && a.starts_with('-') && a.len() > 1 {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'l' => fl = true,
+                        'w' => fw = true,
+                        'c' => fc = true,
+                        other => {
+                            stderr.push_str(&format!("wc: unsupported flag `-{other}`\n"));
+                            return 2;
+                        }
+                    }
+                }
+            } else {
+                files.push(a.as_str());
+            }
+        }
+        let format_row = |l: usize, w: usize, b: usize, label: Option<&str>| -> String {
+            let all = !fl && !fw && !fc;
+            let mut cols = Vec::new();
+            if fl || all {
+                cols.push(l.to_string());
+            }
+            if fw || all {
+                cols.push(w.to_string());
+            }
+            if fc || all {
+                cols.push(b.to_string());
+            }
+            let mut row = cols.join(" ");
+            if let Some(name) = label {
+                row.push(' ');
+                row.push_str(name);
+            }
+            row.push('\n');
+            row
+        };
+        if files.len() <= 1 {
+            let text = match self.collect_text_inputs(&files, stdin, "wc", stderr) {
+                Ok(t) => t,
+                Err(c) => return c,
+            };
+            let lines = text.bytes().filter(|&b| b == b'\n').count();
+            let words = text.split_whitespace().count();
+            let bytes = text.len();
+            let label = files.first().copied();
+            stdout.push_str(&format_row(lines, words, bytes, label));
+            return 0;
+        }
+        let (mut total_l, mut total_w, mut total_b) = (0usize, 0usize, 0usize);
+        let mut stdin_used = false;
+        for f in &files {
+            let text = if *f == "-" {
+                if stdin_used {
+                    String::new()
+                } else {
+                    stdin_used = true;
+                    stdin.to_string()
+                }
+            } else {
+                match self.fs_read_string(f) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        stderr.push_str(&format!("wc: {f}: {e}\n"));
+                        return 1;
+                    }
+                }
+            };
+            let lines = text.bytes().filter(|&b| b == b'\n').count();
+            let words = text.split_whitespace().count();
+            let bytes = text.len();
+            total_l = total_l.saturating_add(lines);
+            total_w = total_w.saturating_add(words);
+            total_b = total_b.saturating_add(bytes);
+            stdout.push_str(&format_row(lines, words, bytes, Some(f)));
+        }
+        stdout.push_str(&format_row(total_l, total_w, total_b, Some("total")));
+        0
+    }
+
+    fn builtin_grep(
+        &self,
+        args: &[String],
+        stdin: &str,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
+        let mut invert = false;
+        let mut line_no = false;
+        let mut count_only = false;
+        let mut end_of_opts = false;
+        let mut pos: Vec<&str> = Vec::new();
+        for a in args {
+            if !end_of_opts && a == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if !end_of_opts && a.starts_with('-') && a.len() > 1 {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'v' => invert = true,
+                        'n' => line_no = true,
+                        'c' => count_only = true,
+                        other => {
+                            stderr.push_str(&format!("grep: unsupported flag `-{other}`\n"));
+                            return 2;
+                        }
+                    }
+                }
+            } else {
+                pos.push(a.as_str());
+            }
+        }
+        let Some((&pat, files)) = pos.split_first() else {
+            stderr.push_str("grep: missing pattern\n");
+            return 2;
+        };
+        let mut any_matched = false;
+        if files.len() <= 1 {
+            let text = match self.collect_text_inputs(files, stdin, "grep", stderr) {
+                Ok(t) => t,
+                Err(_) => return 2,
+            };
+            let mut matches = 0usize;
+            for (idx, line) in text.lines().enumerate() {
+                if line.contains(pat) != invert {
+                    matches += 1;
+                    any_matched = true;
+                    if !count_only {
+                        if line_no {
+                            stdout.push_str(&format!("{}:{line}\n", idx + 1));
+                        } else {
+                            stdout.push_str(line);
+                            stdout.push('\n');
+                        }
+                    }
+                }
+            }
+            if count_only {
+                stdout.push_str(&format!("{matches}\n"));
+            }
+        } else {
+            let mut stdin_used = false;
+            for f in files {
+                let text = if *f == "-" {
+                    if stdin_used {
+                        String::new()
+                    } else {
+                        stdin_used = true;
+                        stdin.to_string()
+                    }
+                } else {
+                    match self.fs_read_string(f) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            stderr.push_str(&format!("grep: {f}: {e}\n"));
+                            return 2;
+                        }
+                    }
+                };
+                let mut matches = 0usize;
+                for (idx, line) in text.lines().enumerate() {
+                    if line.contains(pat) != invert {
+                        matches += 1;
+                        any_matched = true;
+                        if !count_only {
+                            if line_no {
+                                stdout.push_str(&format!("{f}:{}:{line}\n", idx + 1));
+                            } else {
+                                stdout.push_str(&format!("{f}:{line}\n"));
+                            }
+                        }
+                    }
+                }
+                if count_only {
+                    stdout.push_str(&format!("{f}:{matches}\n"));
+                }
+            }
+        }
+        if any_matched { 0 } else { 1 }
     }
 
     fn builtin_sort(
@@ -8595,21 +8965,27 @@ impl ShellState {
         let mut reverse = false;
         let mut unique = false;
         let mut numeric = false;
+        let mut end_of_opts = false;
         let mut files: Vec<&str> = Vec::new();
         for a in args {
-            match a.as_str() {
-                "-r" => reverse = true,
-                "-u" => unique = true,
-                "-n" => numeric = true,
-                "-ru" | "-ur" => {
-                    reverse = true;
-                    unique = true;
+            if !end_of_opts && a == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if !end_of_opts && a.starts_with('-') && a.len() > 1 {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'r' => reverse = true,
+                        'u' => unique = true,
+                        'n' => numeric = true,
+                        other => {
+                            stderr.push_str(&format!("sort: unsupported flag `-{other}`\n"));
+                            return 2;
+                        }
+                    }
                 }
-                _ if a.starts_with('-') => {
-                    stderr.push_str(&format!("sort: unsupported flag `{a}`\n"));
-                    return 2;
-                }
-                p => files.push(p),
+            } else {
+                files.push(a.as_str());
             }
         }
         let text = match self.collect_text_inputs(&files, stdin, "sort", stderr) {
@@ -8619,8 +8995,8 @@ impl ShellState {
         let mut lines: Vec<&str> = text.lines().collect();
         if numeric {
             lines.sort_by(|a, b| {
-                let na = a.trim().parse::<i64>().unwrap_or(0);
-                let nb = b.trim().parse::<i64>().unwrap_or(0);
+                let na = parse_leading_i64(a);
+                let nb = parse_leading_i64(b);
                 na.cmp(&nb).then_with(|| a.cmp(b))
             });
         } else {
@@ -8648,16 +9024,26 @@ impl ShellState {
     ) -> i32 {
         let mut count = false;
         let mut dup_only = false;
+        let mut end_of_opts = false;
         let mut files: Vec<&str> = Vec::new();
         for a in args {
-            match a.as_str() {
-                "-c" => count = true,
-                "-d" => dup_only = true,
-                _ if a.starts_with('-') => {
-                    stderr.push_str(&format!("uniq: unsupported flag `{a}`\n"));
-                    return 2;
+            if !end_of_opts && a == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if !end_of_opts && a.starts_with('-') && a.len() > 1 {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'c' => count = true,
+                        'd' => dup_only = true,
+                        other => {
+                            stderr.push_str(&format!("uniq: unsupported flag `-{other}`\n"));
+                            return 2;
+                        }
+                    }
                 }
-                p => files.push(p),
+            } else {
+                files.push(a.as_str());
             }
         }
         let text = match self.collect_text_inputs(&files, stdin, "uniq", stderr) {
@@ -8695,39 +9081,54 @@ impl ShellState {
         stdout: &mut String,
         stderr: &mut String,
     ) -> i32 {
-        let mut delim = String::from("\t");
+        let mut delim = '\t';
         let mut fields_spec: Option<String> = None;
+        let mut end_of_opts = false;
         let mut files: Vec<&str> = Vec::new();
         let mut i = 0;
         while i < args.len() {
-            match args[i].as_str() {
-                "-d" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        stderr.push_str("cut: -d requires a delimiter\n");
-                        return 2;
-                    };
-                    delim = v.clone();
-                }
-                "-f" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        stderr.push_str("cut: -f requires a field list\n");
-                        return 2;
-                    };
-                    fields_spec = Some(v.clone());
-                }
-                s if s.starts_with("-d") && s.len() > 2 => {
-                    delim = s[2..].to_string();
-                }
-                s if s.starts_with("-f") && s.len() > 2 => {
-                    fields_spec = Some(s[2..].to_string());
-                }
-                s if s.starts_with('-') => {
-                    stderr.push_str(&format!("cut: unsupported flag `{s}`\n"));
+            if !end_of_opts && args[i] == "--" {
+                end_of_opts = true;
+                i += 1;
+                continue;
+            }
+            if !end_of_opts && args[i] == "-d" {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    stderr.push_str("cut: -d requires a delimiter\n");
                     return 2;
-                }
-                p => files.push(p),
+                };
+                let mut chars = v.chars();
+                let (Some(d), None) = (chars.next(), chars.next()) else {
+                    stderr.push_str("cut: -d delimiter must be a single character\n");
+                    return 2;
+                };
+                delim = d;
+            } else if !end_of_opts && args[i] == "-f" {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    stderr.push_str("cut: -f requires a field list\n");
+                    return 2;
+                };
+                fields_spec = Some(v.clone());
+            } else if !end_of_opts
+                && let Some(rest) = args[i].strip_prefix("-d")
+            {
+                let mut chars = rest.chars();
+                let (Some(d), None) = (chars.next(), chars.next()) else {
+                    stderr.push_str("cut: -d delimiter must be a single character\n");
+                    return 2;
+                };
+                delim = d;
+            } else if !end_of_opts
+                && let Some(rest) = args[i].strip_prefix("-f")
+            {
+                fields_spec = Some(rest.to_string());
+            } else if !end_of_opts && args[i].starts_with('-') && args[i] != "-" {
+                stderr.push_str(&format!("cut: unsupported flag `{}`\n", args[i]));
+                return 2;
+            } else {
+                files.push(args[i].as_str());
             }
             i += 1;
         }
@@ -8735,29 +9136,36 @@ impl ShellState {
             stderr.push_str("cut: -f is required\n");
             return 2;
         };
-        let mut indices: Vec<usize> = Vec::new();
-        for tok in spec.split(',') {
-            let Ok(idx) = tok.trim().parse::<usize>() else {
-                stderr.push_str(&format!("cut: invalid field `{tok}`\n"));
-                return 2;
-            };
-            if idx == 0 {
-                stderr.push_str("cut: fields are 1-based\n");
+        let ranges = match parse_cut_field_ranges(&spec) {
+            Ok(r) => r,
+            Err(e) => {
+                stderr.push_str(&format!("cut: {e}\n"));
                 return 2;
             }
-            indices.push(idx - 1);
-        }
+        };
         let text = match self.collect_text_inputs(&files, stdin, "cut", stderr) {
             Ok(t) => t,
             Err(c) => return c,
         };
+        let delim_str = delim.to_string();
         for line in text.lines() {
-            let cols: Vec<&str> = line.split(delim.as_str()).collect();
-            let picked: Vec<&str> = indices
-                .iter()
-                .filter_map(|&idx| cols.get(idx).copied())
+            if !line.contains(delim) {
+                stdout.push_str(line);
+                stdout.push('\n');
+                continue;
+            }
+            let picked: Vec<&str> = line
+                .split(delim)
+                .enumerate()
+                .filter_map(|(zero_idx, part)| {
+                    let field_no = zero_idx + 1;
+                    let included = ranges
+                        .iter()
+                        .any(|&(lo, hi)| field_no >= lo && hi.is_none_or(|h| field_no <= h));
+                    included.then_some(part)
+                })
                 .collect();
-            stdout.push_str(&picked.join(&delim));
+            stdout.push_str(&picked.join(&delim_str));
             stdout.push('\n');
         }
         0
@@ -8813,11 +9221,21 @@ impl ShellState {
                 }
                 "-type" => {
                     i += 1;
-                    let Some(v) = args.get(i).and_then(|s| s.chars().next()) else {
-                        stderr.push_str("find: -type requires f or d\n");
+                    let Some(v) = args.get(i).map(String::as_str) else {
+                        stderr.push_str("find: -type requires f, d, or l\n");
                         return 2;
                     };
-                    type_filter = Some(v);
+                    match v {
+                        "f" => type_filter = Some('f'),
+                        "d" => type_filter = Some('d'),
+                        "l" => type_filter = Some('l'),
+                        other => {
+                            stderr.push_str(&format!(
+                                "find: invalid -type `{other}` (expected f, d, or l)\n"
+                            ));
+                            return 2;
+                        }
+                    }
                 }
                 other => {
                     stderr.push_str(&format!("find: unsupported option `{other}`\n"));
@@ -8827,26 +9245,15 @@ impl ShellState {
             i += 1;
         }
 
-        let matches_filters = |display_path: &str, is_dir: bool| -> bool {
-            if let Some(tf) = type_filter {
-                if tf == 'f' && is_dir {
-                    return false;
-                }
-                if tf == 'd' && !is_dir {
-                    return false;
-                }
+        let matches_filters = |display_path: &str, kind_ch: char| -> bool {
+            if let Some(tf) = type_filter
+                && tf != kind_ch
+            {
+                return false;
             }
             if let Some(ref pat) = name_filter {
                 let base = display_path.rsplit('/').next().unwrap_or(display_path);
-                if let Some(suffix) = pat.strip_prefix('*') {
-                    if !base.ends_with(suffix) {
-                        return false;
-                    }
-                } else if let Some(prefix) = pat.strip_suffix('*') {
-                    if !base.starts_with(prefix) {
-                        return false;
-                    }
-                } else if base != pat {
+                if !match_name_glob(pat, base) {
                     return false;
                 }
             }
@@ -8869,14 +9276,14 @@ impl ShellState {
                 }
             };
             let mut stack = vec![(resolved, root_arg.clone())];
-            let mut results: Vec<(String, bool)> = Vec::new();
+            let mut results: Vec<(String, char)> = Vec::new();
             while let Some((phys, disp)) = stack.pop() {
                 let Ok(st) = vol.stat(&phys) else {
                     stderr.push_str(&format!("find: {disp}: not found\n"));
                     return 1;
                 };
                 let is_dir = st.kind == EntryKind::Directory;
-                results.push((disp.clone(), is_dir));
+                results.push((disp.clone(), if is_dir { 'd' } else { 'f' }));
                 if is_dir && let Ok(mut ents) = vol.list_dir(&phys) {
                     ents.sort_by(|a, b| b.name.cmp(&a.name));
                     for ent in ents {
@@ -8897,8 +9304,8 @@ impl ShellState {
                     }
                 }
             }
-            for (disp, is_dir) in results {
-                if matches_filters(&disp, is_dir) {
+            for (disp, kind_ch) in results {
+                if matches_filters(&disp, kind_ch) {
                     stdout.push_str(&disp);
                     stdout.push('\n');
                 }
@@ -8917,7 +9324,7 @@ impl ShellState {
         } else {
             PathBuf::from(&root_arg)
         };
-        if !start_host.exists() {
+        if fs::symlink_metadata(&start_host).is_err() {
             stderr.push_str(&format!("find: {root_arg}: No such file or directory\n"));
             return 1;
         }
@@ -8926,12 +9333,19 @@ impl ShellState {
             let Ok(meta) = fs::symlink_metadata(&hp) else {
                 continue;
             };
-            let is_dir = meta.is_dir();
-            if matches_filters(&disp, is_dir) {
+            let ft = meta.file_type();
+            let kind_ch = if ft.is_symlink() {
+                'l'
+            } else if ft.is_dir() {
+                'd'
+            } else {
+                'f'
+            };
+            if matches_filters(&disp, kind_ch) {
                 stdout.push_str(&disp);
                 stdout.push('\n');
             }
-            if is_dir && let Ok(rd) = fs::read_dir(&hp) {
+            if ft.is_dir() && let Ok(rd) = fs::read_dir(&hp) {
                 let mut children: Vec<(String, PathBuf)> = rd
                     .filter_map(Result::ok)
                     .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
@@ -9225,6 +9639,96 @@ mod zone_confinement_tests {
             .eval_script("fos zone create bad2 --image")
             .expect("eval missing --image arg");
         assert_eq!(missing_img.exit_code, 2);
+        let unknown_flag = host_sh
+            .eval_script("fos zone create bad3 --bogus-flag")
+            .expect("eval unknown zone create flag");
+        assert_eq!(unknown_flag.exit_code, 2);
+
+        // 8. Host-zone `rm`/`rmdir`/`mv` refuse modifying zone root `/`, operate on
+        //    symlinks themselves (without deleting or moving the symlink target), and
+        //    built-ins `grep`/`wc`/`find`/`sort`/`cut`/`tail` handle file args, globs,
+        //    ranges, and strict option validation.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let keep_target = sub_dir.join("keep_me.txt");
+            fs::write(&keep_target, b"10 alpha\n2 beta\n100 gamma\n").expect("write keep_me");
+            symlink(&keep_target, zone_dir.join("link_to_keep")).expect("symlink keep_me");
+
+            let mv_link = sh
+                .eval_script("mv /link_to_keep /renamed_link")
+                .expect("mv symlink");
+            assert_eq!(mv_link.exit_code, 0, "stderr={}", mv_link.stderr);
+            assert!(
+                keep_target.exists(),
+                "mv on symlink must move the link itself, not its target"
+            );
+            assert!(
+                fs::symlink_metadata(zone_dir.join("renamed_link"))
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            );
+
+            let rm_link = sh.eval_script("rm /renamed_link").expect("rm symlink");
+            assert_eq!(rm_link.exit_code, 0, "stderr={}", rm_link.stderr);
+            assert!(
+                keep_target.exists(),
+                "rm on symlink must unlink the link itself, never its target"
+            );
+
+            let rm_root = sh.eval_script("rm /").expect("rm zone root");
+            assert_ne!(rm_root.exit_code, 0);
+            assert!(rm_root.stderr.contains("PERMISSION_DENIED"));
+            let rmdir_root = sh.eval_script("rmdir /").expect("rmdir zone root");
+            assert_ne!(rmdir_root.exit_code, 0);
+            assert!(rmdir_root.stderr.contains("PERMISSION_DENIED"));
+            assert!(zone_dir.exists());
+
+            let grep_file = sh
+                .eval_script("grep -n beta /sub/keep_me.txt")
+                .expect("grep file in zone");
+            assert_eq!(grep_file.exit_code, 0, "stderr={}", grep_file.stderr);
+            assert_eq!(grep_file.stdout, "2:2 beta\n");
+
+            let wc_file = sh
+                .eval_script("wc -l /sub/keep_me.txt")
+                .expect("wc file in zone");
+            assert_eq!(wc_file.exit_code, 0, "stderr={}", wc_file.stderr);
+            assert_eq!(wc_file.stdout, "3 /sub/keep_me.txt\n");
+
+            let sort_num = sh
+                .eval_script("sort -nr /sub/keep_me.txt")
+                .expect("sort -nr");
+            assert_eq!(sort_num.exit_code, 0, "stderr={}", sort_num.stderr);
+            assert_eq!(sort_num.stdout, "100 gamma\n10 alpha\n2 beta\n");
+
+            let find_glob = sh
+                .eval_script("find /sub -type f -name '*keep*'")
+                .expect("find *keep*");
+            assert_eq!(find_glob.exit_code, 0, "stderr={}", find_glob.stderr);
+            assert_eq!(find_glob.stdout, "/sub/keep_me.txt\n");
+
+            let find_bad_type = sh
+                .eval_script("find /sub -type z")
+                .expect("find bad -type");
+            assert_eq!(find_bad_type.exit_code, 2);
+
+            let cut_range = sh
+                .eval_script("printf 'a:b:c:d\\nno-delim\\n' | cut -d : -f 2-3")
+                .expect("cut range");
+            assert_eq!(cut_range.exit_code, 0, "stderr={}", cut_range.stderr);
+            assert_eq!(cut_range.stdout, "b:c\nno-delim\n");
+
+            let cut_empty_d = sh
+                .eval_script("printf 'abc\\n' | cut -d '' -f 1")
+                .expect("cut empty delim");
+            assert_eq!(cut_empty_d.exit_code, 2);
+
+            let tail_override = sh
+                .eval_script("tail -n +1 -n 1 /sub/keep_me.txt")
+                .expect("tail -n +1 -n 1");
+            assert_eq!(tail_override.exit_code, 0, "stderr={}", tail_override.stderr);
+            assert_eq!(tail_override.stdout, "100 gamma\n");
+        }
 
         let mut bad_state = ZoneRegistryState::empty();
         bad_state.zones.insert(
