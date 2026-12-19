@@ -17441,7 +17441,7 @@ mod tests {
             assert_eq!(entry[24..32], [0; 8]);
             for bad in [&wx, &entry] {
                 assert_eq!(
-                    compose_loaded(bad, isa, WINDOW, false, budget).map(|_| ()),
+                    compose_loaded(bad, isa, WINDOW, false, budget, [0x5A; 16]).map(|_| ()),
                     Err("reason=loaded_elf")
                 );
             }
@@ -17452,12 +17452,12 @@ mod tests {
                 changed(&elf, &trap),
                 (0x1010..0x1010 + undefined.len()).collect::<std::vec::Vec<_>>()
             );
-            let (image, bytes) = composed_window(&trap, isa, false);
+            let (image, bytes) = composed_window(&trap, isa, false, [0x5A; 16]);
             let at = (image.entry - WINDOW.base) as usize;
             assert_eq!(&bytes[at..at + undefined.len()], undefined);
             let status = LoadedDefect::Status.apply(&elf).unwrap();
             assert_eq!(changed(&elf, &status), [0x2000]);
-            let (_, bytes) = composed_window(&status, isa, false);
+            let (_, bytes) = composed_window(&status, isa, false, [0x5A; 16]);
             assert_eq!(bytes[0x2000], !b'd');
             assert_eq!(bytes[0x2001..0x2018], b"data-initial-0123456789!"[1..]);
         }
