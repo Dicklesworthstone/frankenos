@@ -269,7 +269,7 @@ impl ObservingPeer {
                 else {
                     continue;
                 };
-                if n == 0 || n > MAX_FRAME_BYTES {
+                if n == 0 || n > MAX_FRAME_BYTES || !line.ends_with('\n') {
                     continue;
                 }
                 let Ok(val) = parse_json(line.trim()) else {
@@ -431,14 +431,14 @@ fn send_tcp_frame(addr: SocketAddr, payload: &JsonValue) -> Result<JsonValue, Pl
         .take((MAX_FRAME_BYTES + 1) as u64)
         .read_line(&mut line)
         .map_err(|e| PlaneError::TransportInterrupted(format!("peer read failed: {e}")))?;
-    if n == 0 {
-        return Err(PlaneError::TransportInterrupted(
-            "peer closed stream".into(),
-        ));
-    }
     if n > MAX_FRAME_BYTES {
         return Err(PlaneError::TransportInterrupted(
             "peer frame exceeded MAX_FRAME_BYTES".into(),
+        ));
+    }
+    if n == 0 || !line.ends_with('\n') {
+        return Err(PlaneError::TransportInterrupted(
+            "peer closed stream without complete frame".into(),
         ));
     }
     parse_json(line.trim()).map_err(PlaneError::TransportInterrupted)
@@ -705,7 +705,7 @@ impl EgressBroker {
                 else {
                     continue;
                 };
-                if n == 0 || n > MAX_FRAME_BYTES {
+                if n == 0 || n > MAX_FRAME_BYTES || !line.ends_with('\n') {
                     continue;
                 }
                 let reply = {
@@ -841,14 +841,14 @@ impl EgressBroker {
             .take((MAX_FRAME_BYTES + 1) as u64)
             .read_line(&mut line)
             .map_err(|e| PlaneError::TransportInterrupted(e.to_string()))?;
-        if n == 0 {
-            return Err(PlaneError::TransportInterrupted(
-                "broker closed stream".into(),
-            ));
-        }
         if n > MAX_FRAME_BYTES {
             return Err(PlaneError::TransportInterrupted(
                 "broker frame exceeded MAX_FRAME_BYTES".into(),
+            ));
+        }
+        if n == 0 || !line.ends_with('\n') {
+            return Err(PlaneError::TransportInterrupted(
+                "broker closed stream without complete frame".into(),
             ));
         }
         parse_json(line.trim()).map_err(PlaneError::TransportInterrupted)

@@ -226,6 +226,52 @@ fn fos_m58s_mismatched_request_id_rejected_on_both_unix_clients() {
     assert!(mcp.pending().is_pending("mcp-pending-B"));
     assert!(!mcp.pending().is_pending("mcp-pending-A"));
 
+    // Regression: truncated non-newline Nerve frame on `nerve.sock` MUST fail closed without
+    // executing or advancing `handled_requests`.
+    {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        let handled_before = server.handled_requests();
+        let mut raw = UnixStream::connect(server.nerve_socket()).expect("raw nerve connect");
+        raw.write_all(
+            br#"{"request_id":"trunc-1","principal":"alpha","tool_participating":true,"op_id":"op-trunc","method":"session.register","args":{"session_id":"s-trunc","alias":"a","zone_id":"z"}}"#,
+        )
+        .expect("write truncated frame");
+        let _ = raw.shutdown(Shutdown::Write);
+        let mut buf = Vec::new();
+        let _ = raw.read_to_end(&mut buf);
+        assert!(
+            buf.is_empty(),
+            "truncated frame should be closed without reply, got: {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        // Follow up with a complete valid call so the server thread has definitely finished
+        // processing the prior connection before we inspect state.
+        let ok = fos
+            .call(
+                "alpha",
+                true,
+                "op-after-trunc",
+                "atlas.query",
+                JsonValue::obj(vec![]),
+            )
+            .expect("valid follow-up call");
+        assert_eq!(ok.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(server.handled_requests(), handled_before + 1);
+        let sessions = ok
+            .get("data")
+            .and_then(|d| d.get("sessions"))
+            .and_then(JsonValue::as_array)
+            .expect("sessions array");
+        assert!(
+            !sessions
+                .iter()
+                .any(|s| s.get("session_id").and_then(JsonValue::as_str) == Some("s-trunc")),
+            "truncated session.register frame must not execute"
+        );
+    }
+
     assert!(server.shutdown().expect("shutdown"));
 }
 
@@ -1973,14 +2019,17 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
     assert_eq!(unit_doc.get("passed").and_then(JsonValue::as_i64), Some(7));
     assert_eq!(unit_doc.get("failed").and_then(JsonValue::as_i64), Some(0));
 
-    // Build sibling std-only tools (`fos-sh` and `nervec`) into a temp target dir so
-    // the full cross-surface and missing-shell runs exercise real external OS binaries.
+    // Build sibling std-only tools (`fos-sh` and `nervec`) into a temp target dir unless
+    // prebuilt host binaries are supplied via `FOS_SH_BIN` / `FOS_NERVEC_BIN`, so the full
+    // cross-surface and missing-shell runs exercise real external OS binaries.
     let build_root = CleanupDir(temp_profile_dir("zckc72-bins"));
     let target_dir = build_root.0.join("target");
-    for (manifest_rel, bin_name) in [
-        ("crates/tools/fos-sh/Cargo.toml", "fos-sh"),
-        ("crates/tools/nervec/Cargo.toml", "nervec"),
-    ] {
+    let resolve_sibling = |env_key: &str, manifest_rel: &str, bin_name: &str| -> PathBuf {
+        if let Ok(path) = std::env::var(env_key)
+            && !path.is_empty()
+        {
+            return PathBuf::from(path);
+        }
         let status = Command::new("cargo")
             .args([
                 "build",
@@ -2001,9 +2050,10 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
             .status()
             .unwrap_or_else(|e| panic!("build {bin_name}: {e}"));
         assert!(status.success(), "cargo build {bin_name} failed: {status}");
-    }
-    let fos_sh_bin = target_dir.join("debug/fos-sh");
-    let nervec_bin = target_dir.join("debug/nervec");
+        target_dir.join("debug").join(bin_name)
+    };
+    let fos_sh_bin = resolve_sibling("FOS_SH_BIN", "crates/tools/fos-sh/Cargo.toml", "fos-sh");
+    let nervec_bin = resolve_sibling("FOS_NERVEC_BIN", "crates/tools/nervec/Cargo.toml", "nervec");
 
     // 2. Direct-only mode (no shell required): direct + live_socket + nervec_fos + mcp pass, cli did-not-run.
     let direct_out = Command::new("python3")

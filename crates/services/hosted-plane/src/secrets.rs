@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// The sealed credential state, beside the vault's Witness log (`fos-k378y`).
@@ -245,6 +246,7 @@ impl SecretsVault {
         seal_policy: SimulatedSealPolicy,
         initial_boot: ObservedBootProfile,
     ) -> Self {
+        let next_audit_seq = witness.head_seq().saturating_add(1);
         Self {
             operator_passphrase_digest: blake3_hex(operator_passphrase.as_bytes()),
             seal_policy,
@@ -256,7 +258,7 @@ impl SecretsVault {
             refs: BTreeMap::new(),
             tightened_egress_zones: BTreeSet::new(),
             witness,
-            next_audit_seq: 1,
+            next_audit_seq,
             custody: None,
         }
     }
@@ -601,6 +603,7 @@ impl SecretsVault {
         mac_input.extend_from_slice(b"|");
         mac_input.extend_from_slice(req.payload_digest.as_bytes());
         let sig_hex = blake3_hex(&mac_input);
+        scrub_bytes(&mut mac_input);
         let dst = req.destination.clone();
         self.record_audit(
             client_id,
@@ -1125,6 +1128,7 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
         .create(true)
         .write(true)
         .truncate(true)
+        .mode(0o600)
         .open(&tmp)
         .map_err(|_| "write")?;
     file.write_all(bytes)

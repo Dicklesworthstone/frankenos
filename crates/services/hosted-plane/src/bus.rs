@@ -2454,9 +2454,16 @@ impl HostedState {
             .map_err(|e| format!("write ping: {e}"))?;
         stream.flush().map_err(|e| format!("flush ping: {e}"))?;
         let mut line = String::new();
-        BufReader::new(stream)
+        let n = BufReader::new(stream)
+            .take((MAX_FRAME_BYTES + 1) as u64)
             .read_line(&mut line)
             .map_err(|e| format!("read pong: {e}"))?;
+        if n > MAX_FRAME_BYTES {
+            return Err("pong exceeded MAX_FRAME_BYTES".into());
+        }
+        if n == 0 || !line.ends_with('\n') {
+            return Err("service worker closed socket without complete pong".into());
+        }
         let reply = parse_json(line.trim()).map_err(|e| format!("parse pong: {e}"))?;
         if reply.get("ok").and_then(JsonValue::as_bool) != Some(true) {
             return Err(format!("unhealthy pong: {line}"));
@@ -2521,11 +2528,29 @@ impl HostedState {
         };
         let mut child_stderr = child.stderr.take();
         let mut ready_line = String::new();
-        if let Err(e) = BufReader::new(stdout).read_line(&mut ready_line) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&svc_sock);
-            return Err(format!("read service-worker ready line: {e}"));
+        match BufReader::new(stdout)
+            .take((MAX_FRAME_BYTES + 1) as u64)
+            .read_line(&mut ready_line)
+        {
+            Ok(n) if n > 0 && n <= MAX_FRAME_BYTES && ready_line.ends_with('\n') => {}
+            Ok(n) if n > MAX_FRAME_BYTES => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&svc_sock);
+                return Err("service-worker ready line exceeded MAX_FRAME_BYTES".into());
+            }
+            Ok(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&svc_sock);
+                return Err("service-worker exited without complete ready line".into());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&svc_sock);
+                return Err(format!("read service-worker ready line: {e}"));
+            }
         }
         let ready = match parse_json(ready_line.trim()) {
             Ok(v) if v.get("ready").and_then(JsonValue::as_bool) == Some(true) => v,
@@ -7729,7 +7754,7 @@ fn spawn_listener(
             else {
                 continue;
             };
-            if n == 0 || n > MAX_FRAME_BYTES {
+            if n == 0 || n > MAX_FRAME_BYTES || !line.ends_with('\n') {
                 continue;
             }
             let trimmed = line.trim();
@@ -7828,14 +7853,14 @@ fn roundtrip_unix(sock_path: &Path, payload: &JsonValue) -> Result<JsonValue, Pl
         .take((MAX_FRAME_BYTES + 1) as u64)
         .read_line(&mut line)
         .map_err(|e| PlaneError::TransportInterrupted(format!("read failed: {e}")))?;
-    if n == 0 {
-        return Err(PlaneError::TransportInterrupted(
-            "peer closed Unix socket before sending reply".into(),
-        ));
-    }
     if n > MAX_FRAME_BYTES {
         return Err(PlaneError::TransportInterrupted(
             "Unix socket reply exceeded MAX_FRAME_BYTES".into(),
+        ));
+    }
+    if n == 0 || !line.ends_with('\n') {
+        return Err(PlaneError::TransportInterrupted(
+            "peer closed Unix socket before sending complete reply".into(),
         ));
     }
     parse_json(line.trim()).map_err(|e| PlaneError::TransportInterrupted(format!("bad json: {e}")))

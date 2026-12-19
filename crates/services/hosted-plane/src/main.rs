@@ -1253,7 +1253,7 @@ fn main() -> ExitCode {
                 };
                 let mut limited = BufReader::new(cloned).take((65_536 + 1) as u64);
                 match limited.read_line(&mut line) {
-                    Ok(n) if n > 0 && n <= 65_536 => {}
+                    Ok(n) if n > 0 && n <= 65_536 && line.ends_with('\n') => {}
                     _ => continue,
                 }
                 let op = parse_json(line.trim())

@@ -292,6 +292,16 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
             &[("secret_id", "key"), ("value", &old)]
         )));
         let stale = fs::read(&sealed).expect("sealed after the first add");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&sealed).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "sealed custody file must not grant group/other permissions (got {mode:04o})"
+            );
+        }
         assert!(ok(&a.call(
             "operator",
             "secret.rotate",
