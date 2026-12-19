@@ -7,8 +7,11 @@
 use crate::json::JsonValue;
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
+use fos_kernel_crypto::sha256::ct_eq;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,15 +304,35 @@ impl AuditWitness {
             content.push_str(&rec.to_line());
             content.push('\n');
         }
-        fs::write(path, content).map_err(|e| PlaneError::Io(e.to_string()))
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut f| {
+                f.write_all(content.as_bytes())?;
+                f.sync_all()
+            })
+            .map_err(|e| PlaneError::Io(e.to_string()))?;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        Ok(())
     }
 
     pub fn rebuild_from_file(path: &Path) -> Result<Self, PlaneError> {
         let raw = fs::read_to_string(path).map_err(|e| PlaneError::Io(e.to_string()))?;
+        if !raw.is_empty() && !raw.ends_with('\n') {
+            return Err(PlaneError::InvalidInput(
+                "unterminated trailing audit log line".into(),
+            ));
+        }
         let mut w = Self::new();
-        for line in raw.lines() {
+        for (line_idx, line) in raw.lines().enumerate() {
             if line.trim().is_empty() {
-                continue;
+                return Err(PlaneError::InvalidInput(format!(
+                    "blank line in audit log at line {}",
+                    line_idx + 1
+                )));
             }
             let rec = AuditRecord::from_line(line).map_err(PlaneError::InvalidInput)?;
             let expected_seq = (w.records.len() as u64) + 1;
@@ -541,17 +564,35 @@ impl AuditVerifier for WitnessAuditVerifier {
         cert: &UseCertificate,
         checkpoint: &AuditCheckpoint,
     ) -> CertificateVerdict {
-        if checkpoint.checkpoint_digest != checkpoint.compute_digest() {
+        if !ct_eq(
+            checkpoint.checkpoint_digest.as_bytes(),
+            checkpoint.compute_digest().as_bytes(),
+        ) {
             return CertificateVerdict::Refuted("tampered_checkpoint_digest".into());
         }
-        if cert.merkle_root != checkpoint.merkle_root
+        if !ct_eq(cert.merkle_root.as_bytes(), checkpoint.merkle_root.as_bytes())
             || cert.start_seq != checkpoint.start_seq
             || cert.end_seq != checkpoint.end_seq
         {
             return CertificateVerdict::Refuted("scope_or_root_mismatch".into());
         }
-        // Verify every individual Merkle inclusion path, window membership, uniqueness,
-        // and membership in `cert.root_principal`'s delegation closure!
+        let total_leaves = if checkpoint.start_seq == 0 && checkpoint.end_seq == 0 {
+            0usize
+        } else if checkpoint.start_seq == 0 || checkpoint.end_seq < checkpoint.start_seq {
+            return CertificateVerdict::Refuted("invalid_checkpoint_window".into());
+        } else {
+            let Some(span) = checkpoint
+                .end_seq
+                .checked_sub(checkpoint.start_seq)
+                .and_then(|d| d.checked_add(1))
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                return CertificateVerdict::Refuted("invalid_checkpoint_window".into());
+            };
+            span
+        };
+        // Verify every individual Merkle inclusion path, window membership, leaf-index
+        // path binding, uniqueness, and membership in `cert.root_principal`'s delegation closure!
         let allowed_principals = certified_principal_closure(&cert.root_principal, &cert.receipts);
         let mut seen_seqs = BTreeSet::new();
         let mut seen_leaf_indices = BTreeSet::new();
@@ -560,6 +601,15 @@ impl AuditVerifier for WitnessAuditVerifier {
                 return CertificateVerdict::Refuted(format!(
                     "out_of_window_seq:seq={}",
                     r.record.seq
+                ));
+            }
+            let expected_idx = usize::try_from(r.record.seq - checkpoint.start_seq);
+            if expected_idx != Ok(r.leaf_index)
+                || !leaf_index_matches_merkle_path(r.leaf_index, total_leaves, &r.proof)
+            {
+                return CertificateVerdict::Refuted(format!(
+                    "bad_leaf_index:seq={},leaf_index={}",
+                    r.record.seq, r.leaf_index
                 ));
             }
             if !allowed_principals.contains(&r.record.principal) {
@@ -616,7 +666,10 @@ impl AuditVerifier for WitnessAuditVerifier {
         cert: &NonUseCertificate,
         checkpoint: &AuditCheckpoint,
     ) -> CertificateVerdict {
-        if checkpoint.checkpoint_digest != checkpoint.compute_digest() {
+        if !ct_eq(
+            checkpoint.checkpoint_digest.as_bytes(),
+            checkpoint.compute_digest().as_bytes(),
+        ) {
             return CertificateVerdict::Refuted("tampered_checkpoint_digest".into());
         }
         if cert.observed_history_start > checkpoint.start_seq {
@@ -625,12 +678,27 @@ impl AuditVerifier for WitnessAuditVerifier {
                 checkpoint.start_seq, cert.observed_history_start
             ));
         }
-        if cert.merkle_root != checkpoint.merkle_root
+        if !ct_eq(cert.merkle_root.as_bytes(), checkpoint.merkle_root.as_bytes())
             || cert.start_seq != checkpoint.start_seq
             || cert.end_seq != checkpoint.end_seq
         {
             return CertificateVerdict::Refuted("scope_or_root_mismatch".into());
         }
+        let total_leaves = if checkpoint.start_seq == 0 && checkpoint.end_seq == 0 {
+            0usize
+        } else if checkpoint.start_seq == 0 || checkpoint.end_seq < checkpoint.start_seq {
+            return CertificateVerdict::Refuted("invalid_checkpoint_window".into());
+        } else {
+            let Some(span) = checkpoint
+                .end_seq
+                .checked_sub(checkpoint.start_seq)
+                .and_then(|d| d.checked_add(1))
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                return CertificateVerdict::Refuted("invalid_checkpoint_window".into());
+            };
+            span
+        };
         let Some(protected) = normalize_absolute_subtree(&cert.protected_subtree) else {
             return CertificateVerdict::Refuted("invalid_protected_subtree_path".into());
         };
@@ -643,6 +711,15 @@ impl AuditVerifier for WitnessAuditVerifier {
                 return CertificateVerdict::Refuted(format!(
                     "out_of_window_seq:seq={}",
                     r.record.seq
+                ));
+            }
+            let expected_idx = usize::try_from(r.record.seq - checkpoint.start_seq);
+            if expected_idx != Ok(r.leaf_index)
+                || !leaf_index_matches_merkle_path(r.leaf_index, total_leaves, &r.proof)
+            {
+                return CertificateVerdict::Refuted(format!(
+                    "bad_leaf_index:seq={},leaf_index={}",
+                    r.record.seq, r.leaf_index
                 ));
             }
             if !allowed_principals.contains(&r.record.principal) {
@@ -679,8 +756,14 @@ impl AuditVerifier for WitnessAuditVerifier {
                 cert.receipts_in_scope.len()
             ));
         }
-        // Check that every retired handle belonging to the scope is accounted for!
+        // Check that every handle and retired handle belonging to the scope is accounted for!
         for r in &cert.receipts_in_scope {
+            if !cert.accounted_handles.contains(&r.record.handle_id) {
+                return CertificateVerdict::Withheld(format!(
+                    "unaccounted_handle:{}",
+                    r.record.handle_id
+                ));
+            }
             if checkpoint
                 .known_retired_handles
                 .contains(&r.record.handle_id)
@@ -802,6 +885,40 @@ pub fn compute_merkle_proof(leaves: &[String], mut index: usize) -> Option<Vec<M
     Some(proof)
 }
 
+fn leaf_index_matches_merkle_path(
+    mut idx: usize,
+    mut level_len: usize,
+    proof: &[MerkleStep],
+) -> bool {
+    if level_len == 0 || idx >= level_len {
+        return false;
+    }
+    let mut step_idx = 0usize;
+    while level_len > 1 {
+        let is_right = idx % 2 == 1;
+        if is_right {
+            let Some(step) = proof.get(step_idx) else {
+                return false;
+            };
+            if !step.sibling_is_left {
+                return false;
+            }
+            step_idx += 1;
+        } else if idx + 1 < level_len {
+            let Some(step) = proof.get(step_idx) else {
+                return false;
+            };
+            if step.sibling_is_left {
+                return false;
+            }
+            step_idx += 1;
+        }
+        level_len = level_len.div_ceil(2);
+        idx /= 2;
+    }
+    step_idx == proof.len()
+}
+
 pub fn verify_merkle_proof(leaf_hash: &str, proof: &[MerkleStep], expected_root: &str) -> bool {
     let mut cur = leaf_hash.to_string();
     for step in proof {
@@ -811,7 +928,7 @@ pub fn verify_merkle_proof(leaf_hash: &str, proof: &[MerkleStep], expected_root:
             merkle_parent(&cur, &step.sibling_hash)
         };
     }
-    cur == expected_root
+    ct_eq(cur.as_bytes(), expected_root.as_bytes())
 }
 
 /// Integrated `SEC.11` runner for `hosted-plane sec11 --profile <dir>`.

@@ -283,6 +283,48 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
         CertificateVerdict::Verified
     );
 
+    // 6. Forged `leaf_index` fails closed on both `verify_use` and `verify_non_use`,
+    //    omitting a scoped handle from `accounted_handles` withholds `verify_non_use`,
+    //    and unterminated / blank lines fail `rebuild_from_file`.
+    let mut bad_idx_use = w_ok.build_use_certificate("agent-a", std::collections::BTreeSet::new());
+    bad_idx_use.receipts[0].leaf_index = 99;
+    assert!(matches!(
+        v.verify_use(&bad_idx_use, &c_ok),
+        CertificateVerdict::Refuted(ref m) if m.starts_with("bad_leaf_index:")
+    ));
+    let mut bad_idx_nu = nu_ok.clone();
+    bad_idx_nu.receipts_in_scope[0].leaf_index = 99;
+    assert!(matches!(
+        v.verify_non_use(&bad_idx_nu, &c_ok),
+        CertificateVerdict::Refuted(ref m) if m.starts_with("bad_leaf_index:")
+    ));
+    let mut missing_handle_nu = nu_ok;
+    missing_handle_nu.accounted_handles.remove("h-sib");
+    assert!(matches!(
+        v.verify_non_use(&missing_handle_nu, &c_ok),
+        CertificateVerdict::Withheld(ref m) if m == "unaccounted_handle:h-sib"
+    ));
+    let unterminated_path = dir.join("unterminated.log");
+    fs::write(
+        &unterminated_path,
+        "1\tagent-a\t-\th1\t/work/repo\t-\tread_subtree",
+    )
+    .expect("write unterminated log");
+    assert!(
+        AuditWitness::rebuild_from_file(&unterminated_path).is_err(),
+        "rebuild must reject unterminated trailing audit line"
+    );
+    let blank_path = dir.join("blank.log");
+    fs::write(
+        &blank_path,
+        "1\tagent-a\t-\th1\t/work/repo\t-\tread_subtree\n\n",
+    )
+    .expect("write blank line log");
+    assert!(
+        AuditWitness::rebuild_from_file(&blank_path).is_err(),
+        "rebuild must reject blank line in audit log"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

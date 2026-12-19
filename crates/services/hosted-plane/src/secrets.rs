@@ -15,6 +15,7 @@
 use crate::json::{JsonValue, parse_json};
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
+use fos_kernel_crypto::sha256::wipe_bytes;
 use fos_kernel_crypto::{blake3 as kdf, chacha20poly1305 as aead};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -38,10 +39,7 @@ struct CustodyKey {
 }
 
 fn scrub_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = std::hint::black_box(0);
-    }
-    std::hint::black_box(buf);
+    wipe_bytes(buf);
 }
 
 impl Drop for CustodyKey {
@@ -593,17 +591,28 @@ impl SecretsVault {
             return Err(SecretError::SecretRevoked(secret_id));
         }
         let version = entry.version;
+        let mut signing_key =
+            kdf::derive_key("FOS-BROKER-SIGN-KEY-V2", entry.material.as_slice());
         let mut mac_input = Vec::new();
-        mac_input.extend_from_slice(b"FOS-BROKER-SIGN-V1\0");
-        mac_input.extend_from_slice(entry.material.as_slice());
-        mac_input.extend_from_slice(b"|");
-        mac_input.extend_from_slice(req.destination.as_bytes());
-        mac_input.extend_from_slice(b"|");
-        mac_input.extend_from_slice(req.session_binding.as_bytes());
-        mac_input.extend_from_slice(b"|");
-        mac_input.extend_from_slice(req.payload_digest.as_bytes());
-        let sig_hex = blake3_hex(&mac_input);
+        let push_lp = |buf: &mut Vec<u8>, bytes: &[u8]| {
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        };
+        push_lp(&mut mac_input, b"FOS-BROKER-SIGN-V2");
+        push_lp(&mut mac_input, secret_id.as_bytes());
+        mac_input.extend_from_slice(&version.to_le_bytes());
+        push_lp(&mut mac_input, req.destination.as_bytes());
+        push_lp(&mut mac_input, req.session_binding.as_bytes());
+        push_lp(&mut mac_input, req.payload_digest.as_bytes());
+        let tag = kdf::keyed_hash(&signing_key, &mac_input);
+        scrub_bytes(&mut signing_key);
         scrub_bytes(&mut mac_input);
+        let mut sig_hex = String::with_capacity(7 + 64);
+        sig_hex.push_str("blake3:");
+        for b in tag {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sig_hex, "{b:02x}");
+        }
         let dst = req.destination.clone();
         self.record_audit(
             client_id,

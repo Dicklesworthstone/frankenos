@@ -77,6 +77,69 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
     assert_eq!(longest_hits, 1);
     assert!(!longest_scrubbed.contains("WITH_TAIL_8877"));
     assert_eq!(longest_scrubbed, "err: <REDACTED_NO_DUMP>!");
+    // Regression: `broker_sign` must use length-prefixed keyed BLAKE3 so delimiter shifts
+    // (`dst="a|b", session="c"` vs `dst="a", session="b|c"`) never forge colliding signatures!
+    let mut sign_ops = std::collections::BTreeSet::new();
+    sign_ops.insert(hosted_plane::secrets::CustodyOp::SignRequest);
+    v.issue_credential_ref(
+        &op,
+        hosted_plane::secrets::CredentialRef {
+            ref_id: "ref-delim-1".into(),
+            client_id: "c-delim".into(),
+            secret_id: "a_short".into(),
+            adapter: "http".into(),
+            allowed_destination: "a|b".into(),
+            allowed_ops: sign_ops.clone(),
+            bound_session_id: "c".into(),
+            remaining_uses: 2,
+        },
+    )
+    .expect("issue ref-delim-1");
+    v.issue_credential_ref(
+        &op,
+        hosted_plane::secrets::CredentialRef {
+            ref_id: "ref-delim-2".into(),
+            client_id: "c-delim".into(),
+            secret_id: "a_short".into(),
+            adapter: "http".into(),
+            allowed_destination: "a".into(),
+            allowed_ops: sign_ops,
+            bound_session_id: "b|c".into(),
+            remaining_uses: 2,
+        },
+    )
+    .expect("issue ref-delim-2");
+    let broker_role = hosted_plane::secrets::VaultRole::BrokerClient {
+        client_id: "c-delim".into(),
+    };
+    let s1 = v
+        .broker_sign(
+            &broker_role,
+            &hosted_plane::secrets::BrokerSignRequest {
+                ref_id: "ref-delim-1".into(),
+                client_id: "c-delim".into(),
+                destination: "a|b".into(),
+                session_binding: "c".into(),
+                payload_digest: "d".into(),
+            },
+        )
+        .expect("broker_sign 1");
+    let s2 = v
+        .broker_sign(
+            &broker_role,
+            &hosted_plane::secrets::BrokerSignRequest {
+                ref_id: "ref-delim-2".into(),
+                client_id: "c-delim".into(),
+                destination: "a".into(),
+                session_binding: "b|c".into(),
+                payload_digest: "d".into(),
+            },
+        )
+        .expect("broker_sign 2");
+    assert_ne!(
+        s1.signature_hex, s2.signature_hex,
+        "delimiter shift between destination and session_binding must not collide"
+    );
     v.revoke_secret(&op, "k1").unwrap();
     assert_eq!(
         v.add_secret(&op, "k1", b"RESURRECT".to_vec()),

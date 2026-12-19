@@ -5,7 +5,7 @@ use crate::json::{JsonValue, parse_json};
 use depotd::blake3_hex;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 pub const GENESIS_HASH: &str =
@@ -425,6 +425,7 @@ impl WitnessRecord {
             || principal.is_empty()
             || op_id.contains('\0')
             || principal.contains('\0')
+            || prev_hash.contains('\0')
         {
             return Err(PlaneError::ChainTampered(
                 "invalid empty or NUL-containing op_id/principal".into(),
@@ -497,10 +498,16 @@ impl HostedWitness {
     }
 
     fn verify_path(log_path: &Path) -> Result<Vec<WitnessRecord>, PlaneError> {
-        if !log_path.exists() {
-            return Ok(Vec::new());
+        let raw = match fs::read_to_string(log_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(PlaneError::Io(e.to_string())),
+        };
+        if !raw.is_empty() && !raw.ends_with('\n') {
+            return Err(PlaneError::ChainTampered(
+                "unterminated trailing witness record".into(),
+            ));
         }
-        let raw = fs::read_to_string(log_path).map_err(|e| PlaneError::Io(e.to_string()))?;
         let mut records = Vec::new();
         let mut expected_seq = 1u64;
         let mut expected_prev = GENESIS_HASH.to_string();
@@ -577,6 +584,7 @@ impl HostedWitness {
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
+                .mode(0o600)
                 .open(&self.log_path)
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
             file.write_all(line.as_bytes())

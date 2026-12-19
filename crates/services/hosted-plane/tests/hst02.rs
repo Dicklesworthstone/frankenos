@@ -148,9 +148,15 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
     assert_eq!(rebuilt.cut_digest, live_cut);
     assert_eq!(rebuilt.depot_roots.len(), 1);
 
-    // 4. Negative control: tampering a single byte in witness.log MUST fail closed!
+    // 4. Negative controls: unterminated trailing witness line AND single-byte tamper MUST fail closed!
     let wpath = jail.resolve_rel("witness.log").expect("witness path");
     let raw = fs::read_to_string(&wpath).expect("read witness");
+    let unterminated = raw.trim_end_matches('\n');
+    fs::write(&wpath, unterminated).expect("write unterminated witness");
+    assert!(matches!(
+        HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view"),
+        Err(PlaneError::ChainTampered(_))
+    ));
     let bad = raw.replacen("root-1", "root-9", 1);
     let mut f = OpenOptions::new()
         .write(true)
