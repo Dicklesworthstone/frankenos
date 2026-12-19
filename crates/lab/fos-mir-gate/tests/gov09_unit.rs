@@ -902,6 +902,99 @@ pub fn path_ba_via_dyn(b: &LockB, cb: &dyn Fn()) {
         dyn_lock_report.findings
     );
 
+    // 7. Passing a held guard by move through a statically resolved local function pointer
+    //    must transfer ownership cleanly (no false LockNotReleased or false inversion) while
+    //    still catching leaks inside the resolved indirect target.
+    let indirect_handoff_src = write_file(
+        &dir,
+        "indirect_handoff.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+fn release_then_lock_b(ga: Guard<'_, LockA>, b: &LockB) {
+    drop(ga);
+    let _gb = b.lock();
+}
+
+pub fn legal_ba(a: &LockA, b: &LockB) {
+    let _gb = b.lock();
+    let _ga = a.lock();
+}
+
+pub fn legal_indirect_handoff(a: &LockA, b: &LockB) {
+    let handoff: fn(Guard<'_, LockA>, &LockB) = release_then_lock_b;
+    let ga = a.lock();
+    handoff(ga, b);
+    let _gb = b.lock();
+}
+"#,
+    );
+    let indirect_handoff_report = verify_source(&GateConfig {
+        source_path: indirect_handoff_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("indirect guard handoff check must run");
+    assert!(
+        indirect_handoff_report.passed(),
+        "statically resolved indirect guard handoff must not report false leak/inversion: {:?}",
+        indirect_handoff_report.findings
+    );
+
+    let indirect_leak_src = write_file(
+        &dir,
+        "indirect_leak.rs",
+        r#"
+pub struct LockA;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+fn consume_and_leak(g: Guard<'_, LockA>) {
+    core::mem::forget(g);
+}
+
+pub fn leaks_via_indirect(a: &LockA) {
+    let leaker: fn(Guard<'_, LockA>) = consume_and_leak;
+    let ga = a.lock();
+    leaker(ga);
+}
+"#,
+    );
+    let indirect_leak_report = verify_source(&GateConfig {
+        source_path: indirect_leak_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("indirect guard leak check must run");
+    let leak_findings: Vec<_> = indirect_leak_report
+        .findings
+        .iter()
+        .filter(|f| f.rule == Rule::LockNotReleased)
+        .collect();
+    assert_eq!(
+        leak_findings.len(),
+        1,
+        "indirect guard leak must report exactly the callee leak (not a duplicate caller leak): {:?}",
+        indirect_leak_report.findings
+    );
+    assert!(
+        leak_findings[0]
+            .owner
+            .contains("leaks_via_indirect->consume_and_leak"),
+        "expected callee leak owner: {:?}",
+        leak_findings[0]
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

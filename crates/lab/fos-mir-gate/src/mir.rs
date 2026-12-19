@@ -1089,15 +1089,33 @@ fn extract_fn_item_from_ty(ty: &str) -> Option<String> {
 }
 
 fn extract_fn_item_from_const(rhs: &str) -> Option<String> {
-    if let Some(name) = rhs
-        .strip_prefix("const ")
-        .filter(|s| !s.contains(' ') && !s.starts_with('"') && !s.ends_with(')'))
-        && name
+    let candidate = if let Some(rest) = rhs.strip_prefix("const ")
+        && !rest.contains(' ')
+        && !rest.starts_with('"')
+        && !rest.ends_with(')')
+    {
+        rest
+    } else if rhs.contains("PointerCoercion(ReifyFnPointer")
+        && let Some((lhs, _)) = rhs.split_once(" as ")
+    {
+        let raw = lhs.trim();
+        raw.strip_prefix("const ").unwrap_or(raw)
+    } else {
+        return None;
+    };
+    let base = strip_generics(candidate);
+    if !base.is_empty()
+        && !base.contains(' ')
+        && parse_local_id(&base).is_none()
+        && base
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'))
     {
-        return Some(name.to_owned());
+        return Some(base);
     }
     None
 }

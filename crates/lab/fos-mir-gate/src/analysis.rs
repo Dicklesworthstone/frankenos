@@ -1197,7 +1197,6 @@ fn analyze_locks_in_fn(
                     });
                     if let Some(target_name) = resolved_local
                         && let Some(callee_fn) = ctx.fn_map.get(&target_name)
-                        && active_fns.insert(target_name.clone())
                     {
                         let mut moved_locals: BTreeSet<usize> = BTreeSet::new();
                         let mut callee_param_guards: BTreeMap<usize, HeldLock> = BTreeMap::new();
@@ -1209,28 +1208,34 @@ fn analyze_locks_in_fn(
                                 callee_param_guards.insert(arg_idx + 1, g.clone());
                             }
                         }
-                        let mut combined: Vec<HeldLock> = inherited.to_vec();
-                        for (id, g) in &guards {
-                            if !moved_locals.contains(id) {
-                                combined.push(g.clone());
+                        if active_fns.insert(target_name.clone()) {
+                            let mut combined: Vec<HeldLock> = inherited.to_vec();
+                            for (id, g) in &guards {
+                                if !moved_locals.contains(id) {
+                                    combined.push(g.clone());
+                                }
+                            }
+                            call_path.push(target_name.clone());
+                            let ret_lock = analyze_locks_in_fn(
+                                ctx,
+                                callee_fn,
+                                &[],
+                                &combined,
+                                &callee_param_guards,
+                                call_path,
+                                active_fns,
+                                lock_edges,
+                                findings,
+                            );
+                            call_path.pop();
+                            active_fns.remove(&target_name);
+                            if let (Some(dst_id), Some(g)) = (dst, ret_lock) {
+                                produced_guard = Some((*dst_id, g));
                             }
                         }
-                        call_path.push(target_name.clone());
-                        let ret_lock = analyze_locks_in_fn(
-                            ctx,
-                            callee_fn,
-                            &[],
-                            &combined,
-                            &callee_param_guards,
-                            call_path,
-                            active_fns,
-                            lock_edges,
-                            findings,
-                        );
-                        call_path.pop();
-                        active_fns.remove(&target_name);
-                        if let (Some(dst_id), Some(g)) = (dst, ret_lock) {
-                            produced_guard = Some((*dst_id, g));
+                        // Ownership of moved guards transferred to the resolved callee.
+                        for id in moved_locals {
+                            guards.remove(&id);
                         }
                     } else {
                         let sym = local
@@ -1788,6 +1793,25 @@ fn compute_conservative_origins_and_orderings(
     (BTreeMap::new(), BTreeMap::new())
 }
 
+fn join_local_lock(
+    locks: &mut BTreeMap<usize, Option<String>>,
+    dst: usize,
+    incoming: Option<String>,
+) -> bool {
+    match locks.get(&dst) {
+        None => {
+            locks.insert(dst, incoming);
+            true
+        }
+        Some(existing) if *existing == incoming => false,
+        Some(None) => false,
+        Some(_) => {
+            locks.insert(dst, None);
+            true
+        }
+    }
+}
+
 fn compute_conservative_local_locks(f: &MirFunction) -> BTreeMap<usize, String> {
     let mut locks: BTreeMap<usize, Option<String>> = BTreeMap::new();
     for _ in 0..8 {
@@ -1797,54 +1821,46 @@ fn compute_conservative_local_locks(f: &MirFunction) -> BTreeMap<usize, String> 
                 continue;
             }
             for stmt in &bb.stmts {
-                if let MirStmt::Move { dst, src, .. } = stmt
-                    && let Some(incoming) = locks.get(src).cloned()
-                {
-                    match locks.get(dst) {
-                        None => {
-                            locks.insert(*dst, incoming);
-                            changed = true;
-                        }
-                        Some(existing) if *existing == incoming => {}
-                        Some(None) => {}
-                        Some(_) => {
-                            locks.insert(*dst, None);
-                            changed = true;
+                match stmt {
+                    MirStmt::Move { dst, src, .. } => {
+                        if let Some(incoming) = locks.get(src).cloned() {
+                            changed |= join_local_lock(&mut locks, *dst, incoming);
                         }
                     }
+                    MirStmt::AssignOrdering { dst, .. }
+                    | MirStmt::AssignRef { dst, .. }
+                    | MirStmt::AssignClosure { dst, .. }
+                    | MirStmt::AssignFnItem { dst, .. }
+                    | MirStmt::AssignOther { dst, .. } => {
+                        changed |= join_local_lock(&mut locks, *dst, None);
+                    }
+                    MirStmt::Copy { .. } | MirStmt::StorageDead { .. } | MirStmt::Other { .. } => {}
                 }
             }
             if let MirTerminator::Call {
                 dst: Some(dst_id),
-                target: CallTarget::Direct { callee, .. },
+                target,
                 ..
             } = &bb.terminator
-                && let Some(lock_cls) =
-                    extract_lock_class(callee, f.local_types.get(dst_id).map(String::as_str))
             {
-                let incoming = Some(lock_cls);
-                match locks.get(dst_id) {
-                    None => {
-                        locks.insert(*dst_id, incoming);
-                        changed = true;
+                let incoming = match target {
+                    CallTarget::Direct { callee, .. } => {
+                        extract_lock_class(callee, f.local_types.get(dst_id).map(String::as_str))
                     }
-                    Some(existing) if *existing == incoming => {}
-                    Some(None) => {}
-                    Some(_) => {
-                        locks.insert(*dst_id, None);
-                        changed = true;
-                    }
-                }
+                    _ => None,
+                };
+                changed |= join_local_lock(&mut locks, *dst_id, incoming);
             }
         }
         if !changed {
-            break;
+            return locks
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|cls| (k, cls)))
+                .collect();
         }
     }
-    locks
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|cls| (k, cls)))
-        .collect()
+    // Budget exhausted: fail closed by exporting no unproven local lock classes.
+    BTreeMap::new()
 }
 
 fn extract_memory_and_sync_events(
