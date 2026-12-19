@@ -176,6 +176,11 @@ def parse_nerve_text(text: str, source_name: str = "inline.nerve") -> dict[str, 
     if not methods:
         raise ValueError(f"{source_name}: service `{service_name}` has no methods")
 
+    seen_subcmds: set[str] = set()
+    for m in methods:
+        if m["subcommand"] in seen_subcmds:
+            raise ValueError(f"{source_name}: duplicate method subcommand `{m['subcommand']}`")
+        seen_subcmds.add(m["subcommand"])
     methods.sort(key=lambda item: item["subcommand"])
     return {
         "schema": "fos.rel08.nerve_ref.v1",
@@ -233,18 +238,38 @@ def verify_reference_matches_nerve(
     parsed = parse_nerve_text(nerve_text, source_name)
     regenerated = render_command_reference(parsed)
 
+    if not isinstance(documented_reference, dict):
+        return {
+            "status": "failed",
+            "code": "ReferenceSyntaxDrift",
+            "interface": f"{regenerated['interface']}@{regenerated['version']}",
+            "expected_digest": regenerated["reference_digest"],
+            "documented_digest": None,
+            "drifts": [{"kind": "MalformedReference"}],
+        }
+
     drifts: list[dict[str, Any]] = []
     for field in ("interface", "noun"):
         if documented_reference.get(field) != regenerated[field]:
             drifts.append({"kind": "BindingMismatch", "field": field})
-    if documented_reference.get("version") != regenerated["version"]:
+    doc_ver = documented_reference.get("version")
+    if type(doc_ver) is not int or doc_ver != regenerated["version"]:
         drifts.append({
             "kind": "VersionMismatch",
             "expected": regenerated["version"],
-            "documented": documented_reference.get("version"),
+            "documented": doc_ver,
         })
 
-    doc_methods = documented_reference.get("methods", {})
+    doc_methods = documented_reference.get("methods")
+    if not isinstance(doc_methods, dict):
+        return {
+            "status": "failed",
+            "code": "ReferenceSyntaxDrift",
+            "interface": f"{regenerated['interface']}@{regenerated['version']}",
+            "expected_digest": regenerated["reference_digest"],
+            "documented_digest": documented_reference.get("reference_digest"),
+            "drifts": drifts + [{"kind": "MalformedMethods"}],
+        }
     for subcmd, expected in regenerated["methods"].items():
         doc_m = doc_methods.get(subcmd)
         if not isinstance(doc_m, dict):
@@ -253,8 +278,17 @@ def verify_reference_matches_nerve(
                 "command": expected["command"],
             })
             continue
+        raw_doc_flags = doc_m.get("flags")
+        if not isinstance(raw_doc_flags, list) or not all(isinstance(f, str) for f in raw_doc_flags):
+            drifts.append({
+                "kind": "ReferenceSyntaxDrift",
+                "interface": f"{regenerated['interface']}@{regenerated['version']}",
+                "command": expected["command"],
+                "detail": "documented flags must be a list of strings",
+            })
+            continue
         exp_flags = set(expected["flags"])
-        doc_flags = set(doc_m.get("flags", []))
+        doc_flags = set(raw_doc_flags)
         missing_in_doc = sorted(exp_flags - doc_flags)
         stale_in_doc = sorted(doc_flags - exp_flags)
         if (missing_in_doc or stale_in_doc or doc_m.get("synopsis") != expected["synopsis"]
@@ -546,8 +580,13 @@ def run_manual_examples_in_isolated_profile(
                     or any(receipt["data"][k] != rows[0][k] for k in ("id", "token", "expires"))):
                 raise ValueError("saved key did not recover the original lease")
         finally:
-            server.stdin.close()
-            server.wait(timeout=10)
+            if server.stdin is not None:
+                server.stdin.close()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=5)
         if server.returncode or server.stdout.read() or server.stderr.read():
             raise ValueError("sample teardown failed")
     return dict(base, status="failed" if stale else "passed",

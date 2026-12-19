@@ -293,7 +293,7 @@ def validate_lock_and_plan(
         errors.append(make_error("MalformedMeta", "Missing [meta] table in lock"))
         meta = {}
     else:
-        if meta.get("schema") != 1:
+        if type(meta.get("schema")) is not int or meta["schema"] != 1:
             errors.append(
                 make_error(
                     "SchemaMismatch",
@@ -336,7 +336,10 @@ def validate_lock_and_plan(
                     f"Expected target_raptorq_source {EXPECTED_TARGET_RAPTORQ!r}, got {conv.get('target_raptorq_source')!r}",
                 )
             )
-        if conv.get("unpublished_repository_count") != EXPECTED_UNPUBLISHED_COUNT:
+        if (
+            type(conv.get("unpublished_repository_count")) is not int
+            or conv.get("unpublished_repository_count") != EXPECTED_UNPUBLISHED_COUNT
+        ):
             errors.append(
                 make_error(
                     "UnpublishedCountHeaderMismatch",
@@ -344,15 +347,17 @@ def validate_lock_and_plan(
                 )
             )
 
-    linked_suite_crates = set(conv.get("workspace_linked_suite_crates", []))
-    if not isinstance(conv.get("workspace_linked_suite_crates", []), list):
+    raw_linked = conv.get("workspace_linked_suite_crates", [])
+    if not isinstance(raw_linked, list) or not all(isinstance(x, str) for x in raw_linked):
         errors.append(
             make_error(
                 "MalformedLinkedCrates",
-                "convergence.workspace_linked_suite_crates must be a list",
+                "convergence.workspace_linked_suite_crates must be a list of strings",
             )
         )
         linked_suite_crates = set()
+    else:
+        linked_suite_crates = set(raw_linked)
 
     plan_row_count, expected_projects = parse_plan_sec28(plan_text)
     if plan_row_count != EXPECTED_PLAN_ROW_COUNT:
@@ -986,8 +991,10 @@ def scan_workspace_manifests(
                     admitted_ids.add(cname)
                     admitted_ids.add(cname.replace("_", "-"))
 
-    declared_linked = set(
-        lock_data.get("convergence", {}).get("workspace_linked_suite_crates", [])
+    conv_tbl = lock_data.get("convergence")
+    raw_declared = conv_tbl.get("workspace_linked_suite_crates", []) if isinstance(conv_tbl, dict) else []
+    declared_linked = (
+        {x for x in raw_declared if isinstance(x, str)} if isinstance(raw_declared, list) else set()
     )
 
     manifests: list[Path] = []
@@ -1750,9 +1757,14 @@ def build_ucr19_report(lock_data: dict[str, Any], stats: dict[str, Any]) -> dict
     consumers: list[dict[str, Any]] = []
     line_counts: dict[str, int] = {}
 
+    raw_projs = lock_data.get("project", [])
+    dict_projs = [p for p in raw_projs if isinstance(p, dict)] if isinstance(raw_projs, list) else []
     for proj in sorted(
-        lock_data.get("project", []),
-        key=lambda p: (int(p.get("plan_row", 999)), str(p.get("id", ""))),
+        dict_projs,
+        key=lambda p: (
+            p["plan_row"] if type(p.get("plan_row")) is int else 999,
+            str(p.get("id", "")),
+        ),
     ):
         cls_str = str(proj.get("class", ""))
         line = str(proj.get("asupersync_line", "unverified"))
@@ -1760,12 +1772,12 @@ def build_ucr19_report(lock_data: dict[str, Any], stats: dict[str, Any]) -> dict
         if any(tag in cls_str for tag in ("ADAPT", "REUSE", "NEW-ON-TOP")):
             consumers.append(
                 {
-                    "id": proj["id"],
-                    "plan_row": proj["plan_row"],
+                    "id": proj.get("id", ""),
+                    "plan_row": proj.get("plan_row", 0),
                     "class": cls_str,
-                    "owner": proj["owner"],
-                    "first_gate": proj["first_gate"],
-                    "audited": proj["audited"],
+                    "owner": proj.get("owner", ""),
+                    "first_gate": proj.get("first_gate", ""),
+                    "audited": proj.get("audited", False),
                     "admitted_commit": proj.get("admitted_commit", ""),
                     "observed_commit": proj.get("observed_commit", ""),
                     "observed_lock_sha256": proj.get("observed_lock_sha256", ""),
@@ -1773,8 +1785,16 @@ def build_ucr19_report(lock_data: dict[str, Any], stats: dict[str, Any]) -> dict
                     "raptorq_source": proj.get("raptorq_source", "none"),
                     "distance_from_target": proj.get("distance_from_target", ""),
                     "open_ucrs": proj.get("open_ucrs", []),
-                    "aliases": [a["alias"] for a in proj.get("aliases", [])],
-                    "nested_crates": [n["crate"] for n in proj.get("nested_crates", [])],
+                    "aliases": [
+                        a["alias"]
+                        for a in proj.get("aliases", [])
+                        if isinstance(a, dict) and isinstance(a.get("alias"), str)
+                    ],
+                    "nested_crates": [
+                        n["crate"]
+                        for n in proj.get("nested_crates", [])
+                        if isinstance(n, dict) and isinstance(n.get("crate"), str)
+                    ],
                 }
             )
 

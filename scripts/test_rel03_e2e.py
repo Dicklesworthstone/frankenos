@@ -196,6 +196,40 @@ class Rel03UnitTests(unittest.TestCase):
         self.assertEqual(ver_sha["status"], "failed")
         self.assertEqual(ver_sha["error_code"], "ChecksumMismatch")
 
+        # Non-ASCII signature fails closed instead of crashing hmac.compare_digest.
+        bundle_uni = self.tmp / "uni-sig"
+        rel03.assemble_dsr_release(bundle_uni, build_id="dsr-uni", source_commit="abc123")
+        upath = bundle_uni / "release_manifest.json"
+        udoc = json.loads(upath.read_text(encoding="utf-8"))
+        udoc["signature"] = "é" * 64
+        upath.write_text(json.dumps(udoc), encoding="utf-8")
+        self.assertEqual(rel03.verify_dsr_release(bundle_uni)["error_code"], "BundleSignatureInvalid")
+
+        # Null provenance_tool fails closed as PolicyViolation instead of coercing to "none".
+        bundle_np = self.tmp / "null-prov"
+        rel03.assemble_dsr_release(bundle_np, build_id="dsr-np", source_commit="abc123")
+        npath = bundle_np / "release_manifest.json"
+        ndoc = json.loads(npath.read_text(encoding="utf-8"))
+        ndoc["envelope"]["provenance_tool"] = None
+        ndoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, ndoc["envelope"])
+        npath.write_text(json.dumps(ndoc), encoding="utf-8")
+        self.assertEqual(rel03.verify_dsr_release(bundle_np)["error_code"], "PolicyViolation")
+
+        # Duplicate qualification criteria cannot shadow an earlier did-not-run row.
+        bundle_dup = self.tmp / "dup-qual"
+        rel03.assemble_dsr_release(bundle_dup, build_id="dsr-dup", source_commit="abc123")
+        dqpath = bundle_dup / "qualification_table.json"
+        dqdoc = json.loads(dqpath.read_text(encoding="utf-8"))
+        dqdoc["rows"].insert(0, {"criterion": "artifact:fos-sdk.tar", "verdict": "did not run"})
+        dqbytes = (json.dumps(dqdoc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        dqpath.write_bytes(dqbytes)
+        dmpath = bundle_dup / "release_manifest.json"
+        dmdoc = json.loads(dmpath.read_text(encoding="utf-8"))
+        dmdoc["envelope"]["evidence_files"]["qualification_table.json"] = rel03.sha256_bytes(dqbytes)
+        dmdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, dmdoc["envelope"])
+        dmpath.write_text(json.dumps(dmdoc), encoding="utf-8")
+        self.assertEqual(rel03.verify_dsr_release(bundle_dup)["error_code"], "DuplicateQualificationCriterion")
+
 
 def run_cli(args: list[str], canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()

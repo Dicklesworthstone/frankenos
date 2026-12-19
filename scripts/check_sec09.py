@@ -108,6 +108,26 @@ def build_clean_fixture() -> dict[str, Any]:
     }
 
 
+def _const_eq(a: Any, b: Any) -> bool:
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _strict_int(val: Any) -> int | None:
+    return val if type(val) is int else None
+
+
+def _decode_nonempty_hex(val: Any) -> bytes | None:
+    if not isinstance(val, str) or not val:
+        return None
+    try:
+        raw = bytes.fromhex(val)
+    except ValueError:
+        return None
+    return raw if raw else None
+
+
 def _has_writable_alias_or_invalid(obj: dict[str, Any]) -> bool:
     for field in (
         "writable_cpu_aliases",
@@ -115,14 +135,18 @@ def _has_writable_alias_or_invalid(obj: dict[str, Any]) -> bool:
         "writable_dma_aliases",
         "writable_pager_aliases",
     ):
-        val = obj.get(field, 0)
-        if isinstance(val, bool) or not isinstance(val, int) or val != 0:
+        if field not in obj:
+            return True
+        val = obj[field]
+        if type(val) is not int or val != 0:
             return True
     return False
 
 
 def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
     """Run Phase 1 (manifest & sealed-source check) + Phase 2 (generation-bound RX map)."""
+    if not isinstance(fixture, dict):
+        return _refuse("MalformedFixture", "fixture must be a JSON object")
     required_top = ("root_key_hex", "release_key_hex", "admission_key_hex", "channel_cert", "manifest",
                     "source_object_at_check", "source_object_at_map")
     for k in required_top:
@@ -136,60 +160,90 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
                 "qualifies_g2_integration": False,
             }
 
-    root_key = bytes.fromhex(fixture["root_key_hex"])
-    release_key = bytes.fromhex(fixture["release_key_hex"])
-    admission_key = bytes.fromhex(fixture["admission_key_hex"])
-    now_epoch = int(fixture["now_epoch"])
-    floor = int(fixture["anti_rollback_floor"])
-    revoked = set(fixture.get("revoked_key_ids", []))
+    root_key = _decode_nonempty_hex(fixture["root_key_hex"])
+    release_key = _decode_nonempty_hex(fixture["release_key_hex"])
+    admission_key = _decode_nonempty_hex(fixture["admission_key_hex"])
+    if root_key is None or release_key is None or admission_key is None:
+        return _refuse("MalformedFixture", "signing keys must be non-empty hex strings")
+    now_epoch = _strict_int(fixture.get("now_epoch"))
+    floor = _strict_int(fixture.get("anti_rollback_floor"))
+    if now_epoch is None or floor is None or now_epoch < 0 or floor < 0:
+        return _refuse("MalformedFixture", "now_epoch and anti_rollback_floor must be non-negative integers")
+    raw_revoked = fixture.get("revoked_key_ids", [])
+    if not isinstance(raw_revoked, list) or not all(isinstance(x, str) for x in raw_revoked):
+        return _refuse("MalformedFixture", "revoked_key_ids must be a list of strings")
+    revoked = set(raw_revoked)
 
     cert = fixture["channel_cert"]
-    cert_body = cert["body"]
+    cert_body = cert.get("body") if isinstance(cert, dict) else None
+    if not isinstance(cert, dict) or not isinstance(cert_body, dict):
+        return _refuse("MalformedFixture", "channel_cert and body must be objects")
     expected_root_sig = sign_mac(root_key, "FOS-ROOT-CERT-V1", cert_body)
-    if not hmac.compare_digest(cert.get("root_sig", ""), expected_root_sig):
+    if not _const_eq(cert.get("root_sig"), expected_root_sig):
         return _refuse("InvalidChannelCertSignature", "root signature mismatch")
-    if cert_body["key_id"] in revoked:
-        return _refuse("RevokedSigningKey", f"key {cert_body['key_id']} is revoked")
-    if now_epoch > int(cert_body["expires_epoch"]):
-        return _refuse("ExpiredReleaseKey", f"expired at {cert_body['expires_epoch']}")
-    if not hmac.compare_digest(str(cert_body.get("key_digest", "")), sha256_bytes(release_key)):
+    cert_key_id = cert_body.get("key_id")
+    if not isinstance(cert_key_id, str) or not cert_key_id:
+        return _refuse("MalformedFixture", "channel_cert key_id must be a non-empty string")
+    if cert_key_id in revoked:
+        return _refuse("RevokedSigningKey", f"key {cert_key_id} is revoked")
+    expires_epoch = _strict_int(cert_body.get("expires_epoch"))
+    if expires_epoch is None:
+        return _refuse("MalformedFixture", "expires_epoch must be an integer")
+    if now_epoch > expires_epoch:
+        return _refuse("ExpiredReleaseKey", f"expired at {expires_epoch}")
+    if not _const_eq(cert_body.get("key_digest"), sha256_bytes(release_key)):
         return _refuse("ReleaseKeyDigestMismatch", "release key does not match cert")
 
     manifest = fixture["manifest"]
-    m_body = manifest["body"]
-    if m_body["channel_key_id"] != cert_body["key_id"]:
+    m_body = manifest.get("body") if isinstance(manifest, dict) else None
+    if not isinstance(manifest, dict) or not isinstance(m_body, dict):
+        return _refuse("MalformedFixture", "manifest and body must be objects")
+    if m_body.get("channel_key_id") != cert_key_id:
         return _refuse("ManifestKeyIdMismatch", "manifest channel_key_id mismatch")
     expected_rel_sig = sign_mac(release_key, "FOS-EXEC-MANIFEST-V1", m_body)
-    if not hmac.compare_digest(manifest.get("release_sig", ""), expected_rel_sig):
+    if not _const_eq(manifest.get("release_sig"), expected_rel_sig):
         return _refuse("InvalidManifestSignature", "manifest release signature mismatch")
-    if int(m_body["manifest_version"]) < floor:
+    manifest_version = _strict_int(m_body.get("manifest_version"))
+    if manifest_version is None or manifest_version < 0:
+        return _refuse("MalformedFixture", "manifest_version must be a non-negative integer")
+    if manifest_version < floor:
         return _refuse(
             "RollbackFloorViolation",
-            f"manifest_version {m_body['manifest_version']} < floor {floor}",
+            f"manifest_version {manifest_version} < floor {floor}",
         )
 
     # `fos-xzlj`: verify immutable executable & interpreter digests BEFORE activation!
-    if not hmac.compare_digest(str(fixture.get("observed_artifact_digest", "")), str(m_body.get("artifact_digest", ""))):
+    art_digest = m_body.get("artifact_digest")
+    interp_digest = m_body.get("interpreter_digest")
+    if not isinstance(art_digest, str) or not art_digest or not _const_eq(fixture.get("observed_artifact_digest"), art_digest):
         return _refuse("ArtifactDigestMismatch", "observed artifact digest differs from sealed manifest")
-    if not hmac.compare_digest(str(fixture.get("observed_interpreter_digest", "")), str(m_body.get("interpreter_digest", ""))):
+    if not isinstance(interp_digest, str) or not interp_digest or not _const_eq(fixture.get("observed_interpreter_digest"), interp_digest):
         return _refuse("InterpreterDigestMismatch", "observed interpreter digest changed after manifest seal")
 
     # Phase 1: check sealed source & zero writable aliases (`FOS-INV-11`, §9.3).
     obj_check = fixture["source_object_at_check"]
-    if obj_check.get("object_id") != m_body["object_id"]:
+    if not isinstance(obj_check, dict):
+        return _refuse("MalformedFixture", "source_object_at_check must be an object")
+    m_obj_id = m_body.get("object_id")
+    if not isinstance(m_obj_id, str) or not m_obj_id or obj_check.get("object_id") != m_obj_id:
         return _refuse("SourceObjectIdMismatch", "check object_id differs from manifest")
     if obj_check.get("sealed") is not True:
         return _refuse("UnsealedExecutableSource", "source object is not sealed at check")
     if _has_writable_alias_or_invalid(obj_check):
         return _refuse("WritableAliasPresent", "FOS-INV-11 forbids writable aliases on executable source")
-    if int(obj_check["sealed_generation"]) != int(m_body["sealed_generation"]):
+    check_gen = _strict_int(obj_check.get("sealed_generation"))
+    manifest_gen = _strict_int(m_body.get("sealed_generation"))
+    if check_gen is None or manifest_gen is None or check_gen <= 0 or check_gen != manifest_gen:
         return _refuse("ManifestSealedGenerationMismatch", "source sealed_generation differs from manifest")
 
     # Mint Phase-1 generation-bound admission token.
+    art_id = m_body.get("artifact_id")
+    if not isinstance(art_id, str) or not art_id:
+        return _refuse("MalformedFixture", "artifact_id must be a non-empty string")
     token_body = {
-        "artifact_id": m_body["artifact_id"],
+        "artifact_id": art_id,
         "object_id": obj_check["object_id"],
-        "sealed_generation": int(obj_check["sealed_generation"]),
+        "sealed_generation": check_gen,
         "manifest_digest": sha256_bytes(canonical(m_body).encode("utf-8")),
     }
     token_mac = sign_mac(admission_key, "FOS-ADMISSION-TOKEN-V1", token_body)
@@ -204,26 +258,29 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
     if raw_perms not in ("RX", "X"):
         return _refuse("InvalidMappingPerms", f"unsupported executable mapping perms {raw_perms!r}")
     obj_map = fixture["source_object_at_map"]
+    if not isinstance(obj_map, dict):
+        return _refuse("MalformedFixture", "source_object_at_map must be an object")
     if obj_map.get("object_id") != token_body["object_id"]:
         return _refuse("MappingObjectIdMismatch", "candidate mapping object_id mismatch")
     if obj_map.get("sealed") is not True:
         return _refuse("UnsealedAtMapping", "candidate source lost sealed status before map")
     if _has_writable_alias_or_invalid(obj_map):
         return _refuse("WritableAliasAtMapping", "FOS-INV-11 writable alias appeared before RX map")
-    if int(obj_map["sealed_generation"]) != int(token_body["sealed_generation"]):
+    map_gen = _strict_int(obj_map.get("sealed_generation"))
+    if map_gen is None or map_gen != token_body["sealed_generation"]:
         return _refuse(
             "StaleSealedGeneration",
-            f"generation changed from {token_body['sealed_generation']} to {obj_map['sealed_generation']} between check and map",
+            f"generation changed from {token_body['sealed_generation']} to {obj_map.get('sealed_generation')} between check and map",
         )
 
     return {
         "status": "passed",
         "code": "SealedExecutableAdmitted",
         "execute_granted": True,
-        "artifact_id": m_body["artifact_id"],
-        "sealed_generation": int(obj_map["sealed_generation"]),
+        "artifact_id": art_id,
+        "sealed_generation": map_gen,
         "admission_token_mac": token_mac,
-        "witness_exec_hash": m_body["artifact_digest"],
+        "witness_exec_hash": art_digest,
         "evidence_class": "FixtureReadiness",
         "qualifies_g2_integration": False,
     }

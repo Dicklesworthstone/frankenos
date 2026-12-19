@@ -90,6 +90,20 @@ class Sec09UnitTests(unittest.TestCase):
         bad_perm["requested_mapping_perms"] = "RW"
         self.assertEqual(sec09.evaluate_admission_fixture(bad_perm)["code"], "InvalidMappingPerms")
 
+        # Omitted writable alias counter must fail closed instead of defaulting to 0.
+        omitted_alias = sec09.build_clean_fixture()
+        del omitted_alias["source_object_at_map"]["writable_dma_aliases"]
+        self.assertEqual(sec09.evaluate_admission_fixture(omitted_alias)["code"], "WritableAliasAtMapping")
+
+        # Bool-as-int generation spoofing and non-ASCII signature must fail closed without crashing.
+        bool_gen = sec09.build_clean_fixture()
+        bool_gen["source_object_at_map"]["sealed_generation"] = True
+        self.assertEqual(sec09.evaluate_admission_fixture(bool_gen)["code"], "StaleSealedGeneration")
+
+        uni_sig = sec09.build_clean_fixture()
+        uni_sig["channel_cert"]["root_sig"] = "mac256:é"
+        self.assertEqual(sec09.evaluate_admission_fixture(uni_sig)["code"], "InvalidChannelCertSignature")
+
 
 def run_e2e() -> int:
     run_id = f"sec09-{uuid.uuid4().hex[:10]}"

@@ -84,6 +84,12 @@ def sha256_file(path: Path) -> str:
     return sha256_bytes(path.read_bytes())
 
 
+def _const_eq(a: Any, b: Any) -> bool:
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def compute_merkle_root(leaves: list[tuple[str, str]]) -> str:
     """Compute a deterministic Merkle DAG root over sorted `(label, sha256_hex)` leaves."""
     if not leaves:
@@ -413,14 +419,23 @@ def verify_dsr_release(
     if not isinstance(env_body, dict) or not isinstance(env_sig, str):
         return fail("MalformedManifest", "missing envelope or signature", "manifest")
 
-    # 1. Verify outer bundle signature.
+    # 1. Verify outer bundle signature and schema.
     expected_env_sig = sign_bundle_envelope(signing_key, env_body)
-    if not hmac.compare_digest(expected_env_sig, env_sig):
+    if not _const_eq(expected_env_sig, env_sig):
         return fail("BundleSignatureInvalid", "outer release manifest signature mismatch", "manifest")
+    if type(env_body.get("schema")) is not int or env_body["schema"] != 1:
+        return fail("MalformedManifest", f"unsupported manifest schema {env_body.get('schema')!r}", "manifest")
 
     # 2. Enforce Standing Policy: DSR Only — Never GitHub Actions!
-    prov = str(env_body.get("provenance_tool", "")).lower()
-    if not prov or any(tok in prov for tok in FORBIDDEN_PROVENANCE_TOKENS):
+    raw_prov = env_body.get("provenance_tool")
+    if not isinstance(raw_prov, str) or not raw_prov.strip():
+        return fail(
+            "PolicyViolation",
+            f"forbidden or missing provenance_tool={raw_prov!r}; DSR only",
+            "provenance",
+        )
+    prov = raw_prov.lower()
+    if any(tok in prov for tok in FORBIDDEN_PROVENANCE_TOKENS):
         return fail(
             "PolicyViolation",
             f"forbidden or missing provenance_tool={prov!r}; DSR only",
@@ -429,9 +444,14 @@ def verify_dsr_release(
 
     # 3. Verify all required §32.9 artifacts and evidence files exist (`fos-fyhu`).
     missing_art = [name for name in REQUIRED_ARTIFACTS if not (bundle_dir / name).is_file()]
-    declared_missing = list(env_body.get("missing_artifacts", []))
+    raw_declared_missing = env_body.get("missing_artifacts")
+    if not isinstance(raw_declared_missing, list) or not all(
+        isinstance(x, str) for x in raw_declared_missing
+    ):
+        return fail("MalformedManifest", "missing_artifacts must be a list of strings", "manifest")
+    declared_missing = list(raw_declared_missing)
     all_missing = sorted(set(missing_art) | set(declared_missing))
-    if all_missing or not env_body.get("published", False):
+    if all_missing or env_body.get("published") is not True:
         return fail(
             "MissingRequiredArtifact",
             f"publication blocked; missing required artifacts: {all_missing}",
@@ -472,7 +492,7 @@ def verify_dsr_release(
         return fail("MalformedManifest", "missing evidence_files map", "evidence")
     for ev_name in ("constellation.lock", "unsafe_ledger.toml", "c_census.toml", "qualification_table.json"):
         actual_ev_sha = sha256_file(bundle_dir / ev_name)
-        if not hmac.compare_digest(actual_ev_sha, str(declared_evidence.get(ev_name, ""))):
+        if not _const_eq(actual_ev_sha, declared_evidence.get(ev_name)):
             return fail(
                 "EvidenceFileDigestMismatch",
                 f"evidence file {ev_name} digest does not match manifest",
@@ -484,6 +504,8 @@ def verify_dsr_release(
     qual_doc, qerr = _load_json_object(bundle_dir / "qualification_table.json")
     if qual_doc is None:
         return fail("MalformedQualificationTable", qerr or "invalid qualification_table.json", "qualification")
+    if type(qual_doc.get("schema")) is not int or qual_doc["schema"] != 1:
+        return fail("MalformedQualificationTable", "unsupported qualification_table schema", "qualification")
     if qual_doc.get("build_id") != build_id or qual_doc.get("source_commit") != source_commit:
         return fail(
             "QualificationIdentityMismatch",
@@ -515,8 +537,11 @@ def verify_dsr_release(
                 "qualification",
             )
         crit = row.get("criterion")
-        if isinstance(crit, str):
-            rows_by_criterion[crit] = row
+        if not isinstance(crit, str) or not crit:
+            return fail("MalformedQualificationTable", "qualification row missing criterion", "qualification")
+        if crit in rows_by_criterion:
+            return fail("DuplicateQualificationCriterion", f"duplicate qualification criterion {crit!r}", "qualification")
+        rows_by_criterion[crit] = row
     prov_row = rows_by_criterion.get("provenance:dsr_only_no_github_actions")
     if not prov_row or prov_row.get("verdict") != "passed":
         return fail(
@@ -535,8 +560,17 @@ def verify_dsr_release(
     bw_doc, bw_err = _load_json_object(bundle_dir / "build_witness.json")
     if bw_doc is None:
         return fail("MalformedBuildWitness", bw_err or "invalid build_witness.json", "witness")
-    bw_prov = str(bw_doc.get("provenance_tool", "")).lower()
-    if not bw_prov or any(tok in bw_prov for tok in FORBIDDEN_PROVENANCE_TOKENS) or bw_prov != prov:
+    if type(bw_doc.get("schema")) is not int or bw_doc["schema"] != 1:
+        return fail("MalformedBuildWitness", "unsupported build_witness schema", "witness")
+    raw_bw_prov = bw_doc.get("provenance_tool")
+    if not isinstance(raw_bw_prov, str) or not raw_bw_prov.strip():
+        return fail(
+            "PolicyViolation",
+            f"build_witness provenance_tool={raw_bw_prov!r} violates DSR-only or disagrees with manifest",
+            "witness",
+        )
+    bw_prov = raw_bw_prov.lower()
+    if any(tok in bw_prov for tok in FORBIDDEN_PROVENANCE_TOKENS) or bw_prov != prov:
         return fail(
             "PolicyViolation",
             f"build_witness provenance_tool={bw_prov!r} violates DSR-only or disagrees with manifest",
@@ -572,9 +606,9 @@ def verify_dsr_release(
             sha_line = sha_path.read_text(encoding="utf-8").strip().split()
         except (OSError, UnicodeDecodeError) as exc:
             return fail("ChecksumMismatch", f"{name}.sha256 unreadable: {exc}", "checksum")
-        if len(sha_line) != 2 or not hmac.compare_digest(sha_line[0], actual_sha) or sha_line[1] != name:
+        if len(sha_line) != 2 or not _const_eq(sha_line[0], actual_sha) or sha_line[1] != name:
             return fail("ChecksumMismatch", f"{name}.sha256 does not match disk bytes", "checksum")
-        if not hmac.compare_digest(str(env_artifacts.get(name, "")), actual_sha):
+        if not _const_eq(env_artifacts.get(name), actual_sha):
             return fail("ManifestChecksumMismatch", f"manifest digest mismatch for {name}", "checksum")
         qrow = rows_by_criterion.get(f"artifact:{name}")
         if not qrow or qrow.get("verdict") != "passed" or qrow.get("sha256") != actual_sha:
@@ -587,13 +621,15 @@ def verify_dsr_release(
         sig_doc, serr = _load_json_object(sig_path)
         if sig_doc is None:
             return fail("MalformedSignature", serr or f"invalid {name}.sig.json", "signature")
+        if type(sig_doc.get("schema")) is not int or sig_doc["schema"] != 1:
+            return fail("MalformedSignature", f"unsupported {name}.sig.json schema", "signature")
         # Catch pairing a valid checksum with a signature from another build (`fos-xbbp`)!
         if (
-            not hmac.compare_digest(str(sig_doc.get("build_id") or ""), build_id)
-            or not hmac.compare_digest(str(sig_doc.get("candidate_digest") or ""), candidate_digest)
-            or not hmac.compare_digest(str(sig_doc.get("build_witness_root") or ""), declared_root)
-            or not hmac.compare_digest(str(sig_doc.get("artifact") or ""), name)
-            or not hmac.compare_digest(str(sig_doc.get("sha256") or ""), actual_sha)
+            not _const_eq(sig_doc.get("build_id"), build_id)
+            or not _const_eq(sig_doc.get("candidate_digest"), candidate_digest)
+            or not _const_eq(sig_doc.get("build_witness_root"), declared_root)
+            or not _const_eq(sig_doc.get("artifact"), name)
+            or not _const_eq(sig_doc.get("sha256"), actual_sha)
         ):
             return fail(
                 "CrossBuildSignatureMismatch",
@@ -608,9 +644,9 @@ def verify_dsr_release(
             artifact_sha256=actual_sha,
             build_witness_root=declared_root,
         )
-        if not hmac.compare_digest(expected_sig, str(sig_doc.get("signature", ""))):
+        if not _const_eq(expected_sig, sig_doc.get("signature")):
             return fail("ArtifactSignatureInvalid", f"invalid cryptographic signature for {name}", "signature")
-        if not hmac.compare_digest(expected_sig, str(env_sigs.get(name, ""))):
+        if not _const_eq(expected_sig, env_sigs.get(name)):
             return fail("ManifestSignatureMismatch", f"manifest signature differs from {name}.sig.json", "signature")
 
         # If `fos-image` binary is provided, also run real GPT/Ed25519 verification on guest images!
@@ -633,13 +669,13 @@ def verify_dsr_release(
         return fail("BuildWitnessLeavesMismatch", "build_witness.json leaves disagree with verified inputs", "witness")
 
     recomputed_root = compute_merkle_root(recomputed_leaves)
-    if not hmac.compare_digest(recomputed_root, declared_root):
+    if not _const_eq(recomputed_root, declared_root):
         return fail("BuildWitnessRootMismatch", "recomputed Merkle root does not match declared root", "witness")
 
     expected_cand = sha256_bytes(
         f"FOS-CANDIDATE-V1:{build_id}:{source_commit}:{recomputed_root}".encode("utf-8")
     )
-    if not hmac.compare_digest(expected_cand, candidate_digest):
+    if not _const_eq(expected_cand, candidate_digest):
         return fail("CandidateDigestMismatch", "recomputed candidate_digest mismatch", "witness")
 
     return {

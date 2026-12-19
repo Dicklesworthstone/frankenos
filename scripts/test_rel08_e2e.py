@@ -87,6 +87,14 @@ class Rel08UnitTests(unittest.TestCase):
                              "ReferenceSyntaxDrift")
         changed = dict(ref1, markdown=ref1["markdown"].replace("--rel-path", "--obsolete"))
         self.assertEqual(rel08.verify_reference_matches_nerve(nerve_text, changed, "lease.nerve")["status"], "failed")
+        self.assertEqual(
+            rel08.verify_reference_matches_nerve(nerve_text, dict(ref1, version=True), "lease.nerve")["code"],
+            "ReferenceSyntaxDrift",
+        )
+        self.assertEqual(
+            rel08.verify_reference_matches_nerve(nerve_text, dict(ref1, methods=None), "lease.nerve")["code"],
+            "ReferenceSyntaxDrift",
+        )
         real = rel08.check_generated_reference(self.binary, SOURCE, None, False)
         self.assertEqual(real["methods_verified"], 4)
         renamed = rel08.check_generated_reference(self.binary, SOURCE, None, True)
