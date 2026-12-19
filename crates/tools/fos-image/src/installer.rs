@@ -83,8 +83,54 @@ fn escape_json_string(s: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallCutStage {
     BeforeWrite,
+    AfterSlotAWrite,
+    AfterSlotBWrite,
     AfterTempStagingBeforeSwap,
+    AfterImageSwapBeforeProvisioning,
     Complete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawImageComparison {
+    pub identical: bool,
+    pub bytes_a: usize,
+    pub bytes_b: usize,
+    pub sha256_a: String,
+    pub sha256_b: String,
+    pub first_diff_offset: Option<usize>,
+    pub byte_a: Option<u8>,
+    pub byte_b: Option<u8>,
+    pub enclosing_partition: Option<String>,
+}
+
+impl RawImageComparison {
+    pub fn to_canonical_json(&self) -> String {
+        let opt_usize = |v: Option<usize>| match v {
+            Some(n) => n.to_string(),
+            None => "null".to_string(),
+        };
+        let opt_u8 = |v: Option<u8>| match v {
+            Some(n) => n.to_string(),
+            None => "null".to_string(),
+        };
+        let opt_str = |v: Option<&str>| match v {
+            Some(s) => format!("\"{}\"", escape_json_string(s)),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"byte_a\":{},\"byte_b\":{},\"bytes_a\":{},\"bytes_b\":{},\"enclosing_partition\":{},\"first_diff_offset\":{},\"identical\":{},\"sha256_a\":\"{}\",\"sha256_b\":\"{}\",\"status\":\"{}\"}}",
+            opt_u8(self.byte_a),
+            opt_u8(self.byte_b),
+            self.bytes_a,
+            self.bytes_b,
+            opt_str(self.enclosing_partition.as_deref()),
+            opt_usize(self.first_diff_offset),
+            self.identical,
+            self.sha256_a,
+            self.sha256_b,
+            if self.identical { "passed" } else { "diverged" },
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,6 +272,75 @@ pub fn build_reproducible_for_env(
     build_guest_image(spec).map_err(|e| InstallerError::VerificationFailed(e.to_string()))
 }
 
+fn localize_partition(img: &[u8], offset: usize) -> Option<String> {
+    match validate_gpt_image(img) {
+        Ok(gpt) => {
+            for p in &gpt.partitions {
+                let start = p.byte_offset();
+                let end = start.saturating_add(p.byte_len());
+                if offset >= start && offset < end {
+                    return Some(p.name.to_string());
+                }
+            }
+            if offset < 34 * 512 {
+                Some("PRIMARY-GPT".to_string())
+            } else {
+                Some("BACKUP-GPT-OR-GAP".to_string())
+            }
+        }
+        Err(_) => Some("UNPARSED-IMAGE".to_string()),
+    }
+}
+
+/// Compare two raw image buffers byte for byte without requiring a shared in-process spec
+/// (`fos-1ga3` cross-host artifact comparison). Localizes the first differing byte offset
+/// and enclosing GPT partition when any byte diverges.
+pub fn compare_raw_images(img_a: &[u8], img_b: &[u8]) -> RawImageComparison {
+    let sha256_a = hex_encode(&sha256(img_a));
+    let sha256_b = hex_encode(&sha256(img_b));
+    if img_a == img_b {
+        return RawImageComparison {
+            identical: true,
+            bytes_a: img_a.len(),
+            bytes_b: img_b.len(),
+            sha256_a,
+            sha256_b,
+            first_diff_offset: None,
+            byte_a: None,
+            byte_b: None,
+            enclosing_partition: None,
+        };
+    }
+
+    let min_len = img_a.len().min(img_b.len());
+    let first_diff = (0..min_len)
+        .find(|&i| img_a[i] != img_b[i])
+        .unwrap_or(min_len);
+    let enclosing_partition = localize_partition(img_a, first_diff);
+
+    RawImageComparison {
+        identical: false,
+        bytes_a: img_a.len(),
+        bytes_b: img_b.len(),
+        sha256_a,
+        sha256_b,
+        first_diff_offset: Some(first_diff),
+        byte_a: img_a.get(first_diff).copied(),
+        byte_b: img_b.get(first_diff).copied(),
+        enclosing_partition,
+    }
+}
+
+/// Read two image files from disk and compare them byte for byte (`fos-image compare-images`).
+pub fn compare_image_files(path_a: &Path, path_b: &Path) -> Result<RawImageComparison, String> {
+    let img_a = fs::read(path_a).map_err(|e| format!("read {}: {e}", path_a.display()))?;
+    let img_b = fs::read(path_b).map_err(|e| format!("read {}: {e}", path_b.display()))?;
+    if img_a.is_empty() || img_b.is_empty() {
+        return Err("image inputs must be non-empty".to_string());
+    }
+    Ok(compare_raw_images(&img_a, &img_b))
+}
+
 /// Compare two independently built images byte for byte and localize the exact
 /// first differing offset, enclosing GPT partition, and generating input (`fos-1ga3`).
 pub fn compare_independent_builds(
@@ -234,45 +349,17 @@ pub fn compare_independent_builds(
     img_b: &[u8],
     spec_b: &ImageBuildSpec,
 ) -> DoubleBuildComparison {
-    let sha256_a = hex_encode(&sha256(img_a));
-    let sha256_b = hex_encode(&sha256(img_b));
-    if img_a == img_b {
+    let raw = compare_raw_images(img_a, img_b);
+    if raw.identical {
         return DoubleBuildComparison {
             identical: true,
-            sha256_a,
-            sha256_b,
+            sha256_a: raw.sha256_a,
+            sha256_b: raw.sha256_b,
             first_diff_offset: None,
             enclosing_partition: None,
             attributed_input: None,
         };
     }
-
-    let min_len = img_a.len().min(img_b.len());
-    let first_diff = (0..min_len)
-        .find(|&i| img_a[i] != img_b[i])
-        .unwrap_or(min_len);
-
-    let enclosing_partition = match validate_gpt_image(img_a) {
-        Ok(gpt) => {
-            let mut found = None;
-            for p in &gpt.partitions {
-                let start = p.byte_offset();
-                let end = start.saturating_add(p.byte_len());
-                if first_diff >= start && first_diff < end {
-                    found = Some(p.name.to_string());
-                    break;
-                }
-            }
-            found.or_else(|| {
-                if first_diff < 34 * 512 {
-                    Some("PRIMARY-GPT".to_string())
-                } else {
-                    Some("BACKUP-GPT-OR-GAP".to_string())
-                }
-            })
-        }
-        Err(_) => Some("UNPARSED-IMAGE".to_string()),
-    };
 
     let attributed_input = if spec_a.constellation_lock_sha256 != spec_b.constellation_lock_sha256
     {
@@ -297,18 +384,19 @@ pub fn compare_independent_builds(
 
     DoubleBuildComparison {
         identical: false,
-        sha256_a,
-        sha256_b,
-        first_diff_offset: Some(first_diff),
-        enclosing_partition,
+        sha256_a: raw.sha256_a,
+        sha256_b: raw.sha256_b,
+        first_diff_offset: raw.first_diff_offset,
+        enclosing_partition: raw.enclosing_partition,
         attributed_input,
     }
 }
 
 /// Atomically install a built guest image into a disposable `.img` target with
 /// crash-cut injection (`fos-dv1w`) and separate external host provisioning
-/// (`§21.5`). Uses write-temp-then-rename so ANY cut before completion leaves
-/// the prior valid image completely untouched and verifiable!
+/// (`§21.5`). Uses write-temp-then-rename (and non-committed Slot-B staging for
+/// slot-level cuts) so ANY cut leaves either the intact prior layout or the
+/// complete new layout verifiable, never touching a real device!
 pub fn install_to_disposable_image(
     target_img: &Path,
     provisioning_sidecar: &Path,
@@ -324,6 +412,51 @@ pub fn install_to_disposable_image(
 
     let tmp_path = target_img.with_extension("img.staging");
     reject_non_regular_staging(&tmp_path)?;
+
+    if cut == InstallCutStage::AfterSlotAWrite {
+        // Power cut immediately after writing GPT + ESP + SLOT-A into staging, before SLOT-B
+        // or atomic swap: discard torn staging; prior target_img stays 100% intact!
+        let gpt = validate_gpt_image(&built.image_bytes)
+            .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
+        let slot_a_end = gpt
+            .partition("SLOT-A")
+            .map(|p| p.byte_offset().saturating_add(p.byte_len()))
+            .unwrap_or(built.image_bytes.len() / 2)
+            .min(built.image_bytes.len());
+        fs::write(&tmp_path, &built.image_bytes[..slot_a_end])
+            .map_err(|e| InstallerError::Io(e.to_string()))?;
+        let _ = fs::remove_file(&tmp_path);
+        return Err(InstallerError::InstallInterrupted(cut));
+    }
+
+    if cut == InstallCutStage::AfterSlotBWrite {
+        // Power cut after writing candidate bytes into inactive SLOT-B of the existing disposable
+        // image (before flipping COLD-JOURNAL away from SLOT-A): active SLOT-A remains committed
+        // and verifiable, while a half-written inactive SLOT-B never corrupts the active slot!
+        if target_img.exists() {
+            let mut existing =
+                fs::read(target_img).map_err(|e| InstallerError::Io(e.to_string()))?;
+            let dst_gpt = validate_gpt_image(&existing)
+                .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
+            let src_gpt = validate_gpt_image(&built.image_bytes)
+                .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
+            if let (Some(dst_b), Some(src_a)) =
+                (dst_gpt.partition("SLOT-B"), src_gpt.partition("SLOT-A"))
+            {
+                let dst_start = dst_b.byte_offset();
+                let src_start = src_a.byte_offset();
+                // Write a torn prefix (half of SLOT-B) into the inactive slot only.
+                let half_len = (dst_b.byte_len().min(src_a.byte_len())) / 2;
+                existing[dst_start..dst_start + half_len]
+                    .copy_from_slice(&built.image_bytes[src_start..src_start + half_len]);
+                fs::write(&tmp_path, &existing).map_err(|e| InstallerError::Io(e.to_string()))?;
+                fs::rename(&tmp_path, target_img)
+                    .map_err(|e| InstallerError::Io(e.to_string()))?;
+            }
+        }
+        return Err(InstallerError::InstallInterrupted(cut));
+    }
+
     fs::write(&tmp_path, &built.image_bytes).map_err(|e| InstallerError::Io(e.to_string()))?;
 
     if cut == InstallCutStage::AfterTempStagingBeforeSwap {
@@ -338,6 +471,12 @@ pub fn install_to_disposable_image(
         .map_err(|e| InstallerError::Io(e.to_string()))?;
 
     fs::rename(&tmp_path, target_img).map_err(|e| InstallerError::Io(e.to_string()))?;
+    if cut == InstallCutStage::AfterImageSwapBeforeProvisioning {
+        // Power cut after atomic image swap but before external provisioning sidecar rename:
+        // the complete new image layout is already intact and verifiable!
+        let _ = fs::remove_file(&sidecar_tmp);
+        return Err(InstallerError::InstallInterrupted(cut));
+    }
     // Write host-specific provisioning strictly OUTSIDE the reproducible image!
     fs::rename(&sidecar_tmp, provisioning_sidecar)
         .map_err(|e| InstallerError::Io(e.to_string()))?;
@@ -425,10 +564,11 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
             )
             .map_err(|e| e.to_string())?;
 
-            // Cut upgrade to v2 at BeforeWrite and AfterTempStagingBeforeSwap ->
-            // disposable image MUST still verify cleanly as intact v1!
+            // Cut upgrade to v2 at BeforeWrite, AfterSlotAWrite, AfterTempStagingBeforeSwap ->
+            // disposable image MUST remain byte-identical to intact v1 and verify cleanly!
             for cut in [
                 InstallCutStage::BeforeWrite,
+                InstallCutStage::AfterSlotAWrite,
                 InstallCutStage::AfterTempStagingBeforeSwap,
             ] {
                 let res = install_to_disposable_image(&img_path, &prov_path, &built_v2, &prov, cut);
@@ -448,6 +588,70 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
                     &spec_v1.journal_key,
                 )
                 .map_err(|e| e.to_string())?;
+            }
+
+            // Cut after writing a torn inactive SLOT-B prefix -> active SLOT-A (v1) MUST remain
+            // 100% recoverable and verifiable!
+            let res_b = install_to_disposable_image(
+                &img_path,
+                &prov_path,
+                &built_v2,
+                &prov,
+                InstallCutStage::AfterSlotBWrite,
+            );
+            if !matches!(
+                res_b,
+                Err(InstallerError::InstallInterrupted(
+                    InstallCutStage::AfterSlotBWrite
+                ))
+            ) {
+                return Err(format!("expected AfterSlotBWrite interrupt, got {res_b:?}"));
+            }
+            let after_slot_b = fs::read(&img_path).map_err(|e| e.to_string())?;
+            let recovered_v1 = verify_candidate_image(
+                &after_slot_b,
+                Arch::X86_64,
+                Some(built_v1.layout_identity),
+                &[pubkey],
+                1,
+                &spec_v1.journal_key,
+            )
+            .map_err(|e| e.to_string())?;
+            if recovered_v1.payload_sha256 != built_v1.payload_sha256 {
+                return Err("AfterSlotBWrite cut corrupted active SLOT-A payload".into());
+            }
+
+            // Cut after atomic image swap before external provisioning sidecar rename ->
+            // complete new v2 layout MUST already verify cleanly!
+            let res_swap = install_to_disposable_image(
+                &img_path,
+                &prov_path,
+                &built_v2,
+                &prov,
+                InstallCutStage::AfterImageSwapBeforeProvisioning,
+            );
+            if !matches!(
+                res_swap,
+                Err(InstallerError::InstallInterrupted(
+                    InstallCutStage::AfterImageSwapBeforeProvisioning
+                ))
+            ) {
+                return Err(format!(
+                    "expected AfterImageSwapBeforeProvisioning interrupt, got {res_swap:?}"
+                ));
+            }
+            let after_swap = fs::read(&img_path).map_err(|e| e.to_string())?;
+            let swap_v2 = verify_candidate_image(
+                &after_swap,
+                Arch::X86_64,
+                Some(built_v2.layout_identity),
+                &[pubkey],
+                1,
+                &spec_v2.journal_key,
+            )
+            .map_err(|e| e.to_string())?;
+            if swap_v2.payload_sha256 != built_v2.payload_sha256 {
+                return Err("AfterImageSwapBeforeProvisioning cut left invalid v2 layout".into());
             }
 
             // Complete install of v2 -> verifies cleanly as v2, and host provisioning stays external!
@@ -480,7 +684,7 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
                 return Err("disposable installer verification or provisioning separation failed".into());
             }
 
-            Ok("{\"status\":\"passed\",\"unit\":\"fos-dv1w\",\"real_devices_refused\":6,\"cuts_verified\":2,\"complete_install_verified\":true,\"host_provisioning_external\":true}".into())
+            Ok("{\"status\":\"passed\",\"unit\":\"fos-dv1w\",\"real_devices_refused\":6,\"cuts_verified\":5,\"complete_install_verified\":true,\"host_provisioning_external\":true}".into())
         }
 
         "fos-1ga3" => {

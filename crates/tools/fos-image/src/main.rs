@@ -8,6 +8,7 @@
 //!   fos-image inspect-journal --image <path> [--expected-gen <u64>] [--expected-slot <1|2>] [--expected-state <idle|staged|trial>] [--expected-remaining <u8>] [--expected-excluded <u64>]
 //!   fos-image rel01 <case-id>
 //!   fos-image rel01-g3 <case-id|all>
+//!   fos-image compare-images --a <path> --b <path>
 //!   fos-image sta08 <case-id|all>
 
 #![forbid(unsafe_code)]
@@ -29,7 +30,7 @@ use fos_image::gpt::{
     LayoutError, QEMU_ESP_BYTES, QEMU_IMAGE_SECTORS, SECTOR_SIZE, default_partition_specs,
     validate_gpt_image, write_gpt_tables,
 };
-use fos_image::installer::validate_disposable_target;
+use fos_image::installer::{compare_image_files, validate_disposable_target};
 use fos_image::journal::{
     ColdUpdateJournal, DebitOutcome, JOURNAL_SEGMENT_BYTES, JournalError, JournalState, SlotId,
 };
@@ -1073,13 +1074,47 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_compare_images(args: &[String]) -> Result<bool, String> {
+    let mut path_a: Option<PathBuf> = None;
+    let mut path_b: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--a" if i + 1 < args.len() && path_a.is_none() => {
+                path_a = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--b" if i + 1 < args.len() && path_b.is_none() => {
+                path_b = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => return Err(format!("unknown compare-images argument: {other}")),
+        }
+    }
+    let a = path_a.ok_or("missing --a <path>")?;
+    let b = path_b.ok_or("missing --b <path>")?;
+    let cmp = compare_image_files(&a, &b)?;
+    println!("{}", cmp.to_canonical_json());
+    Ok(cmp.identical)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: fos-image <build|verify|stage-trial|inspect-journal|rel01|rel01-g3|sta08> ..."
+            "usage: fos-image <build|verify|stage-trial|inspect-journal|compare-images|rel01|rel01-g3|sta08> ..."
         );
         return ExitCode::from(2);
+    }
+    if args[1] == "compare-images" {
+        return match cmd_compare_images(&args[2..]) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(2)
+            }
+        };
     }
     let res = match args[1].as_str() {
         "build" => cmd_build(&args[2..]),
