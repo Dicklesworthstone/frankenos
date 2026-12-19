@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use crate::sha256::{ct_eq, wipe_bytes};
+use crate::sha256::{ct_eq, wipe_bytes, wipe_u32s, wipe_u64s};
 
 pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
@@ -53,7 +53,7 @@ fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
 
 /// RFC 8439 §2.3 ChaCha20 block function.
 pub fn chacha20_block(key: &[u8; KEY_LEN], counter: u32, nonce: &[u8; NONCE_LEN]) -> [u8; 64] {
-    let initial = [
+    let mut initial = [
         CHACHA_CONSTANTS[0],
         CHACHA_CONSTANTS[1],
         CHACHA_CONSTANTS[2],
@@ -91,6 +91,8 @@ pub fn chacha20_block(key: &[u8; KEY_LEN], counter: u32, nonce: &[u8; NONCE_LEN]
         let word = working[i].wrapping_add(initial[i]);
         out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
     }
+    wipe_u32s(&mut working);
+    wipe_u32s(&mut initial);
     out
 }
 
@@ -315,9 +317,9 @@ impl Poly1305 {
 
         wipe_bytes(&mut self.pad);
         wipe_bytes(&mut self.buf);
-        self.r = [0u64; 5];
-        self.s5 = [0u64; 4];
-        self.h = [0u64; 5];
+        wipe_u64s(&mut self.r);
+        wipe_u64s(&mut self.s5);
+        wipe_u64s(&mut self.h);
         tag
     }
 }
@@ -326,9 +328,9 @@ impl Drop for Poly1305 {
     fn drop(&mut self) {
         wipe_bytes(&mut self.pad);
         wipe_bytes(&mut self.buf);
-        self.r = [0u64; 5];
-        self.s5 = [0u64; 4];
-        self.h = [0u64; 5];
+        wipe_u64s(&mut self.r);
+        wipe_u64s(&mut self.s5);
+        wipe_u64s(&mut self.h);
         self.buf_len = 0;
     }
 }

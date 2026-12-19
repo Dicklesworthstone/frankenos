@@ -95,21 +95,41 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// Safe-Rust secret overwrite helper.
 ///
 /// Honest non-claim boundary: under `#![forbid(unsafe_code)]`, safe Rust cannot
 /// issue `core::ptr::write_volatile` or an inline compiler barrier. This helper
-/// zeroes the buffer in place and issues an atomic `SeqCst` compiler fence; hard
-/// dead-store-elimination guarantees for live kernel frames live in the ledgered
-/// `fos-sys-mem` boundary crate (Doctrine #1).
+/// zeroes the buffer in place, passes it through `core::hint::black_box`, and
+/// issues an atomic `SeqCst` compiler fence; hard dead-store-elimination
+/// guarantees for live kernel frames live in the ledgered `fos-sys-mem`
+/// boundary crate (Doctrine #1).
 #[inline(never)]
 pub fn wipe_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         *b = 0;
     }
+    core::hint::black_box(&mut *buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+pub(crate) fn wipe_u32s(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        *w = 0;
+    }
+    core::hint::black_box(&mut *buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+pub(crate) fn wipe_u64s(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        *w = 0;
+    }
+    core::hint::black_box(&mut *buf);
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
@@ -183,6 +203,7 @@ impl Sha256 {
         state[5] = state[5].wrapping_add(f);
         state[6] = state[6].wrapping_add(g);
         state[7] = state[7].wrapping_add(h);
+        wipe_u32s(&mut w);
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
@@ -233,7 +254,16 @@ impl Sha256 {
             out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
         }
         wipe_bytes(&mut self.block);
+        wipe_u32s(&mut self.state);
         out
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.block);
+        wipe_u32s(&mut self.state);
+        self.block_len = 0;
     }
 }
 
@@ -279,10 +309,11 @@ impl HmacSha256 {
     }
 
     pub fn finalize(mut self) -> [u8; DIGEST_LEN] {
-        let inner_hash = self.inner.clone().finalize();
+        let mut inner_hash = self.inner.clone().finalize();
         let mut outer = Sha256::new();
         outer.update(&self.outer_pad);
         outer.update(&inner_hash);
+        wipe_bytes(&mut inner_hash);
         wipe_bytes(&mut self.outer_pad);
         outer.finalize()
     }
@@ -292,7 +323,7 @@ impl Drop for HmacSha256 {
     fn drop(&mut self) {
         wipe_bytes(&mut self.outer_pad);
         wipe_bytes(&mut self.inner.block);
-        self.inner.state = [0u32; 8];
+        wipe_u32s(&mut self.inner.state);
     }
 }
 

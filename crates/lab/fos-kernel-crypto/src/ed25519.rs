@@ -3,6 +3,7 @@
 
 use core::fmt;
 
+use crate::sha256::ct_eq;
 use crate::sha512::Sha512;
 
 const MASK51: u64 = (1u64 << 51) - 1;
@@ -280,7 +281,7 @@ impl Fe {
     }
 
     fn eq_canonical(self, rhs: Self) -> bool {
-        self.to_bytes() == rhs.to_bytes()
+        ct_eq(&self.to_bytes(), &rhs.to_bytes())
     }
 }
 

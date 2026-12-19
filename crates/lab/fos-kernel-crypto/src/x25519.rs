@@ -356,12 +356,13 @@ pub fn diffie_hellman(
     secret: &[u8; KEY_LEN],
     peer_public: &[u8; KEY_LEN],
 ) -> Result<[u8; KEY_LEN], X25519Error> {
-    let shared = x25519_raw(secret, peer_public);
+    let mut shared = x25519_raw(secret, peer_public);
     let mut acc = 0u8;
     for &b in &shared {
         acc |= b;
     }
-    if acc == 0 {
+    if core::hint::black_box(acc) == 0 {
+        wipe_bytes(&mut shared);
         Err(X25519Error::LowOrderPoint)
     } else {
         Ok(shared)

@@ -197,13 +197,14 @@ impl HpkeSenderContext {
         if self.wiped {
             return Err(HpkeError::ContextWiped);
         }
-        let nonce = compute_nonce(&self.base_nonce, self.seq)?;
-        let tag = chacha20poly1305::seal_in_place(&self.key, &nonce, aad_slices, buffer).map_err(
-            |e| match e {
+        let mut nonce = compute_nonce(&self.base_nonce, self.seq)?;
+        let tag_res = chacha20poly1305::seal_in_place(&self.key, &nonce, aad_slices, buffer)
+            .map_err(|e| match e {
                 AeadError::MessageTooLong => HpkeError::MessageTooLong,
                 AeadError::AuthenticationFailed => HpkeError::AuthenticationFailed,
-            },
-        )?;
+            });
+        wipe_bytes(&mut nonce);
+        let tag = tag_res?;
         self.seq = self
             .seq
             .checked_add(1)
@@ -273,19 +274,20 @@ impl HpkeReceiverContext {
             wipe_bytes(buffer);
             return Err(HpkeError::ContextWiped);
         }
-        let nonce = match compute_nonce(&self.base_nonce, self.seq) {
+        let mut nonce = match compute_nonce(&self.base_nonce, self.seq) {
             Ok(n) => n,
             Err(err) => {
                 wipe_bytes(buffer);
                 return Err(err);
             }
         };
-        chacha20poly1305::open_in_place(&self.key, &nonce, aad_slices, buffer, tag).map_err(
-            |e| match e {
+        let open_res = chacha20poly1305::open_in_place(&self.key, &nonce, aad_slices, buffer, tag)
+            .map_err(|e| match e {
                 AeadError::MessageTooLong => HpkeError::MessageTooLong,
                 AeadError::AuthenticationFailed => HpkeError::AuthenticationFailed,
-            },
-        )?;
+            });
+        wipe_bytes(&mut nonce);
+        open_res?;
         self.seq = self
             .seq
             .checked_add(1)

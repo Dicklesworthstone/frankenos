@@ -1,6 +1,8 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]` scalar BLAKE3 implementation
 //! following the official BLAKE3 specification (2021-11-02).
 
+use crate::sha256::{wipe_bytes, wipe_u32s};
+
 pub const OUT_LEN: usize = 32;
 pub const KEY_LEN: usize = 32;
 const BLOCK_LEN: usize = 64;
@@ -381,6 +383,18 @@ impl Hasher {
             );
         }
         output.root_output_bytes(out_slice);
+    }
+}
+
+impl Drop for Hasher {
+    fn drop(&mut self) {
+        wipe_u32s(&mut self.key_words);
+        wipe_u32s(&mut self.chunk_state.chaining_value);
+        wipe_bytes(&mut self.chunk_state.block);
+        for cv in &mut self.cv_stack {
+            wipe_u32s(cv);
+        }
+        self.cv_stack_len = 0;
     }
 }
 

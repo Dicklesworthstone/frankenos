@@ -1,6 +1,8 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]` FIPS 180-4 SHA-512 implementation
 //! used by RFC 8032 Ed25519 signature verification.
 
+use crate::sha256::{wipe_bytes, wipe_u64s};
+
 const INITIAL_STATE: [u64; 8] = [
     0x6a09_e667_f3bc_c908,
     0xbb67_ae85_84ca_a73b,
@@ -160,6 +162,8 @@ impl Sha512 {
         for (i, word) in self.state.iter().enumerate() {
             out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_be_bytes());
         }
+        wipe_bytes(&mut self.buf);
+        wipe_u64s(&mut self.state);
         out
     }
 
@@ -217,6 +221,15 @@ impl Sha512 {
         self.state[5] = self.state[5].wrapping_add(f);
         self.state[6] = self.state[6].wrapping_add(g);
         self.state[7] = self.state[7].wrapping_add(h);
+        wipe_u64s(&mut w);
+    }
+}
+
+impl Drop for Sha512 {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.buf);
+        wipe_u64s(&mut self.state);
+        self.buf_len = 0;
     }
 }
 
