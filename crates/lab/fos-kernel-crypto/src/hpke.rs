@@ -273,7 +273,13 @@ impl HpkeReceiverContext {
             wipe_bytes(buffer);
             return Err(HpkeError::ContextWiped);
         }
-        let nonce = compute_nonce(&self.base_nonce, self.seq)?;
+        let nonce = match compute_nonce(&self.base_nonce, self.seq) {
+            Ok(n) => n,
+            Err(err) => {
+                wipe_bytes(buffer);
+                return Err(err);
+            }
+        };
         chacha20poly1305::open_in_place(&self.key, &nonce, aad_slices, buffer, tag).map_err(
             |e| match e {
                 AeadError::MessageTooLong => HpkeError::MessageTooLong,

@@ -322,6 +322,17 @@ impl Poly1305 {
     }
 }
 
+impl Drop for Poly1305 {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.pad);
+        wipe_bytes(&mut self.buf);
+        self.r = [0u64; 5];
+        self.s5 = [0u64; 4];
+        self.h = [0u64; 5];
+        self.buf_len = 0;
+    }
+}
+
 pub fn poly1305_mac(one_time_key: &[u8; 32], message: &[u8]) -> [u8; TAG_LEN] {
     let mut mac = Poly1305::new(one_time_key);
     mac.update(message);

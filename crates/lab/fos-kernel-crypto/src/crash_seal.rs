@@ -471,8 +471,13 @@ pub fn open_envelope(
     let mut inner_tag = [0u8; N_T];
     inner_tag.copy_from_slice(&envelope[ct_end..tag_end]);
 
-    let mut receiver = hpke::setup_base_receiver(&enc, recipient_sk, &hpke_info)
-        .map_err(|_| CrashSealError::InnerAuthenticationFailed)?;
+    let mut receiver = match hpke::setup_base_receiver(&enc, recipient_sk, &hpke_info) {
+        Ok(r) => r,
+        Err(_) => {
+            wipe_bytes(&mut out_plain[..payload_len]);
+            return Err(CrashSealError::InnerAuthenticationFailed);
+        }
+    };
 
     out_plain[..payload_len].copy_from_slice(&envelope[enc_end..ct_end]);
     receiver

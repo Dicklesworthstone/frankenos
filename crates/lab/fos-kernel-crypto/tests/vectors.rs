@@ -3,13 +3,13 @@
 
 use fos_kernel_crypto::blake3::{self, Hasher};
 use fos_kernel_crypto::chacha20poly1305::{self, AeadError};
-use fos_kernel_crypto::csprng::{
-    AT_RANDOM_LEN, BootCsprng, CsprngError, MAX_SINGLE_CALL_BYTES, derive_boot_csprng_seed,
-    getrandom_checked, take_handoff_seed,
-};
 use fos_kernel_crypto::crash_seal::{
     self, CrashSealError, PrearmedCrashSlot, PrearmedCrashSpec, SlotState, envelope_len,
     open_envelope, verify_outer_envelope,
+};
+use fos_kernel_crypto::csprng::{
+    AT_RANDOM_LEN, BootCsprng, CsprngError, MAX_SINGLE_CALL_BYTES, derive_boot_csprng_seed,
+    getrandom_checked, take_handoff_seed,
 };
 use fos_kernel_crypto::ed25519::{self, VerifyError};
 use fos_kernel_crypto::hpke::{self, HpkeError};
@@ -495,14 +495,8 @@ fn verify_fos_4954o_boot_csprng_controls() {
     assert_ne!(at_rand_a, [0u8; AT_RANDOM_LEN]);
     let mut stream_a = [0u8; 96];
     let mut stream_b = [0u8; 96];
-    assert_eq!(
-        getrandom_checked(Some(&mut proc1_a), &mut stream_a),
-        Ok(96)
-    );
-    assert_eq!(
-        getrandom_checked(Some(&mut proc1_b), &mut stream_b),
-        Ok(96)
-    );
+    assert_eq!(getrandom_checked(Some(&mut proc1_a), &mut stream_a), Ok(96));
+    assert_eq!(getrandom_checked(Some(&mut proc1_b), &mut stream_b), Ok(96));
     assert_eq!(stream_a, stream_b);
     assert_ne!(&stream_a[..AT_RANDOM_LEN], &at_rand_a[..]);
 
@@ -976,4 +970,27 @@ fn crash_seal_plan_31_5_prearmed_single_use_and_rel06_controls() {
         Err(CrashSealError::InnerAuthenticationFailed)
     );
     assert!(inner_buf.iter().all(|&b| b == 0));
+
+    // 8. Re-MACed envelope with low-order all-zero `enc` fails setup_base_receiver AND wipes `out_plain`.
+    let mut forged_low_order_enc = envelope;
+    let enc_start = crash_seal::MARKER_LEN + crash_seal::HEADER_LEN;
+    forged_low_order_enc[enc_start..enc_start + 32].fill(0);
+    let mac_off = forged_low_order_enc.len() - crash_seal::OUTER_MAC_LEN;
+    let mut mac = sha256::HmacSha256::new(&outer_mac_key);
+    mac.update(b"FOS-CRASH-OUTER-MAC-v1");
+    mac.update(&forged_low_order_enc[crash_seal::MARKER_LEN..mac_off]);
+    let new_mac = mac.finalize();
+    forged_low_order_enc[mac_off..].copy_from_slice(&new_mac);
+    assert!(verify_outer_envelope(&forged_low_order_enc, &outer_mac_key).is_ok());
+    let mut low_order_buf = vec![0xeeu8; canary_payload.len()];
+    assert_eq!(
+        open_envelope(
+            &forged_low_order_enc,
+            &recipient_sk,
+            &outer_mac_key,
+            &mut low_order_buf,
+        ),
+        Err(CrashSealError::InnerAuthenticationFailed)
+    );
+    assert!(low_order_buf.iter().all(|&b| b == 0));
 }

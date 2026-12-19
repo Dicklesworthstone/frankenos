@@ -279,12 +279,20 @@ impl HmacSha256 {
     }
 
     pub fn finalize(mut self) -> [u8; DIGEST_LEN] {
-        let inner_hash = self.inner.finalize();
+        let inner_hash = self.inner.clone().finalize();
         let mut outer = Sha256::new();
         outer.update(&self.outer_pad);
         outer.update(&inner_hash);
         wipe_bytes(&mut self.outer_pad);
         outer.finalize()
+    }
+}
+
+impl Drop for HmacSha256 {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.outer_pad);
+        wipe_bytes(&mut self.inner.block);
+        self.inner.state = [0u32; 8];
     }
 }
 
