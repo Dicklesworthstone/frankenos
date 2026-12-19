@@ -8,6 +8,7 @@
 pub mod blake3;
 pub mod chacha20poly1305;
 pub mod crash_seal;
+pub mod csprng;
 pub mod ed25519;
 pub mod hpke;
 pub mod sha256;

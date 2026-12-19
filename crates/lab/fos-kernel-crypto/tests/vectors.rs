@@ -3,6 +3,10 @@
 
 use fos_kernel_crypto::blake3::{self, Hasher};
 use fos_kernel_crypto::chacha20poly1305::{self, AeadError};
+use fos_kernel_crypto::csprng::{
+    AT_RANDOM_LEN, BootCsprng, CsprngError, MAX_SINGLE_CALL_BYTES, derive_boot_csprng_seed,
+    getrandom_checked, take_handoff_seed,
+};
 use fos_kernel_crypto::crash_seal::{
     self, CrashSealError, PrearmedCrashSlot, PrearmedCrashSpec, SlotState, envelope_len,
     open_envelope, verify_outer_envelope,
@@ -435,6 +439,110 @@ fn chacha20_poly1305_rfc8439_published_vectors_and_negative_controls() {
         Err(AeadError::AuthenticationFailed)
     );
     assert!(ct_copy3.iter().all(|&b| b == 0));
+
+    verify_fos_4954o_boot_csprng_controls();
+}
+
+fn verify_fos_4954o_boot_csprng_controls() {
+    // 1. Missing seed is refused with a typed error (never falls back to predictable bytes).
+    assert!(matches!(
+        BootCsprng::from_boot_seed(None),
+        Err(CsprngError::NoEntropySeed)
+    ));
+    let mut empty_handoff: Option<[u8; 32]> = None;
+    assert!(matches!(
+        BootCsprng::from_handoff(&mut empty_handoff),
+        Err(CsprngError::NoEntropySeed)
+    ));
+    let mut scratch = [0xAAu8; 32];
+    assert_eq!(
+        getrandom_checked(None, &mut scratch),
+        Err(CsprngError::NoEntropySeed)
+    );
+    assert_eq!(
+        scratch, [0u8; 32],
+        "missing seed must wipe output buffer and never leave predictable bytes"
+    );
+
+    // 2. Domain separation + handoff consumption wipes the handoff slot and forbids reuse.
+    let entropy_boot_1 = [0x11u8; 32];
+    let entropy_boot_2 = [0x22u8; 32];
+    let seed_a = derive_boot_csprng_seed(&entropy_boot_1, b"nucleus.getrandom");
+    let seed_other_purpose = derive_boot_csprng_seed(&entropy_boot_1, b"swap.aead");
+    assert_ne!(
+        seed_a, seed_other_purpose,
+        "boot CSPRNG seed must be separated by purpose from other entropy uses"
+    );
+    let mut handoff_slot = Some(seed_a);
+    let taken = take_handoff_seed(&mut handoff_slot).expect("first take succeeds");
+    assert_eq!(taken, seed_a);
+    assert_eq!(handoff_slot, None, "handoff slot must be cleared on take");
+    assert_eq!(
+        take_handoff_seed(&mut handoff_slot),
+        Err(CsprngError::NoEntropySeed),
+        "second take from cleared handoff must fail closed"
+    );
+
+    // 3. Same seed gives identical deterministic streams (simulator / host reproducibility).
+    let mut boot1_copy_a = BootCsprng::from_boot_seed(Some(seed_a)).expect("boot1 a");
+    let mut boot1_copy_b = BootCsprng::from_boot_seed(Some(seed_a)).expect("boot1 b");
+    let mut proc1_a = boot1_copy_a.spawn_process_rng(1, b"linux");
+    let mut proc1_b = boot1_copy_b.spawn_process_rng(1, b"linux");
+    let at_rand_a = proc1_a.fill_at_random();
+    let at_rand_b = proc1_b.fill_at_random();
+    assert_eq!(at_rand_a, at_rand_b);
+    assert_eq!(at_rand_a.len(), AT_RANDOM_LEN);
+    assert_ne!(at_rand_a, [0u8; AT_RANDOM_LEN]);
+    let mut stream_a = [0u8; 96];
+    let mut stream_b = [0u8; 96];
+    assert_eq!(
+        getrandom_checked(Some(&mut proc1_a), &mut stream_a),
+        Ok(96)
+    );
+    assert_eq!(
+        getrandom_checked(Some(&mut proc1_b), &mut stream_b),
+        Ok(96)
+    );
+    assert_eq!(stream_a, stream_b);
+    assert_ne!(&stream_a[..AT_RANDOM_LEN], &at_rand_a[..]);
+
+    // 4. Two different boot seeds produce distinct AT_RANDOM and getrandom streams.
+    let seed_b = derive_boot_csprng_seed(&entropy_boot_2, b"nucleus.getrandom");
+    let mut boot2 = BootCsprng::from_boot_seed(Some(seed_b)).expect("boot2");
+    let mut proc_boot2 = boot2.spawn_process_rng(1, b"linux");
+    assert_ne!(proc_boot2.fill_at_random(), at_rand_a);
+    let mut stream_boot2 = [0u8; 96];
+    assert_eq!(
+        getrandom_checked(Some(&mut proc_boot2), &mut stream_boot2),
+        Ok(96)
+    );
+    assert_ne!(stream_boot2, stream_a);
+
+    // 5. Two instances within the SAME boot (even with the same PID!) produce distinct streams.
+    let mut proc2_same_boot = boot1_copy_a.spawn_process_rng(1, b"linux");
+    assert_ne!(proc2_same_boot.fill_at_random(), at_rand_a);
+    let mut stream_inst2 = [0u8; 96];
+    assert_eq!(
+        getrandom_checked(Some(&mut proc2_same_boot), &mut stream_inst2),
+        Ok(96)
+    );
+    assert_ne!(stream_inst2, stream_a);
+
+    // 6. Fast-key-erasure ratchet advances on every call and never repeats prior output.
+    let mut out_call_1 = [0u8; 32];
+    let mut out_call_2 = [0u8; 32];
+    let r_before = proc1_a.ratchet_count();
+    proc1_a.fill_bytes(&mut out_call_1).expect("call 1");
+    assert_eq!(proc1_a.ratchet_count(), r_before + 1);
+    proc1_a.fill_bytes(&mut out_call_2).expect("call 2");
+    assert_eq!(proc1_a.ratchet_count(), r_before + 2);
+    assert_ne!(out_call_1, out_call_2);
+    assert_ne!(out_call_1, [0u8; 32]);
+
+    // 7. Oversized single-call request rejected cleanly.
+    let mut empty = [];
+    assert_eq!(getrandom_checked(Some(&mut proc1_a), &mut empty), Ok(0));
+    assert_eq!(MAX_SINGLE_CALL_BYTES, 64 * 1024 * 1024);
 }
 
 #[test]

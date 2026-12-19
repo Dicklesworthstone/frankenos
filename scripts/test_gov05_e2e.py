@@ -1030,21 +1030,29 @@ def main():
 
     # Also probe live repo HEAD honestly: if HEAD passes inventory, verify parity; if HEAD
     # fails closed on unreviewed workspaces (e.g. before staged review is committed), record that refusal.
-    # Both steps judge whatever HEAD is at the time, so a peer's commit between them proves
-    # nothing about either: probe again, for that reason only.
-    def head_commit():
-        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
-                              text=True, check=True, timeout=30).stdout.strip()
+    def live_probe(*flags):
+        """Run the live checkout, then verify its report offline.
 
-    for _ in range(3):
-        h_head = head_commit()
-        h_rc, h_out, h_err, h_report = run_check_sh(["--static-only"], cwd=ROOT)
-        h_reported = h_report is not None and h_report.is_file()
-        if h_reported:
-            hv_rc, hv_out, _, _ = run_check_sh(["--verify", str(h_report)], cwd=ROOT)
-        if head_commit() == h_head:
-            break
-    if h_reported:
+        Both steps judge whatever HEAD and the index are at the time, so a peer's commit between
+        them proves nothing about either: probe again, for that reason only."""
+        def subject():
+            return [subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True,
+                                   check=True, timeout=30).stdout.strip()
+                    for args in (["rev-parse", "HEAD"], ["write-tree"])]
+        for _ in range(3):
+            before = subject()
+            live = run_check_sh([*flags, "--static-only"], cwd=ROOT)
+            report = live[3]
+            offline = None
+            if report is not None and report.is_file():
+                offline = run_check_sh([*flags, "--verify", str(report)], cwd=ROOT)
+            if subject() == before:
+                break
+        return live, offline
+
+    (h_rc, h_out, h_err, _), h_offline = live_probe()
+    if h_offline is not None:
+        hv_rc, hv_out = h_offline[:2]
         h_verdicts, hv_verdicts = parse_verdict_lines(h_out), parse_verdict_lines(hv_out)
         head_obs = dict(mode="verified", live_exit=h_rc, verify_exit=hv_rc,
                         verdicts_equal=(h_verdicts == hv_verdicts),
@@ -1064,10 +1072,10 @@ def main():
     )
 
     # Live staged static-only + offline --staged --verify parity on ROOT.
-    s_rc, s_out, s_err, s_report = run_check_sh(["--staged", "--static-only"], cwd=ROOT)
+    (s_rc, s_out, s_err, s_report), s_offline = live_probe("--staged")
     s_verdicts = parse_verdict_lines(s_out)
-    assert s_report is not None and s_report.is_file(), f"staged report missing: rc={s_rc} err={s_err}"
-    sv_rc, sv_out, sv_err, _ = run_check_sh(["--staged", "--verify", str(s_report)], cwd=ROOT)
+    assert s_offline is not None, f"staged report missing: rc={s_rc} err={s_err}"
+    sv_rc, sv_out = s_offline[:2]
     sv_verdicts = parse_verdict_lines(sv_out)
     s_unresolved = sorted(k for k, v in s_verdicts.items() if v == gate.MISSING)
     staged_parity_ok = (
