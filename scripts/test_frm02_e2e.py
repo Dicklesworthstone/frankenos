@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import contextlib
 import hashlib
 import json
 import math
@@ -30,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import zlib
@@ -501,46 +503,265 @@ def unreached(timed_out: bool, serial: str, console: bytes | None) -> bool:
 
 
 class StillDisk:
-    """Hold the boot disk still through QEMU's monitor for SECONDS from the mmu marker, before
-    the guest's own first read (fos-w6o81): a loaded host does this to a guest."""
+    """Serve the boot disk over a private NBD Unix socket and hold the guest's own first request
+    still for SECONDS by inspecting the serial stream when each request arrives (fos-w6o81,
+    fos-se9p4). Requests before the guest's mmu marker belong to the firmware and pass immediately;
+    holding the guest's request synchronously makes the stall independent of host load or polling."""
 
     SECONDS = 8.0
+    _NBD_MAGIC = b"NBDMAGIC"
+    _NBD_IHAVEOPT = b"IHAVEOPT"
+    _NBD_REP_MAGIC = 0x0003E889045565A9
+    _NBD_REQUEST_MAGIC = 0x25609513
+    _NBD_SIMPLE_REPLY_MAGIC = 0x67446698
+    _NBD_OPT_EXPORT_NAME = 1
+    _NBD_OPT_ABORT = 2
+    _NBD_OPT_LIST = 3
+    _NBD_OPT_INFO = 6
+    _NBD_OPT_GO = 7
+    _NBD_REP_ACK = 1
+    _NBD_REP_SERVER = 2
+    _NBD_REP_INFO = 3
+    _NBD_REP_ERR_UNSUP = (1 << 31) | 1
+    _NBD_INFO_EXPORT = 0
+    _NBD_INFO_BLOCK_SIZE = 3
+    _NBD_CMD_READ = 0
+    _NBD_CMD_WRITE = 1
+    _NBD_CMD_DISC = 2
+    _NBD_CMD_FLUSH = 3
+    _NBD_CMD_FLAG_FUA = 1
+    _NBD_EINVAL = 22
+    _MAX_IO = 33_554_432
 
     def __init__(self) -> None:
-        self.ours, self.theirs = socket.socketpair()
-        self.ours.settimeout(10)
-        self.fds = (self.theirs.fileno(),)
-        self.argv = ["-chardev", f"socket,id=still,fd={self.theirs.fileno()}",
-                     "-mon", "chardev=still,mode=control"]
-        self.until: float | None = None
         self.fault: str | None = "the disk was never held still and let go"
+        self.drive_arg: str = ""
+        self._sock: socket.socket | None = None
+        self._conn: socket.socket | None = None
+        self._conn_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._serial_fd: int | None = None
+        self._held = False
 
-    def command(self, stream, execute: str, **arguments: object) -> None:
-        stream.write(json.dumps({"execute": execute, "arguments": arguments}) + "\n")
-        stream.flush()
-        while "return" not in (answer := json.loads(stream.readline())):
-            if "error" in answer:
-                raise ValueError("the monitor refused " + execute)
+    def attach_serial(self, fd: int) -> None:
+        self._serial_fd = fd
 
-    def throttle(self, bps: int) -> None:
-        with self.ours.makefile("rw") as stream:
-            if self.until is None:
-                stream.readline()  # its greeting
-                self.command(stream, "qmp_capabilities")
-            self.command(stream, "block_set_io_throttle", device="virtio0", bps=bps,
-                         bps_rd=0, bps_wr=0, iops=0, iops_rd=0, iops_wr=0)
-
-    def look(self, serial: bytes, now: float) -> None:
+    def _read_serial(self) -> bytes:
+        fd = self._serial_fd
+        if fd is None:
+            return b""
         try:
-            if self.until is None and b"FOS_BOOT:mmu " in serial:
-                self.throttle(1)
-                self.until = now + self.SECONDS
-            elif self.until is not None and now >= self.until:
-                waiting = b"FOS_BOOT:ready " not in serial
-                self.throttle(0)
-                self.until, self.fault = math.inf, None if waiting else "the guest did not wait for its disk"
-        except (OSError, ValueError) as error:
-            self.until, self.fault = math.inf, f"the monitor failed: {error}"
+            size = os.fstat(fd).st_size
+            return os.pread(fd, size, 0) if size > 0 else b""
+        except OSError:
+            return b""
+
+    def _recv_exact(self, conn: socket.socket, n: int, *, allow_eof: bool = False) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < n:
+            try:
+                chunk = conn.recv(n - len(buf))
+            except socket.timeout:
+                if self._stop.is_set():
+                    return None
+                continue
+            if not chunk:
+                if allow_eof and not buf:
+                    return None
+                raise EOFError("unexpected EOF from NBD client")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _send_opt_reply(self, conn: socket.socket, opt: int, reply_type: int, payload: bytes) -> None:
+        conn.sendall(struct.pack(">QIII", self._NBD_REP_MAGIC, opt, reply_type, len(payload)) + payload)
+
+    def _hold_guest_request(self) -> bool:
+        self._held = True
+        if b"FOS_BOOT:ready " in self._read_serial():
+            self.fault = "the guest did not wait for its disk"
+            return True
+        deadline = time.monotonic() + self.SECONDS
+        while not self._stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._stop.wait(min(0.05, remaining))
+        if b"FOS_BOOT:ready " in self._read_serial():
+            self.fault = "the guest did not wait for its disk"
+            return not self._stop.is_set()
+        if self._stop.is_set() and time.monotonic() < deadline:
+            return False
+        self.fault = None
+        return True
+
+    def _serve_conn(self, conn: socket.socket, disk, size: int) -> None:
+        # Fixed newstyle handshake with NO_ZEROES, FLUSH, and FUA.
+        trans_flags = 0x0001 | 0x0004 | 0x0008
+        conn.sendall(struct.pack(">8s8sH", self._NBD_MAGIC, self._NBD_IHAVEOPT, 0x0003))
+        raw_flags = self._recv_exact(conn, 4)
+        if raw_flags is None:
+            return
+        (client_flags,) = struct.unpack(">I", raw_flags)
+        if not (client_flags & 1):
+            raise ValueError("NBD client did not negotiate fixed newstyle")
+        while True:
+            hdr = self._recv_exact(conn, 16, allow_eof=True)
+            if hdr is None:
+                return
+            magic, opt, opt_len = struct.unpack(">8sII", hdr)
+            if magic != self._NBD_IHAVEOPT or opt_len > 65536:
+                raise ValueError("bad NBD option header")
+            if opt_len:
+                if self._recv_exact(conn, opt_len) is None:
+                    return
+            if opt in (self._NBD_OPT_INFO, self._NBD_OPT_GO):
+                self._send_opt_reply(
+                    conn, opt, self._NBD_REP_INFO,
+                    struct.pack(">HQH", self._NBD_INFO_EXPORT, size, trans_flags),
+                )
+                self._send_opt_reply(
+                    conn, opt, self._NBD_REP_INFO,
+                    struct.pack(">HIII", self._NBD_INFO_BLOCK_SIZE, 512, 4096, self._MAX_IO),
+                )
+                self._send_opt_reply(conn, opt, self._NBD_REP_ACK, b"")
+                if opt == self._NBD_OPT_GO:
+                    break
+            elif opt == self._NBD_OPT_EXPORT_NAME:
+                conn.sendall(struct.pack(">QH", size, trans_flags))
+                if not (client_flags & 2):
+                    conn.sendall(b"\0" * 124)
+                break
+            elif opt == self._NBD_OPT_ABORT:
+                self._send_opt_reply(conn, opt, self._NBD_REP_ACK, b"")
+                return
+            elif opt == self._NBD_OPT_LIST:
+                self._send_opt_reply(conn, opt, self._NBD_REP_SERVER, struct.pack(">I", 0))
+                self._send_opt_reply(conn, opt, self._NBD_REP_ACK, b"")
+            else:
+                self._send_opt_reply(conn, opt, self._NBD_REP_ERR_UNSUP, b"")
+
+        while True:
+            req = self._recv_exact(conn, 28, allow_eof=True)
+            if req is None:
+                return
+            magic, flags, cmd, handle, offset, length = struct.unpack(">IHHQQI", req)
+            if magic != self._NBD_REQUEST_MAGIC:
+                raise ValueError("bad NBD request magic")
+            if cmd == self._NBD_CMD_DISC:
+                disk.flush()
+                return
+            payload = b""
+            if cmd == self._NBD_CMD_WRITE:
+                if length > self._MAX_IO:
+                    raise ValueError("oversized NBD write")
+                if length:
+                    got = self._recv_exact(conn, length)
+                    if got is None:
+                        return
+                    payload = got
+            if not self._held and b"FOS_BOOT:mmu " in self._read_serial():
+                if not self._hold_guest_request():
+                    return
+            if cmd == self._NBD_CMD_READ:
+                if length > self._MAX_IO or offset + length > size:
+                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
+                else:
+                    disk.seek(offset)
+                    data = disk.read(length)
+                    if len(data) != length:
+                        raise ValueError("short disk image read")
+                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, 0, handle) + data)
+            elif cmd == self._NBD_CMD_WRITE:
+                if offset + length > size:
+                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
+                else:
+                    disk.seek(offset)
+                    disk.write(payload)
+                    disk.flush()
+                    if flags & self._NBD_CMD_FLAG_FUA:
+                        os.fsync(disk.fileno())
+                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, 0, handle))
+            elif cmd == self._NBD_CMD_FLUSH:
+                disk.flush()
+                os.fsync(disk.fileno())
+                conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, 0, handle))
+            else:
+                conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
+
+    def _run(self, img_path: Path) -> None:
+        assert self._sock is not None
+        with img_path.open("r+b") as disk:
+            disk.seek(0, os.SEEK_END)
+            size = disk.tell()
+            while not self._stop.is_set():
+                try:
+                    conn, _ = self._sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with self._conn_lock:
+                    if self._stop.is_set():
+                        conn.close()
+                        break
+                    self._conn = conn
+                try:
+                    conn.settimeout(0.2)
+                    self._serve_conn(conn, disk, size)
+                except (OSError, ValueError, EOFError) as error:
+                    if self.fault != "the guest did not wait for its disk" and (
+                        not self._stop.is_set() or isinstance(error, ValueError)
+                    ):
+                        self.fault = f"the disk server failed: {error}"
+                finally:
+                    with self._conn_lock:
+                        self._conn = None
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        with self._conn_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except OSError:
+                    pass
+                self._conn = None
+        self._serial_fd = None
+
+    @contextlib.contextmanager
+    def serve(self, img_path: Path):
+        if not img_path.is_file():
+            raise ValueError(f"missing disk image for StillDisk: {img_path}")
+        with tempfile.TemporaryDirectory(prefix="fos-nbd-", dir="/tmp") as tmpdir:
+            sock_path = Path(tmpdir) / "s"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(sock_path))
+            listener.listen(4)
+            listener.settimeout(0.1)
+            self._sock = listener
+            self.drive_arg = (
+                f"if=virtio,format=raw,file.driver=nbd,file.server.type=unix,file.server.path={sock_path}"
+            )
+            self._thread = threading.Thread(target=self._run, args=(img_path,), daemon=True)
+            self._thread.start()
+            try:
+                yield self
+            finally:
+                self.stop()
 
 
 def run_qemu_case(
@@ -568,34 +789,35 @@ def run_qemu_case(
     console = console_path(img_path)
     if console.exists():
         raise ValueError("the case's console file already exists")
-    argv = [
-        qemu_bin,
-        "-machine",
-        machine,
-        "-cpu",
-        cpu_arg,
-        "-m",
-        "128M",
-        "-nographic",
-        "-serial",
-        "stdio",
-        "-monitor",
-        "none",
-        "-no-reboot",
-        *vector_args(),
-        *nic_args(attempt, extra_args),
-        *console_args(img_path),
-        "-drive",
-        f"if=pflash,format=raw,readonly=on,file={firmware_path}",
-        *firmware_vars(arch, firmware_path, img_path, rel01_selector),
-        "-drive",
-        f"if=virtio,format=raw,file={img_path}",
-        *extra_args,
-        *(still.argv if still else ()),
-    ]
-    t0 = time.monotonic()
-    rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s, still)
-    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    with (still.serve(img_path) if still else contextlib.nullcontext()):
+        drive = still.drive_arg if still else f"if=virtio,format=raw,file={img_path}"
+        argv = [
+            qemu_bin,
+            "-machine",
+            machine,
+            "-cpu",
+            cpu_arg,
+            "-m",
+            "128M",
+            "-nographic",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+            "-no-reboot",
+            *vector_args(),
+            *nic_args(attempt, extra_args),
+            *console_args(img_path),
+            "-drive",
+            f"if=pflash,format=raw,readonly=on,file={firmware_path}",
+            *firmware_vars(arch, firmware_path, img_path, rel01_selector),
+            "-drive",
+            drive,
+            *extra_args,
+        ]
+        t0 = time.monotonic()
+        rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s, still)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
     clean_out = lab06.serial_text(raw_out)
     # Judge the original framing, before filtering firmware noise for the log.
     judged = lab06.parse_and_judge_markers(clean_out, arch, attempt, frame_profile=True,

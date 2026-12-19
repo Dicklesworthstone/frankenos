@@ -671,35 +671,86 @@ class Lab06UnitTests(unittest.TestCase):
                     x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / "limits.img",
                                       "max", [], "one", timeout_s=timeout_s, cap_s=cap_s)
 
-            # fos-w6o81: the harness holds the disk still from the mmu marker and lets it go again. A guest
-            # that was ready before that did not need its disk, so the case would show nothing.
+            # fos-w6o81 / fos-se9p4: StillDisk serves the image over NBD and holds the guest's
+            # own first request after mmu by cause (not by polling timer). Pre-mmu firmware reads
+            # pass immediately; a guest that never asks or prints ready before the hold finishes fails.
             fake = Path(scratch) / "qemu-still"
-            fake.write_text("#!/usr/bin/env python3\nimport json, os, re, socket, sys\n"
-                            "how = [a for a in sys.argv if a.startswith('how=')][0][4:]\n"
-                            "fd = re.search(r'id=still,fd=([0-9]+)', ' '.join(sys.argv))[1]\n"
-                            "link = socket.socket(fileno=int(fd)).makefile('rw')\n"
-                            "def send(**row):\n    print(json.dumps(row), file=link, flush=True)\n"
-                            "def obey(name):\n    row = json.loads(link.readline())\n"
-                            "    assert row['execute'] == name, row\n    send(event='NOISE')\n"
-                            "    send(**({'error': {}} if how == 'refuses' else {'return': {}}))\n"
-                            "    return row['arguments'].get('bps')\n"
-                            "send(QMP={})\n"
-                            "if how == 'silent':\n    sys.exit()\n"
-                            "os.write(1, b'FOS_BOOT:mmu x\\r\\n')\nobey('qmp_capabilities')\n"
-                            "if how == 'refuses':\n    sys.exit()\n"
-                            "held = obey('block_set_io_throttle')\n"
-                            "if how == 'hasty':\n    os.write(1, b'FOS_BOOT:ready x\\r\\n')\n"
-                            "let_go = obey('block_set_io_throttle')\nos.write(1, b'FOS_BOOT:ready x\\r\\n')\n"
-                            "sys.exit((held, let_go) != (1, 0))\n")
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, re, socket, struct, sys, time\n"
+                "how = [a for a in sys.argv if a.startswith('how=')][0][4:]\n"
+                "sock_path = re.search(r'file\\.server\\.path=([^,\\s]+)', ' '.join(sys.argv))[1]\n"
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "s.connect(sock_path)\n"
+                "def rx(n):\n"
+                "    out = bytearray()\n"
+                "    while len(out) < n:\n"
+                "        c = s.recv(n - len(out))\n"
+                "        assert c, 'unexpected eof'\n"
+                "        out.extend(c)\n"
+                "    return bytes(out)\n"
+                "magic, opt, hflags = struct.unpack('>8s8sH', rx(18))\n"
+                "assert (magic, opt) == (b'NBDMAGIC', b'IHAVEOPT'), (magic, opt)\n"
+                "if how == 'bad':\n"
+                "    s.sendall(struct.pack('>I', 0))\n"
+                "    s.close()\n"
+                "    sys.exit(0)\n"
+                "s.sendall(struct.pack('>I', 3))\n"
+                "s.sendall(struct.pack('>8sIIIH', b'IHAVEOPT', 7, 6, 0, 0))\n"
+                "while True:\n"
+                "    rm, ro, rt, rl = struct.unpack('>QIII', rx(20))\n"
+                "    assert rm == 0x0003e889045565a9\n"
+                "    if rl:\n"
+                "        rx(rl)\n"
+                "    if rt == 1:\n"
+                "        break\n"
+                "def read_blk(handle, off, n):\n"
+                "    s.sendall(struct.pack('>IHHQQI', 0x25609513, 0, 0, handle, off, n))\n"
+                "    rm, err, rh = struct.unpack('>IIQ', rx(16))\n"
+                "    assert (rm, err, rh) == (0x67446698, 0, handle)\n"
+                "    return rx(n)\n"
+                "def write_blk(handle, off, data):\n"
+                "    s.sendall(struct.pack('>IHHQQI', 0x25609513, 1, 1, handle, off, len(data)) + data)\n"
+                "    rm, err, rh = struct.unpack('>IIQ', rx(16))\n"
+                "    assert (rm, err, rh) == (0x67446698, 0, handle)\n"
+                "# Pre-mmu firmware read must not be held.\n"
+                "t0 = time.monotonic()\n"
+                "assert read_blk(1, 0, 16) == b'FIRMWARE-SECTOR!' \n"
+                "assert time.monotonic() - t0 < 0.5\n"
+                "os.write(1, b'FOS_BOOT:mmu x\\r\\n')\n"
+                "if how == 'silent':\n"
+                "    os.write(1, b'FOS_BOOT:ready x\\r\\n')\n"
+                "    s.sendall(struct.pack('>IHHQQI', 0x25609513, 0, 2, 2, 0, 0))\n"
+                "    sys.exit(0)\n"
+                "if how == 'hasty':\n"
+                "    s.sendall(struct.pack('>IHHQQI', 0x25609513, 0, 0, 3, 512, 16))\n"
+                "    os.write(1, b'FOS_BOOT:ready x\\r\\n')\n"
+                "    sys.exit(0)\n"
+                "t1 = time.monotonic()\n"
+                "assert read_blk(4, 512, 16) == b'GUEST-SECTOR-OK!'\n"
+                "assert time.monotonic() - t1 >= 0.9\n"
+                "write_blk(5, 1024, b'WRITTEN-VIA-NBD!')\n"
+                "s.sendall(struct.pack('>IHHQQI', 0x25609513, 0, 3, 6, 0, 0))\n"
+                "assert struct.unpack('>IIQ', rx(16)) == (0x67446698, 0, 6)\n"
+                "os.write(1, b'FOS_BOOT:ready x\\r\\n')\n"
+                "s.sendall(struct.pack('>IHHQQI', 0x25609513, 0, 2, 7, 0, 0))\n"
+            )
             fake.chmod(0o755)
             for how, fault in (("waits", None), ("hasty", "the guest did not wait for its disk"),
                                ("silent", "the disk was never held still and let go"),
-                               ("refuses", "the monitor failed: the monitor refused qmp_capabilities")):
+                               ("bad", "the disk server failed: NBD client did not negotiate fixed newstyle")):
+                img = Path(scratch) / f"still-{how}.img"
+                raw_img = bytearray(4096)
+                raw_img[0:16] = b"FIRMWARE-SECTOR!"
+                raw_img[512:528] = b"GUEST-SECTOR-OK!"
+                img.write_bytes(raw_img)
                 still = x86.StillDisk()
                 still.SECONDS = 1.0
-                res = x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / f"still-{how}.img",
+                res = x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", img,
                                         "max", ["how=" + how], "one", timeout_s=20.0, still=still)
                 self.assertEqual((res["returncode"], res["still"]), (0, fault), how)
+                if how == "waits":
+                    self.assertEqual(img.read_bytes()[1024:1040], b"WRITTEN-VIA-NBD!")
                 told = x86.case_divergence(res, "aarch64", "one", "pass", ())
                 (self.assertNotEqual if fault is None else self.assertEqual)(told, fault)
 
