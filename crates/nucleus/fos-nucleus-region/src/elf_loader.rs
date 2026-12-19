@@ -416,10 +416,32 @@ pub struct InitialUserStack {
     pub initial_sp: u64,
     pub stack_top: u64,
     pub argc: u64,
+    pub random_va: u64,
+    pub random_bytes: [u8; 16],
     pub argv_ptrs: FallibleVec<u64>,
     pub envp_ptrs: FallibleVec<u64>,
     pub auxv: FallibleVec<AuxvEntry>,
     pub words: FallibleVec<u64>,
+}
+
+impl InitialUserStack {
+    /// Materialize the 16-byte `AT_RANDOM` buffer at `self.random_va` inside a
+    /// stack byte slice whose index 0 corresponds to `self.initial_sp` (`fos-4954o`).
+    pub fn write_random_bytes(&self, stack_bytes: &mut [u8]) -> Result<(), ElfError> {
+        let start = self
+            .random_va
+            .checked_sub(self.initial_sp)
+            .and_then(|off| usize::try_from(off).ok())
+            .ok_or(ElfError::StackOverflow)?;
+        let end = start
+            .checked_add(self.random_bytes.len())
+            .ok_or(ElfError::StackOverflow)?;
+        let slot = stack_bytes
+            .get_mut(start..end)
+            .ok_or(ElfError::StackOverflow)?;
+        slot.copy_from_slice(&self.random_bytes);
+        Ok(())
+    }
 }
 
 /// `fos-9wgp`: Build the exact System V initial user stack (`argc`, `argv`, `NULL`, `envp`, `NULL`,
@@ -437,7 +459,6 @@ pub fn build_initial_stack(
     if !stack_top.is_multiple_of(16) || stack_top < 4096 {
         return Err(ElfError::StackOverflow);
     }
-    let _ = random_bytes;
     let mut sp = stack_top;
     // Place 16-byte AT_RANDOM block at top of stack!
     sp -= 16;
@@ -586,6 +607,8 @@ pub fn build_initial_stack(
         initial_sp: sp,
         stack_top,
         argc: argv.len() as u64,
+        random_va,
+        random_bytes,
         argv_ptrs,
         envp_ptrs,
         auxv,
