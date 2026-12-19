@@ -349,6 +349,29 @@ def assemble_dsr_release(
     }
 
 
+def _default_source_commit() -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    commit = proc.stdout.strip()
+    return commit if proc.returncode == 0 and len(commit) == 40 else "unbound"
+
+
+def _load_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"{path.name}: {exc}"
+    if not isinstance(parsed, dict):
+        return None, f"{path.name}: expected JSON object"
+    return parsed, None
+
+
 def verify_dsr_release(
     bundle_dir: Path,
     *,
@@ -382,7 +405,9 @@ def verify_dsr_release(
             "qualifies_production_release": False,
         }
 
-    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw, err = _load_json_object(manifest_path)
+    if raw is None:
+        return fail("MalformedManifest", err or "invalid manifest json", "manifest")
     env_body = raw.get("envelope")
     env_sig = raw.get("signature", "")
     if not isinstance(env_body, dict) or not isinstance(env_sig, str):
@@ -418,9 +443,42 @@ def verify_dsr_release(
         if not (bundle_dir / ev_name).is_file():
             return fail("MissingEvidenceFile", f"missing required evidence file {ev_name}", "evidence")
 
-    # 4. Verify qualification table uses strict three-state verdicts and has zero failed criteria.
-    qual_doc = json.loads((bundle_dir / "qualification_table.json").read_text(encoding="utf-8"))
-    for row in qual_doc.get("rows", []):
+    build_id = str(env_body["build_id"])
+    source_commit = str(env_body["source_commit"])
+    candidate_digest = str(env_body["candidate_digest"])
+    declared_root = str(env_body["build_witness_root"])
+
+    # 3b. Verify manifest evidence_files digests match disk bytes.
+    declared_evidence = env_body.get("evidence_files")
+    if not isinstance(declared_evidence, dict):
+        return fail("MalformedManifest", "missing evidence_files map", "evidence")
+    for ev_name in ("constellation.lock", "unsafe_ledger.toml", "c_census.toml", "qualification_table.json"):
+        actual_ev_sha = sha256_file(bundle_dir / ev_name)
+        if not hmac.compare_digest(actual_ev_sha, str(declared_evidence.get(ev_name, ""))):
+            return fail(
+                "EvidenceFileDigestMismatch",
+                f"evidence file {ev_name} digest does not match manifest",
+                "evidence",
+            )
+
+    # 4. Verify qualification table uses strict three-state verdicts, matches identity,
+    #    covers every required artifact + DSR provenance, and has zero failed criteria.
+    qual_doc, qerr = _load_json_object(bundle_dir / "qualification_table.json")
+    if qual_doc is None:
+        return fail("MalformedQualificationTable", qerr or "invalid qualification_table.json", "qualification")
+    if qual_doc.get("build_id") != build_id or qual_doc.get("source_commit") != source_commit:
+        return fail(
+            "QualificationIdentityMismatch",
+            "qualification_table build_id/source_commit differs from manifest",
+            "qualification",
+        )
+    rows = qual_doc.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return fail("IncompleteQualificationTable", "qualification_table rows missing or empty", "qualification")
+    rows_by_criterion: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return fail("MalformedQualificationTable", "qualification row is not an object", "qualification")
         v = row.get("verdict")
         if v not in VALID_THREE_STATES:
             return fail("InvalidVerdictState", f"invalid three-state verdict {v!r}", "qualification")
@@ -430,18 +488,37 @@ def verify_dsr_release(
                 f"qualification criterion failed: {row.get('criterion')}",
                 "qualification",
             )
+        crit = row.get("criterion")
+        if isinstance(crit, str):
+            rows_by_criterion[crit] = row
+    prov_row = rows_by_criterion.get("provenance:dsr_only_no_github_actions")
+    if not prov_row or prov_row.get("verdict") != "passed":
+        return fail(
+            "IncompleteQualificationTable",
+            "qualification_table missing passing DSR-only provenance row",
+            "qualification",
+        )
 
     # 5. Independently verify Build Witness Merkle DAG and ensure no self-hash of manifest signature.
     bw_text = (bundle_dir / "build_witness.json").read_text(encoding="utf-8")
     if env_sig in bw_text:
         return fail("SelfReferentialBuildWitness", "build witness contains enclosing signature", "witness")
-    bw_doc = json.loads(bw_text)
-    build_id = str(env_body["build_id"])
-    source_commit = str(env_body["source_commit"])
-    candidate_digest = str(env_body["candidate_digest"])
-    declared_root = str(env_body["build_witness_root"])
-
-    if bw_doc.get("build_id") != build_id or bw_doc.get("candidate_digest") != candidate_digest:
+    bw_doc, bw_err = _load_json_object(bundle_dir / "build_witness.json")
+    if bw_doc is None:
+        return fail("MalformedBuildWitness", bw_err or "invalid build_witness.json", "witness")
+    bw_prov = str(bw_doc.get("provenance_tool", "")).lower()
+    if not bw_prov or any(tok in bw_prov for tok in FORBIDDEN_PROVENANCE_TOKENS) or bw_prov != prov:
+        return fail(
+            "PolicyViolation",
+            f"build_witness provenance_tool={bw_prov!r} violates DSR-only or disagrees with manifest",
+            "witness",
+        )
+    if (
+        bw_doc.get("build_id") != build_id
+        or bw_doc.get("source_commit") != source_commit
+        or bw_doc.get("candidate_digest") != candidate_digest
+        or bw_doc.get("build_witness_root") != declared_root
+    ):
         return fail("BuildWitnessIdentityMismatch", "build_witness identity differs from manifest", "witness")
 
     recomputed_leaves: list[tuple[str, str]] = [
@@ -452,7 +529,8 @@ def verify_dsr_release(
         ("qualification_table.json", sha256_file(bundle_dir / "qualification_table.json")),
     ]
 
-    # 6. Independently verify every artifact's file SHA-256, `.sha256` sidecar, AND cross-build signature (`fos-xbbp`)!
+    # 6. Independently verify every artifact's file SHA-256, `.sha256` sidecar, qualification row,
+    #    AND cross-build signature (`fos-xbbp`)!
     for name in REQUIRED_ARTIFACTS:
         art_path = bundle_dir / name
         sha_path = bundle_dir / f"{name}.sha256"
@@ -466,15 +544,24 @@ def verify_dsr_release(
             return fail("ChecksumMismatch", f"{name}.sha256 does not match disk bytes", "checksum")
         if env_body["artifacts"].get(name) != actual_sha:
             return fail("ManifestChecksumMismatch", f"manifest digest mismatch for {name}", "checksum")
+        qrow = rows_by_criterion.get(f"artifact:{name}")
+        if not qrow or qrow.get("verdict") != "passed" or qrow.get("sha256") != actual_sha:
+            return fail(
+                "IncompleteQualificationTable",
+                f"qualification_table missing matching passed row for artifact:{name}",
+                "qualification",
+            )
 
-        sig_doc = json.loads(sig_path.read_text(encoding="utf-8"))
+        sig_doc, serr = _load_json_object(sig_path)
+        if sig_doc is None:
+            return fail("MalformedSignature", serr or f"invalid {name}.sig.json", "signature")
         # Catch pairing a valid checksum with a signature from another build (`fos-xbbp`)!
         if (
-            sig_doc.get("build_id") != build_id
-            or sig_doc.get("candidate_digest") != candidate_digest
-            or sig_doc.get("build_witness_root") != declared_root
-            or sig_doc.get("artifact") != name
-            or sig_doc.get("sha256") != actual_sha
+            not hmac.compare_digest(str(sig_doc.get("build_id") or ""), build_id)
+            or not hmac.compare_digest(str(sig_doc.get("candidate_digest") or ""), candidate_digest)
+            or not hmac.compare_digest(str(sig_doc.get("build_witness_root") or ""), declared_root)
+            or not hmac.compare_digest(str(sig_doc.get("artifact") or ""), name)
+            or not hmac.compare_digest(str(sig_doc.get("sha256") or ""), actual_sha)
         ):
             return fail(
                 "CrossBuildSignatureMismatch",
@@ -509,6 +596,10 @@ def verify_dsr_release(
 
         recomputed_leaves.append((f"artifact:{name}", actual_sha))
 
+    expected_leaves = [{"label": k, "sha256": v} for k, v in sorted(recomputed_leaves)]
+    if bw_doc.get("leaves") != expected_leaves:
+        return fail("BuildWitnessLeavesMismatch", "build_witness.json leaves disagree with verified inputs", "witness")
+
     recomputed_root = compute_merkle_root(recomputed_leaves)
     if not hmac.compare_digest(recomputed_root, declared_root):
         return fail("BuildWitnessRootMismatch", "recomputed Merkle root does not match declared root", "witness")
@@ -540,7 +631,7 @@ def main() -> int:
     p_asm = sub.add_parser("assemble")
     p_asm.add_argument("--out", required=True)
     p_asm.add_argument("--build-id", required=True)
-    p_asm.add_argument("--source-commit", default="711adc29c740b3d25f7c6b04a742162c820358ed")
+    p_asm.add_argument("--source-commit", default=None)
     p_asm.add_argument("--fos-image-bin", default=None)
     p_asm.add_argument("--omit", action="append", default=[])
     p_asm.add_argument("--provenance", default="dsr-local")
@@ -554,7 +645,7 @@ def main() -> int:
         res = assemble_dsr_release(
             Path(args.out),
             build_id=args.build_id,
-            source_commit=args.source_commit,
+            source_commit=args.source_commit or _default_source_commit(),
             fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
             omit_artifacts=tuple(args.omit),
             provenance_tool=args.provenance,

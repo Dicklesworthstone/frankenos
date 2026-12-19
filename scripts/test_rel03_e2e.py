@@ -34,6 +34,8 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-fyhu-omitted-required-artifact-blocks-publication", "fos-fyhu"),
     ("fos-xbbp-cross-build-signature-paired-with-valid-checksum-rejected", "fos-xbbp"),
     ("fos-xbbp-github-actions-provenance-rejected", "fos-xbbp"),
+    ("fos-xbbp-tampered-build-witness-provenance-rejected", "fos-xbbp"),
+    ("fos-xbbp-empty-qualification-table-rejected", "fos-xbbp"),
     ("fos-uugx-missing-manifest-returns-did-not-run-exit2", "fos-uugx"),
 )
 
@@ -109,6 +111,57 @@ class Rel03UnitTests(unittest.TestCase):
         ver = rel03.verify_dsr_release(bundle)
         self.assertEqual(ver["status"], "failed")
         self.assertEqual(ver["error_code"], "PolicyViolation")
+
+    def test_tampered_build_witness_provenance_and_leaves_rejected(self) -> None:
+        bundle = self.tmp / "bw-tamper"
+        rel03.assemble_dsr_release(bundle, build_id="dsr-bw", source_commit="abc123")
+        bw_path = bundle / "build_witness.json"
+        bw_doc = json.loads(bw_path.read_text(encoding="utf-8"))
+        bw_doc["provenance_tool"] = "github-actions"
+        bw_path.write_text(json.dumps(bw_doc), encoding="utf-8")
+        ver = rel03.verify_dsr_release(bundle)
+        self.assertEqual(ver["status"], "failed")
+        self.assertEqual(ver["error_code"], "PolicyViolation")
+
+        bw_doc["provenance_tool"] = "dsr-local"
+        bw_doc["leaves"] = bw_doc["leaves"][:-1]
+        bw_path.write_text(json.dumps(bw_doc), encoding="utf-8")
+        ver2 = rel03.verify_dsr_release(bundle)
+        self.assertEqual(ver2["status"], "failed")
+        self.assertEqual(ver2["error_code"], "BuildWitnessLeavesMismatch")
+
+    def test_tampered_evidence_and_empty_qualification_table_rejected(self) -> None:
+        bundle = self.tmp / "ev-tamper"
+        rel03.assemble_dsr_release(bundle, build_id="dsr-ev", source_commit="abc123")
+        (bundle / "constellation.lock").write_bytes(b"tampered-lock\n")
+        ver = rel03.verify_dsr_release(bundle)
+        self.assertEqual(ver["status"], "failed")
+        self.assertEqual(ver["error_code"], "EvidenceFileDigestMismatch")
+
+        bundle2 = self.tmp / "qual-empty"
+        rel03.assemble_dsr_release(bundle2, build_id="dsr-q", source_commit="abc123")
+        qpath = bundle2 / "qualification_table.json"
+        qdoc = json.loads(qpath.read_text(encoding="utf-8"))
+        qdoc["rows"] = []
+        qbytes = (json.dumps(qdoc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        qpath.write_bytes(qbytes)
+        # Re-sign manifest with empty qualification rows so only qualification completeness catches it.
+        mpath = bundle2 / "release_manifest.json"
+        mdoc = json.loads(mpath.read_text(encoding="utf-8"))
+        mdoc["envelope"]["evidence_files"]["qualification_table.json"] = rel03.sha256_bytes(qbytes)
+        mdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, mdoc["envelope"])
+        mpath.write_text(json.dumps(mdoc), encoding="utf-8")
+        ver2 = rel03.verify_dsr_release(bundle2)
+        self.assertEqual(ver2["status"], "failed")
+        self.assertEqual(ver2["error_code"], "IncompleteQualificationTable")
+
+    def test_malformed_json_fails_closed(self) -> None:
+        bundle = self.tmp / "bad-json"
+        rel03.assemble_dsr_release(bundle, build_id="dsr-j", source_commit="abc123")
+        (bundle / "release_manifest.json").write_text("{truncated", encoding="utf-8")
+        ver = rel03.verify_dsr_release(bundle)
+        self.assertEqual(ver["status"], "failed")
+        self.assertEqual(ver["error_code"], "MalformedManifest")
 
 
 def run_cli(args: list[str], canary: str) -> tuple[int, str, str, int, bool]:
@@ -227,6 +280,42 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                     ok = rc1 == 1 and rc2 == 1 and payload.get("error_code") == "PolicyViolation"
                     if not ok:
                         detail = f"gha provenance not rejected rc1={rc1} rc2={rc2} p={payload}"
+
+                elif case_id == "fos-xbbp-tampered-build-witness-provenance-rejected":
+                    bdir = tmp / "bw-prov"
+                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-bw"], canary)
+                    bw_path = bdir / "build_witness.json"
+                    bw_doc = json.loads(bw_path.read_text(encoding="utf-8"))
+                    bw_doc["provenance_tool"] = "github-actions"
+                    bw_path.write_text(json.dumps(bw_doc), encoding="utf-8")
+                    rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
+                    ms = m1 + m2
+                    leaked = l1 or l2
+                    payload = json.loads(out2)
+                    ok = rc1 == 0 and rc2 == 1 and payload.get("error_code") == "PolicyViolation"
+                    if not ok:
+                        detail = f"tampered build_witness provenance not rejected rc1={rc1} rc2={rc2} p={payload}"
+
+                elif case_id == "fos-xbbp-empty-qualification-table-rejected":
+                    bdir = tmp / "qual-empty"
+                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-qe"], canary)
+                    qpath = bdir / "qualification_table.json"
+                    qdoc = json.loads(qpath.read_text(encoding="utf-8"))
+                    qdoc["rows"] = []
+                    qbytes = (json.dumps(qdoc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                    qpath.write_bytes(qbytes)
+                    mpath = bdir / "release_manifest.json"
+                    mdoc = json.loads(mpath.read_text(encoding="utf-8"))
+                    mdoc["envelope"]["evidence_files"]["qualification_table.json"] = rel03.sha256_bytes(qbytes)
+                    mdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, mdoc["envelope"])
+                    mpath.write_text(json.dumps(mdoc), encoding="utf-8")
+                    rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
+                    ms = m1 + m2
+                    leaked = l1 or l2
+                    payload = json.loads(out2)
+                    ok = rc1 == 0 and rc2 == 1 and payload.get("error_code") == "IncompleteQualificationTable"
+                    if not ok:
+                        detail = f"empty qualification table not rejected rc1={rc1} rc2={rc2} p={payload}"
 
                 elif case_id == "fos-uugx-missing-manifest-returns-did-not-run-exit2":
                     empty_dir = tmp / "empty"
