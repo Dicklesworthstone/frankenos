@@ -706,7 +706,10 @@ impl Started {
         self.live()?;
         let device = self.layout.device.ok_or(PciError::ConfigOutsideWindow)?;
         let fits = |&(offset, width): &(u64, Width)| {
-            offset % width.bytes() == 0 && offset + width.bytes() <= device.len
+            offset.is_multiple_of(width.bytes())
+                && offset
+                    .checked_add(width.bytes())
+                    .is_some_and(|end| end <= device.len)
         };
         if fields.len() != out.len() || !fields.iter().all(fits) {
             return Err(PciError::ConfigOutsideWindow);

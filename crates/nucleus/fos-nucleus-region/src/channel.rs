@@ -939,6 +939,7 @@ impl IpcRuntime {
     fn prepare_atomic_handles(
         &self,
         sender: ThreadId,
+        peer_label: LabelSet,
         max_handles: usize,
         items: &[HandleTransferItem],
         budget: &mut AllocBudget,
@@ -980,6 +981,9 @@ impl IpcRuntime {
             }
             if !item.requested_rights.is_subset_of(slot.rights) {
                 return Err(ChannelError::CapabilityWideningDenied);
+            }
+            if !peer_label.dominates(slot.label) {
+                return Err(ChannelError::LabelFlowDenied);
             }
             prepared
                 .try_push(
@@ -1117,8 +1121,14 @@ impl IpcRuntime {
         self.ensure_not_fenced_tombstone(pre.sender_tid)?;
 
         // Phase 1: Validate ALL handles & allocate buffers BEFORE mutating any state!
-        let prepared_handles =
-            self.prepare_atomic_handles(pre.sender_tid, pre.max_handles, handles, budget)?;
+        let peer_label = self.endpoint(pre.peer_ref)?.label;
+        let prepared_handles = self.prepare_atomic_handles(
+            pre.sender_tid,
+            peer_label,
+            pre.max_handles,
+            handles,
+            budget,
+        )?;
         let prepared_payload = MsgPayload::try_from_slice(payload, budget)?;
 
         // Phase 2: Atomic commit! Push onto queue BEFORE mutating permit/seq/sender handles so OOM rolls back cleanly.
@@ -1351,8 +1361,14 @@ impl IpcRuntime {
         };
 
         // Phase 1: Validate ALL handles & buffers before mutating anything!
-        let prepared_handles =
-            self.prepare_atomic_handles(caller_tid, max_handles, handles, budget)?;
+        let server_label = self.endpoint(server_ep)?.label;
+        let prepared_handles = self.prepare_atomic_handles(
+            caller_tid,
+            server_label,
+            max_handles,
+            handles,
+            budget,
+        )?;
         let prepared_payload = MsgPayload::try_from_slice(payload, budget)?;
 
         let (server_tid, server_bound_port) = {
@@ -1863,36 +1879,45 @@ impl IpcRuntime {
             return Err(ChannelError::DetachedCancelledOnlyReleaseAllowed);
         }
         let now = self.now_ns;
-        let act = self
-            .activations
-            .get_mut(tomb_id.index)
-            .ok_or(ChannelError::InvalidActivation)?;
-        if act.server_thread != server {
-            return Err(ChannelError::InvalidThread);
-        }
-        if act.generation != tomb_id.generation {
-            return Err(ChannelError::ActivationFenced);
-        }
-        match &mut act.phase {
-            ActivationPhase::DetachedCancelled {
-                grace_remaining,
-                supervisory_deadline,
-                ..
-            } => {
-                if now >= *supervisory_deadline || *grace_remaining < grace_cpu_cost {
-                    act.phase = ActivationPhase::Quarantined;
-                    act.generation += 1;
-                    if let Some(st) = self.threads.get_mut(server.0) {
-                        st.quarantined_restarts += 1;
-                    }
-                    return Err(ChannelError::BudgetExhausted);
-                }
-                *grace_remaining -= grace_cpu_cost;
-                act.private_release_count += 1;
-                Ok(())
+        let mut quarantined_restart = false;
+        {
+            let act = self
+                .activations
+                .get_mut(tomb_id.index)
+                .ok_or(ChannelError::InvalidActivation)?;
+            if act.server_thread != server {
+                return Err(ChannelError::InvalidThread);
             }
-            _ => Err(ChannelError::ActivationFenced),
+            if act.generation != tomb_id.generation {
+                return Err(ChannelError::ActivationFenced);
+            }
+            match &mut act.phase {
+                ActivationPhase::DetachedCancelled {
+                    grace_remaining,
+                    supervisory_deadline,
+                    ..
+                } => {
+                    if now >= *supervisory_deadline || *grace_remaining < grace_cpu_cost {
+                        act.phase = ActivationPhase::Quarantined;
+                        act.generation += 1;
+                        quarantined_restart = true;
+                    } else {
+                        *grace_remaining -= grace_cpu_cost;
+                        act.private_release_count += 1;
+                    }
+                }
+                _ => return Err(ChannelError::ActivationFenced),
+            }
         }
+        if quarantined_restart {
+            if let Some(st) = self.threads.get_mut(server.0) {
+                st.quarantined_restarts += 1;
+            }
+            // Pop the quarantined tombstone so the restarted server thread is not permanently wedged.
+            self.pop_activation_from_thread(server, tomb_id);
+            return Err(ChannelError::BudgetExhausted);
+        }
+        Ok(())
     }
 
     /// Enter a `DetachedCancelled` tombstone's fenced cleanup continuation for a previously
@@ -2153,7 +2178,7 @@ impl IpcRuntime {
         budget: &mut AllocBudget,
     ) -> Result<(), ChannelError> {
         self.ensure_not_fenced_tombstone(replier)?;
-        let (caller_tid, max_bytes, max_handles, act_opt) = {
+        let (caller_tid, caller_label, max_bytes, max_handles, act_opt) = {
             let c = self
                 .calls
                 .as_slice()
@@ -2168,14 +2193,22 @@ impl IpcRuntime {
             if c.reply_holder != Some(replier) {
                 return Err(ChannelError::ReplyTokenNotOwned);
             }
+            let caller_label = self.endpoint(c.client_ep)?.label;
             let ch = &self.channels.as_slice()[c.server_ep.channel.0];
-            (c.caller, ch.max_bytes, ch.max_handles, c.adopted_activation)
+            (
+                c.caller,
+                caller_label,
+                ch.max_bytes,
+                ch.max_handles,
+                c.adopted_activation,
+            )
         };
         if payload.len() > max_bytes {
             return Err(ChannelError::PayloadTooLarge);
         }
         // Validate handles & allocate before mutating anything!
-        let in_flight = self.prepare_atomic_handles(replier, max_handles, handles, budget)?;
+        let in_flight =
+            self.prepare_atomic_handles(replier, caller_label, max_handles, handles, budget)?;
         let reply_payload = MsgPayload::try_from_slice(payload, budget)?;
         let installed = self.install_handles(caller_tid, in_flight.as_slice(), budget)?;
         self.commit_remove_handles(replier, handles);
@@ -2465,6 +2498,9 @@ impl IpcRuntime {
     ) -> Result<bool, ChannelError> {
         if !req.peer_named_in_manifest {
             return Err(ChannelError::ManifestPeerDenied);
+        }
+        if req.max_messages == 0 || req.max_bytes == 0 {
+            return Err(ChannelError::UpgradeParameterMismatch);
         }
         if req.mode == SharedRingMode::ExplicitMultiLevel && !req.admitted_explicit_multi_level {
             return Err(ChannelError::ExplicitMultiLevelNotAdmitted);

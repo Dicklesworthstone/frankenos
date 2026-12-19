@@ -619,8 +619,11 @@ impl DriverFramework {
         cache_line_id: u64,
         budget: &mut AllocBudget,
     ) -> Result<(), DrvError> {
-        if self.function(func_id).is_none() {
+        let Some(f) = self.function(func_id) else {
             return Err(DrvError::DeviceNotFound);
+        };
+        if f.quarantined || f.faulted_permanently || f.domain_id.is_none() {
+            return Err(DrvError::SlotOwnershipViolation);
         }
         if self.dma_slot(slot_id).is_some() {
             return Err(DrvError::InvalidConfig);
@@ -922,11 +925,18 @@ impl DriverFramework {
         else {
             return Err(DrvError::DeviceNotFound);
         };
-        if self.functions.as_slice()[fpos].faulted_permanently {
+        let f = self.functions.as_slice()[fpos];
+        if f.faulted_permanently {
             return Err(DrvError::DeviceFaulted);
         }
-        let old_epoch = self.functions.as_slice()[fpos].active_epoch;
-        let next_restarts = self.functions.as_slice()[fpos].restart_count + 1;
+        if f.quarantined {
+            return Err(DrvError::RetirementNotProven);
+        }
+        if f.domain_id.is_none() {
+            return Err(DrvError::InvalidConfig);
+        }
+        let old_epoch = f.active_epoch;
+        let next_restarts = f.restart_count + 1;
 
         let drain = ResetDrainState {
             func_id,
@@ -1089,6 +1099,85 @@ impl DriverFramework {
         let f = self.functions.as_slice()[fpos];
         let old_dom = f.domain_id;
         let exhausted = f.faulted_permanently || f.restart_count > f.max_restarts;
+
+        // If `on_topology_change()` cleared `domain_id` while quarantined, compute the transitive
+        // closure of quarantined isolation-group peers so EVERY member gets a retirement proof and
+        // unquarantines cleanly WITHOUT silently restoring bus_mastering or splitting the group!
+        if old_dom.is_none() {
+            let n = self.functions.len();
+            let mut in_closure =
+                FallibleVec::try_with_capacity(n, budget).map_err(|_| DrvError::OutOfMemory)?;
+            for i in 0..n {
+                in_closure
+                    .try_push(i == fpos, budget)
+                    .map_err(|_| DrvError::OutOfMemory)?;
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for i in 0..n {
+                    if !in_closure.as_slice()[i] {
+                        continue;
+                    }
+                    let a = self.functions.as_slice()[i];
+                    for j in 0..n {
+                        if in_closure.as_slice()[j] {
+                            continue;
+                        }
+                        let b = self.functions.as_slice()[j];
+                        if b.quarantined && Self::shares_isolation_dependency(&a, &b) {
+                            if let Some(slot) = in_closure.get_mut(j) {
+                                *slot = true;
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            let group_count = in_closure.as_slice().iter().filter(|&&m| m).count();
+            self.proofs
+                .try_reserve(group_count, budget)
+                .map_err(|_| DrvError::OutOfMemory)?;
+            for i in 0..n {
+                if in_closure.as_slice()[i] {
+                    let m = self.functions.as_slice()[i];
+                    let retired_epoch = if m.func_id == func_id {
+                        old_epoch
+                    } else {
+                        m.active_epoch
+                    };
+                    self.proofs
+                        .try_push(
+                            RetirementProof {
+                                func_id: m.func_id,
+                                retired_epoch,
+                            },
+                            budget,
+                        )
+                        .map_err(|_| DrvError::OutOfMemory)?;
+                }
+            }
+            if let Some(dm) = self.drains.get_mut(dpos) {
+                dm.retirement_proven = true;
+                dm.routing_restored = false;
+            }
+            for i in 0..n {
+                if in_closure.as_slice()[i]
+                    && let Some(fm) = self.functions.get_mut(i)
+                {
+                    fm.bus_mastering = false;
+                    fm.domain_id = None;
+                    fm.quarantined = false;
+                    if exhausted {
+                        fm.faulted_permanently = true;
+                    }
+                }
+            }
+            if exhausted {
+                return Err(DrvError::RestartLimitExceeded);
+            }
+            return Err(DrvError::TopologyStale);
+        }
 
         // Pre-reserve and record kernel retirement proofs for EVERY function in the isolation group!
         let group_count = self

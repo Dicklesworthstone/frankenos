@@ -553,21 +553,22 @@ const BLOCK_WRITE_REQUESTED: u64 = !BLK_F_CONFIG_WCE;
 /// never read as success.
 const STATUS_UNSET: u8 = 0xFF;
 
-/// The disk's capacity in sectors, as one configuration snapshot; `last`
-/// must be below it.
+/// The disk's capacity in sectors, as one configuration snapshot; the
+/// range `first..first + count` must fit strictly within it without overflow.
 fn block_capacity<const N: usize>(
     s: &Session<N>,
     regs: &mut impl Regs,
-    last: u64,
+    first: u64,
+    count: u64,
 ) -> Result<u64, ProbeError> {
     let mut halves = [0u32; 2];
     s.started
         .read_config(regs, &[(0, Width::B4), (4, Width::B4)], &mut halves)?;
     let [low, high] = halves;
     let capacity = u64::from(low) | (u64::from(high) << 32);
-    if last >= capacity {
+    if first.checked_add(count).is_none_or(|end| end > capacity) {
         return Err(ProbeError::Beyond {
-            sector: last,
+            sector: first.saturating_add(count.saturating_sub(1)),
             capacity,
         });
     }
@@ -633,7 +634,7 @@ pub fn write_sectors(
     if sectors.is_empty() || !rest.is_empty() || len as u64 > PAGE {
         return Err(ProbeError::Request(len));
     }
-    let last = first.saturating_add(sectors.len() as u64 - 1);
+    let count = sectors.len() as u64;
     let plan = Plan {
         class: VirtioDeviceClass::Block,
         requested: BLOCK_WRITE_REQUESTED,
@@ -642,7 +643,7 @@ pub fn write_sectors(
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [lane] = s.lanes;
-        let capacity = block_capacity(s, regs, last)?;
+        let capacity = block_capacity(s, regs, first, count)?;
         if s.started.features & BLK_F_RO != 0 {
             return Err(ProbeError::ReadOnly);
         }
@@ -750,7 +751,7 @@ fn read_sectors_routed(
     if sectors.is_empty() || !rest.is_empty() || len as u64 > PAGE {
         return Err(ProbeError::Request(len));
     }
-    let last = first.saturating_add(sectors.len() as u64 - 1);
+    let count = sectors.len() as u64;
     let mut copied = 0;
     let plan = Plan {
         vector,
@@ -758,7 +759,7 @@ fn read_sectors_routed(
     };
     let outcome = with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [lane] = s.lanes;
-        let capacity = block_capacity(s, regs, last)?;
+        let capacity = block_capacity(s, regs, first, count)?;
         for (data, sector) in sectors.iter_mut().zip(first..) {
             let chain = [
                 device_read(lane.buffer, HEADER_AT, 16),
@@ -850,10 +851,19 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
     }
 
     /// The first sector of each session for `blocks` blocks from `abs_lba`.
-    fn sessions(abs_lba: u64, blocks: usize) -> Result<impl Iterator<Item = u64>, BlockStatus> {
+    /// Validates the full span against `capacity` BEFORE running any session so
+    /// multi-page out-of-range writes never mutate earlier sectors on disk.
+    fn sessions(
+        capacity: u64,
+        abs_lba: u64,
+        blocks: usize,
+    ) -> Result<impl Iterator<Item = u64>, BlockStatus> {
         let end = abs_lba
             .checked_add(blocks as u64)
             .ok_or(BlockStatus::OutOfRange)?;
+        if end > capacity {
+            return Err(BlockStatus::OutOfRange);
+        }
         Ok((abs_lba..end).step_by(SECTORS_PER_SESSION))
     }
 }
@@ -867,7 +877,7 @@ impl<R: Regs, M: RingMemory> BlockBackend<SECTOR> for VirtioBlkBackend<R, M> {
         if self.poisoned {
             return Err(BlockStatus::DeviceGone);
         }
-        let sessions = Self::sessions(abs_lba, dst.len())?;
+        let sessions = Self::sessions(self.capacity, abs_lba, dst.len())?;
         for (first, part) in sessions.zip(dst.chunks_mut(SECTORS_PER_SESSION)) {
             let (regs, mem) = (&mut self.regs, &mut self.mem);
             let got = read_sectors(
@@ -880,6 +890,8 @@ impl<R: Regs, M: RingMemory> BlockBackend<SECTOR> for VirtioBlkBackend<R, M> {
                 self.polls,
             );
             if let Err(e) = got {
+                // Wipe any earlier pages already copied so zero device bytes leak on refusal.
+                dst.fill([0u8; SECTOR]);
                 return Err(self.refused(e));
             }
         }
@@ -890,7 +902,7 @@ impl<R: Regs, M: RingMemory> BlockBackend<SECTOR> for VirtioBlkBackend<R, M> {
         if self.poisoned {
             return Err(BlockStatus::DeviceGone);
         }
-        let sessions = Self::sessions(abs_lba, src.len())?;
+        let sessions = Self::sessions(self.capacity, abs_lba, src.len())?;
         for (first, part) in sessions.zip(src.chunks(SECTORS_PER_SESSION)) {
             let (regs, mem) = (&mut self.regs, &mut self.mem);
             let got = write_sectors(

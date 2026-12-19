@@ -3638,4 +3638,47 @@ fn nuc19_blockd_reads_the_gpt_through_the_virtio_disk() {
     let (got, ops) = read_table(good, BlkFault::IoErrFrom(9));
     assert_eq!(got, Err(BlockError::Backend(BlockStatus::MediaError)));
     assert_eq!(ops, (1..=9).map(|s| (0, s)).collect::<Vec<_>>());
+
+    // Regression (virtio_ring_io): VirtioBlkBackend validates full multi-page span before
+    // writing sector 0, and wipes already-copied pages if a later page read fails!
+    {
+        let mut machine = disk_offering(0, BlkFault::None);
+        machine.dev.disk = Some(vec![0xAA; 10 * 512]);
+        let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
+        let hw = Rc::new(RefCell::new(machine));
+        let mut backend =
+            VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), FRAMES, 4).unwrap();
+        hw.borrow_mut().dev.ops.clear();
+        let src = [[0x55u8; 512]; 12];
+        assert_eq!(
+            backend.write_blocks(0, &src),
+            Err(BlockStatus::OutOfRange)
+        );
+        assert!(hw.borrow().dev.ops.is_empty());
+        assert!(
+            hw.borrow()
+                .dev
+                .disk
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|&b| b == 0xAA),
+            "out-of-range multi-page write must not mutate earlier sectors"
+        );
+
+        let mut machine2 = disk_offering(0, BlkFault::IoErrFrom(9));
+        machine2.dev.disk = Some(vec![0xCC; 16 * 512]);
+        let hw2 = Rc::new(RefCell::new(machine2));
+        let mut backend2 =
+            VirtioBlkBackend::open(layout, Hw(hw2.clone()), Hw(hw2.clone()), FRAMES, 4).unwrap();
+        let mut dst = [[0xEEu8; 512]; 12];
+        assert_eq!(
+            backend2.read_blocks(0, &mut dst),
+            Err(BlockStatus::MediaError)
+        );
+        assert!(
+            dst.iter().all(|blk| blk.iter().all(|&b| b == 0)),
+            "failed multi-page read must wipe earlier pages so zero device bytes leak"
+        );
+    }
 }

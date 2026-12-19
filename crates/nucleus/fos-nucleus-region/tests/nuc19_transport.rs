@@ -1012,4 +1012,221 @@ fn nuc19_transport_doorbell_beside_msix_is_never_delegated() {
         assert!(!layout.delegable(BAR1, 0x30, granule));
         assert!(!layout.delegable(BAR1 + 0x800, 8, granule));
     }
+
+    // Regression (virtio_pci): read_config rejects u64-overflowing offsets without wrapping device.pa.
+    let mut out = [0u32; 1];
+    assert_eq!(
+        started.read_config(&mut dev, &[(u64::MAX, Width::B1)], &mut out),
+        Err(PciError::ConfigOutsideWindow)
+    );
+    assert_eq!(
+        started.read_config(&mut dev, &[(u64::MAX - 3, Width::B4)], &mut out),
+        Err(PciError::ConfigOutsideWindow)
+    );
+
+    // Regression (drv_framework): unclaimed/quarantined DMA alloc and crash guards, plus
+    // topology-change-during-quarantine preserves isolation-group closure and retires both peers.
+    {
+        use fos_frame_sync::AllocBudget;
+        use fos_nucleus_region::drv_framework::{DmaDir, DriverFramework, DrvError, SlotOwner};
+
+        let mut alloc = AllocBudget::unlimited();
+        let mut fw = DriverFramework::new();
+        fw.discover_function(10, 0x0200, 1, 7, true, 2, &mut alloc)
+            .unwrap();
+        fw.discover_function(11, 0x0201, 1, 7, true, 2, &mut alloc)
+            .unwrap();
+        // Unclaimed function cannot allocate DMA slots or be crashed/quarantined.
+        assert_eq!(
+            fw.alloc_dma_slot(1, 10, 0x100, &mut alloc),
+            Err(DrvError::SlotOwnershipViolation)
+        );
+        assert_eq!(
+            fw.crash_and_quarantine(10, &mut alloc),
+            Err(DrvError::InvalidConfig)
+        );
+
+        let tg1 = fw.topology_gen();
+        fw.admit_isolation_group(&[10, 11], tg1).unwrap();
+        fw.alloc_dma_slot(10, 10, 0x100, &mut alloc).unwrap();
+        fw.alloc_dma_slot(11, 11, 0x200, &mut alloc).unwrap();
+        fw.sync_for_device(10, 10, DmaDir::ToDevice).unwrap();
+        fw.sync_for_device(11, 11, DmaDir::FromDevice).unwrap();
+
+        let _ = fw.crash_and_quarantine(10, &mut alloc).unwrap();
+        // Already-quarantined function refuses duplicate crash or new DMA slot allocation.
+        assert_eq!(
+            fw.crash_and_quarantine(10, &mut alloc),
+            Err(DrvError::RetirementNotProven)
+        );
+        assert_eq!(
+            fw.alloc_dma_slot(12, 10, 0x300, &mut alloc),
+            Err(DrvError::SlotOwnershipViolation)
+        );
+
+        // Topology change while quarantined: reset MUST retire BOTH peers, clear quarantine
+        // without splitting the isolation group or restoring bus_mastering, and return TopologyStale!
+        let tg2 = fw.on_topology_change();
+        assert_eq!(
+            fw.trusted_reset_and_restore_routing(10, true, true, true, true, true, &mut alloc),
+            Err(DrvError::TopologyStale)
+        );
+        fw.release_quarantined_slot(10).unwrap();
+        fw.release_quarantined_slot(11).unwrap();
+        assert_eq!(fw.dma_slot(10).unwrap().owner, SlotOwner::Allocator);
+        assert_eq!(fw.dma_slot(11).unwrap().owner, SlotOwner::Allocator);
+        assert!(!fw.function(10).unwrap().bus_mastering);
+        assert!(!fw.function(11).unwrap().bus_mastering);
+        assert_eq!(fw.function(10).unwrap().domain_id, None);
+        assert_eq!(fw.function(11).unwrap().domain_id, None);
+        fw.verify_invariants().unwrap();
+        // Re-admission under new topology_gen now succeeds cleanly across both functions.
+        fw.admit_isolation_group(&[10, 11], tg2).unwrap();
+        fw.verify_invariants().unwrap();
+    }
+
+    // Regression (channel): transferred handle label-flow enforcement, quarantined tombstone
+    // restart unblocking server stack, and zero-sized shared ring upgrade rejection.
+    {
+        use fos_frame_sync::AllocBudget;
+        use fos_nucleus_object::{ObjectKind, Rights};
+        use fos_nucleus_region::CancelKind;
+        use fos_nucleus_region::channel::{
+            ChannelError, HandleTransferItem, IpcRuntime, ReceiveScope, SealedDispatcherProfile,
+            SharedRingMode, SharedRingUpgradeRequest, ThreadConfig,
+        };
+        use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
+
+        let mut alloc = AllocBudget::unlimited();
+        let mut ipc = IpcRuntime::new(1);
+        let low_label = LabelSet::new(0, 8, 0, 1);
+        let secret_label = LabelSet::new(0xFF, 8, 0, 1);
+        let mk_cfg = |slot: u32, reg: usize, disp: Option<SealedDispatcherProfile>| ThreadConfig {
+            principal: PrincipalRef {
+                slot,
+                generation: 1,
+                stable_id: 100 + u64::from(slot),
+            },
+            home_region: reg,
+            cpu_id: 0,
+            affinity_mask: 0xFF,
+            security_tag: 1,
+            smt_sibling_tag: Some(1),
+            team_id: 1,
+            lease_epoch: 1,
+            priority: 5,
+            budget_cost: 500,
+            budget_cpu: 5000,
+            label: low_label,
+            dispatcher: disp,
+        };
+        let disp = SealedDispatcherProfile {
+            adopt_on_receive: true,
+            recovery_unit_id: 1,
+            supervisor_continuation: 0xD000,
+            reserved_grace_cpu: 5,
+            supervisory_grace_window: 100,
+        };
+        let t_a = ipc.spawn_thread(mk_cfg(1, 1, None), &mut alloc).unwrap();
+        let t_b = ipc.spawn_thread(mk_cfg(2, 2, Some(disp)), &mut alloc).unwrap();
+        let (ep_a, ep_b) = ipc.create_channel(t_a, t_b, 8, 4096, 8, &mut alloc).unwrap();
+
+        // 1. Secret-labeled handle cannot be transferred to a low-labeled peer via send/call/reply.
+        let secret_h = ipc
+            .insert_handle(
+                t_a,
+                ObjectKind::File,
+                Rights::READ.union(Rights::TRANSFER),
+                secret_label,
+                &mut alloc,
+            )
+            .unwrap();
+        let xfer = [HandleTransferItem {
+            handle: secret_h,
+            requested_rights: Rights::READ,
+        }];
+        assert_eq!(
+            ipc.channel_send_one_way(None, ep_a, b"leak", &xfer, &mut alloc),
+            Err(ChannelError::LabelFlowDenied)
+        );
+        assert_eq!(
+            ipc.channel_call(ep_a, b"leak-call", &xfer, 1000, &mut alloc),
+            Err(ChannelError::LabelFlowDenied)
+        );
+        assert!(ipc.inspect_handle(t_a, secret_h).is_ok());
+
+        let secret_srv_h = ipc
+            .insert_handle(
+                t_b,
+                ObjectKind::File,
+                Rights::READ.union(Rights::TRANSFER),
+                secret_label,
+                &mut alloc,
+            )
+            .unwrap();
+        let (cid, _) = ipc.channel_call(ep_a, b"ping", &[], 1000, &mut alloc).unwrap();
+        let msg = ipc.channel_receive(ep_b, &mut alloc).unwrap().unwrap();
+        let rtok = msg.reply_token.unwrap();
+        assert_eq!(
+            ipc.channel_reply(
+                t_b,
+                rtok,
+                b"leak-reply",
+                &[HandleTransferItem {
+                    handle: secret_srv_h,
+                    requested_rights: Rights::READ,
+                }],
+                &mut alloc,
+            ),
+            Err(ChannelError::LabelFlowDenied)
+        );
+        ipc.channel_reply(t_b, rtok, b"ok", &[], &mut alloc).unwrap();
+        assert!(ipc.call_terminal(cid).unwrap().is_some());
+
+        // 2. Quarantined tombstone restart pops active_stack so server is not permanently wedged.
+        ipc.register_private_release_key(t_b, 0xCAFE, &mut alloc)
+            .unwrap();
+        ipc.park_receive(t_b, ReceiveScope::Endpoint(ep_b)).unwrap();
+        let (cid2, _) = ipc
+            .channel_call(ep_a, b"work", &[], 1000, &mut alloc)
+            .unwrap();
+        let msg2 = ipc.channel_receive(ep_b, &mut alloc).unwrap().unwrap();
+        let act_idx = msg2.direct_activation.unwrap().index;
+        ipc.cancel_call(cid2, CancelKind::User).unwrap();
+        let (tomb_id, _) = ipc.enter_fenced_cleanup(t_b, act_idx, &mut alloc).unwrap();
+        // Exceeding reserved_grace_cpu (5) quarantines and restarts the server cleanly.
+        assert_eq!(
+            ipc.tombstone_private_release(t_b, tomb_id, 0xCAFE, 10),
+            Err(ChannelError::BudgetExhausted)
+        );
+        assert_eq!(ipc.thread_quarantined_restarts(t_b).unwrap(), 1);
+        assert_eq!(ipc.current_activation(t_b).unwrap(), None);
+        // Restarted server thread can still send normally.
+        assert!(ipc.channel_send_one_way(None, ep_b, b"recovered", &[], &mut alloc).is_ok());
+
+        // 3. Zero-sized shared ring upgrade is rejected.
+        let zero_req = SharedRingUpgradeRequest {
+            schema_hash: 1,
+            max_messages: 0,
+            max_bytes: 4096,
+            pairing_nonce: 42,
+            mode: SharedRingMode::Ordinary,
+            peer_named_in_manifest: true,
+            admitted_explicit_multi_level: false,
+        };
+        assert_eq!(
+            ipc.ring_channel_upgrade(ep_a, zero_req),
+            Err(ChannelError::UpgradeParameterMismatch)
+        );
+        let zero_bytes_req = SharedRingUpgradeRequest {
+            max_messages: 8,
+            max_bytes: 0,
+            ..zero_req
+        };
+        assert_eq!(
+            ipc.ring_channel_upgrade(ep_a, zero_bytes_req),
+            Err(ChannelError::UpgradeParameterMismatch)
+        );
+        ipc.verify_invariants().unwrap();
+    }
 }
