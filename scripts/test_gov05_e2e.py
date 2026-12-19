@@ -58,6 +58,10 @@ INDEPENDENT_OTHER_DUE = (
     "graft-generator",
     "boot-fixtures",
     "boot-judge",
+    "lab04-integration",
+    "lab10-integration",
+    "lab11-integration",
+    "divergences-registry",
     "spec-template",
     gate.GOV01_LANE,
     gate.LAB10_LANE,
@@ -667,11 +671,11 @@ def main():
     )
     record_event(
         "independent-obligation-pinning",
-        dict(pending_g0=0, other_due=21, total=21, product_qualified_g0=5),
+        dict(pending_g0=0, other_due=25, total=25, product_qualified_g0=5),
         dict(pending_g0=len(gate.G0), other_due=len(gate.FROZEN_OBLIGATIONS) - len(gate.G0),
              total=len(gate.FROZEN_OBLIGATIONS), product_qualified_g0=len(gate.QUALIFIED_G0_VERIFIERS)),
         pin_ok,
-        "all 5 G0 obligations qualified with independent verifiers + 16 other due cells pinned independently",
+        "all 5 G0 obligations qualified with independent verifiers + 20 other due cells pinned independently",
         "python3 -IB scripts/test_gov05_e2e.py",
     )
 
@@ -1026,9 +1030,21 @@ def main():
 
     # Also probe live repo HEAD honestly: if HEAD passes inventory, verify parity; if HEAD
     # fails closed on unreviewed workspaces (e.g. before staged review is committed), record that refusal.
-    h_rc, h_out, h_err, h_report = run_check_sh(["--static-only"], cwd=ROOT)
-    if h_report is not None and h_report.is_file():
-        hv_rc, hv_out, _, _ = run_check_sh(["--verify", str(h_report)], cwd=ROOT)
+    # Both steps judge whatever HEAD is at the time, so a peer's commit between them proves
+    # nothing about either: probe again, for that reason only.
+    def head_commit():
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
+                              text=True, check=True, timeout=30).stdout.strip()
+
+    for _ in range(3):
+        h_head = head_commit()
+        h_rc, h_out, h_err, h_report = run_check_sh(["--static-only"], cwd=ROOT)
+        h_reported = h_report is not None and h_report.is_file()
+        if h_reported:
+            hv_rc, hv_out, _, _ = run_check_sh(["--verify", str(h_report)], cwd=ROOT)
+        if head_commit() == h_head:
+            break
+    if h_reported:
         h_verdicts, hv_verdicts = parse_verdict_lines(h_out), parse_verdict_lines(hv_out)
         head_obs = dict(mode="verified", live_exit=h_rc, verify_exit=hv_rc,
                         verdicts_equal=(h_verdicts == hv_verdicts),
