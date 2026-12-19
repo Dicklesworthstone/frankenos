@@ -250,10 +250,10 @@ impl RefTimerList {
                 None => (1u64, None),
                 Some(period) => {
                     let elapsed = new_now_ns - slot.deadline_ns;
-                    let count = (elapsed / period.get())
+                    let count = (elapsed / period)
                         .checked_add(1)
                         .ok_or(RefTimerError::SequenceExhausted)?;
-                    let next = new_now_ns.checked_add(period.get() - (elapsed % period.get()));
+                    let next = new_now_ns.checked_add(period.get() - (elapsed % period));
                     (count, next)
                 }
             };
