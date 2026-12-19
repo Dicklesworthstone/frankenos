@@ -170,6 +170,12 @@ class Gov03UnitTests(unittest.TestCase):
         ok_errs, _ = cc.validate_lock_and_plan(base_lock, plan_text)
         self.assertEqual(ok_errs, [])
 
+        baseline_verified = {
+            "state": "verified",
+            "producer_evidence": "verified-in-unit-test",
+            "producer_commit": "0123456789abcdef0123456789abcdef01234567",
+            "producer_lock_sha256": "a" * 64,
+        }
         for mut_name, patch in (
             ("missing_evidence", {"producer_evidence": ""}),
             ("bad_commit", {"producer_commit": "not-a-hex-sha"}),
@@ -179,6 +185,7 @@ class Gov03UnitTests(unittest.TestCase):
                 mut_lock = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
                 for u in mut_lock["ucr"]:
                     if u["id"] == "UCR-22":
+                        u.update(baseline_verified)
                         u.update(patch)
                 mut_errs, _ = cc.validate_lock_and_plan(mut_lock, plan_text)
                 codes = {e["code"] for e in mut_errs}
