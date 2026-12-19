@@ -238,6 +238,16 @@ impl DescriptorAliasManager {
         };
         // Ensure handle is actually live in this process's handle table (fails closed on StaleHandle).
         let _ = mgr.table(table_id)?.lookup_raw(handle)?;
+        // Reject wrapping the same live Nucleus handle in two distinct OFDs; otherwise closing the
+        // first OFD would release the handle out from under the second.
+        if self
+            .ofds
+            .as_slice()
+            .iter()
+            .any(|o| o.refcount > 0 && o.table_id == table_id && o.handle == handle)
+        {
+            return Err(DescriptorError::Object(ObjectError::Busy));
+        }
 
         let ofd_id = self.ofds.len();
         self.ofds.try_push(
@@ -1154,6 +1164,15 @@ impl DescriptorAliasManager {
                 }
             }
             if observed != ofd.refcount {
+                return Err(DescriptorError::BadFd);
+            }
+            if ofd.refcount > 0
+                && self.ofds.as_slice()[ofd_id + 1..].iter().any(|other| {
+                    other.refcount > 0
+                        && other.table_id == ofd.table_id
+                        && other.handle == ofd.handle
+                })
+            {
                 return Err(DescriptorError::BadFd);
             }
         }

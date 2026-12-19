@@ -1161,6 +1161,213 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         mgr.restore_table(&rehome_smuggle, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
+
+    // Pass-5 fresh-eyes regressions:
+    // 1. DEC-25 / FOS-INV-03 (W^X): sealed executables reject WRITE/MAP_WRITE/DMA_WRITE at
+    //    creation and on snapshot restore, and non-MemoryObject rejects sealed_executable=true.
+    let p5_region = ledger.open_child(0, 1, 24, 24, 24, &mut budget).unwrap();
+    let t_p5 = mgr.create_table(1, 16, u64::MAX, &mut budget).unwrap();
+    for bad_write in [Rights::WRITE, Rights::MAP_WRITE, Rights::DMA_WRITE] {
+        let mut wx = CreateOptions::memory_object(1, 0);
+        wx.sealed_executable = true;
+        wx.initial_rights = Rights::READ.union(Rights::EXECUTE).union(bad_write);
+        assert_eq!(
+            mgr.create_object(&mut ledger, t_p5, p5_region, wx, None, &mut budget),
+            Err(ObjectError::ExecuteDenied)
+        );
+        let mut sealed_w = CreateOptions::memory_object(1, 0);
+        sealed_w.sealed_executable = true;
+        sealed_w.initial_rights = Rights::READ.union(bad_write);
+        assert_eq!(
+            mgr.create_object(&mut ledger, t_p5, p5_region, sealed_w, None, &mut budget),
+            Err(ObjectError::ExecuteDenied)
+        );
+    }
+    let mut bad_kind_sealed = CreateOptions::value_cell(1);
+    bad_kind_sealed.sealed_executable = true;
+    bad_kind_sealed.initial_rights = Rights::READ;
+    assert_eq!(
+        mgr.create_object(
+            &mut ledger,
+            t_p5,
+            p5_region,
+            bad_kind_sealed,
+            None,
+            &mut budget
+        ),
+        Err(ObjectError::ExecuteDenied)
+    );
+
+    let mut clean_exec = CreateOptions::memory_object(7, 0);
+    clean_exec.sealed_executable = true;
+    clean_exec.initial_rights = Rights::READ.union(Rights::EXECUTE);
+    let h_exec = mgr
+        .create_object(&mut ledger, t_p5, p5_region, clean_exec, None, &mut budget)
+        .unwrap();
+    let mut wx_snap = mgr.snapshot_table(t_p5, &mut budget).unwrap();
+    if let SlotState::Occupied(ref mut entry) = wx_snap.slots.get_mut(h_exec.slot).unwrap().state {
+        entry.rights = entry.rights.union(Rights::MAP_WRITE);
+    }
+    assert_eq!(
+        mgr.restore_table(&wx_snap, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
+
+    // 2. Snapshot restore MUST reject revocation-chain ancestor stripping (e.g., removing a
+    //    revoked outer cell from `[C1, C2]` to resurrect `[C2]`) and stripped confinement flags.
+    let h_p5_mem = mgr
+        .create_object(
+            &mut ledger,
+            t_p5,
+            p5_region,
+            CreateOptions::memory_object(19, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let (h_outer, rev_outer) = mgr
+        .derive_revocable(
+            &mut ledger,
+            t_p5,
+            h_p5_mem,
+            Rights::READ
+                .union(Rights::DUPLICATE)
+                .union(Rights::DERIVE_REVOCABLE),
+            DeriveOptions { unmaps: false },
+            &mut budget,
+        )
+        .unwrap();
+    let (h_inner, _rev_inner) = mgr
+        .derive_revocable(
+            &mut ledger,
+            t_p5,
+            h_outer,
+            Rights::READ,
+            DeriveOptions { unmaps: false },
+            &mut budget,
+        )
+        .unwrap();
+    let inner_cell_id = mgr
+        .table(t_p5)
+        .unwrap()
+        .lookup_raw(h_inner)
+        .unwrap()
+        .revocation_chain
+        .as_slice()[1];
+    assert_eq!(
+        mgr.revoke_cell(&mut ledger, t_p5, rev_outer, 8, &mut budget),
+        Ok(RevokeOutcome::Retired)
+    );
+    let mut stripped_chain = mgr.snapshot_table(t_p5, &mut budget).unwrap();
+    if let SlotState::Occupied(ref mut entry) =
+        stripped_chain.slots.get_mut(h_inner.slot).unwrap().state
+    {
+        entry.revocation_chain = fos_nucleus_object::RevocationChain::empty()
+            .try_push(inner_cell_id)
+            .unwrap();
+    }
+    assert_eq!(
+        mgr.restore_table(&stripped_chain, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
+
+    // 3. EntryFlags confinement: nondelegable/one_shot/borrowed/per_activation/custody_bound
+    //    cannot bypass confinement via duplicate, derive_revocable, transfer, duplicate_to, or
+    //    snapshot flag stripping.
+    let t_other = mgr.create_table(2, 8, u64::MAX, &mut budget).unwrap();
+    let mut nondeleg_opts = CreateOptions::value_cell(55);
+    nondeleg_opts.entry_flags.nondelegable = true;
+    nondeleg_opts.initial_rights = Rights::MODEL_ALL.union(Rights::DERIVE_REVOCABLE);
+    let h_nondeleg = mgr
+        .create_object(
+            &mut ledger,
+            t_p5,
+            p5_region,
+            nondeleg_opts,
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.duplicate(&mut ledger, t_p5, h_nondeleg, Rights::READ, &mut budget),
+        Err(ObjectError::RightsDenied)
+    );
+    assert_eq!(
+        mgr.derive_revocable(
+            &mut ledger,
+            t_p5,
+            h_nondeleg,
+            Rights::READ,
+            DeriveOptions { unmaps: false },
+            &mut budget
+        ),
+        Err(ObjectError::RightsDenied)
+    );
+    assert_eq!(
+        mgr.transfer(
+            &mut ledger,
+            TransferSpec {
+                src_table: t_p5,
+                handle: h_nondeleg,
+                dst_table: t_other,
+                dst_region: p5_region,
+                mask: None,
+            },
+            &mut budget
+        ),
+        Err(ObjectError::RightsDenied)
+    );
+    assert_eq!(
+        mgr.duplicate_to(
+            &mut ledger,
+            TransferSpec {
+                src_table: t_p5,
+                handle: h_nondeleg,
+                dst_table: t_other,
+                dst_region: p5_region,
+                mask: None,
+            },
+            &mut budget
+        ),
+        Err(ObjectError::RightsDenied)
+    );
+
+    let mut custody_opts = CreateOptions::value_cell(66);
+    custody_opts.custody_bound = true;
+    let h_custody = mgr
+        .create_object(
+            &mut ledger,
+            t_p5,
+            p5_region,
+            custody_opts,
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.transfer(
+            &mut ledger,
+            TransferSpec {
+                src_table: t_p5,
+                handle: h_custody,
+                dst_table: t_other,
+                dst_region: p5_region,
+                mask: None,
+            },
+            &mut budget
+        ),
+        Err(ObjectError::RightsDenied)
+    );
+    let mut stripped_flag = mgr.snapshot_table(t_p5, &mut budget).unwrap();
+    if let SlotState::Occupied(ref mut entry) =
+        stripped_flag.slots.get_mut(h_custody.slot).unwrap().state
+    {
+        entry.flags.custody_bound = false;
+    }
+    assert_eq!(
+        mgr.restore_table(&stripped_flag, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
 }
 
 /// `fos-vet`: two holders and one object through transfer, close and final
@@ -2039,6 +2246,12 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
     let f_keep = dm
         .install_handle(&mgr, p_a, h_keep, false, &mut budget)
         .unwrap();
+    // Pass-5 regression: wrapping the same live Nucleus handle into a second OFD must fail closed
+    // so closing one fd cannot release the underlying handle out from under the other OFD.
+    assert_eq!(
+        dm.install_handle(&mgr, p_a, h_keep, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::Busy))
+    );
     let chan2 = dm
         .create_scm_channel(&mgr, t_fl, r_fl, 2, &mut budget)
         .unwrap();

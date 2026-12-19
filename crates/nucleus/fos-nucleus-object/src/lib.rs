@@ -198,6 +198,9 @@ impl Rights {
     /// All bits used in the `fos-reference` core value-cell profile.
     pub const MODEL_ALL: Self = Self(0b1_1111);
 
+    /// Any right that permits mutating an object's backing memory (DEC-25 / FOS-INV-03 W^X).
+    const WRITE_ANY: Self = Self(Self::WRITE.0 | Self::MAP_WRITE.0 | Self::DMA_WRITE.0);
+
     /// Full generic + memory + rehome set for creation of rehomeable objects.
     pub const DEFAULT_REHOMEABLE: Self = Self(
         Self::READ.0
@@ -1320,6 +1323,7 @@ pub struct RevocationCell {
     pub id: CellId,
     pub object_id: ObjectId,
     pub object_generation: ObjectGeneration,
+    pub parent_cell: Option<CellId>,
     pub unmaps: bool,
     pub depth: usize,
     pub state: CellDrainState,
@@ -1461,6 +1465,17 @@ impl ObjectManager {
                 {
                     return Err(ObjectError::InvalidSnapshot);
                 }
+                if obj.sealed_executable
+                    && (!obj.kind.allows_sealed_execute()
+                        || entry.rights.intersect(Rights::WRITE_ANY) != Rights::NONE)
+                {
+                    return Err(ObjectError::InvalidSnapshot);
+                }
+                if (obj.kind.is_one_shot() && !entry.flags.one_shot)
+                    || (obj.custody_bound && !entry.flags.custody_bound)
+                {
+                    return Err(ObjectError::InvalidSnapshot);
+                }
                 if entry.rights.contains(Rights::REHOME)
                     && (!entry.revocation_chain.is_empty()
                         || !obj.kind.is_rehome_allowlisted()
@@ -1482,8 +1497,11 @@ impl ObjectManager {
                         .cells
                         .get(cell_id)
                         .ok_or(ObjectError::InvalidSnapshot)?;
+                    let expected_parent = (i > 0).then(|| chain[i - 1]);
                     if cell.object_id != entry.object_id
                         || cell.object_generation != entry.object_generation
+                        || cell.depth != i + 1
+                        || cell.parent_cell != expected_parent
                         || chain[i + 1..].contains(&cell_id)
                     {
                         return Err(ObjectError::InvalidSnapshot);
@@ -1511,9 +1529,15 @@ impl ObjectManager {
         }
     }
 
-    /// Validate creation rights against §A.3 and FOS-INV-03.
+    /// Validate creation rights against §A.3, DEC-25 (W^X), and FOS-INV-03.
     fn sanitize_creation_rights(opts: &CreateOptions) -> Result<Rights, ObjectError> {
         let rights = opts.initial_rights;
+        if opts.sealed_executable
+            && (!opts.kind.allows_sealed_execute()
+                || rights.intersect(Rights::WRITE_ANY) != Rights::NONE)
+        {
+            return Err(ObjectError::ExecuteDenied);
+        }
         if rights.contains(Rights::EXECUTE)
             && !(opts.sealed_executable && opts.kind.allows_sealed_execute())
         {
@@ -1758,7 +1782,7 @@ impl ObjectManager {
         budget: &mut AllocBudget,
     ) -> Result<HandleValue, ObjectError> {
         let (entry, obj) = self.authorize(accounting, table_id, handle, None, Rights::DUPLICATE)?;
-        if !obj.kind.allows_duplicate() {
+        if !obj.kind.allows_duplicate() || entry.flags.one_shot || entry.flags.nondelegable {
             return Err(ObjectError::RightsDenied);
         }
         let attenuated = entry.rights.intersect(mask);
@@ -1910,7 +1934,15 @@ impl ObjectManager {
         } = spec;
         // Check source handle and regions BEFORE checking destination (`docs/spec/nucleus-objects.md`).
         let (entry, obj) = self.authorize(accounting, src_table, handle, None, Rights::TRANSFER)?;
-        if !obj.kind.allows_transfer() {
+        let escapes_owner = dst_table != src_table || dst_region != entry.owner;
+        if !obj.kind.allows_transfer()
+            || entry.flags.nondelegable
+            || (escapes_owner
+                && (entry.flags.borrowed
+                    || entry.flags.per_activation
+                    || entry.flags.custody_bound
+                    || obj.custody_bound))
+        {
             return Err(ObjectError::RightsDenied);
         }
         let home = obj.home;
@@ -2001,7 +2033,17 @@ impl ObjectManager {
             None,
             Rights::DUPLICATE.union(Rights::TRANSFER),
         )?;
-        if !obj.kind.allows_duplicate() || !obj.kind.allows_transfer() {
+        let escapes_owner = dst_table != src_table || dst_region != entry.owner;
+        if !obj.kind.allows_duplicate()
+            || !obj.kind.allows_transfer()
+            || entry.flags.one_shot
+            || entry.flags.nondelegable
+            || (escapes_owner
+                && (entry.flags.borrowed
+                    || entry.flags.per_activation
+                    || entry.flags.custody_bound
+                    || obj.custody_bound))
+        {
             return Err(ObjectError::RightsDenied);
         }
         let _ = self.table(dst_table)?;
@@ -2078,10 +2120,11 @@ impl ObjectManager {
             None,
             Rights::DUPLICATE.union(Rights::DERIVE_REVOCABLE),
         )?;
-        if !obj.kind.allows_derive_revocable() {
+        if !obj.kind.allows_derive_revocable() || entry.flags.one_shot || entry.flags.nondelegable {
             return Err(ObjectError::RightsDenied);
         }
         let next_cell_id = self.cells.len();
+        let parent_cell = entry.revocation_chain.as_slice().last().copied();
         let next_chain = entry.revocation_chain.try_push(next_cell_id)?;
         // Handles derived through a revocation cell NEVER carry REHOME (§7.3, §A.3).
         let derived_rights = entry.rights.intersect(mask).without(Rights::REHOME);
@@ -2115,6 +2158,7 @@ impl ObjectManager {
             id: next_cell_id,
             object_id: entry.object_id,
             object_generation: entry.object_generation,
+            parent_cell,
             unmaps: options.unmaps,
             depth: next_chain.len(),
             state: CellDrainState::Active,
