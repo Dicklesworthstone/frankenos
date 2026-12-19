@@ -1156,6 +1156,10 @@ pub trait Port {
     fn wait_interrupt(&mut self) -> Option<u64> {
         None
     }
+    /// Nanoseconds of Frame's clock, or `None` when the loan has none.
+    fn now(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 /// A function Frame claimed, lent to the boot path. Every access is checked:
@@ -1183,6 +1187,11 @@ pub trait Device {
     /// Wait, bounded, for the routed interrupt: how many it has delivered
     /// since routing, or `None` when nothing is routed or none arrived.
     fn wait_interrupt(&mut self) -> Option<u64> {
+        None
+    }
+    /// Nanoseconds of a clock that never goes back, to bound a wait for the
+    /// device by; `None` when the loan has none.
+    fn now(&mut self) -> Option<u64> {
         None
     }
 }
@@ -1792,6 +1801,10 @@ impl<P: Port, R, const N: usize> Device for Loan<P, R, N> {
             return None;
         }
         self.port.wait_interrupt()
+    }
+
+    fn now(&mut self) -> Option<u64> {
+        self.port.now()
     }
 }
 

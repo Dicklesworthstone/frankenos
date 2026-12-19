@@ -7,7 +7,7 @@
 use core::fmt::{self, Write as _};
 
 use crate::discovery::{Cpus, MAX_CPUS};
-use crate::markers::MarkerBuf;
+use crate::markers::{MarkerBuf, is_valid_attempt};
 pub use fos_frame_api::smp::{SmpReport, slot};
 
 /// Other processors one boot can start.
@@ -260,6 +260,9 @@ pub fn smp_line(
     attempt: &str,
     result: &Result<SmpReport, SmpRefusal>,
 ) -> Result<MarkerBuf, fmt::Error> {
+    if !is_valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
     let mut out = MarkerBuf::new();
     write!(out, "FOS_SMP:start arch=aarch64 attempt={attempt} ")?;
     match result {

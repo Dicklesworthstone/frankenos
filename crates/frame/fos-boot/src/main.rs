@@ -1317,8 +1317,12 @@ mod uefi_entry {
         .ok_or("reason=map_buffer_busy")??;
         let slot = frames_slot().ok_or("reason=frame_pool_taken")?;
         let frames = slot.insert(frames);
-        // The loaded program's frames, before anything else can take them.
-        frames.carve_user().map_err(|_| "reason=user_run_missing")?;
+        // The loaded program's frames, before anything else can take them. On
+        // x86_64 a fixed program's window must be these frames' own address.
+        frames
+            .carve_user(fos_boot::nucleus::LoadedWindow::FIXED.base)
+            .map_err(|_| "reason=user_run_missing")?;
+        frames.carve_spares();
         Ok(frames)
     }
 
@@ -2361,7 +2365,7 @@ fn enter_nucleus(
                             cfg.attempt(),
                             selection.authority(),
                             summary,
-                            ctx.init.is_some(),
+                            ctx.init.as_ref(),
                         )
                         .map(|()| {
                             (
@@ -2383,6 +2387,7 @@ fn enter_nucleus(
                         "raw_map" => "reason=raw_map",
                         "raw_selection" => "reason=raw_selection",
                         "raw_init" => "reason=raw_init",
+                        "raw_program" => "reason=raw_program",
                         "raw_journal_write" => "reason=raw_journal_write",
                         _ => "reason=boot_volume",
                     }),
@@ -2392,9 +2397,10 @@ fn enter_nucleus(
             None if selection.is_some() => Err("reason=raw_disk"),
             None => Ok((None, None, None, None, None)),
         };
-        // `fos-n2tl3`: `/sbin/init` from the verified slot, present only
-        // under the dev root's grant. It lives on the heap until the
-        // programs are done.
+        // `fos-n2tl3`: `/sbin/init` from the verified slot, or its pin of a
+        // Linux program on the data volume (`fos-a5chj`), present only under
+        // the dev root's grant. It lives on the heap until the programs are
+        // done.
         let (sealed, slot_os_release, slot_summary, data_partition, trial_commit) = match check {
             Ok(parts) => parts,
             Err(reason) => {
@@ -2490,20 +2496,30 @@ fn enter_nucleus(
             enter: user,
             handoff: seal.map(|seal| (seal, images)),
         };
-        // `fos-jotdz`: then the sealed init, or else the static program
-        // linked into this image. A `probe_loaded` control (`fos-bx7y4`)
-        // runs a defective copy instead, which lives on the heap until the
-        // programs are done.
-        let source = sealed.as_deref().unwrap_or(init_elf());
+        // `fos-jotdz`: then the sealed init, the program it pins, or else
+        // the static program linked into this image. A `probe_loaded`
+        // control (`fos-bx7y4`) runs a defective copy of one in memory
+        // instead, which lives on the heap until the programs are done.
+        use fos_boot::nucleus::{ProgramSource, SealedProgram};
+        let source = match &sealed {
+            None => ProgramSource::Memory(init_elf()),
+            Some(SealedProgram::Init(elf)) => ProgramSource::Memory(elf),
+            Some(SealedProgram::Pinned(pin)) => ProgramSource::Volume(pin),
+        };
+        // A pinned program is always a Linux one, whatever BOOT.CFG says.
+        let linux_personality = cfg.linux_personality || matches!(source, ProgramSource::Volume(_));
         let defect = loaded.as_ref().and_then(|&(_, _, defect)| defect);
-        let defective = defect.map(|defect| defect.apply(source));
-        let elf = match &defective {
+        let defective = defect.map(|defect| match source {
+            ProgramSource::Memory(elf) => defect.apply(elf),
+            ProgramSource::Volume(_) => None,
+        });
+        let source = match &defective {
             None => Ok(source),
-            Some(Some(copy)) => Ok(copy.as_slice()),
+            Some(Some(copy)) => Ok(ProgramSource::Memory(copy)),
             Some(None) => Err("reason=loaded_probe"),
         };
         let result = {
-            let mut native_io = if slot_os_release.is_some() || cfg.linux_personality {
+            let mut native_io = if slot_os_release.is_some() || linux_personality {
                 Some(fos_boot::nucleus::NativeLoadedIo {
                     os_release: slot_os_release.as_deref(),
                     slot: slot_summary,
@@ -2519,11 +2535,11 @@ fn enter_nucleus(
                 None
             };
             let mut audit = |line: &_, region| report_supervision(cfg.attempt(), line, region);
-            elf.and_then(|elf| {
+            source.and_then(|source| {
                 let loaded = loaded.map(|(enter, window, _)| fos_boot::nucleus::LoadedProgram {
                     enter,
                     window,
-                    elf,
+                    source,
                     isa: if cfg!(target_arch = "aarch64") {
                         fos_boot::nucleus::TargetIsa::Aarch64
                     } else {
@@ -2532,7 +2548,7 @@ fn enter_nucleus(
                     restart: cfg
                         .supervise_restart
                         .then_some(&mut audit as &mut fos_boot::nucleus::SupervisionSink<'_>),
-                    linux_personality: cfg.linux_personality,
+                    linux_personality,
                     services: native_io.as_mut(),
                     boot_entropy: Some(boot_seed),
                 });
@@ -2597,10 +2613,10 @@ fn report_raw_slot(
     attempt: &str,
     authority: fos_boot::cold::Authority,
     summary: fos_boot::cold::VerifiedSlotSummary,
-    sealed: bool,
+    sealed: Option<&fos_boot::nucleus::SealedProgram>,
 ) -> Result<(), &'static str> {
     use core::fmt::Write;
-    use fos_boot::cold::BootMode;
+    use fos_boot::{cold::BootMode, nucleus::SealedProgram};
     #[cfg(target_arch = "aarch64")]
     use fos_frame_aarch64::{hw::pl011_write_str as print, markers::MarkerBuf};
     #[cfg(target_arch = "x86_64")]
@@ -2613,8 +2629,13 @@ fn report_raw_slot(
     };
     // The fixtures check the disk; only the dev root's grant runs its init.
     let grant = match (authority, sealed) {
-        (fos_boot::cold::Authority::Validate, false) => "authority=validate init=withheld",
-        (fos_boot::cold::Authority::Execute, true) => "authority=execute init=sealed",
+        (fos_boot::cold::Authority::Validate, None) => "authority=validate init=withheld",
+        (fos_boot::cold::Authority::Execute, Some(SealedProgram::Init(_))) => {
+            "authority=execute init=sealed"
+        }
+        (fos_boot::cold::Authority::Execute, Some(SealedProgram::Pinned(_))) => {
+            "authority=execute init=pinned"
+        }
         _ => return Err("reason=raw_init"),
     };
     let mut line = MarkerBuf::new();
@@ -2652,6 +2673,21 @@ fn report_raw_slot(
         .map_err(|_| "reason=raw_marker")?;
     }
     print(line.as_str());
+    // `fos-a5chj`: the file and the digest it must have to run.
+    if let Some(SealedProgram::Pinned(pin)) = sealed {
+        let mut line = MarkerBuf::new();
+        write!(
+            line,
+            "FOS_SLOT:program arch={arch} attempt={attempt} path={} sha256=",
+            pin.path()
+        )
+        .map_err(|_| "reason=raw_marker")?;
+        for byte in pin.sha256 {
+            write!(line, "{byte:02x}").map_err(|_| "reason=raw_marker")?;
+        }
+        writeln!(line, " ok").map_err(|_| "reason=raw_marker")?;
+        print(line.as_str());
+    }
     Ok(())
 }
 

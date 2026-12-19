@@ -861,13 +861,19 @@ impl KernelSlabHeap {
             for class_idx in 0..SLAB_CLASS_COUNT {
                 while self.magazine_lens[cpu][class_idx] > 0 {
                     let pos = self.magazine_lens[cpu][class_idx] - 1;
-                    self.magazine_lens[cpu][class_idx] = pos;
-                    if let Some(handle) = self.magazines[cpu][class_idx][pos].take() {
+                    if let Some(handle) = self.magazines[cpu][class_idx][pos] {
                         let before = self.active_slab_count();
+                        // Release back to slab BEFORE removing the handle from the magazine
+                        // so a `source.release_frame` failure never drops the handle or
+                        // desynchronizes `FrameCensusOracle`.
                         self.release_slot_to_slab(handle, source)?;
+                        self.magazines[cpu][class_idx][pos] = None;
+                        self.magazine_lens[cpu][class_idx] = pos;
                         if self.active_slab_count() < before {
                             reclaimed_frames += 1;
                         }
+                    } else {
+                        self.magazine_lens[cpu][class_idx] = pos;
                     }
                 }
             }
@@ -1007,17 +1013,23 @@ impl FrameCensusOracle {
             });
         }
 
-        // Check for duplicate handles across all CPU magazines.
+        // Check for duplicate handles across all CPU magazines by backing slot identity.
         for c1 in 0..heap.cpu_count {
             for k in 0..SLAB_CLASS_COUNT {
                 let len1 = heap.magazine_lens[c1][k];
                 for i1 in 0..len1 {
-                    let h1 = heap.magazines[c1][k][i1];
+                    let Some(h1) = heap.magazines[c1][k][i1] else {
+                        continue;
+                    };
                     for c2 in c1..heap.cpu_count {
                         let start2 = if c1 == c2 { i1 + 1 } else { 0 };
                         let len2 = heap.magazine_lens[c2][k];
-                        for &h2 in heap.magazines[c2][k].iter().take(len2).skip(start2) {
-                            if h1 == h2 && h1.is_some() {
+                        for &maybe_h2 in heap.magazines[c2][k].iter().take(len2).skip(start2) {
+                            if let Some(h2) = maybe_h2
+                                && h1.slab_idx == h2.slab_idx
+                                && h1.slot_idx == h2.slot_idx
+                                && h1.generation == h2.generation
+                            {
                                 return Err(MmOracleFault::DuplicateMagazineHandle);
                             }
                         }

@@ -12,9 +12,9 @@
 
 use fos_frame_api::trap::{
     AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
-    HANDLE_REPLACE_OFFSET, Isa, LoadedImage, LoadedStop, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
-    UserReturnPlan, X86UserContext, is_user_canonical, linux_exit_status, linux_is_yield,
-    loaded_call_resumes,
+    HANDLE_REPLACE_OFFSET, Isa, LoadedContext, LoadedImage, LoadedStop, THREAD_YIELD_ID,
+    THREAD_YIELD_OFFSET, UserReturnPlan, X86UserContext, is_user_canonical, linux_exit_status,
+    linux_is_yield, loaded_call_resumes,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 
@@ -125,6 +125,24 @@ impl ThreadState {
 
     pub fn fx_area(&mut self) -> *mut u8 {
         self.fx.as_mut_ptr()
+    }
+
+    /// Take the floating-point registers of `image`, as `FXSAVE64` lays them
+    /// out. `FXRSTOR64` faults on an MXCSR bit the processor does not have:
+    /// it keeps none, by the mask that the last `FXSAVE64` here wrote.
+    fn set_fx(&mut self, image: &[u8; LoadedContext::FP]) {
+        let word = |fx: &[u8; 512], at: usize| {
+            u32::from_le_bytes([fx[at], fx[at + 1], fx[at + 2], fx[at + 3]])
+        };
+        // The architecture's default, for a processor that writes none.
+        let mask = match word(&self.fx, 28) {
+            0 => 0xFFBF,
+            mask => mask,
+        };
+        self.fx.copy_from_slice(&image[..512]);
+        let mxcsr = word(&self.fx, 24) & mask;
+        self.fx[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+        self.fx[28..32].copy_from_slice(&mask.to_le_bytes());
     }
 
     pub const fn fs_base(&self) -> u64 {
@@ -463,6 +481,46 @@ pub fn loaded_resume_linux(
         },
         regs,
     ))
+}
+
+/// The registers of a program that stopped with `trap` and left `thread`.
+pub fn loaded_context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
+    let mut context = LoadedContext {
+        pc: trap.pc,
+        sp: trap.sp,
+        flags: trap.status,
+        ..LoadedContext::ZERO
+    };
+    context.regs[..16].copy_from_slice(&trap.regs);
+    context.regs[RSP] = trap.sp;
+    context.fp[..512].copy_from_slice(&thread.fx);
+    context
+}
+
+/// The entry of a Linux program with every register from `context`, its
+/// floating-point ones through `thread` (`fos-m9w0`). It is the checked
+/// `IRETQ`, which alone can load RCX and R11. `None` changes nothing: its
+/// next instruction or its stack is no address of a program's.
+pub fn loaded_resume_at(
+    image: &LoadedImage,
+    at: &LoadedContext,
+    thread: &mut ThreadState,
+) -> Option<(EntryPlan, [u64; 16])> {
+    let transfer = context(at.pc, at.sp, true)
+        .validate(AddrWidth::Bits48)
+        .ok()
+        .filter(|_| image.is_linux())?;
+    thread.set_fx(&at.fp);
+    let mut regs = [0; 16];
+    regs.copy_from_slice(&at.regs[..16]);
+    regs[RSP] = at.sp;
+    let plan = EntryPlan {
+        transfer,
+        pc: at.pc,
+        sp: at.sp,
+        value: regs[RAX],
+    };
+    Some((plan, regs))
 }
 
 /// Classify the trap that ended a loaded entry. Under `Native`, only `SYSCALL`

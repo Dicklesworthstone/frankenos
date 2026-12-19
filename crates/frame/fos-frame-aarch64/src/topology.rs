@@ -16,7 +16,7 @@ use crate::discovery::{
     self, CpuNames, Cpus, FDT_BEGIN_NODE, FDT_END, FDT_END_NODE, FDT_NOP, FDT_PROP, MAX_CPUS,
     Named, PlatformResources, compatible_contains, cstr_at, read_u32_be, read_u64_be,
 };
-use crate::markers::MarkerBuf;
+use crate::markers::{MarkerBuf, is_valid_attempt};
 
 /// PPTT processor nodes kept at most: a leaf, core, cluster and package for
 /// each of 128 processors, with room to spare.
@@ -287,6 +287,9 @@ impl Topology {
                     let kind = match parent {
                         Some((_, Kind::Other, _)) if level == 1 && name == b"cpus" => Kind::Cpus,
                         Some((_, Kind::Cpus, _)) if name == b"cpu-map" => {
+                            if map {
+                                return Err(TableError::Duplicate(at).into());
+                            }
                             map = true;
                             Kind::CpuMap
                         }
@@ -320,6 +323,9 @@ impl Topology {
                         Kind::Core | Kind::Thread => {}
                         Kind::Socket | Kind::Cluster => return Err(TableError::Value(at).into()),
                         _ => return Ok(()),
+                    }
+                    if open.2 {
+                        return Err(TableError::Duplicate(at).into());
                     }
                     let Some(phandle) = read_u32_be(value, 0).filter(|_| value.len() == 4) else {
                         return Err(TableError::Entry(at).into());
@@ -434,24 +440,49 @@ enum Token<'a> {
 }
 
 /// Visit the tree's tokens in order, `FDT_NOP` skipped, up to `FDT_END`.
-/// A token that cannot be read refuses the walk at its offset.
+/// A token that cannot be read or violates FDT nesting/property framing
+/// refuses the walk at its offset.
 fn walk<'a, E: From<TableError>>(
     tree: &'a [u8],
     mut visit: impl FnMut(Token<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
     let (blk, strings) = discovery::fdt_blocks(tree).map_err(|_| TableError::Length)?;
-    let mut off = 0;
+    let mut off = 0usize;
+    let mut depth = 0usize;
+    let mut root_seen = false;
+    let mut properties_allowed = false;
     while let Some(token) = read_u32_be(blk, off) {
         let at = off;
         off += 4;
         match token {
             FDT_BEGIN_NODE => {
+                if depth == 0 && root_seen {
+                    return Err(TableError::Entry(at).into());
+                }
                 let name = cstr_at(blk, off).ok_or(TableError::Entry(at))?;
-                off += (name.len() + 4) & !3;
+                if name.is_empty() != (depth == 0) {
+                    return Err(TableError::Entry(at).into());
+                }
+                let step = (name.len() + 4) & !3;
+                let next = off.checked_add(step).ok_or(TableError::Entry(at))?;
+                if next > blk.len() {
+                    return Err(TableError::Entry(at).into());
+                }
+                off = next;
+                root_seen = true;
+                properties_allowed = true;
+                depth += 1;
                 visit(Token::Begin(at, name))?;
             }
-            FDT_END_NODE => visit(Token::End)?,
+            FDT_END_NODE => {
+                depth = depth.checked_sub(1).ok_or(TableError::Entry(at))?;
+                properties_allowed = false;
+                visit(Token::End)?;
+            }
             FDT_PROP => {
+                if !properties_allowed {
+                    return Err(TableError::Entry(at).into());
+                }
                 let (Some(len), Some(name_at)) = (read_u32_be(blk, off), read_u32_be(blk, off + 4))
                 else {
                     return Err(TableError::Entry(at).into());
@@ -461,12 +492,26 @@ fn walk<'a, E: From<TableError>>(
                     .checked_add(len as usize)
                     .and_then(|end| blk.get(start..end))
                     .ok_or(TableError::Entry(at))?;
+                let aligned = value
+                    .len()
+                    .checked_add(3)
+                    .map(|n| n & !3)
+                    .ok_or(TableError::Entry(at))?;
+                let next = start.checked_add(aligned).ok_or(TableError::Entry(at))?;
+                if next > blk.len() {
+                    return Err(TableError::Entry(at).into());
+                }
                 let name = cstr_at(strings, name_at as usize).ok_or(TableError::Entry(at))?;
-                off = start + ((value.len() + 3) & !3);
+                off = next;
                 visit(Token::Prop(at, name, value))?;
             }
             FDT_NOP => {}
-            FDT_END => return Ok(()),
+            FDT_END => {
+                if depth != 0 || !root_seen || off != blk.len() {
+                    return Err(TableError::Entry(at).into());
+                }
+                return Ok(());
+            }
             _ => return Err(TableError::Entry(at).into()),
         }
     }
@@ -638,7 +683,9 @@ impl Numa {
                         b"distance-matrix" => &mut node.matrix,
                         _ => return Ok(()),
                     };
-                    *slot = Some((at, value));
+                    if slot.replace((at, value)).is_some() {
+                        return Err(TableError::Duplicate(at));
+                    }
                 }
                 Token::Prop(..) => {}
                 Token::End => {
@@ -887,6 +934,9 @@ pub fn topology_lines(
     cpus: &Result<Topology, TopologyError>,
     numa: &Result<Option<Numa>, NumaError>,
 ) -> Result<[MarkerBuf; 2], fmt::Error> {
+    if !is_valid_attempt(attempt) {
+        return Err(fmt::Error);
+    }
     let mut lines = [MarkerBuf::new(), MarkerBuf::new()];
     let [cpu_out, numa_out] = &mut lines;
     write!(

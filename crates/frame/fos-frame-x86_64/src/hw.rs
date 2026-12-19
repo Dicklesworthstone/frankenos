@@ -16,10 +16,10 @@ use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
 use crate::paging::{ADDR_MASK_4K, EarlyPageTables, LOADED, PagingError, USER_DATA_PAGES};
 use crate::smp;
 use crate::user::{self, Tss, UserImage, UserStep, UserTrap};
-use fos_frame_api::time::{IrqController, IrqCx, IrqLine};
+use fos_frame_api::time::{CpuTimerCaps, IrqController, IrqCx, IrqLine, WrappingClock};
 use fos_frame_api::trap::{
-    LoadedFrames, LoadedImage, LoadedRecord, LoadedStep, LoadedStop, LoadedWindow, THREAD_YIELD_ID,
-    UserReturnPlan, UserStop, all_zero,
+    LOADED_SPARES, LoadedFrames, LoadedImage, LoadedRecord, LoadedStep, LoadedStop, LoadedWindow,
+    THREAD_YIELD_ID, UserReturnPlan, UserStop, all_zero,
 };
 use fos_frame_mm::{BootPages, BootStacks};
 const COM1_DATA: u16 = 0x3F8;
@@ -1929,7 +1929,10 @@ fn run_workers(
             .expose_provenance() as u64
     });
     let mut lent = match claimed {
-        Ok(Some(claim)) => fos_frame_pci::Lent::new(claim, pages, LoanPort),
+        Ok(Some(claim)) => {
+            let clock = PmClock::start(cfg);
+            fos_frame_pci::Lent::new(claim, pages, LoanPort { clock })
+        }
         _ => None,
     };
     let routed = match (&claimed, lent.as_mut()) {
@@ -1946,7 +1949,7 @@ fn run_workers(
             .expose_provenance() as u64
     });
     let mut lent_nic = match nic {
-        Ok(Some(claim)) => fos_frame_pci::LentNic::new(claim, nic_pages, LoanPort),
+        Ok(Some(claim)) => fos_frame_pci::LentNic::new(claim, nic_pages, LoanPort::default()),
         _ => None,
     };
     let console_pages = core::array::from_fn(|i| {
@@ -1957,13 +1960,15 @@ fn run_workers(
             .expose_provenance() as u64
     });
     let mut lent_console = match console {
-        Ok(Some(claim)) => fos_frame_pci::LentConsole::new(claim, console_pages, LoanPort),
+        Ok(Some(claim)) => {
+            fos_frame_pci::LentConsole::new(claim, console_pages, LoanPort::default())
+        }
         _ => None,
     };
-    let mut loaded = LoadedRun {
-        run: cfg.frames.user_run(),
-        ..LoadedRun::default()
-    };
+    // The frames behind the window, and a run for each program that may wait
+    // outside it (`fos-tak1`). The pool set them all aside before it lent any
+    // frame, and takes none of them back.
+    let mut loaded = LoadedRun::over(&cfg);
     let entered = enter(
         cfg.frames,
         &mut |id| {
@@ -2227,7 +2232,7 @@ fn with_run<R>(run: u64, op: impl FnOnce(&mut [u8]) -> R) -> Result<R, &'static 
     // found the run's one identity block writable and no user table linked,
     // so the whole slice is mapped and ring 3 cannot reach it. `carve_user`
     // took these frames out of the pool for good and only this function names
-    // them, on the BSP, one call at a time.
+    // them, on the BSP. A call inside another names another run (`with_runs`).
     let window = unsafe {
         if !(*EARLY_TABLES.get()).holds_run(EARLY_TABLES.get() as u64, run) {
             return Err("reason=loaded_map");
@@ -2261,10 +2266,9 @@ fn with_live_tables(
     }
 }
 
-/// Frame's side of one loaded program (`fos-jotdz`): the frames behind it,
-/// whether bytes are staged for the next one, the image it mapped, the trap
-/// and stop of the last entry, the state it keeps beyond the integer
-/// registers, and the record behind the `FOS_PROC:` line.
+/// Frame's side of one loaded program (`fos-jotdz`): its frames, whether bytes
+/// are staged for the next, its image, its last trap and stop, the state beyond
+/// its integer registers, the record behind `FOS_PROC:` and the programs' clock.
 #[derive(Default)]
 struct LoadedRun {
     run: Option<u64>,
@@ -2273,6 +2277,9 @@ struct LoadedRun {
     last: Option<(UserTrap, LoadedStop)>,
     thread: user::ThreadState,
     record: LoadedRecord,
+    clock: Option<PmClock>,
+    spares: [Option<u64>; LOADED_SPARES],
+    parked: [Option<Parked>; LOADED_SPARES],
 }
 
 impl LoadedRun {
@@ -2282,8 +2289,6 @@ impl LoadedRun {
         // Delegated below the ledgered unsafe sites so line numbers stay fixed.
         // Handles Native calls, Linux syscalls (FOS-INV-11), SMAP UserCopy,
         // and loaded-page retirement/kill without shifting hw.rs unsafe rows.
-        //
-        //
         //
         //
         self.step_impl(step)
@@ -2302,7 +2307,7 @@ impl LoadedRun {
         if self.image.is_some() || !self.record.startable() {
             return Err(Self::ORDER);
         }
-        let offset = LOADED.offset(va, src.len()).ok_or("reason=loaded_layout")?;
+        let offset = (LOADED.at(va).offset(va, src.len())).ok_or("reason=loaded_layout")?;
         let staged = core::mem::replace(&mut self.staged, true);
         with_run(self.frames()?.run, |window| {
             if !staged && !all_zero(window) {
@@ -2410,10 +2415,18 @@ static CONSOLE_PAGES: BootCell<[AlignedPage; fos_frame_pci::CONSOLE_PAGES]> =
 
 /// Raw access for the functions Frame lends the boot path. Only a
 /// `fos_frame_pci::Loan`, the disk's, the network function's or the
-/// console's, reaches these, each time at an address it checked.
-struct LoanPort;
+/// console's, reaches these, each time at an address it checked. The disk's
+/// has a clock, so that a wait for it is bounded by time.
+#[derive(Default)]
+struct LoanPort {
+    clock: Option<PmClock>,
+}
 
 impl fos_frame_pci::Port for LoanPort {
+    fn now(&mut self) -> Option<u64> {
+        self.clock.as_mut()?.now().ok()
+    }
+
     #[allow(unsafe_code)]
     fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32 {
         // SAFETY: A loan passes `len` bytes (1, 2 or 4) aligned to their
@@ -2671,10 +2684,10 @@ impl LoadedRun {
                 let s = self.resume_linux(ret)?;
                 self.finish(LoadedStep::AfterLinuxSyscall(ret), s)
             }
-            LoadedStep::Retire | LoadedStep::Kill => {
-                let s = self.retire()?;
-                self.finish(step, s)
-            }
+            LoadedStep::Retire | LoadedStep::Kill => self.leave(step),
+            // The steps of programs that wait are with the rest of that code
+            // at the end, so the ledgered lines below stay put.
+            other => self.step_parked(other),
         }
     }
 
@@ -2738,7 +2751,7 @@ impl LoadedRun {
         let frames = self.frames()?;
         with_live_tables(|tables, root| tables.hide_loaded(root, frames, image))?;
         with_run(frames.run, op)?;
-        with_live_tables(|tables, root| tables.show_loaded(root, frames.run))
+        with_live_tables(|tables, root| tables.show_loaded(root, frames, image))
     }
 
     fn write_user(&self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
@@ -3078,7 +3091,10 @@ fn probe_nvme_if_present(
                     .expose_provenance() as u64
             });
             let outcome = match fos_frame_pci::LentNvme::with_bridges(
-                nc.claim, nc.bridges, pages, LoanPort,
+                nc.claim,
+                nc.bridges,
+                pages,
+                LoanPort::default(),
             ) {
                 Some(mut loan) => {
                     let _ = fos_frame_pci::nvme::probe_readonly(&mut loan);
@@ -3153,4 +3169,325 @@ fn finish_boot_seed(
         return Err("reason=entropy_handoff_not_wiped");
     }
     Ok(())
+}
+
+/// A program that waits outside the window (`fos-tak1`): all that
+/// [`LoadedRun`] keeps of the live one. Its memory is in a spare run.
+struct Parked {
+    image: LoadedImage,
+    last: (UserTrap, LoadedStop),
+    thread: user::ThreadState,
+    record: LoadedRecord,
+}
+
+const _: () = assert!(LOADED_SPARES == fos_frame_mm::USER_SPARES);
+
+/// Two different runs at once, each as [`with_run`] lends it.
+fn with_runs<R>(
+    one: u64,
+    other: u64,
+    op: impl FnOnce(&mut [u8], &mut [u8]) -> R,
+) -> Result<R, &'static str> {
+    if one == other {
+        return Err("reason=loaded_spare");
+    }
+    with_run(one, |one| with_run(other, |other| op(one, other)))?
+}
+
+/// The ACPI PM timer as the clock of loaded programs, if the loader found one.
+struct PmClock {
+    port: u16,
+    clock: WrappingClock,
+}
+
+impl PmClock {
+    fn start(cfg: &HandoffConfig<'_>) -> Option<Self> {
+        let (port, bits) = cfg.smp.ok()?.clock()?;
+        // No claim about the cycle counter: the timer alone is the reference.
+        let caps = CpuTimerCaps {
+            isa: fos_frame_api::trap::Isa::X86_64,
+            cpuid_tsc_deadline: false,
+            invariant_tsc: false,
+            cpuid_tsc_hz: None,
+            hpet_hz: None,
+            acpi_pm_hz: Some(smp::PM_HZ),
+            paravirt_hz: None,
+            arm_cntfrq_hz: None,
+            provenance: fos_frame_api::Provenance::Native,
+        };
+        let clock = WrappingClock::start(caps, bits, || Self::read(port)).ok()?;
+        Some(Self { port, clock })
+    }
+
+    /// The cycle counter and the timer, as close together as the best of a
+    /// few tries: a host may stop this processor between the two.
+    fn read(port: u16) -> (u64, u32) {
+        let tries = (0..3).map(|_| {
+            let (cycles, count) = (rdtsc(), inl(port));
+            (rdtsc().wrapping_sub(cycles), (cycles, count))
+        });
+        let best = tries.min_by_key(|&(took, _)| took);
+        best.map_or((0, 0), |(_, pair)| pair)
+    }
+
+    fn now(&mut self) -> Result<u64, &'static str> {
+        let (cycles, count) = Self::read(self.port);
+        let time = self.clock.sample(cycles, count);
+        time.map(|time| time.ns).map_err(|_| "reason=clock")
+    }
+}
+
+impl LoadedRun {
+    fn over(cfg: &HandoffConfig<'_>) -> Self {
+        Self {
+            run: cfg.frames.user_run(),
+            spares: cfg.frames.spare_runs(),
+            clock: PmClock::start(cfg),
+            ..Self::default()
+        }
+    }
+
+    fn time(&mut self, until: u64) -> Result<LoadedStop, &'static str> {
+        let clock = self.clock.as_mut().ok_or("reason=no_clock")?;
+        loop {
+            let now = clock.now()?;
+            if now >= until {
+                return Ok(LoadedStop::Time(now));
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn step_parked(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
+        match step {
+            LoadedStep::Fork { slot, stack } => self.fork(slot, stack),
+            LoadedStep::Share { slot } => self.share(slot),
+            LoadedStep::Swap { slot } => self.swap(slot),
+            LoadedStep::Replace { slot } => self.replace(slot),
+            LoadedStep::Discard { slot } => self.discard(slot),
+            LoadedStep::Reap => self.reap(),
+            LoadedStep::Clock { until } => self.time(until),
+            LoadedStep::Context(to) => self.context(to),
+            LoadedStep::Remap(image) => self.remap(image),
+            LoadedStep::ResumeAt(at) => self.resume_at(at),
+            _ => Err(Self::ORDER),
+        }
+    }
+
+    /// The first program ends, after every other.
+    fn leave(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
+        if self.parked.iter().any(Option::is_some) {
+            return Err(Self::ORDER);
+        }
+        let stop = self.retire()?;
+        self.finish(step, stop)
+    }
+
+    /// The run of the empty spare `slot`, or of the one with a program in it.
+    /// `None` if this machine's memory has no such spare.
+    fn spare(&self, slot: usize, full: bool) -> Result<Option<u64>, &'static str> {
+        let parked = self.parked.get(slot).ok_or(Self::ORDER)?;
+        if parked.is_some() != full {
+            return Err(Self::ORDER);
+        }
+        Ok(self.spares[slot])
+    }
+
+    fn fork(&mut self, slot: usize, stack: u64) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let (mut trap, stop) = self.last.ok_or(Self::ORDER)?;
+        let record = self.record.forked().ok_or(Self::ORDER)?;
+        let LoadedStop::LinuxSyscall { .. } = stop else {
+            return Err(Self::ORDER);
+        };
+        let Some(spare) = self.spare(slot, false)? else {
+            return Ok(LoadedStop::MemoryDenied);
+        };
+        if stack != 0 {
+            let room = stack.checked_sub(16);
+            let room = room.and_then(|at| image.user_slice_offset(LOADED, at, 16, true));
+            if !stack.is_multiple_of(8) || room.is_none() {
+                return Ok(LoadedStop::MemoryDenied);
+            }
+            trap.sp = stack;
+        }
+        self.copy_out(spare)?;
+        self.parked[slot] = Some(Parked {
+            image,
+            last: (trap, stop),
+            thread: self.thread,
+            record,
+        });
+        Ok(LoadedStop::MemoryOk(0))
+    }
+
+    /// Copy the live program's whole window into `spare`.
+    fn copy_out(&self, spare: u64) -> Result<(), &'static str> {
+        self.apart(|run| with_runs(run, spare, |live, copy| copy.copy_from_slice(live)))
+    }
+
+    /// Give `op` the window's run while no program is mapped, not even the
+    /// live one. Frame touches no run otherwise ([`with_run`]).
+    fn apart<R>(&self, op: impl FnOnce(u64) -> Result<R, &'static str>) -> Result<R, &'static str> {
+        let frames = self.frames()?;
+        let Some(image) = &self.image else {
+            return op(frames.run);
+        };
+        with_live_tables(|tables, root| tables.hide_loaded(root, frames, image))?;
+        let done = op(frames.run)?;
+        with_live_tables(|tables, root| tables.show_loaded(root, frames, image))?;
+        Ok(done)
+    }
+
+    fn share(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let spare = self.spare(slot, true)?.ok_or(Self::ORDER)?;
+        let lender = self.parked[slot].as_ref();
+        if !lender.is_some_and(|lender| lender.image.becomes(&image)) {
+            return Err(Self::ORDER);
+        }
+        self.copy_out(spare)?;
+        if let Some(lender) = &mut self.parked[slot] {
+            lender.image = image;
+        }
+        Ok(LoadedStop::MemoryOk(0))
+    }
+
+    fn swap(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
+        let full = self.parked.get(slot).is_some_and(Option::is_some);
+        let Some(spare) = self.spare(slot, full)? else {
+            return Ok(LoadedStop::MemoryDenied);
+        };
+        let frames = self.frames()?;
+        let incoming = self.parked[slot].take();
+        let leaving = match (self.image.take(), self.last.take()) {
+            (Some(image), Some(last)) => {
+                with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image))?;
+                let (thread, record) = (self.thread, self.record);
+                Some(Parked {
+                    image,
+                    last,
+                    thread,
+                    record,
+                })
+            }
+            (None, None) => None,
+            _ => return Err(Self::ORDER),
+        };
+        let staged = core::mem::take(&mut self.staged);
+        with_runs(frames.run, spare, |live, other| {
+            if staged {
+                live.fill(0);
+            }
+            match (leaving.is_some(), incoming.is_some()) {
+                (true, true) => live.swap_with_slice(other),
+                (true, false) => {
+                    other.copy_from_slice(live);
+                    live.fill(0);
+                }
+                (false, true) => {
+                    live.copy_from_slice(other);
+                    other.fill(0);
+                }
+                (false, false) => return Err(Self::ORDER),
+            }
+            Ok(())
+        })??;
+        self.parked[slot] = leaving;
+        self.thread = user::ThreadState::FRESH;
+        self.record = LoadedRecord::default();
+        if let Some(program) = incoming {
+            with_live_tables(|tables, root| tables.install_loaded(root, frames, &program.image))?;
+            self.image = Some(program.image);
+            self.last = Some(program.last);
+            self.thread = program.thread;
+            self.record = program.record;
+        }
+        Ok(LoadedStop::MemoryOk(0))
+    }
+
+    fn replace(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
+        let spare = self.spare(slot, true)?.ok_or(Self::ORDER)?;
+        if self.image.is_some() || !self.staged {
+            return Err(Self::ORDER);
+        }
+        let old = self.parked[slot].take().ok_or(Self::ORDER)?;
+        self.record = old.record.replaced().ok_or(Self::ORDER)?;
+        Self::scrub(spare)
+    }
+
+    fn discard(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
+        let spare = self.spare(slot, true)?.ok_or(Self::ORDER)?;
+        if !self.parked[slot].take().is_some_and(|old| old.record.child) {
+            return Err(Self::ORDER);
+        }
+        self.apart(|_| Self::scrub(spare))
+    }
+
+    fn scrub(run: u64) -> Result<LoadedStop, &'static str> {
+        with_run(run, |window| {
+            window.fill(0);
+            all_zero(window)
+                .then_some(LoadedStop::MemoryOk(0))
+                .ok_or("reason=loaded_scrub")
+        })?
+    }
+
+    fn reap(&mut self) -> Result<LoadedStop, &'static str> {
+        if !self.record.child {
+            return Err(Self::ORDER);
+        }
+        self.record = LoadedRecord::default();
+        self.retire()
+    }
+}
+
+impl LoadedRun {
+    fn remap(&mut self, to: &LoadedImage) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let Some((_, LoadedStop::LinuxSyscall { .. })) = &self.last else {
+            return Err(Self::ORDER);
+        };
+        if !image.becomes(to) || !LOADED.takes(to) {
+            return Ok(LoadedStop::MemoryDenied);
+        }
+        let frames = self.frames()?;
+        with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image))?;
+        with_live_tables(|tables, root| tables.install_loaded(root, frames, to))?;
+        self.image = Some(*to);
+        Ok(LoadedStop::MemoryOk(0))
+    }
+
+    /// The registers of the live Linux program, which stopped at a call.
+    fn context(
+        &self,
+        to: &mut fos_frame_api::trap::LoadedContext,
+    ) -> Result<LoadedStop, &'static str> {
+        let Some((trap, LoadedStop::LinuxSyscall { .. })) = &self.last else {
+            return Err(Self::ORDER);
+        };
+        *to = user::loaded_context(trap, &self.thread);
+        Ok(LoadedStop::MemoryOk(0))
+    }
+
+    fn resume_at(
+        &mut self,
+        at: &fos_frame_api::trap::LoadedContext,
+    ) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let Some((
+            _,
+            LoadedStop::LinuxSyscall {
+                exit_status: None, ..
+            },
+        )) = self.last
+        else {
+            return Err(Self::ORDER);
+        };
+        let Some((plan, regs)) = user::loaded_resume_at(&image, at, &mut self.thread) else {
+            return Ok(LoadedStop::MemoryDenied);
+        };
+        let stop = self.enter(&image, plan, &regs)?;
+        self.finish(LoadedStep::ResumeAt(at), stop)
+    }
 }

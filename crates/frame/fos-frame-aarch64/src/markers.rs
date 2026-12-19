@@ -54,6 +54,15 @@ impl<const N: usize> Write for MarkerBuf<N> {
     }
 }
 
+/// Validate attempt identifier matches `LAB.06` (`[A-Za-z0-9._:/-]+`).
+pub fn is_valid_attempt(attempt: &str) -> bool {
+    !attempt.is_empty()
+        && attempt.len() <= 64
+        && attempt
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
 pub fn format_marker(
     stage: &str,
     attempt: &str,

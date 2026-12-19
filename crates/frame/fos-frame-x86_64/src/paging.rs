@@ -33,11 +33,15 @@ pub const LOADED: LoadedWindow = {
     }
 };
 const LOADED_SLOT: usize = (LOADED.base >> 39) as usize;
+/// The identity directory's entry for [`LoadedWindow::FIXED`].
+const FIXED_BLOCK: usize = (LoadedWindow::FIXED.base / PAGE_SIZE_2M) as usize;
 const _: () = assert!(
     LOADED_WINDOW + 1 == ENTRIES_PER_TABLE
         && fos_frame_mm::USER_BYTES == PAGE_SIZE_2M
         && LOADED.base.trailing_zeros() >= 39
         && LOADED_SLOT == 255
+        && LoadedWindow::FIXED.base.is_multiple_of(PAGE_SIZE_2M)
+        && FIXED_BLOCK < ENTRIES_PER_TABLE
 );
 
 /// A link into this bundle. U grants nothing without a user leaf, and the CPU
@@ -492,7 +496,8 @@ impl EarlyPageTables {
                     PageAccess::ReadExecute => 0,
                     PageAccess::ReadWrite => PTE_WRITABLE | PTE_NO_EXECUTE,
                 };
-                let first = ((span.base - LOADED.base) / PAGE_SIZE_4K) as usize;
+                let base = LOADED.at(image.entry).base;
+                let first = ((span.base - base) / PAGE_SIZE_4K) as usize;
                 (first..first + span.pages).map(move |i| {
                     let frame = frames.run + i as u64 * PAGE_SIZE_4K;
                     (i, frame | user | access)
@@ -501,9 +506,24 @@ impl EarlyPageTables {
             .chain(gateway)
     }
 
-    /// The three links from the root to the user table.
-    fn loaded_links(&self, root: u64) -> [(u64, u64); 3] {
+    /// The three links from the root to the user table. A fixed program's
+    /// table takes the place of the identity block at its window
+    /// (`fos-2kcsk`).
+    fn loaded_links(&self, root: u64, image: &LoadedImage) -> [(u64, u64); 3] {
         let link = |offset: usize| (root + offset as u64) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        if LOADED.at(image.entry) == LoadedWindow::FIXED {
+            return [
+                (
+                    self.pml4.entries[0],
+                    link(core::mem::offset_of!(Self, pdpt)),
+                ),
+                (self.pdpt.entries[0], link(core::mem::offset_of!(Self, pds))),
+                (
+                    self.pds[0].entries[FIXED_BLOCK],
+                    link(core::mem::offset_of!(Self, user_pt)),
+                ),
+            ];
+        }
         [
             (
                 self.pml4.entries[LOADED_SLOT],
@@ -534,6 +554,14 @@ impl EarlyPageTables {
         self.pml4.entries[LOADED_SLOT] == 0 && self.run_entry(root, run) == Some(block)
     }
 
+    /// Whether Frame holds the run and `image` can take it: a fixed
+    /// program's run must be the frames at its own addresses, so that
+    /// nothing else of the identity map changes.
+    fn can_show(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
+        let window = LOADED.at(image.entry);
+        self.holds_run(root, frames.run) && (window == LOADED || frames.run == window.base)
+    }
+
     /// Map a staged program with CR3 live; the caller flushes the TLB before
     /// entering it. Frame must hold the run and the user tables be empty, or
     /// nothing changes.
@@ -548,8 +576,8 @@ impl EarlyPageTables {
             || self.leaf(root, frames.gateway).map(|leaf| leaf & !hw)
                 == Some(frames.gateway | PTE_PRESENT);
         if !gateway
-            || image.validate(LOADED.range(), LOADED.gateway).is_err()
-            || !self.holds_run(root, frames.run)
+            || !LOADED.takes(image)
+            || !self.can_show(root, frames, image)
             || [&self.user_pdpt, &self.user_pd, &self.user_pt]
                 .iter()
                 .any(|table| table.entries.iter().any(|&entry| entry != 0))
@@ -560,10 +588,12 @@ impl EarlyPageTables {
             validate_leaf_pte(leaf)?;
             self.user_pt.entries[i] = leaf;
         }
-        let [_, (_, pd), (_, pt)] = self.loaded_links(root);
-        self.user_pdpt.entries[0] = pd;
-        self.user_pd.entries[0] = pt;
-        self.show_loaded(root, frames.run)?;
+        if LOADED.at(image.entry) == LOADED {
+            let [_, (_, pd), (_, pt)] = self.loaded_links(root, image);
+            self.user_pdpt.entries[0] = pd;
+            self.user_pd.entries[0] = pt;
+        }
+        self.show_loaded(root, frames, image)?;
         if !self.maps_loaded(root, frames, image) {
             return Err(PagingError::WritableAndExecutable);
         }
@@ -577,14 +607,22 @@ impl EarlyPageTables {
     pub fn maps_loaded(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
         let hw = PTE_ACCESSED | PTE_DIRTY;
         let used = |table: &PageTable| table.entries.iter().filter(|&&entry| entry != 0).count();
-        image.validate(LOADED.range(), LOADED.gateway).is_ok()
-            && self.run_entry(root, frames.run) == Some(0)
+        let high = LOADED.at(image.entry) == LOADED;
+        // Frame's block over the run is gone, or it is the link to the table
+        // that shows the same frames at the same addresses.
+        let hidden = if high {
+            self.run_entry(root, frames.run) == Some(0)
+        } else {
+            frames.run == LoadedWindow::FIXED.base && self.pml4.entries[LOADED_SLOT] == 0
+        };
+        LOADED.takes(image)
+            && hidden
             && self
-                .loaded_links(root)
+                .loaded_links(root, image)
                 .iter()
                 .all(|&(found, link)| found & !PTE_ACCESSED == link)
-            && used(&self.user_pdpt) == 1
-            && used(&self.user_pd) == 1
+            && used(&self.user_pdpt) == usize::from(high)
+            && used(&self.user_pd) == usize::from(high)
             && used(&self.user_pt) == image.page_count() + usize::from(image.gateway != 0)
             && Self::loaded_leaves(frames, image)
                 .all(|(i, leaf)| self.user_pt.entries[i] & !hw == leaf)
@@ -593,13 +631,28 @@ impl EarlyPageTables {
     /// Give ring 3 the run through the user tables: Frame's block goes first.
     /// The caller flushes the TLB, and rechecks [`Self::maps_loaded`] before
     /// it enters.
-    pub fn show_loaded(&mut self, root: u64, run: u64) -> Result<(), PagingError> {
+    pub fn show_loaded(
+        &mut self,
+        root: u64,
+        frames: LoadedFrames,
+        image: &LoadedImage,
+    ) -> Result<(), PagingError> {
+        let window = LOADED.at(image.entry);
         let (gb, pd) = self
-            .identity_entry(root, run)
-            .filter(|_| self.holds_run(root, run))
+            .identity_entry(root, frames.run)
+            .filter(|_| self.can_show(root, frames, image))
             .ok_or(PagingError::OutOfEarlyIdentityRange)?;
-        self.pds[gb].entries[pd] = 0;
-        self.pml4.entries[LOADED_SLOT] = self.loaded_links(root)[0].1;
+        let [(_, top), _, (_, table)] = self.loaded_links(root, image);
+        if window == LOADED {
+            self.pds[gb].entries[pd] = 0;
+            self.pml4.entries[LOADED_SLOT] = top;
+        } else {
+            // U on these two grants nothing by itself: every other leaf below
+            // them lacks it.
+            self.pml4.entries[0] |= PTE_USER;
+            self.pdpt.entries[gb] |= PTE_USER;
+            self.pds[gb].entries[pd] = table;
+        }
         Ok(())
     }
 

@@ -5855,7 +5855,7 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
     // A second install finds the run gone, and changes nothing.
     let installed = snapshot(&tables);
     assert_eq!(tables.install_loaded(root, frames, &image), refused);
-    assert_eq!(tables.show_loaded(root, frames.run), refused);
+    assert_eq!(tables.show_loaded(root, frames, &image), refused);
     assert!(snapshot(&tables) == installed);
     // Around a copy Frame holds the run and ring 3 nothing, then the reverse.
     assert_eq!(tables.hide_loaded(root, frames, &image), Ok(()));
@@ -5863,7 +5863,7 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
     assert_eq!((held(&tables), tables.pml4.entries[255]), (block, 0));
     assert!(!tables.maps_loaded(root, frames, &image));
     assert_eq!(tables.hide_loaded(root, frames, &image), refused);
-    assert_eq!(tables.show_loaded(root, frames.run), Ok(()));
+    assert_eq!(tables.show_loaded(root, frames, &image), Ok(()));
     assert_eq!(held(&tables), 0);
     assert!(tables.maps_loaded(root, frames, &image));
     // Retiring leaves the tables as they were built.
@@ -5935,6 +5935,124 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
     assert!(!tables.maps_loaded(root, frames, &image));
     assert_eq!(tables.user_pt.entries[511], 0);
     assert_eq!(tables.retire_loaded(root, frames, &linux_img), Ok(()));
+    assert!(snapshot(&tables) == pristine);
+}
+
+/// `fos-2kcsk`: a program linked at a fixed address takes the place of the
+/// identity block at that address, on that block's own frames, and no other
+/// identity mapping changes.
+#[test]
+fn fos_2kcsk_x86_fixed_program_replaces_only_its_own_identity_block() {
+    use fos_frame_api::trap::{
+        LOADED_SPANS, LoadedFrames, LoadedImage, LoadedSpan, LoadedWindow, PageAccess, Personality,
+    };
+    let root = 0x000f_f000;
+    let mut tables = EarlyPageTables::empty();
+    build_with(&mut tables, 0x0622_0000, 0x0620_b000).unwrap();
+    let frames = LoadedFrames {
+        run: LoadedWindow::FIXED.base,
+        gateway: 0x0620_3000,
+    };
+    let at = |page: u64| LoadedWindow::FIXED.base + page * PAGE_SIZE_4K;
+    let mut spans = [None; LOADED_SPANS];
+    spans[0] = Some(LoadedSpan {
+        base: at(0),
+        pages: 2,
+        access: PageAccess::ReadExecute,
+    });
+    spans[1] = Some(LoadedSpan {
+        base: at(2),
+        pages: 300,
+        access: PageAccess::ReadWrite,
+    });
+    let image = LoadedImage {
+        spans,
+        stack: at(479),
+        stack_pages: 32,
+        gateway: 0,
+        entry: at(1),
+        sp: at(511) - 0x50,
+        personality: Personality::Linux,
+        initial_handle: 0,
+        service_handle: 0,
+    };
+    assert_eq!(frames.run, 0x40_0000);
+    let refused = Err(PagingError::OutOfEarlyIdentityRange);
+    let pristine = snapshot(&tables);
+    // Another run would leave Frame without the memory at these addresses.
+    let elsewhere = LoadedFrames {
+        run: 0x0800_0000,
+        ..frames
+    };
+    assert_eq!(tables.install_loaded(root, elsewhere, &image), refused);
+    assert!(snapshot(&tables) == pristine);
+
+    assert_eq!(tables.install_loaded(root, frames, &image), Ok(()));
+    assert!(tables.maps_loaded(root, frames, &image));
+    assert!(!tables.maps_loaded(root, elsewhere, &image));
+    assert!(!tables.holds_run(root, frames.run));
+    let user = PTE_PRESENT | PTE_USER;
+    for (i, &leaf) in tables.user_pt.entries.iter().enumerate() {
+        let own = at(i as u64);
+        let want = match i {
+            0..=1 => own | user,
+            2..=301 | 479..=510 => own | user | PTE_WRITABLE | PTE_NO_EXECUTE,
+            _ => 0,
+        };
+        assert_eq!(leaf, want, "page {i}");
+    }
+    // Only its own directory entry changed, and U on the two links above.
+    // Below them ring 3 still reaches no other leaf.
+    let mut others = snapshot(&tables);
+    assert_ne!(others[7][2], pristine[7][2]);
+    others[7][2] = pristine[7][2];
+    others[0][0] &= !PTE_USER;
+    others[1][0] &= !PTE_USER;
+    others.last_mut().unwrap().fill(0);
+    assert!(others == pristine);
+    for (gb, pd) in tables.pds.iter().enumerate() {
+        for (i, entry) in pd.entries.iter().enumerate() {
+            assert_eq!(entry & PTE_USER != 0, (gb, i) == (0, 2), "{gb} {i}");
+        }
+    }
+    type Entry = fn(&mut EarlyPageTables) -> &mut u64;
+    let seeds: [(Entry, u64); 10] = [
+        (|t| &mut t.pml4.entries[0], PTE_USER),
+        (|t| &mut t.pdpt.entries[0], PTE_USER),
+        (|t| &mut t.pds[0].entries[2], PTE_USER),
+        (|t| &mut t.pds[0].entries[2], PAGE_SIZE_4K),
+        (|t| &mut t.pml4.entries[255], PTE_PRESENT),
+        (|t| &mut t.user_pdpt.entries[0], PTE_PRESENT),
+        (|t| &mut t.user_pd.entries[0], PTE_PRESENT),
+        (|t| &mut t.user_pt.entries[1], PTE_WRITABLE),
+        (|t| &mut t.user_pt.entries[2], PAGE_SIZE_4K),
+        (|t| &mut t.user_pt.entries[511], PTE_PRESENT),
+    ];
+    for (n, (entry, bits)) in seeds.into_iter().enumerate() {
+        *entry(&mut tables) ^= bits;
+        assert!(!tables.maps_loaded(root, frames, &image), "seed {n}");
+        *entry(&mut tables) ^= bits;
+    }
+    // Around a copy Frame holds the run and ring 3 nothing, then the reverse.
+    assert_eq!(tables.hide_loaded(root, frames, &image), Ok(()));
+    assert!(tables.holds_run(root, frames.run));
+    assert_eq!(tables.pds[0].entries[2], pristine[7][2]);
+    assert!(!tables.maps_loaded(root, frames, &image));
+    assert_eq!(tables.show_loaded(root, elsewhere, &image), refused);
+    assert_eq!(tables.show_loaded(root, frames, &image), Ok(()));
+    assert!(tables.maps_loaded(root, frames, &image));
+    assert_eq!(tables.retire_loaded(root, frames, &image), Ok(()));
+    tables.pml4.entries[0] &= !PTE_USER;
+    tables.pdpt.entries[0] &= !PTE_USER;
+    assert!(snapshot(&tables) == pristine);
+    // An image may not name pages of both windows.
+    let mut both = image;
+    both.spans[2] = Some(LoadedSpan {
+        base: fos_frame_x86_64::paging::LOADED.base,
+        pages: 1,
+        access: PageAccess::Read,
+    });
+    assert_eq!(tables.install_loaded(root, frames, &both), refused);
     assert!(snapshot(&tables) == pristine);
 }
 

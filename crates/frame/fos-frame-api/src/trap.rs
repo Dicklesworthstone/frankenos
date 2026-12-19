@@ -376,7 +376,9 @@ pub type UserEntry<'a> = dyn FnMut(UserStep) -> Result<UserStop, &'static str> +
 /// but the last, where Frame maps its call gateway.
 pub const LOADED_WINDOW: usize = 511;
 /// Most spans of image pages one loaded program has.
-pub const LOADED_SPANS: usize = 8;
+pub const LOADED_SPANS: usize = 16;
+/// How many loaded programs may wait outside the window (`fos-tak1`).
+pub const LOADED_SPARES: usize = 6;
 const PAGE: u64 = 4096;
 
 /// A loaded page's access. Nothing is both writable and executable.
@@ -420,6 +422,33 @@ pub struct LoadedWindow {
 impl LoadedWindow {
     pub const BYTES: usize = LOADED_WINDOW * 4096;
 
+    /// Where a static program linked at a fixed address runs (`fos-2kcsk`):
+    /// the block at `0x40_0000`, where GNU ld links one on both ISAs. Only a
+    /// file that fits in it can run.
+    pub const FIXED: Self = {
+        let base = 0x40_0000;
+        Self {
+            base,
+            gateway: base + Self::BYTES as u64,
+        }
+    };
+
+    /// [`Self::FIXED`] if it holds `va`, or else `self`. An image lies in one
+    /// window, so its entry says which.
+    pub fn at(self, va: u64) -> Self {
+        if Self::FIXED.range().contains(&va) {
+            Self::FIXED
+        } else {
+            self
+        }
+    }
+
+    /// Whether `image` is valid in its window of the two.
+    pub fn takes(self, image: &LoadedImage) -> bool {
+        let window = self.at(image.entry);
+        image.validate(window.range(), window.gateway).is_ok()
+    }
+
     pub fn range(self) -> core::ops::Range<u64> {
         self.base..self.base + Self::BYTES as u64
     }
@@ -433,12 +462,13 @@ impl LoadedWindow {
     /// Check `image` and the `staged` window for it before anything is
     /// mapped: every page the image does not name is still all zero.
     pub fn accepts(self, image: &LoadedImage, staged: &[u8]) -> Result<(), LoadedError> {
-        image.validate(self.range(), self.gateway)?;
+        let window = self.at(image.entry);
+        image.validate(window.range(), window.gateway)?;
         if staged.len() != Self::BYTES {
             return Err(LoadedError::Staged(staged.len() as u64));
         }
         for (i, page) in staged.as_chunks::<{ PAGE as usize }>().0.iter().enumerate() {
-            let base = self.base + i as u64 * PAGE;
+            let base = window.base + i as u64 * PAGE;
             if image.access(base).is_none() && !all_zero(page) {
                 return Err(LoadedError::Staged(base));
             }
@@ -584,6 +614,26 @@ impl LoadedImage {
         }))
     }
 
+    /// Whether a running Linux program may go on as `next` (`fos-m9w0`): the
+    /// same one but for its spans, and no page executable that was not. The
+    /// new layout has yet to pass [`Self::validate`].
+    pub fn becomes(&self, next: &Self) -> bool {
+        let same = Self {
+            spans: self.spans,
+            ..*next
+        };
+        let code = |span: &LoadedSpan| span.access == PageAccess::ReadExecute;
+        self.is_linux()
+            && same == *self
+            && next.image_spans().filter(code).all(|span| {
+                span.pages <= LOADED_WINDOW
+                    && (0..span.pages as u64).all(|page| {
+                        let at = span.base.checked_add(page * PAGE);
+                        at.is_some_and(|at| self.exec_contains(at))
+                    })
+            })
+    }
+
     /// The pages the program maps, its stack included.
     pub fn page_count(&self) -> usize {
         self.all_spans().map(|span| span.pages).sum()
@@ -720,7 +770,7 @@ impl LoadedImage {
             }
             page = page.checked_add(PAGE)?;
         }
-        window.offset(va, len)
+        window.at(self.entry).offset(va, len)
     }
 }
 
@@ -743,6 +793,20 @@ pub enum LoadedStep<'a> {
     /// Resume a [`Personality::Linux`] loaded program from a non-exiting
     /// [`LoadedStop::LinuxSyscall`] returning `ret` in `RAX` (x86_64) or `X0` (aarch64).
     AfterLinuxSyscall(u64),
+    /// Map the Linux program that stopped at a call as this image says from now
+    /// on: what `mprotect` asks for (`fos-m9w0`). The bytes of every page stay,
+    /// also of one that is in no span any more. The answer is
+    /// [`LoadedStop::MemoryDenied`], and nothing has changed, if the program may
+    /// not become this.
+    Remap(&'a LoadedImage),
+    /// Copy out the registers of the Linux program that stopped at a call, as
+    /// they were when it made it (`fos-m9w0`).
+    Context(&'a mut LoadedContext),
+    /// Resume that program with all of these registers instead: where a signal
+    /// handler starts, or where the program was when one interrupted it. The
+    /// answer is [`LoadedStop::MemoryDenied`], and nothing has run, if `pc` or
+    /// `sp` is no address that a program can have.
+    ResumeAt(&'a LoadedContext),
     /// Copy `dst.len()` bytes out of the live loaded program's mapped user
     /// memory at `va` (without altering `LoadedRecord`).
     ReadUser {
@@ -760,8 +824,46 @@ pub enum LoadedStep<'a> {
     /// or [`LoadedStop::MemoryDenied`] for an address outside the canonical
     /// lower half. EL0 writes TPIDR_EL0 itself, so aarch64 refuses the step.
     SetThreadPointer(u64),
+    /// Copy the stopped Linux program, its memory and its registers, into the
+    /// empty spare `slot`: a child that waits to return from the same call
+    /// (`fos-tak1`). It wakes with its stack pointer at `stack`, unless that
+    /// is zero. A stack outside its writable memory, or a spare this machine
+    /// has no memory for, is [`LoadedStop::MemoryDenied`].
+    Fork {
+        slot: usize,
+        stack: u64,
+    },
+    /// Write the live program's memory over that of the one in `slot`, which
+    /// waited for a child to which it lent it.
+    Share {
+        slot: usize,
+    },
+    /// Exchange the live program with the one in `slot`. Either place may be
+    /// empty, not both. A staged image that never started is scrubbed. Nothing
+    /// changes on [`LoadedStop::MemoryDenied`]: the machine has no such spare.
+    Swap {
+        slot: usize,
+    },
+    /// The staged image takes the place of the program in `slot`, which is
+    /// scrubbed (`execve`). [`Self::Start`] is the next step.
+    Replace {
+        slot: usize,
+    },
+    /// Scrub the child in `slot`, which never runs again.
+    Discard {
+        slot: usize,
+    },
+    /// Unmap and scrub the live program, a child that ended. The window is
+    /// empty until a [`Self::Swap`].
+    Reap,
+    /// Read the machine's clock once it has reached `until`, which is at once
+    /// if that has passed (`fos-mgrdz`). Until then nothing runs. Answers
+    /// [`LoadedStop::Time`], whatever program is in the window.
+    Clock {
+        until: u64,
+    },
     /// Unmap every loaded page and scrub the window, after `thread_exit` or
-    /// a refused stop.
+    /// a refused stop. The spares must be empty.
     Retire,
     /// Unmap and scrub as [`Self::Retire`] does, for a live program its
     /// supervisor terminates at a yield (`fos-lbmwn`). Once per boot; a
@@ -804,6 +906,39 @@ pub enum LoadedStop {
     /// After [`LoadedStep::Retire`] or [`LoadedStep::Kill`]: every loaded
     /// page is unmapped and the window is zero.
     Retired,
+    /// After [`LoadedStep::Clock`]: nanoseconds since the machine started, or
+    /// since Frame first read its counter. It never goes back.
+    Time(u64),
+}
+
+/// The registers of a loaded Linux program, but for the thread pointer
+/// (`fos-m9w0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedContext {
+    pub pc: u64,
+    pub sp: u64,
+    /// RFLAGS or PSTATE at the stop. No resume takes them back: a program is
+    /// only ever stopped at a call, which keeps none of them.
+    pub flags: u64,
+    /// The integer registers by the number instructions give them: 16 on
+    /// x86_64, where number 4 is the stack pointer and only `sp` counts, and
+    /// X0..X30 on aarch64.
+    pub regs: [u64; 31],
+    /// The `FXSAVE64` image on x86_64, with eight bytes to spare. On aarch64
+    /// V0..V31, then FPSR and FPCR.
+    pub fp: [u8; LoadedContext::FP],
+}
+
+impl LoadedContext {
+    /// The bytes of either ISA's floating-point state.
+    pub const FP: usize = 520;
+    pub const ZERO: Self = Self {
+        pc: 0,
+        sp: 0,
+        flags: 0,
+        regs: [0; 31],
+        fp: [0; Self::FP],
+    };
 }
 
 pub type LoadedEntry<'a> = dyn FnMut(LoadedStep<'_>) -> Result<LoadedStop, &'static str> + 'a;
@@ -822,6 +957,8 @@ pub struct LoadedRecord {
     pub killed: Option<(usize, u64)>,
     /// The program ran under [`Personality::Linux`], which both lines say.
     pub linux: bool,
+    /// Another program forked this one, so no line speaks of it.
+    pub child: bool,
 }
 
 impl LoadedRecord {
@@ -829,6 +966,27 @@ impl LoadedRecord {
     /// killed.
     pub fn startable(&self) -> bool {
         self.pages == 0 && !self.retired
+    }
+
+    /// Started, not stopped for good, and not retired.
+    fn open(&self) -> bool {
+        self.pages != 0 && !self.refused && self.status.is_none() && !self.retired
+    }
+
+    /// The record of a child this program forks.
+    pub fn forked(&self) -> Option<Self> {
+        (self.linux && self.open()).then(|| Self {
+            pages: self.pages,
+            linux: true,
+            child: true,
+            ..Self::default()
+        })
+    }
+
+    /// The record with which another image takes this program's place. It is
+    /// [`Self::startable`], and the same program to everyone else.
+    pub fn replaced(&self) -> Option<Self> {
+        (self.linux && self.open()).then_some(Self { pages: 0, ..*self })
     }
 
     /// The timer interrupts a whole boot takes: the masked probe, four
@@ -844,7 +1002,7 @@ impl LoadedRecord {
     /// kill is recorded: it clears the run for a fresh start.
     pub fn apply(&mut self, step: LoadedStep<'_>, stop: LoadedStop) -> Result<(), &'static str> {
         const ORDER: &str = "reason=loaded_order";
-        let open = self.pages != 0 && !self.refused && self.status.is_none() && !self.retired;
+        let open = self.open();
         match (step, stop) {
             (
                 LoadedStep::Start(image),
@@ -860,9 +1018,10 @@ impl LoadedRecord {
                 LoadedStop::Call { .. } | LoadedStop::Refused { .. },
             ) if open => {}
             (
-                LoadedStep::AfterLinuxSyscall(_),
+                LoadedStep::AfterLinuxSyscall(_) | LoadedStep::ResumeAt(_),
                 LoadedStop::LinuxSyscall { .. } | LoadedStop::Refused { .. },
             ) if open => {}
+            (LoadedStep::Retire | LoadedStep::Kill, _) if self.child => return Err(ORDER),
             (LoadedStep::Retire, LoadedStop::Retired) if self.pages != 0 && !self.retired => {
                 self.retired = true;
                 return Ok(());
@@ -907,7 +1066,7 @@ impl LoadedRecord {
 
     /// The program exited and every page was retired.
     pub fn complete(&self) -> bool {
-        self.retired && self.status.is_some() && !self.refused
+        self.retired && self.status.is_some() && !self.refused && !self.child
     }
 
     fn personality(&self) -> &'static str {

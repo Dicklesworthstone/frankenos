@@ -6,8 +6,8 @@ pub const EC_DATA_ABORT_SAME_EL: u8 = 0x25;
 pub const EC_BRK64: u8 = 0x3C;
 
 use fos_frame_api::trap::{
-    AddrWidth, Arm64UserContext, Isa, LoadedImage, LoadedStop, THREAD_YIELD_ID, UserReturnPlan,
-    UserStep, linux_exit_status, linux_is_yield, loaded_call_resumes,
+    AddrWidth, Arm64UserContext, Isa, LoadedContext, LoadedImage, LoadedStop, THREAD_YIELD_ID,
+    UserReturnPlan, UserStep, linux_exit_status, linux_is_yield, loaded_call_resumes,
 };
 
 /// `ESR_EL1` for A64 `SVC #0` from EL0: EC 0x15, IL=1, no immediate.
@@ -65,6 +65,39 @@ impl ThreadState {
         reserved: 0,
         q: [[0; 2]; 32],
     };
+}
+
+/// The bits of FPCR and FPSR that EL0 can set on this kernel, which lets it
+/// use no SVE or SME: the rest read as zero.
+const FPCR_USER: u32 = 0x07C8_9F00;
+const FPSR_USER: u32 = 0xF800_009F;
+
+impl ThreadState {
+    /// The floating-point registers as [`LoadedContext`] has them.
+    fn fp(&self) -> [u8; LoadedContext::FP] {
+        let mut fp = [0; LoadedContext::FP];
+        for (out, half) in fp
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(self.q.as_flattened())
+        {
+            *out = half.to_le_bytes();
+        }
+        fp[512..516].copy_from_slice(&(self.fpsr as u32).to_le_bytes());
+        fp[516..].copy_from_slice(&(self.fpcr as u32).to_le_bytes());
+        fp
+    }
+
+    fn set_fp(&mut self, fp: &[u8; LoadedContext::FP]) {
+        let halves = fp.as_chunks::<8>().0;
+        for (half, bytes) in self.q.as_flattened_mut().iter_mut().zip(halves) {
+            *half = u64::from_le_bytes(*bytes);
+        }
+        let word = |at: usize| u32::from_le_bytes([fp[at], fp[at + 1], fp[at + 2], fp[at + 3]]);
+        self.fpsr = u64::from(word(512) & FPSR_USER);
+        self.fpcr = u64::from(word(516) & FPCR_USER);
+    }
 }
 
 const _: () = assert!(
@@ -167,6 +200,30 @@ pub fn loaded_resume_linux(
     let mut regs = trap.regs;
     regs[0] = ret;
     Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
+}
+
+/// The registers of a program that stopped with `trap` and left `thread`.
+pub fn loaded_context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
+    LoadedContext {
+        pc: trap.pc,
+        sp: trap.sp,
+        flags: trap.status,
+        regs: trap.regs,
+        fp: thread.fp(),
+    }
+}
+
+/// The entry of a Linux program with every register from `context`, its
+/// floating-point ones through `thread` (`fos-m9w0`). `None` changes nothing:
+/// its next instruction or its stack is no address of a program's.
+pub fn loaded_resume_at(
+    image: &LoadedImage,
+    at: &LoadedContext,
+    thread: &mut ThreadState,
+) -> Option<(EntryPlan, [u64; 31])> {
+    let plan = eret_plan(at.pc, at.sp, &at.regs).filter(|_| image.is_linux())?;
+    thread.set_fp(&at.fp);
+    Some((plan, at.regs))
 }
 
 /// Classify the trap that ended a loaded entry. Under `Native`, only `SVC #0`

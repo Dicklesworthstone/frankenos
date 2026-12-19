@@ -11,6 +11,8 @@ pub const HEAP_BYTES: usize = HEAP_PAGES * PAGE as usize;
 /// The frames behind one loaded program: one aligned 2 MiB run, so Frame's
 /// own mapping of it is exactly one block it can take away (`fos-xm6wm`).
 pub const USER_PAGES: usize = 512;
+/// How many further runs may hold a program that waits (`fos-tak1`).
+pub const USER_SPARES: usize = 6;
 pub const USER_BYTES: u64 = USER_PAGES as u64 * PAGE;
 pub const WINDOW: u64 = 512 << 20;
 const WORDS: usize = (WINDOW / PAGE / 64) as usize;
@@ -185,6 +187,8 @@ pub struct BootFrames {
     // that kept its own tag there would cost two more copies of it on the
     // loader's stack.
     user_run: Cell<Option<u64>>,
+    /// The base of each spare run, or zero.
+    spares: [Cell<u64>; USER_SPARES],
     audited: bool,
 }
 
@@ -224,6 +228,7 @@ impl BootFrames {
             total: 0,
             heap_start: Cell::new(None),
             user_run: Cell::new(None),
+            spares: [const { Cell::new(0) }; USER_SPARES],
             audited: false,
         };
         for range in ranges {
@@ -256,10 +261,10 @@ impl BootFrames {
     }
 
     /// Set one aligned run of [`USER_PAGES`] frames aside for user memory,
-    /// for the rest of the boot: the highest that is entirely free, so the
-    /// low run the kernel heap takes does not move. The pool never lends
-    /// these frames.
-    pub fn carve_user(&mut self) -> Result<(), &'static str> {
+    /// for the rest of the boot: the one at `fixed` if all of it is free
+    /// (`fos-2kcsk`), or else the highest that is, so the low run the kernel
+    /// heap takes does not move. The pool never lends these frames.
+    pub fn carve_user(&mut self, fixed: u64) -> Result<(), &'static str> {
         const RUN: usize = USER_PAGES / 64;
         if self.user_run().is_some() || self.available() != self.total {
             return Err("user_run_order");
@@ -267,12 +272,14 @@ impl BootFrames {
         if !self.base.is_multiple_of(USER_BYTES) {
             return Err("unaligned_frame_window");
         }
-        let run = self
-            .free
-            .as_chunks::<RUN>()
-            .0
-            .iter()
-            .rposition(|words| words.iter().all(|word| word.get() == u64::MAX))
+        let free = |words: &[Cell<u64>; RUN]| words.iter().all(|word| word.get() == u64::MAX);
+        let runs = self.free.as_chunks::<RUN>().0;
+        let run = fixed
+            .checked_sub(self.base)
+            .filter(|offset| offset.is_multiple_of(USER_BYTES))
+            .map(|offset| (offset / USER_BYTES) as usize)
+            .filter(|&run| runs.get(run).is_some_and(free))
+            .or_else(|| runs.iter().rposition(free))
             .ok_or("no_user_run")?;
         for word in &self.free[run * RUN..][..RUN] {
             word.set(0);
@@ -288,6 +295,39 @@ impl BootFrames {
     /// The run [`Self::carve_user`] set aside.
     pub fn user_run(&self) -> Option<u64> {
         self.user_run.get()
+    }
+
+    /// After [`Self::carve_user`], set further aligned runs aside, highest
+    /// first, for programs that wait while another runs (`fos-tak1`). At
+    /// least half of the pool stays in it, so a small machine gets fewer.
+    pub fn carve_spares(&mut self) {
+        const RUN: usize = USER_PAGES / 64;
+        if self.user_run().is_none() || self.available() != self.total {
+            return;
+        }
+        let keep = self.total / 2;
+        for spare in self.spares.iter().filter(|spare| spare.get() == 0) {
+            let runs = self.free.as_chunks::<RUN>().0;
+            let free = |words: &[Cell<u64>; RUN]| words.iter().all(|word| word.get() == u64::MAX);
+            let Some(run) = runs.iter().rposition(free) else {
+                return;
+            };
+            if self.total < keep + USER_PAGES {
+                return;
+            }
+            for word in &runs[run] {
+                word.set(0);
+            }
+            spare.set(self.base + run as u64 * USER_BYTES);
+            self.total -= USER_PAGES;
+            self.available.set(self.total);
+            self.audited = false;
+        }
+    }
+
+    /// The runs [`Self::carve_spares`] set aside.
+    pub fn spare_runs(&self) -> [Option<u64>; USER_SPARES] {
+        core::array::from_fn(|i| Some(self.spares[i].get()).filter(|&run| run != 0))
     }
 
     /// Only an entirely idle pool can establish reservation from its bitmap.
@@ -552,6 +592,8 @@ mod tests {
     /// pool for good, and moves neither the heap nor any other frame.
     #[test]
     fn carves_one_aligned_user_run_for_good() {
+        // No run starts here, so the highest is taken.
+        const ANY: u64 = PAGE;
         // Free from 1 MiB to 9 MiB but for one frame in the last whole run:
         // the runs at 2, 4 and 6 MiB are aligned, and 6 MiB has the hole.
         let hole = (6 << 20) + 5 * PAGE;
@@ -559,7 +601,7 @@ mod tests {
         let mut pool = BootFrames::from_ranges(0, ranges.clone()).unwrap();
         let total = pool.available();
         assert_eq!(pool.user_run(), None);
-        assert_eq!(pool.carve_user(), Ok(()));
+        assert_eq!(pool.carve_user(ANY), Ok(()));
         let run = 4 << 20;
         assert_eq!(pool.user_run(), Some(run));
         assert_eq!(pool.available(), total - USER_PAGES);
@@ -581,21 +623,76 @@ mod tests {
             core::mem::forget(frame);
         }
         // One carve per pool, and only from an idle one.
-        assert_eq!(pool.carve_user(), Err("user_run_order"));
+        assert_eq!(pool.carve_user(ANY), Err("user_run_order"));
         let mut busy = BootFrames::from_ranges(0, core::iter::once(run..3 * run)).unwrap();
         let lent = busy.take().unwrap();
-        assert_eq!(busy.carve_user(), Err("user_run_order"));
+        assert_eq!(busy.carve_user(ANY), Err("user_run_order"));
         busy.release(lent);
-        assert_eq!(busy.carve_user(), Ok(()));
+        assert_eq!(busy.carve_user(ANY), Ok(()));
         assert_eq!(busy.user_run(), Some(3 * run - USER_BYTES));
         // Enough frames in no aligned run, and a window that cannot align.
         let off = run + PAGE;
         let mut split =
             BootFrames::from_ranges(0, core::iter::once(off..off + USER_BYTES)).unwrap();
-        assert_eq!(split.carve_user(), Err("no_user_run"));
+        assert_eq!(split.carve_user(ANY), Err("no_user_run"));
         assert_eq!((split.available(), split.user_run()), (USER_PAGES, None));
         let mut odd = BootFrames::from_ranges(PAGE, core::iter::once(run..3 * run)).unwrap();
-        assert_eq!(odd.carve_user(), Err("unaligned_frame_window"));
+        assert_eq!(odd.carve_user(ANY), Err("unaligned_frame_window"));
+        // `fos-2kcsk`: the run asked for, if all of it is free. The one at
+        // 6 MiB has the hole, the one at 8 MiB ends past the free range, and
+        // there is none at the others.
+        for (fixed, want) in [
+            (2 << 20, 2 << 20),
+            (4 << 20, run),
+            (6 << 20, run),
+            (8 << 20, run),
+            (0, run),
+            ((2 << 20) + PAGE, run),
+            (WINDOW, run),
+            (u64::MAX - USER_BYTES + 1, run),
+        ] {
+            let hole = (6 << 20) + 5 * PAGE;
+            let ranges = [1 << 20..hole, hole + PAGE..9 << 20];
+            let mut pool = BootFrames::from_ranges(0, ranges).unwrap();
+            assert_eq!(pool.carve_user(fixed), Ok(()));
+            assert_eq!(pool.user_run(), Some(want), "{fixed:#x}");
+        }
+    }
+
+    /// `fos-tak1`: the spare runs are whole, aligned, apart from each other
+    /// and from the user run, and half of the pool stays.
+    #[test]
+    fn carves_spare_runs_and_keeps_half_of_the_pool() {
+        const MIB: u64 = 1 << 20;
+        let spares = |end: u64| {
+            let mut pool = BootFrames::from_ranges(0, core::iter::once(MIB..end * MIB)).unwrap();
+            // Nothing before the user run is set aside.
+            pool.carve_spares();
+            assert_eq!(pool.spare_runs(), [None; USER_SPARES]);
+            pool.carve_user(4 * MIB).unwrap();
+            let after_user = pool.available();
+            pool.carve_spares();
+            let runs = pool.spare_runs();
+            let taken = runs.iter().flatten().count();
+            assert_eq!(pool.available(), after_user - taken * USER_PAGES);
+            assert!(pool.available() >= after_user / 2);
+            for run in runs.into_iter().flatten().chain(pool.user_run()) {
+                assert!(pool.excludes_boot_span(run, USER_BYTES));
+            }
+            assert_eq!(pool.census_twice(), Ok(pool.available()));
+            while let Some(frame) = pool.allocate() {
+                let inside = |run: u64| (run..run + USER_BYTES).contains(&frame.address());
+                assert!(!runs.into_iter().flatten().any(inside));
+                core::mem::forget(frame);
+            }
+            runs.map(|run| run.map(|run| run / MIB))
+        };
+        // The highest whole runs: 30 MiB ends at 32, where the range ends.
+        let want = [30, 28, 26, 24, 22, 20].map(Some);
+        assert_eq!(spares(33), want);
+        // Seven MiB are left after the user run: one run leaves more than half.
+        assert_eq!(spares(10), [Some(8), None, None, None, None, None]);
+        assert_eq!(spares(6), [None; USER_SPARES]);
     }
 
     #[test]

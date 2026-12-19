@@ -11,7 +11,7 @@ use fos_frame_api::mm::{
 use fos_frame_api::time::{
     BROADCAST_VECTOR, CalibrationSample, ClockSource, CpuTimerCaps, DeadlineTimer, IrqController,
     IrqCx, IrqLine, MAX_RECORDED_FIRES, MonotonicClock, TimeError, TimeOracle, TimeOracleFault,
-    TimerWheel,
+    TimerWheel, WrappingClock,
 };
 use fos_frame_api::trap::{
     ARM64_SPSR_EL0T, ARM64_SPSR_FORBIDDEN, AddrWidth, Arm64UserContext, CodeRange,
@@ -1402,6 +1402,122 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
     );
 }
 
+/// `fos-m9w0`: a running Linux program may change how its pages are mapped, but
+/// nothing else about itself, and never what is executable.
+#[test]
+fn fos_m9w0_a_running_program_gains_no_executable_page() {
+    use fos_frame_api::trap::{
+        LOADED_SPANS, LOADED_WINDOW, LoadedImage, LoadedSpan, LoadedWindow, PageAccess,
+    };
+    let at = |page: u64| LoadedWindow::FIXED.base + page * 4096;
+    let span = |page, pages, access| {
+        Some(LoadedSpan {
+            base: at(page),
+            pages,
+            access,
+        })
+    };
+    let with = |list: &[Option<LoadedSpan>]| {
+        let mut spans = [None; LOADED_SPANS];
+        spans[..list.len()].copy_from_slice(list);
+        spans
+    };
+    use PageAccess::{Read, ReadExecute, ReadWrite};
+    let image = LoadedImage {
+        spans: with(&[
+            span(0, 1, Read),
+            span(1, 3, ReadExecute),
+            span(4, 4, ReadWrite),
+        ]),
+        stack: at(500),
+        stack_pages: 4,
+        gateway: 0,
+        entry: at(1),
+        sp: at(504),
+        personality: Personality::Linux,
+        initial_handle: 0,
+        service_handle: 0,
+    };
+    let to = |list: &[Option<LoadedSpan>]| LoadedImage {
+        spans: with(list),
+        ..image
+    };
+    assert!(image.becomes(&image));
+    // Less access, other access, no access, and code in two pieces.
+    for list in [
+        &[
+            span(1, 3, ReadExecute),
+            span(4, 2, Read),
+            span(6, 2, ReadWrite),
+        ][..],
+        &[span(0, 1, ReadWrite), span(1, 3, ReadExecute)],
+        &[
+            span(1, 1, ReadExecute),
+            span(2, 1, Read),
+            span(3, 1, ReadExecute),
+        ],
+    ] {
+        assert!(image.becomes(&to(list)), "{list:?}");
+        assert!(LoadedWindow::FIXED.takes(&to(list)), "{list:?}");
+    }
+    // One page more of code, on either side, elsewhere or without end.
+    for code in [
+        span(0, 4, ReadExecute),
+        span(1, 4, ReadExecute),
+        span(4, 1, ReadExecute),
+        span(500, 1, ReadExecute),
+        span(1, LOADED_WINDOW + 1, ReadExecute),
+        Some(LoadedSpan {
+            base: u64::MAX - 4095,
+            pages: 2,
+            access: ReadExecute,
+        }),
+    ] {
+        assert!(!image.becomes(&to(&[code])), "{code:?}");
+    }
+    // Code given up does not come back.
+    assert!(!to(&[span(1, 1, ReadExecute)]).becomes(&image));
+    for other in [
+        LoadedImage {
+            stack: at(499),
+            ..image
+        },
+        LoadedImage {
+            stack_pages: 5,
+            ..image
+        },
+        LoadedImage {
+            entry: at(2),
+            ..image
+        },
+        LoadedImage {
+            sp: at(503),
+            ..image
+        },
+        LoadedImage {
+            gateway: at(511),
+            ..image
+        },
+        LoadedImage {
+            initial_handle: 1,
+            ..image
+        },
+        LoadedImage {
+            personality: Personality::Native,
+            ..image
+        },
+    ] {
+        assert!(!image.becomes(&other), "{other:?}");
+        assert!(!other.becomes(&image), "{other:?}");
+    }
+    let native = LoadedImage {
+        personality: Personality::Native,
+        gateway: at(511),
+        ..image
+    };
+    assert!(!native.becomes(&native));
+}
+
 /// `fos-jotdz`: a loaded program's layout is refused before mapping unless
 /// every span is aligned, disjoint and inside the window, the gateway is
 /// Frame's, the entry is executable and the SP lies in the stack; only the
@@ -1883,6 +1999,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
         retired: true,
         killed: None,
         linux: false,
+        child: false,
     };
     assert!(!record.complete());
     assert_eq!(line(&record), Err("reason=loaded_incomplete"));
@@ -2035,6 +2152,57 @@ fn fos_jotdz_loaded_record_order_and_line() {
         kill_line(&lrec).unwrap(),
         "FOS_PROC:kill arch=x86_64 attempt=a-1 pages=4 yields=1 personality=linux ok\n"
     );
+
+    // fos-tak1: only a Linux program that runs forks or starts another.
+    let none = LoadedRecord::default();
+    for record in [&none, &lrec] {
+        assert_eq!((record.forked(), record.replaced()), (None, None));
+    }
+    let mut native = LoadedRecord::default();
+    native
+        .apply(LoadedStep::Start(image), call(THREAD_YIELD_ID, 0))
+        .unwrap();
+    assert_eq!((native.forked(), native.replaced()), (None, None));
+    let mut first = LoadedRecord::default();
+    first
+        .apply(LoadedStep::Start(linux_image), lsys(24, None, true))
+        .unwrap();
+    // The child counts for itself, and goes on from its parent's call.
+    let mut child = first.forked().unwrap();
+    assert_eq!((child.pages, child.yields, child.child), (4, 0, true));
+    child
+        .apply(LoadedStep::AfterLinuxSyscall(0), lsys(59, None, false))
+        .unwrap();
+    // Another program in its place is the same process: still the child, and
+    // ready to start. What it was before cannot go on.
+    let mut child = child.replaced().unwrap();
+    assert!(child.startable() && child.child);
+    assert_eq!(
+        child.apply(LoadedStep::AfterLinuxSyscall(0), lsys(39, None, false)),
+        Err("reason=loaded_order")
+    );
+    child
+        .apply(LoadedStep::Start(linux_image), lsys(231, Some(3), false))
+        .unwrap();
+    // It ended, so it does neither any more, and it has no line of its own.
+    assert_eq!((child.forked(), child.replaced()), (None, None));
+    for step in [LoadedStep::Retire, LoadedStep::Kill] {
+        assert_eq!(
+            child.apply(step, LoadedStop::Retired),
+            Err("reason=loaded_order")
+        );
+    }
+    assert!(!child.complete());
+    // The first program keeps its line, whatever it starts in its place.
+    let mut first = first.replaced().unwrap();
+    first
+        .apply(LoadedStep::Start(linux_image), lsys(231, Some(0), false))
+        .unwrap();
+    first
+        .apply(LoadedStep::Retire, LoadedStop::Retired)
+        .unwrap();
+    assert!(first.complete());
+    assert_eq!(first.yields, 1);
 }
 
 /// `fos-jotdz`: Frame maps a staged window only for an image that fits it,
@@ -2139,5 +2307,92 @@ fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
             &bytes
         ),
         Err(LoadedError::Gateway(0x18_1000))
+    );
+}
+
+/// `fos-mgrdz`: the PM timer tells the time across its wraps, whatever the
+/// cycle counter's rate, however far apart the readings, and after a start in
+/// which a host stopped the processor between the two counters.
+#[test]
+fn fos_mgrdz_wrapping_clock_keeps_time_across_wraps() {
+    const PM_HZ: u64 = 3_579_545;
+    const MS: u64 = 1_000_000;
+    let caps = CpuTimerCaps {
+        isa: Isa::X86_64,
+        cpuid_tsc_deadline: false,
+        invariant_tsc: false,
+        cpuid_tsc_hz: None,
+        hpet_hz: None,
+        acpi_pm_hz: Some(PM_HZ),
+        paravirt_hz: None,
+        arm_cntfrq_hz: None,
+        provenance: Provenance::Simulated,
+    };
+    // Both counters `ns` after power on. The timer is about to wrap.
+    let at = |hz: u64, ns: u64| {
+        let count = |hz: u64| u128::from(ns) * u128::from(hz) / 1_000_000_000;
+        (
+            7 + count(hz) as u64,
+            (0xFF_FFF0 + count(PM_HZ)) as u32 & 0xFF_FFFF,
+        )
+    };
+    // One reading every 10 us, the last of them `late` by the cycle counter.
+    let start = |hz: u64, late: u64| {
+        let mut ns = 0;
+        let clock = WrappingClock::start(caps, 24, || {
+            let (cycles, count) = at(hz, ns);
+            ns += 10_000;
+            (cycles + if ns > 10 * MS { late } else { 0 }, count)
+        });
+        (clock.unwrap(), ns)
+    };
+    // 24 MHz is what some emulators count, 5 GHz a fast processor.
+    for hz in [24_000_000, 2_500_000_000, 5_000_000_000] {
+        for late in [0, hz / 500] {
+            let (mut clock, from) = start(hz, late);
+            let mut now = from;
+            // Two seconds are less than half a wrap. Later readings may be
+            // further apart, since by then the rate is known better.
+            for step in [0, 1, 1_000, 5 * MS, 2_000 * MS, 4_000 * MS, 60_000 * MS, 1] {
+                now += step;
+                let (cycles, count) = at(hz, now);
+                let time = clock.sample(cycles + late, count).unwrap();
+                assert!(time.ns.abs_diff(now) < 600, "{hz} {late} {step}: {time:?}");
+                assert_eq!(time.source, ClockSource::X86CalibratedLapicAcpiPm);
+            }
+            // What goes back is refused, and the clock still tells the time.
+            let (cycles, count) = at(hz, now);
+            for (cycles, count) in [(cycles + late - 1, count), (cycles + late, count - 1_000)] {
+                assert!(matches!(
+                    clock.sample(cycles, count),
+                    Err(TimeError::ClockRegressed { .. })
+                ));
+            }
+            let (cycles, count) = at(hz, now + MS);
+            let time = clock.sample(cycles + late, count).unwrap();
+            assert!(time.ns.abs_diff(now + MS) < 600, "{time:?}");
+        }
+    }
+    // No clock at all rather than one that stands still.
+    let stuck = |step: u64, count: fn(u64) -> u32| {
+        let mut cycles = 0;
+        WrappingClock::start(caps, 32, || {
+            cycles += 1;
+            (cycles * step, count(cycles))
+        })
+        .err()
+    };
+    assert_eq!(stuck(1, |_| 5), Some(TimeError::InvalidCalibrationSample));
+    assert_eq!(
+        stuck(0, |n| n as u32),
+        Some(TimeError::InvalidCalibrationSample)
+    );
+    let none = CpuTimerCaps {
+        acpi_pm_hz: None,
+        ..caps
+    };
+    assert_eq!(
+        WrappingClock::start(none, 24, || (0, 0)).err(),
+        Some(TimeError::NoTrustedClockSource)
     );
 }

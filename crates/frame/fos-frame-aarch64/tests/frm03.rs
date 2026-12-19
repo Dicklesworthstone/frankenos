@@ -787,6 +787,7 @@ fn el0_image_rejects_aliases_and_permission_drift() {
         l2_remap: tables.l2_remap,
         l2_user: tables.l2_user,
         l3_user: tables.l3_user,
+        l2_low: tables.l2_low,
     };
     empty.install_user_image(root, bare).unwrap();
     assert_eq!(empty.l3_a.entries[3], 0);
@@ -1168,13 +1169,14 @@ fn copy_arm(t: &EarlyArmTables) -> EarlyArmTables {
         l2_remap: t.l2_remap,
         l2_user: t.l2_user,
         l3_user: t.l3_user,
+        l2_low: t.l2_low,
     }
 }
 
 fn same_arm(a: &EarlyArmTables, b: &EarlyArmTables) -> bool {
     let all = |t: &EarlyArmTables| {
         [
-            t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev, t.l2_remap, t.l2_user, t.l3_user,
+            t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev, t.l2_remap, t.l2_user, t.l3_user, t.l2_low,
         ]
         .map(|x| x.entries)
     };
@@ -1597,7 +1599,7 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
         copy_arm(&tables),
         root + 0x1000,
         MAIR_VALUE,
-        virt,
+        low,
     ));
     for (name, f) in [
         ("read-only", (|e| e | DESC_AP_RO_EL1) as fn(u64) -> u64),
@@ -1617,9 +1619,13 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
             refusals.push((name, t, root, MAIR_VALUE, virt));
         }
         let mut t = copy_arm(&tables);
-        t.l1.entries[0] = f(t.l1.entries[0]);
+        let block = &mut t.l2_low.entries[(low.base >> 21) as usize];
+        *block = f(*block);
         refusals.push((name, t, root, MAIR_VALUE, low));
     }
+    let mut t = copy_arm(&tables);
+    t.l1.entries[0] += 0x1000;
+    refusals.push(("low link", t, root, MAIR_VALUE, low));
     let mut t = copy_arm(&tables);
     t.l1.entries[256] += 0x1000;
     refusals.push(("link", t, root, MAIR_VALUE, virt));
@@ -4436,7 +4442,7 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     assert_eq!(LOADED.gateway, at(LOADED_WINDOW as u64));
     let snapshot = |t: &EarlyArmTables| {
         [
-            t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev, t.l2_remap, t.l2_user, t.l3_user,
+            t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev, t.l2_remap, t.l2_user, t.l3_user, t.l2_low,
         ]
         .map(|table| table.entries)
     };
@@ -4496,7 +4502,7 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
                 now == then || *now == 0 || *then == 0,
                 "table {n} entry {i}: {then:#x} became {now:#x}"
             );
-            let mine = [(0, 510), (1, 64)].contains(&(n, i)) || n >= 6;
+            let mine = [(0, 510), (1, 64)].contains(&(n, i)) || [6, 7].contains(&n);
             assert!(mine || now == then, "table {n} entry {i}");
         }
     }
@@ -4532,7 +4538,7 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     assert!(!tables.maps_loaded(root, elsewhere, &image));
     // A second install finds the run gone, and changes nothing.
     assert_eq!(tables.install_loaded(root, frames, &image), refused);
-    assert_eq!(tables.show_loaded(root, frames.run), refused);
+    assert_eq!(tables.show_loaded(root, frames, &image), refused);
     assert!(snapshot(&tables) == installed);
     // Around a copy Frame holds the run and EL0 nothing, then the reverse.
     assert_eq!(tables.hide_loaded(root, frames, &image), Ok(()));
@@ -4540,7 +4546,7 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     assert_eq!((held(&tables), tables.l1.entries[510]), (block, 0));
     assert!(!tables.maps_loaded(root, frames, &image));
     assert_eq!(tables.hide_loaded(root, frames, &image), refused);
-    assert_eq!(tables.show_loaded(root, frames.run), Ok(()));
+    assert_eq!(tables.show_loaded(root, frames, &image), Ok(()));
     assert!(snapshot(&tables) == installed);
     assert!(tables.maps_loaded(root, frames, &image));
     // Retiring leaves the tables as they were built.
@@ -4612,6 +4618,143 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     assert!(!tables.maps_loaded(root, frames, &image));
     assert_eq!(tables.l3_user.entries[511], 0);
     assert_eq!(tables.retire_loaded(root, frames, &linux_img), Ok(()));
+    assert!(snapshot(&tables) == pristine);
+}
+
+/// `fos-2kcsk`: a program linked at a fixed address is linked into the low
+/// directory where QEMU `virt` has only flash, and every device block beside
+/// it stays as it was.
+#[test]
+fn fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block() {
+    use fos_frame_aarch64::mmu::*;
+    use fos_frame_api::trap::{
+        LOADED_SPANS, LoadedFrames, LoadedImage, LoadedSpan, LoadedWindow, PageAccess, Personality,
+    };
+    let root = 0x4100_0000;
+    let mut tables = EarlyArmTables::empty();
+    tables
+        .build_virt_early(
+            root + 4096,
+            root + 8192,
+            root + 12288,
+            0x441f_f000,
+            0x4420_2000,
+            [0x4420_4000, 0x4420_5000],
+            0x4420_8000,
+        )
+        .unwrap();
+    let frames = LoadedFrames {
+        run: 0x4800_0000,
+        gateway: 0x4420_1000,
+    };
+    let base = LoadedWindow::FIXED.base;
+    let at = |page: u64| base + page * PAGE_SIZE_4K;
+    let mut spans = [None; LOADED_SPANS];
+    spans[0] = Some(LoadedSpan {
+        base: at(0),
+        pages: 2,
+        access: PageAccess::ReadExecute,
+    });
+    spans[1] = Some(LoadedSpan {
+        base: at(2),
+        pages: 300,
+        access: PageAccess::ReadWrite,
+    });
+    let image = LoadedImage {
+        spans,
+        stack: at(479),
+        stack_pages: 32,
+        gateway: 0,
+        entry: at(1),
+        sp: at(511) - 0x50,
+        initial_handle: 0,
+        service_handle: 0,
+        personality: Personality::Linux,
+    };
+    // The UART, the interrupt controller and the PCI window beside it.
+    let devices = |t: &EarlyArmTables| {
+        [
+            0x0900_0000,
+            0x0800_0000,
+            0x1000_0000,
+            base - 1,
+            base + PAGE_SIZE_2M,
+        ]
+        .iter()
+        .all(|&pa| t.maps_device(root, pa, 1))
+    };
+    let held = |t: &EarlyArmTables| {
+        devices(t) && !t.maps_device(root, base, 1) && !t.maps_device(root, base - 1, 2)
+    };
+    let snapshot = |t: &EarlyArmTables| {
+        [
+            t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev, t.l2_remap, t.l2_user, t.l3_user, t.l2_low,
+        ]
+        .map(|table| table.entries)
+    };
+    let pristine = snapshot(&tables);
+    assert_eq!(base, 0x40_0000);
+    assert!(held(&tables) && tables.holds_run(root, frames.run));
+    assert_eq!(tables.install_loaded(root, frames, &image), Ok(()));
+    assert!(tables.maps_loaded(root, frames, &image));
+    assert!(held(&tables) && !tables.holds_run(root, frames.run));
+    let user = DESC_VALID
+        | DESC_TABLE_OR_PAGE
+        | DESC_AF
+        | DESC_ATTR_NORMAL
+        | DESC_SH_INNER
+        | DESC_NG
+        | DESC_PXN
+        | DESC_AP_USER;
+    for (i, &leaf) in tables.l3_user.entries.iter().enumerate() {
+        let frame = frames.run + i as u64 * PAGE_SIZE_4K;
+        let want = match i {
+            0..=1 => frame | user | DESC_AP_RO_EL1,
+            2..=301 | 479..=510 => frame | user | DESC_UXN,
+            _ => 0,
+        };
+        assert_eq!(leaf, want, "page {i}");
+    }
+    // Its table, its link and Frame's block changed, each to or from invalid.
+    let installed = snapshot(&tables);
+    for (n, (now, then)) in installed.iter().zip(&pristine).enumerate() {
+        for (i, (now, then)) in now.iter().zip(then).enumerate() {
+            let mine = [(1, 64), (8, 2)].contains(&(n, i)) || n == 7;
+            assert!(
+                now == then || mine && (*now == 0 || *then == 0),
+                "table {n} entry {i}: {then:#x} became {now:#x}"
+            );
+        }
+    }
+    type Entry = fn(&mut EarlyArmTables) -> &mut u64;
+    let seeds: [(Entry, u64); 8] = [
+        (|t| &mut t.l2_low.entries[2], DESC_VALID),
+        (|t| &mut t.l2_low.entries[2], PAGE_SIZE_4K),
+        (|t| &mut t.l1.entries[0], PAGE_SIZE_4K),
+        (|t| &mut t.l1.entries[510], DESC_VALID),
+        (|t| &mut t.l2_user.entries[0], DESC_VALID),
+        (|t| &mut t.l3_user.entries[1], DESC_AP_RO_EL1),
+        (|t| &mut t.l3_user.entries[511], DESC_VALID),
+        (|t| &mut t.l2_ram.entries[64], DESC_VALID),
+    ];
+    for (n, (entry, bits)) in seeds.into_iter().enumerate() {
+        *entry(&mut tables) ^= bits;
+        assert!(!tables.maps_loaded(root, frames, &image), "seed {n}");
+        *entry(&mut tables) ^= bits;
+    }
+    assert_eq!(tables.hide_loaded(root, frames, &image), Ok(()));
+    assert!(held(&tables) && tables.holds_run(root, frames.run));
+    assert_eq!(tables.show_loaded(root, frames, &image), Ok(()));
+    assert!(snapshot(&tables) == installed);
+    assert_eq!(tables.retire_loaded(root, frames, &image), Ok(()));
+    assert!(snapshot(&tables) == pristine);
+    // Something else in the slot keeps the program out.
+    tables.l2_low.entries[2] = DESC_VALID;
+    assert_eq!(
+        tables.install_loaded(root, frames, &image),
+        Err(MmuError::OutOfEarlyRange)
+    );
+    tables.l2_low.entries[2] = 0;
     assert!(snapshot(&tables) == pristine);
 }
 

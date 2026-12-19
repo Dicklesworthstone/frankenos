@@ -43,10 +43,11 @@ impl BootTimer {
         Ok(observed)
     }
 
-    pub fn from_frequency(
+    /// The generic counter as a clock.
+    pub fn clock(
         frequency_hz: u64,
         provenance: fos_frame_api::Provenance,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<fos_frame_api::time::MonotonicClock, &'static str> {
         use fos_frame_api::time::{CpuTimerCaps, MonotonicClock};
         use fos_frame_api::trap::Isa;
 
@@ -64,8 +65,14 @@ impl BootTimer {
             acpi_pm_hz: None,
             paravirt_hz: None,
         };
-        let clock =
-            MonotonicClock::calibrate(1, caps, None).map_err(|_| "invalid_timer_frequency")?;
+        MonotonicClock::calibrate(1, caps, None).map_err(|_| "invalid_timer_frequency")
+    }
+
+    pub fn from_frequency(
+        frequency_hz: u64,
+        provenance: fos_frame_api::Provenance,
+    ) -> Result<Self, &'static str> {
+        let clock = Self::clock(frequency_hz, provenance)?;
         let ticks = |ns| {
             clock
                 .ns_to_timer_ticks_ceil(ns)

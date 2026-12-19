@@ -345,6 +345,85 @@ impl MonotonicClock {
     }
 }
 
+/// The readings a [`WrappingClock`] takes at most before it starts.
+const CALIBRATION_READS: u32 = 10_000_000;
+
+/// A clock over a counter that wraps, the ACPI PM timer (`fos-mgrdz`). A cycle
+/// counter that does not wrap, but whose rate nobody vouches for, tells how
+/// often the timer wrapped between two readings. Its rate is taken from what
+/// both counted since the start, so readings may be as far apart as that rate
+/// errs by less than half a wrap (2.3 s at 24 bits).
+pub struct WrappingClock {
+    clock: MonotonicClock,
+    /// The bits of the timer that count.
+    mask: u64,
+    /// The cycle counter and the timer at the start.
+    start: (u64, u32),
+    /// The cycle counter, and the timer's ticks since the start, at the last
+    /// reading.
+    last: (u64, u64),
+}
+
+impl WrappingClock {
+    /// Start a clock at zero with a hundredth of a second of readings. `read`
+    /// returns the cycle counter and the timer, read together.
+    pub fn start(
+        caps: CpuTimerCaps,
+        bits: u8,
+        mut read: impl FnMut() -> (u64, u32),
+    ) -> Result<Self, TimeError> {
+        let hz = caps.acpi_pm_hz.ok_or(TimeError::NoTrustedClockSource)?;
+        let mask = if bits >= 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1 << 24) - 1
+        };
+        let start = read();
+        let mut last = (start.0, 0);
+        for _ in 0..CALIBRATION_READS {
+            let (cycles, count) = read();
+            last = (cycles, u64::from(count.wrapping_sub(start.1)) & mask);
+            if last.1 >= hz / 100 {
+                break;
+            }
+        }
+        // A counter that stood still is refused here.
+        let sample = CalibrationSample {
+            ref_ticks: last.1,
+            ref_hz: hz,
+            local_ticks: last.0.saturating_sub(start.0),
+        };
+        Ok(Self {
+            clock: MonotonicClock::calibrate(1, caps, Some(sample))?,
+            mask,
+            start,
+            last,
+        })
+    }
+
+    /// The time at a reading of both counters. One that went back is refused
+    /// and changes nothing.
+    pub fn sample(&mut self, cycles: u64, count: u32) -> Result<Timestamp, TimeError> {
+        let (before, ticks) = self.last;
+        let regressed = TimeError::ClockRegressed {
+            previous_ticks: before,
+            observed_ticks: cycles,
+        };
+        let since = cycles.checked_sub(before).ok_or(regressed)?;
+        let rate = (u128::from(ticks), u128::from(before - self.start.0));
+        let guess = rate.0 + u128::from(since) * rate.0 / rate.1;
+        // Of the counts that end in the bits the timer shows, the nearest.
+        let wrap = u128::from(self.mask) + 1;
+        let low = u128::from(u64::from(count.wrapping_sub(self.start.1)) & self.mask);
+        let most = guess + wrap / 2;
+        let now = most.checked_sub((most + wrap - low) % wrap);
+        let now = u64::try_from(now.ok_or(regressed)?).map_err(|_| TimeError::TimeOutOfRange)?;
+        let time = self.clock.sample(0, now)?;
+        self.last = (cycles, now);
+        Ok(time)
+    }
+}
+
 // All clock constructors and reference comparisons reject zero frequencies.
 fn elapsed_ns(ticks: u64, hz: u64) -> Result<u64, TimeError> {
     let ns = u128::from(ticks) * u128::from(NS_PER_SEC) / u128::from(hz);
