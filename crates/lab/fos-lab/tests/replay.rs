@@ -1889,6 +1889,35 @@ fn qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_ga
             Some(format!("StrictOrderGuardMissing:{arch}:loader_missing_order_guard").as_str())
         );
 
+        // Unmodeled physical SMP gap on the minimized bundle while orig had replay_gap="none"
+        // MUST be refused with UnmodeledGapCannotExtractSim!
+        let min_smp_dir = tmp.join(format!("min-smp-{arch}"));
+        write_test_qemu_bundle(
+            &min_smp_dir,
+            arch,
+            &attempt,
+            &min_inputs,
+            &cold_order,
+            &cold_order,
+            &ckpt_order,
+            "loader",
+            420_000,
+            "physical_smp_concurrency_unmodeled_in_single_vcpu_lab",
+            ClearanceTier::Operator,
+        );
+        assert!(matches!(
+            verify_qemu_minimization(&orig_dir, &min_smp_dir, &policy).unwrap_err(),
+            QemuCaptureError::UnmodeledGapCannotExtractSim { .. }
+        ));
+
+        // Unknown extra keys in capture_manifest.txt MUST be rejected fail-closed!
+        let orig_manifest_raw =
+            std::fs::read_to_string(orig_dir.join("capture_manifest.txt")).unwrap();
+        let with_unknown = format!("{orig_manifest_raw}unexpected_extra_field=evil\n");
+        assert!(
+            fos_lab::qemu_capture::QemuCaptureManifest::from_canonical_text(&with_unknown).is_err()
+        );
+
         // Unmodeled physical SMP gap preserves original native capture without fabricating Simulated extraction!
         let smp_dir = tmp.join(format!("smp-{arch}"));
         write_test_qemu_bundle(

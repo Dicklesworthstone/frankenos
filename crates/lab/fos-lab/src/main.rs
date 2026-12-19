@@ -36,23 +36,32 @@ fn jesc(s: &str) -> String {
 fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
     let (cmd, rest) = args.split_first()?;
     match cmd.as_str() {
-        "discover-race" => match discover_three_step_race_witness() {
-            Ok(witness) => {
-                let w: Vec<String> = witness.iter().map(ToString::to_string).collect();
+        "discover-race" => {
+            if !rest.is_empty() {
                 println!(
-                    "{{\"status\":\"passed\",\"evidence_class\":\"Simulated\",\"witness\":[{}],\"preemption_bound\":1}}",
-                    w.join(",")
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                    jesc(&format!("unknown arg `{}`", rest[0]))
                 );
-                Some(ExitCode::SUCCESS)
+                return Some(ExitCode::from(2));
             }
-            Err(e) => {
-                println!(
-                    "{{\"status\":\"failed\",\"evidence_class\":\"Simulated\",\"error\":{}}}",
-                    jesc(&e)
-                );
-                Some(ExitCode::from(1))
+            match discover_three_step_race_witness() {
+                Ok(witness) => {
+                    let w: Vec<String> = witness.iter().map(ToString::to_string).collect();
+                    println!(
+                        "{{\"status\":\"passed\",\"evidence_class\":\"Simulated\",\"witness\":[{}],\"preemption_bound\":1}}",
+                        w.join(",")
+                    );
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"failed\",\"evidence_class\":\"Simulated\",\"error\":{}}}",
+                        jesc(&e)
+                    );
+                    Some(ExitCode::from(1))
+                }
             }
-        },
+        }
         "crashpack-emit" => {
             let Some(dir_str) = rest.first() else {
                 println!(
@@ -158,12 +167,13 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "replay-crashpack" => {
-            let Some(dir_str) = rest.first() else {
+            if rest.len() != 1 {
                 println!(
                     "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"replay-crashpack requires <dir>\"}}"
                 );
                 return Some(ExitCode::from(2));
-            };
+            }
+            let dir_str = &rest[0];
             if !Path::new(dir_str).exists() {
                 println!(
                     "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":\"crashpack directory not found\"}}"
@@ -235,8 +245,21 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
                 );
                 return Some(ExitCode::from(2));
             };
-            let smp_gap = rest[1..].iter().any(|a| a == "--smp-gap");
-            let decoy = rest[1..].iter().any(|a| a == "--decoy");
+            let mut smp_gap = false;
+            let mut decoy = false;
+            for flag in &rest[1..] {
+                match flag.as_str() {
+                    "--smp-gap" => smp_gap = true,
+                    "--decoy" => decoy = true,
+                    other => {
+                        println!(
+                            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                            jesc(&format!("unknown arg `{other}`"))
+                        );
+                        return Some(ExitCode::from(2));
+                    }
+                }
+            }
             let capture = if smp_gap {
                 unmodeled_smp_capture(arch)
             } else {

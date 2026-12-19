@@ -568,6 +568,42 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
     missing_committed.remove(&0);
     assert!(oracle.verify_recovery(&missing_committed).is_err());
 
+    // Reordered flush with multiple writes to the same LBA must preserve the newest write,
+    // and flushing an unrelated LBA after a media bit-flip must not corrupt untouched LBAs'
+    // durable backup snapshot.
+    let mut same_lba = SimulatedBlockDevice::new(
+        4,
+        128,
+        BlockFaultPlan {
+            reorder_unflushed_writes: true,
+            bit_flip: Some((0, 32, 0x01)),
+            ..BlockFaultPlan::default()
+        },
+    );
+    let mut same_oracle = DurablePrefixOracle::new();
+    let cap2 = same_lba.payload_capacity();
+    let v_old = vec![0x31u8; cap2];
+    let v_new = vec![0x32u8; cap2];
+    let v_other = vec![0x44u8; cap2];
+    same_lba.write_block(0, &v_old).unwrap();
+    same_oracle.record_write(0, &v_old);
+    same_lba.write_block(0, &v_new).unwrap();
+    same_oracle.record_write(0, &v_new);
+    assert_eq!(same_lba.flush(), Ok(FlushOutcome::Committed { epoch: 1 }));
+    same_oracle.record_flush_committed();
+    let _ = same_lba.inject_power_loss();
+    assert_eq!(
+        same_lba.raw_read_verified(0),
+        Err(DeviceError::CorruptedBlockChecksum { lba: 0 })
+    );
+    // Flushing LBA 1 afterwards must NOT overwrite LBA 0's intact durable backup!
+    same_lba.write_block(1, &v_other).unwrap();
+    same_oracle.record_write(1, &v_other);
+    assert_eq!(same_lba.flush(), Ok(FlushOutcome::Committed { epoch: 2 }));
+    same_oracle.record_flush_committed();
+    let recovered_after_flip = same_lba.recover_durable_prefix().unwrap();
+    same_oracle.verify_recovery(&recovered_after_flip).unwrap();
+
     // Device disappearance fails closed on subsequent writes and flushes.
     let mut vanishing = SimulatedBlockDevice::new(
         2,

@@ -509,16 +509,15 @@ impl QemuCaptureManifest {
                 return Err(format!("manifest line {}: duplicate key `{k}`", idx + 1));
             }
         }
-        let get = |k: &str| -> Result<String, String> {
-            kv.get(k)
-                .cloned()
+        let mut get = |k: &str| -> Result<String, String> {
+            kv.remove(k)
                 .ok_or_else(|| format!("missing capture manifest key `{k}`"))
         };
         let schema: u32 = get("schema")?.parse().map_err(|_| "invalid schema")?;
         if schema != CAPTURE_SCHEMA_V2 {
             return Err(format!("unsupported capture schema {schema}"));
         }
-        Ok(Self {
+        let parsed = Self {
             schema,
             capture_origin: get("capture_origin")?,
             evidence_class: get("evidence_class")?,
@@ -563,7 +562,11 @@ impl QemuCaptureManifest {
             oracle_version: get("oracle_version")?,
             oracle_coverage_limit: get("oracle_coverage_limit")?,
             replay_gap: get("replay_gap")?,
-        })
+        };
+        if let Some((extra, _)) = kv.into_iter().next() {
+            return Err(format!("unknown capture manifest key `{extra}`"));
+        }
+        Ok(parsed)
     }
 }
 
@@ -1646,6 +1649,11 @@ pub fn verify_qemu_minimization(
     min_policy.expected_guest_binary_sha256 = Some(orig.manifest.guest_binary_sha256.clone());
     let mini = verify_qemu_capture_dir(min_dir, &min_policy)?;
 
+    if mini.manifest.replay_gap != "none" {
+        return Err(QemuCaptureError::UnmodeledGapCannotExtractSim {
+            replay_gap: mini.manifest.replay_gap,
+        });
+    }
     if mini.manifest.emulator_version != orig.manifest.emulator_version
         || mini.manifest.machine != orig.manifest.machine
     {

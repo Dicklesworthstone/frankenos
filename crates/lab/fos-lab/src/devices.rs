@@ -5,7 +5,7 @@
 //! All observations emitted here are strictly `Simulated` (Doctrine C4 & C5).
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Deterministic 64-bit FNV-1a checksum used for journaled block integrity and trace digests.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -261,11 +261,21 @@ impl SimulatedBlockDevice {
             self.staged.reverse();
             self.trace
                 .push(format!("reorder_staged count={}", self.staged.len()));
+            // Reorder across distinct LBAs without letting an earlier write clobber a
+            // newer write to the same LBA within the same flush barrier.
+            let mut applied = BTreeSet::new();
+            for w in self.staged.drain(..) {
+                if applied.insert(w.lba) {
+                    self.media[w.lba] = w.framed_bytes.clone();
+                    self.last_flushed_media[w.lba] = w.framed_bytes;
+                }
+            }
+        } else {
+            for w in self.staged.drain(..) {
+                self.media[w.lba] = w.framed_bytes.clone();
+                self.last_flushed_media[w.lba] = w.framed_bytes;
+            }
         }
-        for w in self.staged.drain(..) {
-            self.media[w.lba] = w.framed_bytes;
-        }
-        self.last_flushed_media = self.media.clone();
         self.committed_epoch = attempted_epoch;
         self.trace
             .push(format!("flush_committed epoch={attempted_epoch}"));
