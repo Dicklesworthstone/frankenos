@@ -301,11 +301,12 @@ def first_diagnostic_ok(output: str, required: tuple[str, ...]) -> bool:
 def forged_genmc(path: Path, version_text: str, plant: Path | None) -> Path:
     """A stand-in GenMC that reports the real kit's version and a clean run,
     optionally planting previously checked IR where GenMC writes its own."""
-    quoted = version_text.replace("'", "")
-    lines = ["#!/bin/sh", 'if [ "$1" = --version ]; then', f"  printf '%s\\n' '{quoted}'",
+    import shlex
+
+    lines = ["#!/bin/sh", 'if [ "$1" = --version ]; then', f"  printf '%s\\n' {shlex.quote(version_text)}",
              "  exit 0", "fi"]
     if plant is not None:
-        lines.append(f"cp '{plant}' harness.ll")
+        lines.append(f"cp {shlex.quote(str(plant))} harness.ll")
     lines += ["printf 'No errors were detected.\\nNumber of complete executions explored: 2\\n'",
               "exit 0", ""]
     path.write_text("\n".join(lines), encoding="utf-8")

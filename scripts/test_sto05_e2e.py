@@ -98,10 +98,14 @@ def start_server(
         rc = proc.wait(timeout=10)
         err = proc.stderr.read() if proc.stderr else ""
         raise RuntimeError(f"ffsd serve exited early (rc={rc}): {err}")
-    ready = json.loads(ready_line)
-    if ready.get("status") != "ready" or ready.get("mount_gen") != mount_gen:
+    try:
+        ready = json.loads(ready_line)
+        if not isinstance(ready, dict) or ready.get("status") != "ready" or ready.get("mount_gen") != mount_gen:
+            raise RuntimeError(f"unexpected ready line: {ready}")
+    except Exception:
         proc.kill()
-        raise RuntimeError(f"unexpected ready line: {ready}")
+        proc.wait(timeout=5)
+        raise
     return proc, ready
 
 
@@ -123,7 +127,14 @@ def client_json(
     cmd.extend(argv)
     res = run_cmd(binary, cmd, stdin_bytes=stdin_bytes)
     text = res.stdout.decode("utf-8", errors="replace").strip()
-    payload = json.loads(text) if text else {"ok": False, "stderr": res.stderr.decode("utf-8", errors="replace")}
+    if text:
+        try:
+            parsed = json.loads(text)
+            payload = parsed if isinstance(parsed, dict) else {"ok": False, "stdout": text}
+        except json.JSONDecodeError:
+            payload = {"ok": False, "stdout": text, "stderr": res.stderr.decode("utf-8", errors="replace")}
+    else:
+        payload = {"ok": False, "stderr": res.stderr.decode("utf-8", errors="replace")}
     return res.returncode, payload
 
 

@@ -756,24 +756,30 @@ def main() -> int:
                 tokens_ok = all(tok in joined_lines for tok in required_tokens)
                 stream_ok = (bool(proc.stdout.strip()) == (expected_rc == 0))
 
-                conflict_rows = [json.loads(ln) for ln in exported_conflicts.splitlines() if ln.strip()]
-                trace_rows = [json.loads(ln) for ln in exported_trace.splitlines() if ln.strip()]
-                export_ok = (len(conflict_rows) == expected_conflicts) and (len(trace_rows) == expected_conflicts)
+                try:
+                    conflict_rows = [json.loads(ln) for ln in exported_conflicts.splitlines() if ln.strip()]
+                    trace_rows = [json.loads(ln) for ln in exported_trace.splitlines() if ln.strip()]
+                    json_rows_ok = all(isinstance(r, dict) for r in conflict_rows) and all(
+                        isinstance(r, dict) for r in trace_rows
+                    )
+                except json.JSONDecodeError:
+                    conflict_rows, trace_rows, json_rows_ok = [], [], False
+                export_ok = json_rows_ok and (len(conflict_rows) == expected_conflicts) and (len(trace_rows) == expected_conflicts)
                 if case in COLLISIONS:
                     export_ok &= sha_tree(case_dir) == fixture_digest
-                if case == "g1-unresolved-opaque-ffi-emits-conservative-and-fails" and conflict_rows:
+                if case == "g1-unresolved-opaque-ffi-emits-conservative-and-fails" and export_ok and conflict_rows:
                     export_ok &= (
-                        conflict_rows[0]["region"] == "*"
-                        and conflict_rows[0]["access"] == "ReadWrite"
-                        and conflict_rows[0]["conservative"] is True
+                        conflict_rows[0].get("region") == "*"
+                        and conflict_rows[0].get("access") == "ReadWrite"
+                        and conflict_rows[0].get("conservative") is True
                     )
-                if case == "g1-unresolved-branch-alias-preserves-wildcard":
+                if case == "g1-unresolved-branch-alias-preserves-wildcard" and export_ok:
                     export_ok &= (
                         len(conflict_rows) == 2
                         and all(
-                            r["region"] == "*"
-                            and r["access"] == "Write"
-                            and r["conservative"] is True
+                            r.get("region") == "*"
+                            and r.get("access") == "Write"
+                            and r.get("conservative") is True
                             for r in conflict_rows
                         )
                     )
