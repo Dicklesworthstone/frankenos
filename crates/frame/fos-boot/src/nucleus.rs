@@ -23,7 +23,7 @@ use fos_frame_api::trap::{
     THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
 };
 pub use fos_frame_api::trap::{
-    LOADED_PAGES, LOADED_WINDOW, LoadedEntry, LoadedImage, LoadedPage, LoadedStep, LoadedStop,
+    LOADED_SPANS, LOADED_WINDOW, LoadedEntry, LoadedImage, LoadedSpan, LoadedStep, LoadedStop,
     LoadedWindow, PageAccess, UserEntry, UserStep, UserStop,
 };
 pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
@@ -6047,44 +6047,55 @@ const LOADED_ROOT_UNITS: u64 = 2;
 /// The value behind each loaded instance's read-only handle.
 const LOADED_VALUE: u64 = 0x6C6F_6164_6564;
 
-/// Validate `elf` for `isa` and compose the window pages Frame will copy and
-/// map: each segment's file pages, zero past its file bytes, and the System V
-/// stack (`argc` 1, `argv[0]` [`LOADED_NAME`], no environment, `AT_RANDOM`
-/// naming 16 zero bytes and `AT_SYSINFO_EHDR` zero: there is no vDSO). The
-/// load bias is the window's base, so the program maps identity.
-pub fn compose_loaded(
-    elf: &[u8],
-    isa: TargetIsa,
-    window: LoadedWindow,
-    budget: &mut AllocBudget,
-) -> Result<(LoadedImage, Vec<u8>), &'static str> {
-    compose_loaded_with_personality(elf, isa, window, false, budget)
+/// The loaded program's stack, at the window's top. One unmapped page guards
+/// everything below it.
+pub const LOADED_STACK_PAGES: usize = 32;
+
+/// A validated program ready to stage (`fos-xm6wm`): its layout, the file
+/// bytes behind each segment and its initial stack. The file is only
+/// borrowed, so a program need not fit Nucleus's heap.
+pub struct ComposedProgram<'a> {
+    pub image: LoadedImage,
+    /// Each segment's address and file bytes. Frame's window is zero around
+    /// them.
+    pieces: [Option<(u64, &'a [u8])>; LOADED_SPANS],
+    /// The bytes from the initial SP to the stack's top.
+    stack: Vec<u8>,
+    /// The `Linux` program's anonymous pages: base and count.
+    mmap: (u64, u16),
 }
 
-/// Same as [`compose_loaded`], selecting `Personality::Linux` when
-/// `linux_personality` is `true` (never mapping the native gateway page or
-/// injecting native handles: `FOS-INV-11`).
-pub fn compose_loaded_with_personality(
-    elf: &[u8],
-    isa: TargetIsa,
-    window: LoadedWindow,
-    linux_personality: bool,
-    budget: &mut AllocBudget,
-) -> Result<(LoadedImage, Vec<u8>), &'static str> {
-    let (image, bytes, _, _) = compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
-    Ok((image, bytes))
+impl ComposedProgram<'_> {
+    /// Hand every byte to Frame. Nothing runs until the start.
+    fn stage(&self, enter: &mut LoadedEntry<'_>) -> Result<(), &'static str> {
+        let stack = (self.image.sp, self.stack.as_slice());
+        for (va, src) in self.pieces.iter().flatten().copied().chain([stack]) {
+            if enter(LoadedStep::Stage { va, src })? != LoadedStop::MemoryOk(src.len()) {
+                return Err("reason=loaded_stage");
+            }
+        }
+        Ok(())
+    }
 }
 
+/// Validate `elf` for `isa` and lay out its window: each segment's file
+/// pages, zero past its file bytes, and the System V stack (`argc` 1,
+/// `argv[0]` [`LOADED_NAME`], no environment, `AT_RANDOM` naming 16 zero
+/// bytes and `AT_SYSINFO_EHDR` zero: there is no vDSO). The load bias is the
+/// window's base. Under `linux_personality` the pages between the program
+/// and the stack's guard are its anonymous memory, and the native gateway
+/// page and handles are never given to it (`FOS-INV-11`).
 #[inline(never)]
-fn compose_loaded_inner(
-    elf: &[u8],
+pub fn compose_loaded<'a>(
+    elf: &'a [u8],
     isa: TargetIsa,
     window: LoadedWindow,
     linux_personality: bool,
     budget: &mut AllocBudget,
-) -> Result<(LoadedImage, Vec<u8>, u64, u8), &'static str> {
+) -> Result<ComposedProgram<'a>, &'static str> {
     const SPAN: &str = "reason=loaded_span";
     const MEMORY: &str = "reason=loaded_memory";
+    const STACK: &str = "reason=loaded_stack";
     let mut ledger = LoaderResourceLedger::default();
     let staged = elf_loader::load_static_elf64(
         elf,
@@ -6096,26 +6107,12 @@ fn compose_loaded_inner(
         budget,
     )
     .map_err(|_| "reason=loaded_elf")?;
-    // One charge for the one allocation, as for every Nucleus collection.
-    budget.charge().map_err(|_| MEMORY)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(LoadedWindow::BYTES)
-        .map_err(|_| MEMORY)?;
-    bytes.resize(LoadedWindow::BYTES, 0);
-    let mut put = |at: u64, src: &[u8]| -> Result<(), &'static str> {
-        let start = at
-            .checked_sub(window.base)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .ok_or(SPAN)?;
-        for (i, &byte) in src.iter().enumerate() {
-            *bytes.get_mut(start + i).ok_or(SPAN)? = byte;
-        }
-        Ok(())
-    };
-    let image_end = window.base + (LOADED_PAGES * PAGE) as u64;
-    let mut pages = [None; LOADED_PAGES];
-    for segment in staged.segments.as_slice() {
+    let stack = window.base + ((LOADED_WINDOW - LOADED_STACK_PAGES) * PAGE) as u64;
+    let image_end = stack - PAGE as u64;
+    let mut spans = [None; LOADED_SPANS];
+    let mut pieces = [None; LOADED_SPANS];
+    let mut pool = window.base;
+    for (i, segment) in staged.segments.as_slice().iter().enumerate() {
         if segment.va_start < window.base || segment.va_end > image_end {
             return Err(SPAN);
         }
@@ -6124,7 +6121,7 @@ fn compose_loaded_inner(
         let lead = segment.file_offset % PAGE as u64;
         let from = usize::try_from(segment.file_offset - lead).map_err(|_| SPAN)?;
         let to = usize::try_from(segment.file_offset + segment.file_size).map_err(|_| SPAN)?;
-        put(segment.va_start, elf.get(from..to).ok_or(SPAN)?)?;
+        *pieces.get_mut(i).ok_or(SPAN)? = Some((segment.va_start, elf.get(from..to).ok_or(SPAN)?));
         let access = if segment.flags & PF_W != 0 {
             PageAccess::ReadWrite
         } else if segment.flags & PF_X != 0 {
@@ -6132,40 +6129,50 @@ fn compose_loaded_inner(
         } else {
             PageAccess::Read
         };
-        for base in (segment.va_start..segment.va_end).step_by(PAGE) {
-            let index = window.index(base).ok_or(SPAN)?;
-            *pages.get_mut(index).ok_or(SPAN)? = Some(LoadedPage { base, access });
-        }
+        spans[i] = Some(LoadedSpan {
+            base: segment.va_start,
+            pages: usize::try_from(segment.va_end - segment.va_start)
+                .map_err(|_| SPAN)?
+                .div_ceil(PAGE),
+            access,
+        });
+        pool = pool.max(segment.va_end);
     }
-    let pool_start_idx = pages.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
-    let (mmap_base, mmap_pages) = if linux_personality && pool_start_idx < LOADED_PAGES {
-        for (idx, slot) in pages.iter_mut().enumerate().skip(pool_start_idx) {
-            *slot = Some(LoadedPage {
-                base: window.base + (idx * PAGE) as u64,
-                access: PageAccess::ReadWrite,
-            });
-        }
-        (
-            window.base + (pool_start_idx * PAGE) as u64,
-            (LOADED_PAGES - pool_start_idx) as u8,
-        )
+    let mmap_pages = ((image_end - pool) / PAGE as u64) as u16;
+    let mmap = if linux_personality && mmap_pages != 0 {
+        let slot = spans.iter_mut().find(|span| span.is_none()).ok_or(SPAN)?;
+        *slot = Some(LoadedSpan {
+            base: pool,
+            pages: usize::from(mmap_pages),
+            access: PageAccess::ReadWrite,
+        });
+        (pool, mmap_pages)
     } else {
         (0, 0)
     };
-    let stack = image_end;
-    let initial = elf_loader::build_initial_stack(
-        &staged,
-        stack + PAGE as u64,
-        &[LOADED_NAME],
-        &[],
-        0,
-        [0; 16],
-        budget,
-    )
-    .map_err(|_| "reason=loaded_stack")?;
-    if initial.initial_sp < stack {
-        return Err("reason=loaded_stack");
-    }
+    let top = window.base + LoadedWindow::BYTES as u64;
+    let initial =
+        elf_loader::build_initial_stack(&staged, top, &[LOADED_NAME], &[], 0, [0; 16], budget)
+            .map_err(|_| STACK)?;
+    let len = top
+        .checked_sub(initial.initial_sp)
+        .and_then(|len| usize::try_from(len).ok())
+        .filter(|&len| len <= PAGE)
+        .ok_or(STACK)?;
+    // One charge for the one allocation, as for every Nucleus collection.
+    budget.charge().map_err(|_| MEMORY)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| MEMORY)?;
+    bytes.resize(len, 0);
+    let mut put = |at: u64, src: &[u8]| -> Result<(), &'static str> {
+        let start = at
+            .checked_sub(initial.initial_sp)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(STACK)?;
+        let end = start.checked_add(src.len()).ok_or(STACK)?;
+        bytes.get_mut(start..end).ok_or(STACK)?.copy_from_slice(src);
+        Ok(())
+    };
     for &at in initial.argv_ptrs.as_slice() {
         put(at, LOADED_NAME.as_bytes())?;
     }
@@ -6173,8 +6180,9 @@ fn compose_loaded_inner(
         put(initial.initial_sp + 8 * i as u64, &word.to_le_bytes())?;
     }
     let image = LoadedImage {
-        pages,
+        spans,
         stack,
+        stack_pages: LOADED_STACK_PAGES,
         gateway: if linux_personality { 0 } else { window.gateway },
         entry: staged.entry_va,
         sp: initial.initial_sp,
@@ -6190,10 +6198,15 @@ fn compose_loaded_inner(
     if ledger.live_images != 0 || ledger.live_staged_pages != 0 {
         return Err("reason=loaded_ledger");
     }
-    window
-        .accepts(&image, bytes.as_slice())
+    image
+        .validate(window.range(), window.gateway)
         .map_err(|_| "reason=loaded_layout")?;
-    Ok((image, bytes, mmap_base, mmap_pages))
+    Ok(ComposedProgram {
+        image,
+        pieces,
+        stack: bytes,
+        mmap,
+    })
 }
 
 /// What the loaded program did, for the accounting after its region closed.
@@ -6490,16 +6503,13 @@ fn run_loaded<I: LoadedIo>(
     };
     let killed = if let Some(supervisor) = supervisor.first_mut() {
         let rights = supervisor.start(sched, idle, budget)?;
-        let (image, bytes, mmap_base, mmap_pages) =
-            compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
+        let composed = compose_loaded(elf, isa, window, linux_personality, budget)?;
         let inst = if linux_personality {
             run_linux_instance(
                 sched,
                 evidence,
                 enter,
-                (image, bytes),
-                mmap_base,
-                mmap_pages,
+                composed,
                 isa,
                 KILLED_THREAD,
                 (rights, Some(supervisor)),
@@ -6512,7 +6522,7 @@ fn run_loaded<I: LoadedIo>(
                 sched,
                 evidence,
                 enter,
-                (image, bytes),
+                composed,
                 KILLED_THREAD,
                 (rights, Some(supervisor)),
                 None,
@@ -6528,8 +6538,7 @@ fn run_loaded<I: LoadedIo>(
         Some(supervisor) => (supervisor.start(sched, idle, budget)?, Some(supervisor)),
         None => (MAILBOX_RIGHTS, None),
     };
-    let (image, bytes, mmap_base, mmap_pages) =
-        compose_loaded_inner(elf, isa, window, linux_personality, budget)?;
+    let composed = compose_loaded(elf, isa, window, linux_personality, budget)?;
     let dead = killed.map(|instance| DeadInstance {
         handles: instance.handles,
         extra_handles: instance.extra_handles,
@@ -6539,9 +6548,7 @@ fn run_loaded<I: LoadedIo>(
             sched,
             evidence,
             enter,
-            (image, bytes),
-            mmap_base,
-            mmap_pages,
+            composed,
             isa,
             LOADED_THREAD,
             supervised,
@@ -6554,7 +6561,7 @@ fn run_loaded<I: LoadedIo>(
             sched,
             evidence,
             enter,
-            (image, bytes),
+            composed,
             LOADED_THREAD,
             supervised,
             dead,
@@ -8156,7 +8163,7 @@ fn run_instance<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
     evidence: &mut EvidenceRuntime,
     enter: &mut LoadedEntry<'_>,
-    (mut image, bytes): (LoadedImage, Vec<u8>),
+    composed: ComposedProgram<'_>,
     thread: u64,
     (rights, mut supervisor): (Rights, Option<&mut LoadedSupervisor<'_>>),
     dead: Option<DeadInstance>,
@@ -8166,6 +8173,7 @@ fn run_instance<I: LoadedIo>(
     const REGION: &str = "reason=loaded_region";
     const SCHED: &str = "reason=loaded_schedule";
     const KILL: &str = "reason=loaded_kill";
+    let mut image = composed.image;
     let kill = thread == KILLED_THREAD;
     let (handles, held) = grant_loaded(sched, rights, budget)?;
     let child = handles.child;
@@ -8240,8 +8248,9 @@ fn run_instance<I: LoadedIo>(
     if !running(sched, &dispatch) {
         return Err(SCHED);
     }
-    let mut stop = enter(LoadedStep::Start(image, bytes.as_slice()))?;
-    drop(bytes);
+    composed.stage(enter)?;
+    drop(composed);
+    let mut stop = enter(LoadedStep::Start(&image))?;
     let mut dispatcher = GatewayDispatcher::new();
     let mut space: Option<ProcessSpace> = None;
     let mut calls = 0u64;
@@ -10120,8 +10129,9 @@ struct LinuxProcState {
     brk_cur: u64,
     brk_limit: u64,
     mmap_base: u64,
-    mmap_pages: u8,
-    mmap_bitmap: u8,
+    mmap_pages: u16,
+    /// One bit per page of the pool handed out by `mmap`.
+    mmap_used: [u64; LOADED_WINDOW.div_ceil(64)],
     cwd: [u8; 64],
     cwd_len: u8,
     prng_state: u64,
@@ -10217,14 +10227,30 @@ impl LinuxProcState {
     }
 }
 
+impl LinuxProcState {
+    fn mmap_taken(&self, page: usize) -> bool {
+        self.mmap_used[page / 64] & (1 << (page % 64)) != 0
+    }
+
+    fn mmap_mark(&mut self, pages: core::ops::Range<usize>, taken: bool) {
+        for page in pages {
+            let bit = 1 << (page % 64);
+            if taken {
+                self.mmap_used[page / 64] |= bit;
+            } else {
+                self.mmap_used[page / 64] &= !bit;
+            }
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn alloc_linux_proc_state(
     pid: u64,
     brk_base: u64,
     brk_limit: u64,
-    mmap_base: u64,
-    mmap_pages: u8,
+    (mmap_base, mmap_pages): (u64, u16),
     os_release: Option<&[u8]>,
     budget: &mut AllocBudget,
 ) -> Result<Vec<LinuxProcState>, &'static str> {
@@ -10262,7 +10288,7 @@ fn alloc_linux_proc_state(
         brk_limit,
         mmap_base,
         mmap_pages,
-        mmap_bitmap: 0,
+        mmap_used: [0; LOADED_WINDOW.div_ceil(64)],
         cwd: [0u8; 64],
         cwd_len: 0,
         prng_state: 0xF05B_007E_0000_0001u64 ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
@@ -14427,22 +14453,20 @@ fn linux_mmap<I: LoadedIo>(
     if need == 0 || need > total || proc.mmap_base == 0 {
         return Ok(-LINUX_ENOMEM);
     }
-    let mut start = None;
-    for cand in 0..=(total - need) {
-        let mask = (((1u16 << need) - 1) << cand) as u8;
-        if (proc.mmap_bitmap & mask) == 0 {
-            start = Some((cand, mask));
-            break;
-        }
-    }
-    let Some((first, mask)) = start else {
+    // The lowest free run that is long enough.
+    let mut run = 0;
+    let Some(last) = (0..total).find(|&page| {
+        run = if proc.mmap_taken(page) { 0 } else { run + 1 };
+        run == need
+    }) else {
         return Ok(-LINUX_ENOMEM);
     };
+    let first = last + 1 - need;
     let va = proc.mmap_base + (first * PAGE) as u64;
     if let Err(errno) = linux_zero_user_pages(enter, va, need)? {
         return Ok(errno);
     }
-    proc.mmap_bitmap |= mask;
+    proc.mmap_mark(first..last + 1, true);
     Ok(va as i64)
 }
 
@@ -14472,8 +14496,7 @@ fn linux_munmap(
     if let Err(errno) = linux_zero_user_pages(enter, addr, count)? {
         return Ok(errno);
     }
-    let mask = (((1u16 << count) - 1) << first) as u8;
-    proc.mmap_bitmap &= !mask;
+    proc.mmap_mark(first..first + count, false);
     Ok(0)
 }
 
@@ -15709,9 +15732,7 @@ fn run_linux_instance<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
     evidence: &mut EvidenceRuntime,
     enter: &mut LoadedEntry<'_>,
-    (image, bytes): (LoadedImage, Vec<u8>),
-    mmap_base: u64,
-    mmap_pages: u8,
+    composed: ComposedProgram<'_>,
     isa: TargetIsa,
     thread: u64,
     (rights, mut supervisor): (Rights, Option<&mut LoadedSupervisor<'_>>),
@@ -15722,6 +15743,7 @@ fn run_linux_instance<I: LoadedIo>(
     const REGION: &str = "reason=loaded_region";
     const SCHED: &str = "reason=loaded_schedule";
     const KILL: &str = "reason=loaded_kill";
+    let (image, mmap) = (composed.image, composed.mmap);
     if !image.is_linux()
         || image.gateway != 0
         || image.initial_handle != 0
@@ -15752,13 +15774,13 @@ fn run_linux_instance<I: LoadedIo>(
             return Err(KILL);
         }
     }
-    let brk_base = if mmap_base != 0 {
-        mmap_base
+    let brk_base = if mmap.0 != 0 {
+        mmap.0
     } else {
         image
-            .image_pages()
-            .filter(|p| p.access == PageAccess::ReadWrite)
-            .map(|p| p.base + PAGE as u64)
+            .image_spans()
+            .filter(|span| span.access == PageAccess::ReadWrite)
+            .map(LoadedSpan::end)
             .max()
             .unwrap_or(0)
     };
@@ -15766,8 +15788,7 @@ fn run_linux_instance<I: LoadedIo>(
         thread,
         brk_base,
         brk_base,
-        mmap_base,
-        mmap_pages,
+        mmap,
         services.as_deref().and_then(|s| s.os_release()),
         budget,
     )?;
@@ -15812,8 +15833,9 @@ fn run_linux_instance<I: LoadedIo>(
     if !running(sched, &dispatch) {
         return Err(SCHED);
     }
-    let mut stop = enter(LoadedStep::Start(image, bytes.as_slice()))?;
-    drop(bytes);
+    composed.stage(enter)?;
+    drop(composed);
+    let mut stop = enter(LoadedStep::Start(&image))?;
     let mut dispatcher = GatewayDispatcher::new();
     let mut space: Option<ProcessSpace> = None;
     let mut calls = 0u64;
@@ -17157,54 +17179,89 @@ mod tests {
         elf
     }
 
+    /// Frame's side of staging: pieces land in a window that is zero before
+    /// the first.
+    fn stage_into(
+        ram: &mut Vec<u8>,
+        staged: &mut bool,
+        va: u64,
+        src: &[u8],
+    ) -> Result<LoadedStop, &'static str> {
+        if !core::mem::replace(staged, true) {
+            ram.clear();
+            ram.resize(LoadedWindow::BYTES, 0);
+        }
+        let at = WINDOW.offset(va, src.len()).ok_or("reason=loaded_layout")?;
+        ram[at..at + src.len()].copy_from_slice(src);
+        Ok(LoadedStop::MemoryOk(src.len()))
+    }
+
+    /// The image and the window's bytes once every piece is staged.
+    fn composed_window(elf: &[u8], isa: TargetIsa, linux: bool) -> (LoadedImage, Vec<u8>) {
+        let budget = &mut AllocBudget::unlimited();
+        let program = compose_loaded(elf, isa, WINDOW, linux, budget).unwrap();
+        let (mut bytes, mut staged) = (Vec::new(), false);
+        program
+            .stage(&mut |step| match step {
+                LoadedStep::Stage { va, src } => stage_into(&mut bytes, &mut staged, va, src),
+                _ => Err("reason=loaded_order"),
+            })
+            .unwrap();
+        assert_eq!(WINDOW.accepts(&program.image, &bytes), Ok(()));
+        (program.image, bytes)
+    }
+
     #[test]
     fn loaded_program_pages_and_stack_are_composed_exactly() {
         let elf = three_segment_elf(62, 6);
-        let budget = &mut AllocBudget::unlimited();
-        let (image, bytes) = compose_loaded(&elf, TargetIsa::X86_64, WINDOW, budget).unwrap();
+        let (image, bytes) = composed_window(&elf, TargetIsa::X86_64, false);
         let bytes = bytes.as_slice();
         assert_eq!(bytes.len(), LoadedWindow::BYTES);
         let base = WINDOW.base;
-        let pages: std::vec::Vec<_> = image.image_pages().collect();
-        assert_eq!(
+        let span = |at: u64, pages, access| LoadedSpan {
+            base: base + at,
             pages,
-            [
-                LoadedPage {
-                    base,
-                    access: PageAccess::Read
-                },
-                LoadedPage {
-                    base: base + 0x1000,
-                    access: PageAccess::ReadExecute
-                },
-                LoadedPage {
-                    base: base + 0x2000,
-                    access: PageAccess::ReadWrite
-                },
-                LoadedPage {
-                    base: base + 0x3000,
-                    access: PageAccess::ReadWrite
-                },
-            ]
-        );
-        assert_eq!(image.pages[..4].iter().flatten().count(), 4);
+            access,
+        };
+        let spans: std::vec::Vec<_> = image.image_spans().collect();
+        let segments = [
+            span(0, 1, PageAccess::Read),
+            span(0x1000, 1, PageAccess::ReadExecute),
+            span(0x2000, 2, PageAccess::ReadWrite),
+        ];
+        assert_eq!(spans, segments);
+        // The same program under `Linux` also maps every page up to the
+        // stack's guard, zero, as its anonymous memory.
+        let (linux, linux_bytes) = composed_window(&elf, TargetIsa::X86_64, true);
+        let spans: std::vec::Vec<_> = linux.image_spans().collect();
+        let pool = LOADED_WINDOW - LOADED_STACK_PAGES - 1 - 4;
+        assert_eq!(spans[..3], segments);
+        assert_eq!(spans[3..], [span(0x4000, pool, PageAccess::ReadWrite)]);
+        assert_eq!(linux.access(linux.stack - 1), None, "the stack's guard");
+        assert_eq!((linux.gateway, linux.stack), (0, image.stack));
+        assert_eq!(linux.page_count(), LOADED_WINDOW - 1);
+        assert!(linux_bytes[0x4000..][..pool * PAGE].iter().all(|&b| b == 0));
         assert_eq!(image.gateway, WINDOW.gateway);
         assert_eq!(image.entry, base + 0x1010);
-        assert_eq!(image.stack, base + 0x8000);
+        assert_eq!(image.stack_pages, LOADED_STACK_PAGES);
+        let stack_at = (LOADED_WINDOW - LOADED_STACK_PAGES) * PAGE;
+        assert_eq!(image.stack, base + stack_at as u64);
+        assert_eq!(image.page_count(), 4 + LOADED_STACK_PAGES);
         // Headers, code, data: the file pages up to each segment's end.
         assert_eq!(bytes[..64 + 4 * 56], elf[..64 + 4 * 56]);
         assert!(bytes[64 + 4 * 56..0x1000].iter().all(|&b| b == 0));
         assert_eq!(bytes[0x1000..0x1020], [0xAA; 0x20]);
         assert!(bytes[0x1020..0x2000].iter().all(|&b| b == 0));
         assert_eq!(&bytes[0x2000..0x2018], b"data-initial-0123456789!");
-        assert!(bytes[0x2018..0x8000].iter().all(|&b| b == 0));
+        assert!(bytes[0x2018..stack_at].iter().all(|&b| b == 0));
         // The System V stack: argc, argv, NULL, NULL envp, then the auxv.
-        let sp = (image.sp - image.stack) as usize + 0x8000;
+        let sp = (image.sp - base) as usize;
+        assert!(bytes[stack_at..sp].iter().all(|&b| b == 0));
         assert_eq!(image.sp % 16, 0);
         let word =
             |i: usize| u64::from_le_bytes(bytes[sp + 8 * i..sp + 8 * i + 8].try_into().unwrap());
         assert_eq!(word(0), 1);
-        let argv0 = (word(1) - image.stack) as usize + 0x8000;
+        let argv0 = (word(1) - base) as usize;
         assert_eq!(&bytes[argv0..argv0 + 5], b"init\0");
         assert_eq!((word(2), word(3)), (0, 0));
         let mut auxv = std::collections::BTreeMap::new();
@@ -17219,16 +17276,15 @@ mod tests {
         assert_eq!(auxv[&6], 4096, "AT_PAGESZ");
         assert_eq!(auxv[&9], image.entry, "AT_ENTRY");
         assert_eq!(auxv[&33], 0, "AT_SYSINFO_EHDR: no vDSO");
-        let random = (auxv[&25] - image.stack) as usize + 0x8000;
+        let random = (auxv[&25] - base) as usize;
         assert_eq!(bytes[random..random + 16], [0; 16]);
-        assert_eq!(WINDOW.accepts(&image, bytes), Ok(()));
     }
 
     #[test]
     fn loaded_program_refuses_foreign_or_unsafe_images_before_running() {
         let budget = &mut AllocBudget::unlimited();
         let compose = |elf: &[u8], isa, budget: &mut AllocBudget| {
-            compose_loaded(elf, isa, WINDOW, budget).map(|(image, _)| image)
+            compose_loaded(elf, isa, WINDOW, false, budget).map(|program| program.image)
         };
         let x86 = three_segment_elf(62, 6);
         assert!(compose(&x86, TargetIsa::X86_64, budget).is_ok());
@@ -17249,16 +17305,25 @@ mod tests {
             Err("reason=loaded_elf"),
             "writable and executable code"
         );
-        // A data segment that reaches past the eight image pages.
+        // A data segment may reach the stack's guard page and no further.
+        let room = ((LOADED_WINDOW - LOADED_STACK_PAGES - 1 - 2) * PAGE) as u64;
         let mut long = x86.clone();
-        long[64 + 2 * 56 + 40..64 + 2 * 56 + 48].copy_from_slice(&0x6001u64.to_le_bytes());
+        long[64 + 2 * 56 + 40..64 + 2 * 56 + 48].copy_from_slice(&(room + 1).to_le_bytes());
         assert_eq!(
             compose(&long, TargetIsa::X86_64, budget),
             Err("reason=loaded_span")
         );
         let mut fits = x86.clone();
-        fits[64 + 2 * 56 + 40..64 + 2 * 56 + 48].copy_from_slice(&0x6000u64.to_le_bytes());
-        assert!(compose(&fits, TargetIsa::X86_64, budget).is_ok());
+        fits[64 + 2 * 56 + 40..64 + 2 * 56 + 48].copy_from_slice(&room.to_le_bytes());
+        let image = compose(&fits, TargetIsa::X86_64, budget).unwrap();
+        assert_eq!(image.page_count(), LOADED_WINDOW - 1);
+        assert_eq!(image.access(image.stack - 1), None, "the stack's guard");
+        // It then has no anonymous memory under `Linux`, and still composes.
+        let linux = compose_loaded(&fits, TargetIsa::X86_64, WINDOW, true, budget).unwrap();
+        assert_eq!(
+            (linux.mmap, linux.image.page_count()),
+            ((0, 0), LOADED_WINDOW - 1)
+        );
         assert_eq!(
             compose(&x86[..0x1800], TargetIsa::X86_64, budget),
             Err("reason=loaded_elf"),
@@ -17286,7 +17351,7 @@ mod tests {
             assert_eq!(entry[24..32], [0; 8]);
             for bad in [&wx, &entry] {
                 assert_eq!(
-                    compose_loaded(bad, isa, WINDOW, budget).map(|_| ()),
+                    compose_loaded(bad, isa, WINDOW, false, budget).map(|_| ()),
                     Err("reason=loaded_elf")
                 );
             }
@@ -17297,12 +17362,12 @@ mod tests {
                 changed(&elf, &trap),
                 (0x1010..0x1010 + undefined.len()).collect::<std::vec::Vec<_>>()
             );
-            let (image, bytes) = compose_loaded(&trap, isa, WINDOW, budget).unwrap();
+            let (image, bytes) = composed_window(&trap, isa, false);
             let at = (image.entry - WINDOW.base) as usize;
             assert_eq!(&bytes[at..at + undefined.len()], undefined);
             let status = LoadedDefect::Status.apply(&elf).unwrap();
             assert_eq!(changed(&elf, &status), [0x2000]);
-            let (_, bytes) = compose_loaded(&status, isa, WINDOW, budget).unwrap();
+            let (_, bytes) = composed_window(&status, isa, false);
             assert_eq!(bytes[0x2000], !b'd');
             assert_eq!(bytes[0x2001..0x2018], b"data-initial-0123456789!"[1..]);
         }
@@ -17908,10 +17973,11 @@ mod tests {
         let mut live_image: Option<LoadedImage> = None;
         let mut fallback_ram = Vec::new();
         let ram = user_ram.unwrap_or(&mut fallback_ram);
+        let mut staged = false;
         let has_service = services.is_some();
         let mut loaded = |step: LoadedStep<'_>| {
             log.borrow_mut().push_str(match &step {
-                LoadedStep::Start(..) => "enter\n",
+                LoadedStep::Start(_) => "enter\n",
                 LoadedStep::AfterYield => "resume\n",
                 LoadedStep::Retire => "retire\n",
                 LoadedStep::Kill => "kill\n",
@@ -17938,17 +18004,20 @@ mod tests {
                     }
                     return Ok(LoadedStop::MemoryOk(src.len()));
                 }
-                LoadedStep::Start(image, bytes) => {
-                    assert_eq!(WINDOW.accepts(&image, bytes), Ok(()));
+                LoadedStep::Stage { va, src } => {
+                    assert!(live_image.is_none());
+                    return stage_into(ram, &mut staged, va, src);
+                }
+                LoadedStep::Start(image) => {
+                    assert!(core::mem::take(&mut staged));
+                    assert_eq!(WINDOW.accepts(image, ram), Ok(()));
                     assert_eq!(image.initial_handle, 1u64 << 32);
                     if has_service {
                         assert_eq!(image.service_handle, (1u64 << 32) | 1);
                     } else {
                         assert_eq!(image.service_handle, 0);
                     }
-                    ram.clear();
-                    ram.extend_from_slice(bytes);
-                    live_image = Some(image);
+                    live_image = Some(*image);
                     seen.push(Seen::Start);
                 }
                 LoadedStep::AfterYield => seen.push(Seen::Yield),
@@ -18431,6 +18500,7 @@ mod tests {
             let mut live_image: Option<LoadedImage> = None;
             let mut fallback_ram = Vec::new();
             let ram = user_ram.unwrap_or(&mut fallback_ram);
+            let mut staged = false;
             let mut loaded = |step: LoadedStep<'_>| {
                 match step {
                     LoadedStep::ReadUser { va, dst } => {
@@ -18453,16 +18523,19 @@ mod tests {
                         }
                         return Ok(LoadedStop::MemoryOk(src.len()));
                     }
-                    LoadedStep::Start(image, bytes) => {
+                    LoadedStep::Stage { va, src } => {
+                        assert!(live_image.is_none());
+                        return stage_into(ram, &mut staged, va, src);
+                    }
+                    LoadedStep::Start(image) => {
                         // FOS-INV-11: Linux space has ZERO gateway and ZERO native handles!
-                        assert_eq!(WINDOW.accepts(&image, bytes), Ok(()));
+                        assert!(core::mem::take(&mut staged));
+                        assert_eq!(WINDOW.accepts(image, ram), Ok(()));
                         assert_eq!(image.personality, TrapPersonality::Linux);
                         assert_eq!(image.gateway, 0);
                         assert_eq!(image.initial_handle, 0);
                         assert_eq!(image.service_handle, 0);
-                        ram.clear();
-                        ram.extend_from_slice(bytes);
-                        live_image = Some(image);
+                        live_image = Some(*image);
                         seen.push(Seen::Start);
                     }
                     LoadedStep::AfterLinuxSyscall(ret) => seen.push(Seen::Linux(ret)),
@@ -19214,6 +19287,34 @@ mod tests {
             2,
             "munmap must allow exact page reuse on re-mmap"
         );
+        // The whole pool, past one bitmap word: the lowest run that fits, a
+        // hole reused exactly, and every page given out before -ENOMEM.
+        let pool = (LOADED_WINDOW - LOADED_STACK_PAGES - 1 - 4) as u64;
+        let at = |page: u64| mmap_va + page * PAGE as u64;
+        let map = |pages: u64| {
+            let args = [0, pages * PAGE as u64, anon_rw, anon_flags, u64::MAX, 0];
+            lsys(9, args, None, false)
+        };
+        let unmap = [at(10), 60 * PAGE as u64, 0, 0, 0, 0];
+        let script = [
+            (map(1), at(0)),
+            (map(70), at(1)),
+            (map(1), at(71)),
+            (lsys(11, unmap, None, false), 0),
+            (map(61), at(72)),
+            (map(60), at(10)),
+            (map(pool - 132), (-LINUX_ENOMEM) as u64),
+            (map(pool - 133), at(133)),
+            (map(1), (-LINUX_ENOMEM) as u64),
+        ];
+        let mut calls: std::vec::Vec<_> = script.iter().map(|&(call, _)| call).collect();
+        calls.push(lsys(231, [0; 6], Some(0), false));
+        let mut expected = std::vec![Seen::Start];
+        expected.extend(script.iter().map(|&(_, ret)| Seen::Linux(ret)));
+        expected.push(Seen::Retire);
+        let (pool_res, pool_seen, _) =
+            boot_linux(&g_lin_elf, TargetIsa::X86_64, &calls, false, None, None);
+        assert_eq!((pool_res, pool_seen), (Ok(()), expected));
         let gl_slice = |va: u64, len: usize| {
             let off = (va - WINDOW.base) as usize;
             &g_lin_ram[off..off + len]
@@ -20657,13 +20758,13 @@ mod tests {
     #[test]
     fn loaded_program_allocation_failures_never_reach_ready() {
         let elf = three_segment_elf(62, 6);
-        // Every allocation of composition is charged, the window's once.
+        // Every allocation of composition is charged, the stack's once.
         let counted = &mut AllocBudget::unlimited();
-        compose_loaded(&elf, TargetIsa::X86_64, WINDOW, counted).unwrap();
+        compose_loaded(&elf, TargetIsa::X86_64, WINDOW, false, counted).unwrap();
         let reasons: std::vec::Vec<_> = (1..=counted.allocations)
             .map(|nth| {
                 let short = &mut AllocBudget::fail_on(nth);
-                compose_loaded(&elf, TargetIsa::X86_64, WINDOW, short)
+                compose_loaded(&elf, TargetIsa::X86_64, WINDOW, false, short)
                     .map(|_| ())
                     .unwrap_err()
             })

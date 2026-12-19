@@ -369,10 +369,11 @@ pub struct UserStop {
 
 pub type UserEntry<'a> = dyn FnMut(UserStep) -> Result<UserStop, &'static str> + 'a;
 
-/// Most image pages one loaded program maps (`fos-jotdz`).
-pub const LOADED_PAGES: usize = 8;
-/// The loaded window: the image pages, then the stack page.
-pub const LOADED_WINDOW: usize = LOADED_PAGES + 1;
+/// The loaded program's window (`fos-xm6wm`): every page one leaf table maps
+/// but the last, where Frame maps its call gateway.
+pub const LOADED_WINDOW: usize = 511;
+/// Most spans of image pages one loaded program has.
+pub const LOADED_SPANS: usize = 8;
 const PAGE: u64 = 4096;
 
 /// A loaded page's access. Nothing is both writable and executable.
@@ -383,17 +384,30 @@ pub enum PageAccess {
     ReadWrite,
 }
 
+/// Consecutive pages of a loaded program with one access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LoadedPage {
+pub struct LoadedSpan {
     pub base: u64,
+    pub pages: usize,
     pub access: PageAccess,
 }
 
-/// Where Frame will place one loaded program (`fos-jotdz`): a window of
-/// [`LOADED_WINDOW`] zeroed pages it owns, mapped identity at `base` with
-/// 4 KiB supervisor leaves, and its sealed call gateway. Nucleus never holds
-/// a pointer into the window. It composes the pages in its own memory and
-/// hands them over at [`LoadedStep::Start`].
+impl LoadedSpan {
+    pub fn end(self) -> u64 {
+        self.base.saturating_add(self.pages as u64 * PAGE)
+    }
+
+    pub fn contains(self, addr: u64) -> bool {
+        (self.base..self.end()).contains(&addr)
+    }
+}
+
+/// Where Frame will place one loaded program (`fos-jotdz`): a user range of
+/// [`LOADED_WINDOW`] pages at `base` that maps nothing else, and its sealed
+/// call gateway. Frame owns the zeroed frames behind it and reaches them
+/// through its own mapping, never while the program can run. Nucleus never
+/// holds a pointer to either: it hands the bytes over in pieces
+/// ([`LoadedStep::Stage`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadedWindow {
     pub base: u64,
@@ -407,41 +421,55 @@ impl LoadedWindow {
         self.base..self.base + Self::BYTES as u64
     }
 
-    /// The window page of `base`, if it is one.
-    pub fn index(self, base: u64) -> Option<usize> {
-        let offset = base.checked_sub(self.base)?;
-        (offset.is_multiple_of(PAGE) && offset < Self::BYTES as u64)
-            .then_some((offset / PAGE) as usize)
+    /// Where `len` bytes at `va` lie in the window, if all of them do.
+    pub fn offset(self, va: u64, len: usize) -> Option<usize> {
+        let offset = usize::try_from(va.checked_sub(self.base)?).ok()?;
+        (offset.checked_add(len)? <= Self::BYTES).then_some(offset)
     }
 
-    /// Check `image` and the composed `bytes` for it before anything is
-    /// copied or mapped: one page of bytes per window page, and every page
-    /// the image does not name all zero.
-    pub fn accepts(self, image: &LoadedImage, bytes: &[u8]) -> Result<(), LoadedError> {
+    /// Check `image` and the `staged` window for it before anything is
+    /// mapped: every page the image does not name is still all zero.
+    pub fn accepts(self, image: &LoadedImage, staged: &[u8]) -> Result<(), LoadedError> {
         image.validate(self.range(), self.gateway)?;
-        if bytes.len() != Self::BYTES {
-            return Err(LoadedError::Composed(bytes.len() as u64));
+        if staged.len() != Self::BYTES {
+            return Err(LoadedError::Staged(staged.len() as u64));
         }
-        for (i, page) in bytes.as_chunks::<{ PAGE as usize }>().0.iter().enumerate() {
+        for (i, page) in staged.as_chunks::<{ PAGE as usize }>().0.iter().enumerate() {
             let base = self.base + i as u64 * PAGE;
-            let named = base == image.stack || image.image_pages().any(|p| p.base == base);
-            if !named && page.iter().any(|&b| b != 0) {
-                return Err(LoadedError::Composed(base));
+            if image.access(base).is_none() && !all_zero(page) {
+                return Err(LoadedError::Staged(base));
             }
         }
         Ok(())
     }
 }
 
-/// A static program Nucleus staged in the loaded window, mapped identity:
-/// its image pages, one stack page and (for [`Personality::Native`] only)
-/// Frame's call gateway, whose stubs are `SYSCALL; RET` or `SVC #0; RET` at
-/// the ABI v0 offsets. Under [`Personality::Linux`], `gateway` MUST be `0`
-/// and the native gateway page is never mapped (`FOS-INV-11`).
+/// The frames behind a loaded program, by physical address: the aligned run
+/// for its window, and the kernel text page that holds Frame's call gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedFrames {
+    pub run: u64,
+    pub gateway: u64,
+}
+
+/// Whether every byte is zero, a word at a time: Frame asks it of the whole
+/// window before and after each program.
+pub fn all_zero(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<8>();
+    words.iter().all(|&word| u64::from_ne_bytes(word) == 0) && rest.iter().all(|&b| b == 0)
+}
+
+/// A static program Nucleus staged in the loaded window: its image pages,
+/// its stack and (for [`Personality::Native`] only) Frame's call gateway,
+/// whose stubs are `SYSCALL; RET` or `SVC #0; RET` at the ABI v0 offsets.
+/// Under [`Personality::Linux`], `gateway` MUST be `0` and the native
+/// gateway page is never mapped (`FOS-INV-11`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadedImage {
-    pub pages: [Option<LoadedPage>; LOADED_PAGES],
+    pub spans: [Option<LoadedSpan>; LOADED_SPANS],
+    /// The stack's lowest page.
     pub stack: u64,
+    pub stack_pages: usize,
     pub gateway: u64,
     pub entry: u64,
     pub sp: u64,
@@ -458,22 +486,24 @@ pub struct LoadedImage {
 /// Why a loaded image cannot be mapped. Each names the offending address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedError {
-    /// No image page at all.
+    /// No image span at all.
     Empty,
     Unaligned(u64),
+    /// A span of no pages, or of more than the window has.
+    Length(u64),
     /// Outside the loaded window.
     Outside(u64),
-    /// A page named twice: the image and stack pages are all distinct.
+    /// A span that overlaps an earlier one: every page is named once.
     Repeated(u64),
     /// Not Frame's sealed call gateway.
     Gateway(u64),
     /// The entry lies in no executable image page.
     Entry(u64),
-    /// The initial SP lies outside the stack page or is not 16-byte aligned.
+    /// The initial SP lies outside the stack or is not 16-byte aligned.
     Stack(u64),
-    /// The composed bytes are not one page per window page, or a page the
-    /// image does not name is not zero.
-    Composed(u64),
+    /// The staged bytes are not the whole window, or a page the image does
+    /// not name is not zero.
+    Staged(u64),
 }
 
 /// The calls a loaded program may make, in its call gateway.
@@ -533,39 +563,65 @@ impl LoadedImage {
 
     /// Whether `addr` falls inside a mapped executable (`ReadExecute`) image page.
     pub fn exec_contains(&self, addr: u64) -> bool {
-        self.image_pages()
-            .any(|p| p.access == PageAccess::ReadExecute && (p.base..p.base + PAGE).contains(&addr))
+        self.image_spans()
+            .any(|span| span.access == PageAccess::ReadExecute && span.contains(addr))
     }
 
-    /// The image pages in use, in the order given.
-    pub fn image_pages(&self) -> impl Iterator<Item = LoadedPage> + '_ {
-        self.pages.iter().flatten().copied()
+    /// The image's spans in use, in the order given.
+    pub fn image_spans(&self) -> impl Iterator<Item = LoadedSpan> + '_ {
+        self.spans.iter().flatten().copied()
     }
 
-    /// Check the layout before anything is mapped: the image and stack pages
-    /// page-aligned, distinct and inside `window`, the gateway exactly
+    /// The image's spans, then the stack's.
+    pub fn all_spans(&self) -> impl Iterator<Item = LoadedSpan> + '_ {
+        self.image_spans().chain(core::iter::once(LoadedSpan {
+            base: self.stack,
+            pages: self.stack_pages,
+            access: PageAccess::ReadWrite,
+        }))
+    }
+
+    /// The pages the program maps, its stack included.
+    pub fn page_count(&self) -> usize {
+        self.all_spans().map(|span| span.pages).sum()
+    }
+
+    /// The access of the page holding `addr`, if the program maps one.
+    pub fn access(&self, addr: u64) -> Option<PageAccess> {
+        self.all_spans()
+            .find(|span| span.contains(addr))
+            .map(|span| span.access)
+    }
+
+    /// Check the layout before anything is mapped: the image and stack spans
+    /// page-aligned, disjoint and inside `window`, the gateway exactly
     /// `gateway` for `Native` or strictly `0` (unmapped, `FOS-INV-11`) for
     /// `Linux`, the entry in an executable page and the initial SP 16-byte
-    /// aligned inside the stack page, its top included.
+    /// aligned inside the stack, its top included.
     pub fn validate(&self, window: core::ops::Range<u64>, gateway: u64) -> Result<(), LoadedError> {
-        if self.image_pages().next().is_none() {
+        if self.image_spans().next().is_none() {
             return Err(LoadedError::Empty);
         }
-        let mut seen = [0u64; LOADED_WINDOW];
-        let all = self.image_pages().map(|p| p.base).chain([self.stack]);
-        for (i, base) in all.enumerate() {
+        for (i, span) in self.all_spans().enumerate() {
+            let base = span.base;
             if !base.is_multiple_of(PAGE) {
                 return Err(LoadedError::Unaligned(base));
             }
-            let inside =
-                base >= window.start && base.checked_add(PAGE).is_some_and(|e| e <= window.end);
-            if !inside {
+            if !(1..=LOADED_WINDOW).contains(&span.pages) {
+                return Err(LoadedError::Length(base));
+            }
+            // The length is bounded, so only a base near the top could wrap.
+            let end = base.checked_add(span.pages as u64 * PAGE);
+            if base < window.start || end.is_none_or(|end| end > window.end) {
                 return Err(LoadedError::Outside(base));
             }
-            if seen[..i].contains(&base) {
+            if self
+                .all_spans()
+                .take(i)
+                .any(|prior| prior.base < span.end() && base < prior.end())
+            {
                 return Err(LoadedError::Repeated(base));
             }
-            seen[i] = base;
         }
         match self.personality {
             Personality::Native => {
@@ -585,8 +641,8 @@ impl LoadedImage {
         if !self.exec_contains(self.entry) {
             return Err(LoadedError::Entry(self.entry));
         }
-        if !self.sp.is_multiple_of(16) || !(self.stack + 16..=self.stack + PAGE).contains(&self.sp)
-        {
+        let top = self.stack + self.stack_pages as u64 * PAGE;
+        if !self.sp.is_multiple_of(16) || !(self.stack + 16..=top).contains(&self.sp) {
             return Err(LoadedError::Stack(self.sp));
         }
         Ok(())
@@ -632,7 +688,7 @@ impl LoadedImage {
     /// mapped pages and return its byte offset inside `window`.
     ///
     /// Enforces W^X (`writable == true` admits only `PageAccess::ReadWrite`
-    /// image pages or `self.stack`, rejecting `Read`, `ReadExecute`, unmapped
+    /// image pages or the stack, rejecting `Read`, `ReadExecute`, unmapped
     /// window gaps, gateway pages, and overflow).
     pub fn user_slice_offset(
         &self,
@@ -652,15 +708,8 @@ impl LoadedImage {
         let last_page = (end - 1) & !(PAGE - 1);
         let mut page = first_page;
         loop {
-            window.index(page)?;
-            let allowed = if page == self.stack {
-                true
-            } else {
-                self.image_pages().any(|p| {
-                    p.base == page && (!writable || p.access == PageAccess::ReadWrite)
-                })
-            };
-            if !allowed {
+            let access = self.access(page)?;
+            if writable && access != PageAccess::ReadWrite {
                 return None;
             }
             if page == last_page {
@@ -668,7 +717,7 @@ impl LoadedImage {
             }
             page = page.checked_add(PAGE)?;
         }
-        usize::try_from(va.checked_sub(window.base)?).ok()
+        window.offset(va, len)
     }
 }
 
@@ -676,8 +725,14 @@ impl LoadedImage {
 /// with every register restored and a zero result.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LoadedStep<'a> {
-    /// Copy the composed window pages in, map them and enter.
-    Start(LoadedImage, &'a [u8]),
+    /// Copy `src` to `va` in the window, before anything is mapped there.
+    /// The first piece needs a window that is all zero.
+    Stage {
+        va: u64,
+        src: &'a [u8],
+    },
+    /// Map the staged image and enter.
+    Start(&'a LoadedImage),
     AfterYield,
     /// Resume from an accepted non-yield call returning `(value, status)` in
     /// `(RAX, RDX)` on x86_64 or `(X0, X1)` on aarch64.
@@ -687,10 +742,16 @@ pub enum LoadedStep<'a> {
     AfterLinuxSyscall(u64),
     /// Copy `dst.len()` bytes out of the live loaded program's mapped user
     /// memory at `va` (without altering `LoadedRecord`).
-    ReadUser { va: u64, dst: &'a mut [u8] },
+    ReadUser {
+        va: u64,
+        dst: &'a mut [u8],
+    },
     /// Copy `src` bytes into the live loaded program's mapped WRITABLE user
     /// memory at `va` (enforcing W^X, without altering `LoadedRecord`).
-    WriteUser { va: u64, src: &'a [u8] },
+    WriteUser {
+        va: u64,
+        src: &'a [u8],
+    },
     /// Unmap every loaded page and scrub the window, after `thread_exit` or
     /// a refused stop.
     Retire,
@@ -724,7 +785,8 @@ pub enum LoadedStop {
         exit_status: Option<u64>,
         is_yield: bool,
     },
-    /// Completed [`LoadedStep::ReadUser`] or [`LoadedStep::WriteUser`].
+    /// Completed [`LoadedStep::Stage`], [`LoadedStep::ReadUser`] or
+    /// [`LoadedStep::WriteUser`].
     MemoryOk(usize),
     /// Refused [`LoadedStep::ReadUser`] or [`LoadedStep::WriteUser`] due to
     /// bad/unmapped/non-writable user address (Nucleus translates to `BadAddr`).
@@ -775,12 +837,12 @@ impl LoadedRecord {
         let open = self.pages != 0 && !self.refused && self.status.is_none() && !self.retired;
         match (step, stop) {
             (
-                LoadedStep::Start(image, _),
+                LoadedStep::Start(image),
                 LoadedStop::Call { .. }
                 | LoadedStop::LinuxSyscall { .. }
                 | LoadedStop::Refused { .. },
             ) if self.startable() => {
-                self.pages = image.image_pages().count() + 1;
+                self.pages = image.page_count();
             }
             (
                 LoadedStep::AfterYield | LoadedStep::AfterCall(_, _),

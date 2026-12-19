@@ -20,7 +20,25 @@ pub const ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
 pub const ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
 
 use crate::user::UserImage;
-use fos_frame_api::trap::{LOADED_WINDOW, LoadedImage, PageAccess};
+use fos_frame_api::trap::{LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess};
+
+/// Where ring 3 sees a loaded program (`fos-xm6wm`): the pages of one leaf
+/// table in the lower half's last slot, far from every identity address, with
+/// the call gateway in the last one.
+pub const LOADED: LoadedWindow = {
+    let base = 0x7F80_0000_0000;
+    LoadedWindow {
+        base,
+        gateway: base + LoadedWindow::BYTES as u64,
+    }
+};
+const LOADED_SLOT: usize = (LOADED.base >> 39) as usize;
+const _: () = assert!(
+    LOADED_WINDOW + 1 == ENTRIES_PER_TABLE
+        && fos_frame_mm::USER_BYTES == PAGE_SIZE_2M
+        && LOADED.base.trailing_zeros() >= 39
+        && LOADED_SLOT == 255
+);
 
 /// A link into this bundle. U grants nothing without a user leaf, and the CPU
 /// sets A on links it walks, so neither bit decides whether the link is ours.
@@ -168,11 +186,15 @@ pub struct EarlyPageTables {
     /// PCI ECAM/BAR claims.
     pub fb_pdpt: PageTable,
     pub fb_pd: PageTable,
+    /// A loaded program's own tables ([`LOADED`]), linked into the root only
+    /// while it is mapped.
+    pub user_pdpt: PageTable,
+    pub user_pd: PageTable,
+    pub user_pt: PageTable,
 }
 
-/// Pages from the user data address: stack, control page, file window, then
-/// the loaded program's window (`fos-jotdz`).
-pub const USER_DATA_PAGES: u64 = 3 + LOADED_WINDOW as u64;
+/// Pages from the user data address: stack, control page, file window.
+pub const USER_DATA_PAGES: u64 = 3;
 /// A 4 KiB leaf's uncached bits: PAT entry 3.
 const UNCACHED: u64 = PTE_WRITE_THROUGH | PTE_CACHE_DISABLE;
 
@@ -451,102 +473,167 @@ impl EarlyPageTables {
             })
     }
 
-    /// The leaves a loaded program needs (`fos-jotdz`): each image page with
-    /// its own access, the stack RW+NX and (for `Native` only) the call gateway
-    /// RX, all user and non-global, beside the supervisor identity leaf each
-    /// one replaces. Under `Personality::Linux` (`gateway == 0`), the native
-    /// gateway page is never mapped for Ring 3 (`FOS-INV-11`).
-    fn loaded_leaves(image: &LoadedImage) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
+    /// The leaves a valid loaded image needs (`fos-jotdz`), by their index in
+    /// the user table: its spans and stack on the run's own frames and (for
+    /// `Native` only) the call gateway RX, all user and non-global. Under
+    /// `Personality::Linux` (`gateway == 0`), the native gateway page is never
+    /// mapped for Ring 3 (`FOS-INV-11`).
+    fn loaded_leaves(
+        frames: LoadedFrames,
+        image: &LoadedImage,
+    ) -> impl Iterator<Item = (usize, u64)> + '_ {
         let user = PTE_PRESENT | PTE_USER;
-        let data = PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE;
-        let gateway = (image.gateway != 0).then_some((
-            image.gateway,
-            image.gateway | PTE_PRESENT,
-            image.gateway | user,
-        ));
+        let gateway = (image.gateway != 0).then_some((LOADED_WINDOW, frames.gateway | user));
         image
-            .image_pages()
-            .map(move |page| {
-                let access = match page.access {
+            .all_spans()
+            .flat_map(move |span| {
+                let access = match span.access {
                     PageAccess::Read => PTE_NO_EXECUTE,
                     PageAccess::ReadExecute => 0,
                     PageAccess::ReadWrite => PTE_WRITABLE | PTE_NO_EXECUTE,
                 };
-                (page.base, page.base | data, page.base | user | access)
+                let first = ((span.base - LOADED.base) / PAGE_SIZE_4K) as usize;
+                (first..first + span.pages).map(move |i| {
+                    let frame = frames.run + i as u64 * PAGE_SIZE_4K;
+                    (i, frame | user | access)
+                })
             })
-            .chain(core::iter::once((
-                image.stack,
-                image.stack | data,
-                image.stack | user | PTE_WRITABLE | PTE_NO_EXECUTE,
-            )))
             .chain(gateway)
     }
 
-    /// Write one user or supervisor leaf of the user data or text windows
-    /// and mark the links above it user.
-    fn set_window_leaf(&mut self, root: u64, addr: u64, leaf: u64) {
-        let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
-        let upper = self.pt_b_holds(root, addr);
-        self.pml4.entries[0] |= PTE_USER;
-        self.pdpt.entries[gb] |= PTE_USER;
-        self.pds[gb].entries[pd] |= PTE_USER;
-        let table = if upper {
-            &mut self.pt_b
-        } else {
-            &mut self.pt_a
-        };
-        table.entries[((addr >> 12) & 511) as usize] = leaf;
+    /// The three links from the root to the user table.
+    fn loaded_links(&self, root: u64) -> [(u64, u64); 3] {
+        let link = |offset: usize| (root + offset as u64) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        [
+            (
+                self.pml4.entries[LOADED_SLOT],
+                link(core::mem::offset_of!(Self, user_pdpt)),
+            ),
+            (
+                self.user_pdpt.entries[0],
+                link(core::mem::offset_of!(Self, user_pd)),
+            ),
+            (
+                self.user_pd.entries[0],
+                link(core::mem::offset_of!(Self, user_pt)),
+            ),
+        ]
     }
 
-    /// Map a validated loaded program with CR3 live; the caller flushes the
-    /// TLB. Every page must still hold exactly the supervisor leaf it
-    /// replaces, or nothing changes.
-    pub fn install_loaded(&mut self, root: u64, image: &LoadedImage) -> Result<(), PagingError> {
+    /// The identity entry that covers exactly `run`.
+    fn run_entry(&self, root: u64, run: u64) -> Option<u64> {
+        let (gb, pd) = self.identity_entry(root, run)?;
+        run.is_multiple_of(PAGE_SIZE_2M)
+            .then(|| self.pds[gb].entries[pd] & !(PTE_ACCESSED | PTE_DIRTY))
+    }
+
+    /// Whether Frame alone reaches `run` (`DEC-25`): its identity block is
+    /// Frame's own RW+NX leaf and no user table is linked.
+    pub fn holds_run(&self, root: u64, run: u64) -> bool {
+        let block = run | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE;
+        self.pml4.entries[LOADED_SLOT] == 0 && self.run_entry(root, run) == Some(block)
+    }
+
+    /// Map a staged program with CR3 live; the caller flushes the TLB before
+    /// entering it. Frame must hold the run and the user tables be empty, or
+    /// nothing changes.
+    pub fn install_loaded(
+        &mut self,
+        root: u64,
+        frames: LoadedFrames,
+        image: &LoadedImage,
+    ) -> Result<(), PagingError> {
         let hw = PTE_ACCESSED | PTE_DIRTY;
-        for (addr, supervisor, _) in Self::loaded_leaves(image) {
-            if self.leaf(root, addr).map(|leaf| leaf & !hw) != Some(supervisor) {
-                return Err(PagingError::OutOfEarlyIdentityRange);
-            }
+        let gateway = image.gateway == 0
+            || self.leaf(root, frames.gateway).map(|leaf| leaf & !hw)
+                == Some(frames.gateway | PTE_PRESENT);
+        if !gateway
+            || image.validate(LOADED.range(), LOADED.gateway).is_err()
+            || !self.holds_run(root, frames.run)
+            || [&self.user_pdpt, &self.user_pd, &self.user_pt]
+                .iter()
+                .any(|table| table.entries.iter().any(|&entry| entry != 0))
+        {
+            return Err(PagingError::OutOfEarlyIdentityRange);
         }
-        for (addr, _, leaf) in Self::loaded_leaves(image) {
-            self.set_window_leaf(root, addr, leaf);
+        for (i, leaf) in Self::loaded_leaves(frames, image) {
+            validate_leaf_pte(leaf)?;
+            self.user_pt.entries[i] = leaf;
         }
-        if !self.maps_loaded(root, image) {
+        let [_, (_, pd), (_, pt)] = self.loaded_links(root);
+        self.user_pdpt.entries[0] = pd;
+        self.user_pd.entries[0] = pt;
+        self.show_loaded(root, frames.run)?;
+        if !self.maps_loaded(root, frames, image) {
             return Err(PagingError::WritableAndExecutable);
         }
         Ok(())
     }
 
-    /// Recheck each loaded leaf and the user links above it at every entry.
-    pub fn maps_loaded(&self, root: u64, image: &LoadedImage) -> bool {
+    /// Recheck at every entry that ring 3 sees exactly the image: each leaf,
+    /// each link and no other, and that Frame's writable view of the same
+    /// frames is gone (`DEC-25`). The CPU may have set accessed and dirty
+    /// bits.
+    pub fn maps_loaded(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
         let hw = PTE_ACCESSED | PTE_DIRTY;
-        Self::loaded_leaves(image).all(|(addr, _, leaf)| {
-            let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
-            addr < 3 << 30
-                && [
-                    self.pml4.entries[0],
-                    self.pdpt.entries[gb],
-                    self.pds[gb].entries[pd],
-                ]
+        let used = |table: &PageTable| table.entries.iter().filter(|&&entry| entry != 0).count();
+        image.validate(LOADED.range(), LOADED.gateway).is_ok()
+            && self.run_entry(root, frames.run) == Some(0)
+            && self
+                .loaded_links(root)
                 .iter()
-                .all(|link| link & PTE_USER != 0)
-                && self.leaf(root, addr).map(|found| found & !hw) == Some(leaf)
-        })
+                .all(|&(found, link)| found & !PTE_ACCESSED == link)
+            && used(&self.user_pdpt) == 1
+            && used(&self.user_pd) == 1
+            && used(&self.user_pt) == image.page_count() + usize::from(image.gateway != 0)
+            && Self::loaded_leaves(frames, image)
+                .all(|(i, leaf)| self.user_pt.entries[i] & !hw == leaf)
     }
 
-    /// Return every loaded page to its supervisor identity leaf; the caller
-    /// flushes the TLB before scrubbing the frames.
-    pub fn retire_loaded(&mut self, root: u64, image: &LoadedImage) -> Result<(), PagingError> {
-        if !self.maps_loaded(root, image) {
-            return Err(PagingError::OutOfEarlyIdentityRange);
+    /// Give ring 3 the run through the user tables: Frame's block goes first.
+    /// The caller flushes the TLB, and rechecks [`Self::maps_loaded`] before
+    /// it enters.
+    pub fn show_loaded(&mut self, root: u64, run: u64) -> Result<(), PagingError> {
+        let (gb, pd) = self
+            .identity_entry(root, run)
+            .filter(|_| self.holds_run(root, run))
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        self.pds[gb].entries[pd] = 0;
+        self.pml4.entries[LOADED_SLOT] = self.loaded_links(root)[0].1;
+        Ok(())
+    }
+
+    /// Take the run back for Frame's own copies; the leaves stay for
+    /// [`Self::show_loaded`]. The caller flushes the TLB before it copies.
+    pub fn hide_loaded(
+        &mut self,
+        root: u64,
+        frames: LoadedFrames,
+        image: &LoadedImage,
+    ) -> Result<(), PagingError> {
+        let (gb, pd) = self
+            .identity_entry(root, frames.run)
+            .filter(|_| self.maps_loaded(root, frames, image))
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        self.pml4.entries[LOADED_SLOT] = 0;
+        self.pds[gb].entries[pd] =
+            frames.run | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE;
+        Ok(())
+    }
+
+    /// Unmap the program for good and empty its tables; the caller flushes
+    /// the TLB before scrubbing the frames.
+    pub fn retire_loaded(
+        &mut self,
+        root: u64,
+        frames: LoadedFrames,
+        image: &LoadedImage,
+    ) -> Result<(), PagingError> {
+        self.hide_loaded(root, frames, image)?;
+        for table in [&mut self.user_pdpt, &mut self.user_pd, &mut self.user_pt] {
+            table.entries.fill(0);
         }
-        for (addr, supervisor, _) in Self::loaded_leaves(image) {
-            self.set_window_leaf(root, addr, supervisor);
-        }
-        let hw = PTE_ACCESSED | PTE_DIRTY;
-        if !Self::loaded_leaves(image)
-            .all(|(addr, supervisor, _)| self.leaf(root, addr).map(|l| l & !hw) == Some(supervisor))
-        {
+        if !self.holds_run(root, frames.run) {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
         Ok(())
@@ -661,6 +748,9 @@ impl EarlyPageTables {
             pt_dev: PageTable::empty(),
             fb_pdpt: PageTable::empty(),
             fb_pd: PageTable::empty(),
+            user_pdpt: PageTable::empty(),
+            user_pd: PageTable::empty(),
+            user_pt: PageTable::empty(),
         }
     }
 
@@ -918,8 +1008,15 @@ impl EarlyPageTables {
         self.hi_pdpt = PageTable::empty();
         self.hi_pd = PageTable::empty();
         self.pt_dev = PageTable::empty();
-        self.fb_pdpt.entries.fill(0);
-        self.fb_pd.entries.fill(0);
+        for table in [
+            &mut self.fb_pdpt,
+            &mut self.fb_pd,
+            &mut self.user_pdpt,
+            &mut self.user_pd,
+            &mut self.user_pt,
+        ] {
+            table.entries.fill(0);
+        }
 
         self.pml4.entries[0] = pdpt_phys | PTE_PRESENT | PTE_WRITABLE;
 

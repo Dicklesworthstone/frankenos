@@ -1,7 +1,7 @@
 //! aarch64 EL1 translation-table encoding, W^X verification, and guard-page splitting (plan §6.6).
 //! 100% safe Rust.
 
-use fos_frame_api::trap::{LOADED_WINDOW, LoadedImage, PageAccess};
+use fos_frame_api::trap::{LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess};
 
 pub const PAGE_SIZE_4K: u64 = 4096;
 pub const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
@@ -44,13 +44,19 @@ pub enum MmuError {
     DeviceWindowInUse,
 }
 
-/// Which leaves a loaded image's pages hold (`fos-jotdz`): Frame's own, or
-/// the program's while it is mapped for EL0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoadedLeaves {
-    Kernel,
-    User,
-}
+/// Where EL0 sees a loaded program (`fos-xm6wm`): the pages of one leaf table
+/// in the gigabyte below [`REMAP_GIGABYTE`], past every address the root maps
+/// to itself on QEMU `virt`, with the call gateway in the last one.
+pub const LOADED: LoadedWindow = {
+    let base = (REMAP_GIGABYTE - 1) << 30;
+    LoadedWindow {
+        base,
+        gateway: base + LoadedWindow::BYTES as u64,
+    }
+};
+const LOADED_GIGABYTE: usize = (LOADED.base >> 30) as usize;
+const _: () =
+    assert!(LOADED_WINDOW + 1 == ENTRIES_PER_TABLE && fos_frame_mm::USER_BYTES == PAGE_SIZE_2M);
 
 /// A writable Device-nGnRnE block that never executes: the low gigabyte's,
 /// as [`EarlyArmTables::build_virt_early`] writes it, and each 2 MiB block
@@ -140,6 +146,8 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 /// - One remap directory of the same blocks for device registers in a single
 ///   gigabyte past the 512 GiB the root reaches at their own address, seen
 ///   at [`REMAP_GIGABYTE`] ([`Self::map_remap`]).
+/// - A loaded program's own directory and leaf table ([`LOADED`]), linked
+///   only while it is mapped ([`Self::install_loaded`]).
 #[repr(C, align(4096))]
 pub struct EarlyArmTables {
     pub l1: TranslationTable,
@@ -148,6 +156,8 @@ pub struct EarlyArmTables {
     pub l3_b: TranslationTable,
     pub l2_dev: TranslationTable,
     pub l2_remap: TranslationTable,
+    pub l2_user: TranslationTable,
+    pub l3_user: TranslationTable,
 }
 
 impl EarlyArmTables {
@@ -290,10 +300,15 @@ impl EarlyArmTables {
                 ))
     }
 
-    /// Each page of a loaded image (`fos-jotdz`) with its kernel leaf and its
-    /// user leaf: the window's pages and stack are kernel RW+NX data until
-    /// mapped, and the call gateway is a kernel text page.
-    fn loaded_leaves(image: &LoadedImage) -> [Option<(u64, u64, u64)>; LOADED_WINDOW + 1] {
+    /// The leaves a valid loaded image needs (`fos-jotdz`), by their index in
+    /// the user table: its spans and stack on the run's own frames and (for
+    /// `Native` only) the call gateway, all EL0, non-global and never
+    /// executable at EL1. Under `Personality::Linux` (`gateway == 0`), the
+    /// native gateway page is never mapped for EL0 (`FOS-INV-11`).
+    fn loaded_leaves(
+        frames: LoadedFrames,
+        image: &LoadedImage,
+    ) -> impl Iterator<Item = (usize, u64)> + '_ {
         let user = DESC_VALID
             | DESC_TABLE_OR_PAGE
             | DESC_AF
@@ -302,134 +317,144 @@ impl EarlyArmTables {
             | DESC_NG
             | DESC_PXN
             | DESC_AP_USER;
-        let data = |addr: u64| {
-            addr | (DESC_VALID | DESC_TABLE_OR_PAGE | DESC_AF | DESC_UXN)
-                | DESC_ATTR_NORMAL
-                | DESC_SH_INNER
-                | DESC_AP_RW_EL1
-                | DESC_PXN
-        };
-        let mut leaves = [None; LOADED_WINDOW + 1];
-        let pages = image.pages.iter().flatten().map(|page| {
-            let access = match page.access {
-                PageAccess::Read => DESC_UXN | DESC_AP_RO_EL1,
-                PageAccess::ReadExecute => DESC_AP_RO_EL1,
-                PageAccess::ReadWrite => DESC_UXN,
-            };
-            (page.base, data(page.base), page.base | user | access)
-        });
-        let stack = (
-            image.stack,
-            data(image.stack),
-            image.stack | user | DESC_UXN,
-        );
-        // FOS-INV-11: Personality::Linux (`gateway == 0`) never maps the native
-        // call gateway page for EL0.
-        let gateway = (image.gateway != 0).then_some((
-            image.gateway,
-            image.gateway
-                | DESC_VALID
-                | DESC_TABLE_OR_PAGE
-                | DESC_AF
-                | DESC_UXN
-                | DESC_ATTR_NORMAL
-                | DESC_SH_INNER
-                | DESC_AP_RO_EL1,
-            image.gateway | user | DESC_AP_RO_EL1,
-        ));
-        for (slot, leaf) in leaves
-            .iter_mut()
-            .zip(pages.chain(core::iter::once(stack)).chain(gateway))
-        {
-            *slot = Some(leaf);
-        }
-        leaves
-    }
-
-    /// Whether every page of a loaded image holds its kernel or user leaf.
-    pub fn holds_loaded(&self, root: u64, image: &LoadedImage, leaves: LoadedLeaves) -> bool {
-        Self::loaded_leaves(image)
-            .iter()
-            .flatten()
-            .all(|&(addr, kernel, user)| {
-                let want = if leaves == LoadedLeaves::User {
-                    user
-                } else {
-                    kernel
+        let gateway =
+            (image.gateway != 0).then_some((LOADED_WINDOW, frames.gateway | user | DESC_AP_RO_EL1));
+        image
+            .all_spans()
+            .flat_map(move |span| {
+                let access = match span.access {
+                    PageAccess::Read => DESC_UXN | DESC_AP_RO_EL1,
+                    PageAccess::ReadExecute => DESC_AP_RO_EL1,
+                    PageAccess::ReadWrite => DESC_UXN,
                 };
-                addr & !ADDR_MASK_4K == 0
-                    && self.ram_entry(root, addr) == Some((want, PAGE_SIZE_4K))
+                let first = ((span.base - LOADED.base) / PAGE_SIZE_4K) as usize;
+                (first..first + span.pages).map(move |i| {
+                    let frame = frames.run + i as u64 * PAGE_SIZE_4K;
+                    (i, frame | user | access)
+                })
             })
+            .chain(gateway)
     }
 
-    /// Whether the loaded image is mapped for EL0 exactly.
-    pub fn maps_loaded(&self, root: u64, image: &LoadedImage) -> bool {
-        self.holds_loaded(root, image, LoadedLeaves::User)
+    /// The links from the root to the user table.
+    fn loaded_links(root: u64) -> [u64; 2] {
+        [
+            core::mem::offset_of!(Self, l2_user),
+            core::mem::offset_of!(Self, l3_user),
+        ]
+        .map(|offset| (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE)
     }
 
-    fn loaded_leaf(&mut self, root: u64, addr: u64) -> Option<&mut u64> {
-        let link = self.l2_ram.entries[((addr >> 21) & 511) as usize];
-        let table = if link
-            == (root + core::mem::offset_of!(Self, l3_a) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE
-        {
-            &mut self.l3_a
-        } else if link
-            == (root + core::mem::offset_of!(Self, l3_b) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE
-        {
-            &mut self.l3_b
-        } else {
-            return None;
-        };
-        Some(&mut table.entries[((addr >> 12) & 511) as usize])
+    /// Frame's own block over `run`: what [`Self::build_virt_early`] wrote.
+    fn run_block(run: u64) -> u64 {
+        run | DESC_VALID
+            | DESC_ATTR_NORMAL
+            | DESC_AP_RW_EL1
+            | DESC_SH_INNER
+            | DESC_AF
+            | DESC_PXN
+            | DESC_UXN
     }
 
-    /// Break before make, first half: require every page of a loaded image
-    /// to hold its `from` leaf, then invalidate them all. The caller then
-    /// invalidates the TLB before [`Self::make_loaded`].
-    pub fn break_loaded(
+    /// Whether the identity entry that covers exactly `run` holds `want`.
+    fn run_entry_is(&self, root: u64, run: u64, want: u64) -> bool {
+        run.is_multiple_of(PAGE_SIZE_2M) && self.ram_entry(root, run) == Some((want, PAGE_SIZE_2M))
+    }
+
+    /// Whether Frame alone reaches `run` (`DEC-25`): its identity block is
+    /// Frame's own RW leaf that never executes, and no user table is linked.
+    pub fn holds_run(&self, root: u64, run: u64) -> bool {
+        self.l1.entries[LOADED_GIGABYTE] == 0 && self.run_entry_is(root, run, Self::run_block(run))
+    }
+
+    /// Map a staged program with the MMU on; the caller invalidates the TLB
+    /// before entering it. Frame must hold the run and the user tables be
+    /// empty, or nothing changes. Only invalid descriptors become valid and
+    /// the run's block the reverse, so no break-before-make is owed.
+    pub fn install_loaded(
         &mut self,
         root: u64,
+        frames: LoadedFrames,
         image: &LoadedImage,
-        from: LoadedLeaves,
     ) -> Result<(), MmuError> {
-        if !self.holds_loaded(root, image, from) {
+        let text = make_el1_page_4k(frames.gateway, false, true, false, false)?;
+        if (image.gateway != 0
+            && self.ram_entry(root, frames.gateway) != Some((text, PAGE_SIZE_4K)))
+            || image.validate(LOADED.range(), LOADED.gateway).is_err()
+            || !self.holds_run(root, frames.run)
+            || [&self.l2_user, &self.l3_user]
+                .iter()
+                .any(|table| table.entries.iter().any(|&entry| entry != 0))
+        {
             return Err(MmuError::OutOfEarlyRange);
         }
-        for &(addr, _, _) in Self::loaded_leaves(image).iter().flatten() {
-            *self
-                .loaded_leaf(root, addr)
-                .ok_or(MmuError::OutOfEarlyRange)? = 0;
+        for (i, leaf) in Self::loaded_leaves(frames, image) {
+            self.l3_user.entries[i] = leaf;
+        }
+        self.l2_user.entries[0] = Self::loaded_links(root)[1];
+        self.show_loaded(root, frames.run)?;
+        if !self.maps_loaded(root, frames, image) {
+            return Err(MmuError::WritableAndExecutable);
         }
         Ok(())
     }
 
-    /// Second half, after the TLB invalidation: require every page invalid,
-    /// write its `to` leaf and recheck the whole image.
-    pub fn make_loaded(
-        &mut self,
-        root: u64,
-        image: &LoadedImage,
-        to: LoadedLeaves,
-    ) -> Result<(), MmuError> {
-        let leaves = Self::loaded_leaves(image);
-        if !leaves
-            .iter()
-            .flatten()
-            .all(|&(addr, _, _)| self.ram_entry(root, addr) == Some((0, PAGE_SIZE_4K)))
-        {
+    /// Recheck at every entry that EL0 sees exactly the image: each leaf, each
+    /// link and no other, and that Frame's writable view of the same frames is
+    /// gone (`DEC-25`).
+    pub fn maps_loaded(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
+        let used =
+            |table: &TranslationTable| table.entries.iter().filter(|&&entry| entry != 0).count();
+        image.validate(LOADED.range(), LOADED.gateway).is_ok()
+            && self.run_entry_is(root, frames.run, 0)
+            && [self.l1.entries[LOADED_GIGABYTE], self.l2_user.entries[0]]
+                == Self::loaded_links(root)
+            && used(&self.l2_user) == 1
+            && used(&self.l3_user) == image.page_count() + usize::from(image.gateway != 0)
+            && Self::loaded_leaves(frames, image).all(|(i, leaf)| self.l3_user.entries[i] == leaf)
+    }
+
+    /// Give EL0 the run through the user tables: Frame's block goes first.
+    /// The caller invalidates the TLB, and rechecks [`Self::maps_loaded`]
+    /// before it enters.
+    pub fn show_loaded(&mut self, root: u64, run: u64) -> Result<(), MmuError> {
+        if !self.holds_run(root, run) {
             return Err(MmuError::OutOfEarlyRange);
         }
-        for &(addr, kernel, user) in leaves.iter().flatten() {
-            *self
-                .loaded_leaf(root, addr)
-                .ok_or(MmuError::OutOfEarlyRange)? = if to == LoadedLeaves::User {
-                user
-            } else {
-                kernel
-            };
+        self.l2_ram.entries[((run >> 21) & 511) as usize] = 0;
+        self.l1.entries[LOADED_GIGABYTE] = Self::loaded_links(root)[0];
+        Ok(())
+    }
+
+    /// Take the run back for Frame's own copies; the leaves stay for
+    /// [`Self::show_loaded`]. The caller invalidates the TLB before it copies.
+    pub fn hide_loaded(
+        &mut self,
+        root: u64,
+        frames: LoadedFrames,
+        image: &LoadedImage,
+    ) -> Result<(), MmuError> {
+        if !self.maps_loaded(root, frames, image) {
+            return Err(MmuError::OutOfEarlyRange);
         }
-        if !self.holds_loaded(root, image, to) {
-            return Err(MmuError::WritableAndExecutable);
+        self.l1.entries[LOADED_GIGABYTE] = 0;
+        self.l2_ram.entries[((frames.run >> 21) & 511) as usize] = Self::run_block(frames.run);
+        Ok(())
+    }
+
+    /// Unmap the program for good and empty its tables; the caller
+    /// invalidates the TLB before scrubbing the frames.
+    pub fn retire_loaded(
+        &mut self,
+        root: u64,
+        frames: LoadedFrames,
+        image: &LoadedImage,
+    ) -> Result<(), MmuError> {
+        self.hide_loaded(root, frames, image)?;
+        self.l2_user.entries.fill(0);
+        self.l3_user.entries.fill(0);
+        if !self.holds_run(root, frames.run) {
+            return Err(MmuError::OutOfEarlyRange);
         }
         Ok(())
     }
@@ -620,6 +645,8 @@ impl EarlyArmTables {
             l3_b: TranslationTable::empty(),
             l2_dev: TranslationTable::empty(),
             l2_remap: TranslationTable::empty(),
+            l2_user: TranslationTable::empty(),
+            l3_user: TranslationTable::empty(),
         }
     }
 
@@ -679,6 +706,8 @@ impl EarlyArmTables {
         self.l3_b = TranslationTable::empty();
         self.l2_dev = TranslationTable::empty();
         self.l2_remap = TranslationTable::empty();
+        self.l2_user = TranslationTable::empty();
+        self.l3_user = TranslationTable::empty();
 
         // L1[0]: 1 GiB Device-nGnRnE block (`0x0000_0000..0x3FFF_FFFF`), RW + UXN + PXN.
         self.l1.entries[0] = DEVICE_BLOCK;

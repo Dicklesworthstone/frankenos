@@ -17,9 +17,10 @@ use fos_frame_x86_64::idt::{
 };
 use fos_frame_x86_64::markers::{format_marker, is_valid_attempt, marker_line, ready_line};
 use fos_frame_x86_64::paging::{
-    EarlyPageTables, PAGE_SIZE_4K, PTE_ACCESSED, PTE_CACHE_DISABLE, PTE_DIRTY, PTE_GLOBAL,
-    PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_WRITE_THROUGH, PageTable,
-    PagingError, USER_DATA_PAGES, is_canonical_48, make_leaf_4k, split_vaddr, validate_leaf_pte,
+    EarlyPageTables, PAGE_SIZE_2M, PAGE_SIZE_4K, PTE_ACCESSED, PTE_CACHE_DISABLE, PTE_DIRTY,
+    PTE_GLOBAL, PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_WRITE_THROUGH,
+    PageTable, PagingError, USER_DATA_PAGES, is_canonical_48, make_leaf_4k, split_vaddr,
+    validate_leaf_pte,
 };
 use fos_frame_x86_64::smp::{self, ApPlan, Entries, Machine, SmpRefusal, SmpReport, layout, slot};
 use fos_frame_x86_64::topology::{self, ApicLayout, LayoutError, Numa, Topology, TopologyError};
@@ -636,6 +637,7 @@ fn snapshot(t: &EarlyPageTables) -> Vec<[u64; 512]> {
     .into_iter()
     .chain(&t.pds)
     .chain([&t.fb_pdpt, &t.fb_pd])
+    .chain([&t.user_pdpt, &t.user_pd, &t.user_pt])
     .map(|table| table.entries)
     .collect()
 }
@@ -5721,169 +5723,203 @@ fn fos_w4qs_x86_smp_line_reports_counts_missing_and_refusals() {
     }
 }
 
-/// `fos-jotdz`: a loaded program's pages become user leaves with their own
-/// access only where the exact supervisor leaf stands, and retire back to it.
+/// `fos-jotdz`, `fos-xm6wm`: ring 3 sees a loaded program's pages on the
+/// run's own frames, each with its own access, only while Frame's writable
+/// block over the same frames is gone; copies and retirement swap the two
+/// views exactly.
 #[test]
 fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
-    use fos_frame_api::trap::{LOADED_PAGES, LoadedImage, LoadedPage, PageAccess, Personality};
+    use fos_frame_api::trap::{
+        LOADED_SPANS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedSpan, PageAccess, Personality,
+    };
+    use fos_frame_x86_64::paging::LOADED;
     let root = 0x000f_f000;
-    // BootInfo clear of the window, which follows the fixed program's three pages.
     let user_data = 0x0620_b000;
     let mut tables = EarlyPageTables::empty();
     build_with(&mut tables, 0x0622_0000, user_data).unwrap();
-    let base = user_data + 3 * PAGE_SIZE_4K;
-    let gateway = 0x0620_3000;
-    let mut pages = [None; LOADED_PAGES];
-    for (i, access) in [
-        PageAccess::Read,
-        PageAccess::ReadExecute,
-        PageAccess::ReadWrite,
-        PageAccess::ReadWrite,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        pages[i] = Some(LoadedPage {
-            base: base + i as u64 * PAGE_SIZE_4K,
+    let frames = LoadedFrames {
+        run: 0x0800_0000,
+        gateway: 0x0620_3000,
+    };
+    let at = |page: u64| LOADED.base + page * PAGE_SIZE_4K;
+    let span = |page, pages, access| {
+        Some(LoadedSpan {
+            base: at(page),
+            pages,
             access,
-        });
-    }
+        })
+    };
+    let mut spans = [None; LOADED_SPANS];
+    spans[0] = span(0, 1, PageAccess::Read);
+    spans[1] = span(1, 2, PageAccess::ReadExecute);
+    spans[2] = span(3, 300, PageAccess::ReadWrite);
     let image = LoadedImage {
-        pages,
-        stack: base + 8 * PAGE_SIZE_4K,
-        gateway,
-        entry: base + PAGE_SIZE_4K,
-        sp: base + 9 * PAGE_SIZE_4K - 0x50,
+        spans,
+        stack: at(479),
+        stack_pages: 32,
+        gateway: LOADED.gateway,
+        entry: at(1),
+        sp: LOADED.gateway - 0x50,
         personality: Personality::Native,
         initial_handle: 0,
         service_handle: 0,
     };
-    let leaf = |t: &EarlyPageTables, addr: u64| t.pt_a.entries[split_vaddr(addr).unwrap().3];
+    assert_eq!(LOADED.gateway, at(LOADED_WINDOW as u64));
+    let refused = Err(PagingError::OutOfEarlyIdentityRange);
+    let block = frames.run | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE;
+    // The run's identity block: the 64th of the first gigabyte.
+    let held = |t: &EarlyPageTables| t.pds[0].entries[64];
     let pristine = snapshot(&tables);
-    assert!(!tables.maps_loaded(root, &image));
-    assert_eq!(
-        tables.retire_loaded(root, &image),
-        Err(PagingError::OutOfEarlyIdentityRange)
-    );
-    // The CPU may have set accessed and dirty bits on the kernel leaves.
-    tables.pt_a.entries[split_vaddr(base).unwrap().3] |= PTE_ACCESSED | PTE_DIRTY;
-    assert_eq!(tables.install_loaded(root, &image), Ok(()));
-    assert!(tables.maps_loaded(root, &image));
+    assert!(tables.holds_run(root, frames.run));
+    assert!(!tables.maps_loaded(root, frames, &image));
+    assert_eq!(tables.hide_loaded(root, frames, &image), refused);
+    assert_eq!(tables.retire_loaded(root, frames, &image), refused);
+    assert!(snapshot(&tables) == pristine);
+    // The CPU may have set accessed and dirty bits on Frame's block.
+    tables.pds[0].entries[64] |= PTE_ACCESSED | PTE_DIRTY;
+    assert_eq!(tables.install_loaded(root, frames, &image), Ok(()));
+    assert!(tables.maps_loaded(root, frames, &image));
     let user = PTE_PRESENT | PTE_USER;
-    assert_eq!(leaf(&tables, base), base | user | PTE_NO_EXECUTE);
-    assert_eq!(leaf(&tables, base + 0x1000), (base + 0x1000) | user);
-    for page in [base + 0x2000, base + 0x3000, image.stack] {
-        assert_eq!(
-            leaf(&tables, page),
-            page | user | PTE_WRITABLE | PTE_NO_EXECUTE
-        );
+    for (i, &leaf) in tables.user_pt.entries.iter().enumerate() {
+        let frame = frames.run + i as u64 * PAGE_SIZE_4K;
+        let want = match i {
+            0 => frame | user | PTE_NO_EXECUTE,
+            1..=2 => frame | user,
+            3..=302 | 479..=510 => frame | user | PTE_WRITABLE | PTE_NO_EXECUTE,
+            511 => frames.gateway | user,
+            _ => 0,
+        };
+        assert_eq!(leaf, want, "page {i}");
+        assert_eq!(validate_leaf_pte(leaf), Ok(()), "page {i}");
     }
-    assert_eq!(leaf(&tables, gateway), gateway | user);
-    // Unnamed window pages and the fixed program's pages stay as they were.
-    for page in [base + 0x4000, base + 0x7000, user_data, 0x0620_1000] {
-        assert_eq!(leaf(&tables, page) & PTE_USER, 0, "{page:#x}");
+    // `DEC-25`: no writable view of the frames is left, and Frame's own text
+    // leaf for the gateway did not change.
+    assert_eq!(held(&tables), 0);
+    assert!(!tables.holds_run(root, frames.run));
+    assert_eq!(
+        tables.pt_a.entries[split_vaddr(frames.gateway).unwrap().3],
+        frames.gateway | PTE_PRESENT
+    );
+    // Every seeded change to a leaf, a link or Frame's block is refused.
+    type Entry = fn(&mut EarlyPageTables) -> &mut u64;
+    let seeds: [(Entry, u64); 18] = [
+        (|t| &mut t.user_pt.entries[0], PTE_WRITABLE),
+        (|t| &mut t.user_pt.entries[0], PTE_NO_EXECUTE),
+        (|t| &mut t.user_pt.entries[1], PTE_WRITABLE),
+        (|t| &mut t.user_pt.entries[2], PTE_NO_EXECUTE),
+        (|t| &mut t.user_pt.entries[3], PTE_NO_EXECUTE),
+        (|t| &mut t.user_pt.entries[302], PTE_USER),
+        (|t| &mut t.user_pt.entries[302], PAGE_SIZE_4K),
+        (|t| &mut t.user_pt.entries[303], PTE_PRESENT),
+        (|t| &mut t.user_pt.entries[478], PTE_PRESENT),
+        (|t| &mut t.user_pt.entries[510], PTE_GLOBAL),
+        (|t| &mut t.user_pt.entries[511], PTE_WRITABLE),
+        (|t| &mut t.user_pt.entries[511], PTE_USER),
+        (|t| &mut t.pml4.entries[255], PTE_USER),
+        (|t| &mut t.user_pdpt.entries[0], PAGE_SIZE_4K),
+        (|t| &mut t.user_pdpt.entries[1], PTE_PRESENT),
+        (|t| &mut t.user_pd.entries[0], PTE_USER),
+        (|t| &mut t.user_pd.entries[511], PTE_PRESENT),
+        (|t| &mut t.pds[0].entries[64], 0x0800_0083 | PTE_NO_EXECUTE),
+    ];
+    for (n, (entry, bits)) in seeds.into_iter().enumerate() {
+        *entry(&mut tables) ^= bits;
+        assert!(!tables.maps_loaded(root, frames, &image), "seed {n}");
+        *entry(&mut tables) ^= bits;
     }
-    for addr in [base, base + 0x1000, base + 0x2000, image.stack, gateway] {
-        assert_eq!(validate_leaf_pte(leaf(&tables, addr)), Ok(()), "{addr:#x}");
-    }
-    // Every seeded change to a loaded leaf or a link is refused.
-    for (addr, bit) in [
-        (base, PTE_WRITABLE),
-        (base, PTE_NO_EXECUTE),
-        (base + 0x1000, PTE_WRITABLE),
-        (base + 0x1000, PTE_NO_EXECUTE),
-        (base + 0x2000, PTE_NO_EXECUTE),
-        (base + 0x3000, PTE_USER),
-        (image.stack, PTE_GLOBAL),
-        (image.stack, PAGE_SIZE_4K),
-        (gateway, PTE_WRITABLE),
-        (gateway, PTE_USER),
-    ] {
-        let idx = split_vaddr(addr).unwrap().3;
-        tables.pt_a.entries[idx] ^= bit;
-        assert!(!tables.maps_loaded(root, &image), "{addr:#x} ^ {bit:#x}");
-        tables.pt_a.entries[idx] ^= bit;
-    }
-    tables.pdpt.entries[0] &= !PTE_USER;
-    assert!(!tables.maps_loaded(root, &image));
-    tables.pdpt.entries[0] |= PTE_USER;
-    // A second install finds user leaves, not the supervisor ones, and
-    // changes nothing.
+    let elsewhere = LoadedFrames {
+        run: frames.run + PAGE_SIZE_2M,
+        ..frames
+    };
+    assert!(!tables.maps_loaded(root, elsewhere, &image));
+    // The CPU's own bits are not a change.
+    tables.user_pt.entries[3] |= PTE_ACCESSED | PTE_DIRTY;
+    tables.pml4.entries[255] |= PTE_ACCESSED;
+    assert!(tables.maps_loaded(root, frames, &image));
+    // A second install finds the run gone, and changes nothing.
     let installed = snapshot(&tables);
-    assert_eq!(
-        tables.install_loaded(root, &image),
-        Err(PagingError::OutOfEarlyIdentityRange)
-    );
+    assert_eq!(tables.install_loaded(root, frames, &image), refused);
+    assert_eq!(tables.show_loaded(root, frames.run), refused);
     assert!(snapshot(&tables) == installed);
-    // Retiring restores each supervisor leaf exactly.
-    assert_eq!(tables.retire_loaded(root, &image), Ok(()));
-    assert!(!tables.maps_loaded(root, &image));
-    for (i, (now, then)) in snapshot(&tables).iter().zip(&pristine).enumerate() {
-        for (j, (a, b)) in now.iter().zip(then).enumerate() {
-            // Only the user bits of the links above may differ.
-            assert_eq!(
-                a & !(PTE_USER | PTE_ACCESSED | PTE_DIRTY),
-                b & !(PTE_ACCESSED | PTE_DIRTY),
-                "table {i} entry {j}"
-            );
-        }
-    }
-    assert_eq!(
-        leaf(&tables, base),
-        base | PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE
-    );
-    assert_eq!(leaf(&tables, gateway), gateway | PTE_PRESENT);
-    // A page in a 2 MiB block, a gateway on a data page, or an image page on
-    // read-only BootInfo is refused before anything is written.
-    let retired = snapshot(&tables);
-    let mut boot_info = image;
-    boot_info.pages[7] = Some(LoadedPage {
-        base: 0x0622_0000,
-        access: PageAccess::Read,
-    });
-    for bad in [
-        LoadedImage {
-            stack: 0x0800_0000,
-            ..image
-        },
-        LoadedImage {
-            gateway: base + 0x5000,
-            ..image
-        },
-        boot_info,
-    ] {
-        assert_eq!(
-            tables.install_loaded(root, &bad),
-            Err(PagingError::OutOfEarlyIdentityRange),
-            "{bad:?}"
-        );
-        assert!(snapshot(&tables) == retired, "{bad:?}");
-    }
-    assert_eq!(tables.install_loaded(root, &image), Ok(()));
-    // Install never reports a layout it did not map: an image naming one
-    // page twice, with two accesses, overwrites the first leaf.
-    assert_eq!(tables.retire_loaded(root, &image), Ok(()));
+    // Around a copy Frame holds the run and ring 3 nothing, then the reverse.
+    assert_eq!(tables.hide_loaded(root, frames, &image), Ok(()));
+    assert!(tables.holds_run(root, frames.run));
+    assert_eq!((held(&tables), tables.pml4.entries[255]), (block, 0));
+    assert!(!tables.maps_loaded(root, frames, &image));
+    assert_eq!(tables.hide_loaded(root, frames, &image), refused);
+    assert_eq!(tables.show_loaded(root, frames.run), Ok(()));
+    assert_eq!(held(&tables), 0);
+    assert!(tables.maps_loaded(root, frames, &image));
+    // Retiring leaves the tables as they were built.
+    assert_eq!(tables.retire_loaded(root, frames, &image), Ok(()));
+    assert!(tables.holds_run(root, frames.run));
+    assert!(snapshot(&tables) == pristine);
+
+    // Refused before anything is written: a run that is not one whole block
+    // Frame holds, a gateway that is not a text page, and an image that does
+    // not fit the window.
     let mut twice = image;
-    twice.pages[3] = Some(LoadedPage {
-        base,
-        access: PageAccess::ReadWrite,
-    });
-    assert_eq!(
-        tables.install_loaded(root, &twice),
-        Err(PagingError::WritableAndExecutable)
-    );
+    twice.spans[3] = span(302, 1, PageAccess::ReadExecute);
+    let mut beyond = image;
+    beyond.spans[3] = span(LOADED_WINDOW as u64, 1, PageAccess::ReadWrite);
+    for (bad_frames, bad) in [
+        (frames.run + PAGE_SIZE_4K, frames.gateway, image),
+        (0x0620_0000, frames.gateway, image),
+        (0xC000_0000, frames.gateway, image),
+        (frames.run, user_data, image),
+        (frames.run, 0x0800_0000, image),
+        (frames.run, frames.gateway, twice),
+        (frames.run, frames.gateway, beyond),
+        (
+            frames.run,
+            frames.gateway,
+            LoadedImage {
+                gateway: frames.gateway,
+                ..image
+            },
+        ),
+        (
+            frames.run,
+            frames.gateway,
+            LoadedImage {
+                stack: LOADED.base - PAGE_SIZE_4K,
+                ..image
+            },
+        ),
+    ]
+    .map(|(run, gateway, image)| (LoadedFrames { run, gateway }, image))
+    {
+        assert_eq!(
+            tables.install_loaded(root, bad_frames, &bad),
+            refused,
+            "{bad_frames:?} {bad:?}"
+        );
+        assert!(snapshot(&tables) == pristine, "{bad_frames:?} {bad:?}");
+    }
+    // So is a table or slot something else already uses.
+    for entry in [
+        (|t| &mut t.user_pt.entries[400]) as Entry,
+        |t| &mut t.user_pd.entries[7],
+        |t| &mut t.user_pdpt.entries[7],
+        |t| &mut t.pml4.entries[255],
+    ] {
+        *entry(&mut tables) = PTE_PRESENT;
+        assert_eq!(tables.install_loaded(root, frames, &image), refused);
+        *entry(&mut tables) = 0;
+        assert!(snapshot(&tables) == pristine);
+    }
     // FOS-INV-11: Personality::Linux never maps the native gateway page for Ring 3.
-    let mut tables_linux = EarlyPageTables::empty();
-    build_with(&mut tables_linux, 0x0622_0000, user_data).unwrap();
     let linux_img = LoadedImage {
         personality: Personality::Linux,
         gateway: 0,
         ..image
     };
-    assert_eq!(tables_linux.install_loaded(root, &linux_img), Ok(()));
-    assert!(tables_linux.maps_loaded(root, &linux_img));
-    assert_eq!(leaf(&tables_linux, gateway) & PTE_USER, 0);
-    assert_eq!(tables_linux.retire_loaded(root, &linux_img), Ok(()));
+    assert_eq!(tables.install_loaded(root, frames, &linux_img), Ok(()));
+    assert!(tables.maps_loaded(root, frames, &linux_img));
+    assert!(!tables.maps_loaded(root, frames, &image));
+    assert_eq!(tables.user_pt.entries[511], 0);
+    assert_eq!(tables.retire_loaded(root, frames, &linux_img), Ok(()));
+    assert!(snapshot(&tables) == pristine);
 }
 
 /// `fos-jotdz`: the loaded program enters at its entry with only RDI set,
@@ -5893,21 +5929,23 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
 fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
     use fos_frame_api::trap::{
         ABI_QUERY_ID, CHANNEL_CREATE_ID, CHANNEL_RECEIVE_ID, CHANNEL_SEND_ID, HANDLE_CLOSE_ID,
-        HANDLE_DUPLICATE_ID, HANDLE_REPLACE_ID, HANDLE_REVOKE_ID, LOADED_PAGES, LoadedImage,
-        LoadedPage, LoadedStop, PageAccess, Personality, REGION_CLOSE_ID, REGION_OPEN_ID,
+        HANDLE_DUPLICATE_ID, HANDLE_REPLACE_ID, HANDLE_REVOKE_ID, LOADED_SPANS, LoadedImage,
+        LoadedSpan, LoadedStop, PageAccess, Personality, REGION_CLOSE_ID, REGION_OPEN_ID,
         THREAD_EXIT_ID, THREAD_YIELD_ID,
     };
     use user::{R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI, RSP};
     let base = 0x0620_e000;
     let gateway = 0x0620_3000;
-    let mut pages = [None; LOADED_PAGES];
-    pages[1] = Some(LoadedPage {
+    let mut spans = [None; LOADED_SPANS];
+    spans[1] = Some(LoadedSpan {
         base: base + 0x1000,
+        pages: 1,
         access: PageAccess::ReadExecute,
     });
     let image = LoadedImage {
-        pages,
+        spans,
         stack: base + 0x8000,
+        stack_pages: 1,
         gateway,
         entry: base + 0x1010,
         sp: base + 0x8FB0,

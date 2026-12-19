@@ -1316,7 +1316,10 @@ mod uefi_entry {
         })
         .ok_or("reason=map_buffer_busy")??;
         let slot = frames_slot().ok_or("reason=frame_pool_taken")?;
-        Ok(slot.insert(frames))
+        let frames = slot.insert(frames);
+        // The loaded program's frames, before anything else can take them.
+        frames.carve_user().map_err(|_| "reason=user_run_missing")?;
+        Ok(frames)
     }
 
     #[panic_handler]
@@ -1450,11 +1453,12 @@ fn heap_range() -> (u64, u64) {
 /// Nucleus's general loader path, never a boot-archive file. The whole file,
 /// headers included, is assembled here into read-only data: page 0 holds the
 /// headers and its name (R), page 1 its code (RX), page 2 its data (RW) with
-/// one zero page past it, and its stack is not executable. All references are
-/// RIP-relative, so it needs no relocation. It checks its System V stack and
-/// auxiliary vector, its data and zero pages, then yields twice with every
-/// free register patterned and checks each one after the return. It exits
-/// with status 0, or the number of the first check that failed.
+/// 300 zero pages past it, and its stack is not executable. All references
+/// are RIP-relative, so it needs no relocation. It checks its System V stack
+/// and auxiliary vector and its data, then writes every zero page and the
+/// stack's lowest one and reads each back (`fos-xm6wm`), and yields twice
+/// with every free register patterned, checking each one after the return. It
+/// exits with status 0, or the number of the first check that failed.
 // SAFETY: Only data and user-mode code, in read-only data the loader never
 // executes. Nucleus copies it into the loaded window and Frame maps it for
 // ring 3 alone; no symbol here is called from the kernel.
@@ -1490,13 +1494,13 @@ mod init_program {
         ".quad fos_x86_init_text_end - fos_x86_init_entry",
         ".quad fos_x86_init_text_end - fos_x86_init_entry",
         ".quad 4096",
-        // PT_LOAD RW: the data, then one zero page.
+        // PT_LOAD RW: the data, then 300 zero pages.
         ".long 1, 6",
         ".quad fos_x86_init_data - fos_x86_init_elf",
         ".quad fos_x86_init_data - fos_x86_init_elf",
         ".quad fos_x86_init_data - fos_x86_init_elf",
         ".quad fos_x86_init_end - fos_x86_init_data",
-        ".quad 8192",
+        ".quad 301 * 4096",
         ".quad 4096",
         // PT_GNU_STACK RW.
         ".long 0x6474e551, 6",
@@ -1551,19 +1555,42 @@ mod init_program {
         "mov eax, 5",
         "cmp r8d, 3",
         "jne fos_x86_init_exit",
-        // The data page holds its file bytes; the next page is zero and writable.
+        // The data page holds its file bytes.
         "mov eax, 6",
         "movabs rdx, 0x0123456789abcdef",
         "cmp [rip + fos_x86_init_data], rdx",
         "jne fos_x86_init_exit",
+        // Each page past it is zero at both ends and takes its own address.
         "mov eax, 7",
         "lea rdx, [rip + fos_x86_init_data]",
-        "cmp qword ptr [rdx + 4096], 0",
+        "lea rsi, [rdx + 301 * 4096]",
+        "6:",
+        "add rdx, 4096",
+        "cmp rdx, rsi",
+        "je 7f",
+        "cmp qword ptr [rdx], 0",
         "jne fos_x86_init_exit",
-        "cmp qword ptr [rdx + 8184], 0",
+        "cmp qword ptr [rdx + 4088], 0",
         "jne fos_x86_init_exit",
-        "mov [rdx + 4096], rdx",
-        "cmp [rdx + 4096], rdx",
+        "mov [rdx], rdx",
+        "jmp 6b",
+        // Each still holds it: no two pages share a frame.
+        "7:",
+        "lea rdx, [rip + fos_x86_init_data]",
+        "8:",
+        "add rdx, 4096",
+        "cmp rdx, rsi",
+        "je 9f",
+        "cmp [rdx], rdx",
+        "jne fos_x86_init_exit",
+        "jmp 8b",
+        // So does the lowest page of the stack, 31 below this one.
+        "9:",
+        "lea rdx, [rsp - 31 * 4096]",
+        "cmp qword ptr [rdx], 0",
+        "jne fos_x86_init_exit",
+        "mov [rdx], rdx",
+        "cmp [rdx], rdx",
         "jne fos_x86_init_exit",
         // Two yields, each with its own pattern in every register the call
         // must preserve: all but RAX (the result), RCX and R11 (SYSCALL's).
@@ -1650,13 +1677,13 @@ mod init_program {
         ".quad fos_arm_init_text_end - fos_arm_init_entry",
         ".quad fos_arm_init_text_end - fos_arm_init_entry",
         ".quad 4096",
-        // PT_LOAD RW: the data, then one zero page.
+        // PT_LOAD RW: the data, then 300 zero pages.
         ".long 1, 6",
         ".quad fos_arm_init_data - fos_arm_init_elf",
         ".quad fos_arm_init_data - fos_arm_init_elf",
         ".quad fos_arm_init_data - fos_arm_init_elf",
         ".quad fos_arm_init_end - fos_arm_init_data",
-        ".quad 8192",
+        ".quad 301 * 4096",
         ".quad 4096",
         // PT_GNU_STACK RW.
         ".long 0x6474e551, 6",
@@ -1716,7 +1743,7 @@ mod init_program {
         "mov x0, #5",
         "cmp x15, #3",
         "b.ne fos_arm_init_exit",
-        // The data page holds its file bytes; the next page is zero and writable.
+        // The data page holds its file bytes.
         "mov x0, #6",
         "adr x9, fos_arm_init_data",
         "ldr x10, [x9]",
@@ -1726,11 +1753,35 @@ mod init_program {
         "movk x11, #0x0123, lsl #48",
         "cmp x10, x11",
         "b.ne fos_arm_init_exit",
+        // Each page past it is zero at both ends and takes its own address.
         "mov x0, #7",
-        "add x10, x9, #4096",
+        "add x12, x9, #301, lsl #12",
+        "mov x10, x9",
+        "2:",
+        "add x10, x10, #4096",
+        "cmp x10, x12",
+        "b.eq 3f",
         "ldr x11, [x10]",
         "cbnz x11, fos_arm_init_exit",
         "ldr x11, [x10, #4088]",
+        "cbnz x11, fos_arm_init_exit",
+        "str x10, [x10]",
+        "b 2b",
+        // Each still holds it: no two pages share a frame.
+        "3:",
+        "mov x10, x9",
+        "4:",
+        "add x10, x10, #4096",
+        "cmp x10, x12",
+        "b.eq 5f",
+        "ldr x11, [x10]",
+        "cmp x11, x10",
+        "b.ne fos_arm_init_exit",
+        "b 4b",
+        // So does the lowest page of the stack, 31 below this one.
+        "5:",
+        "sub x10, sp, #31, lsl #12",
+        "ldr x11, [x10]",
         "cbnz x11, fos_arm_init_exit",
         "str x10, [x10]",
         "ldr x11, [x10]",

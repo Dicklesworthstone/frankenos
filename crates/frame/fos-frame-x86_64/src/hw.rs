@@ -13,13 +13,13 @@ use crate::cpuid::{RawCpuid, X86Features};
 use crate::entropy::condition_boot_entropy;
 use crate::idt::{Idt, VECTOR_BP, VECTOR_MSIX, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TIMER};
 use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
-use crate::paging::{ADDR_MASK_4K, EarlyPageTables, PagingError, USER_DATA_PAGES};
+use crate::paging::{ADDR_MASK_4K, EarlyPageTables, LOADED, PagingError, USER_DATA_PAGES};
 use crate::smp;
 use crate::user::{self, Tss, UserImage, UserStep, UserTrap};
 use fos_frame_api::time::{IrqController, IrqCx, IrqLine};
 use fos_frame_api::trap::{
-    LoadedImage, LoadedRecord, LoadedStep, LoadedStop, LoadedWindow, THREAD_YIELD_ID,
-    UserReturnPlan, UserStop,
+    LoadedFrames, LoadedImage, LoadedRecord, LoadedStep, LoadedStop, LoadedWindow, THREAD_YIELD_ID,
+    UserReturnPlan, UserStop, all_zero,
 };
 use fos_frame_mm::{BootPages, BootStacks};
 const COM1_DATA: u16 = 0x3F8;
@@ -102,14 +102,11 @@ static IRQS: BootCell<IrqController> = BootCell::new(IrqController::new());
 
 static GDT: BootCell<[u64; 7]> = BootCell::new([0; 7]);
 static TSS: BootCell<Tss> = BootCell::new(Tss::new());
-// Reserve stack, immutable control page and a virtual file window, then the
-// loaded program's window (`fos-jotdz`). The file window's backing frame
-// stays reserved even when it aliases the bootfs body. Access the file window
-// only by virtual address after the root switch.
+// Reserve stack, immutable control page and a virtual file window. The file
+// window's backing frame stays reserved even when it aliases the bootfs body.
+// Access the file window only by virtual address after the root switch.
 static USER_DATA: BootCell<[AlignedPage; USER_DATA_PAGES as usize]> =
     BootCell::new([const { AlignedPage([0; 4096]) }; USER_DATA_PAGES as usize]);
-/// The loaded window's first page among [`USER_DATA`].
-const LOADED_FIRST: usize = 3;
 static USER_TRAP: BootCell<UserTrap> = BootCell::new(UserTrap {
     pc: 0,
     sp: 0,
@@ -1167,6 +1164,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     if !cfg.frames.excludes_boot_span(info_addr, BootPages::BYTES) {
         return Err("handoff_frame_overlap");
     }
+    let run = cfg.frames.user_run().ok_or("user_run_missing")?;
     let stack_before: u64;
     // SAFETY: The BSP exclusively owns both aligned statics. Initialize the
     // copy under the firmware map. Only a shared borrow survives the switch.
@@ -1196,6 +1194,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
             || !cfg
                 .frames
                 .excludes_boot_span(user.stack, USER_DATA_PAGES * 4096)
+            || !cfg.frames.excludes_boot_span(run, fos_frame_mm::USER_BYTES)
         {
             return Err("user_frame_overlap");
         }
@@ -1218,6 +1217,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
                 .as_ref()
                 .is_ok_and(|plan| !plan.memory_mapped(mapped))
             || !tables.maps_boot_info(pml4_phys, info_addr)
+            || !tables.holds_run(pml4_phys, run)
         {
             return Err("handoff_mapping_invalid");
         }
@@ -1254,6 +1254,8 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     {
         return Err("handoff_changed_across_cr3");
     }
+    // Whatever the firmware left in the user run never reaches a program.
+    with_run(run, |window| window.fill(0)).map_err(|_| "user_run_mapping")?;
     Ok(guards[0])
 }
 
@@ -1893,7 +1895,10 @@ fn run_workers(
         Ok(Some(claim)) => fos_frame_pci::LentConsole::new(claim, console_pages, LoanPort),
         _ => None,
     };
-    let mut loaded = LoadedRun::default();
+    let mut loaded = LoadedRun {
+        run: cfg.frames.user_run(),
+        ..LoadedRun::default()
+    };
     let entered = enter(
         cfg.frames,
         &mut |id| {
@@ -1960,7 +1965,7 @@ fn run_workers(
         out,
         &mut |step| enter_user(step, cfg.boot.is_some()),
         &mut |step| loaded.step(step),
-        loaded_window(),
+        LOADED,
         // SAFETY: The BSP finished every store probe. The reserved pages
         // remain supervisor RO+NX under this root for the entire call.
         unsafe { &*HANDOFF.get() },
@@ -2122,35 +2127,26 @@ fn enter_ring3(plan: user::EntryPlan, regs: &[u64; 16]) -> UserTrap {
     trap
 }
 
-/// The loaded program's window, the user data pages after the fixed
-/// program's three, and its call gateway (`fos-jotdz`).
-fn loaded_window() -> LoadedWindow {
-    LoadedWindow {
-        base: USER_DATA.get() as u64 + (LOADED_FIRST * 4096) as u64,
-        gateway: &raw const fos_x86_call_gateway as u64,
-    }
-}
-
-/// The window's bytes, for copying in and scrubbing. Only while no loaded
-/// image is mapped: [`LoadedRun`] calls it before installing and after
-/// retiring with the TLB flushed.
+/// The loaded window's bytes through Frame's own mapping of the user run,
+/// for staging, copies and scrubbing. Refused while a loaded program can
+/// reach them: callers hide or retire it first, with the TLB flushed.
 #[allow(unsafe_code)]
-fn with_window<R>(op: impl FnOnce(&mut [u8]) -> R) -> R {
-    // SAFETY: The window pages are USER_DATA's last LOADED_WINDOW pages,
-    // distinct from the fixed program's three, which are used by address
-    // only. Only the BSP runs Frame's user code and nothing else names these
-    // pages; with no loaded image mapped, ring 3 cannot reach them either.
+fn with_run<R>(run: u64, op: impl FnOnce(&mut [u8]) -> R) -> Result<R, &'static str> {
+    // SAFETY: The shared read of the BSP-owned tables ends at the check. It
+    // found the run's one identity block writable and no user table linked,
+    // so the whole slice is mapped and ring 3 cannot reach it. `carve_user`
+    // took these frames out of the pool for good and only this function names
+    // them, on the BSP, one call at a time.
     let window = unsafe {
+        if !(*EARLY_TABLES.get()).holds_run(EARLY_TABLES.get() as u64, run) {
+            return Err("reason=loaded_map");
+        }
         core::slice::from_raw_parts_mut(
-            USER_DATA
-                .get()
-                .cast::<AlignedPage>()
-                .add(LOADED_FIRST)
-                .cast::<u8>(),
+            core::ptr::with_exposed_provenance_mut::<u8>(run as usize),
             LoadedWindow::BYTES,
         )
     };
-    op(window)
+    Ok(op(window))
 }
 
 /// Change the live tables, then reload CR3: every leaf is non-global, so the
@@ -2174,11 +2170,13 @@ fn with_live_tables(
     }
 }
 
-/// Frame's side of one loaded program (`fos-jotdz`): the image it mapped,
-/// the trap and stop of the last entry, and the record behind the
-/// `FOS_PROC:` line.
+/// Frame's side of one loaded program (`fos-jotdz`): the frames behind it,
+/// whether bytes are staged for the next one, the image it mapped, the trap
+/// and stop of the last entry, and the record behind the `FOS_PROC:` line.
 #[derive(Default)]
 struct LoadedRun {
+    run: Option<u64>,
+    staged: bool,
     image: Option<LoadedImage>,
     last: Option<(UserTrap, LoadedStop)>,
     record: LoadedRecord,
@@ -2198,26 +2196,51 @@ impl LoadedRun {
         self.step_impl(step)
     }
 
-    /// Copy the composed pages into the zeroed window, map them and enter.
-    fn start(&mut self, image: LoadedImage, bytes: &[u8]) -> Result<LoadedStop, &'static str> {
+    fn frames(&self) -> Result<LoadedFrames, &'static str> {
+        Ok(LoadedFrames {
+            run: self.run.ok_or("reason=loaded_window")?,
+            gateway: &raw const fos_x86_call_gateway as u64,
+        })
+    }
+
+    /// Copy one piece of the next program in. Nothing else may be in the
+    /// window when the first arrives.
+    fn stage(&mut self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
         if self.image.is_some() || !self.record.startable() {
             return Err(Self::ORDER);
         }
-        loaded_window()
-            .accepts(&image, bytes)
-            .map_err(|_| "reason=loaded_layout")?;
-        let (plan, regs) = user::loaded_start(&image).ok_or("reason=loaded_plan")?;
-        with_window(|window| {
-            if window.iter().any(|&b| b != 0) {
+        let offset = LOADED.offset(va, src.len()).ok_or("reason=loaded_layout")?;
+        let staged = core::mem::replace(&mut self.staged, true);
+        with_run(self.frames()?.run, |window| {
+            if !staged && !all_zero(window) {
                 return Err("reason=loaded_dirty");
             }
-            window.copy_from_slice(bytes);
-            Ok(())
-        })?;
-        if let Err(reason) = with_live_tables(|tables, root| tables.install_loaded(root, &image)) {
-            with_window(|window| window.fill(0));
-            return Err(reason);
+            window[offset..offset + src.len()].copy_from_slice(src);
+            Ok(LoadedStop::MemoryOk(src.len()))
+        })?
+    }
+
+    /// Map the staged image and enter. A refused image leaves nothing staged.
+    fn start(&mut self, image: LoadedImage) -> Result<LoadedStop, &'static str> {
+        if self.image.is_some() || !self.staged || !self.record.startable() {
+            return Err(Self::ORDER);
         }
+        self.staged = false;
+        let frames = self.frames()?;
+        let mapped = with_run(frames.run, |window| LOADED.accepts(&image, window))?
+            .map_err(|_| "reason=loaded_layout")
+            .and_then(|()| user::loaded_start(&image).ok_or("reason=loaded_plan"))
+            .and_then(|entry| {
+                with_live_tables(|tables, root| tables.install_loaded(root, frames, &image))?;
+                Ok(entry)
+            });
+        let (plan, regs) = match mapped {
+            Ok(entry) => entry,
+            Err(reason) => {
+                with_run(frames.run, |window| window.fill(0))?;
+                return Err(reason);
+            }
+        };
         self.image = Some(image);
         self.enter(&image, plan, &regs)
     }
@@ -2245,9 +2268,10 @@ impl LoadedRun {
         regs: &[u64; 16],
     ) -> Result<LoadedStop, &'static str> {
         let root = EARLY_TABLES.get() as u64;
+        let frames = self.frames()?;
         // SAFETY: A shared read of the BSP-owned tables; it ends before the
         // privilege transfer.
-        let mapped = unsafe { (*EARLY_TABLES.get()).maps_loaded(root, image) };
+        let mapped = unsafe { (*EARLY_TABLES.get()).maps_loaded(root, frames, image) };
         if !mapped || KERNEL_RSP.load(Ordering::Acquire) != 0 {
             return Err("reason=loaded_root");
         }
@@ -2260,15 +2284,16 @@ impl LoadedRun {
     /// Unmap every loaded page, flush, then scrub and check the window.
     fn retire(&mut self) -> Result<LoadedStop, &'static str> {
         let image = self.image.take().ok_or(Self::ORDER)?;
+        let frames = self.frames()?;
         self.last = None;
-        with_live_tables(|tables, root| tables.retire_loaded(root, &image))?;
-        with_window(|window| {
+        with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image))?;
+        with_run(frames.run, |window| {
             window.fill(0);
-            if window.iter().any(|&b| b != 0) {
+            if !all_zero(window) {
                 return Err("reason=loaded_scrub");
             }
             Ok(LoadedStop::Retired)
-        })
+        })?
     }
 }
 
@@ -2534,9 +2559,10 @@ impl LoadedRun {
         match step {
             LoadedStep::ReadUser { va, dst } => self.read_user(va, dst),
             LoadedStep::WriteUser { va, src } => self.write_user(va, src),
-            LoadedStep::Start(image, bytes) => {
-                let s = self.start(image, bytes)?;
-                self.finish(LoadedStep::Start(image, bytes), s)
+            LoadedStep::Stage { va, src } => self.stage(va, src),
+            LoadedStep::Start(image) => {
+                let s = self.start(*image)?;
+                self.finish(LoadedStep::Start(image), s)
             }
             LoadedStep::AfterYield => {
                 let s = self.resume(None)?;
@@ -2587,17 +2613,25 @@ impl LoadedRun {
         let Some((_, LoadedStop::Call { .. } | LoadedStop::LinuxSyscall { .. })) = self.last else {
             return Err(Self::ORDER);
         };
-        let Some(offset) = image.user_slice_offset(loaded_window(), va, dst.len(), false) else {
+        let Some(offset) = image.user_slice_offset(LOADED, va, dst.len(), false) else {
             return Ok(LoadedStop::MemoryDenied);
         };
         if !dst.is_empty() {
-            // Keep SMAP strictly enforced: switch loaded leaves to supervisor
-            // (U=0) around the copy, then restore exact user W^X leaves.
-            with_live_tables(|tables, root| tables.retire_loaded(root, &image))?;
-            with_window(|window| dst.copy_from_slice(&window[offset..offset + dst.len()]));
-            with_live_tables(|tables, root| tables.install_loaded(root, &image))?;
+            self.copy(&image, |window| {
+                dst.copy_from_slice(&window[offset..offset + dst.len()]);
+            })?;
         }
         Ok(LoadedStop::MemoryOk(dst.len()))
+    }
+
+    /// Copy through Frame's own mapping, so SMAP stays enforced and no frame
+    /// is writable here while it is executable there (`DEC-25`). The next
+    /// entry rechecks every leaf.
+    fn copy(&self, image: &LoadedImage, op: impl FnOnce(&mut [u8])) -> Result<(), &'static str> {
+        let frames = self.frames()?;
+        with_live_tables(|tables, root| tables.hide_loaded(root, frames, image))?;
+        with_run(frames.run, op)?;
+        with_live_tables(|tables, root| tables.show_loaded(root, frames.run))
     }
 
     fn write_user(&self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
@@ -2605,15 +2639,13 @@ impl LoadedRun {
         let Some((_, LoadedStop::Call { .. } | LoadedStop::LinuxSyscall { .. })) = self.last else {
             return Err(Self::ORDER);
         };
-        let Some(offset) = image.user_slice_offset(loaded_window(), va, src.len(), true) else {
+        let Some(offset) = image.user_slice_offset(LOADED, va, src.len(), true) else {
             return Ok(LoadedStop::MemoryDenied);
         };
         if !src.is_empty() {
-            // Keep SMAP strictly enforced: switch loaded leaves to supervisor
-            // (U=0) around the copy, then restore exact user W^X leaves.
-            with_live_tables(|tables, root| tables.retire_loaded(root, &image))?;
-            with_window(|window| window[offset..offset + src.len()].copy_from_slice(src));
-            with_live_tables(|tables, root| tables.install_loaded(root, &image))?;
+            self.copy(&image, |window| {
+                window[offset..offset + src.len()].copy_from_slice(src);
+            })?;
         }
         Ok(LoadedStop::MemoryOk(src.len()))
     }

@@ -1383,25 +1383,33 @@ fn fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx() {
 }
 
 /// `fos-jotdz`: a loaded program's layout is refused before mapping unless
-/// every page is aligned, distinct and inside the window, the gateway is
-/// Frame's, the entry is executable and the SP lies in the stack page; only
-/// the two exact call-gateway stubs are calls.
+/// every span is aligned, disjoint and inside the window, the gateway is
+/// Frame's, the entry is executable and the SP lies in the stack; only the
+/// two exact call-gateway stubs are calls.
 #[test]
 fn fos_jotdz_loaded_image_layout_and_call_sites() {
     use fos_frame_api::trap::{
-        LOADED_PAGES, LoadedError, LoadedImage, LoadedPage, PageAccess, THREAD_EXIT_ID,
-        THREAD_YIELD_ID,
+        LOADED_SPANS, LOADED_WINDOW, LoadedError, LoadedImage, LoadedSpan, PageAccess,
+        THREAD_EXIT_ID, THREAD_YIELD_ID,
     };
     const WINDOW: core::ops::Range<u64> = 0x10_0000..0x10_9000;
     const GATEWAY: u64 = 0x18_0000;
-    let page = |base, access| Some(LoadedPage { base, access });
-    let mut pages = [None; LOADED_PAGES];
-    pages[0] = page(0x10_0000, PageAccess::Read);
-    pages[1] = page(0x10_1000, PageAccess::ReadExecute);
-    pages[2] = page(0x10_2000, PageAccess::ReadWrite);
+    let span = |base, pages, access| {
+        Some(LoadedSpan {
+            base,
+            pages,
+            access,
+        })
+    };
+    let page = |base, access| span(base, 1, access);
+    let mut spans = [None; LOADED_SPANS];
+    spans[0] = page(0x10_0000, PageAccess::Read);
+    spans[1] = page(0x10_1000, PageAccess::ReadExecute);
+    spans[2] = page(0x10_2000, PageAccess::ReadWrite);
     let good = LoadedImage {
-        pages,
+        spans,
         stack: 0x10_8000,
+        stack_pages: 1,
         gateway: GATEWAY,
         entry: 0x10_1040,
         sp: 0x10_8FB0,
@@ -1411,19 +1419,84 @@ fn fos_jotdz_loaded_image_layout_and_call_sites() {
     };
     let check = |image: LoadedImage| image.validate(WINDOW, GATEWAY);
     assert_eq!(check(good), Ok(()));
-    let with = |i: usize, p: Option<LoadedPage>| {
+    let with = |i: usize, p: Option<LoadedSpan>| {
         let mut image = good;
-        image.pages[i] = p;
+        image.spans[i] = p;
         image
     };
+    assert_eq!(good.page_count(), 4);
 
     // Pages: none, unaligned, outside the window, repeated; the gateway.
     assert_eq!(
         check(LoadedImage {
-            pages: [None; LOADED_PAGES],
+            spans: [None; LOADED_SPANS],
             ..good
         }),
         Err(LoadedError::Empty)
+    );
+    // Spans: the gap up to the stack fits exactly; one page more on either
+    // side, no page at all and a length that would wrap are refused.
+    let gap = with(3, span(0x10_3000, 5, PageAccess::ReadWrite));
+    assert_eq!((check(gap), gap.page_count()), (Ok(()), 9));
+    assert_eq!(gap.access(0x10_7FFF), Some(PageAccess::ReadWrite));
+    assert_eq!(good.access(0x10_3000), None);
+    for (bad, error) in [
+        (
+            span(0x10_3000, 6, PageAccess::Read),
+            LoadedError::Repeated(0x10_8000),
+        ),
+        (
+            span(0x10_2000, 2, PageAccess::Read),
+            LoadedError::Repeated(0x10_2000),
+        ),
+        (
+            span(0x10_3000, 7, PageAccess::Read),
+            LoadedError::Outside(0x10_3000),
+        ),
+        (
+            span(0x10_3000, 0, PageAccess::Read),
+            LoadedError::Length(0x10_3000),
+        ),
+        (
+            span(0x10_3000, LOADED_WINDOW + 1, PageAccess::Read),
+            LoadedError::Length(0x10_3000),
+        ),
+        (
+            span(u64::MAX - 0xFFF, 2, PageAccess::Read),
+            LoadedError::Outside(u64::MAX - 0xFFF),
+        ),
+    ] {
+        assert_eq!(check(with(3, bad)), Err(error), "{bad:?}");
+    }
+    // A stack of several pages: it may not reach the image, and the SP may
+    // lie in any of its pages.
+    let deep = LoadedImage {
+        stack: 0x10_4000,
+        stack_pages: 5,
+        ..good
+    };
+    assert_eq!((check(deep), deep.page_count()), (Ok(()), 8));
+    let sp = 0x10_4010;
+    assert_eq!(check(LoadedImage { sp, ..deep }), Ok(()));
+    let sp = 0x10_4000;
+    assert_eq!(
+        check(LoadedImage { sp, ..deep }),
+        Err(LoadedError::Stack(sp))
+    );
+    assert_eq!(
+        check(LoadedImage {
+            stack: 0x10_2000,
+            stack_pages: 7,
+            ..good
+        }),
+        Err(LoadedError::Repeated(0x10_2000))
+    );
+    assert_eq!(
+        check(LoadedImage {
+            stack_pages: 0,
+            ..good
+        }),
+        Err(LoadedError::Length(0x10_8000))
     );
     assert_eq!(
         check(with(3, page(0x10_3008, PageAccess::Read))),
@@ -1539,14 +1612,26 @@ fn fos_jotdz_loaded_image_layout_and_call_sites() {
     assert_eq!(good.user_slice_offset(win, 0, 0, true), Some(0));
     assert_eq!(good.user_slice_offset(win, 0x10_0000, 64, false), Some(0));
     assert_eq!(good.user_slice_offset(win, 0x10_0000, 64, true), None); // RO rejects write
-    assert_eq!(good.user_slice_offset(win, 0x10_1000, 64, false), Some(0x1000));
+    assert_eq!(
+        good.user_slice_offset(win, 0x10_1000, 64, false),
+        Some(0x1000)
+    );
     assert_eq!(good.user_slice_offset(win, 0x10_1000, 64, true), None); // RX rejects write (W^X!)
-    assert_eq!(good.user_slice_offset(win, 0x10_2010, 64, true), Some(0x2010)); // RW allows write
-    assert_eq!(good.user_slice_offset(win, 0x10_8100, 64, true), Some(0x8100)); // Stack allows write
+    assert_eq!(
+        good.user_slice_offset(win, 0x10_2010, 64, true),
+        Some(0x2010)
+    ); // RW allows write
+    assert_eq!(
+        good.user_slice_offset(win, 0x10_8100, 64, true),
+        Some(0x8100)
+    ); // Stack allows write
     assert_eq!(good.user_slice_offset(win, 0x10_3000, 16, false), None); // Unmapped gap
     assert_eq!(good.user_slice_offset(win, 0x10_1FF0, 32, true), None); // Straddles RX -> RW
     assert_eq!(good.user_slice_offset(win, 0x10_2FF0, 32, false), None); // Straddles RW -> unmapped
-    assert_eq!(good.user_slice_offset(win, 0x10_2000, MAX_LOADED_IO + 1, true), None);
+    assert_eq!(
+        good.user_slice_offset(win, 0x10_2000, MAX_LOADED_IO + 1, true),
+        None
+    );
     assert_eq!(good.user_slice_offset(win, u64::MAX - 8, 16, false), None);
 
     // FOS-INV-11: Personality::Linux requires gateway=0 and zero native handles;
@@ -1594,10 +1679,10 @@ fn fos_jotdz_loaded_image_layout_and_call_sites() {
 #[test]
 fn fos_jotdz_loaded_record_order_and_line() {
     use fos_frame_api::trap::{
-        LOADED_PAGES, LoadedImage, LoadedPage, LoadedRecord, LoadedStep, LoadedStop, PageAccess,
+        LOADED_SPANS, LoadedImage, LoadedRecord, LoadedSpan, LoadedStep, LoadedStop, PageAccess,
         THREAD_EXIT_ID, THREAD_YIELD_ID,
     };
-    let mut pages = [None; LOADED_PAGES];
+    let mut spans = [None; LOADED_SPANS];
     for (i, access) in [
         PageAccess::Read,
         PageAccess::ReadExecute,
@@ -1606,14 +1691,16 @@ fn fos_jotdz_loaded_record_order_and_line() {
     .into_iter()
     .enumerate()
     {
-        pages[i] = Some(LoadedPage {
+        spans[i] = Some(LoadedSpan {
             base: 0x10_0000 + 0x1000 * i as u64,
+            pages: 1,
             access,
         });
     }
-    let image = LoadedImage {
-        pages,
+    let image = &LoadedImage {
+        spans,
         stack: 0x10_8000,
+        stack_pages: 1,
         gateway: 0x18_0000,
         entry: 0x10_1000,
         sp: 0x10_8FB0,
@@ -1640,8 +1727,14 @@ fn fos_jotdz_loaded_record_order_and_line() {
 
     let mut record = LoadedRecord::default();
     assert_eq!(line(&record), Err("reason=loaded_incomplete"));
+    // Staging runs nothing: it is not a step of the record.
+    let stage = LoadedStep::Stage { va: 0, src: &[1] };
+    assert_eq!(
+        LoadedRecord::default().apply(stage, LoadedStop::MemoryOk(1)),
+        Err("reason=loaded_order")
+    );
     record
-        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 7))
+        .apply(LoadedStep::Start(image), call(THREAD_YIELD_ID, 7))
         .unwrap();
     record
         .apply(LoadedStep::AfterYield, call(THREAD_YIELD_ID, 0))
@@ -1649,7 +1742,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
     assert_eq!(line(&record), Err("reason=loaded_incomplete"));
     // A second start while the program runs.
     assert_eq!(
-        record.apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
+        record.apply(LoadedStep::Start(image), call(THREAD_YIELD_ID, 0)),
         Err("reason=loaded_order")
     );
     record
@@ -1673,7 +1766,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
         Err("reason=loaded_order")
     );
     assert_eq!(
-        record.apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
+        record.apply(LoadedStep::Start(image), call(THREAD_YIELD_ID, 0)),
         Err("reason=loaded_order")
     );
 
@@ -1681,7 +1774,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
     for (step, stop) in [
         (LoadedStep::AfterYield, call(THREAD_YIELD_ID, 0)),
         (LoadedStep::Retire, LoadedStop::Retired),
-        (LoadedStep::Start(image, &[]), LoadedStop::Retired),
+        (LoadedStep::Start(image), LoadedStop::Retired),
     ] {
         let label = format!("{step:?} {stop:?}");
         assert_eq!(
@@ -1694,7 +1787,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
     // A refused stop or an unknown call never completes, even once retired.
     for stop in [refused, call(13, 0)] {
         let mut record = LoadedRecord::default();
-        record.apply(LoadedStep::Start(image, &[]), stop).unwrap();
+        record.apply(LoadedStep::Start(image), stop).unwrap();
         assert_eq!(
             record.apply(LoadedStep::AfterYield, call(THREAD_EXIT_ID, 0)),
             Err("reason=loaded_order"),
@@ -1715,7 +1808,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
         };
         let mut record = LoadedRecord::default();
         record
-            .apply(LoadedStep::Start(image, &[]), call(ABI_QUERY_ID, 0))
+            .apply(LoadedStep::Start(image), call(ABI_QUERY_ID, 0))
             .unwrap();
         for id in [
             HANDLE_DUPLICATE_ID,
@@ -1750,12 +1843,12 @@ fn fos_jotdz_loaded_record_order_and_line() {
     // An exit without a retire, and a retire with no exit, are incomplete.
     let mut record = LoadedRecord::default();
     record
-        .apply(LoadedStep::Start(image, &[]), call(THREAD_EXIT_ID, 0))
+        .apply(LoadedStep::Start(image), call(THREAD_EXIT_ID, 0))
         .unwrap();
     assert!(!record.complete());
     let mut record = LoadedRecord::default();
     record
-        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0))
+        .apply(LoadedStep::Start(image), call(THREAD_YIELD_ID, 0))
         .unwrap();
     record
         .apply(LoadedStep::Retire, LoadedStop::Retired)
@@ -1788,7 +1881,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
         Err("reason=loaded_order")
     );
     record
-        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0))
+        .apply(LoadedStep::Start(image), call(THREAD_YIELD_ID, 0))
         .unwrap();
     assert!(!record.startable());
     assert_eq!(record.timer_irqs(), 5);
@@ -1822,7 +1915,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
         );
     }
     record
-        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0))
+        .apply(LoadedStep::Start(image), call(THREAD_YIELD_ID, 0))
         .unwrap();
     // A second kill is refused: the restarted program must finish.
     assert_eq!(
@@ -1847,15 +1940,15 @@ fn fos_jotdz_loaded_record_order_and_line() {
     // Only a live program that has yielded can be killed: not one that
     // exited, was refused, never yielded, or was already retired.
     let scripts = [
-        vec![(LoadedStep::Start(image, &[]), call(THREAD_EXIT_ID, 0))],
-        vec![(LoadedStep::Start(image, &[]), refused)],
-        vec![(LoadedStep::Start(image, &[]), call(13, 0))],
+        vec![(LoadedStep::Start(image), call(THREAD_EXIT_ID, 0))],
+        vec![(LoadedStep::Start(image), refused)],
+        vec![(LoadedStep::Start(image), call(13, 0))],
         vec![
-            (LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
+            (LoadedStep::Start(image), call(THREAD_YIELD_ID, 0)),
             (LoadedStep::AfterYield, call(THREAD_EXIT_ID, 0)),
         ],
         vec![
-            (LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0)),
+            (LoadedStep::Start(image), call(THREAD_YIELD_ID, 0)),
             (LoadedStep::Retire, LoadedStop::Retired),
         ],
     ];
@@ -1880,7 +1973,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
     // A kill reports Retired, never a call.
     let mut record = LoadedRecord::default();
     record
-        .apply(LoadedStep::Start(image, &[]), call(THREAD_YIELD_ID, 0))
+        .apply(LoadedStep::Start(image), call(THREAD_YIELD_ID, 0))
         .unwrap();
     assert_eq!(
         record.apply(LoadedStep::Kill, call(THREAD_YIELD_ID, 0)),
@@ -1888,10 +1981,10 @@ fn fos_jotdz_loaded_record_order_and_line() {
     );
 
     // Linux personality lifecycle: syscalls -> sched_yield -> kill -> restart -> exit_group(0).
-    let linux_image = LoadedImage {
+    let linux_image = &LoadedImage {
         personality: Personality::Linux,
         gateway: 0,
-        ..image
+        ..*image
     };
     let lsys = |nr: u64, exit_status: Option<u64>, is_yield: bool| LoadedStop::LinuxSyscall {
         root: 0x9000,
@@ -1902,13 +1995,13 @@ fn fos_jotdz_loaded_record_order_and_line() {
         is_yield,
     };
     let mut lrec = LoadedRecord::default();
-    lrec.apply(LoadedStep::Start(linux_image, &[]), lsys(39, None, false))
+    lrec.apply(LoadedStep::Start(linux_image), lsys(39, None, false))
         .unwrap();
     lrec.apply(LoadedStep::AfterLinuxSyscall(1), lsys(24, None, true))
         .unwrap();
     lrec.apply(LoadedStep::Kill, LoadedStop::Retired).unwrap();
     assert_eq!(lrec.killed, Some((4, 1)));
-    lrec.apply(LoadedStep::Start(linux_image, &[]), lsys(231, Some(0), false))
+    lrec.apply(LoadedStep::Start(linux_image), lsys(231, Some(0), false))
         .unwrap();
     lrec.apply(LoadedStep::Retire, LoadedStop::Retired).unwrap();
     assert!(lrec.complete());
@@ -1918,33 +2011,51 @@ fn fos_jotdz_loaded_record_order_and_line() {
     );
 }
 
-/// `fos-jotdz`: Frame copies composed pages into its window only for an
-/// image that fits it, with one page of bytes per window page and every
-/// unnamed page zero.
+/// `fos-jotdz`: Frame maps a staged window only for an image that fits it,
+/// with every page the image does not name still zero.
 #[test]
 fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
     use fos_frame_api::trap::{
-        LOADED_PAGES, LOADED_WINDOW, LoadedError, LoadedImage, LoadedPage, LoadedWindow, PageAccess,
+        LOADED_SPANS, LOADED_WINDOW, LoadedError, LoadedImage, LoadedSpan, LoadedWindow,
+        PageAccess, all_zero,
     };
     let window = LoadedWindow {
         base: 0x20_0000,
         gateway: 0x18_0000,
     };
-    assert_eq!(window.range(), 0x20_0000..0x20_9000);
+    assert_eq!(window.range(), 0x20_0000..0x3F_F000);
     assert_eq!(LoadedWindow::BYTES, LOADED_WINDOW * 4096);
-    assert_eq!(window.index(0x20_0000), Some(0));
-    assert_eq!(window.index(0x20_8000), Some(8));
-    for outside in [0x20_9000, 0x1F_F000, 0x20_0008] {
-        assert_eq!(window.index(outside), None, "{outside:#x}");
+    assert_eq!(window.offset(0x20_0000, 0), Some(0));
+    assert_eq!(window.offset(0x20_8001, 2), Some(0x8001));
+    assert_eq!(window.offset(0x3F_EFFF, 1), Some(0x1F_EFFF));
+    assert_eq!(window.offset(0x20_0000, 0x1F_F000), Some(0));
+    for (va, len) in [
+        (0x1F_FFFF, 1),
+        (0x3F_EFFF, 2),
+        (0x20_0000, 0x1F_F001),
+        (0x20_0001, usize::MAX),
+        (u64::MAX, 1),
+    ] {
+        assert_eq!(window.offset(va, len), None, "{va:#x} {len:#x}");
     }
-    let mut pages = [None; LOADED_PAGES];
-    pages[1] = Some(LoadedPage {
+    // The zero check sees every byte, also past the last whole word.
+    let mut odd = [0u8; 19];
+    assert!(all_zero(&odd) && all_zero(&[]));
+    for at in 0..odd.len() {
+        odd[at] = 0x80;
+        assert!(!all_zero(&odd), "{at}");
+        odd[at] = 0;
+    }
+    let mut spans = [None; LOADED_SPANS];
+    spans[1] = Some(LoadedSpan {
         base: 0x20_1000,
+        pages: 1,
         access: PageAccess::ReadExecute,
     });
     let image = LoadedImage {
-        pages,
+        spans,
         stack: 0x20_8000,
+        stack_pages: 1,
         gateway: window.gateway,
         entry: 0x20_1000,
         sp: 0x20_8FF0,
@@ -1958,21 +2069,27 @@ fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
     assert_eq!(window.accepts(&image, &bytes), Ok(()));
     assert_eq!(
         window.accepts(&image, &bytes[..LoadedWindow::BYTES - 1]),
-        Err(LoadedError::Composed(LoadedWindow::BYTES as u64 - 1))
+        Err(LoadedError::Staged(LoadedWindow::BYTES as u64 - 1))
     );
     let mut longer = bytes.clone();
     longer.push(0);
     assert_eq!(
         window.accepts(&image, &longer),
-        Err(LoadedError::Composed(LoadedWindow::BYTES as u64 + 1))
+        Err(LoadedError::Staged(LoadedWindow::BYTES as u64 + 1))
     );
     // A byte on a page the image does not name, first or last.
-    for (offset, page) in [(0, 0x20_0000), (0x7FFF, 0x20_7000), (0x2000, 0x20_2000)] {
+    for (offset, page) in [
+        (0, 0x20_0000),
+        (0x7FFF, 0x20_7000),
+        (0x2000, 0x20_2000),
+        (0x9000, 0x20_9000),
+        (0x1F_EFFF, 0x3F_E000),
+    ] {
         let mut hidden = bytes.clone();
         hidden[offset] = 1;
         assert_eq!(
             window.accepts(&image, &hidden),
-            Err(LoadedError::Composed(page)),
+            Err(LoadedError::Staged(page)),
             "{offset:#x}"
         );
     }
@@ -1980,12 +2097,12 @@ fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
     assert_eq!(
         window.accepts(
             &LoadedImage {
-                stack: 0x20_9000,
+                stack: 0x40_0000,
                 ..image
             },
             &bytes
         ),
-        Err(LoadedError::Outside(0x20_9000))
+        Err(LoadedError::Outside(0x40_0000))
     );
     assert_eq!(
         window.accepts(
