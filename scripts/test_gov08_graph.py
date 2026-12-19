@@ -165,17 +165,24 @@ def build_bead_graph(beads: list[dict]) -> tuple[dict[str, dict], dict[str, list
     """Build (by_id, blocks_adj, dangling_edges) where A -> B means A depends on B."""
     by_id: dict[str, dict] = {}
     for row in beads:
+        if not isinstance(row, dict):
+            raise GraphParseError(f"bead entry must be a JSON object, got {type(row).__name__}")
         bid = row.get("id")
         if not isinstance(bid, str) or not bid or bid in by_id:
             raise GraphParseError(f"missing or duplicate bead id: {bid!r}")
+        raw_deps = row.get("dependencies")
+        if raw_deps is not None and not isinstance(raw_deps, list):
+            raise GraphParseError(f"bead {bid!r} dependencies must be a list")
         by_id[bid] = row
     adj: dict[str, list[str]] = {bid: [] for bid in by_id}
     dangling: list[tuple[str, str]] = []
     for bid, row in by_id.items():
         deps = []
         for dep in row.get("dependencies") or []:
+            if not isinstance(dep, dict):
+                raise GraphParseError(f"bead {bid!r} dependency entry must be a JSON object")
             target = dep.get("depends_on_id")
-            if target not in by_id:
+            if not isinstance(target, str) or target not in by_id:
                 dangling.append((bid, str(target)))
                 continue
             if dep.get("type") in ("blocks", "parent-child"):
@@ -189,8 +196,10 @@ def extract_readiness_splits(beads: list[dict], adj: dict[str, list[str]]) -> di
     readiness_by_key: dict[str, list[str]] = defaultdict(list)
     integrations: list[tuple[str, str]] = []
     for row in beads:
-        labels = set(row.get("labels") or [])
-        title = row.get("title") or ""
+        raw_labels = row.get("labels")
+        labels = set(raw_labels) if isinstance(raw_labels, list) else set()
+        raw_title = row.get("title")
+        title = raw_title if isinstance(raw_title, str) else ""
         tm = TITLE_TASK_RE.match(title)
         key = tm.group(1) if tm else title
         if "readiness" in labels or "-ready" in title:
@@ -225,7 +234,8 @@ def verify_plan_vs_beads(
 
     task_to_beads: dict[str, list[str]] = defaultdict(list)
     for bid, row in by_id.items():
-        m = TITLE_TASK_RE.match(row.get("title") or "")
+        raw_title = row.get("title")
+        m = TITLE_TASK_RE.match(raw_title) if isinstance(raw_title, str) else None
         if m:
             task_to_beads[m.group(1)].append(bid)
 
@@ -253,7 +263,10 @@ def verify_plan_vs_beads(
 
     # Check every integrated-contract script bead links to both its work units (blocks)
     # and its owning task/increment (parent-child).
-    e2e_beads = [row for row in beads if "Exercise the integrated contract" in (row.get("title") or "")]
+    e2e_beads = [
+        row for row in beads
+        if isinstance(row.get("title"), str) and "Exercise the integrated contract" in row["title"]
+    ]
     e2e_orphans = sorted(
         row["id"]
         for row in e2e_beads
@@ -300,7 +313,10 @@ def verify_ucr_reciprocal_links(
     override_producers: dict[tuple[str, str], str] | None = None,
 ) -> dict[str, object]:
     """Verify every UCR handoff bead's upstream producer beads exist and reciprocally cite it."""
-    ucrs = [row for row in beads if TITLE_UCR_RE.match(row.get("title") or "")]
+    ucrs = [
+        row for row in beads
+        if isinstance(row, dict) and isinstance(row.get("title"), str) and TITLE_UCR_RE.match(row["title"])
+    ]
     links_checked = 0
     verified = 0
     failures: list[str] = []
@@ -334,7 +350,8 @@ def verify_ucr_reciprocal_links(
 
     for row in sorted(ucrs, key=lambda r: r["title"]):
         ucr_id = TITLE_UCR_RE.match(row["title"]).group(1)
-        matches = UPSTREAM_RE.findall(row.get("description") or "")
+        desc = row.get("description")
+        matches = UPSTREAM_RE.findall(desc) if isinstance(desc, str) else []
         if not matches:
             failures.append(f"no_upstream_links:{row['id']}:{ucr_id}")
             continue
@@ -459,19 +476,30 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(dict(status="did-not-run", run=run_id, missing_prerequisites=missing), indent=2, sort_keys=True))
         return 2
 
-    plan_tasks = parse_plan_tasks(args.plan.read_text(encoding="utf-8"))
+    try:
+        plan_tasks = parse_plan_tasks(args.plan.read_text(encoding="utf-8"))
+    except (GraphParseError, UnicodeError, OSError) as exc:
+        print(json.dumps(dict(status="failed", run=run_id, error=f"invalid plan: {exc}"), indent=2))
+        return 1
     beads: list[dict] = []
-    with args.beads.open(encoding="utf-8") as fh:
-        for line_no, line in enumerate(fh, start=1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                print(json.dumps(dict(status="failed", run=run_id, error=f"invalid JSONL line {line_no}: {exc}"), indent=2))
-                return 1
-            beads.append(row)
-    graph = verify_plan_vs_beads(plan_tasks, beads)
+    try:
+        with args.beads.open(encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    print(json.dumps(dict(status="failed", run=run_id, error=f"invalid JSONL line {line_no}: {exc}"), indent=2))
+                    return 1
+                if not isinstance(row, dict):
+                    print(json.dumps(dict(status="failed", run=run_id, error=f"invalid JSONL line {line_no}: expected JSON object"), indent=2))
+                    return 1
+                beads.append(row)
+        graph = verify_plan_vs_beads(plan_tasks, beads)
+    except (GraphParseError, UnicodeError, OSError) as exc:
+        print(json.dumps(dict(status="failed", run=run_id, error=f"invalid beads graph: {exc}"), indent=2))
+        return 1
     ucr = verify_ucr_reciprocal_links(beads, args.projects_dir)
     controls = run_negative_controls(plan_tasks, beads, args.projects_dir)
     owner = inspect_owner_decision(args.agents)
@@ -574,6 +602,13 @@ class Gov08GraphUnitTests(unittest.TestCase):
         unknown_dep = self.SAMPLE_PLAN.replace("| GOV.02 | Registries | GOV.01 |", "| GOV.02 | Registries | GOV.99 |")
         with self.assertRaises(GraphParseError):
             parse_plan_tasks(unknown_dep)
+
+        with self.assertRaises(GraphParseError):
+            build_bead_graph(["not-a-dict"])  # type: ignore[list-item]
+        with self.assertRaises(GraphParseError):
+            build_bead_graph([dict(id="b1", dependencies="not-a-list")])
+        with self.assertRaises(GraphParseError):
+            build_bead_graph([dict(id="b1", dependencies=["not-a-dict"])])
 
     def test_rejects_disconnected_readiness_split(self) -> None:
         tasks = parse_plan_tasks(self.SAMPLE_PLAN)

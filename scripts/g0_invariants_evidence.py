@@ -375,17 +375,26 @@ def evaluate_invariants(
             f"Appendix C G0 set mismatch: expected {sorted(G0_INVARIANTS)}, observed {sorted(appendix_g0)}"
         )
 
-    reg_data = tomllib.loads(inv_path.read_text("utf-8"))
-    if reg_data.get("schema") != 1 or not isinstance(reg_data.get("invariants"), list):
+    try:
+        reg_data = tomllib.loads(inv_path.read_text("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeError, OSError):
+        return dict(verdict="failed", exit=1, defects=["malformed registries/invariants.toml"],
+                    withheld_invariants=[], rows={})
+    if type(reg_data.get("schema")) is not int or reg_data.get("schema") != 1 or not isinstance(reg_data.get("invariants"), list):
         return dict(verdict="failed", exit=1, defects=["malformed registries/invariants.toml"],
                     withheld_invariants=[], rows={})
 
     reg_by_id: dict[str, dict] = {}
     for entry in reg_data["invariants"]:
+        if not isinstance(entry, dict):
+            defects.append("invariant=<non-dict> reason=MalformedEntry")
+            continue
         ident = entry.get("id")
-        if ident in reg_by_id:
+        if not isinstance(ident, str) or not ident:
+            defects.append(f"invariant={ident!r} reason=MalformedId")
+        elif ident in reg_by_id:
             defects.append(f"invariant={ident} reason=DuplicateId")
-        elif isinstance(ident, str):
+        else:
             reg_by_id[ident] = entry
 
     extra = sorted(set(reg_by_id) - set(G0_INVARIANTS))
@@ -478,9 +487,24 @@ def evaluate_proof_manifest(root: Path) -> tuple[int, str, str | None]:
     inv_path = root / "registries/invariants.toml"
     if not spec_tpl.local_file(root, pm_path) or not spec_tpl.local_file(root, inv_path):
         return 1, "model=manifest reason=MissingFile", "missing proof_manifest.toml or invariants.toml"
-    pm = tomllib.loads(pm_path.read_text("utf-8"))
-    inv_ids = {row["id"] for row in tomllib.loads(inv_path.read_text("utf-8")).get("invariants", [])}
-    models = {m.get("id"): m for m in pm.get("models", []) if isinstance(m, dict) and m.get("id")}
+    try:
+        pm = tomllib.loads(pm_path.read_text("utf-8"))
+        inv_raw = tomllib.loads(inv_path.read_text("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeError, OSError):
+        return 1, "model=manifest reason=MalformedToml", "malformed proof_manifest.toml or invariants.toml"
+    if (
+        type(pm.get("schema")) is not int
+        or pm.get("schema") != 1
+        or not isinstance(pm.get("models"), list)
+        or not isinstance(inv_raw.get("invariants"), list)
+    ):
+        return 1, "model=manifest reason=MalformedManifest", "malformed proof_manifest.toml or invariants.toml schema"
+    inv_ids = {
+        row["id"]
+        for row in inv_raw["invariants"]
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+    models = {m.get("id"): m for m in pm["models"] if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]}
     for mid, want in G0_MODELS.items():
         row = models.get(mid)
         if row is None:
@@ -491,7 +515,10 @@ def evaluate_proof_manifest(root: Path) -> tuple[int, str, str | None]:
             return 1, f"model={mid} reason=WrongModelScope", f"model {mid} task/due_gate mismatch"
         if not spec_tpl.local_file(root, root / want["file"]):
             return 1, f"model={mid} reason=MissingModelFile", f"missing {want['file']}"
-        ref_invs = tuple(row.get("invariants", ()))
+        raw_invs = row.get("invariants")
+        if not isinstance(raw_invs, list):
+            return 1, f"model={mid} reason=MissingInvariantRef", f"model {mid} invariants not a list"
+        ref_invs = tuple(raw_invs)
         if ref_invs != want["invariants"] or any(inv not in inv_ids for inv in ref_invs):
             return 1, f"model={mid} reason=MissingInvariantRef", f"model {mid} invariants mismatch"
     return 0, "models=M1,M2 owners=ok files=present", None
@@ -665,7 +692,12 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if summary is not None:
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed g0-invariants summary")
-            if summary["passed"] != 0 or summary["expected"] != count:
+            if (
+                type(summary["passed"]) is not int
+                or summary["passed"] != 0
+                or type(summary["expected"]) is not int
+                or summary["expected"] != count
+            ):
                 raise ValueError("forged g0-invariants summary for zero rows")
         return "did not run"
 
@@ -760,7 +792,11 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             replay_cmd=REPLAY_CMD,
             invariants_sha256=inv_hash,
         )
-        if summary != want_summary:
+        if (
+            type(summary["expected"]) is not int
+            or type(summary["passed"]) is not int
+            or summary != want_summary
+        ):
             raise ValueError("invalid g0-invariants summary")
 
     if len(seen) == count and summary is not None:
@@ -987,6 +1023,14 @@ class G0InvariantsEvidenceTests(unittest.TestCase):
         # 5. Leaked canary -> failed.
         canary = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
         self.assertEqual(judge(log + "\n" + canary, 0, manifest, lane_row), "failed")
+
+        # 6. Bool-as-int zero-row summary (passed: false) -> failed.
+        zero_sum = json.loads(lines[-1][len(SUMMARY_PREFIX):])
+        zero_sum["passed"] = False
+        self.assertEqual(
+            judge(SUMMARY_PREFIX + json.dumps(zero_sum, sort_keys=True) + "\n", 0, manifest, lane_row),
+            "failed",
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

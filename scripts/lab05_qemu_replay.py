@@ -338,7 +338,8 @@ def run_arch_drill(
             and ver.get("guest_verdict") == "passed"
             and ver.get("reproduced_twice") is True
             and ver.get("checkpoint_reproduced") is True
-            and int(ver.get("checkpoint_icount", 0)) > 0
+            and type(ver.get("checkpoint_icount")) is int
+            and ver["checkpoint_icount"] > 0
         )
     record_event(
         f"lab05-{arch}-clean-control",
@@ -378,7 +379,8 @@ def run_arch_drill(
             and orig_ver.get("violated_transition") == expected_transition
             and orig_ver.get("reproduced_twice") is True
             and orig_ver.get("checkpoint_reproduced") is True
-            and int(orig_ver.get("checkpoint_icount", 0)) > 0
+            and type(orig_ver.get("checkpoint_icount")) is int
+            and orig_ver["checkpoint_icount"] > 0
             and orig_rec.get("cold_error_code") == "StageOutOfOrder"
         )
     record_event(
@@ -706,7 +708,22 @@ def main(argv: list[str] | None = None) -> int:
         [sys.executable, "-IB", str(ROOT / "scripts" / "test_lab05_e2e.py"), "--bin", str(args.fos_lab)],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60.0, check=False,
     )
-    old_ok = old_proc.returncode == 0 and '"cases_passed": 13' in old_proc.stdout and '"cases_failed": 0' in old_proc.stdout
+    old_data: dict[str, Any] = {}
+    if old_proc.stdout.strip():
+        try:
+            parsed_old = json.loads(old_proc.stdout)
+            if isinstance(parsed_old, dict):
+                old_data = parsed_old
+        except json.JSONDecodeError:
+            old_data = {}
+    old_ok = (
+        old_proc.returncode == 0
+        and old_data.get("status") == "passed"
+        and type(old_data.get("cases_passed")) is int
+        and old_data["cases_passed"] == 13
+        and type(old_data.get("cases_failed")) is int
+        and old_data["cases_failed"] == 0
+    )
     if not old_ok:
         all_failed.append("old-lab05-simulated-regression")
     events.append({

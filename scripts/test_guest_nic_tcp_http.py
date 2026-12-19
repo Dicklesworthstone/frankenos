@@ -132,11 +132,30 @@ def blake3_256_small(data: bytes) -> bytes:
     return struct.pack("<8I", *cv)
 
 
+def valid_tcp_marker(tcp_val: object, expected_len: int) -> bool:
+    """Return True iff `tcp_val` has exact `ok:<len>:<tx>/<rx>` form with tx>=3, rx>=2."""
+    prefix = f"ok:{expected_len}:"
+    if not isinstance(tcp_val, str) or not tcp_val.startswith(prefix):
+        return False
+    counts = tcp_val[len(prefix):]
+    parts = counts.split("/")
+    if len(parts) != 2:
+        return False
+    if not (parts[0].isascii() and parts[0].isdigit() and parts[1].isascii() and parts[1].isdigit()):
+        return False
+    return int(parts[0]) >= 3 and int(parts[1]) >= 2
+
+
 def self_test() -> int:
     # Official BLAKE3 test vectors: empty string, "abc", and 65-byte multi-block 0..64 (matches fos-kernel-crypto).
     assert blake3_256_small(b"").hex() == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
     assert blake3_256_small(b"abc").hex() == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
     assert blake3_256_small(bytes(range(65))).hex() == "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"
+    # TCP marker parser must reject malformed / non-numeric counts without raising ValueError.
+    assert valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:3/2", len(ECHO_PAYLOAD))
+    assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:abc/2", len(ECHO_PAYLOAD))
+    assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:2/2", len(ECHO_PAYLOAD))
+    assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:3/1", len(ECHO_PAYLOAD))
     print(json.dumps({"self_test": "passed", "vectors": 3}, sort_keys=True))
     return 0
 
@@ -183,6 +202,8 @@ class EchoServer:
                         conn.recv(64)
                     except OSError:
                         pass
+            except OSError:
+                pass
             finally:
                 try:
                     conn.close()
@@ -244,6 +265,8 @@ class HttpServer:
                     conn.sendall(hdr + self.body)
                 else:
                     conn.sendall(b"HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\nnot found\n")
+            except OSError:
+                pass
             finally:
                 try:
                     conn.shutdown(socket.SHUT_WR)
@@ -477,11 +500,8 @@ def main() -> int:
     tcp_val = rf.get("tcp", "")
     if not tcp_val.startswith(f"ok:{len(ECHO_PAYLOAD)}:"):
         errors.append(f"live tcp marker mismatch: {tcp_val!r}")
-    else:
-        counts = tcp_val.split(":", 2)[2]
-        parts = counts.split("/")
-        if len(parts) != 2 or int(parts[0]) < 3 or int(parts[1]) < 2:
-            errors.append(f"live tcp frame counts unexpected: {tcp_val!r}")
+    elif not valid_tcp_marker(tcp_val, len(ECHO_PAYLOAD)):
+        errors.append(f"live tcp frame counts unexpected: {tcp_val!r}")
     want_http = f"ok:200:{len(http_body)}:{expected_hash8}"
     if rf.get("http") != want_http:
         errors.append(f"live http marker {rf.get('http')!r} != {want_http!r}")

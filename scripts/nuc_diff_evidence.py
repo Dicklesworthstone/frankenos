@@ -355,7 +355,12 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if summary is not None:
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed nuc-diff summary")
-            if summary["passed"] != 0 or summary["expected"] != count:
+            if (
+                type(summary["passed"]) is not int
+                or summary["passed"] != 0
+                or type(summary["expected"]) is not int
+                or summary["expected"] != count
+            ):
                 raise ValueError("forged nuc-diff summary for zero rows")
         return False
 
@@ -380,6 +385,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             identity = (row["attempt"], row["tree"])
         if (
             not isinstance(identity[0], str)
+            or not isinstance(identity[1], str)
             or not re.fullmatch(r"fos-nuc-diff-[\w-]+", identity[0])
             or (row["attempt"], row["tree"]) != identity
             or not re.fullmatch(source_re, row["tree"])
@@ -873,8 +879,10 @@ class NucDiffEvidenceTests(unittest.TestCase):
         self.assertFalse(ok_short)
         self.assertIn("ShortOperationCount", diag_short)
 
-        # Zero executed rows -> did not run.
+        # Zero executed rows -> did not run; bool-as-int zero summary -> failed.
         self.assertEqual(judge(harness, 0, manifest, lane), "did not run")
+        bool_zero_summary = dict(summary, passed=False)
+        self.assertEqual(judge(self._render(harness, [], bool_zero_summary), 0, manifest, lane), "failed")
         # Omitted row with forged summary -> failed.
         self.assertEqual(judge(self._render(harness, rows[:-1], summary), 0, manifest, lane), "failed")
         # Foreign run / tree -> failed.
