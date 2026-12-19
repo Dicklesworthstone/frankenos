@@ -98,6 +98,15 @@ pub struct TimeAuthority {
     timers: Vec<MonotonicTimer>,
 }
 
+#[inline(never)]
+fn ct_eq_key8(a: [u8; 8], b: [u8; 8]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..8 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 impl TimeAuthority {
     pub fn new(initial_wall_ns: i64, expected_nts_key: [u8; 8]) -> Self {
         Self {
@@ -141,7 +150,9 @@ impl TimeAuthority {
         target: TimeTrustLevel,
         auth_proof: Option<[u8; 8]>,
     ) -> Result<(), NetConfigError> {
-        if target > self.trust_level && auth_proof != Some(self.expected_nts_key) {
+        if target > self.trust_level
+            && !auth_proof.is_some_and(|proof| ct_eq_key8(proof, self.expected_nts_key))
+        {
             return Err(NetConfigError::UnauthenticatedTimeTrustWidening);
         }
         self.trust_level = target;
@@ -250,8 +261,9 @@ impl RouteTable {
 
 pub fn is_forbidden_or_metadata_ip(ip: [u8; 4]) -> bool {
     // 169.254.0.0/16 link-local / cloud metadata (incl. 169.254.169.254),
-    // 127.0.0.0/8 loopback, 0.0.0.0/8 unspecified.
-    (ip[0] == 169 && ip[1] == 254) || ip[0] == 127 || ip[0] == 0
+    // 127.0.0.0/8 loopback, 0.0.0.0/8 unspecified, 224.0.0.0/4 multicast,
+    // and 255.255.255.255 broadcast (224..=255).
+    (ip[0] == 169 && ip[1] == 254) || ip[0] == 127 || ip[0] == 0 || ip[0] >= 224
 }
 
 pub fn is_forbidden_hostname(name: &str) -> bool {
@@ -424,6 +436,20 @@ impl ZoneDnsResolver {
             existing.ttl_expires_ms = now_ms.saturating_add(ttl_ms);
             existing.real_upstream_ip = real_ip;
             return Ok(existing.clone());
+        }
+
+        // If a revoked binding exists for `lower`, retire its old synthetic IP into cooldown
+        // BEFORE allocating a replacement so the revoked IP cannot silently recycle early!
+        if self
+            .wildcard_bindings
+            .get(&lower)
+            .is_some_and(|b| b.revoked)
+            && let Some(old) = self.wildcard_bindings.remove(&lower)
+        {
+            self.retired_ips.insert(
+                old.synthetic_ip,
+                (old.name, now_ms.saturating_add(self.recycle_cooldown_ms)),
+            );
         }
 
         // Enforce constrained wildcard pool without EVER recycling a live or

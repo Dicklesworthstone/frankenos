@@ -671,6 +671,38 @@ class Lab06UnitTests(unittest.TestCase):
                     x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / "limits.img",
                                       "max", [], "one", timeout_s=timeout_s, cap_s=cap_s)
 
+            # fos-w6o81: the harness holds the disk still from the mmu marker and lets it go again. A guest
+            # that was ready before that did not need its disk, so the case would show nothing.
+            fake = Path(scratch) / "qemu-still"
+            fake.write_text("#!/usr/bin/env python3\nimport json, os, re, socket, sys\n"
+                            "how = [a for a in sys.argv if a.startswith('how=')][0][4:]\n"
+                            "fd = re.search(r'id=still,fd=([0-9]+)', ' '.join(sys.argv))[1]\n"
+                            "link = socket.socket(fileno=int(fd)).makefile('rw')\n"
+                            "def send(**row):\n    print(json.dumps(row), file=link, flush=True)\n"
+                            "def obey(name):\n    row = json.loads(link.readline())\n"
+                            "    assert row['execute'] == name, row\n    send(event='NOISE')\n"
+                            "    send(**({'error': {}} if how == 'refuses' else {'return': {}}))\n"
+                            "    return row['arguments'].get('bps')\n"
+                            "send(QMP={})\n"
+                            "if how == 'silent':\n    sys.exit()\n"
+                            "os.write(1, b'FOS_BOOT:mmu x\\r\\n')\nobey('qmp_capabilities')\n"
+                            "if how == 'refuses':\n    sys.exit()\n"
+                            "held = obey('block_set_io_throttle')\n"
+                            "if how == 'hasty':\n    os.write(1, b'FOS_BOOT:ready x\\r\\n')\n"
+                            "let_go = obey('block_set_io_throttle')\nos.write(1, b'FOS_BOOT:ready x\\r\\n')\n"
+                            "sys.exit((held, let_go) != (1, 0))\n")
+            fake.chmod(0o755)
+            for how, fault in (("waits", None), ("hasty", "the guest did not wait for its disk"),
+                               ("silent", "the disk was never held still and let go"),
+                               ("refuses", "the monitor failed: the monitor refused qmp_capabilities")):
+                still = x86.StillDisk()
+                still.SECONDS = 1.0
+                res = x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / f"still-{how}.img",
+                                        "max", ["how=" + how], "one", timeout_s=20.0, still=still)
+                self.assertEqual((res["returncode"], res["still"]), (0, fault), how)
+                told = x86.case_divergence(res, "aarch64", "one", "pass", ())
+                (self.assertNotEqual if fault is None else self.assertEqual)(told, fault)
+
         # A case that never reached its guest must leave its disk exactly as built, whatever its mode.
         image = bytes(range(256)) * 64
         self.assertIsNone(x86.image_divergence(image, image, "unreached"))
@@ -715,7 +747,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 40), ("aarch64", arm.EXPECTED, 43)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 41), ("aarch64", arm.EXPECTED, 44)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -1115,10 +1147,23 @@ class Lab06UnitTests(unittest.TestCase):
         # fos-lsuqz: a Linux boot says so in both lines, and no other boot does.
         linux = [line.replace("pages=335", "pages=510").replace(" ok", " personality=linux ok")
                  for line in (kill, *proc_good)]
-        self.assertIsNone(judge(good, proc=linux, mode="linux"))
+        # fos-4954o: then each of its two instances prints what randomness it got, never the same.
+        drawn = b"".join(b"rand=%032x at=%016x\n" % (n, n + 2) for n in (1, 2))
+        ends = "console does not end with 2 random lines"
+        same = "two instances got the same random bytes"
+        self.assertIsNone(judge(good, proc=linux, mode="linux", console=console_file + drawn))
+        for bad, want in ((b"", ends), (drawn[:58], ends), (drawn.replace(b"rand=0", b"rand=G", 1), ends),
+                          (drawn + b"x", ends), (drawn[:58] * 2, same),
+                          (drawn.replace(b"%032x" % 2, b"%032x" % 1), same),
+                          (drawn.replace(b"%016x" % 4, b"%016x" % 3), same),
+                          (drawn + drawn, "console file does not end with exactly the guest's line")):
+            self.assertEqual(judge(good, proc=linux, mode="linux", console=console_file + bad), want, bad)
+        self.assertIsNotNone(judge(good, console=console_file + drawn))
         for proc, mode in (([kill, *proc_good], "linux"), ([linux[0], *proc_good], "linux"), ([kill, linux[1]], "linux"),
                            (linux[1:], "linux"), (linux, "restart"), (linux[1:], "pass")):
-            self.assertEqual(judge(good, proc=proc, mode=mode), "loaded program line missing, repeated or different")
+            printed = console_file + drawn * (mode == "linux")
+            self.assertEqual(judge(good, proc=proc, mode=mode, console=printed),
+                             "loaded program line missing, repeated or different")
         # fos-u1uu5: its supervisor's eight records, in order, with the back-off between the two regions;
         # the judge names the first that differs. Any other boot reports none.
         def supervised(svc: list[str]) -> str | None:

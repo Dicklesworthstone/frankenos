@@ -504,7 +504,16 @@ def evaluate_proof_manifest(root: Path) -> tuple[int, str, str | None]:
         for row in inv_raw["invariants"]
         if isinstance(row, dict) and isinstance(row.get("id"), str)
     }
-    models = {m.get("id"): m for m in pm["models"] if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]}
+    models: dict[str, dict] = {}
+    for m in pm["models"]:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"]:
+            return 1, "model=manifest reason=MalformedModelEntry", "malformed model entry in proof_manifest.toml"
+        mid = m["id"]
+        if mid in models:
+            return 1, f"model={mid} reason=DuplicateModel", f"duplicate model {mid} in proof_manifest.toml"
+        if mid not in G0_MODELS:
+            return 1, f"model={mid} reason=UnexpectedModel", f"unexpected model {mid} in proof_manifest.toml"
+        models[mid] = m
     for mid, want in G0_MODELS.items():
         row = models.get(mid)
         if row is None:
@@ -658,7 +667,10 @@ def _decode_unique(text: str) -> dict:
             raise ValueError("duplicate JSON key")
         return dict(pairs)
 
-    return json.loads(text, object_pairs_hook=_unique)
+    def _reject_constant(token: str):
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
 
 
 def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool = False) -> str:

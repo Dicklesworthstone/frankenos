@@ -54,6 +54,12 @@ fn fos_ijbq_foreign_mapping_charges_home_once_and_preserves_sealed_cache_floor()
         2,
         "re-inserting a tracked sealed page must not double-count sealed_mapped_pages"
     );
+
+    // Regression: re-registering an existing region to adjust its floor must preserve live charges.
+    rc.register_region(1, 3);
+    let ledger_after_rereg = rc.region_ledger(1).unwrap();
+    assert_eq!(ledger_after_rereg.sealed_floor_pages, 3);
+    assert_eq!(ledger_after_rereg.sealed_mapped_pages, 2);
 }
 
 #[test]

@@ -147,6 +147,8 @@ def apply_and_readback_pragmas(conn: sqlite3.Connection, requested: list[tuple[s
     for name, value in requested:
         if name not in ALLOWED_PRAGMAS:
             return False, f"UNALLOWLISTED_PRAGMA:{name}", readbacks
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_]+", value):
+            return False, f"INVALID_PRAGMA_VALUE:{name}", readbacks
         conn.execute(f"PRAGMA {name} = {value}")
         row = conn.execute(f"PRAGMA {name}").fetchone()
         actual = str(row[0]) if row else "<none>"
@@ -285,6 +287,12 @@ def select_storage_profile(verdicts: dict[str, str], memory_profile_passed: bool
         "check_5_rebuild_digest_equality",
         "check_6_pl_atlas_thresholds",
     )
+    if not isinstance(verdicts, dict):
+        return {
+            "selected_profile": "unqualified_refused",
+            "durable_file_admitted": False,
+            "reason": "MALFORMED_VERDICTS",
+        }
     missing = [k for k in required_checks if k not in verdicts]
     if missing:
         return {
@@ -298,7 +306,7 @@ def select_storage_profile(verdicts: dict[str, str], memory_profile_passed: bool
             "durable_file_admitted": True,
             "reason": "ALL_SIX_DURABLE_CHECKS_PASSED",
         }
-    if memory_profile_passed:
+    if memory_profile_passed is True:
         return {
             "selected_profile": "memory_fallback_checkpoint_replay",
             "durable_file_admitted": False,

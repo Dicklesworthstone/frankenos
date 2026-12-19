@@ -113,6 +113,18 @@ impl LabelFlowKernel {
     }
 
     pub fn create_address_space(&mut self, as_id: u64, initial_floor: ConfidentialityLevel) {
+        if let Some(existing) = self.spaces.get_mut(&as_id) {
+            if initial_floor > existing.retained_floor {
+                existing.retained_floor = initial_floor;
+                let seq = self.alloc_seq();
+                self.history.push(FlowHistoryEvent::RaiseFloor {
+                    seq,
+                    as_id,
+                    new_floor: initial_floor,
+                });
+            }
+            return;
+        }
         self.spaces.insert(
             as_id,
             AddressSpaceLabels {
@@ -122,9 +134,26 @@ impl LabelFlowKernel {
                 delivered_bytes: 0,
             },
         );
+        if initial_floor > ConfidentialityLevel::Public {
+            let seq = self.alloc_seq();
+            self.history.push(FlowHistoryEvent::RaiseFloor {
+                seq,
+                as_id,
+                new_floor: initial_floor,
+            });
+        }
     }
 
     pub fn attach_thread(&mut self, tid: u64, as_id: u64) -> Result<(), FlowError> {
+        if !self.spaces.contains_key(&as_id) {
+            return Err(FlowError::UnknownAddressSpace(as_id));
+        }
+        if let Some(&old_as) = self.thread_to_as.get(&tid)
+            && old_as != as_id
+            && let Some(prev_space) = self.spaces.get_mut(&old_as)
+        {
+            prev_space.live_threads.remove(&tid);
+        }
         let space = self
             .spaces
             .get_mut(&as_id)

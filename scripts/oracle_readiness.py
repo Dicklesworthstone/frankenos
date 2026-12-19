@@ -58,13 +58,17 @@ def unique(pairs):
     return dict(pairs)
 
 
+def _reject_constant(token):
+    raise Invalid(f"non-finite JSON constant {token!r}")
+
+
 def decode(raw):
     if len(raw) > 65536:
         raise Invalid("report exceeds 64 KiB")
     if not raw.strip():
         raise Unavailable("no observations")
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=_reject_constant)
     except Invalid:
         raise
     except (ValueError, RecursionError) as exc:
@@ -304,7 +308,7 @@ def run_suite(lab, cases, args):
                 target=lab04_ev.TARGET,
                 fixture=gate_fixture,
                 expected=0,
-                observed=int(obs_rep.get("exit", 2)) if isinstance(obs_rep.get("exit"), int) else 2,
+                observed=obs_rep.get("exit") if type(obs_rep.get("exit")) is int else 2,
                 matched=matched and not leaked,
                 first_divergence=ev.get("first_divergence"),
                 leaked_canary=leaked,

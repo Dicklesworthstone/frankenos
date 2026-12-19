@@ -516,6 +516,11 @@ def validate_differential_campaign(
                 dict(code="UnexpectedPageSize", detail=f"payload #{idx}: page_size={page!r}")
             )
             continue
+        if page in seen_pages:
+            errors.append(
+                dict(code="DuplicatePageSize", detail=f"payload #{idx}: duplicate page_size={page}")
+            )
+            continue
         if type(seeds) is not int or seeds != expected_seeds:
             errors.append(
                 dict(
@@ -959,10 +964,32 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 2
-        campaign_payloads = [
-            json.loads(args.refine_4k_json.read_text(encoding="utf-8")),
-            json.loads(args.refine_16k_json.read_text(encoding="utf-8")),
-        ]
+        def _load_strict(path: Path) -> object:
+            def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+                out: dict[str, object] = {}
+                for k, v in pairs:
+                    if k in out:
+                        raise ValueError(f"duplicate JSON key {k!r}")
+                    out[k] = v
+                return out
+
+            def _reject_const(token: str) -> object:
+                raise ValueError(f"non-finite JSON constant {token!r}")
+
+            return json.loads(
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=_unique,
+                parse_constant=_reject_const,
+            )
+
+        try:
+            campaign_payloads = [
+                _load_strict(args.refine_4k_json),
+                _load_strict(args.refine_16k_json),
+            ]
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(json.dumps(dict(status="failed", error=f"invalid refine campaign JSON: {exc}")))
+            return 1
         campaign_report = validate_differential_campaign(
             campaign_payloads, expected_seeds=args.seeds
         )

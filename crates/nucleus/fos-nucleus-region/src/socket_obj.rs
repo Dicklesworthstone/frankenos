@@ -222,6 +222,7 @@ impl SocketRuntime {
         let mut peers = [SocketAddr { ip: [0; 4], port: 0 }; MAX_ALLOWED_PEERS];
         peers[..allowed.len()].copy_from_slice(allowed);
         let sid = self.next_socket_id;
+        let next_sid = sid.checked_add(1).ok_or(SocketError::InvalidSocket)?;
         self.sockets
             .try_push(
                 NativeSocket {
@@ -238,7 +239,7 @@ impl SocketRuntime {
                 budget,
             )
             .map_err(|_| SocketError::OutOfMemory)?;
-        self.next_socket_id += 1;
+        self.next_socket_id = next_sid;
         Ok(sid)
     }
 
@@ -250,7 +251,7 @@ impl SocketRuntime {
         budget: &mut AllocBudget,
     ) -> Result<(u64, u64), SocketError> {
         let id_a = self.next_socket_id;
-        let id_b = self.next_socket_id + 1;
+        let id_b = id_a.checked_add(1).ok_or(SocketError::InvalidSocket)?;
         let a = self.create_socket(
             region_a,
             SocketKind::StreamLoopback { peer_socket: id_b },
@@ -304,7 +305,7 @@ impl SocketRuntime {
         observer.record(dst, payload, budget)?;
         let sent = payload.len().min(SOCK_QUEUE_CAP);
         if let Some(rm) = self.regions.get_mut(rpos) {
-            rm.settled_tx_bytes += sent as u64;
+            rm.settled_tx_bytes = rm.settled_tx_bytes.saturating_add(sent as u64);
         }
         Ok(sent)
     }
@@ -323,10 +324,20 @@ impl SocketRuntime {
             return Err(SocketError::MissingSocketRight);
         }
         let rpos = self.region_pos(s.owner_region)?;
-        if self.regions.as_slice()[rpos].lifecycle != RegionNetLifecycle::Open {
+        let reg = self.regions.as_slice()[rpos];
+        if reg.lifecycle != RegionNetLifecycle::Open {
             return Err(SocketError::RegionClosing);
         }
+        let next_count = reg
+            .pinned_dma_count
+            .checked_add(1)
+            .ok_or(SocketError::InvalidDma)?;
+        let next_bytes = reg
+            .pinned_dma_bytes
+            .checked_add(byte_len)
+            .ok_or(SocketError::InvalidDma)?;
         let did = self.next_dma_id;
+        let next_did = did.checked_add(1).ok_or(SocketError::InvalidDma)?;
         self.dma_pins
             .try_push(
                 DmaSendPin {
@@ -340,10 +351,10 @@ impl SocketRuntime {
             )
             .map_err(|_| SocketError::OutOfMemory)?;
         if let Some(rm) = self.regions.get_mut(rpos) {
-            rm.pinned_dma_count += 1;
-            rm.pinned_dma_bytes += byte_len;
+            rm.pinned_dma_count = next_count;
+            rm.pinned_dma_bytes = next_bytes;
         }
-        self.next_dma_id += 1;
+        self.next_dma_id = next_did;
         Ok(did)
     }
 
@@ -391,7 +402,7 @@ impl SocketRuntime {
         if let Some(rm) = self.regions.get_mut(rpos) {
             rm.pinned_dma_count = rm.pinned_dma_count.saturating_sub(1);
             rm.pinned_dma_bytes = rm.pinned_dma_bytes.saturating_sub(pin.byte_len);
-            rm.settled_tx_bytes += pin.byte_len;
+            rm.settled_tx_bytes = rm.settled_tx_bytes.saturating_add(pin.byte_len);
             if rm.lifecycle == RegionNetLifecycle::DrainingDmaPinned && rm.pinned_dma_count == 0 {
                 rm.lifecycle = RegionNetLifecycle::Closed;
             }
@@ -429,7 +440,7 @@ impl SocketRuntime {
                     pm.rx_len += n;
                 }
                 if let Some(rm) = self.regions.get_mut(rpos) {
-                    rm.settled_tx_bytes += n as u64;
+                    rm.settled_tx_bytes = rm.settled_tx_bytes.saturating_add(n as u64);
                 }
                 if n > 0 {
                     self.resolve_waiting_reader(peer_socket, n);
@@ -440,7 +451,7 @@ impl SocketRuntime {
                 let n = data.len().min(SOCK_QUEUE_CAP);
                 observer.record(remote, &data[..n], budget)?;
                 if let Some(rm) = self.regions.get_mut(rpos) {
-                    rm.settled_tx_bytes += n as u64;
+                    rm.settled_tx_bytes = rm.settled_tx_bytes.saturating_add(n as u64);
                 }
                 Ok(n)
             }
@@ -482,7 +493,7 @@ impl SocketRuntime {
         }
         let rpos = self.region_pos(s.owner_region)?;
         if let Some(rm) = self.regions.get_mut(rpos) {
-            rm.settled_rx_bytes += n as u64;
+            rm.settled_rx_bytes = rm.settled_rx_bytes.saturating_add(n as u64);
         }
         Ok(n)
     }
@@ -495,6 +506,7 @@ impl SocketRuntime {
     ) -> Result<u64, SocketError> {
         let _ = self.socket_pos(socket_id)?;
         let wid = self.next_waiter_id;
+        let next_wid = wid.checked_add(1).ok_or(SocketError::InvalidWaiter)?;
         self.waiters
             .try_push(
                 SocketWaiter {
@@ -505,7 +517,7 @@ impl SocketRuntime {
                 budget,
             )
             .map_err(|_| SocketError::OutOfMemory)?;
-        self.next_waiter_id += 1;
+        self.next_waiter_id = next_wid;
         Ok(wid)
     }
 

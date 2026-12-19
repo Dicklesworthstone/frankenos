@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -48,7 +49,7 @@ EXPECTED = (
     "fos-n2tl3-x86_64-granule",
     "fos-bx7y4-x86_64-loaded-wx", "fos-bx7y4-x86_64-loaded-entry", "fos-bx7y4-x86_64-loaded-trap",
     "fos-bx7y4-x86_64-loaded-status", "fos-yyv4z-x86_64-loaded-divide", "fos-lbmwn-x86_64-kill-restart",
-    "fos-lsuqz-x86_64-linux-restart",
+    "fos-lsuqz-x86_64-linux-restart", "fos-w6o81-x86_64-disk-stands-still",
     "fos-n2tl3-x86_64-kernel", "fos-n2tl3-x86_64-bootfs",
     "fos-n2tl3-x86_64-manifest", "fos-n2tl3-x86_64-signature", "fos-n2tl3-x86_64-handoff",
     "fos-n2tl3-x86_64-unsigned",
@@ -464,6 +465,23 @@ def console_line(arch: str, attempt: str) -> bytes:
     return f"FOS_CONSOLE:line arch={arch} attempt={attempt} ok\n".encode("utf-8")
 
 
+# fos-4954o: each Linux instance of the loader's own program prints digests of the 32 bytes getrandom
+# gave it and of its 16 AT_RANDOM bytes.
+RANDOM_LINE = re.compile(rb"rand=([0-9a-f]{32}) at=([0-9a-f]{16})\n")
+
+
+def without_random(console: bytes, instances: int) -> tuple[bytes, str | None]:
+    """The console before its last `instances` random lines, and what is wrong with those."""
+    width = len(b"rand= at=\n") + 32 + 16
+    at = max(len(console) - instances * width, 0)
+    drawn = [RANDOM_LINE.fullmatch(console[i:i + width]) for i in range(at, len(console), width)]
+    if len(drawn) != instances or None in drawn:
+        return console, f"console does not end with {instances} random lines"
+    if any(len({line[group] for line in drawn}) != instances for group in (1, 2)):
+        return console, "two instances got the same random bytes"
+    return console[:at], None
+
+
 def argv_mac(argv: list[str]) -> str | None:
     """The MAC address QEMU was given for the case's one network function, from its own argv."""
     found = [m[1] for arg in argv if (m := NIC_DEVICE.fullmatch(arg))]
@@ -482,6 +500,49 @@ def unreached(timed_out: bool, serial: str, console: bytes | None) -> bool:
             and b"FOS_" not in (console or b""))
 
 
+class StillDisk:
+    """Hold the boot disk still through QEMU's monitor for SECONDS from the mmu marker, before
+    the guest's own first read (fos-w6o81): a loaded host does this to a guest."""
+
+    SECONDS = 8.0
+
+    def __init__(self) -> None:
+        self.ours, self.theirs = socket.socketpair()
+        self.ours.settimeout(10)
+        self.fds = (self.theirs.fileno(),)
+        self.argv = ["-chardev", f"socket,id=still,fd={self.theirs.fileno()}",
+                     "-mon", "chardev=still,mode=control"]
+        self.until: float | None = None
+        self.fault: str | None = "the disk was never held still and let go"
+
+    def command(self, stream, execute: str, **arguments: object) -> None:
+        stream.write(json.dumps({"execute": execute, "arguments": arguments}) + "\n")
+        stream.flush()
+        while "return" not in (answer := json.loads(stream.readline())):
+            if "error" in answer:
+                raise ValueError("the monitor refused " + execute)
+
+    def throttle(self, bps: int) -> None:
+        with self.ours.makefile("rw") as stream:
+            if self.until is None:
+                stream.readline()  # its greeting
+                self.command(stream, "qmp_capabilities")
+            self.command(stream, "block_set_io_throttle", device="virtio0", bps=bps,
+                         bps_rd=0, bps_wr=0, iops=0, iops_rd=0, iops_wr=0)
+
+    def look(self, serial: bytes, now: float) -> None:
+        try:
+            if self.until is None and b"FOS_BOOT:mmu " in serial:
+                self.throttle(1)
+                self.until = now + self.SECONDS
+            elif self.until is not None and now >= self.until:
+                waiting = b"FOS_BOOT:ready " not in serial
+                self.throttle(0)
+                self.until, self.fault = math.inf, None if waiting else "the guest did not wait for its disk"
+        except (OSError, ValueError) as error:
+            self.until, self.fault = math.inf, f"the monitor failed: {error}"
+
+
 def run_qemu_case(
     arch: str,
     machine: str,
@@ -496,6 +557,7 @@ def run_qemu_case(
     cap_s: float = 120.0,
     rel01_selector: bytes | None = None,
     supervised: bool = False,
+    still: StillDisk | None = None,
 ) -> dict[str, object]:
     """Boot one case. The guest fails once its serial stream stays silent for timeout_s, or at cap_s
     in all (fos-t9jbc): a loaded host stretches a TCG guest's run, not the silences of a healthy one."""
@@ -529,9 +591,10 @@ def run_qemu_case(
         "-drive",
         f"if=virtio,format=raw,file={img_path}",
         *extra_args,
+        *(still.argv if still else ()),
     ]
     t0 = time.monotonic()
-    rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s)
+    rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s, still)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     clean_out = lab06.serial_text(raw_out)
     # Judge the original framing, before filtering firmware noise for the log.
@@ -568,6 +631,7 @@ def run_qemu_case(
         "smp": smp_observations(raw_out),
         "console": printed,
         "judged": judged,
+        "still": still.fault if still else None,
     }
 
 
@@ -715,7 +779,7 @@ def image_divergence(before: bytes, after: bytes, mode: str) -> str | None:
     handed over (fos-zzfwd), whatever it was meant to show."""
     if mode == "unreached":
         return None if after == before else "disk changed before the firmware handed over"
-    if mode in ("pass", *SUPERVISED_MODES, "loaded"):
+    if mode in ("pass", "program", *SUPERVISED_MODES, "loaded"):
         return None if after == written_image(before) else "disk image after the guest differs from its write"
     return None if after == before else "refused boot changed its disk"
 
@@ -1010,10 +1074,12 @@ LINUX_FACTS = {"kill": "pages=510 yields=1 personality=linux ok",
                "exit": "pages=510 yields=2 status=0 personality=linux ok"}
 
 
-def loaded_divergence(lines: list[str], arch: str, attempt: str, mode: str = "pass") -> str | None:
+def loaded_divergence(lines: list[str], arch: str, attempt: str, mode: str = "pass",
+                      program: str | None = None) -> str | None:
     """Every passing boot runs the loaded program once to a zero exit, and Frame reports it once;
-    a supervised boot first reports the run it killed at its first yield."""
-    facts = LINUX_FACTS if mode == "linux" else {"exit": LOADED_FACTS}
+    a supervised boot first reports the run it killed at its first yield. In mode `program` the
+    caller says what the file it supplied must give (fos-a5chj)."""
+    facts = LINUX_FACTS if mode == "linux" else {"exit": program if mode == "program" else LOADED_FACTS}
     if mode == "restart":
         facts = {"kill": KILLED_FACTS, **facts}
     if lines != [f"FOS_PROC:{event} arch={arch} attempt={attempt} {fact}" for event, fact in facts.items()]:
@@ -1159,6 +1225,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         return "guest fell silent before shutdown" if res["stop"] == "quiet" else "guest shutdown timed out"
     if res["returncode"] != 0:
         return f"QEMU exit {res['returncode']}"
+    if res.get("still"):
+        return res["still"]
     judged = res["judged"]
     lines = res["marker_lines"]
     validation = {"bootinfo_validated=1", "probe_signature=1", "probe_chain=1", "probe_journal=1"}
@@ -1166,8 +1234,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         return "loader did not validate the signed BootInfo fixture"
     if "mmu" in judged["stages_passed"] and "bootinfo_bytes=296" not in lines[2].split(" "):
         return "expected all 296 BootInfo fixture bytes preserved at mmu"
-    if mode in ("pass", *SUPERVISED_MODES):
-        if mode in SUPERVISED_MODES and inventory is None:
+    if mode in ("pass", "program", *SUPERVISED_MODES):
+        if mode != "pass" and inventory is None:
             return "invalid expectation"
         if judged["verdict"] != "passed":
             # A guest that stops itself names the reason in its own line.
@@ -1186,11 +1254,15 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         if inventory is not None:
             if disk_read is None:
                 return "invalid expectation"
-            problem = (inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read,
-                                            argv_mac(argv), res.get("console"), argv_vectors(argv))
+            console, problem = res.get("console"), None
+            if mode == "linux" and console is not None:
+                console, problem = without_random(console, len(LINUX_FACTS))
+            problem = (problem
+                       or inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read,
+                                               argv_mac(argv), console, argv_vectors(argv))
                        or acpi_divergence(res.get("acpi_lines", []), arch, attempt, argv)
                        or topology_divergence(res.get("topology_lines", []), arch, attempt, argv)
-                       or loaded_divergence(res.get("proc_lines", []), arch, attempt, mode)
+                       or loaded_divergence(res.get("proc_lines", []), arch, attempt, mode, res.get("program_facts"))
                        or supervision_divergence(res.get("svc_lines", []), arch, attempt, mode in SUPERVISED_MODES))
             if problem:
                 return problem
@@ -1468,6 +1540,8 @@ def main() -> int:
                   "attempt=frm02-restart\nsupervise=restart\n", "restart", ("bp_count=1",)))
     cases.append(("fos-lsuqz-x86_64-linux-restart", "frm02-linux", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
                   "attempt=frm02-linux\nsupervise=restart\npersonality=linux\n", "linux", ("bp_count=1",)))
+    cases.append(("fos-w6o81-x86_64-disk-stands-still", "frm02-still", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
+                  "attempt=frm02-still\n", "pass", ("bp_count=1",)))
     for name, reason in REFUSALS.items():
         cases.append((f"fos-n2tl3-x86_64-{name}", f"frm02-{name}", "qemu64,+smep,+smap,+x2apic,+rdrand",
                       [], f"attempt=frm02-{name}\n", "refuse", ("FOS_BOOT:loader", f"reason={reason}", "fail")))
@@ -1499,6 +1573,7 @@ def main() -> int:
         res = run_qemu_case(
             "x86_64", "q35", qemu_bin, firmware_path, img, cpu_arg, extra_args, attempt, timeout_s=args.timeout,
             supervised=mode in SUPERVISED_MODES,
+            still=StillDisk() if cid.endswith("-disk-stands-still") else None,
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]

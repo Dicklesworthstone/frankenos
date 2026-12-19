@@ -353,6 +353,13 @@ impl ContainmentRuntime {
         if self.current_free_frames < pages {
             return Err(ContainmentError::OutOfMemory);
         }
+        let hold_bytes = pages
+            .checked_mul(4096)
+            .ok_or(ContainmentError::OutOfMemory)?;
+        let next_heap = inst
+            .heap_bytes_allocated
+            .checked_add(hold_bytes)
+            .ok_or(ContainmentError::OutOfMemory)?;
         let hid = self.next_hold_id;
         self.holds
             .try_push(
@@ -370,7 +377,7 @@ impl ContainmentRuntime {
         self.next_hold_id += 1;
         self.current_free_frames -= pages;
         if let Some(im) = self.instances.get_mut(instance.0) {
-            im.heap_bytes_allocated += pages * 4096;
+            im.heap_bytes_allocated = next_heap;
         }
         Ok(hid)
     }
@@ -534,14 +541,23 @@ impl ContainmentRuntime {
             )?;
             return Ok(true);
         }
-        if can_finish_safely {
+        let sibling_in_core = self
+            .threads
+            .as_slice()
+            .iter()
+            .any(|th| th.instance == t.instance && th.thread_id != thread_id && th.core_depth > 0);
+        if can_finish_safely && t.core_depth == 1 && !sibling_in_core {
             // Complete core mutation atomically, restore clean core state, THEN retire instance!
             self.core_state_version += 1;
-            self.core_state_dirty = false;
             if let Some(tm) = self.threads.get_mut(tpos) {
                 tm.core_mutation_in_progress = false;
                 tm.core_depth -= 1;
             }
+            self.core_state_dirty = self
+                .threads
+                .as_slice()
+                .iter()
+                .any(|th| th.core_mutation_in_progress);
             self.retire_faulted_instance(t.instance, ComponentFaultKind::HandlerTimeout);
             return Ok(true);
         }
@@ -558,7 +574,19 @@ impl ContainmentRuntime {
                 budget,
             )
             .map_err(|_| ContainmentError::OutOfMemory)?;
-        self.core_state_dirty = false;
+        for i in 0..self.threads.len() {
+            if self.threads.as_slice()[i].instance == t.instance
+                && let Some(tm) = self.threads.get_mut(i)
+            {
+                tm.core_depth = 0;
+                tm.core_mutation_in_progress = false;
+            }
+        }
+        self.core_state_dirty = self
+            .threads
+            .as_slice()
+            .iter()
+            .any(|th| th.core_mutation_in_progress);
         Err(ContainmentError::CoreFaultEscalated)
     }
 
@@ -626,19 +654,43 @@ impl ContainmentRuntime {
             return Err(ContainmentError::InstanceFaulted);
         }
         let t = self.thread(thread_id)?;
-        if t.core_depth > 0 {
+        if t.instance != instance {
+            return Err(ContainmentError::CrossArenaAccessDenied);
+        }
+        let max_instance_core_depth = self
+            .threads
+            .as_slice()
+            .iter()
+            .filter(|th| th.instance == instance)
+            .map(|th| th.core_depth)
+            .max()
+            .unwrap_or(0);
+        if t.core_depth > 0 || max_instance_core_depth > 0 {
             self.crashpacks
                 .try_push(
                     CoreFaultCrashpack {
                         instance,
                         thread_id,
-                        core_depth: t.core_depth,
+                        core_depth: t.core_depth.max(max_instance_core_depth),
                         kind,
                         partial_state_exposed: false,
                     },
                     budget,
                 )
                 .map_err(|_| ContainmentError::OutOfMemory)?;
+            for i in 0..self.threads.len() {
+                if self.threads.as_slice()[i].instance == instance
+                    && let Some(tm) = self.threads.get_mut(i)
+                {
+                    tm.core_depth = 0;
+                    tm.core_mutation_in_progress = false;
+                }
+            }
+            self.core_state_dirty = self
+                .threads
+                .as_slice()
+                .iter()
+                .any(|th| th.core_mutation_in_progress);
             return Err(ContainmentError::CoreFaultEscalated);
         }
         self.retire_faulted_instance(instance, kind);

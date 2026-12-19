@@ -118,6 +118,17 @@ class Lab08UnitTests(unittest.TestCase):
         self.assertEqual(r_self["classification"], "MAINTENANCE")
         self.assertFalse(r_self["ratio_computed"])
 
+        # Non-bool strings like "false" must never bypass hardware authorization or self-compare checks.
+        str_hw = lab08.make_valid_incumbent_pair()
+        str_hw["destructive_precondition"] = True
+        str_hw["hardware_authorized"] = "false"
+        self.assertEqual((lab08.check_incumbent_contract(str_hw)["status"], lab08.check_incumbent_contract(str_hw)["code"]), ("failed", "MALFORMED_CONTRACT"))
+
+        str_self = lab08.make_valid_incumbent_pair()
+        str_self["incumbent"]["os"] = "frankenos"
+        str_self["allow_maintenance_self_compare"] = "false"
+        self.assertEqual((lab08.check_incumbent_contract(str_self)["status"], lab08.check_incumbent_contract(str_self)["code"]), ("failed", "MALFORMED_CONTRACT"))
+
     def test_fos_k5c_hand_ci_outlier_polarity_and_flat_loss(self) -> None:
         gm, lo, hi = hand_computed_outlier_ci()
         code, obs = lab08.run_cli_case("interval", "outlier-cost")
@@ -147,6 +158,18 @@ class Lab08UnitTests(unittest.TestCase):
         self.assertTrue(small["descriptive_only"])
         self.assertEqual(small["verdict"], "DESCRIPTIVE_ONLY")
 
+        # Student-t critical values must decrease strictly across df=1..20 (no df=16 jump above df=15).
+        for df in range(1, 20):
+            self.assertGreater(lab08.t_critical_95(df), lab08.t_critical_95(df + 1))
+
+        # Early stopping (6 observed < 8 predeclared) fails the stopping rule.
+        early = lab08.evaluate_paired_series({
+            "polarity": "cost",
+            "predeclared_blocks": 8,
+            "block_pairs": [{"incumbent": 100.0, "candidate": 80.0} for _ in range(6)],
+        })
+        self.assertEqual((early["status"], early["code"]), ("failed", "STOPPING_RULE_VIOLATION"))
+
     def test_fos_ld3_failed_cell_and_ledger_honesty(self) -> None:
         code, obs = lab08.run_cli_case("ledger", "failed-high-core-cell")
         self.assertEqual(code, 1)
@@ -162,6 +185,46 @@ class Lab08UnitTests(unittest.TestCase):
         c_m, obs_m = lab08.run_cli_case("ledger", "missing-ledger-row")
         self.assertEqual(c_m, 1)
         self.assertEqual(obs_m["code"], "MISSING_LEDGER_ROW")
+
+        # Empty scaling table, bool cores, duplicate cores, and duplicate ledger IDs shadowing [TARGET] fail closed.
+        self.assertEqual(
+            lab08.evaluate_scaling_and_ledger({"scaling_cells": [], "ledger_rows": [], "claims": []})["code"],
+            "EMPTY_SCALING_CELLS",
+        )
+        self.assertEqual(
+            lab08.evaluate_scaling_and_ledger({
+                "scaling_cells": [{"cores": True, "status": "passed", "ratio": 0.9}],
+                "ledger_rows": [],
+                "claims": [],
+            })["code"],
+            "MALFORMED_SCALING_CELL",
+        )
+        self.assertEqual(
+            lab08.evaluate_scaling_and_ledger({
+                "scaling_cells": [
+                    {"cores": 8, "status": "passed", "ratio": 0.9},
+                    {"cores": 8, "status": "passed", "ratio": 0.85},
+                ],
+                "ledger_rows": [],
+                "claims": [],
+            })["code"],
+            "DUPLICATE_SCALING_CELL",
+        )
+        dup_shadow = lab08.evaluate_scaling_and_ledger({
+            "scaling_cells": [{"cores": 1, "status": "passed", "ratio": 0.9}],
+            "ledger_rows": [
+                {"id": "PL-syscall", "tag": "[TARGET]", "value": 100},
+                {"id": "PL-syscall", "tag": "[MEASURED]", "value": 100},
+            ],
+            "claims": [{"ledger_id": "PL-syscall", "presented_as_measurement": True}],
+        })
+        self.assertEqual((dup_shadow["status"], dup_shadow["code"]), ("failed", "DUPLICATE_LEDGER_ROW"))
+        bad_claim_flag = lab08.evaluate_scaling_and_ledger({
+            "scaling_cells": [{"cores": 1, "status": "passed", "ratio": 0.9}],
+            "ledger_rows": [{"id": "PL-syscall", "tag": "[TARGET]", "value": 100}],
+            "claims": [{"ledger_id": "PL-syscall", "presented_as_measurement": "false"}],
+        })
+        self.assertEqual((bad_claim_flag["status"], bad_claim_flag["code"]), ("failed", "MALFORMED_CLAIM"))
 
     def test_nan_and_unmirrored_lanes_rejected(self) -> None:
         bad_nan = lab08.evaluate_paired_series({

@@ -16,6 +16,83 @@ pub const INIT_PATH: &str = "sbin/init";
 // The default archive occupies ten pages. The gap before the sidecar
 // holds fifteen, including the length fields and validation kernel.
 pub const MAX_INIT_BYTES: usize = 4 * PAGE;
+pub const PROGRAM_PATH: &str = "etc/program";
+
+/// The Linux program on the data volume that a slot runs instead of its own
+/// `/sbin/init` (`fos-a5chj`). The volume is unsigned, so the slot seals the
+/// digest its file must have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramPin {
+    path: String,
+    pub sha256: [u8; HASH],
+    args: Vec<String>,
+}
+
+impl ProgramPin {
+    /// `path` is relative to the volume's root, as the guest's ext4 reader
+    /// takes it: up to four plain names, 64 bytes in all. `args` follow the
+    /// path in the program's `argv`: up to eight, of printable ASCII, whose
+    /// sealed lines take at most 256 bytes.
+    pub fn new(path: &str, sha256: [u8; HASH], args: &[String]) -> Result<Self, BootfsError> {
+        let plain = |name: &str| {
+            !matches!(name, "" | "." | "..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        };
+        if path.len() > 64 || path.split('/').count() > 4 || !path.split('/').all(plain) {
+            return Err(BootfsError::InvalidPath(path.into()));
+        }
+        let sealed: usize = args.iter().map(|arg| arg.len() + "arg=\n".len()).sum();
+        let printable = |arg: &String| arg.bytes().all(|b| matches!(b, b' '..=b'~'));
+        if args.len() > 8 || sealed > 256 || !args.iter().all(printable) {
+            return Err(BootfsError::InvalidArguments);
+        }
+        Ok(Self {
+            path: path.into(),
+            sha256,
+            args: args.to_vec(),
+        })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    pub(crate) fn entry(&self) -> BootfsEntry {
+        let digest = hex_encode(&self.sha256);
+        let mut text = format!("path={}\nsha256={digest}\n", self.path);
+        for arg in &self.args {
+            text.push_str(&format!("arg={arg}\n"));
+        }
+        BootfsEntry {
+            path: PROGRAM_PATH.into(),
+            mode: 0o444,
+            bytes: text.into_bytes(),
+        }
+    }
+
+    /// The pin this entry holds, if it is exactly what [`Self::entry`] writes.
+    pub(crate) fn from_entry(entry: &BootfsEntry) -> Option<Self> {
+        let text = std::str::from_utf8(&entry.bytes).ok()?;
+        let (path, rest) = text.strip_prefix("path=")?.split_once("\nsha256=")?;
+        let (digits, lines) = rest.split_once('\n')?;
+        let mut sha256 = [0; HASH];
+        for (i, byte) in sha256.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(digits.get(2 * i..2 * i + 2)?, 16).ok()?;
+        }
+        let args = lines
+            .lines()
+            .map(|line| line.strip_prefix("arg=").map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        let pin = Self::new(path, sha256, &args).ok()?;
+        (pin.entry() == *entry).then_some(pin)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootfsEntry {
@@ -27,6 +104,7 @@ pub struct BootfsEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BootfsError {
     InvalidPath(String),
+    InvalidArguments,
     DuplicatePath(String),
     UnsortedPath { prev: String, current: String },
     Truncated,
@@ -44,6 +122,7 @@ impl std::fmt::Display for BootfsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidPath(p) => write!(f, "invalid bootfs path: {p}"),
+            Self::InvalidArguments => write!(f, "program arguments too long, too many or not ASCII"),
             Self::DuplicatePath(p) => write!(f, "duplicate bootfs path: {p}"),
             Self::UnsortedPath { prev, current } => {
                 write!(f, "unsorted bootfs path {current} after {prev}")

@@ -3,7 +3,7 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "13e2a057225d60ca3a0e3a24f3bc02ae4038feeedd24040607a763d695b719df",
+    "observer_sha256": "76094d6eb90e8ddee777170ebb8d3860e87d152b8572e4fc7aa0f631376ad788",
     "syscalls": {
       "exit": 60,
       "exit_group": 231,
@@ -101,7 +101,16 @@
       "EADDRINUSE": 98,
       "EISCONN": 106,
       "ENOTCONN": 107,
-      "ECONNREFUSED": 111
+      "ECONNREFUSED": 111,
+      "ESRCH": 3,
+      "E2BIG": 7,
+      "ENOEXEC": 8,
+      "ENFILE": 23,
+      "EFBIG": 27,
+      "ECONNRESET": 104,
+      "ETIMEDOUT": 110,
+      "EMSGSIZE": 90,
+      "ENXIO": 6
     },
     "open": {
       "O_CREAT": 64,
@@ -109,7 +118,8 @@
       "O_APPEND": 1024,
       "O_NONBLOCK": 2048,
       "O_DIRECTORY": 65536,
-      "O_CLOEXEC": 524288
+      "O_CLOEXEC": 524288,
+      "O_EXCL": 128
     },
     "dirfd": {
       "AT_FDCWD": -100
@@ -140,7 +150,8 @@
     },
     "sock": {
       "SOCK_STREAM": 1,
-      "SOCK_DGRAM": 2
+      "SOCK_DGRAM": 2,
+      "SOCK_SEQPACKET": 5
     },
     "epoll": {
       "EPOLL_CTL_ADD": 1,
@@ -152,7 +163,17 @@
     },
     "clock": {
       "CLOCK_REALTIME": 0,
-      "CLOCK_MONOTONIC": 1
+      "CLOCK_MONOTONIC": 1,
+      "CLOCK_MONOTONIC_RAW": 4,
+      "CLOCK_REALTIME_COARSE": 5,
+      "CLOCK_MONOTONIC_COARSE": 6,
+      "CLOCK_BOOTTIME": 7
+    },
+    "timer_flag": {
+      "TIMER_ABSTIME": 1
+    },
+    "timerfd_flag": {
+      "TFD_TIMER_ABSTIME": 1
     },
     "prctl": {
       "PR_GET_SECCOMP": 21,
@@ -190,6 +211,115 @@
       "F_SETFL": 4,
       "F_DUPFD_CLOEXEC": 1030
     },
+    "fd_flag": {
+      "FD_CLOEXEC": 1
+    },
+    "wait": {
+      "WNOHANG": 1,
+      "WUNTRACED": 2,
+      "WCONTINUED": 8
+    },
+    "clone": {
+      "CLONE_VM": 256,
+      "CLONE_VFORK": 16384
+    },
+    "signal": {
+      "SIGKILL": 9,
+      "SIGSEGV": 11,
+      "SIGPIPE": 13,
+      "SIGALRM": 14,
+      "SIGCHLD": 17,
+      "SIGCONT": 18,
+      "SIGURG": 23,
+      "SIGWINCH": 28,
+      "SIGSTOP": 19,
+      "SIGTSTP": 20,
+      "SIGTTIN": 21,
+      "SIGTTOU": 22
+    },
+    "sigmask": {
+      "SIG_BLOCK": 0,
+      "SIG_UNBLOCK": 1,
+      "SIG_SETMASK": 2
+    },
+    "sig_handler": {
+      "SIG_DFL": 0,
+      "SIG_IGN": 1
+    },
+    "sa_flag": {
+      "SA_NOCLDSTOP": 1,
+      "SA_NOCLDWAIT": 2,
+      "SA_SIGINFO": 4,
+      "SA_RESTORER": 67108864,
+      "SA_ONSTACK": 134217728,
+      "SA_RESTART": 268435456,
+      "SA_NODEFER": 1073741824,
+      "SA_RESETHAND": 2147483648
+    },
+    "si_code": {
+      "SI_USER": 0,
+      "SI_TKILL": -6,
+      "SI_KERNEL": 128,
+      "CLD_EXITED": 1,
+      "CLD_KILLED": 2
+    },
+    "ss_flag": {
+      "SS_ONSTACK": 1,
+      "SS_DISABLE": 2
+    },
+    "sigaction": {
+      "SIGACTION_HANDLER": 0,
+      "SIGACTION_FLAGS": 8,
+      "SIGACTION_RESTORER": 16,
+      "SIGACTION_MASK": 24
+    },
+    "siginfo": {
+      "SIGINFO_SIGNO": 0,
+      "SIGINFO_CODE": 8,
+      "SIGINFO_PID": 16,
+      "SIGINFO_UID": 20,
+      "SIGINFO_STATUS": 24,
+      "SIGINFO_SIZE": 128
+    },
+    "altstack": {
+      "STACK_SP": 0,
+      "STACK_FLAGS": 8,
+      "STACK_SIZE": 16,
+      "MINSIGSTKSZ": 2048
+    },
+    "signal_frame": {
+      "FRAME_INFO": 312,
+      "FRAME_CONTEXT": 8,
+      "FRAME_STACK": 24,
+      "FRAME_MASK": 304,
+      "FRAME_R0": 152,
+      "FRAME_R1": 160,
+      "FRAME_R2": 144,
+      "FRAME_R3": 136,
+      "FRAME_R5": 128,
+      "FRAME_R6": 120,
+      "FRAME_R7": 112,
+      "FRAME_R8": 48,
+      "FRAME_R9": 56,
+      "FRAME_R10": 64,
+      "FRAME_R11": 72,
+      "FRAME_R12": 80,
+      "FRAME_R13": 88,
+      "FRAME_R14": 96,
+      "FRAME_R15": 104,
+      "FRAME_SP": 168,
+      "FRAME_PC": 176,
+      "FRAME_FLAGS": 184,
+      "FRAME_FP": 232
+    },
+    "signal_fp": {},
+    "msg": {
+      "MSG_DONTWAIT": 64,
+      "MSG_NOSIGNAL": 16384
+    },
+    "itimer": {
+      "ITIMER_REAL": 0
+    },
     "arch_prctl": {
       "ARCH_SET_FS": 4098,
       "ARCH_GET_FS": 4099
@@ -209,7 +339,7 @@
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "13e2a057225d60ca3a0e3a24f3bc02ae4038feeedd24040607a763d695b719df",
+    "observer_sha256": "76094d6eb90e8ddee777170ebb8d3860e87d152b8572e4fc7aa0f631376ad788",
     "syscalls": {
       "exit": 93,
       "exit_group": 94,
@@ -295,7 +425,16 @@
       "EADDRINUSE": 98,
       "EISCONN": 106,
       "ENOTCONN": 107,
-      "ECONNREFUSED": 111
+      "ECONNREFUSED": 111,
+      "ESRCH": 3,
+      "E2BIG": 7,
+      "ENOEXEC": 8,
+      "ENFILE": 23,
+      "EFBIG": 27,
+      "ECONNRESET": 104,
+      "ETIMEDOUT": 110,
+      "EMSGSIZE": 90,
+      "ENXIO": 6
     },
     "open": {
       "O_CREAT": 64,
@@ -303,7 +442,8 @@
       "O_APPEND": 1024,
       "O_NONBLOCK": 2048,
       "O_DIRECTORY": 16384,
-      "O_CLOEXEC": 524288
+      "O_CLOEXEC": 524288,
+      "O_EXCL": 128
     },
     "dirfd": {
       "AT_FDCWD": -100
@@ -334,7 +474,8 @@
     },
     "sock": {
       "SOCK_STREAM": 1,
-      "SOCK_DGRAM": 2
+      "SOCK_DGRAM": 2,
+      "SOCK_SEQPACKET": 5
     },
     "epoll": {
       "EPOLL_CTL_ADD": 1,
@@ -346,7 +487,17 @@
     },
     "clock": {
       "CLOCK_REALTIME": 0,
-      "CLOCK_MONOTONIC": 1
+      "CLOCK_MONOTONIC": 1,
+      "CLOCK_MONOTONIC_RAW": 4,
+      "CLOCK_REALTIME_COARSE": 5,
+      "CLOCK_MONOTONIC_COARSE": 6,
+      "CLOCK_BOOTTIME": 7
+    },
+    "timer_flag": {
+      "TIMER_ABSTIME": 1
+    },
+    "timerfd_flag": {
+      "TFD_TIMER_ABSTIME": 1
     },
     "prctl": {
       "PR_GET_SECCOMP": 21,
@@ -383,6 +534,121 @@
       "F_GETFL": 3,
       "F_SETFL": 4,
       "F_DUPFD_CLOEXEC": 1030
+    },
+    "fd_flag": {
+      "FD_CLOEXEC": 1
+    },
+    "wait": {
+      "WNOHANG": 1,
+      "WUNTRACED": 2,
+      "WCONTINUED": 8
+    },
+    "clone": {
+      "CLONE_VM": 256,
+      "CLONE_VFORK": 16384
+    },
+    "signal": {
+      "SIGKILL": 9,
+      "SIGSEGV": 11,
+      "SIGPIPE": 13,
+      "SIGALRM": 14,
+      "SIGCHLD": 17,
+      "SIGCONT": 18,
+      "SIGURG": 23,
+      "SIGWINCH": 28,
+      "SIGSTOP": 19,
+      "SIGTSTP": 20,
+      "SIGTTIN": 21,
+      "SIGTTOU": 22
+    },
+    "sigmask": {
+      "SIG_BLOCK": 0,
+      "SIG_UNBLOCK": 1,
+      "SIG_SETMASK": 2
+    },
+    "sig_handler": {
+      "SIG_DFL": 0,
+      "SIG_IGN": 1
+    },
+    "sa_flag": {
+      "SA_NOCLDSTOP": 1,
+      "SA_NOCLDWAIT": 2,
+      "SA_SIGINFO": 4,
+      "SA_RESTORER": 67108864,
+      "SA_ONSTACK": 134217728,
+      "SA_RESTART": 268435456,
+      "SA_NODEFER": 1073741824,
+      "SA_RESETHAND": 2147483648
+    },
+    "si_code": {
+      "SI_USER": 0,
+      "SI_TKILL": -6,
+      "SI_KERNEL": 128,
+      "CLD_EXITED": 1,
+      "CLD_KILLED": 2
+    },
+    "ss_flag": {
+      "SS_ONSTACK": 1,
+      "SS_DISABLE": 2
+    },
+    "sigaction": {
+      "SIGACTION_HANDLER": 0,
+      "SIGACTION_FLAGS": 8,
+      "SIGACTION_RESTORER": 16,
+      "SIGACTION_MASK": 24
+    },
+    "siginfo": {
+      "SIGINFO_SIGNO": 0,
+      "SIGINFO_CODE": 8,
+      "SIGINFO_PID": 16,
+      "SIGINFO_UID": 20,
+      "SIGINFO_STATUS": 24,
+      "SIGINFO_SIZE": 128
+    },
+    "altstack": {
+      "STACK_SP": 0,
+      "STACK_FLAGS": 8,
+      "STACK_SIZE": 16,
+      "MINSIGSTKSZ": 5120
+    },
+    "signal_frame": {
+      "FRAME_INFO": 0,
+      "FRAME_CONTEXT": 128,
+      "FRAME_STACK": 144,
+      "FRAME_MASK": 168,
+      "FRAME_R0": 312,
+      "FRAME_R1": 320,
+      "FRAME_R2": 328,
+      "FRAME_R3": 336,
+      "FRAME_R5": 352,
+      "FRAME_R6": 360,
+      "FRAME_R7": 368,
+      "FRAME_R8": 376,
+      "FRAME_R9": 384,
+      "FRAME_R10": 392,
+      "FRAME_R11": 400,
+      "FRAME_R12": 408,
+      "FRAME_R13": 416,
+      "FRAME_R14": 424,
+      "FRAME_R15": 432,
+      "FRAME_SP": 560,
+      "FRAME_PC": 568,
+      "FRAME_FLAGS": 576,
+      "FRAME_FP": 592
+    },
+    "signal_fp": {
+      "FPSIMD_MAGIC": 1179680769,
+      "FPSIMD_SIZE": 528,
+      "FPSIMD_FPSR": 8,
+      "FPSIMD_FPCR": 12,
+      "FPSIMD_VREGS": 16
+    },
+    "msg": {
+      "MSG_DONTWAIT": 64,
+      "MSG_NOSIGNAL": 16384
+    },
+    "itimer": {
+      "ITIMER_REAL": 0
     },
     "arch_prctl": {},
     "prot": {

@@ -500,10 +500,13 @@ def orientation_reply_ok(call: str, raw: bytes) -> bool:
             raise ValueError("duplicate field")
         return obj
 
+    def reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
     try:
         text = raw.decode("utf-8")
         if call == "lease_list_json":
-            doc = json.loads(text, object_pairs_hook=unique)
+            doc = json.loads(text, object_pairs_hook=unique, parse_constant=reject_constant)
             return (isinstance(doc, dict) and doc.get("ok") is True
                     and doc.get("tool_version") == "fos 1.0.0"
                     and isinstance(doc.get("meta"), dict)
@@ -652,6 +655,8 @@ def verify_lab_family_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     budget violations, omitted mail-loss injection on required workflows, and any
     mechanical check failure from `check_task_outcome`.
     """
+    if not isinstance(rows, list):
+        return {"status": "failed", "code": "INVALID_LAB_FAMILY_ROW", "evidence_class": "Simulated"}
     seen: dict[str, dict[str, Any]] = {}
     for row in rows:
         if not isinstance(row, dict) or type(row.get("task_id")) is not str:
@@ -810,7 +815,7 @@ def load_g3_thresholds(path: Path = THRESHOLDS_PATH) -> dict[str, Any]:
         raise ValueError("INVALID_THRESHOLDS_REGISTRY") from exc
 
     meta = raw.get("metadata")
-    if not isinstance(meta, dict) or meta.get("schema_version") != 1:
+    if not isinstance(meta, dict) or type(meta.get("schema_version")) is not int or meta["schema_version"] != 1:
         raise ValueError("INVALID_THRESHOLDS_REGISTRY")
     try:
         parse_utc(meta.get("registered_at_utc"))
@@ -1344,6 +1349,8 @@ def _score_auxiliary_panel(
             tid = r.get("task_id") if isinstance(r, dict) else None
             if not _is_nonempty_str(tid) or tid not in expected_ids:
                 return {"status": "failed", "code": "UNSCHEDULED_TASK", "workflow_panel": panel_name, "arm": arm_name}
+            if "arm" in r and r["arm"] != arm_name:
+                return {"status": "failed", "code": "WRONG_ARM", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
             if tid in rmap:
                 return {"status": "failed", "code": "DUPLICATE_SCHEDULED_TASK", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
             if (
@@ -1568,7 +1575,7 @@ def evaluate_g3_suite(
         cfg = thresholds if thresholds is not None else load_g3_thresholds()
         reg_dt = parse_utc(cfg["metadata"]["registered_at_utc"])
         run_dt = parse_utc(suite.get("run_timestamp_utc"))
-    except ValueError as exc:
+    except (ValueError, KeyError, TypeError) as exc:
         return {
             "status": "failed",
             "code": str(exc) if str(exc).isupper() else "INVALID_G3_TIMESTAMPS",

@@ -414,6 +414,17 @@ impl FsProtoMount {
             .copied()
     }
 
+    fn evict_negative_cache(&mut self, name_hash: u64) {
+        let mut i = 0usize;
+        while i < self.negative_cache.len() {
+            if self.negative_cache.as_slice()[i].name_hash == name_hash {
+                let _ = self.negative_cache.try_swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Seed an existing namespace entry prior to protocol mutations (e.g. target of `Rename`).
     pub fn seed_namespace_entry(
         &mut self,
@@ -433,7 +444,9 @@ impl FsProtoMount {
                 },
                 budget,
             )
-            .map_err(|_| FsProtoError::OutOfMemory)
+            .map_err(|_| FsProtoError::OutOfMemory)?;
+        self.evict_negative_cache(name_hash);
+        Ok(())
     }
 
     /// Reserve a free decision slot for a new namespace mutation (`Free -> Pending`).
@@ -640,21 +653,15 @@ impl FsProtoMount {
                 staging,
             };
         }
-        // Invalidate any cached negative entry for a newly created/renamed target name!
+        // Invalidate any cached negative entry for a newly created/renamed/batched target name!
         let target_name = match staging.kind {
             MutationKind::Create { name_hash, .. } => Some(name_hash),
             MutationKind::Rename { new_name_hash, .. } => Some(new_name_hash),
-            _ => None,
+            MutationKind::MetaBatchAtomic { root_hash, .. } => Some(root_hash),
+            MutationKind::Unlink { .. } => None,
         };
         if let Some(nh) = target_name {
-            let mut i = 0usize;
-            while i < self.negative_cache.len() {
-                if self.negative_cache.as_slice()[i].name_hash == nh {
-                    let _ = self.negative_cache.try_swap_remove(i);
-                } else {
-                    i += 1;
-                }
-            }
+            self.evict_negative_cache(nh);
         }
         Ok((next_lsn, staging.reply_code))
     }
@@ -723,6 +730,7 @@ impl FsProtoMount {
                         )
                         .map_err(|_| FsProtoError::OutOfMemory)?;
                 }
+                self.evict_negative_cache(name_hash);
             }
             MutationKind::Unlink { name_hash } => {
                 if let Some(pos) = self
@@ -769,6 +777,7 @@ impl FsProtoMount {
                         )
                         .map_err(|_| FsProtoError::OutOfMemory)?;
                 }
+                self.evict_negative_cache(new_name_hash);
             }
             MutationKind::MetaBatchAtomic { root_hash, .. } => {
                 if let Some(pos) = self
@@ -792,6 +801,7 @@ impl FsProtoMount {
                         )
                         .map_err(|_| FsProtoError::OutOfMemory)?;
                 }
+                self.evict_negative_cache(root_hash);
             }
         }
         Ok(())

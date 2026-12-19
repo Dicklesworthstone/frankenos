@@ -490,8 +490,8 @@ const LAYOUT_KEYS: [&str; 10] = [
     "layouts",
 ];
 /// `scripts/probe_linux_constants.py` (`probe:constants-v1`): single-bit groups enforce powers of two,
-/// `dirfd` carries signed `i32` values (`AT_FDCWD`), and `arch_prctl` is present only on `x86_64`.
-const CONSTANT_GROUPS: [&str; 24] = [
+/// `dirfd` and `si_code` carry signed `i32` values (`AT_FDCWD`, `SI_TKILL`).
+const CONSTANT_GROUPS: [&str; 42] = [
     "syscalls",
     "errno",
     "open",
@@ -505,6 +505,8 @@ const CONSTANT_GROUPS: [&str; 24] = [
     "epoll",
     "eventfd",
     "clock",
+    "timer_flag",
+    "timerfd_flag",
     "prctl",
     "seccomp",
     "seccomp_flag",
@@ -513,11 +515,27 @@ const CONSTANT_GROUPS: [&str; 24] = [
     "landlock_rule",
     "dirent",
     "fcntl",
+    "fd_flag",
+    "wait",
+    "clone",
+    "signal",
+    "sigmask",
+    "sig_handler",
+    "sa_flag",
+    "si_code",
+    "ss_flag",
+    "sigaction",
+    "siginfo",
+    "altstack",
+    "signal_frame",
+    "signal_fp",
+    "msg",
+    "itimer",
     "arch_prctl",
     "prot",
     "map",
 ];
-const CONSTANT_KEYS: [&str; 28] = [
+const CONSTANT_KEYS: [&str; 46] = [
     "source",
     "isa",
     "embedding",
@@ -535,6 +553,8 @@ const CONSTANT_KEYS: [&str; 28] = [
     "epoll",
     "eventfd",
     "clock",
+    "timer_flag",
+    "timerfd_flag",
     "prctl",
     "seccomp",
     "seccomp_flag",
@@ -543,21 +563,47 @@ const CONSTANT_KEYS: [&str; 28] = [
     "landlock_rule",
     "dirent",
     "fcntl",
+    "fd_flag",
+    "wait",
+    "clone",
+    "signal",
+    "sigmask",
+    "sig_handler",
+    "sa_flag",
+    "si_code",
+    "ss_flag",
+    "sigaction",
+    "siginfo",
+    "altstack",
+    "signal_frame",
+    "signal_fp",
+    "msg",
+    "itimer",
     "arch_prctl",
     "prot",
     "map",
 ];
-const SINGLE_BIT_GROUPS: [&str; 8] = [
+const SINGLE_BIT_GROUPS: [&str; 16] = [
     "open",
     "at",
     "poll",
     "eventfd",
+    "timer_flag",
+    "timerfd_flag",
     "seccomp_flag",
     "landlock_flag",
+    "fd_flag",
+    "wait",
+    "clone",
+    "sa_flag",
+    "ss_flag",
+    "msg",
     "prot",
     "map",
 ];
-const SIGNED_FLAG_GROUPS: [&str; 1] = ["dirfd"];
+const SIGNED_FLAG_GROUPS: [&str; 2] = ["dirfd", "si_code"];
+/// The groups that one ISA does not have.
+const ABSENT_GROUPS: [(&str, &str); 2] = [("aarch64", "arch_prctl"), ("x86_64", "signal_fp")];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum ObservedValue {
@@ -872,7 +918,7 @@ fn check_linux_layouts(doc: &Document, text: &str) -> Result<(), RegistryFinding
 }
 
 /// Recheck what the constants probe enforced: distinct values per group, single bits for bitmask groups,
-/// signed `i32` for `dirfd`, and empty `arch_prctl` only on `aarch64`.
+/// signed `i32` for two of them, and an empty group only where its ISA has none.
 fn observed_constants<'a>(
     arch: &str,
     record: &'a Observation,
@@ -901,7 +947,7 @@ fn observed_constants<'a>(
             }
             found.insert((group, name.as_str()), parsed);
         }
-        let allow_empty = arch == "aarch64" && group == "arch_prctl";
+        let allow_empty = ABSENT_GROUPS.contains(&(arch, group));
         if values.is_empty() && !allow_empty {
             return None;
         }
@@ -2330,8 +2376,7 @@ pub fn check_registry_texts(
                 match section.as_str() {
                     "flags" => {
                         let val_key = format!("{arch}_value");
-                        if arch == "aarch64"
-                            && subkey == "arch_prctl"
+                        if ABSENT_GROUPS.contains(&(arch, subkey))
                             && !table.fields.contains_key(&val_key)
                         {
                             if table

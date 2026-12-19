@@ -3,6 +3,7 @@
 //! Commands:
 //!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>] [--init <path>]
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --qemu-esp <path> --expected-esp <hex>
+//!   fos-image build --arch <x86_64|aarch64> --out <path> --program <path on the data volume>=<static ELF file> [--program-arg <text>]...
 //!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>] [--expected-esp <hex>]
 //!   fos-image stage-trial --image <path> --arch <x86_64|aarch64> [--trial-id <u64>] [--required-boots <1..=3>] [--remaining-attempts <0..=3>] [--version <str>] [--init <path>] [--release-seed <path>] [--corrupt-candidate] [--commit]
 //!   fos-image inspect-journal --image <path> [--expected-gen <u64>] [--expected-slot <1|2>] [--expected-state <idle|staged|trial>] [--expected-remaining <u8>] [--expected-excluded <u64>]
@@ -19,7 +20,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use fos_image::bootfs::{MAX_INIT_BYTES, hex_encode};
+use fos_image::bootfs::{MAX_INIT_BYTES, ProgramPin, hex_encode};
 use fos_image::candidate::{
     Arch, DEFAULT_PAYLOAD_OFFSET, ENVELOPE_TOTAL_BYTES, ImageBuildSpec, Installation, VerifyError,
     build_guest_image, build_qemu_image, build_update, verify_candidate_image,
@@ -57,6 +58,7 @@ fn default_spec(arch: Arch, lock_sha: [u8; 32], disk_tag: u8) -> ImageBuildSpec 
     ImageBuildSpec {
         arch,
         init_elf: None,
+        program: None,
         version: "0.1.0-g1".to_string(),
         build_id: format!("rel01-{}-g1", arch.as_str()),
         slot_generation: 1,
@@ -129,11 +131,52 @@ fn init_json(digest: Option<[u8; 32]>) -> String {
     }
 }
 
+/// The largest file the guest's loader streams (`LOADED_FILE_MAX`).
+const MAX_PROGRAM_BYTES: usize = 8 << 20;
+
+/// Pin `VOLUME_PATH=FILE`. Only the digest goes into the slot; whoever
+/// prepares the data volume puts the file there.
+fn pin_program(arg: &str, args: &[String], arch: Arch) -> Result<ProgramPin, String> {
+    let (path, file) = arg
+        .split_once('=')
+        .ok_or("--program takes <path on the data volume>=<file>")?;
+    let elf = read_artifact(Path::new(file), "--program", MAX_PROGRAM_BYTES)?;
+    // ET_EXEC or ET_DYN. Whether a fixed one fits its window is the guest's
+    // check.
+    let machine = arch.elf_machine().to_le_bytes();
+    if elf.len() < 64
+        || elf[..6] != *b"\x7fELF\x02\x01"
+        || ![[2, 0], [3, 0]].contains(&[elf[16], elf[17]])
+        || elf[18..20] != machine
+    {
+        return Err(format!(
+            "--program requires an executable for {}",
+            arch.as_str()
+        ));
+    }
+    ProgramPin::new(path, sha256(&elf), args).map_err(|e| e.to_string())
+}
+
+fn program_json(pin: Option<&ProgramPin>) -> String {
+    match pin {
+        Some(pin) => format!(
+            "{{\"path\":\"{}\",\"sha256\":\"{}\",\"args\":{:?}}}",
+            pin.path(),
+            hex_encode(&pin.sha256),
+            // Printable ASCII: Rust quotes it as JSON does.
+            pin.args()
+        ),
+        None => "null".into(),
+    }
+}
+
 fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut arch_s: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
     let mut init_path: Option<PathBuf> = None;
+    let mut program = None;
+    let mut program_args = Vec::new();
     let mut esp_path = None;
     let mut esp_pin = None;
     let mut seed_path: Option<PathBuf> = None;
@@ -164,6 +207,16 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--init" => return Err("provide --init once with an ELF path".into()),
+            "--program" if i + 1 < args.len() && program.is_none() => {
+                program = Some(args[i + 1].as_str());
+                i += 2;
+            }
+            "--program" => return Err("provide --program once".into()),
+            "--program-arg" if i + 1 < args.len() && program.is_some() => {
+                program_args.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--program-arg" => return Err("--program-arg follows --program".into()),
             "--qemu-esp" if i + 1 < args.len() && esp_path.is_none() => {
                 esp_path = Some(Path::new(&args[i + 1]));
                 i += 2;
@@ -198,6 +251,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         .as_deref()
         .map(|path| read_artifact(path, "--init", MAX_INIT_BYTES))
         .transpose()?;
+    spec.program = program
+        .map(|arg| pin_program(arg, &program_args, arch))
+        .transpose()?;
     let built = match (esp_path, esp_pin) {
         (None, None) => build_guest_image(&spec),
         (Some(path), Some(pin)) => {
@@ -211,7 +267,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         .and_then(|mut file| file.write_all(&built.image_bytes))
         .map_err(|e| format!("write {}: {e}", out.display()))?;
     println!(
-        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"release_public_key\":\"{}\",\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{}}}",
+        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"release_public_key\":\"{}\",\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{},\"program\":{}}}",
         arch.as_str(),
         built.image_bytes.len(),
         hex_encode(&built.public_key),
@@ -222,6 +278,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         hex_encode(&built.envelope_sha256),
         hex_encode(&built.bootfs_root_blake3),
         init_json(spec.init_elf.as_deref().map(sha256)),
+        program_json(spec.program.as_ref()),
     );
     Ok(())
 }
@@ -298,7 +355,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     match verified {
         Ok(v) => {
             println!(
-                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{}}}",
+                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{},\"program\":{}}}",
                 v.arch.as_str(),
                 hex_encode(&v.layout_identity),
                 hex_encode(&v.payload_sha256),
@@ -307,6 +364,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 v.bootfs_entry_count,
                 hex_encode(&v.sidecar.bootfs_root_blake3),
                 init_json(v.init.map(|init| init.sha256)),
+                program_json(v.program.as_ref()),
             );
             Ok(())
         }

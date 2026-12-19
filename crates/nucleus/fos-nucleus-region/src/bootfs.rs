@@ -354,6 +354,16 @@ fn digest_prefix(d: &[u8; BLAKE3_OUT_LEN]) -> u64 {
     u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
 
+fn ct_eq_32(a: &[u8; BLAKE3_OUT_LEN], b: &[u8; BLAKE3_OUT_LEN]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < BLAKE3_OUT_LEN {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
 /// Input entry for deterministic `build_bootfs` (`fos-ayma`).
 #[derive(Clone, Copy, Debug)]
 pub struct BootfsInput<'a> {
@@ -812,7 +822,7 @@ impl BootfsArchive {
         // Verify manifest root digest over `image[0..bodies_offset]` (`FOS-INV-22`)!
         let actual_root = blake3_hash(&image[..(bodies_offset as usize)]);
         if let Some(exp) = expected_root_digest
-            && actual_root != exp
+            && !ct_eq_32(&actual_root, &exp)
         {
             return Err(mk_ev(
                 BootfsError::RootDigestMismatch,
@@ -880,7 +890,7 @@ impl BootfsArchive {
         let start = e.hash_start as usize;
         let end = start + (e.page_count as usize);
         let computed = compute_file_hash(&self.page_hashes.as_slice()[start..end]);
-        if computed != e.file_hash {
+        if !ct_eq_32(&computed, &e.file_hash) {
             let _ = self.evidence.try_push(
                 BootfsEvidenceRecord {
                     error: BootfsError::FileHashMismatch,
@@ -930,7 +940,7 @@ impl BootfsArchive {
         }
         let expected = self.page_hashes.as_slice()[(e.hash_start + page_index) as usize];
         let actual = blake3_hash(page_bytes);
-        if actual != expected {
+        if !ct_eq_32(&actual, &expected) {
             let _ = self.evidence.try_push(
                 BootfsEvidenceRecord {
                     error: BootfsError::PageHashMismatch,
@@ -946,6 +956,19 @@ impl BootfsArchive {
         let valid_len = ((e.body_len as usize)
             .saturating_sub((page_index as usize) * BOOTFS_PAGE_SIZE))
         .min(BOOTFS_PAGE_SIZE);
+        if page_bytes[valid_len..].iter().any(|&b| b != 0) {
+            let _ = self.evidence.try_push(
+                BootfsEvidenceRecord {
+                    error: BootfsError::PageHashMismatch,
+                    entry_index: obj.entry_index,
+                    page_index,
+                    observed_digest_prefix: digest_prefix(&actual),
+                    expected_digest_prefix: digest_prefix(&expected),
+                },
+                budget,
+            );
+            return Err(BootfsError::PageHashMismatch);
+        }
         Ok(&page_bytes[..valid_len])
     }
 

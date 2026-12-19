@@ -31,8 +31,8 @@ pub mod linux_abi;
 
 /// errno magnitudes; syscalls return `-errno`.
 pub use linux_abi::common::errno::{
-    EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, ENOENT, ENOMEM, ENOSYS, ENOTTY,
-    EPERM, ERANGE, ESPIPE,
+    EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, EISDIR, ENOENT, ENOMEM, ENOSYS,
+    ENOTTY, EPERM, EPIPE, ERANGE, ESPIPE,
 };
 /// TTY ioctl requests.
 pub use linux_abi::common::ioctl::{TCGETS as IOCTL_TCGETS, TIOCGWINSZ as IOCTL_TIOCGWINSZ};
@@ -726,6 +726,9 @@ impl GraftTier0Runtime {
             .iter()
             .position(|p| p.pipe_id == pipe_id)
             .ok_or(GraftError::InvalidOfd)?;
+        if self.pipes.as_slice()[ppos].readers_open == 0 {
+            return Err(GraftError::Errno(EPIPE));
+        }
         let cur_len = self.pipes.as_slice()[ppos].len;
         let space = PIPE_BUF_BYTES.saturating_sub(cur_len);
         let n = data.len().min(space);
@@ -1057,6 +1060,7 @@ impl GraftTier0Runtime {
                     .map_err(|_| GraftError::OutOfMemory)?;
             }
         }
+        let prev_next_pid = self.next_pid;
         let child_pid = self.spawn_process(
             parent_pid,
             parent.isa,
@@ -1076,7 +1080,27 @@ impl GraftTier0Runtime {
                 )
                 .is_err()
             {
-                let _ = self.sys_exit(child_pid, -1);
+                while let Some(fd) = self
+                    .fds
+                    .as_slice()
+                    .iter()
+                    .find(|f| f.pid == child_pid && f.open)
+                    .map(|f| f.fd)
+                {
+                    let _ = self.sys_close(child_pid, fd);
+                }
+                let mut i = 0;
+                while i < self.fds.len() {
+                    if self.fds.as_slice()[i].pid == child_pid {
+                        let _ = self.fds.try_swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if let Some(ppos) = self.procs.as_slice().iter().position(|p| p.pid == child_pid) {
+                    let _ = self.procs.try_swap_remove(ppos);
+                }
+                self.next_pid = prev_next_pid;
                 return Err(GraftError::OutOfMemory);
             }
             self.bump_ofd_ref(pf.ofd_id, 1);
@@ -1494,6 +1518,27 @@ impl UserAddressSpace {
         Ok(())
     }
 
+    /// Verify every page in `[va, va + len)` is mapped and writable (`PF_W`) without mutating memory.
+    pub fn check_writable(&self, va: u64, len: usize) -> Result<(), GraftExecFault> {
+        let mut cur = va;
+        let mut off = 0usize;
+        while off < len {
+            let pos = self
+                .find_page(cur)
+                .ok_or(GraftExecFault::Unmapped { va: cur })?;
+            if !self.pages.as_slice()[pos].perm.write {
+                return Err(GraftExecFault::WriteProtected { va: cur });
+            }
+            let page_off = (cur & (USER_PAGE_SIZE - 1)) as usize;
+            let chunk = (USER_PAGE_SIZE as usize - page_off).min(len - off);
+            cur = cur
+                .checked_add(chunk as u64)
+                .ok_or(GraftExecFault::Unmapped { va: cur })?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
     /// Write user data bytes, enforcing `PF_W` on every touched page (writing `.text` faults!).
     pub fn write_bytes(&mut self, va: u64, src: &[u8]) -> Result<(), GraftExecFault> {
         let mut cur = va;
@@ -1878,7 +1923,7 @@ impl<'a> ZoneProcIo<'a> {
         enum Action {
             Stdin { offset: usize },
             Vfs {
-                node_key: NodeKey,
+                vfs_handle: u64,
                 offset: usize,
                 can_read: bool,
             },
@@ -1898,12 +1943,12 @@ impl<'a> ZoneProcIo<'a> {
                 }
             }
             ZoneFdKind::VfsFile {
-                node_key,
+                vfs_handle,
                 offset,
                 can_read,
                 ..
             } => Action::Vfs {
-                node_key: *node_key,
+                vfs_handle: *vfs_handle,
                 offset: pos_override.unwrap_or(*offset),
                 can_read: *can_read,
             },
@@ -1932,22 +1977,19 @@ impl<'a> ZoneProcIo<'a> {
                 n as i64
             }
             Action::Vfs {
-                node_key,
+                vfs_handle,
                 offset,
                 can_read,
             } => {
                 if !can_read {
                     return -EBADF;
                 }
-                let Ok(node) = vfs.node(node_key) else {
-                    return -EBADF;
+                let n = match vfs.read_file(vfs_handle, offset, dst) {
+                    Ok(n) => n,
+                    Err(VfsError::InvalidNode) => return -EINVAL,
+                    Err(VfsError::PermissionDenied | VfsError::LabelDenied) => return -EACCES,
+                    Err(_) => return -EBADF,
                 };
-                if node.unlinked || node.kind != NodeKind::File {
-                    return -EINVAL;
-                }
-                let avail = node.size_bytes.saturating_sub(offset);
-                let n = dst.len().min(avail);
-                dst[..n].copy_from_slice(&node.data[offset..offset + n]);
                 if pos_override.is_none()
                     && let Some(slot) = self.fds.get_mut(slot_pos)
                     && let ZoneFdKind::VfsFile { offset: off, .. } = &mut slot.kind
@@ -2109,6 +2151,9 @@ impl<'a> ZoneProcIo<'a> {
                 let accmode = flags & O_ACCMODE;
                 let want_read = accmode == O_RDONLY || accmode == O_RDWR;
                 let want_write = accmode == O_WRONLY || accmode == O_RDWR;
+                if !want_read && !want_write {
+                    return Ok(-EINVAL);
+                }
                 let want_creat = (flags & O_CREAT) != 0;
                 let want_trunc = (flags & O_TRUNC) != 0;
 
@@ -2169,6 +2214,14 @@ impl<'a> ZoneProcIo<'a> {
                     Err(VfsError::PermissionDenied | VfsError::LabelDenied) => return Ok(-EACCES),
                     Err(_) => return Ok(-EINVAL),
                 };
+
+                if want_write
+                    && vfs
+                        .node(node_key)
+                        .is_ok_and(|n| n.kind == NodeKind::Directory)
+                {
+                    return Ok(-EISDIR);
+                }
 
                 let vfs_handle = match vfs.open_node(
                     self.pid,
@@ -2231,6 +2284,12 @@ impl<'a> ZoneProcIo<'a> {
                 } else {
                     None
                 };
+                if self.find_open_fd_pos(fd).is_none() {
+                    return Ok(-EBADF);
+                }
+                if count > 0 && mem.check_writable(buf_ptr, count).is_err() {
+                    return Ok(-EFAULT);
+                }
                 let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
                 let n = self.read_fd_bytes(fd, &mut tmp[..count], pos_override, vfs, graft);
                 if n < 0 {
@@ -2269,6 +2328,9 @@ impl<'a> ZoneProcIo<'a> {
                 if iovcnt > 64 {
                     return Ok(-EINVAL);
                 }
+                if self.find_open_fd_pos(fd).is_none() {
+                    return Ok(-EBADF);
+                }
                 let (iov_stride, iov_base_off, iov_len_off) = match self.isa {
                     TargetIsa::X86_64 => {
                         use linux_abi::x86_64::layout::iovec as v;
@@ -2284,14 +2346,17 @@ impl<'a> ZoneProcIo<'a> {
                     let entry_va = iov_ptr.wrapping_add((i * iov_stride) as u64);
                     let Ok(base) = mem.read_u64_le(entry_va.wrapping_add(iov_base_off as u64))
                     else {
-                        return Ok(-EFAULT);
+                        return Ok(if total > 0 { total } else { -EFAULT });
                     };
                     let Ok(len) = mem.read_u64_le(entry_va.wrapping_add(iov_len_off as u64)) else {
-                        return Ok(-EFAULT);
+                        return Ok(if total > 0 { total } else { -EFAULT });
                     };
                     let want = (len as usize).min(VFS_FILE_MAX_BYTES);
                     if want == 0 {
                         continue;
+                    }
+                    if mem.check_writable(base, want).is_err() {
+                        return Ok(if total > 0 { total } else { -EFAULT });
                     }
                     let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
                     let n = self.read_fd_bytes(fd, &mut tmp[..want], None, vfs, graft);
@@ -2299,7 +2364,7 @@ impl<'a> ZoneProcIo<'a> {
                         return Ok(if total > 0 { total } else { n });
                     }
                     if mem.write_bytes(base, &tmp[..n as usize]).is_err() {
-                        return Ok(-EFAULT);
+                        return Ok(if total > 0 { total } else { -EFAULT });
                     }
                     total += n;
                     if (n as usize) < want {
@@ -4144,6 +4209,18 @@ pub fn verify_generated_abi_dispatch_both_isas() {
                 )
                 .expect("openat wr");
             assert_eq!(denied, -EACCES);
+            // Regression: invalid O_ACCMODE == 3 must be rejected with -EINVAL.
+            let bad_mode = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Openat),
+                    [0, path_va, O_ACCMODE | O_CLOEXEC, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("openat bad accmode");
+            assert_eq!(bad_mode, -EINVAL);
 
             // 3. Pipe2 + Writev + Readv: verify generated pipefd_pair and iovec layouts.
             let pipe_va = page_va + 0x500;
@@ -4213,6 +4290,20 @@ pub fn verify_generated_abi_dispatch_both_isas() {
                 .expect("writev");
             assert_eq!(wn, 9);
 
+            // Regression: faulting Read into unmapped buffer MUST return -EFAULT without
+            // consuming or destroying the 9 bytes already queued in the pipe!
+            let fault_r = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Read),
+                    [r_fd as u64, 0, 9, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("faulting read");
+            assert_eq!(fault_r, -EFAULT);
+
             for (idx, (base_va, len)) in [(d1_va, 3u64), (d2_va, 6u64)].into_iter().enumerate() {
                 let slot = iov_r_va + (idx * iov_stride) as u64;
                 mem.write_u64_le(slot + iov_base_off as u64, base_va)
@@ -4237,6 +4328,30 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             mem.read_bytes(d2_va, &mut got2).expect("got2");
             assert_eq!(&got1, b"FOS");
             assert_eq!(&got2, b"ZFP6A!");
+
+            // Regression: writing to a pipe after closing its read end MUST return -EPIPE!
+            let close_rc = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Close),
+                    [r_fd as u64, 0, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("close r_fd");
+            assert_eq!(close_rc, 0);
+            let epipe_rc = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Write),
+                    [w_fd as u64, s1_va, 3, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("write closed pipe");
+            assert_eq!(epipe_rc, -EPIPE);
 
             io.close_all(&mut exec.vfs, &mut exec.graft);
             let _ = exec.graft.sys_exit(pid, 0);

@@ -31,6 +31,25 @@ fn fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit()
             sink_ceiling: ConfidentialityLevel::Public,
         })
     );
+
+    // Regression: re-invoking create_address_space on an existing Private AS with a lower floor
+    // MUST NOT downgrade retained_floor or orphan attached threads!
+    k.create_address_space(1, ConfidentialityLevel::Public);
+    assert_eq!(k.retained_floor(1), Some(ConfidentialityLevel::Private));
+    assert_eq!(
+        k.direct_egress(10, ConfidentialityLevel::Public, 32),
+        Err(FlowError::FloorExceedsSinkCeiling {
+            effective_floor: ConfidentialityLevel::Private,
+            sink_ceiling: ConfidentialityLevel::Public,
+        })
+    );
+
+    // Regression: an address space created directly at Private records its initial floor in history
+    // so subsequent reads at Private pass independent history verification!
+    k.create_address_space(99, ConfidentialityLevel::Private);
+    k.attach_thread(990, 99).expect("attach thread to pre-elevated AS");
+    k.deliver_read(990, ConfidentialityLevel::Private, 16)
+        .expect("deliver private read on pre-elevated AS");
     assert!(k.verify_serialized_history().is_ok());
 }
 

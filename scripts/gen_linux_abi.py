@@ -166,13 +166,21 @@ SINGLE_BIT_GROUPS = frozenset({
     "at",
     "poll",
     "eventfd",
+    "timer_flag",
+    "timerfd_flag",
     "seccomp_flag",
     "landlock_flag",
+    "fd_flag",
+    "wait",
+    "clone",
+    "sa_flag",
+    "ss_flag",
+    "msg",
     "prot",
     "map",
 })
-SIGNED_FLAG_GROUPS = frozenset({"dirfd"})
-OPTIONAL_ISA_FLAGS = frozenset({("aarch64", "arch_prctl")})
+SIGNED_FLAG_GROUPS = frozenset({"dirfd", "si_code"})
+OPTIONAL_ISA_FLAGS = frozenset({("aarch64", "arch_prctl"), ("x86_64", "signal_fp")})
 
 
 def constant_groups(target: str) -> dict[str, tuple[str, ...]]:
@@ -190,6 +198,8 @@ def constant_groups(target: str) -> dict[str, tuple[str, ...]]:
         "epoll": constant_probe.EPOLL,
         "eventfd": constant_probe.EVENTFD,
         "clock": constant_probe.CLOCK,
+        "timer_flag": constant_probe.TIMER_FLAG,
+        "timerfd_flag": constant_probe.TIMERFD_FLAG,
         "prctl": constant_probe.PRCTL,
         "seccomp": constant_probe.SECCOMP,
         "seccomp_flag": constant_probe.SECCOMP_FLAG,
@@ -198,6 +208,22 @@ def constant_groups(target: str) -> dict[str, tuple[str, ...]]:
         "landlock_rule": constant_probe.LANDLOCK_RULE,
         "dirent": constant_probe.DIRENT,
         "fcntl": constant_probe.FCNTL,
+        "fd_flag": constant_probe.FD_FLAG,
+        "wait": constant_probe.WAIT,
+        "clone": constant_probe.CLONE,
+        "signal": constant_probe.SIGNAL,
+        "sigmask": constant_probe.SIGMASK,
+        "sig_handler": constant_probe.SIG_HANDLER,
+        "sa_flag": constant_probe.SA_FLAG,
+        "si_code": constant_probe.SI_CODE,
+        "ss_flag": constant_probe.SS_FLAG,
+        "sigaction": constant_probe.SIGACTION,
+        "siginfo": constant_probe.SIGINFO,
+        "altstack": constant_probe.ALTSTACK,
+        "signal_frame": constant_probe.SIGNAL_FRAME,
+        "signal_fp": constant_probe.expected_signal_fp(target),
+        "msg": constant_probe.MSG,
+        "itimer": constant_probe.ITIMER,
         "arch_prctl": constant_probe.expected_arch_prctl(target),
         "prot": constant_probe.PROT,
         "map": constant_probe.MAP,
@@ -213,6 +239,13 @@ CONSUMER_TYPES = {
     "af": "u16",
     "audit": "u32",
     "dirent": "u8",
+    "si_code": "i32",
+    "ss_flag": "u32",
+    "sigaction": "usize",
+    "siginfo": "usize",
+    "altstack": "usize",
+    "signal_frame": "usize",
+    "signal_fp": "u32",
 }
 PROC_SOURCE = "crates/tools/registry-check/tests/graft.rs#proc_"
 PROC_TIERS = {"status": 0, "limits": 1, "statm": 2, "uid_map": 3}

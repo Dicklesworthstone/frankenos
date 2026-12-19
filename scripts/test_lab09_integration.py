@@ -95,14 +95,20 @@ def cell_problem(identity: tuple[str, str], cell: dict, seed: int, iterations: i
     scope, name = identity
     if cell.get("status") != "passed":
         return f"status={cell.get('status')}"
-    if cell.get("leaked_canary"):
-        return "canary leaked"
-    observed = cell.get("observed") or {}
+    if cell.get("leaked_canary") is not False:
+        return "canary leaked or missing leaked_canary"
+    observed = cell.get("observed")
+    if not isinstance(observed, dict):
+        return f"malformed observed={observed!r}"
     if scope == "readiness":
         passed, total = cell.get("cases_passed"), cell.get("cases_total")
         if type(passed) is not int or type(total) is not int or passed < 29 or passed != total:
             return f"readiness cases {passed}/{total}"
-        if observed.get("invalid_terminals") or observed.get("failures") or observed.get("unrun"):
+        if (
+            observed.get("invalid_terminals") is not False
+            or observed.get("failures") != []
+            or observed.get("unrun") != []
+        ):
             return (
                 f"invalid={observed.get('invalid_terminals')} "
                 f"failures={observed.get('failures')} unrun={observed.get('unrun')}"
@@ -112,11 +118,16 @@ def cell_problem(identity: tuple[str, str], cell: dict, seed: int, iterations: i
         floor = 5 if name == "FRM.01" else 13
         if type(passed) is not int or type(total) is not int or passed < 1 or passed != total or passed < floor:
             return f"{passed}/{total} (floor {floor})"
-        if cell.get("gaps"):
+        if cell.get("gaps") not in (None, []):
             return f"gaps={cell.get('gaps')}"
         if name == "FRM.01":
-            subs = observed.get("substitutions_rejected") or {}
-            if observed.get("mismatches") or not subs or not all(subs.values()):
+            subs = observed.get("substitutions_rejected")
+            if (
+                observed.get("mismatches") != []
+                or not isinstance(subs, dict)
+                or not subs
+                or not all(v is True for v in subs.values())
+            ):
                 return f"frm01 mismatches={observed.get('mismatches')} subs={subs}"
     elif name == "boot_info-efi":
         layouts = observed.get("layouts") or {}
@@ -151,10 +162,10 @@ def cell_problem(identity: tuple[str, str], cell: dict, seed: int, iterations: i
             not isinstance(corpus, dict)
             or corpus.get("status") != "passed"
             or type(corpus.get("cases_run")) is not int or corpus["cases_run"] < 5
-            or corpus.get("mismatches")
+            or corpus.get("mismatches") != []
             or type(cov.get("targets_total")) is not int or cov.get("targets_total") != 2
             or type(cov.get("targets_covered")) is not int or cov.get("targets_covered") != 2
-            or cov.get("unfuzzed_targets")
+            or cov.get("unfuzzed_targets") != []
         ):
             return f"corpus invalid: {corpus}"
         if observed.get("unfuzzed_target_refused") is not True:
@@ -209,6 +220,10 @@ def match_inventory(
 
     counts: Counter = Counter()
     for cell in cells:
+        if not isinstance(cell, dict):
+            out.append(dict(code="ForeignCell", scope=None, name=None,
+                            expected="cell dict", observed=type(cell).__name__, replay=None))
+            continue
         identity = (cell.get("scope"), cell.get("name"))
         producer = EXPECTED.get(identity)
         if producer is None:
@@ -225,7 +240,14 @@ def match_inventory(
         if cell.get("tree") not in valid_trees:
             bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
             continue
-        stale = sorted(bname for bname, rec in (cell.get("binaries") or {}).items() if rec.get("stale"))
+        binaries = cell.get("binaries")
+        if binaries is not None and not isinstance(binaries, dict):
+            bad("StaleBinary", cell, "binaries metadata dict", type(binaries).__name__)
+            continue
+        stale = sorted(
+            bname for bname, rec in (binaries or {}).items()
+            if not isinstance(rec, dict) or rec.get("stale") is not False
+        )
         if stale:
             bad("StaleBinary", cell, "binaries built after their sources", stale)
             continue
@@ -263,8 +285,8 @@ def run_cli(cmd: list[str], canary: str, timeout: int = 300) -> tuple[int | None
         return None, None, b"", False, int((time.monotonic() - started) * 1000)
     leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
     try:
-        parsed = json.loads(proc.stdout)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        parsed = base._strict_json_loads(proc.stdout)
+    except (ValueError, UnicodeDecodeError, RecursionError):
         parsed = None
     elapsed = int((time.monotonic() - started) * 1000)
     return proc.returncode, parsed if isinstance(parsed, dict) else None, proc.stdout, leaked, elapsed
@@ -389,6 +411,15 @@ def main(argv: list[str] | None = None) -> int:
         except subprocess.TimeoutExpired:
             rc, summary, stderr_tail, leaked = None, None, f"did not finish within {timeout}s", False
         elapsed = int((time.monotonic() - started) * 1000)
+        res = (
+            "failed"
+            if leaked
+            else "did-not-run"
+            if (rc == 2 or rc is None)
+            else "failed"
+            if summary is None
+            else summary.get("status", "failed")
+        )
         events.append(
             dict(
                 cell=f"{scope}/{name}",
@@ -399,11 +430,13 @@ def main(argv: list[str] | None = None) -> int:
                 subject_digest=base.digest(summary) if summary else None,
                 observed=summary,
                 stderr_tail=stderr_tail,
-                result="failed" if leaked else (summary or {}).get("status", "did-not-run"),
+                result=res,
             )
         )
-        if rc == 2 or rc is None or summary is None:
+        if rc == 2 or rc is None:
             unrun.append(f"{scope}/{name}")
+            return None
+        if summary is None:
             return None
         runs.add(str(summary.get("run")))
         passed = summary.get("cases_passed", summary.get("cells_matched"))
@@ -955,6 +988,16 @@ class Lab09IntegrationUnitTests(unittest.TestCase):
         cells, trees, runs = _inventory()
         cells[_find(cells, "product", "FRM.01")]["leaked_canary"] = True
         self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "product", "FRM.01")])
+
+        cells_empty, trees_e, runs_e = _inventory()
+        cells_empty[_find(cells_empty, "readiness", "LAB.09")]["observed"] = {}
+        self.assertEqual(self.codes(cells_empty, trees_e, runs_e), [("FailedResult", "readiness", "LAB.09")])
+
+        cells_str, trees_s, runs_s = _inventory()
+        cells_str[_find(cells_str, "product", "FRM.01")]["observed"] = dict(
+            mismatches=[], substitutions_rejected={"readiness-for-frm02": "false"}
+        )
+        self.assertEqual(self.codes(cells_str, trees_s, runs_s), [("FailedResult", "product", "FRM.01")])
 
 
 if __name__ == "__main__":

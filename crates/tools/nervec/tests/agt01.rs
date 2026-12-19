@@ -2323,6 +2323,34 @@ mod agt02_g1_suite {
             LabTransport::load_from_store(&bad_path).is_err(),
             "corrupted store checksum MUST fail closed"
         );
+
+        // Even with a freshly recomputed checksum, control-byte session tokens or non-string
+        // valid_sessions entries in the durable store MUST fail closed on reload.
+        let mut parsed = parse_json(raw.trim()).expect("parse store");
+        if let JsonValue::Object(ref mut root) = parsed
+            && let Some(JsonValue::Object(state)) = root.get_mut("state")
+        {
+            state.insert(
+                "valid_sessions".into(),
+                JsonValue::Array(vec![jstr("ses\ninjected")]),
+            );
+            let sum = nervec::sha256::sha256_hex(
+                JsonValue::Object(state.clone())
+                    .to_canonical_string()
+                    .as_bytes(),
+            );
+            root.insert("checksum".into(), jstr(&sum));
+        }
+        let injected_store = dir.join("injected_session.json");
+        fs::write(
+            &injected_store,
+            format!("{}\n", parsed.to_canonical_string()),
+        )
+        .expect("write injected store");
+        assert!(
+            LabTransport::load_from_store(&injected_store).is_err(),
+            "control-byte session token in durable store MUST fail closed"
+        );
     }
 
     pub fn fos_g4bbx_hosted_challenge_approve_race_lose_reply_restart_and_auth() {
@@ -2368,6 +2396,92 @@ mod agt02_g1_suite {
         )
         .expect("bad mac");
         assert_eq!(bad_mac.get("exit_code"), Some(&JsonValue::Int(5)));
+
+        // MAC delimiter-injection control: `fos.session.v1\n{secret}\n{principal}\n{session}\n{epoch}`
+        // collides if `\n` is permitted inside `principal` or `session`. Both direct requests,
+        // batch sub-items, and server configs containing control bytes MUST fail closed.
+        let injected_principal = format!("{SAMPLE_PRINCIPAL}\n{session_a}");
+        let collided_mac = sign_session_mac(secret, &injected_principal, session_b, epoch);
+        assert_eq!(
+            collided_mac,
+            sign_session_mac(
+                secret,
+                SAMPLE_PRINCIPAL,
+                &format!("{session_a}\n{session_b}"),
+                epoch,
+            ),
+            "preimage collision confirms newline splitting hazard"
+        );
+        let injected_req = send_raw_unix(
+            &sock1,
+            &jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("list")),
+                ("principal", jstr(&injected_principal)),
+                ("session", jstr(session_b)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&collided_mac)),
+                ("grants", JsonValue::Array(vec![])),
+                ("args", jobj(vec![])),
+            ]),
+        )
+        .expect("newline principal rejected");
+        assert_eq!(injected_req.get("exit_code"), Some(&JsonValue::Int(2)));
+
+        let injected_batch = send_raw_unix(
+            &sock1,
+            &jobj(vec![
+                ("surface", jstr("ipc")),
+                ("method", jstr("batch")),
+                ("principal", jstr(SAMPLE_PRINCIPAL)),
+                ("session", jstr(session_a)),
+                ("epoch", jstr("1")),
+                ("session_mac", jstr(&mac_a)),
+                ("grants", JsonValue::Array(vec![])),
+                (
+                    "args",
+                    jobj(vec![(
+                        "operations",
+                        JsonValue::Array(vec![jobj(vec![
+                            ("method", jstr("list")),
+                            ("principal", jstr(&injected_principal)),
+                            ("session", jstr(session_b)),
+                            ("epoch", jstr("1")),
+                            ("session_mac", jstr(&collided_mac)),
+                            ("args", jobj(vec![])),
+                        ])]),
+                    )]),
+                ),
+            ]),
+        )
+        .expect("newline batch item rejected");
+        assert_eq!(injected_batch.get("exit_code"), Some(&JsonValue::Int(4)));
+        assert_eq!(
+            injected_batch
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("BATCH_ALL_FAILED")
+        );
+        assert_eq!(
+            injected_batch
+                .get("meta")
+                .and_then(|m| m.get("batch_failed"))
+                .and_then(JsonValue::as_i64),
+            Some(1)
+        );
+
+        assert!(
+            start_lease_sample_configured(
+                &dir.join("bad_cfg.sock"),
+                SampleServerConfig {
+                    session: Some("ses\nalpha".into()),
+                    ..SampleServerConfig::default()
+                },
+            )
+            .is_err(),
+            "control-byte session in SampleServerConfig MUST fail closed"
+        );
 
         let unbacked_native = send_raw_unix(
             &sock1,

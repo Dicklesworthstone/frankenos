@@ -127,12 +127,32 @@ on Linux. Each value needs a second witness before the probe keeps it:
 - The trace recorder names the tty requests and the exit numbers. Raw requests
   must behave as `ioctl_tty(2)` says on a pseudo-terminal and fail with ENOTTY
   on a regular file.
+- The process constants (`fos-tak1`) come from children the probe starts. The
+  descriptor flag is what `F_GETFD` reports for a close-on-exec duplicate. The
+  wait option is the one with which `wait4` returns at once while the child
+  still runs. The clone flags are those of the C library's `posix_spawn`. One
+  signal is the one the parent receives when a child ends, and the other is in
+  the wait status of a child that read an unmapped address.
+- The socket types are what the C library passes for a pair or a socket it was
+  asked for. On a pair of the third type, reads must return one message each,
+  drop what does not fit, and find the end after the peer closed.
+
+- The trace recorder names each signal, mask operation, handler and flag that
+  a bare call passes (`fos-m9w0`). What a signal then does to a child that has
+  said nothing must be what `signal(7)` says, and what an action's flag does,
+  tried with and without it, what `sigaction(2)` says.
+- The places in a handler's frame come from a short program for each ISA,
+  `scripts/probe_signal_<isa>.s`. It faults with a known value in every
+  register, and its handler keeps the frame. A place must be the only one that
+  holds its register's value. After the handler changes the bytes there, the
+  return must change that register and no other.
 
 In either case the C library's constant must name the same value.
 `registries/linux_abi_constants.json` retains one observation per ISA, from two
 runs on each of two boots. Rows sourced `probe:constants-v1-<isa>` must equal
 their own ISA's retained value, and each observed value needs a row. The
-values agree on both ISAs except the exit numbers. The process-exit
+values agree on both ISAs except the exit numbers, the frame of a signal
+handler and the least size of its stack. The process-exit
 calls stay absent.
 
 The generator writes the per-architecture tables (`x86_64.rs` and `aarch64.rs`)

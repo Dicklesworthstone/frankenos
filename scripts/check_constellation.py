@@ -633,7 +633,7 @@ def validate_lock_and_plan(
             )
             continue
         for cmp_key in ("plan_row", "class", "role", "first_gate", "audited"):
-            if got.get(cmp_key) != exp[cmp_key]:
+            if type(got.get(cmp_key)) is not type(exp[cmp_key]) or got.get(cmp_key) != exp[cmp_key]:
                 errors.append(
                     make_error(
                         "PlanDrift",
@@ -644,11 +644,12 @@ def validate_lock_and_plan(
                         observed=got.get(cmp_key),
                     )
                 )
-        if exp["unpublished_count"] != got.get("unpublished_count", 0):
+        got_unpub = got.get("unpublished_count", 0)
+        if type(got_unpub) is not int or exp["unpublished_count"] != got_unpub:
             errors.append(
                 make_error(
                     "UnpublishedGroupCountDrift",
-                    f"project {pid!r} unpublished_count expected {exp['unpublished_count']}, got {got.get('unpublished_count', 0)}",
+                    f"project {pid!r} unpublished_count expected {exp['unpublished_count']}, got {got_unpub!r}",
                     project=pid,
                 )
             )
@@ -747,9 +748,10 @@ def validate_lock_and_plan(
                         ucr=uid,
                     )
                 )
-        elif state == "closed-with-consumer-evidence" and not str(
-            ucr.get("consumer_evidence", "")
-        ).strip():
+        elif state == "closed-with-consumer-evidence" and (
+            not isinstance(ucr.get("consumer_evidence"), str)
+            or not ucr["consumer_evidence"].strip()
+        ):
             errors.append(
                 make_error(
                     "UnprovenUcrClosure",
@@ -1841,9 +1843,24 @@ def _load_json_probe(path: Path, label: str) -> tuple[dict[str, Any] | None, dic
             path=str(path),
             probe=label,
         )
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_reject_constant,
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         return None, make_error(
             "InvalidProbeJson",
             f"Failed to parse {label} JSON {path}: {exc}",

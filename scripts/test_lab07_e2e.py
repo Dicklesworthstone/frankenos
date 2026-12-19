@@ -335,6 +335,24 @@ class Lab07UnitTests(unittest.TestCase):
             self.assertEqual(rep_bad["reason_code"], "DENOMINATOR_SHRINKAGE_DETECTED")
             self.assertFalse(rep_bad["scored"])
 
+            # Duplicate JSON key shadowing hard-failure with passed must fail closed (exit 2)!
+            dup_obs = Path(td) / "dup_obs.json"
+            dup_obs.write_text('[{"case_id":"t0-busybox-ash-pipeline","outcome":"hard-failure","outcome":"passed"}]', encoding="utf-8")
+            proc_dup = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER), "--roster", str(lab07.DEFAULT_ROSTER_PATH), "--observations", str(dup_obs)],
+                cwd=str(ROOT), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_dup.returncode, 2)
+
+            # Bool floor_pct_target or non-bool mandatory_tier0 in TOML must be refused cleanly.
+            bool_floor = Path(td) / "bool_floor.toml"
+            bool_floor.write_text(
+                lab07.DEFAULT_ROSTER_PATH.read_text(encoding="utf-8").replace("floor_pct_target = 90.0", "floor_pct_target = true", 1),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                lab07.load_roster_toml(bool_floor)
+
     def test_reconciler_rejects_omitted_duplicate_foreign_and_mixed_attempt_events(self) -> None:
         sample_cases = (("c1", "fos-9ydw"), ("c2", "fos-fbo0"))
         valid = [

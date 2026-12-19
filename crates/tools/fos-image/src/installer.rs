@@ -372,6 +372,8 @@ pub fn compare_independent_builds(
         Some("target_arch".to_string())
     } else if spec_a.init_elf != spec_b.init_elf {
         Some("init_elf".to_string())
+    } else if spec_a.program != spec_b.program {
+        Some("program".to_string())
     } else if spec_a.format_table_sha256 != spec_b.format_table_sha256 {
         Some("format_table".to_string())
     } else if spec_a.signing_seed != spec_b.signing_seed {
@@ -499,6 +501,7 @@ fn spec_for(arch: Arch, version: &str, lock_tag: &[u8]) -> ImageBuildSpec {
     ImageBuildSpec {
         arch,
         init_elf: None,
+        program: None,
         version: version.to_string(),
         build_id: format!("rel01-g3-{}-{version}", arch.as_str()),
         slot_generation: 1,

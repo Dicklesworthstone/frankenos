@@ -212,14 +212,34 @@ class Gov03UnitTests(unittest.TestCase):
         )
         self.assertEqual([e["code"] for e in c_errs], ["CCensusInstanceMismatch"])
 
-        # 3. Dangling open_ucrs and bool plan_row rejected.
+        # 3. Dangling open_ucrs, bool plan_row, int audited, bool unpublished_count, and null consumer_evidence rejected.
         mut_lock = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
         mut_lock["project"][0]["open_ucrs"] = ["UCR-999"]
         mut_lock["project"][0]["plan_row"] = True
+        mut_lock["project"][0]["audited"] = 1
+        mut_lock["project"][0]["unpublished_count"] = False
+        mut_lock["ucr"][0]["state"] = "closed-with-consumer-evidence"
+        mut_lock["ucr"][0]["consumer_evidence"] = None
         lock_errs, _ = cc.validate_lock_and_plan(mut_lock, plan_text)
         codes = {e["code"] for e in lock_errs}
         self.assertIn("UnknownProjectUcr", codes)
         self.assertIn("InvalidPlanRow", codes)
+        self.assertIn("PlanDrift", codes)
+        self.assertIn("UnpublishedGroupCountDrift", codes)
+        self.assertIn("UnprovenUcrClosure", codes)
+
+        # 4. Duplicate JSON keys and NaN constants in probe JSON files are rejected.
+        with tempfile.TemporaryDirectory(prefix="fos-gov03-json-") as td:
+            dup_p = Path(td) / "dup.json"
+            dup_p.write_text('{"projects":[],"projects":[]}', encoding="utf-8")
+            _, err_dup = cc._load_json_probe(dup_p, "candidate_inventory")
+            self.assertIsNotNone(err_dup)
+            self.assertEqual(err_dup["code"], "InvalidProbeJson")
+            nan_p = Path(td) / "nan.json"
+            nan_p.write_text('{"projects":[NaN]}', encoding="utf-8")
+            _, err_nan = cc._load_json_probe(nan_p, "candidate_inventory")
+            self.assertIsNotNone(err_nan)
+            self.assertEqual(err_nan["code"], "InvalidProbeJson")
 
 
 # ---------------------------------------------------------------------------

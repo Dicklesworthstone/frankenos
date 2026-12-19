@@ -1162,6 +1162,8 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
             if first
                 || !second
                 || ipc.transfer_endpoint(c_fast) != Err(ChannelError::SharedRingNonTransferable)
+                || ipc.ring_channel_upgrade(c_fast, ok_req)
+                    != Err(ChannelError::UpgradeParameterMismatch)
             {
                 return Err("DEC-53 shared ring handshake/non-transferable rule failed".into());
             }
@@ -1794,6 +1796,46 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             let (buf_slot, old_gen) = ring
                 .register_buffer(0x400, 4096, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
+            // O(1) range check rejects a giant writable buffer overlapping authoritative pages!
+            if ring.register_buffer(0x1, u32::MAX, true, &mut alloc)
+                != Err(RingError::WritableAliasToAuthoritativePage)
+            {
+                return Err("huge overlapping writable buffer was not rejected in O(1)".into());
+            }
+            // Linked chain referencing the same registered buffer twice MUST fail closed!
+            let mut dup_ring =
+                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            let (dup_slot, dup_gen) = dup_ring
+                .register_buffer(0x400, 4096, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = dup_ring
+                .user_publish_sqe(Sqe {
+                    user_data: 800,
+                    flags: SQE_FLAG_LINK,
+                    op: SqeOp::ReadRegisteredBuf {
+                        buf_slot: dup_slot,
+                        buf_gen: dup_gen,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = dup_ring
+                .user_publish_sqe(Sqe {
+                    user_data: 801,
+                    flags: 0,
+                    op: SqeOp::ReadRegisteredBuf {
+                        buf_slot: dup_slot,
+                        buf_gen: dup_gen,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            if dup_ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                != Err(RingError::BufferInUseByReader)
+            {
+                return Err("duplicate buf_slot in LINK chain was not rejected".into());
+            }
             // Submit a registered-buffer read + a multishot timer!
             let _ = ring
                 .user_publish_sqe(Sqe {
@@ -3063,7 +3105,35 @@ fn cmd_nuc20(case_id: &str) -> Result<(), String> {
 fn cmd_nuc12(case_id: &str) -> Result<(), String> {
     match case_id {
         "fos-3c5l-saturate-ordinary-preserve-handle-allow-teardown" => {
-            nuc02_steps::run_steps("fos-3c5l", nuc12_reserve_steps)
+            nuc02_steps::run_steps("fos-3c5l", nuc12_reserve_steps)?;
+            // Regression: failed `audited_sync_handle_move` MUST release its internal ordinary
+            // reservation so the sole ordinary slot is never leaked!
+            let mut u = AllocBudget::unlimited();
+            let mut rt =
+                EvidenceRuntime::try_new(1, 1, 1, 1, &mut u).map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(0, None, 0, &mut u)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(1, Some(0), 1, &mut u)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.add_region_node(2, Some(0), 2, &mut u)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_handle(9, 1, ObjectKind::File, &mut u)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_zone(1, 0, 2 * AUDIT_RECORD_BYTES, &mut u)
+                .map_err(|e| format!("{e:?}"))?;
+            if rt.audited_sync_handle_move(1, 9, 1, 999, true, &mut u)
+                != Err(EvidenceError::InvalidRegion)
+                || rt.audited_sync_handle_move(1, 9, 2, 1, true, &mut u)
+                    != Err(EvidenceError::HandleNotOwnedByCaller)
+            {
+                return Err("expected InvalidRegion/HandleNotOwnedByCaller rollback".into());
+            }
+            // Sole ordinary slot MUST remain available after rollback!
+            let res = rt
+                .try_reserve_ordinary_sync(1, &mut u)
+                .map_err(|e| format!("leaked audit reservation after failure: {e:?}"))?;
+            let _ = res;
+            Ok(())
         }
         "fos-14yn-telemetry-overflow-audit-degraded-and-scoped-enum" => {
             nuc02_steps::run_steps("fos-14yn", nuc12_inspect_steps)
@@ -6300,6 +6370,32 @@ fn cmd_nuc16(case_id: &str) -> Result<(), String> {
             {
                 return Err("core-depth timeout did not escalate cleanly to crashpack".into());
             }
+            // Regression: wrong-instance thread in `inject_component_fault` fails closed, and
+            // faulting an instance while a sibling thread holds `core_depth > 0` escalates!
+            let inst3 = rt
+                .create_instance(3, 3, 0x3000_0000, 16, 1000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let inst4 = rt
+                .create_instance(4, 4, 0x4000_0000, 16, 1000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_thread(31, inst3, 0xC031, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_thread(32, inst3, 0xC032, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            rt.register_thread(41, inst4, 0xC041, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rt.inject_component_fault(inst3, 41, ComponentFaultKind::Panic, &mut alloc)
+                != Err(ContainmentError::CrossArenaAccessDenied)
+            {
+                return Err("cross-instance thread fault was not denied".into());
+            }
+            rt.enter_core_mutation(32).map_err(|e| format!("{e:?}"))?;
+            if rt.inject_component_fault(inst3, 31, ComponentFaultKind::Panic, &mut alloc)
+                != Err(ContainmentError::CoreFaultEscalated)
+                || rt.core_state_dirty()
+            {
+                return Err("sibling core_depth > 0 fault did not escalate to crashpack".into());
+            }
             rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-d7z2\",\"case\":\"{case_id}\",\"safe_completion_ok\":true,\"crashpacks\":1,\"partial_state_exposed\":false}}"
@@ -6989,6 +7085,46 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
                 return Err("unpinned quarantined frame was not scrubbed and freed".into());
             }
             pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            // Regression: failed writeback on an already-quarantined frame with pin_count == 0
+            // MUST release the frame back to Free instead of permanently leaking it!
+            let mut pc2 =
+                PageCacheRuntime::try_new(4, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc2.register_zone(1, 4, 4, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mg2 = pc2
+                .register_mount(1, 4, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let v2 = pc2
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 1,
+                        mount_gen: mg2,
+                        inode_id: 91,
+                    },
+                    91,
+                    2,
+                    1,
+                    1,
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let h2 = pc2
+                .open_handle(v2, true, true, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            pc2.write_via_handle(h2, 1, 0, b"INFLIGHT-WB", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let wb2 = pc2
+                .begin_writeback(v2, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = pc2.truncate_via_handle(h2, 1).map_err(|e| format!("{e:?}"))?;
+            let _ = pc2
+                .complete_writeback(wb2, false)
+                .map_err(|e| format!("{e:?}"))?;
+            if pc2.free_frame_count() != 4 {
+                return Err("quarantined frame leaked after failed writeback".into());
+            }
+            pc2.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-ejlt\",\"case\":\"{case_id}\",\"quarantined\":true,\"scrubbed\":true,\"free_restored\":8}}"
             );
@@ -9294,6 +9430,49 @@ fn cmd_sta01(case_id: &str) -> Result<(), String> {
             let reclaimed = ws.reclaim_segment(1).map_err(|e| format!("{e:?}"))?;
             let (intents2, cnt2) = ws.recover_unresolved_intents();
             let reclaim_after_ckpt_ok = reclaimed == 1 && cnt2 == 1 && intents2[0] == 777;
+            // Regression: an UNFLUSHED receipt in segment 2 MUST NOT allow reclaiming segment 1's
+            // uncheckpointed intent (otherwise a crash drops the receipt and loses the intent!).
+            let mut ws_unflushed = WitnessStore::new(42, 32, 8);
+            let _ = ws_unflushed
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::EffectIntent(888),
+                    b"intent-888",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ws_unflushed
+                .publish_commit_slot(true)
+                .map_err(|e| format!("{e:?}"))?;
+            ws_unflushed.advance_segment();
+            let _ = ws_unflushed
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Async,
+                    WitnessKind::EffectReceipt(888),
+                    b"receipt-888-volatile",
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            if ws_unflushed.reclaim_segment(1)
+                != Err(WitnessError::UnresolvedIntentPinned { intent_id: 888 })
+            {
+                return Err(
+                    "fos-uh8b unflushed volatile receipt prematurely allowed segment reclamation"
+                        .into(),
+                );
+            }
             if !(reclaim_blocked_unpinned && intent_recovered && reclaim_after_ckpt_ok) {
                 return Err("fos-uh8b checkpoint/unresolved-intent pinning failed".into());
             }
@@ -10530,6 +10709,20 @@ fn cmd_rtm01(case_id: &str) -> Result<(), String> {
             let vf = rt
                 .vfork_hybrid(10, 1, 12, 1, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
+            // Un-exec'd vfork child MUST NOT escape the gateway fence via fork/clone/nested vfork!
+            if rt.fork_hybrid(12, 1, 99, 1, &mut alloc)
+                != Err(HybridError::VforkGatewayFencedBeforeExec)
+                || rt.clone_thread(12, 1, 2, 0x9999, &mut alloc)
+                    != Err(HybridError::VforkGatewayFencedBeforeExec)
+                || rt.vfork_hybrid(12, 1, 98, 1, &mut alloc)
+                    != Err(HybridError::VforkGatewayFencedBeforeExec)
+            {
+                return Err("fos-zl1b vfork child escaped pre-exec fence via child spawn".into());
+            }
+            // Sibling thread (10, 2) suspended in its own vfork must stay suspended when (12, 1) execs!
+            let _vf_sib = rt
+                .vfork_hybrid(10, 2, 13, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
             let vfork_gateway_fenced_before_exec = rt.attempt_native_gateway(12, 1, vf.control_gen)
                 == Err(HybridError::VforkGatewayFencedBeforeExec)
                 && rt
@@ -10538,6 +10731,16 @@ fn cmd_rtm01(case_id: &str) -> Result<(), String> {
                     .suspended_for_vfork;
             let after_exec = rt
                 .exec_after_vfork(12, 1, ProcessPersona::Hybrid, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if !rt
+                .worker(10, 2)
+                .map_err(|e| format!("{e:?}"))?
+                .suspended_for_vfork
+            {
+                return Err("fos-zl1b exec_after_vfork prematurely resumed sibling vfork thread".into());
+            }
+            let _ = rt
+                .exec_after_vfork(13, 1, ProcessPersona::Hybrid, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let vfork_post_exec_hybrid_allowed = after_exec.control_gen > vf.control_gen
                 && rt.attempt_native_gateway(12, 1, vf.control_gen)
@@ -10811,6 +11014,10 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
             let dma = rt
                 .begin_pinned_dma_send(s, 4096, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
+            // Overflowing DMA byte counter must fail closed without polluting dma_pins or counts.
+            if rt.begin_pinned_dma_send(s, u64::MAX, &mut alloc) != Err(SocketError::InvalidDma) {
+                return Err("fos-j6mu overflowing pinned DMA byte_len was not rejected".into());
+            }
             let st1 = rt.close_region(1).map_err(|e| format!("{e:?}"))?;
             let r1 = rt.region(1).map_err(|e| format!("{e:?}"))?;
             let draining_while_pinned = st1 == RegionNetLifecycle::DrainingDmaPinned;
@@ -11255,6 +11462,40 @@ fn cmd_sto04(case_id: &str) -> Result<(), String> {
             let found = m
                 .lookup_miss(0x6001, lsn, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
+            // Regression: negative-cached name created via MetaBatchAtomic MUST be evicted on
+            // commit + apply so verify_invariants never observes a stale negative cache entry!
+            if m.lookup_miss(0x7777, lsn, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+                .is_some()
+                || m.negative_cache().len() != 1
+            {
+                return Err("expected negative cache entry for 0x7777".into());
+            }
+            let g1 = m.reserve_slot(1, 602, 0).map_err(|e| format!("{e:?}"))?;
+            let r1 = StagingRef::freeze(
+                1,
+                1,
+                1,
+                g1,
+                602,
+                m.namespace_version(),
+                MutationKind::MetaBatchAtomic {
+                    ops_count: 2,
+                    root_hash: 0x7777,
+                },
+                0x6662,
+                0,
+                0xC602,
+            );
+            m.submit_prepared(r1).map_err(|e| format!("{e:?}"))?;
+            let (lsn2, _) = m
+                .commit_cas(1, g1, 602, 0x6662, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            m.deliver_shard_verdict(0, lsn2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if !m.negative_cache().is_empty() {
+                return Err("MetaBatchAtomic did not evict stale negative cache entry".into());
+            }
             m.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(parked && neg_empty && found == Some(61) && m.negative_cache().is_empty()) {
                 return Err("fos-j88i invariant mismatch".into());
@@ -11589,6 +11830,48 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
                 .trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc)
                 == Err(DrvError::RestartLimitExceeded);
             fw.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            // Regression: multi-function isolation group crash MUST quarantine sibling DMA + mask
+            // sibling IRQ, deny direct MMIO/DMA while quarantined, and retire BOTH on trusted reset!
+            let mut fw2 = DriverFramework::new();
+            fw2.discover_function(10, 0x0200, 1, 7, true, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw2.discover_function(11, 0x0201, 1, 7, true, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let tg2 = fw2.topology_gen();
+            fw2.admit_isolation_group(&[10, 11], tg2)
+                .map_err(|e| format!("{e:?}"))?;
+            fw2.bind_irq(10, 10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw2.bind_irq(11, 11, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw2.interrupt_arm(11, 0).map_err(|e| format!("{e:?}"))?;
+            fw2.alloc_dma_slot(21, 11, 0x400, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw2.sync_for_device(21, 11, DmaDir::ToDevice)
+                .map_err(|e| format!("{e:?}"))?;
+            let ep2 = fw2
+                .crash_and_quarantine(10, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let sib_quarantined = matches!(
+                fw2.dma_slot(21).map(|s| s.owner),
+                Some(SlotOwner::Quarantined { func_id: 11, epoch }) if epoch == ep2
+            );
+            let sib_irq_masked = fw2.irq(11).is_some_and(|i| i.masked);
+            let mmio_blocked =
+                fw2.request_direct_mmio_map(11) == Err(DrvError::ProtectedRegisterTrapped);
+            let dma_blocked =
+                fw2.device_dma_transfer(21, 11, None) == Err(DrvError::SlotOwnershipViolation);
+            let _ = fw2
+                .trusted_reset_and_restore_routing(10, true, true, true, true, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            fw2.release_quarantined_slot(21)
+                .map_err(|e| format!("{e:?}"))?;
+            fw2.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            if !(sib_quarantined && sib_irq_masked && mmio_blocked && dma_blocked) {
+                return Err(
+                    "multi-function isolation group crash/quarantine regression failed".into(),
+                );
+            }
             if !(quarantined
                 && untrusted_refused
                 && prem_reuse
@@ -12542,11 +12825,33 @@ fn cmd_gft07(case_id: &str) -> Result<(), String> {
             let (http_out, http_body) = run_busybox_http_fetch(peer, req, &http_frags, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
 
-            // 3. Negative control: truncated HTTP body MUST be rejected!
+            // 3. Negative controls: truncated body and HTTP framing smuggling MUST be rejected!
             let trunc_frags: [&[u8]; 2] =
                 [b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", b"short"];
             let trunc_rejected = run_busybox_http_fetch(peer, req, &trunc_frags, &mut alloc).err()
                 == Some(GraftSockError::HttpTruncated);
+            let spoof_hdr: [&[u8]; 1] =
+                [b"HTTP/1.1 200 OK\r\nX-Note: Content-Length: 5\r\n\r\nhello"];
+            let dup_cl: [&[u8]; 1] =
+                [b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 2\r\n\r\nhello"];
+            let te_cl: [&[u8]; 1] = [
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello",
+            ];
+            let lower_cl: [&[u8]; 1] = [b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"];
+            let lower_ok = match run_busybox_http_fetch(peer, req, &lower_cl, &mut alloc) {
+                Ok((o, b)) => o.content_length == 5 && b.as_slice() == b"hello",
+                Err(_) => false,
+            };
+            if run_busybox_http_fetch(peer, req, &spoof_hdr, &mut alloc).err()
+                != Some(GraftSockError::HttpMalformed)
+                || run_busybox_http_fetch(peer, req, &dup_cl, &mut alloc).err()
+                    != Some(GraftSockError::HttpMalformed)
+                || run_busybox_http_fetch(peer, req, &te_cl, &mut alloc).err()
+                    != Some(GraftSockError::HttpMalformed)
+                || !lower_ok
+            {
+                return Err("fos-p3cu HTTP header smuggling/case-insensitivity check failed".into());
+            }
 
             if !(echo_rc == 0
                 && echoed.as_slice() == payload

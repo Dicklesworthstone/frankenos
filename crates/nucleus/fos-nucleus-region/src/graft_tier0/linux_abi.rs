@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: f8fc53bfeef27b418d5fa9f482e784c2fdae84bcfbf00486f70c2181c1455f75
+//! Registry SHA-256: 4a047cfa28008b14fc99fd27d8a750f4fed8e102e398ad42eda05704022567d3
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -1298,6 +1298,36 @@ pub mod x86_64 {
         pub const ARCH_GET_FS: u64 = 4099;
     }
 
+    pub mod altstack {
+        pub const MINSIGSTKSZ: usize = 2048;
+    }
+
+    pub mod signal_frame {
+        pub const FRAME_INFO: usize = 312;
+        pub const FRAME_CONTEXT: usize = 8;
+        pub const FRAME_STACK: usize = 24;
+        pub const FRAME_MASK: usize = 304;
+        pub const FRAME_R0: usize = 152;
+        pub const FRAME_R1: usize = 160;
+        pub const FRAME_R2: usize = 144;
+        pub const FRAME_R3: usize = 136;
+        pub const FRAME_R5: usize = 128;
+        pub const FRAME_R6: usize = 120;
+        pub const FRAME_R7: usize = 112;
+        pub const FRAME_R8: usize = 48;
+        pub const FRAME_R9: usize = 56;
+        pub const FRAME_R10: usize = 64;
+        pub const FRAME_R11: usize = 72;
+        pub const FRAME_R12: usize = 80;
+        pub const FRAME_R13: usize = 88;
+        pub const FRAME_R14: usize = 96;
+        pub const FRAME_R15: usize = 104;
+        pub const FRAME_SP: usize = 168;
+        pub const FRAME_PC: usize = 176;
+        pub const FRAME_FLAGS: usize = 184;
+        pub const FRAME_FP: usize = 232;
+    }
+
     pub mod layout {
         pub mod stat {
             pub const STRIDE: usize = 144;
@@ -1687,6 +1717,44 @@ pub mod aarch64 {
         pub const AUDIT_ARCH: u32 = 3221225655;
     }
 
+    pub mod altstack {
+        pub const MINSIGSTKSZ: usize = 5120;
+    }
+
+    pub mod signal_frame {
+        pub const FRAME_INFO: usize = 0;
+        pub const FRAME_CONTEXT: usize = 128;
+        pub const FRAME_STACK: usize = 144;
+        pub const FRAME_MASK: usize = 168;
+        pub const FRAME_R0: usize = 312;
+        pub const FRAME_R1: usize = 320;
+        pub const FRAME_R2: usize = 328;
+        pub const FRAME_R3: usize = 336;
+        pub const FRAME_R5: usize = 352;
+        pub const FRAME_R6: usize = 360;
+        pub const FRAME_R7: usize = 368;
+        pub const FRAME_R8: usize = 376;
+        pub const FRAME_R9: usize = 384;
+        pub const FRAME_R10: usize = 392;
+        pub const FRAME_R11: usize = 400;
+        pub const FRAME_R12: usize = 408;
+        pub const FRAME_R13: usize = 416;
+        pub const FRAME_R14: usize = 424;
+        pub const FRAME_R15: usize = 432;
+        pub const FRAME_SP: usize = 560;
+        pub const FRAME_PC: usize = 568;
+        pub const FRAME_FLAGS: usize = 576;
+        pub const FRAME_FP: usize = 592;
+    }
+
+    pub mod signal_fp {
+        pub const FPSIMD_MAGIC: u32 = 1179680769;
+        pub const FPSIMD_SIZE: u32 = 528;
+        pub const FPSIMD_FPSR: u32 = 8;
+        pub const FPSIMD_FPCR: u32 = 12;
+        pub const FPSIMD_VREGS: u32 = 16;
+    }
+
     pub mod layout {
         pub mod stat {
             pub const STRIDE: usize = 128;
@@ -1748,13 +1816,17 @@ pub mod common {
         pub const O_APPEND: u64 = 1024;
         pub const O_NONBLOCK: u64 = 2048;
         pub const O_CLOEXEC: u64 = 524288;
+        pub const O_EXCL: u64 = 128;
     }
 
     pub mod errno {
         pub const EPERM: i64 = 1;
         pub const ENOENT: i64 = 2;
+        pub const ESRCH: i64 = 3;
         pub const EINTR: i64 = 4;
         pub const EIO: i64 = 5;
+        pub const E2BIG: i64 = 7;
+        pub const ENOEXEC: i64 = 8;
         pub const EBADF: i64 = 9;
         pub const ECHILD: i64 = 10;
         pub const EAGAIN: i64 = 11;
@@ -1765,8 +1837,10 @@ pub mod common {
         pub const ENOTDIR: i64 = 20;
         pub const EISDIR: i64 = 21;
         pub const EINVAL: i64 = 22;
+        pub const ENFILE: i64 = 23;
         pub const EMFILE: i64 = 24;
         pub const ENOTTY: i64 = 25;
+        pub const EFBIG: i64 = 27;
         pub const ENOSPC: i64 = 28;
         pub const ESPIPE: i64 = 29;
         pub const EROFS: i64 = 30;
@@ -1776,13 +1850,17 @@ pub mod common {
         pub const ENOTEMPTY: i64 = 39;
         pub const ENOTSOCK: i64 = 88;
         pub const EDESTADDRREQ: i64 = 89;
+        pub const EMSGSIZE: i64 = 90;
         pub const EPROTONOSUPPORT: i64 = 93;
         pub const EOPNOTSUPP: i64 = 95;
         pub const EAFNOSUPPORT: i64 = 97;
         pub const EADDRINUSE: i64 = 98;
+        pub const ECONNRESET: i64 = 104;
         pub const EISCONN: i64 = 106;
         pub const ENOTCONN: i64 = 107;
+        pub const ETIMEDOUT: i64 = 110;
         pub const ECONNREFUSED: i64 = 111;
+        pub const ENXIO: i64 = 6;
     }
 
     pub mod dirfd {
@@ -1821,6 +1899,7 @@ pub mod common {
     pub mod sock {
         pub const SOCK_STREAM: u64 = 1;
         pub const SOCK_DGRAM: u64 = 2;
+        pub const SOCK_SEQPACKET: u64 = 5;
     }
 
     pub mod epoll {
@@ -1836,6 +1915,18 @@ pub mod common {
     pub mod clock {
         pub const CLOCK_REALTIME: u64 = 0;
         pub const CLOCK_MONOTONIC: u64 = 1;
+        pub const CLOCK_MONOTONIC_RAW: u64 = 4;
+        pub const CLOCK_REALTIME_COARSE: u64 = 5;
+        pub const CLOCK_MONOTONIC_COARSE: u64 = 6;
+        pub const CLOCK_BOOTTIME: u64 = 7;
+    }
+
+    pub mod timer_flag {
+        pub const TIMER_ABSTIME: u64 = 1;
+    }
+
+    pub mod timerfd_flag {
+        pub const TFD_TIMER_ABSTIME: u64 = 1;
     }
 
     pub mod prctl {
@@ -1888,5 +1979,101 @@ pub mod common {
         pub const MAP_PRIVATE: u64 = 2;
         pub const MAP_FIXED: u64 = 16;
         pub const MAP_ANONYMOUS: u64 = 32;
+    }
+
+    pub mod fd_flag {
+        pub const FD_CLOEXEC: u64 = 1;
+    }
+
+    pub mod wait {
+        pub const WNOHANG: u64 = 1;
+        pub const WUNTRACED: u64 = 2;
+        pub const WCONTINUED: u64 = 8;
+    }
+
+    pub mod clone {
+        pub const CLONE_VM: u64 = 256;
+        pub const CLONE_VFORK: u64 = 16384;
+    }
+
+    pub mod signal {
+        pub const SIGCHLD: u64 = 17;
+        pub const SIGSEGV: u64 = 11;
+        pub const SIGKILL: u64 = 9;
+        pub const SIGPIPE: u64 = 13;
+        pub const SIGALRM: u64 = 14;
+        pub const SIGCONT: u64 = 18;
+        pub const SIGURG: u64 = 23;
+        pub const SIGWINCH: u64 = 28;
+        pub const SIGSTOP: u64 = 19;
+        pub const SIGTSTP: u64 = 20;
+        pub const SIGTTIN: u64 = 21;
+        pub const SIGTTOU: u64 = 22;
+    }
+
+    pub mod sigmask {
+        pub const SIG_BLOCK: u64 = 0;
+        pub const SIG_UNBLOCK: u64 = 1;
+        pub const SIG_SETMASK: u64 = 2;
+    }
+
+    pub mod sig_handler {
+        pub const SIG_DFL: u64 = 0;
+        pub const SIG_IGN: u64 = 1;
+    }
+
+    pub mod sa_flag {
+        pub const SA_NOCLDSTOP: u64 = 1;
+        pub const SA_NOCLDWAIT: u64 = 2;
+        pub const SA_SIGINFO: u64 = 4;
+        pub const SA_RESTORER: u64 = 67108864;
+        pub const SA_ONSTACK: u64 = 134217728;
+        pub const SA_RESTART: u64 = 268435456;
+        pub const SA_NODEFER: u64 = 1073741824;
+        pub const SA_RESETHAND: u64 = 2147483648;
+    }
+
+    pub mod si_code {
+        pub const SI_USER: i32 = 0;
+        pub const SI_TKILL: i32 = -6;
+        pub const SI_KERNEL: i32 = 128;
+        pub const CLD_EXITED: i32 = 1;
+        pub const CLD_KILLED: i32 = 2;
+    }
+
+    pub mod ss_flag {
+        pub const SS_ONSTACK: u32 = 1;
+        pub const SS_DISABLE: u32 = 2;
+    }
+
+    pub mod sigaction {
+        pub const SIGACTION_HANDLER: usize = 0;
+        pub const SIGACTION_FLAGS: usize = 8;
+        pub const SIGACTION_RESTORER: usize = 16;
+        pub const SIGACTION_MASK: usize = 24;
+    }
+
+    pub mod siginfo {
+        pub const SIGINFO_SIGNO: usize = 0;
+        pub const SIGINFO_CODE: usize = 8;
+        pub const SIGINFO_PID: usize = 16;
+        pub const SIGINFO_UID: usize = 20;
+        pub const SIGINFO_STATUS: usize = 24;
+        pub const SIGINFO_SIZE: usize = 128;
+    }
+
+    pub mod altstack {
+        pub const STACK_SP: usize = 0;
+        pub const STACK_FLAGS: usize = 8;
+        pub const STACK_SIZE: usize = 16;
+    }
+
+    pub mod msg {
+        pub const MSG_DONTWAIT: u64 = 64;
+        pub const MSG_NOSIGNAL: u64 = 16384;
+    }
+
+    pub mod itimer {
+        pub const ITIMER_REAL: u64 = 0;
     }
 }

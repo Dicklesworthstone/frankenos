@@ -239,7 +239,7 @@ def check_gft01_tables(root: Path) -> list[str]:
     try:
         rows, digest = gen_abi.load_toml_strict(reg_path)
         graft_spec.check_registry(rows)
-        obs = json.loads(obs_path.read_text("utf-8"))
+        obs = _decode_unique(obs_path.read_text("utf-8"))
         for isa in ("x86_64", "aarch64"):
             extracted = gen_abi.validate_and_extract(rows, isa)
             module = gen_abi.render_rust_module(extracted, digest)
@@ -462,13 +462,17 @@ def run_case(
     return 2, f"unknown_case={case_id}", f"unknown case {case_id}"
 
 
+def _reject_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def _decode_unique(text: str) -> dict:
     def _unique(pairs):
         if len(pairs) != len(dict(pairs)):
             raise ValueError("duplicate JSON key")
         return dict(pairs)
 
-    return json.loads(text, object_pairs_hook=_unique)
+    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
 
 
 def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool = False) -> bool:
@@ -574,7 +578,10 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             replay_cmd=REPLAY_CMD,
             spec_bundle_sha256=bundle,
         )
-        if summary != want_summary:
+        if any(
+            type(summary[k]) is not type(v) or summary[k] != v
+            for k, v in want_summary.items()
+        ):
             raise ValueError("invalid g0-specs summary")
 
     return len(seen) == count and summary is not None
@@ -768,6 +775,13 @@ class G0SpecEvidenceTests(unittest.TestCase):
         # 5. Leaked canary -> failed.
         canary = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
         self.assertEqual(judge(log + "\n" + canary, 0, manifest, lane_row), "failed")
+
+        # 6. Float-spoofed summary count (13.0 == 13) and NaN JSON constant -> failed.
+        summary_line = lines[-1]
+        float_summary_log = "\n".join(lines[:-1] + [summary_line.replace(f'"passed": {len(CASES)}', f'"passed": {len(CASES)}.0')])
+        self.assertEqual(judge(float_summary_log, 0, manifest, lane_row), "failed")
+        nan_log = "\n".join(lines[:-1] + [summary_line.replace('"duplicates": []', '"duplicates": NaN')])
+        self.assertEqual(judge(nan_log, 0, manifest, lane_row), "failed")
 
     def test_notes_control_missing_failures_names_exact_incomplete_contract(self):
         with tempfile.TemporaryDirectory(prefix="fos-z8knu-notes-") as tmp:

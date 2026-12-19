@@ -111,6 +111,43 @@ fn fos_jgdi_interrupted_stream_retains_reservation_refuses_unfunded_continuation
         Err(ModelAdapterError::UnfundedContinuationRefused { .. })
     ));
     assert_eq!(adapter.transmitted_continuations, 1);
+
+    // Regression 3: zero-token reservation bypass MUST fail closed on start and continuation!
+    let zero_req = ModelRequest {
+        stream_id: "s-zero".into(),
+        scope_id: "scope-alpha".into(),
+        max_reserve_tokens: 0,
+        fields: valid_fields(),
+        prompt_cache_hint: None,
+    };
+    assert_eq!(
+        adapter.start_stream(&zero_req),
+        Err(ModelAdapterError::InsufficientTokenBudget {
+            requested: 0,
+            available: adapter.available_tokens("scope-alpha"),
+        })
+    );
+    assert!(matches!(
+        adapter.continue_interrupted_stream("s-1", &zero_req),
+        Err(ModelAdapterError::UnfundedContinuationRefused { .. })
+    ));
+
+    // Regression 4: continuing an InFlight stream (not interrupted/settled) MUST fail closed!
+    let live_cont = ModelRequest {
+        stream_id: "s-1-cont-child".into(),
+        scope_id: "scope-alpha".into(),
+        max_reserve_tokens: 10,
+        fields: valid_fields(),
+        prompt_cache_hint: None,
+    };
+    assert!(matches!(
+        adapter.continue_interrupted_stream("s-1-cont", &live_cont),
+        Err(ModelAdapterError::UnfundedContinuationRefused {
+            retained_reservation: 500,
+            ..
+        })
+    ));
+    assert_eq!(adapter.transmitted_continuations, 1);
 }
 
 #[test]

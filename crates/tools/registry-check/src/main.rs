@@ -176,11 +176,50 @@ fn collect_module_files(
     Ok(())
 }
 
+fn has_symlink_component_under(root_canon: &Path, rel: &Path) -> bool {
+    let mut cur = root_canon.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if fs::symlink_metadata(&cur)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+            std::path::Component::ParentDir => {
+                cur.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn path_has_symlink_escape(root: &Path, root_canon: &Path, src_path: &Path) -> bool {
+    if !src_path.is_absolute() {
+        return has_symlink_component_under(root_canon, src_path);
+    }
+    if let Ok(rel) = src_path.strip_prefix(root_canon) {
+        return has_symlink_component_under(root_canon, rel);
+    }
+    if let Ok(rel) = src_path.strip_prefix(root) {
+        return has_symlink_component_under(root_canon, rel);
+    }
+    src_path.is_symlink()
+}
+
 /// Scan explicit Cargo targets from `cargo metadata` (never inferring package or kind from directory names).
 fn scan_targets(
     root: &Path,
     targets: &[TargetEntry],
 ) -> Result<Vec<UnsafeSiteObservation>, String> {
+    let raw_root = root;
     let root = root
         .canonicalize()
         .map_err(|_| "cannot resolve workspace")?;
@@ -193,6 +232,7 @@ fn scan_targets(
         if !resolved.starts_with(&root)
             || !resolved.is_file()
             || path.is_symlink()
+            || path_has_symlink_escape(raw_root, &root, &t.src_path)
             || !seen.insert((&t.package, &t.target_kind, &t.target_name))
         {
             return Err("invalid target inventory".to_owned());
@@ -444,7 +484,7 @@ fn load_placement_units(
         } else {
             root_canon.join(&row.src_path)
         };
-        if joined.is_symlink() {
+        if joined.is_symlink() || path_has_symlink_escape(root, &root_canon, &row.src_path) {
             return Err("symlink in placement target source".to_owned());
         }
         let resolved = joined.canonicalize().map_err(|_| {

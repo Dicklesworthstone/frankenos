@@ -279,6 +279,47 @@ struct Plan<const N: usize> {
     vector: Option<u16>,
 }
 
+/// How long a request may take where there is a clock (`fos-w6o81`). A host
+/// may hold a disk still for seconds; a count of looks at the ring lasts as
+/// long as the processor is slow.
+pub const WAIT_NS: u64 = 30_000_000_000;
+/// Looks at a ring between two readings of the clock.
+const LOOKS_PER_READING: u32 = 1 << 16;
+
+/// What is left of one wait: time, or looks while no clock moves.
+struct Patience {
+    start: Option<u64>,
+    last: Option<u64>,
+    left: u32,
+}
+
+impl Patience {
+    fn start(regs: &mut impl Regs, left: u32) -> Self {
+        let start = regs.now();
+        Self {
+            start,
+            last: start,
+            left,
+        }
+    }
+
+    /// Whether the wait is over after `looks` more. A clock that is missing,
+    /// or that stood still since the last reading, costs the looks instead.
+    fn spent(&mut self, regs: &mut impl Regs, looks: u32) -> bool {
+        let now = regs.now();
+        match (self.start, now) {
+            (Some(start), Some(at)) if now > self.last => {
+                self.last = now;
+                at.saturating_sub(start) >= WAIT_NS
+            }
+            _ => {
+                self.left = self.left.saturating_sub(looks);
+                self.left == 0
+            }
+        }
+    }
+}
+
 /// One started function with its queues running under the guard.
 struct Session<const N: usize> {
     started: Started,
@@ -359,8 +400,9 @@ impl<const N: usize> Session<N> {
         Ok(())
     }
 
-    /// Poll `lane` a bounded number of times for its completion; when
-    /// waiting for interrupts, only after one more has been delivered.
+    /// Poll `lane` for its completion, for [`WAIT_NS`] or, without a clock,
+    /// `polls` times; when waiting for interrupts, only after one more has
+    /// been delivered.
     fn wait(
         &mut self,
         regs: &mut impl Regs,
@@ -369,14 +411,25 @@ impl<const N: usize> Session<N> {
         polls: u32,
     ) -> Result<Reaped, ProbeError> {
         if let Some(seen) = self.interrupts {
-            match regs.wait_interrupt() {
-                Some(delivered) if delivered > seen => self.interrupts = Some(delivered),
-                _ => return Err(ProbeError::NoInterrupt),
-            }
+            let mut patience = Patience::start(regs, 1);
+            self.interrupts = loop {
+                match regs.wait_interrupt() {
+                    Some(delivered) if delivered > seen => break Some(delivered),
+                    _ if patience.spent(regs, 1) => return Err(ProbeError::NoInterrupt),
+                    _ => {}
+                }
+            };
         }
-        for _ in 0..polls {
-            if let Some(done) = reap(&mut self.guard, mem, lane.queue, &mut self.budget)? {
-                return Ok(done);
+        let mut patience = Patience::start(regs, polls);
+        while patience.left > 0 {
+            let looks = patience.left.min(LOOKS_PER_READING);
+            for _ in 0..looks {
+                if let Some(done) = reap(&mut self.guard, mem, lane.queue, &mut self.budget)? {
+                    return Ok(done);
+                }
+            }
+            if patience.spent(regs, looks) {
+                break;
             }
         }
         Err(ProbeError::Timeout)

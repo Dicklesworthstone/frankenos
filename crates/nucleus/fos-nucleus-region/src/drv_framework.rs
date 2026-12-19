@@ -447,6 +447,11 @@ impl DriverFramework {
                 fm.domain_id = None;
             }
         }
+        for i in 0..self.irqs.len() {
+            if let Some(im) = self.irqs.get_mut(i) {
+                im.masked = true;
+            }
+        }
         self.topology_gen
     }
 
@@ -529,8 +534,15 @@ impl DriverFramework {
     }
 
     /// `fos-xkel`: Attempt direct MMIO mapping of the doorbell page — STRICTLY REFUSED when the
-    /// doorbell shares a host granule with protected registers (`SubpageProtectedAlias`)!
+    /// doorbell shares a host granule with protected registers (`SubpageProtectedAlias`) or when
+    /// the function is quarantined, permanently faulted, or lacks an active isolation domain!
     pub fn request_direct_mmio_map(&self, func_id: u32) -> Result<(), DrvError> {
+        let Some(f) = self.function(func_id) else {
+            return Err(DrvError::DeviceNotFound);
+        };
+        if f.quarantined || f.faulted_permanently || f.domain_id.is_none() {
+            return Err(DrvError::ProtectedRegisterTrapped);
+        }
         let Some(g) = self.register_grant(func_id) else {
             return Err(DrvError::DeviceNotFound);
         };
@@ -701,6 +713,12 @@ impl DriverFramework {
         func_id: u32,
         write_sentinel: Option<[u8; 8]>,
     ) -> Result<[u8; 8], DrvError> {
+        let Some(f) = self.function(func_id) else {
+            return Err(DrvError::DeviceNotFound);
+        };
+        if f.quarantined || f.faulted_permanently || !f.bus_mastering || f.domain_id.is_none() {
+            return Err(DrvError::SlotOwnershipViolation);
+        }
         let Some(pos) = self
             .slots
             .as_slice()
@@ -920,28 +938,37 @@ impl DriverFramework {
                 }
             }
         }
-        // Mask all interrupts for this function!
+        // Mask all interrupts for EVERY function in the quarantined isolation group!
         for i in 0..self.irqs.len() {
-            if let Some(im) = self.irqs.get_mut(i)
-                && im.func_id == func_id
-            {
+            let irq_fid = self.irqs.as_slice()[i].func_id;
+            let in_group = self.functions.as_slice().iter().any(|f| {
+                f.func_id == irq_fid
+                    && (f.func_id == func_id || (old_dom.is_some() && f.domain_id == old_dom))
+            });
+            if in_group && let Some(im) = self.irqs.get_mut(i) {
                 im.masked = true;
             }
         }
-        // Quarantine ALL live DMA slots held by driver or device for this function!
+        // Quarantine ALL live DMA slots held by driver or device for EVERY function in the group!
         for i in 0..self.slots.len() {
-            if let Some(sm) = self.slots.get_mut(i) {
-                match sm.owner {
-                    SlotOwner::Driver { func_id: fid }
-                    | SlotOwner::Device { func_id: fid, .. }
-                        if fid == func_id =>
-                    {
-                        sm.owner = SlotOwner::Quarantined {
-                            func_id,
-                            epoch: old_epoch,
-                        };
-                    }
-                    _ => {}
+            let slot_fid = match self.slots.as_slice()[i].owner {
+                SlotOwner::Driver { func_id: fid } | SlotOwner::Device { func_id: fid, .. } => {
+                    Some(fid)
+                }
+                _ => None,
+            };
+            if let Some(fid) = slot_fid
+                && let Some(member) = self.functions.as_slice().iter().find(|f| {
+                    f.func_id == fid
+                        && (f.func_id == func_id || (old_dom.is_some() && f.domain_id == old_dom))
+                })
+            {
+                let member_epoch = member.active_epoch;
+                if let Some(sm) = self.slots.get_mut(i) {
+                    sm.owner = SlotOwner::Quarantined {
+                        func_id: fid,
+                        epoch: member_epoch,
+                    };
                 }
             }
         }
@@ -1036,16 +1063,35 @@ impl DriverFramework {
         let old_dom = f.domain_id;
         let exhausted = f.faulted_permanently || f.restart_count > f.max_restarts;
 
-        // Record kernel retirement proof for `old_epoch`!
+        // Pre-reserve and record kernel retirement proofs for EVERY function in the isolation group!
+        let group_count = self
+            .functions
+            .as_slice()
+            .iter()
+            .filter(|m| m.func_id == func_id || (old_dom.is_some() && m.domain_id == old_dom))
+            .count();
         self.proofs
-            .try_push(
-                RetirementProof {
-                    func_id,
-                    retired_epoch: old_epoch,
-                },
-                budget,
-            )
+            .try_reserve(group_count, budget)
             .map_err(|_| DrvError::OutOfMemory)?;
+        for i in 0..self.functions.len() {
+            let m = self.functions.as_slice()[i];
+            if m.func_id == func_id || (old_dom.is_some() && m.domain_id == old_dom) {
+                let retired_epoch = if m.func_id == func_id {
+                    old_epoch
+                } else {
+                    m.active_epoch
+                };
+                self.proofs
+                    .try_push(
+                        RetirementProof {
+                            func_id: m.func_id,
+                            retired_epoch,
+                        },
+                        budget,
+                    )
+                    .map_err(|_| DrvError::OutOfMemory)?;
+            }
+        }
         if let Some(dm) = self.drains.get_mut(dpos) {
             dm.retirement_proven = true;
             dm.routing_restored = !exhausted;
@@ -1082,11 +1128,13 @@ impl DriverFramework {
                 fm.bus_mastering = true;
             }
         }
-        // Rebuild interrupt routing for the new epoch under function mask (no stale pending edges!).
+        // Rebuild interrupt routing for EVERY function in the group under function mask!
         for i in 0..self.irqs.len() {
-            if let Some(im) = self.irqs.get_mut(i)
-                && im.func_id == func_id
-            {
+            let irq_fid = self.irqs.as_slice()[i].func_id;
+            let in_group = self.functions.as_slice().iter().any(|m| {
+                m.func_id == irq_fid && (m.func_id == func_id || m.domain_id == Some(new_domain))
+            });
+            if in_group && let Some(im) = self.irqs.get_mut(i) {
                 im.epoch = new_epoch;
                 im.masked = true;
                 im.irq_seq = 0;

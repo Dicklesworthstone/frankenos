@@ -96,6 +96,38 @@ class Hst05UnitTests(unittest.TestCase):
         rc_r, res_r = hst05.judge_parity(bad_row)
         self.assertEqual((rc_r, res_r["error_code"]), (1, "MalformedRow"))
 
+        # Schema and side embedding labels must be strictly validated fail-closed.
+        for bad_schema in (True, 2, "1", None):
+            bs = hst05.build_matched_fixture()
+            bs["schema"] = bad_schema
+            rc_s, res_s = hst05.judge_parity(bs)
+            self.assertEqual((rc_s, res_s["error_code"]), (1, "MalformedBundle"))
+
+        spoof_h = hst05.build_matched_fixture()
+        spoof_h["hosted"]["embedding"] = "Native"
+        rc_sh, res_sh = hst05.judge_parity(spoof_h)
+        self.assertEqual((rc_sh, res_sh["error_code"]), (1, "EmbeddingMismatch"))
+
+        spoof_n = hst05.build_matched_fixture()
+        spoof_n["native"]["embedding"] = "Hosted"
+        rc_sn, res_sn = hst05.judge_parity(spoof_n)
+        self.assertEqual((rc_sn, res_sn["error_code"]), (1, "EmbeddingMismatch"))
+
+        # Duplicate JSON keys and non-finite JSON constants must fail closed via CLI.
+        tmp = Path(tempfile.mkdtemp(prefix="fos-hst05-json-"))
+        try:
+            dup_file = tmp / "dup.json"
+            dup_file.write_text('{"schema":1,"schema":2}', encoding="utf-8")
+            rc_dup, out_dup, _, _, _ = run_cli(dup_file, "CANARY_UNIT_HST05")
+            self.assertEqual((rc_dup, json.loads(out_dup)["error_code"]), (1, "MalformedJson"))
+
+            nan_file = tmp / "nan.json"
+            nan_file.write_text('{"schema":NaN}', encoding="utf-8")
+            rc_nan, out_nan, _, _, _ = run_cli(nan_file, "CANARY_UNIT_HST05")
+            self.assertEqual((rc_nan, json.loads(out_nan)["error_code"]), (1, "MalformedJson"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 def run_cli(input_path: Path, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()

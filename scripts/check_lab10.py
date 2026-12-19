@@ -1142,9 +1142,16 @@ def check_manifest(
             )
             continue
         replay = check_m1() if mid == "M1" else check_m2()
+        try:
+            bounds_match = (
+                json.dumps(rec["bounds"], sort_keys=True, allow_nan=False)
+                == json.dumps(replay["bounds"], sort_keys=True, allow_nan=False)
+            )
+        except (TypeError, ValueError):
+            bounds_match = False
         if (replay["status"] != "passed" or rec.get("mutant") != "none"
                 or states != replay["states_explored"] or rec["non_claims"] != replay["non_claims"]
-                or json.dumps(rec["bounds"], sort_keys=True) != json.dumps(replay["bounds"], sort_keys=True)):
+                or not bounds_match):
             mismatches.append(dict(code="ReplayMismatch", model_id=mid,
                                    expected="clean bounded replay with exact scope and count", observed="mismatch"))
 
@@ -1381,9 +1388,13 @@ def check_refinement(history: list[dict[str, object]], max_consecutive_stutters:
             elif kind == "RejectStaleAccess":
                 slot = req_int(ev, "slot")
                 attempted_gen = req_int(ev, "attempted_gen")
+                if attempted_gen <= 0:
+                    return fail(step, "ReorderedGeneration", f"attempted_gen {attempted_gen} must be positive")
                 sp = slots.get(slot)
                 if sp is None or (sp[0] and sp[1] <= attempted_gen):
                     return fail(step, "ReorderedGeneration", f"expected stale/retired handle on slot {slot}")
+                if "live_gen" in ev and req_int(ev, "live_gen") != sp[1]:
+                    return fail(step, "ReorderedGeneration", f"live_gen {ev.get('live_gen')} mismatches slot {slot} gen {sp[1]}")
             elif kind == "AcceptStaleAccess":
                 return fail(step, "ReorderedGeneration", "concrete trace accepted a stale handle generation")
             else:

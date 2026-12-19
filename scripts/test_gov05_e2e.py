@@ -374,7 +374,7 @@ def build_frame_log(manifest, arch, efi_digest):
     return "\n".join(lines)
 
 
-def build_rel_log(manifest, arch, efi_digest, builder):
+def build_rel_log(manifest, arch, efi_digest, builder, program):
     run_id = "rel01-" + uuid.UUID(manifest["run"]).hex
     machine, cpu = gate.frame.REL_PROFILE[arch]
     lines = []
@@ -392,10 +392,8 @@ def build_rel_log(manifest, arch, efi_digest, builder):
                 .replace(r"frames=([1-9][0-9]{0,5}) restored=\1", "frames=7153 restored=7153")
             )
             markers.append(prefix + concrete + " ok")
-        grant = "execute init=sealed" if case.startswith("dev-") else "validate init=withheld"
-        slot = [
-            f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
-            f"authority={grant} ok"] if case in gate.frame.REL_PROC else []
+        linux = case in gate.frame.REL_PROGRAM
+        slot = gate.frame.rel_slot_lines(case, arch, attempt, program)
         store = None if arch == "aarch64" and case == "raw-missing" else "6" * 64
         row = dict(
             run=run_id, tree=manifest["tree"], arch=arch, case=case, step=step, attempt=attempt,
@@ -403,8 +401,10 @@ def build_rel_log(manifest, arch, efi_digest, builder):
             stop="exit", returncode=0, efi_sha256=efi_digest, loader_sha256=efi_digest,
             image_sha256=hashlib.sha256(f"rel01:{arch}:{case}".encode()).hexdigest(),
             builder_sha256=builder, firmware_sha256="5" * 64, vars_template_sha256=store,
-            init_sha256="7" * 64, stack_depth=91232, marker_lines=markers, slot_lines=slot,
-            proc_lines=[f"FOS_PROC:exit arch={arch} attempt={attempt} {gate.frame.REL_PROC[case]}"]
+            init_sha256=None if linux else "7" * 64, program_sha256=program if linux else None,
+            stack_depth=91232, marker_lines=markers, slot_lines=slot,
+            proc_lines=[f"FOS_PROC:exit arch={arch} attempt={attempt} "
+                        + gate.frame.REL_PROC[case].replace("[1-5][0-9]{2}", "510")]
             if case in gate.frame.REL_PROC else [],
         )
         lines.append("row=rel01 " + json.dumps(row, sort_keys=True))
@@ -450,6 +450,7 @@ def build_complete_positive_receipts(manifest, verifiers, lab10_stdout):
     efi_digests = {"x86_64": "1" * 64, "aarch64": "2" * 64}
     lab02_bins = {"fos-lab": "a" * 64, "spark-replay": "b" * 64}
     rel01_builder = "4" * 64
+    programs = {"x86_64": "6" * 64, "aarch64": "8" * 64}
 
     for name, cmd in manifest["commands"].items():
         if name in gate.PYTHON_SUITES:
@@ -486,9 +487,13 @@ def build_complete_positive_receipts(manifest, verifiers, lab10_stdout):
             body = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.2s\n"
             log = signed_rch_log(cmd, body, files) + f"row=rel01-build {rel01_builder}\n"
             receipts.append(gate.record(manifest, name, 0, log))
+        elif name in gate.frame.PROGRAMS:
+            body = "    Finished `release` profile [optimized] target(s) in 0.2s\n"
+            log = signed_rch_log(cmd, body, files) + f"row=linux-program {programs[gate.frame.PROGRAMS[name]]}\n"
+            receipts.append(gate.record(manifest, name, 0, log))
         elif name in gate.frame.REL_LANES:
             arch = gate.frame.REL_LANES[name]
-            log = build_rel_log(manifest, arch, efi_digests[arch], rel01_builder)
+            log = build_rel_log(manifest, arch, efi_digests[arch], rel01_builder, programs[arch])
             receipts.append(gate.record(manifest, name, 0, log))
         elif name == gate.mir.LANE:
             g0_text, g1_text = build_mir_rows(manifest)

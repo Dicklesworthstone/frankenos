@@ -26,6 +26,7 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
     let spec_cmp = ImageBuildSpec {
         arch: Arch::X86_64,
         init_elf: None,
+        program: None,
         version: "1.0.0".into(),
         build_id: "raw-cmp".into(),
         slot_generation: 1,
@@ -67,6 +68,7 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
     let spec = ImageBuildSpec {
         arch: Arch::X86_64,
         init_elf: None,
+        program: None,
         version: "1.0.0".into(),
         build_id: "guardrail-check".into(),
         slot_generation: 1,

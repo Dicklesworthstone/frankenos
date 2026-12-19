@@ -45,6 +45,8 @@ def constant_flags(isa):
         "epoll": constant_probe.EPOLL,
         "eventfd": constant_probe.EVENTFD,
         "clock": constant_probe.CLOCK,
+        "timer_flag": constant_probe.TIMER_FLAG,
+        "timerfd_flag": constant_probe.TIMERFD_FLAG,
         "prctl": constant_probe.PRCTL,
         "seccomp": constant_probe.SECCOMP,
         "seccomp_flag": constant_probe.SECCOMP_FLAG,
@@ -53,6 +55,22 @@ def constant_flags(isa):
         "landlock_rule": constant_probe.LANDLOCK_RULE,
         "dirent": constant_probe.DIRENT,
         "fcntl": constant_probe.FCNTL,
+        "fd_flag": constant_probe.FD_FLAG,
+        "wait": constant_probe.WAIT,
+        "clone": constant_probe.CLONE,
+        "signal": constant_probe.SIGNAL,
+        "sigmask": constant_probe.SIGMASK,
+        "sig_handler": constant_probe.SIG_HANDLER,
+        "sa_flag": constant_probe.SA_FLAG,
+        "si_code": constant_probe.SI_CODE,
+        "ss_flag": constant_probe.SS_FLAG,
+        "sigaction": constant_probe.SIGACTION,
+        "siginfo": constant_probe.SIGINFO,
+        "altstack": constant_probe.ALTSTACK,
+        "signal_frame": constant_probe.SIGNAL_FRAME,
+        "signal_fp": constant_probe.expected_signal_fp(isa),
+        "msg": constant_probe.MSG,
+        "itimer": constant_probe.ITIMER,
         "arch_prctl": constant_probe.expected_arch_prctl(isa),
         "prot": constant_probe.PROT,
         "map": constant_probe.MAP,
@@ -72,6 +90,8 @@ CONSTANT_TYPES = {
     "epoll": "u64",
     "eventfd": "u64",
     "clock": "u64",
+    "timer_flag": "u64",
+    "timerfd_flag": "u64",
     "prctl": "u64",
     "seccomp": "u64",
     "seccomp_flag": "u64",
@@ -80,6 +100,22 @@ CONSTANT_TYPES = {
     "landlock_rule": "u64",
     "dirent": "u8",
     "fcntl": "u64",
+    "fd_flag": "u64",
+    "wait": "u64",
+    "clone": "u64",
+    "signal": "u64",
+    "sigmask": "u64",
+    "sig_handler": "u64",
+    "sa_flag": "u64",
+    "si_code": "i32",
+    "ss_flag": "u32",
+    "sigaction": "usize",
+    "siginfo": "usize",
+    "altstack": "usize",
+    "signal_frame": "usize",
+    "signal_fp": "u32",
+    "msg": "u64",
+    "itimer": "u64",
     "arch_prctl": "u64",
     "prot": "u64",
     "map": "u64",
@@ -95,6 +131,9 @@ ABI_NAME = re.compile(
     r"CLOCK_\w+|PR_(?:GET|SET)_\w+|SECCOMP_(?:MODE|SET|FILTER)\w*|AUDIT_ARCH\w*|"
     r"LANDLOCK_\w+|DT_(?:UNKNOWN|FIFO|CHR|DIR|BLK|REG|LNK|SOCK|WHT)|"
     r"F_(?:DUPFD\w*|GETFD|SETFD|GETFL|SETFL)|ARCH_(?:SET|GET)_\w+|PROT_\w+|"
+    r"(?:TFD_)?TIMER_ABSTIME|FD_CLOEXEC|WNOHANG|WUNTRACED|WCONTINUED|CLONE_\w+|"
+    r"SIG(?:KILL|SEGV|PIPE|ALRM|CHLD|CONT|URG|WINCH|STOP|TSTP|TTIN|TTOU|_\w+|ACTION_\w+|INFO_\w+)|"
+    r"SA_\w+|SI_(?:USER|TKILL)|CLD_\w+|SS_\w+|MINSIGSTKSZ|FPSIMD_\w+|MSG_\w+|ITIMER_\w+|"
     r"MAP_(?:SHARED\w*|PRIVATE|FIXED\w*|ANONYMOUS|ANON|NORESERVE|POPULATE|STACK|LOCKED|"
     r"GROWSDOWN|DENYWRITE|EXECUTABLE|FILE|HUGETLB|SYNC))$"
 )
@@ -103,7 +142,10 @@ ACCESS = ("O_RDONLY", "O_WRONLY", "O_RDWR")
 ACCESS_PUBLISHED = ("O_RDONLY", "O_WRONLY", "O_RDWR", "O_ACCMODE")
 SOURCE = "https://man7.org/linux/man-pages/man2/open.2.html#NOTES"
 ABSENT_SYSCALL_SOURCE = "https://man7.org/linux/man-pages/man2/syscalls.2.html#NOTES"
-ABSENT_ARCH_PRCTL_SOURCE = "https://man7.org/linux/man-pages/man2/arch_prctl.2.html#CONFORMING_TO"
+ABSENT_FLAG_SOURCES = {
+    ("aarch64", "arch_prctl"): "https://man7.org/linux/man-pages/man2/arch_prctl.2.html#CONFORMING_TO",
+    ("x86_64", "signal_fp"): "https://man7.org/linux/man-pages/man2/sigreturn.2.html#NOTES",
+}
 LAYOUT_SPECS = {
     "stat": layout_probe.FIELDS,
     "epoll_event": layout_probe.EPOLL_FIELDS,
@@ -168,8 +210,10 @@ def check_registry(rows):
     check_constant_rows(stripped_const, observed, "syscalls",
                         {"syscalls": constant_probe.expected_syscalls("x86_64")})
     flags = [r for r in rows["flags"] if r.get("group") == "open" and r.get("name") in ACCESS_PUBLISHED]
+    # Each ISA may have constants that the other has not.
+    per_isa = [constant_flags(isa) for isa in ARCHES]
     check_constant_rows([r for r in rows["flags"] if r not in flags], observed, "flags",
-                        constant_flags("x86_64"))
+                        {group: dict.fromkeys(n for names in per_isa for n in names[group]) for group in per_isa[0]})
     if not isinstance(flags, list) or len(flags) != len(ACCESS_PUBLISHED):
         raise ValueError("wrong access mode inventory")
     for value, name in enumerate(ACCESS_PUBLISHED):
@@ -215,8 +259,8 @@ def check_constant_rows(rows, observed, section, groups):
                                  f"{isa}_source": f"probe:constants-v1-{isa}"})
             elif isa == "aarch64" and section == "syscalls" and name in constant_probe.SYSCALLS_X86_ONLY:
                 expected[f"{isa}_source"] = ABSENT_SYSCALL_SOURCE
-            elif isa == "aarch64" and section == "flags" and group == "arch_prctl":
-                expected[f"{isa}_source"] = ABSENT_ARCH_PRCTL_SOURCE
+            elif section == "flags" and (isa, group) in ABSENT_FLAG_SOURCES:
+                expected[f"{isa}_source"] = ABSENT_FLAG_SOURCES[isa, group]
             else:
                 raise ValueError(f"wrong constant {group}.{name}")
         if sum(row == expected for row in rows) != 1:
@@ -1053,8 +1097,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 91)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 93)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 191)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 188)
             finally:
                 gen.CONSTANT_OBSERVATIONS = saved
 

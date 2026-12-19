@@ -84,6 +84,14 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "errno"
+name = "ESRCH"
+x86_64_value = 3
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
 name = "EINTR"
 x86_64_value = 4
 x86_64_source = "probe:constants-v1-x86_64"
@@ -96,6 +104,22 @@ name = "EIO"
 x86_64_value = 5
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 5
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "E2BIG"
+x86_64_value = 7
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 7
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOEXEC"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -180,6 +204,14 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "errno"
+name = "ENFILE"
+x86_64_value = 23
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 23
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
 name = "EMFILE"
 x86_64_value = 24
 x86_64_source = "probe:constants-v1-x86_64"
@@ -192,6 +224,14 @@ name = "ENOTTY"
 x86_64_value = 25
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 25
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EFBIG"
+x86_64_value = 27
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 27
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -268,6 +308,14 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "errno"
+name = "EMSGSIZE"
+x86_64_value = 90
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 90
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
 name = "EPROTONOSUPPORT"
 x86_64_value = 93
 x86_64_source = "probe:constants-v1-x86_64"
@@ -300,6 +348,14 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "errno"
+name = "ECONNRESET"
+x86_64_value = 104
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 104
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
 name = "EISCONN"
 x86_64_value = 106
 x86_64_source = "probe:constants-v1-x86_64"
@@ -316,10 +372,26 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "errno"
+name = "ETIMEDOUT"
+x86_64_value = 110
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 110
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
 name = "ECONNREFUSED"
 x86_64_value = 111
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 111
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENXIO"
+x86_64_value = 6
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 6
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -368,6 +440,14 @@ name = "O_CLOEXEC"
 x86_64_value = 524288
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 524288
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_EXCL"
+x86_64_value = 128
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 128
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -507,6 +587,14 @@ aarch64_value = 2
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "sock"
+name = "SOCK_SEQPACKET"
+x86_64_value = 5
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 5
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "epoll"
 name = "EPOLL_CTL_ADD"
 x86_64_value = 1
@@ -549,6 +637,54 @@ aarch64_source = "probe:constants-v1-aarch64"
 [[flags]]
 group = "clock"
 name = "CLOCK_MONOTONIC"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clock"
+name = "CLOCK_MONOTONIC_RAW"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clock"
+name = "CLOCK_REALTIME_COARSE"
+x86_64_value = 5
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 5
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clock"
+name = "CLOCK_MONOTONIC_COARSE"
+x86_64_value = 6
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 6
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clock"
+name = "CLOCK_BOOTTIME"
+x86_64_value = 7
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 7
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "timer_flag"
+name = "TIMER_ABSTIME"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "timerfd_flag"
+name = "TFD_TIMER_ABSTIME"
 x86_64_value = 1
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 1
@@ -774,6 +910,665 @@ name = "MAP_ANONYMOUS"
 x86_64_value = 32
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fd_flag"
+name = "FD_CLOEXEC"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "wait"
+name = "WNOHANG"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_VM"
+x86_64_value = 256
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 256
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_VFORK"
+x86_64_value = 16384
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16384
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGCHLD"
+x86_64_value = 17
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 17
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGSEGV"
+x86_64_value = 11
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 11
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "wait"
+name = "WUNTRACED"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "wait"
+name = "WCONTINUED"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGKILL"
+x86_64_value = 9
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 9
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGPIPE"
+x86_64_value = 13
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 13
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGALRM"
+x86_64_value = 14
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 14
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGCONT"
+x86_64_value = 18
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 18
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGURG"
+x86_64_value = 23
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 23
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGWINCH"
+x86_64_value = 28
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 28
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGSTOP"
+x86_64_value = 19
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 19
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGTSTP"
+x86_64_value = 20
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 20
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGTTIN"
+x86_64_value = 21
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 21
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGTTOU"
+x86_64_value = 22
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 22
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sigmask"
+name = "SIG_BLOCK"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sigmask"
+name = "SIG_UNBLOCK"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sigmask"
+name = "SIG_SETMASK"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sig_handler"
+name = "SIG_DFL"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sig_handler"
+name = "SIG_IGN"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sa_flag"
+name = "SA_NOCLDSTOP"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sa_flag"
+name = "SA_NOCLDWAIT"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sa_flag"
+name = "SA_SIGINFO"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sa_flag"
+name = "SA_RESTORER"
+x86_64_value = 67108864
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 67108864
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sa_flag"
+name = "SA_ONSTACK"
+x86_64_value = 134217728
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 134217728
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sa_flag"
+name = "SA_RESTART"
+x86_64_value = 268435456
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 268435456
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sa_flag"
+name = "SA_NODEFER"
+x86_64_value = 1073741824
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1073741824
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sa_flag"
+name = "SA_RESETHAND"
+x86_64_value = 2147483648
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2147483648
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "si_code"
+name = "SI_USER"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "si_code"
+name = "SI_TKILL"
+x86_64_value = -6
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = -6
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "si_code"
+name = "SI_KERNEL"
+x86_64_value = 128
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 128
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "si_code"
+name = "CLD_EXITED"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "si_code"
+name = "CLD_KILLED"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "ss_flag"
+name = "SS_ONSTACK"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "ss_flag"
+name = "SS_DISABLE"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sigaction"
+name = "SIGACTION_HANDLER"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sigaction"
+name = "SIGACTION_FLAGS"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sigaction"
+name = "SIGACTION_RESTORER"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sigaction"
+name = "SIGACTION_MASK"
+x86_64_value = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 24
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "siginfo"
+name = "SIGINFO_SIGNO"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "siginfo"
+name = "SIGINFO_CODE"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "siginfo"
+name = "SIGINFO_PID"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "siginfo"
+name = "SIGINFO_UID"
+x86_64_value = 20
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 20
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "siginfo"
+name = "SIGINFO_STATUS"
+x86_64_value = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 24
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "siginfo"
+name = "SIGINFO_SIZE"
+x86_64_value = 128
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 128
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "altstack"
+name = "STACK_SP"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "altstack"
+name = "STACK_FLAGS"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "altstack"
+name = "STACK_SIZE"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "altstack"
+name = "MINSIGSTKSZ"
+x86_64_value = 2048
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 5120
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_INFO"
+x86_64_value = 312
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_CONTEXT"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 128
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_STACK"
+x86_64_value = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 144
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_MASK"
+x86_64_value = 304
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 168
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R0"
+x86_64_value = 152
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 312
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R1"
+x86_64_value = 160
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 320
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R2"
+x86_64_value = 144
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 328
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R3"
+x86_64_value = 136
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 336
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R5"
+x86_64_value = 128
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 352
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R6"
+x86_64_value = 120
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 360
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R7"
+x86_64_value = 112
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 368
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R8"
+x86_64_value = 48
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 376
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R9"
+x86_64_value = 56
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 384
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R10"
+x86_64_value = 64
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 392
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R11"
+x86_64_value = 72
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 400
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R12"
+x86_64_value = 80
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 408
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R13"
+x86_64_value = 88
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 416
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R14"
+x86_64_value = 96
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 424
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_R15"
+x86_64_value = 104
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 432
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_SP"
+x86_64_value = 168
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 560
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_PC"
+x86_64_value = 176
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 568
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_FLAGS"
+x86_64_value = 184
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 576
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_frame"
+name = "FRAME_FP"
+x86_64_value = 232
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 592
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_fp"
+name = "FPSIMD_MAGIC"
+x86_64_source = "https://man7.org/linux/man-pages/man2/sigreturn.2.html#NOTES"
+aarch64_value = 1179680769
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_fp"
+name = "FPSIMD_SIZE"
+x86_64_source = "https://man7.org/linux/man-pages/man2/sigreturn.2.html#NOTES"
+aarch64_value = 528
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_fp"
+name = "FPSIMD_FPSR"
+x86_64_source = "https://man7.org/linux/man-pages/man2/sigreturn.2.html#NOTES"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_fp"
+name = "FPSIMD_FPCR"
+x86_64_source = "https://man7.org/linux/man-pages/man2/sigreturn.2.html#NOTES"
+aarch64_value = 12
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal_fp"
+name = "FPSIMD_VREGS"
+x86_64_source = "https://man7.org/linux/man-pages/man2/sigreturn.2.html#NOTES"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msg"
+name = "MSG_DONTWAIT"
+x86_64_value = 64
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 64
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msg"
+name = "MSG_NOSIGNAL"
+x86_64_value = 16384
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16384
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "itimer"
+name = "ITIMER_REAL"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
 aarch64_source = "probe:constants-v1-aarch64"
 
 # Syscall numbers observed on Linux 6.12.121 (x86_64 and aarch64) via clean-room probes.

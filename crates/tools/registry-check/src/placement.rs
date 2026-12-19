@@ -1071,6 +1071,7 @@ struct ParsedModDecl {
     is_pub: bool,
     is_inline: bool,
     path_attr: Option<String>,
+    extra_path_attrs: Vec<String>,
     cfg_gate: Option<String>,
     in_cfg_test: bool,
     line: u64,
@@ -1477,6 +1478,68 @@ fn extract_file_facts(source: &str) -> FileFacts {
     facts
 }
 
+fn extract_cfg_attr_paths(inner: &[Token], out: &mut Vec<String>, depth: usize) {
+    if depth >= MAX_CFG_PARSE_DEPTH
+        || !is_ident(inner.first(), "cfg_attr")
+        || !matches!(
+            inner.get(1),
+            Some(Token {
+                kind: TokKind::LParen,
+                ..
+            })
+        )
+    {
+        return;
+    }
+    let Some(rp) = find_matching_delim(inner, 1) else {
+        return;
+    };
+    let args = &inner[2..rp];
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut slices = Vec::new();
+    let mut start = 0usize;
+    for (idx, tok) in args.iter().enumerate() {
+        match tok.kind {
+            TokKind::LParen => paren_depth += 1,
+            TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+            TokKind::LBracket => bracket_depth += 1,
+            TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+            TokKind::LBrace => brace_depth += 1,
+            TokKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+            TokKind::Comma if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                slices.push(&args[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < args.len() {
+        slices.push(&args[start..]);
+    }
+    // Skip condition slice 0; inspect every meta-item argument after the first comma.
+    for arg in slices.into_iter().skip(1) {
+        if is_ident(arg.first(), "path")
+            && matches!(
+                arg.get(1),
+                Some(Token {
+                    kind: TokKind::Eq,
+                    ..
+                })
+            )
+            && let Some(Token {
+                kind: TokKind::StrLit(p),
+                ..
+            }) = arg.get(2)
+        {
+            out.push(p.clone());
+        } else if is_ident(arg.first(), "cfg_attr") {
+            extract_cfg_attr_paths(arg, out, depth + 1);
+        }
+    }
+}
+
 fn extract_tokens_facts(
     tokens: &[Token],
     base_cfg_gate: Option<String>,
@@ -1492,7 +1555,7 @@ fn extract_tokens_facts(
     };
     let mut scopes: Vec<ScopeEntry> = Vec::new();
     let mut pending_cfg: Option<String> = None;
-    let mut pending_path: Option<String> = None;
+    let mut pending_paths: Vec<String> = Vec::new();
     let mut pending_pub = false;
 
     let mut i = 0usize;
@@ -1556,7 +1619,9 @@ fn extract_tokens_facts(
                             ..
                         }) = inner.get(2)
                     {
-                        pending_path = Some(p.clone());
+                        pending_paths.push(p.clone());
+                    } else if !is_inner && is_ident(inner.first(), "cfg_attr") {
+                        extract_cfg_attr_paths(inner, &mut pending_paths, 0);
                     }
                 }
                 i = end_bracket + 1;
@@ -1574,14 +1639,14 @@ fn extract_tokens_facts(
                 is_mod_scope: false,
             });
             pending_pub = false;
-            pending_path = None;
+            pending_paths.clear();
             i += 1;
             continue;
         }
         if matches!(tokens[i].kind, TokKind::RBrace) {
             let _ = scopes.pop();
             pending_cfg = None;
-            pending_path = None;
+            pending_paths.clear();
             pending_pub = false;
             i += 1;
             continue;
@@ -1653,7 +1718,7 @@ fn extract_tokens_facts(
                 line,
             });
             pending_cfg = None;
-            pending_path = None;
+            pending_paths.clear();
             pending_pub = false;
             i = end_idx;
             continue;
@@ -1678,11 +1743,18 @@ fn extract_tokens_facts(
             );
             let enclosing_mod_depth =
                 base_mod_depth + scopes.iter().filter(|s| s.is_mod_scope).count();
+            let mut mod_paths = std::mem::take(&mut pending_paths);
+            let path_attr = if mod_paths.is_empty() {
+                None
+            } else {
+                Some(mod_paths.remove(0))
+            };
             facts.mods.push(ParsedModDecl {
                 name: mname,
                 is_pub: pending_pub,
                 is_inline,
-                path_attr: pending_path.take(),
+                path_attr,
+                extra_path_attrs: mod_paths,
                 cfg_gate: cfg_gate.clone(),
                 in_cfg_test,
                 line,
@@ -1747,7 +1819,7 @@ fn extract_tokens_facts(
                 line,
             });
             pending_cfg = None;
-            pending_path = None;
+            pending_paths.clear();
             pending_pub = false;
             if matches!(
                 tokens.get(next),
@@ -1778,7 +1850,7 @@ fn extract_tokens_facts(
                 &mut facts.uses,
             );
             pending_cfg = None;
-            pending_path = None;
+            pending_paths.clear();
             pending_pub = false;
             i = if matches!(
                 tokens.get(next),
@@ -1828,7 +1900,7 @@ fn extract_tokens_facts(
                 facts,
             );
             pending_cfg = None;
-            pending_path = None;
+            pending_paths.clear();
             pending_pub = false;
             i = close + 1;
             continue;
@@ -1919,7 +1991,7 @@ fn extract_tokens_facts(
                     facts,
                 );
                 pending_cfg = None;
-                pending_path = None;
+                pending_paths.clear();
                 pending_pub = false;
                 i = close + 1;
                 continue;
@@ -1931,12 +2003,12 @@ fn extract_tokens_facts(
         // Reset item-level pending modifiers on non-prefix boundaries.
         if matches!(tokens[i].kind, TokKind::Semi) {
             pending_cfg = None;
-            pending_path = None;
+            pending_paths.clear();
             pending_pub = false;
         } else if matches!(tokens[i].kind, TokKind::Ident(ref s) if matches!(s.as_str(), "fn" | "struct" | "enum" | "trait" | "impl" | "const" | "static" | "type"))
         {
             pending_pub = false;
-            pending_path = None;
+            pending_paths.clear();
         }
 
         i += 1;
@@ -2293,6 +2365,203 @@ fn is_layer_import_allowed(
     }
 }
 
+fn module_path_parts(file_module_path: &str) -> Vec<&str> {
+    if file_module_path.is_empty() || file_module_path == "crate" {
+        return Vec::new();
+    }
+    let stripped = file_module_path
+        .strip_prefix("crate::")
+        .unwrap_or(file_module_path);
+    if stripped.is_empty() {
+        Vec::new()
+    } else {
+        stripped.split("::").collect()
+    }
+}
+
+fn normalize_relative_to_crate(file_module_path: &str, segs: &[String]) -> Option<Vec<String>> {
+    let root = segs.first()?.as_str();
+    match root {
+        "crate" => Some(segs.to_vec()),
+        "self" => {
+            let mut out = vec!["crate".to_owned()];
+            for p in module_path_parts(file_module_path) {
+                out.push(p.to_owned());
+            }
+            out.extend_from_slice(&segs[1..]);
+            Some(out)
+        }
+        "super" => {
+            let super_count = segs.iter().take_while(|s| s.as_str() == "super").count();
+            let after = &segs[super_count..];
+            if after.is_empty() {
+                return None;
+            }
+            let parts = module_path_parts(file_module_path);
+            let keep = parts.len().saturating_sub(super_count);
+            let mut out = vec!["crate".to_owned()];
+            for p in &parts[..keep] {
+                out.push((*p).to_owned());
+            }
+            out.extend_from_slice(after);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn is_path_attr_escape(path_attr: &str) -> bool {
+    let trimmed = path_attr.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.as_bytes().get(1) == Some(&b':')
+    {
+        return true;
+    }
+    trimmed.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn path_attr_module_candidates(path_attr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let segs: Vec<&str> = path_attr
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for (idx, seg) in segs.iter().enumerate() {
+        let is_last = idx + 1 == segs.len();
+        let stem = if is_last {
+            seg.strip_suffix(".rs").unwrap_or(seg)
+        } else {
+            seg
+        };
+        if !stem.is_empty() && stem != "mod" && stem != "lib" && stem != "main" {
+            out.push(stem.to_owned());
+        }
+    }
+    out
+}
+
+fn classify_kernel_mod_path_attr(
+    manifest: &PlacementBoundaryManifest,
+    package: &str,
+    path_attr: &str,
+    cfg_gate: Option<&str>,
+) -> Option<(ModuleClass, String, PlacementReason)> {
+    if is_path_attr_escape(path_attr) {
+        let reason = if cfg_gate.is_some() {
+            PlacementReason::TargetOnlyHelperBypass
+        } else {
+            PlacementReason::UnauthorizedKernelModule
+        };
+        return Some((
+            ModuleClass::Unauthorized,
+            "path-attr-escape".to_owned(),
+            reason,
+        ));
+    }
+    let candidates = path_attr_module_candidates(path_attr);
+    if candidates.is_empty() {
+        let reason = if cfg_gate.is_some() {
+            PlacementReason::TargetOnlyHelperBypass
+        } else {
+            PlacementReason::UnauthorizedKernelModule
+        };
+        return Some((ModuleClass::Unauthorized, "unreviewed".to_owned(), reason));
+    }
+    for cand in candidates {
+        let (class, owner) = manifest.classify_kernel_module(package, &cand);
+        if !matches!(class, ModuleClass::KernelMechanism) {
+            let reason = match class {
+                ModuleClass::ServicePolicyOrProtocol => {
+                    if cfg_gate.is_some() {
+                        PlacementReason::TargetOnlyHelperBypass
+                    } else {
+                        PlacementReason::SameCratePolicyBypass
+                    }
+                }
+                ModuleClass::ConfinedGraft => PlacementReason::GraftInKernelCrate,
+                ModuleClass::LabHarness => PlacementReason::LabHelperInProduction,
+                ModuleClass::Unauthorized => {
+                    if cfg_gate.is_some() {
+                        PlacementReason::TargetOnlyHelperBypass
+                    } else {
+                        PlacementReason::UnauthorizedKernelModule
+                    }
+                }
+                ModuleClass::KernelMechanism => unreachable!(),
+            };
+            return Some((class, owner, reason));
+        }
+    }
+    None
+}
+
+fn relative_kernel_misplaced_candidate<'a>(
+    manifest: &PlacementBoundaryManifest,
+    package: &str,
+    file_module_path: &str,
+    segs: &'a [String],
+) -> Option<&'a str> {
+    if segs.len() < 2 {
+        return None;
+    }
+    match segs[0].as_str() {
+        "crate" => {
+            let submod = segs[1].as_str();
+            submod
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase())
+                .then_some(submod)
+        }
+        "self" => {
+            let submod = segs[1].as_str();
+            if !submod.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+                return None;
+            }
+            let is_root = file_module_path.is_empty() || file_module_path == "crate";
+            let is_known_misplaced = manifest.service_module_owners.contains_key(submod)
+                || manifest.graft_module_owners.contains_key(submod)
+                || manifest.lab_module_owners.contains_key(submod)
+                || manifest
+                    .reviewed_target_module_owners
+                    .contains_key(&(package.to_owned(), submod.to_owned()));
+            if is_known_misplaced || (is_root && segs.len() >= 3) {
+                Some(submod)
+            } else {
+                None
+            }
+        }
+        "super" => {
+            let super_count = segs.iter().take_while(|s| s.as_str() == "super").count();
+            let after = &segs[super_count..];
+            let first = after.first()?.as_str();
+            if !first.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+                return None;
+            }
+            let is_known_misplaced = manifest.service_module_owners.contains_key(first)
+                || manifest.graft_module_owners.contains_key(first)
+                || manifest.lab_module_owners.contains_key(first)
+                || manifest
+                    .reviewed_target_module_owners
+                    .contains_key(&(package.to_owned(), first.to_owned()));
+            if is_known_misplaced {
+                return Some(first);
+            }
+            let parts = module_path_parts(file_module_path);
+            let lands_at_root =
+                parts.len() == super_count || (parts.is_empty() && super_count == 1);
+            if lands_at_root && after.len() >= 2 {
+                Some(first)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Resolve a chain of `pub use` / alias mappings up to 16 hops (cycle-safe).
 fn resolve_transitive_path(
     initial: &[String],
@@ -2365,6 +2634,9 @@ pub fn check_workspace_placement(
             for m in &facts.mods {
                 local_mods.insert(m.name.clone());
             }
+            file_facts.push(facts);
+        }
+        for (file, facts) in target.files.iter().zip(file_facts.iter()) {
             for ec in &facts.extern_crates {
                 if ec.is_pub {
                     let export_name = ec.alias.as_deref().unwrap_or(&ec.crate_name);
@@ -2382,9 +2654,22 @@ pub fn check_workspace_placement(
                         .or_else(|| u.segments.last().map(String::as_str))
                         .unwrap_or("");
                     if !export_name.is_empty() {
-                        let canonical = if u.segments[0] == "crate" {
+                        let canonical = if is_relative_root(&u.segments[0]) {
+                            if let Some(norm) =
+                                normalize_relative_to_crate(&file.module_path, &u.segments)
+                            {
+                                let mut v = vec![own_ident.clone()];
+                                v.extend_from_slice(&norm[1..]);
+                                v
+                            } else {
+                                u.segments.clone()
+                            }
+                        } else if !u.leading_colons && local_mods.contains(&u.segments[0]) {
                             let mut v = vec![own_ident.clone()];
-                            v.extend_from_slice(&u.segments[1..]);
+                            for p in module_path_parts(&file.module_path) {
+                                v.push(p.to_owned());
+                            }
+                            v.extend_from_slice(&u.segments);
                             v
                         } else {
                             u.segments.clone()
@@ -2405,7 +2690,6 @@ pub fn check_workspace_placement(
                     }
                 }
             }
-            file_facts.push(facts);
         }
         parsed_targets.push((file_facts, local_mods));
     }
@@ -2445,14 +2729,20 @@ pub fn check_workspace_placement(
                         .or_else(|| u.segments.last().map(String::as_str))
                         .unwrap_or("");
                     if !exported.is_empty() {
+                        let target_segs = if is_relative_root(&u.segments[0]) {
+                            normalize_relative_to_crate(&file.module_path, &u.segments)
+                                .unwrap_or_else(|| u.segments.clone())
+                        } else {
+                            u.segments.clone()
+                        };
                         target_exports
-                            .insert(format!("{mod_prefix}::{exported}"), u.segments.clone());
+                            .insert(format!("{mod_prefix}::{exported}"), target_segs.clone());
                         if let Some(short_mod) = mod_prefix.strip_prefix("crate::") {
                             target_exports
-                                .insert(format!("{short_mod}::{exported}"), u.segments.clone());
+                                .insert(format!("{short_mod}::{exported}"), target_segs.clone());
                         }
                         if u.alias.is_some() {
-                            target_exports.insert(exported.to_owned(), u.segments.clone());
+                            target_exports.insert(exported.to_owned(), target_segs);
                         }
                     }
                 }
@@ -2555,25 +2845,9 @@ pub fn check_workspace_placement(
                         || m.cfg_gate.is_some()
                         || known_misplaced)
                 {
-                    let (class, owner) = manifest.classify_kernel_module(&target.package, &m.name);
-                    if seen_kernel_mods.insert((target.package.clone(), m.name.clone(), class)) {
-                        match class {
-                            ModuleClass::KernelMechanism => {
-                                report.authorized_mechanism_modules += 1;
-                            }
-                            ModuleClass::ServicePolicyOrProtocol => {
-                                report.misplaced_service_modules += 1;
-                            }
-                            ModuleClass::ConfinedGraft => {
-                                report.misplaced_graft_modules += 1;
-                            }
-                            ModuleClass::LabHarness => {
-                                report.misplaced_lab_modules += 1;
-                            }
-                            ModuleClass::Unauthorized => {}
-                        }
-                    }
-                    let violation = match class {
+                    let (mut class, mut owner) =
+                        manifest.classify_kernel_module(&target.package, &m.name);
+                    let mut violation = match class {
                         ModuleClass::KernelMechanism => None,
                         ModuleClass::ServicePolicyOrProtocol => {
                             if m.cfg_gate.is_some() {
@@ -2592,6 +2866,42 @@ pub fn check_workspace_placement(
                             }
                         }
                     };
+                    let mut reported_path_attr = m.path_attr.clone();
+                    if violation.is_none() {
+                        for p in m.path_attr.iter().chain(m.extra_path_attrs.iter()) {
+                            if let Some((p_class, p_owner, p_reason)) =
+                                classify_kernel_mod_path_attr(
+                                    manifest,
+                                    &target.package,
+                                    p,
+                                    m.cfg_gate.as_deref(),
+                                )
+                            {
+                                class = p_class;
+                                owner = p_owner;
+                                violation = Some(p_reason);
+                                reported_path_attr = Some(p.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if seen_kernel_mods.insert((target.package.clone(), m.name.clone(), class)) {
+                        match class {
+                            ModuleClass::KernelMechanism => {
+                                report.authorized_mechanism_modules += 1;
+                            }
+                            ModuleClass::ServicePolicyOrProtocol => {
+                                report.misplaced_service_modules += 1;
+                            }
+                            ModuleClass::ConfinedGraft => {
+                                report.misplaced_graft_modules += 1;
+                            }
+                            ModuleClass::LabHarness => {
+                                report.misplaced_lab_modules += 1;
+                            }
+                            ModuleClass::Unauthorized => {}
+                        }
+                    }
                     push_record(
                         file,
                         m.line,
@@ -2601,34 +2911,91 @@ pub fn check_workspace_placement(
                             "mod_decl"
                         },
                         format!("{}::{}", target.package, m.name),
-                        m.path_attr.clone(),
+                        reported_path_attr,
                         m.is_pub,
                         m.cfg_gate.clone(),
                         m.in_cfg_test,
                         owner,
                         violation,
                     );
-                } else if layer == PlacementLayer::Graft && m.cfg_gate.is_some() {
-                    // Check if a target-gated module inside Graft sneaks in a known service/kernel helper.
-                    let (class, owner) = manifest.classify_kernel_module(&target.package, &m.name);
-                    let violation = match class {
-                        ModuleClass::ServicePolicyOrProtocol | ModuleClass::LabHarness => {
-                            Some(PlacementReason::TargetOnlyHelperBypass)
+                } else if (layer == PlacementLayer::Graft
+                    || layer == PlacementLayer::ServiceOrTool)
+                    && (m.path_attr.is_some()
+                        || (layer == PlacementLayer::Graft && m.cfg_gate.is_some()))
+                {
+                    // Check `#[path = "..."]` / `#[cfg_attr(..., path = "...")]` escapes in Graft/Service
+                    // and target-gated helper modules inside Graft.
+                    let mut owner = target.package.clone();
+                    let mut violation = None;
+                    let mut reported_path_attr = m.path_attr.clone();
+                    for p in m.path_attr.iter().chain(m.extra_path_attrs.iter()) {
+                        if is_path_attr_escape(p) {
+                            owner = if layer == PlacementLayer::Graft {
+                                "fos-nucleus-cap-api".to_owned()
+                            } else {
+                                "path-attr-escape".to_owned()
+                            };
+                            violation = Some(if layer == PlacementLayer::Graft {
+                                PlacementReason::GraftPrivateKernelImport
+                            } else {
+                                PlacementReason::ForbiddenLayerImport
+                            });
+                            reported_path_attr = Some(p.clone());
+                            break;
                         }
-                        _ => None,
-                    };
-                    push_record(
-                        file,
-                        m.line,
-                        "mod_decl",
-                        format!("{}::{}", target.package, m.name),
-                        m.path_attr.clone(),
-                        m.is_pub,
-                        m.cfg_gate.clone(),
-                        m.in_cfg_test,
-                        owner,
-                        violation,
-                    );
+                        if layer == PlacementLayer::Graft {
+                            for cand in path_attr_module_candidates(p) {
+                                let (p_class, p_owner) =
+                                    manifest.classify_kernel_module(&target.package, &cand);
+                                if matches!(
+                                    p_class,
+                                    ModuleClass::ServicePolicyOrProtocol | ModuleClass::LabHarness
+                                ) {
+                                    owner = p_owner;
+                                    violation = Some(if m.cfg_gate.is_some() {
+                                        PlacementReason::TargetOnlyHelperBypass
+                                    } else {
+                                        PlacementReason::ForbiddenLayerImport
+                                    });
+                                    reported_path_attr = Some(p.clone());
+                                    break;
+                                }
+                            }
+                            if violation.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    if violation.is_none()
+                        && layer == PlacementLayer::Graft
+                        && m.cfg_gate.is_some()
+                    {
+                        let (class, c_owner) =
+                            manifest.classify_kernel_module(&target.package, &m.name);
+                        owner = c_owner;
+                        violation = match class {
+                            ModuleClass::ServicePolicyOrProtocol | ModuleClass::LabHarness => {
+                                Some(PlacementReason::TargetOnlyHelperBypass)
+                            }
+                            _ => None,
+                        };
+                    }
+                    if violation.is_some()
+                        || (layer == PlacementLayer::Graft && m.cfg_gate.is_some())
+                    {
+                        push_record(
+                            file,
+                            m.line,
+                            "mod_decl",
+                            format!("{}::{}", target.package, m.name),
+                            reported_path_attr,
+                            m.is_pub,
+                            m.cfg_gate.clone(),
+                            m.in_cfg_test,
+                            owner,
+                            violation,
+                        );
+                    }
                 }
             }
 
@@ -2698,61 +3065,62 @@ pub fn check_workspace_placement(
                 let root = u.segments[0].as_str();
                 let full_path = u.segments.join("::");
 
-                // Case 3a: intra-crate `use crate::<mod>::...` inside a kernel crate or Graft!
+                // Case 3a: intra-crate `use crate::/self::/super::<mod>::...` inside a kernel crate or Graft!
                 if is_relative_root(root) {
-                    if is_production_kernel && root == "crate" && u.segments.len() >= 2 {
-                        let submod = u.segments[1].as_str();
-                        if submod
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_lowercase())
-                        {
-                            let (class, owner) =
-                                manifest.classify_kernel_module(&target.package, submod);
-                            let violation = match class {
-                                ModuleClass::KernelMechanism => None,
-                                ModuleClass::ServicePolicyOrProtocol => {
-                                    Some(if u.cfg_gate.is_some() {
-                                        PlacementReason::TargetOnlyHelperBypass
-                                    } else {
-                                        PlacementReason::SameCratePolicyBypass
-                                    })
-                                }
-                                ModuleClass::ConfinedGraft => {
-                                    Some(PlacementReason::GraftInKernelCrate)
-                                }
-                                ModuleClass::LabHarness => {
-                                    Some(PlacementReason::LabHelperInProduction)
-                                }
-                                ModuleClass::Unauthorized => Some(if u.cfg_gate.is_some() {
-                                    PlacementReason::TargetOnlyHelperBypass
-                                } else {
-                                    PlacementReason::UnauthorizedKernelModule
-                                }),
-                            };
-                            if violation.is_some() {
-                                push_record(
-                                    file,
-                                    u.line,
-                                    if u.is_pub {
-                                        "pub_use_local"
-                                    } else {
-                                        "use_local"
-                                    },
-                                    format!("{}->{}", target.package, full_path),
-                                    u.alias.clone(),
-                                    u.is_pub,
-                                    u.cfg_gate.clone(),
-                                    u.in_cfg_test,
-                                    owner,
-                                    violation,
-                                );
-                                continue;
+                    if is_production_kernel
+                        && let Some(submod) = relative_kernel_misplaced_candidate(
+                            manifest,
+                            &target.package,
+                            &file.module_path,
+                            &u.segments,
+                        )
+                    {
+                        let (class, owner) =
+                            manifest.classify_kernel_module(&target.package, submod);
+                        let violation = match class {
+                            ModuleClass::KernelMechanism => None,
+                            ModuleClass::ServicePolicyOrProtocol => Some(if u.cfg_gate.is_some() {
+                                PlacementReason::TargetOnlyHelperBypass
+                            } else {
+                                PlacementReason::SameCratePolicyBypass
+                            }),
+                            ModuleClass::ConfinedGraft => {
+                                Some(PlacementReason::GraftInKernelCrate)
                             }
+                            ModuleClass::LabHarness => {
+                                Some(PlacementReason::LabHelperInProduction)
+                            }
+                            ModuleClass::Unauthorized => Some(if u.cfg_gate.is_some() {
+                                PlacementReason::TargetOnlyHelperBypass
+                            } else {
+                                PlacementReason::UnauthorizedKernelModule
+                            }),
+                        };
+                        if violation.is_some() {
+                            push_record(
+                                file,
+                                u.line,
+                                if u.is_pub {
+                                    "pub_use_local"
+                                } else {
+                                    "use_local"
+                                },
+                                format!("{}->{}", target.package, full_path),
+                                u.alias.clone(),
+                                u.is_pub,
+                                u.cfg_gate.clone(),
+                                u.in_cfg_test,
+                                owner,
+                                violation,
+                            );
+                            continue;
                         }
                     }
-                    // Transitive intra-crate alias resolution (e.g. `use crate::bridge::HiddenKernel;`)
-                    if let Some(resolved) = resolve_transitive_path(&u.segments, &target_exports)
+                    // Transitive intra-crate alias resolution (e.g. `use crate::bridge::HiddenKernel;`
+                    // or `use super::bridge::HiddenKernel;`)
+                    let normalized = normalize_relative_to_crate(&file.module_path, &u.segments);
+                    let lookup = normalized.as_deref().unwrap_or(&u.segments);
+                    if let Some(resolved) = resolve_transitive_path(lookup, &target_exports)
                         && let Some(r_root) = resolved.first()
                         && !is_relative_root(r_root)
                         && r_root != &own_ident
@@ -3049,13 +3417,15 @@ pub fn check_workspace_placement(
                 }
                 let root = qp.segments[0].as_str();
 
-                // Inline `crate::<misplaced_mod>::...` inside a kernel crate
-                if is_production_kernel && root == "crate" {
-                    let submod = qp.segments[1].as_str();
-                    if submod
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_lowercase())
+                // Inline `crate::/self::/super::...` inside a kernel crate or transitive intra-crate alias
+                if is_relative_root(root) {
+                    if is_production_kernel
+                        && let Some(submod) = relative_kernel_misplaced_candidate(
+                            manifest,
+                            &target.package,
+                            &file.module_path,
+                            &qp.segments,
+                        )
                     {
                         let (class, owner) =
                             manifest.classify_kernel_module(&target.package, submod);
@@ -3091,8 +3461,86 @@ pub fn check_workspace_placement(
                                 owner,
                                 Some(reason),
                             );
+                            continue;
                         }
                     }
+                    let normalized = normalize_relative_to_crate(&file.module_path, &qp.segments);
+                    let lookup = normalized.as_deref().unwrap_or(&qp.segments);
+                    if let Some(resolved) = resolve_transitive_path(lookup, &target_exports)
+                        && let Some(r_root) = resolved.first()
+                        && !is_relative_root(r_root)
+                        && r_root != &own_ident
+                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                            &target.package,
+                            layer,
+                            r_root,
+                            manifest,
+                            is_test_target,
+                        )
+                    {
+                        let effective_reason = match reason {
+                            PlacementReason::GraftPrivateKernelImport
+                            | PlacementReason::GraftAmbientAllocation => reason,
+                            _ => PlacementReason::TransitiveForbiddenImport,
+                        };
+                        push_record(
+                            file,
+                            qp.line,
+                            "qualified_path_transitive",
+                            format!(
+                                "{}->{} (via {})",
+                                target.package,
+                                resolved.join("::"),
+                                qp.segments.join("::")
+                            ),
+                            None,
+                            false,
+                            qp.cfg_gate.clone(),
+                            qp.in_cfg_test,
+                            expected_owner,
+                            Some(effective_reason),
+                        );
+                    }
+                    continue;
+                }
+
+                // Inline `<local_mod>::...` transitive re-export check (e.g. `bridge::hidden::Obj::new()`)
+                if !qp.leading_colons
+                    && local_mods.contains(root)
+                    && let Some(resolved) = resolve_transitive_path(&qp.segments, &target_exports)
+                    && let Some(r_root) = resolved.first()
+                    && !is_relative_root(r_root)
+                    && r_root != &own_ident
+                    && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                        &target.package,
+                        layer,
+                        r_root,
+                        manifest,
+                        is_test_target,
+                    )
+                {
+                    let effective_reason = match reason {
+                        PlacementReason::GraftPrivateKernelImport
+                        | PlacementReason::GraftAmbientAllocation => reason,
+                        _ => PlacementReason::TransitiveForbiddenImport,
+                    };
+                    push_record(
+                        file,
+                        qp.line,
+                        "qualified_path_transitive",
+                        format!(
+                            "{}->{} (via {})",
+                            target.package,
+                            resolved.join("::"),
+                            qp.segments.join("::")
+                        ),
+                        None,
+                        false,
+                        qp.cfg_gate.clone(),
+                        qp.in_cfg_test,
+                        expected_owner,
+                        Some(effective_reason),
+                    );
                     continue;
                 }
 
@@ -3108,7 +3556,87 @@ pub fn check_workspace_placement(
                 };
                 let eff = resolved_segs.as_ref().unwrap_or(&qp.segments);
                 let eff_root = eff[0].as_str();
-                if is_relative_root(eff_root) || eff_root == own_ident {
+                if is_relative_root(eff_root) {
+                    let normalized = normalize_relative_to_crate(&file.module_path, eff);
+                    let lookup = normalized.as_deref().unwrap_or(eff);
+                    if let Some(resolved) = resolve_transitive_path(lookup, &target_exports)
+                        && let Some(r_root) = resolved.first()
+                        && !is_relative_root(r_root)
+                        && r_root != &own_ident
+                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                            &target.package,
+                            layer,
+                            r_root,
+                            manifest,
+                            is_test_target,
+                        )
+                    {
+                        let effective_reason = match reason {
+                            PlacementReason::GraftPrivateKernelImport
+                            | PlacementReason::GraftAmbientAllocation => reason,
+                            _ => PlacementReason::TransitiveForbiddenImport,
+                        };
+                        push_record(
+                            file,
+                            qp.line,
+                            "qualified_path_transitive",
+                            format!(
+                                "{}->{} (via {})",
+                                target.package,
+                                resolved.join("::"),
+                                qp.segments.join("::")
+                            ),
+                            None,
+                            false,
+                            qp.cfg_gate.clone(),
+                            qp.in_cfg_test,
+                            expected_owner,
+                            Some(effective_reason),
+                        );
+                    }
+                    continue;
+                }
+                if eff_root == own_ident {
+                    continue;
+                }
+
+                // Cross-crate transitive re-export via inline qualified path
+                // (e.g. `fos_svc_helper::PublicCap::new()` without any `use` item)
+                if let Some(trans) = resolve_transitive_path(eff, &target_exports)
+                    && let Some(t_root) = trans.first()
+                    && t_root != eff_root
+                    && !is_relative_root(t_root)
+                    && t_root != &own_ident
+                    && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                        &target.package,
+                        layer,
+                        t_root,
+                        manifest,
+                        is_test_target,
+                    )
+                {
+                    let final_reason = match reason {
+                        PlacementReason::GraftPrivateKernelImport
+                        | PlacementReason::GraftAmbientAllocation => reason,
+                        _ => PlacementReason::TransitiveForbiddenImport,
+                    };
+                    push_record(
+                        file,
+                        qp.line,
+                        "qualified_path_transitive",
+                        format!(
+                            "{}->{} (via {})",
+                            target.package,
+                            trans.join("::"),
+                            qp.segments.join("::")
+                        ),
+                        None,
+                        false,
+                        qp.cfg_gate.clone(),
+                        qp.in_cfg_test,
+                        expected_owner,
+                        Some(final_reason),
+                    );
                     continue;
                 }
 
@@ -3132,6 +3660,7 @@ pub fn check_workspace_placement(
                 if qp.leading_colons
                     || is_known_workspace_crate_ident(eff_root)
                     || target.declared_deps.contains(eff_root)
+                    || (is_production_kernel && eff_root == "std")
                 {
                     // Check kernel-to-sibling-kernel misplaced module path inline
                     if is_production_kernel
@@ -3315,6 +3844,7 @@ pub fn check_workspace_placement(
                             || is_production_kernel);
                     let graft_alloc_in_macro =
                         layer == PlacementLayer::Graft && is_ambient_alloc_path(ident, &[]);
+                    let kernel_std_in_macro = is_production_kernel && ident == "std";
                     let kernel_misplaced_mod_in_macro = is_production_kernel
                         && (manifest.service_module_owners.contains_key(ident)
                             || manifest.graft_module_owners.contains_key(ident)
@@ -3322,6 +3852,7 @@ pub fn check_workspace_placement(
                     if forbidden_by_layer
                         || undeclared_in_macro
                         || graft_alloc_in_macro
+                        || kernel_std_in_macro
                         || kernel_misplaced_mod_in_macro
                     {
                         let owner = if let Some(o) = manifest.service_module_owners.get(ident) {
@@ -3330,6 +3861,12 @@ pub fn check_workspace_placement(
                             o.clone()
                         } else if let Some(o) = manifest.lab_module_owners.get(ident) {
                             o.clone()
+                        } else if kernel_std_in_macro {
+                            if layer == PlacementLayer::KernelFrame {
+                                "no_std-frame".to_owned()
+                            } else {
+                                "no_std-kernel".to_owned()
+                            }
                         } else if layer == PlacementLayer::Graft {
                             "fos-nucleus-cap-api".to_owned()
                         } else {

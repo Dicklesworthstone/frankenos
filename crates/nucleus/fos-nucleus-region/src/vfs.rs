@@ -991,6 +991,27 @@ impl VfsRuntime {
         Ok(d)
     }
 
+    /// Read bytes through a live VFS handle, validating handle liveness, mount generation,
+    /// `Rights::READ`, and `NodeKind::File` (`FOS-INV-10`, `FOS-INV-16`).
+    pub fn read_file(
+        &self,
+        handle_id: u64,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        let (h, n) = self.validate_live_handle(handle_id)?;
+        if !h.rights.contains(Rights::READ) {
+            return Err(VfsError::PermissionDenied);
+        }
+        if n.kind != NodeKind::File {
+            return Err(VfsError::InvalidNode);
+        }
+        let avail = n.size_bytes.saturating_sub(offset);
+        let nread = dst.len().min(avail);
+        dst[..nread].copy_from_slice(&n.data[offset..offset + nread]);
+        Ok(nread)
+    }
+
     /// `fos-94bn`: Write bytes to a file handle, advancing `size_bytes` cleanly.
     pub fn write_file(
         &mut self,
@@ -1285,8 +1306,9 @@ impl VfsRuntime {
         Ok(())
     }
 
-    /// `fos-fr1d`: Remount `mount_id` after server restart -> increments `mount_gen += 1` so any
-    /// late stale-generation reply is rejected!
+    /// `fos-fr1d`: Remount `mount_id` after server restart -> increments `mount_gen += 1` and
+    /// invalidates all prior-generation leases and name-cache entries so any late stale-generation
+    /// reply or cached lookup is rejected!
     pub fn remount_after_server_restart(
         &mut self,
         mount_id: u64,
@@ -1294,7 +1316,10 @@ impl VfsRuntime {
     ) -> Result<(u64, NodeKey), VfsError> {
         let mp = self.mount_pos(mount_id)?;
         let old = self.mounts.as_slice()[mp];
-        let new_gen = old.mount_gen + 1;
+        let new_gen = old
+            .mount_gen
+            .checked_add(1)
+            .ok_or(VfsError::StaleMountGeneration)?;
         let new_root = NodeKey {
             mount_id,
             mount_gen: new_gen,
@@ -1321,6 +1346,20 @@ impl VfsRuntime {
                 budget,
             )
             .map_err(|_| VfsError::OutOfMemory)?;
+        for i in 0..self.leases.len() {
+            if self.leases.as_slice()[i].mount_id == mount_id
+                && let Some(lm) = self.leases.get_mut(i)
+            {
+                lm.valid = false;
+            }
+        }
+        for i in 0..self.name_cache.len() {
+            if self.name_cache.as_slice()[i].mount_id == mount_id
+                && let Some(em) = self.name_cache.get_mut(i)
+            {
+                em.valid = false;
+            }
+        }
         if let Some(mm) = self.mounts.get_mut(mp) {
             mm.mount_gen = new_gen;
             mm.server_alive = true;

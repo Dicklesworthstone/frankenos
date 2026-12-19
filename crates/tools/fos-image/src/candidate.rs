@@ -6,8 +6,8 @@ use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::{Sha256, ct_eq, sha256};
 
 use crate::bootfs::{
-    BootfsEntry, INIT_PATH, InitArtifact, MAX_INIT_BYTES, decode_bootfs, default_bootfs_entries,
-    encode_bootfs, init_manifest, metadata_root,
+    BootfsEntry, INIT_PATH, InitArtifact, MAX_INIT_BYTES, PROGRAM_PATH, ProgramPin, decode_bootfs,
+    default_bootfs_entries, encode_bootfs, init_manifest, metadata_root,
 };
 use crate::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use crate::gpt::{
@@ -75,6 +75,8 @@ impl Arch {
 pub struct ImageBuildSpec {
     pub arch: Arch,
     pub init_elf: Option<Vec<u8>>,
+    /// The program the slot runs from the data volume. Never with `init_elf`.
+    pub program: Option<ProgramPin>,
     pub version: String,
     pub build_id: String,
     pub slot_generation: u64,
@@ -133,6 +135,7 @@ pub struct VerifiedCandidate {
     pub signer_public_key: [u8; 32],
     pub bootfs_entry_count: usize,
     pub init: Option<InitArtifact>,
+    pub program: Option<ProgramPin>,
     pub qemu_esp_sha256: Option<[u8; 32]>,
     pub sidecar: DetachedSidecar,
 }
@@ -176,6 +179,7 @@ pub enum VerifyError {
     BadPayloadStructure(String),
     BadBootfs(String),
     InitMismatch,
+    ProgramMismatch,
     EspMismatch,
     BootfsDigestMismatch,
     SidecarFieldMismatch(&'static str),
@@ -238,6 +242,9 @@ impl std::fmt::Display for VerifyError {
             Self::BadSidecar(msg) => write!(f, "invalid detached sidecar: {msg}"),
             Self::BadPayloadStructure(msg) => write!(f, "invalid slot payload structure: {msg}"),
             Self::BadBootfs(msg) => write!(f, "invalid bootfs archive: {msg}"),
+            Self::ProgramMismatch => {
+                write!(f, "sealed program pin is malformed or shares the slot with an init")
+            }
             Self::InitMismatch => {
                 write!(f, "sealed /sbin/init does not match the expected artifact")
             }
@@ -512,6 +519,20 @@ fn verify_init(entries: &[BootfsEntry], arch: Arch) -> Result<Option<InitArtifac
     Ok(init)
 }
 
+/// A slot runs one thing: the pin must parse, and no init may sit beside it.
+fn verify_program(
+    entries: &[BootfsEntry],
+    init: Option<InitArtifact>,
+) -> Result<Option<ProgramPin>, VerifyError> {
+    let Some(entry) = entries.iter().find(|entry| entry.path == PROGRAM_PATH) else {
+        return Ok(None);
+    };
+    match ProgramPin::from_entry(entry) {
+        Some(pin) if init.is_none() => Ok(Some(pin)),
+        _ => Err(VerifyError::ProgramMismatch),
+    }
+}
+
 impl DetachedSidecar {
     pub fn encode(&self) -> Result<Vec<u8>, VerifyError> {
         let mut out = Vec::new();
@@ -763,6 +784,9 @@ fn assemble_guest_image(
     let kernel_sha256 = sha256(&kernel_elf);
     if let Some(init) = &spec.init_elf {
         validate_static_pie(init, spec.arch, ElfRole::Init)?;
+        if spec.program.is_some() {
+            return Err(VerifyError::ProgramMismatch);
+        }
     }
     let mut bootfs_entries = default_bootfs_entries(
         spec.arch.as_str(),
@@ -772,6 +796,7 @@ fn assemble_guest_image(
         spec.init_elf.as_deref(),
     )
     .map_err(|e| VerifyError::BuildError(e.to_string()))?;
+    bootfs_entries.extend(spec.program.as_ref().map(ProgramPin::entry));
     if qemu_esp.is_some() {
         bootfs_entries.push(BootfsEntry {
             path: ESP_BINDING.into(),
@@ -1265,6 +1290,7 @@ fn verify_signed_slot(
         return Err(VerifyError::SidecarFieldMismatch("bootfs_root_blake3"));
     }
     let init = verify_init(&bootfs_entries, expected_arch)?;
+    let program = verify_program(&bootfs_entries, init)?;
     let binding = bootfs_entries
         .iter()
         .find(|entry| entry.path == ESP_BINDING);
@@ -1312,6 +1338,7 @@ fn verify_signed_slot(
         signer_public_key: pub_key,
         bootfs_entry_count: bootfs_entries.len(),
         init,
+        program,
         qemu_esp_sha256,
         sidecar,
     })

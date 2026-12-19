@@ -197,6 +197,12 @@ class Lab13UnitTests(unittest.TestCase):
         self.assertFalse(ok_att)
         self.assertEqual(err_att, "missing_clean_room_attestation")
 
+        # Normalizer must not alias bool True with integer 1 in symbol tables!
+        n_alias = lab13.normalize_trace([
+            {"thread": 1, "sequence": 1, "call": "openat", "arguments": {"fd_a": {"sym": "fd", "val": 1}, "fd_b": {"sym": "fd", "val": True}}, "result": 0},
+        ])
+        self.assertNotEqual(n_alias[0]["arguments"]["fd_a"], n_alias[0]["arguments"]["fd_b"])
+
     def test_divergence_registry_rejects_unpermitted_source_and_abi_mismatch(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fos-lab13-div-") as td:
             bad_src = Path(td) / "bad_src.toml"

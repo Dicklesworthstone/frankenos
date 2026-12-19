@@ -44,6 +44,47 @@ fn fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn() {
     // Now previously-blocked SIGUSR2 becomes immediately deliverable!
     assert!(p.deliver_next().is_none()); // default handler logs SIGUSR2
     assert_eq!(p.delivered_log, vec![SIGUSR1, SIGUSR2]);
+
+    // Regression: stopped process must NOT deliver SIGUSR1 until SIGCONT resumes it,
+    // custom SIGCONT handler must log SIGCONT exactly once, and SIGKILL still kills while stopped!
+    assert!(p.install_action(
+        SIGCONT,
+        SigAction {
+            handler_addr: 0x9100,
+            sa_mask: 0,
+            sa_flags: 0,
+        }
+    ));
+    p.queue_signal(SIGSTOP);
+    assert!(p.deliver_next().is_none());
+    assert_eq!(p.state, ProcRunState::Stopped(SIGSTOP));
+    p.queue_signal(SIGUSR1);
+    assert!(
+        p.deliver_next().is_none(),
+        "stopped process must hold non-SIGKILL signals pending until SIGCONT"
+    );
+    assert_eq!(p.state, ProcRunState::Stopped(SIGSTOP));
+    p.queue_signal(SIGCONT);
+    assert_eq!(p.state, ProcRunState::Running);
+    // SIGUSR1 (10) < SIGCONT (18): both deliver in ascending order, with SIGCONT logged once!
+    let f1 = p.deliver_next().expect("resumed SIGUSR1");
+    assert_eq!(f1.sig, SIGUSR1);
+    p.sigreturn(f1.ucontext);
+    let f2 = p.deliver_next().expect("custom SIGCONT handler");
+    assert_eq!(f2.sig, SIGCONT);
+    assert_eq!(
+        p.delivered_log.iter().filter(|&&s| s == SIGCONT).count(),
+        1,
+        "custom SIGCONT handler must not double-log SIGCONT"
+    );
+    p.sigreturn(f2.ucontext);
+    // SIGKILL still terminates a stopped process immediately!
+    p.queue_signal(SIGSTOP);
+    assert!(p.deliver_next().is_none());
+    assert_eq!(p.state, ProcRunState::Stopped(SIGSTOP));
+    p.queue_signal(SIGKILL);
+    assert!(p.deliver_next().is_none());
+    assert_eq!(p.state, ProcRunState::Terminated(SIGKILL));
 }
 
 #[test]
@@ -99,9 +140,15 @@ fn fos_jsup_fos_1onx_job_control_foreground_switch_and_pty_hangup() {
         sess.process(100).unwrap().state,
         ProcRunState::Terminated(SIGHUP)
     );
-    // Regression: terminated process refuses further signal delivery!
+    // Regression: terminated process refuses further signal delivery and SIGCONT log pollution!
+    let log_len_before = sess.process(100).unwrap().delivered_log.len();
+    sess.process_mut(100).unwrap().queue_signal(SIGCONT);
     sess.process_mut(100).unwrap().queue_signal(SIGUSR1);
     assert!(sess.process_mut(100).unwrap().deliver_next().is_none());
+    assert_eq!(sess.process(100).unwrap().delivered_log.len(), log_len_before);
+    // Regression: hung-up terminal must not deliver further terminal signals or notify terminated procs!
+    assert!(sess.send_terminal_signal(SIGINT).is_empty());
+    assert!(sess.pty_hangup().is_empty());
     assert!(sess.process(100).unwrap().delivered_log.contains(&SIGCONT));
     assert!(sess.process(100).unwrap().delivered_log.contains(&SIGHUP));
 }

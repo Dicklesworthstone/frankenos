@@ -19,7 +19,7 @@ use fos_nucleus_region::net_proto::{
 use fos_nucleus_region::virtio_pci::{Bar, NO_VECTOR, PciError, Regs, Width, parse};
 use fos_nucleus_region::virtio_ring_io::{
     AVAIL_F_NO_INTERRUPT, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, Reaped, RingIoError,
-    RingMemory, SECTOR, VirtioBlkBackend, exchange_frame, harvest_entropy, init_rings,
+    RingMemory, SECTOR, VirtioBlkBackend, WAIT_NS, exchange_frame, harvest_entropy, init_rings,
     init_rings_with, net_mac, publish, read_console, read_sector, read_sectors,
     read_sectors_by_interrupt, reap, write_console, write_sectors,
 };
@@ -755,6 +755,11 @@ struct Transport {
     waits: u32,
     /// The entry delivers no more than this many interrupts.
     quiet_after: Option<u64>,
+    /// A clock in nanoseconds, and how far each reading of it moves it on.
+    clock: Option<(u64, u64)>,
+    /// A notified device stands still until the clock shows this.
+    still_until: u64,
+    owed: bool,
 }
 
 /// MSI-X entries in [`rng_config`]'s table.
@@ -844,7 +849,10 @@ impl Machine {
                     b.unexpected
                         .push(format!("notify with {:x?} size {}", b.rings, b.size));
                 }
-                if !b.silent {
+                let still = b.clock.is_some_and(|(now, _)| now < b.still_until);
+                if still {
+                    b.owed = true;
+                } else if !b.silent {
                     self.consume();
                 }
             }
@@ -871,6 +879,18 @@ impl Regs for Hw {
         let b = &mut self.0.borrow_mut().bus;
         b.waits += 1;
         (b.interrupts > 0).then_some(b.interrupts)
+    }
+
+    fn now(&mut self) -> Option<u64> {
+        let mut m = self.0.borrow_mut();
+        let (now, step) = m.bus.clock?;
+        let now = now + step;
+        m.bus.clock = Some((now, step));
+        if m.bus.owed && now >= m.bus.still_until {
+            m.bus.owed = false;
+            m.consume();
+        }
+        Some(now)
     }
 }
 
@@ -2589,6 +2609,56 @@ fn disk_offering(extra: u64, blk_fault: BlkFault) -> Machine {
 
 fn pattern(tag: u8, len: usize) -> Vec<u8> {
     (0..len).map(|i| tag ^ (i as u8).wrapping_mul(13)).collect()
+}
+
+#[test]
+fn nuc19_a_disk_that_stands_still_is_waited_for_by_time() {
+    const SECOND: u64 = 1_000_000_000;
+    let standing = |until: u64, step: u64| {
+        let mut m = block(BlkFault::None);
+        m.bus.clock = Some((5 * SECOND, step));
+        m.bus.still_until = 5 * SECOND + until;
+        m
+    };
+    let waited = |m: &Machine| m.bus.clock.unwrap().0 - 5 * SECOND;
+    // Four looks at the ring are far too few for a disk that stands still for
+    // eight seconds; with a clock the wait lasts as long as the disk needs.
+    let mut out = [0u8; SECTOR];
+    let (got, m) = read_many(standing(8 * SECOND, SECOND / 10), 3, &mut out);
+    assert_eq!(got, Ok(8));
+    assert_eq!(out.to_vec(), disk(8)[3 * 512..4 * 512].to_vec());
+    assert!((8 * SECOND..9 * SECOND).contains(&waited(&m)));
+    let data = pattern(0x33, 512);
+    let (got, m) = write_many(standing(8 * SECOND, SECOND / 10), 5, &data);
+    assert_eq!(got, Ok(8));
+    assert_eq!(m.dev.disk.as_ref().unwrap()[5 * 512..6 * 512], data[..]);
+    // So does the wait for an interrupt.
+    let (got, m) = read_routed(standing(8 * SECOND, SECOND / 10), 3, &mut out, 1);
+    assert_eq!(got, Ok(8));
+    assert!(m.bus.waits > 1, "{}", m.bus.waits);
+
+    // A disk that never answers is given up at the limit, not before it.
+    let limit = WAIT_NS..WAIT_NS + SECOND;
+    let never = || standing(u64::MAX / 2, SECOND / 10);
+    let (got, m) = read_many(never(), 3, &mut out);
+    assert_eq!(got, Err(ProbeError::Timeout));
+    assert!(limit.contains(&waited(&m)), "{}", waited(&m));
+    assert_eq!(m.bus.status, 0, "reset before its frames are used again");
+    let (got, m) = write_many(never(), 5, &data);
+    assert_eq!(got, Err(ProbeError::Timeout));
+    assert!(limit.contains(&waited(&m)), "{}", waited(&m));
+    let (got, m) = read_routed(never(), 3, &mut out, 1);
+    assert_eq!(got, Err(ProbeError::NoInterrupt));
+    assert!(limit.contains(&waited(&m)), "{}", waited(&m));
+
+    // Without a clock, or with one that stands still, the count ends it.
+    let mut silent = block(BlkFault::None);
+    silent.bus.silent = true;
+    assert_eq!(read_many(silent, 3, &mut out).0, Err(ProbeError::Timeout));
+    let (got, m) = read_many(standing(8 * SECOND, 0), 3, &mut out);
+    assert_eq!((got, waited(&m)), (Err(ProbeError::Timeout), 0));
+    let (got, m) = read_routed(standing(8 * SECOND, 0), 3, &mut out, 1);
+    assert_eq!((got, m.bus.waits), (Err(ProbeError::NoInterrupt), 1));
 }
 
 #[test]

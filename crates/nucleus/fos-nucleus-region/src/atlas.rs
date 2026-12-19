@@ -147,6 +147,8 @@ fn hash_record(prev_hash: u64, rec: &AtlasLogRecord) -> u64 {
 
 /// Deterministic Atlas projector and physically scope-partitioned read replica (`STA.03`).
 pub struct AtlasReplica {
+    /// The records up to this one were gone before the replica was built.
+    base_seq: u64,
     applied_seq: u64,
     chain_hash: u64,
     halted: bool,
@@ -157,12 +159,19 @@ pub struct AtlasReplica {
 
 impl AtlasReplica {
     pub const fn new() -> Self {
+        Self::after(0)
+    }
+
+    /// A replica of a log that keeps only its newest records, all those after
+    /// `base_seq`. It is incomplete, and refuses a query about a time before.
+    pub const fn after(base_seq: u64) -> Self {
         Self {
-            applied_seq: 0,
+            base_seq,
+            applied_seq: base_seq,
             chain_hash: 0xA71A_5000_0000_0001,
             halted: false,
             meta_skips: 0,
-            incomplete: false,
+            incomplete: base_seq > 0,
             partitions: FallibleVec::new(),
         }
     }
@@ -409,7 +418,7 @@ impl AtlasReplica {
             return Err(AtlasError::NonSelectStatementRefused);
         }
         let cut = as_of_seq.unwrap_or(self.applied_seq);
-        if cut > self.applied_seq {
+        if cut > self.applied_seq || cut < self.base_seq {
             return Err(AtlasError::SequenceGap);
         }
         // Step 1: Physical scope-first partition lookup — hidden zones are NEVER even visited!

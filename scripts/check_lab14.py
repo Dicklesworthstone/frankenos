@@ -49,7 +49,7 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def canonical_digest(obj: Any) -> str:
-    return sha256_bytes(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return sha256_bytes(json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"))
 
 
 def parse_nerve_contract_independently(src: str) -> dict[str, Any]:
@@ -554,7 +554,7 @@ def verify_m22_history(
     admitted_code_digest: str,
 ) -> dict[str, Any]:
     """Independent M22 transition & reference-history monitor (`fos-5tkf`, `fos-4mir`, `fos-n0cp`)."""
-    if not observed:
+    if not isinstance(observed, list) or not isinstance(reference, list) or not observed:
         return {"status": "failed", "code": "EMPTY_HISTORY", "first_differing_step": 0}
     if not isinstance(observed[0], dict) or not is_str_list(observed[0].get("held_grants")):
         return {"status": "failed", "code": "MALFORMED_HISTORY", "first_differing_step": 1}
@@ -654,8 +654,18 @@ def verify_m22_history(
                 "minimized_reproducer": [observed[0], ev],
             }
         # 7. Volatile-as-durable refusal (`fos-n0cp`, `FOS-INV-57`).
+        if "claims_durable" in ev and type(ev["claims_durable"]) is not bool:
+            return {
+                "status": "failed",
+                "code": "VOLATILE_AS_DURABLE",
+                "first_differing_step": step,
+                "expected_event": {"claims_durable": "bool"},
+                "observed_event": ev,
+                "minimized_reproducer": [observed[0], ev],
+            }
         if ev.get("claims_durable") is True:
-            if ev.get("durability_class") != "Durable" or not ev.get("publication_proof"):
+            proof = ev.get("publication_proof")
+            if ev.get("durability_class") != "Durable" or not isinstance(proof, str) or not proof.strip():
                 return {
                     "status": "failed",
                     "code": "VOLATILE_AS_DURABLE",

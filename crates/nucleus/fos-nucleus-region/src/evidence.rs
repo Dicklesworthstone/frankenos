@@ -705,13 +705,16 @@ impl EvidenceRuntime {
             }
         };
         if deny_controlled {
-            self.commit_ordinary_audit(
+            if let Err(err) = self.commit_ordinary_audit(
                 res.id,
                 from_region,
                 AuditKind::FlowDenial,
                 handle_id,
                 budget,
-            )?;
+            ) {
+                let _ = self.release_reservation(res.id);
+                return Err(err);
+            }
             return Ok(false);
         }
         // Permitted move: update handle owner & bump generation, release unused denial reservation!

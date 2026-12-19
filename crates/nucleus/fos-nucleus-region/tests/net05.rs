@@ -139,7 +139,15 @@ fn fos_rl4w_broker_only_synthetic_dns_zero_upstream_disclosure_and_metadata_rebi
         direct_dns.resolve("evil.example.com", 1000, 30_000),
         Err(NetConfigError::RebindToMetadataForbidden([169, 254, 169, 254]))
     );
-    assert_eq!(direct_dns.upstream_queries_observed(), 1);
+    // Regression: multicast (224/4) and broadcast (255.255.255.255) rebinds also fail closed!
+    for blocked_ip in [[224, 0, 0, 1], [255, 255, 255, 255]] {
+        direct_dns.seed_upstream_record("evil.example.com", blocked_ip);
+        assert_eq!(
+            direct_dns.resolve("evil.example.com", 1000, 30_000),
+            Err(NetConfigError::RebindToMetadataForbidden(blocked_ip))
+        );
+    }
+    assert_eq!(direct_dns.upstream_queries_observed(), 3);
 }
 
 #[test]
@@ -268,4 +276,18 @@ fn fos_8svc_in_ttl_revocation_fences_pooled_conn_and_shared_ip_requires_sni_medi
             observed
         }) if observed == b.generation
     ));
+
+    // Regression: revoking & re-resolving a wildcard binding places its revoked synthetic IP into
+    // cooldown instead of silently dropping it and allowing immediate recycling to another name!
+    let mut small = ZoneDnsResolver::new(ZoneNetworkPolicy::BrokerOnlySynthetic, 2, 60_000);
+    small.admit_wildcard_suffix(".cool.example");
+    let first = small.resolve("a.cool.example", 1_000, 5_000).unwrap();
+    assert!(small.revoke_binding("a.cool.example", 1_500));
+    let replacement = small.resolve("a.cool.example", 2_000, 5_000).unwrap();
+    assert_ne!(replacement.synthetic_ip, first.synthetic_ip);
+    let other = small.resolve("b.cool.example", 2_500, 5_000).unwrap();
+    assert_ne!(
+        other.synthetic_ip, first.synthetic_ip,
+        "revoked wildcard IP must stay in cooldown and never recycle early to another name"
+    );
 }

@@ -414,18 +414,20 @@ def capture_qemu_serial(argv: list[str], timeout_sec: float) -> tuple[int | None
     return rc, raw
 
 
-def watch_qemu_serial(argv: list[str], cap_sec: float,
-                      quiet_sec: float | None) -> tuple[int | None, bytes, str | None]:
+def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
+                      still=None) -> tuple[int | None, bytes, str | None]:
     """Run QEMU to its exit, to cap_sec, or (fos-t9jbc) until its serial stream has not grown for
     quiet_sec. Under TCG a loaded host slows a guest without silencing it, while a hung guest falls
     silent, so only silence or the absolute cap ends a run early. Return the child status (None on
-    either limit), the exact serial stream and the limit that ended it: "quiet", "cap" or None."""
+    either limit), the exact serial stream and the limit that ended it: "quiet", "cap" or None.
+    `still` (fos-w6o81) names the descriptors the child needs and sees the stream as it grows."""
     # QEMU's stdio backend can drop bytes if a pipe fills while the host
     # reader is descheduled. Give it a private seekable stream instead. The
     # child shares its file offset, so watch the size and never seek until
     # the child is reaped. Its diagnostics are never judged.
     with tempfile.TemporaryFile() as serial:
-        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=serial, stderr=subprocess.DEVNULL)
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=serial, stderr=subprocess.DEVNULL,
+                                 pass_fds=still.fds if still else ())
         rc = stop = None
         try:
             start = last = time.monotonic()
@@ -435,6 +437,8 @@ def watch_qemu_serial(argv: list[str], cap_sec: float,
                 size = os.fstat(serial.fileno()).st_size
                 if size != seen:
                     seen, last = size, now
+                if still:
+                    still.look(os.pread(serial.fileno(), size, 0), now)
                 stop, limit = "cap", start + cap_sec
                 if quiet_sec is not None and last + quiet_sec < limit:
                     stop, limit = "quiet", last + quiet_sec

@@ -550,12 +550,12 @@ impl CompletionRing {
         }
         let page_sz = u64::from(self.layout.page_size);
         let page_count = u64::from(len).div_ceil(page_sz);
-        if pfn.checked_add(page_count).is_none() {
-            return Err(RingError::WritableAliasToAuthoritativePage);
-        }
+        let end_pfn = pfn
+            .checked_add(page_count)
+            .ok_or(RingError::WritableAliasToAuthoritativePage)?;
         if writable {
-            for off in 0..page_count {
-                if self.layout.overlaps_authoritative(pfn + off) {
+            for auth_pfn in [self.layout.kernel_header_pfn, self.layout.cqe_ring_pfn] {
+                if auth_pfn >= pfn && auth_pfn < end_pfn {
                     return Err(RingError::WritableAliasToAuthoritativePage);
                 }
             }
@@ -906,6 +906,7 @@ impl CompletionRing {
             let mut entry_regions: FallibleVec<RegionId> =
                 FallibleVec::try_with_capacity(chain_len, budget)
                     .map_err(|_| RingError::OutOfMemory)?;
+            let mut chain_buf_slots: FallibleVec<usize> = FallibleVec::new();
             for item in &snapshot.as_slice()[cursor..=chain_end] {
                 let (eff_reg, eff_rights, _eff_label) =
                     self.resolve_entry_authority(&item.1, base_region, base_rights, base_label)?;
@@ -915,6 +916,9 @@ impl CompletionRing {
                     return Err(RingError::RightsExceedBinding);
                 }
                 if let SqeOp::ReadRegisteredBuf { buf_slot, buf_gen } = item.1.op {
+                    if chain_buf_slots.as_slice().contains(&buf_slot) {
+                        return Err(RingError::BufferInUseByReader);
+                    }
                     let b = self.buffer_slot(buf_slot)?;
                     if b.generation != buf_gen {
                         return Err(RingError::StaleBufferGeneration);
@@ -922,6 +926,9 @@ impl CompletionRing {
                     if b.state != RegBufState::Free {
                         return Err(RingError::BufferInUseByReader);
                     }
+                    chain_buf_slots
+                        .try_push(buf_slot, budget)
+                        .map_err(|_| RingError::OutOfMemory)?;
                 }
                 entry_regions
                     .try_push(eff_reg, budget)
@@ -1050,9 +1057,18 @@ impl CompletionRing {
             SqeOp::Nop => {
                 self.complete_op(op_id, cpu_id, CqeStatus::Ok, 0, budget)?;
             }
-            SqeOp::ReadRegisteredBuf { buf_slot, .. } => {
-                if let Some(slot) = self.reg_bufs.get_mut(buf_slot) {
-                    slot.state = RegBufState::InFlight(op_id);
+            SqeOp::ReadRegisteredBuf { buf_slot, buf_gen } => {
+                let claimable = self
+                    .reg_bufs
+                    .as_slice()
+                    .get(buf_slot)
+                    .is_some_and(|s| s.generation == buf_gen && s.state == RegBufState::Free);
+                if claimable {
+                    if let Some(slot) = self.reg_bufs.get_mut(buf_slot) {
+                        slot.state = RegBufState::InFlight(op_id);
+                    }
+                } else {
+                    self.complete_op(op_id, cpu_id, CqeStatus::FaultDenied, 0, budget)?;
                 }
             }
             SqeOp::AddCredits {

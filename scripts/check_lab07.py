@@ -129,16 +129,25 @@ def load_roster_toml(path: Path = DEFAULT_ROSTER_PATH) -> PassListRegistry:
     if type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise ValueError(f"unsupported pass-list schema_version: {raw.get('schema_version')!r}")
     rows: list[RosterRow] = []
-    for item in raw.get("cases", []):
+    raw_cases = raw.get("cases", [])
+    if not isinstance(raw_cases, list):
+        raise ValueError("pass-list `cases` must be a list of tables")
+    for item in raw_cases:
+        if not isinstance(item, dict):
+            raise ValueError("pass-list case entry must be a table")
+        if type(item.get("tier")) is not int:
+            raise ValueError(f"pass-list case {item.get('case_id')!r} tier must be an integer")
+        if type(item.get("mandatory_tier0")) is not bool:
+            raise ValueError(f"pass-list case {item.get('case_id')!r} mandatory_tier0 must be a boolean")
         rows.append(
             RosterRow(
                 case_id=str(item["case_id"]),
                 app_family=str(item["app_family"]),
                 suite=str(item["suite"]),
-                tier=int(item["tier"]),
+                tier=item["tier"],
                 arch=str(item["arch"]),
                 expected_status=str(item["expected_status"]),
-                mandatory_tier0=bool(item["mandatory_tier0"]),
+                mandatory_tier0=item["mandatory_tier0"],
                 reason=str(item.get("reason", "")),
                 owner=str(item.get("owner", "")),
                 decision_id=item.get("decision_id"),
@@ -154,12 +163,18 @@ def load_roster_toml(path: Path = DEFAULT_ROSTER_PATH) -> PassListRegistry:
             raise ValueError(f"exclusion `{key}` must be a table")
         exclusions[str(key)] = dict(meta)
     req_apps = tuple(str(a) for a in raw.get("required_tier0_apps", []))
+    raw_tier = raw.get("tier", 0)
+    if type(raw_tier) is not int:
+        raise ValueError(f"pass-list tier must be an integer, got {raw_tier!r}")
+    raw_floor = raw.get("floor_pct_target", TIER0_G1_FLOOR_PCT)
+    if type(raw_floor) not in (int, float):
+        raise ValueError(f"pass-list floor_pct_target must be numeric, got {raw_floor!r}")
     return PassListRegistry(
         registry_id=str(raw.get("registry_id", "")),
         arch=str(raw.get("arch", "")),
         gate=str(raw.get("gate", "")),
-        tier=int(raw.get("tier", 0)),
-        floor_pct_target=float(raw.get("floor_pct_target", TIER0_G1_FLOOR_PCT)),
+        tier=raw_tier,
+        floor_pct_target=float(raw_floor),
         floor_status=str(raw.get("floor_status", "TARGET")),
         required_tier0_apps=req_apps,
         cases=tuple(rows),
@@ -371,6 +386,11 @@ def evaluate_conformance_run(
     if not roster_ok:
         base_report["reason_code"] = r_code
         base_report["first_divergence"] = r_div
+        return base_report
+
+    if not isinstance(observed_results, list):
+        base_report["reason_code"] = "INVALID_OUTCOME"
+        base_report["first_divergence"] = "malformed_observations:expected list"
         return base_report
 
     if len(observed_results) == 0:
@@ -887,14 +907,29 @@ def main() -> int:
         return 0 if out["matched"] else 1
 
     if args.roster is not None and args.observations is not None:
+        def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for k, v in pairs:
+                if k in out:
+                    raise ValueError(f"duplicate JSON key {k!r}")
+                out[k] = v
+            return out
+
+        def _reject_constant(token: str) -> Any:
+            raise ValueError(f"non-finite JSON constant {token!r}")
+
         try:
             frozen_reg = load_roster_toml(args.frozen)
             cand_reg = load_roster_toml(args.roster)
             b3_refused = load_b3_refused_syscalls(args.abi_registry)
-            obs_payload = json.loads(args.observations.read_text(encoding="utf-8"))
+            obs_payload = json.loads(
+                args.observations.read_text(encoding="utf-8"),
+                object_pairs_hook=_unique,
+                parse_constant=_reject_constant,
+            )
             if not isinstance(obs_payload, list):
                 raise ValueError("observations JSON must be a list of {case_id, outcome}")
-        except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+        except (ValueError, FileNotFoundError, OSError) as exc:
             print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True))
             return 2
         rep = evaluate_conformance_run(

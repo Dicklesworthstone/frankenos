@@ -607,6 +607,10 @@ def sign_manifest(manifest_bytes: bytes) -> str:
     return hmac.new(FIXTURE_TEST_KEY_BYTES, MANIFEST_SIG_DOMAIN + manifest_bytes, hashlib.sha256).hexdigest()
 
 
+def _reject_json_constant(token: str) -> object:
+    raise ValidationError("MalformedManifest", f"non-finite JSON constant: {token}")
+
+
 def manifest_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -635,7 +639,7 @@ def build_signed_fixture(arch_name: str, granule: int | None = None) -> dict[str
         "bootinfo_sha256": hashlib.sha256(bootinfo_bytes).hexdigest(),
         "expected_marker_stages": list(EXPECTED_G0_STAGES),
     }
-    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     sig = sign_manifest(manifest_bytes)
     return {
         "magic": FIXTURE_MAGIC.decode("ascii"),
@@ -653,6 +657,8 @@ def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dic
     """Loader-boundary verification: reject ANY tamper before handoff."""
     if expected_arch not in ARCH_BY_NAME:
         raise ValidationError("UnsupportedArch", f"unknown expected arch {expected_arch!r}")
+    if not isinstance(fixture, dict):
+        raise ValidationError("MalformedFixture", "fixture must be a dict")
     if fixture.get("magic") != FIXTURE_MAGIC.decode("ascii"):
         raise ValidationError("BadFixtureMagic", f"unexpected fixture magic {fixture.get('magic')!r}")
     version = fixture.get("version")
@@ -678,7 +684,11 @@ def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dic
         raise ValidationError("SignatureMismatch", "manifest signature verification failed before handoff")
 
     try:
-        manifest = json.loads(manifest_bytes.decode("utf-8"), object_pairs_hook=manifest_fields)
+        manifest = json.loads(
+            manifest_bytes.decode("utf-8"),
+            object_pairs_hook=manifest_fields,
+            parse_constant=_reject_json_constant,
+        )
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValidationError("MalformedManifest", "invalid manifest JSON") from exc
     if not isinstance(manifest, dict):
@@ -729,9 +739,9 @@ def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dic
         raise ValidationError("KernelSpanTooSmall", f"BootInfo kernel_len {decoded.kernel_len} < payload {len(kernel)}")
     if decoded.bootfs_len < len(bootfs):
         raise ValidationError("BootfsSpanTooSmall", f"BootInfo bootfs_len {decoded.bootfs_len} < payload {len(bootfs)}")
-    if decoded.kernel_sha256.hex() != actual_k_sha:
+    if not digest_matches(decoded.kernel_sha256.hex(), actual_k_sha):
         raise ValidationError("KernelDigestBindingMismatch", "BootInfo kernel_sha256 disagrees with verified kernel")
-    if decoded.bootfs_sha256.hex() != actual_b_sha:
+    if not digest_matches(decoded.bootfs_sha256.hex(), actual_b_sha):
         raise ValidationError("BootfsDigestBindingMismatch", "BootInfo bootfs_sha256 disagrees with verified bootfs")
 
     # Verify ELF64 little-endian PIE (`ET_DYN`) header + `e_machine` matches target ISA.

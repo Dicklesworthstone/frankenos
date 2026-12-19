@@ -1186,6 +1186,9 @@ fn seq_le(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) <= 0
 }
 
+/// Segments one endpoint holds while an earlier one is missing.
+const MAX_OOO_SEGMENTS: usize = 128;
+
 /// Sans-IO RFC 9293 TCP endpoint with virtual-clock RTO (`fos-rfua`), out-of-order reassembly &
 /// duplicate suppression (`fos-5ep4`), and wire-level peer exchange (`fos-p53q`).
 pub struct TcpEndpoint {
@@ -1417,6 +1420,10 @@ impl TcpEndpoint {
             } else {
                 self.rto_deadline_ms = None;
             }
+            // Acknowledgement is cumulative, so what is done is a prefix.
+            let sent = self.sent_queue.as_slice();
+            let done = sent.iter().take_while(|s| s.acked).count();
+            let _ = self.sent_queue.try_remove_range(0..done);
         }
     }
 
@@ -1457,6 +1464,9 @@ impl TcpEndpoint {
             if !advanced {
                 break;
             }
+        }
+        while let Some(used) = self.ooo_queue.as_slice().iter().position(|o| !o.valid) {
+            let _ = self.ooo_queue.try_swap_remove(used);
         }
         Ok(())
     }
@@ -1559,7 +1569,8 @@ impl TcpEndpoint {
                     .as_slice()
                     .iter()
                     .any(|o| o.valid && o.seq == h.seq && o.len == seg.len);
-                if !dup_ooo {
+                // Past the bound it is dropped, and the peer sends it again.
+                if !dup_ooo && self.ooo_queue.len() < MAX_OOO_SEGMENTS {
                     self.ooo_queue
                         .try_push(
                             OooSeg {
@@ -1898,6 +1909,403 @@ where
         retransmits: ep.retransmit_count,
         peer_closed: ep.state == TcpState::Closed,
     })
+}
+
+/// The bytes a [`TcpStream`] holds for a program that has not read them.
+pub const STREAM_WINDOW: usize = 16 * 1024;
+/// What one quiet step adds to a [`TcpStream`]'s clock.
+pub const STREAM_STEP_MS: u64 = 50;
+/// The first retransmission timeout, and the one after any progress.
+const STREAM_RTO_MS: u64 = 200;
+/// Quiet steps before a byte is sent to ask whether a closed window opened.
+const STREAM_PROBE_STEPS: u32 = 4;
+/// Steps that take in what was under way when a call closes the window.
+const STREAM_DRAIN_STEPS: u32 = 64;
+
+/// What [`TcpStream::run`] is to get done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamCall<'a> {
+    /// Complete the handshake.
+    Connect,
+    /// Have the peer acknowledge these bytes.
+    Send(&'a [u8]),
+    /// Have something to read, or the peer's end of the stream.
+    Receive,
+    /// Have the peer acknowledge that no more bytes follow.
+    Finish,
+}
+
+/// Why a [`TcpStream::run`] ended without doing its call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamError {
+    /// The peer answered the handshake with a reset.
+    Refused,
+    /// The peer reset the connection.
+    Reset,
+    /// The peer did nothing for as long as the caller would wait.
+    TimedOut,
+    Net(NetError),
+}
+
+impl From<NetError> for StreamError {
+    fn from(error: NetError) -> Self {
+        Self::Net(error)
+    }
+}
+
+/// One client connection whose device runs only during a call. Between calls
+/// the window is closed, so the peer waits instead of sending to nobody.
+pub struct TcpStream {
+    link: L2LinkConfig,
+    ep: TcpEndpoint,
+    ip_ident: u16,
+    /// Advances by [`STREAM_STEP_MS`] with each step in which nothing came.
+    now_ms: u64,
+    /// The sequence number after the last the peer has room for.
+    send_edge: u32,
+    started: bool,
+    finished: bool,
+    reset: bool,
+}
+
+impl TcpStream {
+    /// A connection over `link`, for [`StreamCall::Connect`] to open.
+    pub fn new(link: L2LinkConfig) -> Self {
+        let ep = TcpEndpoint::new(
+            link.seed,
+            link.local_ip,
+            link.local_port,
+            link.remote_ip,
+            link.remote_port,
+            false,
+        );
+        Self {
+            link,
+            send_edge: ep.snd_nxt,
+            ep,
+            ip_ident: 1,
+            now_ms: 0,
+            started: false,
+            finished: false,
+            reset: false,
+        }
+    }
+
+    pub const fn link(&self) -> &L2LinkConfig {
+        &self.link
+    }
+
+    /// The next bytes of the stream, for [`Self::consume`] to give up.
+    pub fn ready(&self) -> &[u8] {
+        self.ep.delivered.as_slice()
+    }
+
+    /// Drop the first `n` of the bytes that are ready.
+    pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.readable());
+        let _ = self.ep.delivered.try_remove_range(0..n);
+    }
+
+    fn readable(&self) -> usize {
+        self.ep.delivered.len()
+    }
+
+    /// Whether nothing follows what is ready to read.
+    pub fn at_end(&self) -> bool {
+        self.reset
+            || (self.started && matches!(self.ep.state, TcpState::CloseWait | TcpState::Closed))
+    }
+
+    /// Whether the peer reset the connection.
+    pub const fn was_reset(&self) -> bool {
+        self.reset
+    }
+
+    /// The room left for the peer's bytes. It shrinks only as they arrive, so
+    /// a peer never loses room that it was told of.
+    fn room(&self) -> usize {
+        STREAM_WINDOW.saturating_sub(self.readable())
+    }
+
+    fn unacknowledged(&self) -> bool {
+        self.ep.snd_una != self.ep.snd_nxt
+    }
+
+    /// Do `call` over `transport`, and return the bytes of a `Send` that went
+    /// out. It ends with [`StreamError::TimedOut`] after `patience` steps in a
+    /// row without progress, unless some bytes went out.
+    ///
+    /// `transport` sends a frame, if given one, and returns the length of a
+    /// frame it received, if one came. Its flag says whether to wait for one,
+    /// or only to look.
+    pub fn run<F>(
+        &mut self,
+        call: StreamCall<'_>,
+        patience: u32,
+        mut transport: F,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, StreamError>
+    where
+        F: FnMut(Option<&[u8]>, &mut [u8], bool) -> Result<Option<usize>, NetError>,
+    {
+        if self.reset {
+            return Err(StreamError::Reset);
+        }
+        if self.started == (call == StreamCall::Connect) {
+            return Err(NetError::InvalidTcpState.into());
+        }
+        let mut tx = frame_buffer(budget)?;
+        let mut rx = frame_buffer(budget)?;
+        let mut reply = Some(if self.started {
+            // There is room again.
+            self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?
+        } else {
+            self.started = true;
+            self.ep.connect(self.now_ms, budget)?
+        });
+        // The length of a frame that is in `tx` already.
+        let mut raw = 0usize;
+        let mut sent = 0usize;
+        let mut idle = 0u32;
+        let result = loop {
+            let done = match call {
+                StreamCall::Connect => self.ep.state != TcpState::SynSent,
+                StreamCall::Send(data) => sent == data.len() && !self.unacknowledged(),
+                StreamCall::Receive => {
+                    self.at_end() || self.room() == 0 || (self.readable() > 0 && idle > 0)
+                }
+                StreamCall::Finish => self.finished && !self.unacknowledged(),
+            };
+            if done && raw == 0 {
+                break Ok(sent);
+            }
+            if idle >= patience {
+                break if sent > 0 {
+                    Ok(sent)
+                } else {
+                    Err(StreamError::TimedOut)
+                };
+            }
+            if raw == 0 {
+                if reply.is_none() {
+                    reply = self.next_segment(call, &mut sent, idle, budget)?;
+                }
+                if let Some(segment) = reply.take() {
+                    raw = self.encode(segment, self.room(), &mut tx)?;
+                }
+            }
+            // Only look for an answer while there is more to send.
+            let wait = !self.may_send(call, sent);
+            let frame = (raw > 0).then(|| &tx[..raw]);
+            let got = transport(frame, &mut rx, wait)?;
+            raw = 0;
+            let Some(frame) = got.and_then(|n| rx.get(..n)) else {
+                if wait {
+                    idle += 1;
+                    self.now_ms += STREAM_STEP_MS;
+                }
+                continue;
+            };
+            let before = (self.ep.state, self.ep.snd_una, self.ep.rcv_nxt);
+            if let Some(n) =
+                maybe_reply_arp_frame(self.link.local_mac, self.link.local_ip, frame, &mut tx)?
+            {
+                raw = n;
+            } else {
+                match self.on_frame(frame, budget) {
+                    Ok(answer) => reply = answer,
+                    // What was done before the reset still was.
+                    Err(_) if sent > 0 || (call == StreamCall::Receive && self.readable() > 0) => {
+                        break Ok(sent);
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+            idle = if before == (self.ep.state, self.ep.snd_una, self.ep.rcv_nxt) {
+                idle + 1
+            } else {
+                0
+            };
+        };
+        // The device goes off next. Acknowledge what came, close the window,
+        // and take in what the peer had sent by the time it heard.
+        if self.ep.state != TcpState::SynSent && (reply.is_some() || !self.at_end()) {
+            let mut last = Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?);
+            for _ in 0..STREAM_DRAIN_STEPS {
+                let n = match last.take() {
+                    Some(segment) => self.encode(segment, 0, &mut tx)?,
+                    None => 0,
+                };
+                let got = transport((n > 0).then(|| &tx[..n]), &mut rx, false)?;
+                let Some(frame) = got.and_then(|n| rx.get(..n)) else {
+                    break;
+                };
+                // A reset is remembered, and the next call reports it.
+                let Ok(answer) = self.on_frame(frame, budget) else {
+                    break;
+                };
+                last = answer;
+            }
+        }
+        result
+    }
+
+    /// Whether `call` has more that can go out now.
+    fn may_send(&self, call: StreamCall<'_>, sent: usize) -> bool {
+        match call {
+            StreamCall::Send(data) => sent < data.len() && seq_lt(self.ep.snd_nxt, self.send_edge),
+            StreamCall::Finish => !self.finished,
+            StreamCall::Connect | StreamCall::Receive => false,
+        }
+    }
+
+    /// What to send when the peer is owed no answer.
+    fn next_segment(
+        &mut self,
+        call: StreamCall<'_>,
+        sent: &mut usize,
+        idle: u32,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<TcpSegment>, NetError> {
+        match call {
+            StreamCall::Send(data) if *sent < data.len() => {
+                let room = if self.may_send(call, *sent) {
+                    self.send_edge.wrapping_sub(self.ep.snd_nxt) as usize
+                } else if !self.unacknowledged() && idle >= STREAM_PROBE_STEPS {
+                    1
+                } else {
+                    return self.ep.on_timer(self.now_ms, budget);
+                };
+                let rest = &data[*sent..];
+                let next = &rest[..rest.len().min(room).min(128)];
+                let segment = self.ep.send_data(next, self.now_ms, budget)?;
+                *sent += next.len();
+                Ok(Some(segment))
+            }
+            StreamCall::Finish if !self.finished => {
+                let segment = self.ep.close(self.now_ms, budget)?;
+                self.finished = true;
+                Ok(Some(segment))
+            }
+            _ => self.ep.on_timer(self.now_ms, budget),
+        }
+    }
+
+    /// Write `segment` as a frame into `out`, with the acknowledgement that is
+    /// due now and `window` as the room for more.
+    fn encode(
+        &mut self,
+        mut segment: TcpSegment,
+        window: usize,
+        out: &mut [u8],
+    ) -> Result<usize, NetError> {
+        if (segment.hdr.flags & TCP_ACK) != 0 {
+            segment.hdr.ack = self.ep.rcv_nxt;
+        }
+        segment.hdr.window = window.min(STREAM_WINDOW) as u16;
+        self.ip_ident = self.ip_ident.wrapping_add(1);
+        encode_tcp_eth_frame(
+            self.link.local_mac,
+            self.link.gateway_mac,
+            self.link.local_ip,
+            self.link.remote_ip,
+            self.ip_ident,
+            segment.hdr,
+            segment.payload_slice(),
+            out,
+        )
+    }
+
+    /// Take in one received frame, and return the answer it is owed. A frame
+    /// that is not this connection's, or is damaged, changes nothing.
+    fn on_frame(
+        &mut self,
+        frame: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Result<Option<TcpSegment>, StreamError> {
+        let Ok((_, ip, mut tcp, mut payload)) = decode_tcp_eth_frame(frame) else {
+            return Ok(None);
+        };
+        if (ip.src, tcp.src_port) != (self.link.remote_ip, self.link.remote_port)
+            || (ip.dst, tcp.dst_port) != (self.link.local_ip, self.link.local_port)
+        {
+            return Ok(None);
+        }
+        let opening = self.ep.state == TcpState::SynSent;
+        let edge = self.ep.rcv_nxt.wrapping_add(self.room() as u32);
+        if (tcp.flags & TCP_RST) != 0 {
+            // Only a reset that knows where the connection stands is the peer's.
+            let known = if opening {
+                (tcp.flags & TCP_ACK) != 0 && tcp.ack == self.ep.snd_nxt
+            } else {
+                tcp.seq == self.ep.rcv_nxt
+                    || (seq_lt(self.ep.rcv_nxt, tcp.seq) && seq_lt(tcp.seq, edge))
+            };
+            if !known {
+                return Ok(None);
+            }
+            self.reset = true;
+            return Err(if opening {
+                StreamError::Refused
+            } else {
+                StreamError::Reset
+            });
+        }
+        if (tcp.flags & TCP_ACK) != 0
+            && seq_le(self.ep.snd_una, tcp.ack)
+            && seq_le(tcp.ack, self.ep.snd_nxt)
+        {
+            if tcp.ack != self.ep.snd_una {
+                self.ep.rto_ms = STREAM_RTO_MS;
+            }
+            self.send_edge = tcp.ack.wrapping_add(u32::from(tcp.window));
+        }
+        if opening {
+            return Ok(self.ep.on_segment(
+                &TcpSegment {
+                    hdr: tcp,
+                    len: 0,
+                    payload: [0; 128],
+                },
+                self.now_ms,
+                budget,
+            )?);
+        }
+        // A repeated handshake, a probe of the window, or bytes: all are owed
+        // the acknowledgement that stands.
+        let owed = tcp.seq != self.ep.rcv_nxt || !payload.is_empty() || (tcp.flags & TCP_SYN) != 0;
+        let end = tcp.seq.wrapping_add(payload.len() as u32);
+        if seq_lt(edge, end) {
+            // More than there was room for.
+            let over = edge.wrapping_sub(tcp.seq) as i32;
+            payload = &payload[..payload.len().min(over.max(0) as usize)];
+            tcp.flags &= !TCP_FIN;
+        }
+        let answer = if self.ep.state == TcpState::Closed {
+            // Both ends are finished, and one may not know it yet.
+            if (tcp.flags & TCP_ACK) != 0 {
+                self.ep.process_ack(tcp.ack, self.now_ms);
+            }
+            None
+        } else {
+            ingest_large_tcp_payload(&mut self.ep, tcp, payload, self.now_ms, budget)?
+        };
+        Ok(match answer {
+            None if owed => Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?),
+            answer => answer,
+        })
+    }
+}
+
+/// One frame's worth of zeroed memory.
+fn frame_buffer(budget: &mut AllocBudget) -> Result<alloc::vec::Vec<u8>, NetError> {
+    budget.charge().map_err(|_| NetError::OutOfMemory)?;
+    let mut frame = alloc::vec::Vec::new();
+    frame
+        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
+        .map_err(|_| NetError::OutOfMemory)?;
+    frame.resize(MAX_ETH_FRAME_BYTES, 0);
+    Ok(frame)
 }
 
 /// Parsed HTTP/1.0 response retrieved over raw L2 Ethernet+IPv4+TCP frames.

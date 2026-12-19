@@ -9,7 +9,9 @@ pub const GPT_NUM_ENTRIES: usize = 128;
 pub const GPT_ARRAY_SECTORS: u64 = ((GPT_ENTRY_SIZE * GPT_NUM_ENTRIES) / SECTOR_SIZE) as u64; // 32
 pub const DEFAULT_IMAGE_SECTORS: u64 = 1024; // 512 KiB disposable loop image
 pub const QEMU_ESP_BYTES: usize = 6144 * SECTOR_SIZE;
-pub const QEMU_IMAGE_SECTORS: u64 = 16384;
+/// 16 MiB. DATA takes what the other areas leave, 8.6 MiB, so its volume
+/// holds the largest program the guest loads.
+pub const QEMU_IMAGE_SECTORS: u64 = 32768;
 
 /// All ten normative §21.3 disk partitions required before operational boot.
 pub const REQUIRED_PARTITIONS: [&str; 10] = [

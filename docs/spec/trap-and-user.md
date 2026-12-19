@@ -6,7 +6,7 @@ This specification fixes the `FRM.08` safe Frame contract for `UserContext`, ker
 
 * **Principal:** Kernel Frame (`fos-frame-api` safe state machine and validation contract; `fos-frame-x86_64` and `fos-frame-aarch64` hardware trap/switch trampolines), called by Nucleus scheduler ([sched.md](sched.md)) and native/Graft syscall dispatch.
 * **Supported increment:** Architecture-parameterized `UserContext` validation before privilege transition (`fos-10ij`), eager vector/FPU and debug/watchpoint state save/restore with zero cross-thread residue on CPU migration (`fos-zpsb`), x86_64 `SWAPGS` instruction-window classification + `SMAP`/`CLAC` AC-bit sanitization + nested NMI two-frame landing/saved state machine (`fos-n1sn`), interrupted key-transition isolation (`fos-vggb`), architectural `IRETQ`/watchdog abandonment & re-arming without resuming abandoned stacks (`fos-yr6x`), and sealed native gateway address/generation verification (`§10.1`).
-* **Exclusions:** Full CET shadow-stack hardware programming (`FRM.13`), AArch64 VHE EL2 hosting (`FRM.12`), and full Linux signal-frame delivery (`GFT.06`).
+* **Exclusions:** Full CET shadow-stack hardware programming (`FRM.13`), AArch64 VHE EL2 hosting (`FRM.12`), and signals at any instruction but a Linux program's calls (`GFT.06`).
 
 ## Objects and transitions
 
@@ -104,8 +104,9 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   (`LoadedWindow`, `fos-xm6wm`): a whole leaf table, whose last page is the
   sealed `RX` call gateway and whose other `LOADED_WINDOW` (511) pages are
   the window. Its frames are one aligned 2 MiB run that `carve_user` takes
-  out of the frame pool for good before anything else allocates. A boot
-  without such a run fails (`reason=user_run_missing`).
+  out of the frame pool for good before anything else allocates: the run at
+  0x400000 if it is all free, else the highest one. A boot without such a run
+  fails (`reason=user_run_missing`).
 * Nucleus validates the ELF with `load_static_elf64` for the boot ISA and
   4 KiB pages, with no interpreter and no executable stack, and the load
   bias at the window's base. The window's top `LOADED_STACK_PAGES` (32) are
@@ -115,7 +116,7 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   (`LoadedStep::Stage`). It keeps no copy of the window, so a program's size
   is not limited by Nucleus's heap. It never holds an address that user code
   can map.
-* `LoadedImage` names at most `LOADED_SPANS` (8) page-aligned spans, each
+* `LoadedImage` names at most `LOADED_SPANS` (16) page-aligned spans, each
   `R`, `RX` or `RW` (never writable and executable), an `RW` stack span, all
   distinct and inside the window, and Frame's call gateway. Refuse an entry
   outside an executable span, or an initial SP outside the stack or not
@@ -126,10 +127,195 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   stack's guard is one more `RW` span: the program's anonymous memory, given
   out by `mmap` and taken back by `munmap`. `brk` reports the pool's base
   and never grows, so a program allocates through `mmap`.
-* The initial stack holds `argc` 1, `argv[0]` `"init"`, no environment and
-  the auxiliary vector from `build_initial_stack`. `AT_PAGESZ` is 4096 and
-  `AT_ENTRY` is the entry. `AT_RANDOM` names 16 zero bytes: Nucleus has no
-  entropy for the program yet. `AT_SYSINFO_EHDR` is zero: there is no vDSO.
+* `mprotect` gives pages of that memory any access but that to execute, or
+  none at all (`fos-m9w0`). The program's own pages keep some access, and the
+  stack the one it has. Nucleus composes the new spans and Frame maps them
+  (`LoadedStep::Remap`) only if the image passes every check above, differs in
+  nothing but its spans and has no executable page that was not one before
+  (`LoadedImage::becomes`). The bytes stay. Asking for an executable page is
+  refused with `EACCES` and recorded in the Witness, and a program in more
+  than `LOADED_SPANS` pieces with `ENOMEM`. `munmap` gives a page back
+  writable and zero.
+* An open ext4 file of up to 32 KiB is in the heap, whole, and a sync writes
+  all of it to new blocks. A larger one stays on the volume (`fos-tm82l`). A
+  `read` copies it block by block, from where its blocks are by then. What a
+  `write` gives waits in a buffer of 32 KiB and then goes to the file's own
+  blocks, or to new ones that are written before the inode names them. A
+  crash can therefore lose free blocks, and show part of a write that was not
+  synced, but no other file's bytes. Each piece passes the policy as it goes
+  to the disk, so the write policy's budget of 64 syncs also limits a program
+  to 64 pieces; the Witness gets one record for each sync.
+* A file that is open more than once is in the heap once, whoever opened it
+  (`fos-7ti9z`): what is written through one descriptor is read through any
+  other at once, and `O_TRUNC` and `ftruncate` shorten it for all. Each opening
+  has its own position and access. With `O_APPEND`, which `F_SETFL` also sets
+  and clears, every write goes to the end the file has by then, `pwrite` too,
+  as `pwrite(2)` says of Linux (`fos-0voak`).
+* An open file goes by a name, and follows it when the file or a directory
+  above it is renamed (`fos-m7k8q`). One that is removed, or that a rename
+  replaces, has no name from then on. Its descriptors keep the contents if it
+  is in the heap, up to 32 KiB, and nothing of it reaches the disk again. A
+  larger one has lost its blocks, so every access to it fails with `EIO`,
+  where Linux keeps it until the last descriptor closes.
+* A file has at most four extents, the ones its inode holds, and one that
+  needs a fifth gets `ENOSPC`. A file that cannot go on next to its last
+  block goes on in the middle of the longest free run, so files that grow by
+  turns do not use each other's up. `ftruncate` gives blocks back or leaves a
+  hole. Place each extent at its logical block. Holes, unwritten extents and
+  the rest of the last block read as zeros. Overlapping or out-of-order
+  extents are refused, and a write into an unwritten one with `EIO`.
+* What a program does to the volume, to the network and against the policy goes
+  into an audit log (`fos-2yv79`): the blocks of the WITNESS partition after
+  its genesis record, or four blocks of the data partition on a disk without
+  one. The blocks are a ring of 7 records each. Once all are full, the log goes
+  on in the block with the oldest records, so it never runs out of room.
+  SHA-256 chains each record to the one before, and each block names its first
+  record and the hash before it, so what is left can be checked without what
+  is gone. Nucleus checks the whole log before the first record of a boot and
+  whenever `/proc/self/witness` is read, which shows the newest records that
+  fit 3 KiB. After that it checks the block it appends to. A log that does not
+  check is refused, and so is every call that has to record something. The
+  Atlas view is built from the same text: it keeps the records' own numbers
+  and refuses a query about a time before the oldest of them.
+* A descriptor names an open file, and `dup`, `dup2`, `dup3` and `F_DUPFD`
+  give the same file another number, so they share its position and its
+  contents. Closing the last number writes back what was not synced and
+  reports a failure to. So do `exit` and `exit_group`, and before a call that
+  takes a path every open file is written back, so the call finds what was
+  written. A program killed by its supervisor loses what its open files had
+  not synced. A closed file leaves every epoll set.
+* A TCP socket that connects is one real connection (`TcpStream` in
+  `net_proto.rs`, `fos-75pq`). `connect` completes the handshake, `write`
+  returns once the peer has acknowledged the bytes, `read` waits for some, and
+  `shutdown` and the last `close` send the end of the stream. The device runs
+  only during a call. Each call ends by closing the window, so the peer waits
+  in between. `poll` and `epoll_wait` listen for what a program asks to read.
+  A refused handshake is `ECONNREFUSED`. A write after a reset is `EPIPE`, and
+  a read after one `ECONNRESET`. A peer that is silent for about a minute is
+  `ETIMEDOUT`.
+  `connect` first asks the Warden about the address, and every `write` whether
+  what the program has read by then may leave it.
+* A Linux program can start others (`fos-tak1`): `fork`, `vfork`, and the
+  `clone` flags that make a process (`SIGCHLD` alone, or with `CLONE_VFORK`
+  or both `CLONE_VM` and `CLONE_VFORK`). Other flags are `ENOSYS`: there are
+  no threads. All processes of the instance share its window, its thread and
+  its grant, and one runs at a time. The rest wait, each in a run of its own,
+  which `carve_spares` takes from the pool after the window's. There are at
+  most `LOADED_SPARES` (6), and at least half of the pool stays in it. One
+  stays free for `execve`, so an instance has at most six processes, and the
+  next `fork` is `EAGAIN`.
+* Frame moves a whole program, its memory and registers, between the window
+  and a spare (`LoadedStep::Swap`), or copies it (`Fork`). It first takes the
+  program's mapping away, so no frame is ever mapped for two of them. What a
+  program leaves is scrubbed. A `vfork` child runs first, in a copy, while its
+  parent waits. When the child starts a program or ends, Frame writes its
+  memory over the parent's (`Share`), so the parent finds what it would have
+  if they had shared it.
+* A process runs until a call has to wait: a read of an empty pipe, a write to
+  a full one, `poll` or `epoll_wait` with nothing ready, `wait4`, a sleep. Then
+  the one that has waited longest, of those that can go on, takes its turn. So
+  it does after 256 calls and at `sched_yield`. A process that makes no calls
+  is not interrupted, not even for one whose sleep is over.
+* A pipe holds 8192 bytes, and so does each direction of a socket pair. As
+  `pipe(7)` says, a write of at most 4096 bytes, in one part or several, goes
+  in whole: it waits until all of it fits, or fails with `EAGAIN` if it may not
+  wait (`fos-v9b8e`). A longer one puts in what fits and waits for more room
+  until all of it is in. If it may not wait, a signal comes or the last reader
+  leaves, it returns what it wrote. In the last case a pipe sends `SIGPIPE` too
+  and a socket does not, as observed on Linux. A poll reports room once 4096
+  bytes fit.
+* If every process waits, the machine waits too, until the soonest time at
+  which a sleep, a poll or a `timerfd` ends. The processor spins meanwhile; it
+  does not halt. A process that polls a connection makes its call again
+  instead, since the network device runs only during a call. If no time ends
+  any wait, the first process that waits for a file gets `EAGAIN`, or nothing
+  from its poll. Linux would leave them all waiting for good.
+* Programs read Frame's [clock](time-and-irq.md) (`LoadedStep::Clock`,
+  `fos-mgrdz`). `CLOCK_MONOTONIC`, its raw and coarse forms and
+  `CLOCK_BOOTTIME` all show that time. The date clocks add a fixed date to it,
+  because nothing here knows the real one yet (`DRV.09`). `nanosleep` and
+  `clock_nanosleep`, the timeouts of polls and `timerfd` follow it, with
+  absolute times where Linux has them. A machine without a clock ends the
+  first program that asks for the time (`reason=no_clock`).
+* A child starts with its parent's open files, working directory, signal mask
+  and sandbox rules, and later changes to them are its own. A file closes when
+  no process has a descriptor for it. `execve` closes the descriptors marked
+  with `FD_CLOEXEC`. `wait4` returns each ended child once, then `ECHILD`. A
+  fault ends only the child that made it, and its status says `SIGSEGV`,
+  whatever the fault was. A request for resource usage is `ENOSYS`. A child
+  whose parent has ended is waited for by
+  nobody. When the first process ends, the instance ends, and every other
+  process with it.
+* `execve` starts only the file the instance was started from, checked against
+  the same SHA-256, under any name on the data volume. That is enough for a
+  program that is many commands in one file. Any other program is `EACCES`
+  with an audit record, a file that is no ELF is `ENOEXEC`, and one without its
+  owner's execute bit is `EACCES`. The caller waits in a spare until the whole
+  new program is staged and its digest is right, so a refusal leaves it
+  unchanged. Arguments and environment together are at most 12 KiB in 256
+  strings, else `E2BIG`.
+* `/dev` has Linux's memory devices (`fos-oq6gh`): `null`, `zero`, `full`,
+  `random` and `urandom`, with Linux's device numbers and, for each call, the
+  answer [observed](graft.md) there. The random ones draw from the instance's
+  generator and fail with `EIO` without a boot seed.
+* `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N` and
+  `/proc/self/fd/N` open again what that descriptor names. A file starts from
+  its beginning, with a place of its own. A pipe opens at either end, the
+  console for reading or for writing, but neither for both. A directory, a
+  socket and a file that was removed are `ENXIO`.
+* `O_CREAT` with `O_EXCL` is `EEXIST` if the path names anything (`fos-50fe7`).
+* A new file or directory gets the permissions its call asks for, less the
+  process's `umask`, which starts as 022 (`fos-olofn`). `chmod`, `fchmod` and
+  `fchmodat` change them, under the write policy and with a record in the
+  Witness. Every file on the volume is the program's own user's, so `open`,
+  `access` and `execve` go by the owner's bits. What a directory's bits allow
+  is not looked at yet. All else is root's: `chmod` is `EPERM` for a device,
+  and `EROFS` for what nobody can write.
+* A `socketpair` of type `SOCK_DGRAM` or `SOCK_SEQPACKET` keeps messages
+  apart: a `read` takes one and loses what does not fit. One message is at
+  most 2,046 bytes, else `EMSGSIZE`.
+* A signal acts on a process when that goes on after a call (`fos-m9w0`,
+  `nucleus/signal.rs`). So a program that makes no calls gets none, and no
+  handler finds it anywhere but after a call. `kill`, `tkill` and `tgkill`
+  send one to any process of the instance, a child's end and a write without a
+  reader send `SIGCHLD` and `SIGPIPE`, and `alarm` and `setitimer` with
+  `ITIMER_REAL` send `SIGALRM` by Frame's clock.
+* A process that waits makes its call again when a signal comes that does
+  something. Only if the call still finds nothing does the signal end the
+  wait: with `EINTR`, or by making the call once more after the handler if its
+  action has `SA_RESTART` and `signal(7)` lists the call as one that restarts.
+  An interrupted sleep writes what was left of it. `rt_sigsuspend`, `ppoll`
+  and `epoll_pwait` block what their mask says until they return.
+* A handler starts with the frame that Linux builds on the same machine. Its
+  places and sizes are [observed](graft.md), not written down here: the
+  `siginfo_t`, every register, the floating-point state and the mask, below
+  the red zone on x86_64, or on the stack of `sigaltstack`. `rt_sigreturn`
+  takes them all back from there. Frame enters the program with them through
+  `LoadedStep::ResumeAt`, which keeps its own flags, drops control bits of the
+  floating-point unit that would fault or that programs may not set, and
+  refuses an address that no program can have. Such a frame ends the process
+  with `SIGSEGV`.
+* An action must name its restorer, as every x86_64 C library does and musl
+  does on aarch64. There is no vDSO to return through without one.
+* A signal whose default is to end a process ends it, and `wait4` says which.
+  If that is the first process, the boot fails with `reason=loaded_signal`.
+  No process can be stopped: sending a signal that would stop one is `ENOSYS`.
+  A fault ends its process whatever handler `SIGSEGV` has. A parent that
+  ignores `SIGCHLD`, or whose action has `SA_NOCLDWAIT`, has no ended children
+  to wait for. `WUNTRACED` and `WCONTINUED` are taken and find nothing.
+* `fork` copies the actions, the mask and the other stack. `execve` keeps the
+  mask, what waits and what is ignored, and drops the handlers and the stack.
+* A Linux program is funded for 2^40 calls and a native one for 512. The
+  grant is charged per call, and a program that spends it is ended.
+* The initial stack holds `argc` 1 and `argv[0]` `"init"`, or a [pinned
+  program's](boot.md#a-pinned-linux-program-on-the-data-volume) path and
+  arguments, no environment and the auxiliary vector from
+  `build_initial_stack`. One that `execve` starts gets its caller's strings. `AT_PAGESZ` is 4096 and `AT_ENTRY` is the entry.
+  `AT_SYSINFO_EHDR` is zero: there is no vDSO.
+* `AT_RANDOM` names 16 bytes from the instance's own generator
+  (`fos-4954o`), which Nucleus derives from a one-shot boot seed that it
+  wipes on use. `getrandom` draws from the same generator. Without a boot
+  seed it returns `EAGAIN`; it never falls back to a predictable stream.
 * Frame checks that the window is zero before the first staged byte. At the
   start it removes its own identity block over the run and links the
   program's table, then flushes the TLB. So no frame is writable through
@@ -230,6 +416,25 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
    * *Precondition:* `IA32_FMASK` clears `AC`, `TF`, `IF`, `DF` on `SYSCALL`; every IDT/IST entry executes `CLAC` immediately before general code (`fos-n1sn`). Supervisor-origin NMI classifies pre- vs post-`SWAPGS` strictly by verified linked instruction address ranges (`SwapgsWindowTable`) — NEVER by sign bit or user-selectable `GS` base!
    * *Linearization point:* Two disjoint NMI landing/saved frames with a per-CPU `reentry_latch`: live state moves off the landing frame before any nested `IRETQ`, pending NMIs coalesce cleanly, and interrupted `AC` is restored ONLY when returning to a validated `UserCopy` copy window.
    * *Watchdog abandonment (`fos-yr6x`):** Watchdog NMI exits through an architectural `IRETQ` retirement trampoline (never rewriting only saved RIP or abandoning a live stack token), marks the abandoned stack non-resumable, clears the reentry latch cleanly, and permits subsequent watchdogs to fire on a fresh context.
+
+### A program linked at a fixed address
+
+Distributions link static programs such as BusyBox at 0x400000. Such a file
+(`ET_EXEC`) can run nowhere else, so under the Linux personality it gets the
+window at 0x400000 to 0x5FFFFF (`LoadedWindow::FIXED`, `fos-2kcsk`). A file
+whose segments do not all fit there, below the stack and its guard, is
+refused (`reason=loaded_span`). So is a fixed file without that personality.
+Everything else about the window, and every check on it, is the same.
+
+* On x86_64, Frame's identity map covers those addresses. The program's
+  table takes the place of that one 2 MiB block, and its frames are the same
+  ones, so no other identity mapping changes. This needs the run at 0x400000;
+  if firmware left no free run there, Frame refuses the program before it
+  writes any entry. The two links above carry the user bit, and no other leaf
+  below them does.
+* On aarch64, the low gigabyte holds device registers. Frame maps it with
+  2 MiB blocks and leaves the one at 0x400000 invalid, where QEMU `virt` has
+  only flash. The program's table is linked there, over any run.
 
 ## Invariants
 

@@ -86,15 +86,25 @@ def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | Non
     scope, name = identity
     if cell.get("status") != "passed":
         return f"status={cell.get('status')}"
-    observed = cell.get("observed") or {}
+    observed = cell.get("observed")
+    if observed is not None and not isinstance(observed, dict):
+        return f"malformed observed={observed!r}"
+    observed = observed or {}
     if scope == "product":
         passed, total = cell.get("cases_passed"), cell.get("cases_total")
         if type(passed) is not int or type(total) is not int or passed < 1 or passed != total or cell.get("gaps"):
             return f"{passed}/{total} gaps={cell.get('gaps')}"
     elif name == "hand-worked":
-        caught = set(observed.get("seeded_faults_caught") or [])
-        if list(observed.get("page_sizes") or []) != list(PAGE_SIZES) or not set(SEEDED) <= caught:
-            return f"page_sizes={observed.get('page_sizes')} missing={sorted(set(SEEDED) - caught)}"
+        raw_ps = observed.get("page_sizes")
+        ps_ok = (
+            isinstance(raw_ps, list)
+            and len(raw_ps) == len(PAGE_SIZES)
+            and all(type(x) is int and x == y for x, y in zip(raw_ps, PAGE_SIZES))
+        )
+        raw_caught = observed.get("seeded_faults_caught")
+        caught = set(raw_caught) if isinstance(raw_caught, list) else set()
+        if not ps_ok or not set(SEEDED) <= caught:
+            return f"page_sizes={raw_ps} missing={sorted(set(SEEDED) - caught)}"
     elif name.startswith("objects-v1/"):
         want = dict(page_size=int(name.split("/")[1]), seeds=seeds, total_steps=seeds * STEPS_PER_SEED,
                     divergences=0, oracle_faults=0)
@@ -112,7 +122,7 @@ def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | Non
         if (
             not isinstance(reg, dict) or reg.get("status") != "passed"
             or not isinstance(campaign, dict) or campaign.get("status") != "passed"
-            or observed.get("independence_errors")
+            or observed.get("independence_errors") != []
             or not isinstance(controls, list) or not controls
             or not all(isinstance(c, dict) and c.get("caught") is True for c in controls)
         ):
@@ -123,6 +133,7 @@ def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | Non
 def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: int) -> list[dict[str, object]]:
     """Return every mismatch in inventory order; an empty list is a match."""
     out: list[dict[str, object]] = []
+    valid_trees = {t for t in trees if t and t != "unbound"}
 
     def bad(code: str, cell: dict, expected: object, observed: object) -> None:
         out.append(dict(code=code, scope=cell.get("scope"), name=cell.get("name"),
@@ -130,6 +141,10 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
 
     counts: Counter = Counter()
     for cell in cells:
+        if not isinstance(cell, dict):
+            out.append(dict(code="ForeignCell", scope=None, name=None,
+                            expected="cell dict", observed=type(cell).__name__, replay=None))
+            continue
         identity = (cell.get("scope"), cell.get("name"))
         producer = EXPECTED.get(identity)
         if producer is None:
@@ -144,10 +159,17 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
         if cell.get("run") not in runs:
             bad("StaleResult", cell, "a run launched by this integration", cell.get("run"))
             continue
-        if cell.get("tree") not in trees:
+        if cell.get("tree") not in valid_trees:
             bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
             continue
-        stale = sorted(name for name, rec in (cell.get("binaries") or {}).items() if rec.get("stale"))
+        binaries = cell.get("binaries")
+        if binaries is not None and not isinstance(binaries, dict):
+            bad("StaleBinary", cell, "binaries metadata dict", type(binaries).__name__)
+            continue
+        stale = sorted(
+            name for name, rec in (binaries or {}).items()
+            if not isinstance(rec, dict) or rec.get("stale") is not False
+        )
         if stale:
             bad("StaleBinary", cell, "binaries built after their sources", stale)
             continue
@@ -173,8 +195,8 @@ def run_cli(cmd: list[str], timeout: int = 1800) -> tuple[int | None, dict | Non
     except subprocess.TimeoutExpired:
         return None, None, b"", int((time.monotonic() - started) * 1000)
     try:
-        report = json.loads(proc.stdout)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        report = base._strict_json_loads(proc.stdout)
+    except (ValueError, UnicodeDecodeError, RecursionError):
         report = None
     elapsed = int((time.monotonic() - started) * 1000)
     return proc.returncode, report if isinstance(report, dict) else None, proc.stdout, elapsed
@@ -251,11 +273,14 @@ def main(argv: list[str] | None = None) -> int:
     }
     for subject, (cmd, used) in commands.items():
         rc, summary, stderr, elapsed = base.run_json(cmd, timeout=3600)
+        res = "did-not-run" if (rc == 2 or rc is None) else ("failed" if summary is None else summary.get("status", "failed"))
         events.append(dict(cell=f"product/{subject}", command=cmd, elapsed_ms=elapsed, returncode=rc,
                            subject_digest=base.digest(summary) if summary else None, observed=summary,
-                           stderr_tail=stderr, result=(summary or {}).get("status", "did-not-run")))
-        if rc == 2 or rc is None or summary is None:
+                           stderr_tail=stderr, result=res))
+        if rc == 2 or rc is None:
             unrun.append(subject)
+            continue
+        if summary is None:
             continue
         runs.add(str(summary.get("run")))
         total = summary.get("cases_expected", summary.get("cases_total", summary.get("cells_expected")))
@@ -269,12 +294,13 @@ def main(argv: list[str] | None = None) -> int:
     ready_cmd = ["python3", "-IB", READINESS, "--bin", str(bins["oracle"]), "--tree", full_tree or "unbound",
                  "--events", str(ready_events)]
     rc, summary, stderr, elapsed = base.run_json(ready_cmd, timeout=900)
+    res = "did-not-run" if (rc == 2 or rc is None) else ("failed" if summary is None else summary.get("status", "failed"))
     events.append(dict(cell="readiness/LAB.11", command=ready_cmd, elapsed_ms=elapsed, returncode=rc,
                        subject_digest=base.digest(summary) if summary else None, observed=summary,
-                       stderr_tail=stderr, result=(summary or {}).get("status", "did-not-run")))
-    if rc == 2 or rc is None or summary is None:
+                       stderr_tail=stderr, result=res))
+    if rc == 2 or rc is None:
         unrun.append("LAB.11 readiness")
-    else:
+    elif summary is not None:
         runs.add(str(summary.get("run")))
         cells.append(dict(scope="readiness", name="LAB.11", producer=READINESS, run=summary.get("run"),
                           tree=summary.get("tree"), status=summary.get("status"),
@@ -283,12 +309,13 @@ def main(argv: list[str] | None = None) -> int:
     context = dict(run=run_id, tree=full_tree, binaries={"refine": records["refine"]})
     hand_cmd = [str(bins["refine"]), "hand-worked"]
     rc, hand, raw, elapsed = run_cli(hand_cmd)
+    hand_res = "did-not-run" if rc is None else ("failed" if hand is None else hand.get("status", "failed"))
     events.append(dict(cell="nucleus/hand-worked", command=hand_cmd, returncode=rc, elapsed_ms=elapsed,
                        subject_digest=base.sha256_bytes(raw), observed=hand,
-                       result=(hand or {}).get("status", "did-not-run")))
-    if rc is None or hand is None:
+                       result=hand_res))
+    if rc is None:
         unrun.append(HAND_WORKED)
-    else:
+    elif hand is not None:
         cells.append(dict(context, scope="nucleus", name="hand-worked", producer=HAND_WORKED,
                           status=hand.get("status") if hand.get("check") == "hand-worked-diff" else "foreign-report",
                           observed=hand, replay=" ".join(hand_cmd)))
@@ -302,11 +329,14 @@ def main(argv: list[str] | None = None) -> int:
         campaign_paths[size] = path
         observed = {k: (report or {}).get(k) for k in ("check", "status", "page_size", "seeds", "total_steps",
                                                         "divergences", "oracle_faults", "first_divergence")}
+        camp_res = "did-not-run" if rc is None else ("failed" if report is None else report.get("status", "failed"))
         events.append(dict(cell=f"nucleus/objects-v1/{size}", command=cmd, returncode=rc, elapsed_ms=elapsed,
                            subject_digest=base.sha256_bytes(raw), observed=observed,
-                           result=(report or {}).get("status", "did-not-run")))
-        if rc is None or report is None:
+                           result=camp_res))
+        if rc is None:
             unrun.append(f"{OBJECTS_V1} {size}")
+            continue
+        if report is None:
             continue
         ok = report.get("check") == "objects-v1-diff"
         cells.append(dict(context, scope="nucleus", name=f"objects-v1/{size}", producer=OBJECTS_V1,
@@ -318,12 +348,13 @@ def main(argv: list[str] | None = None) -> int:
                "--refine-4k-json", str(campaign_paths.get(4096, out_dir / "missing")),
                "--refine-16k-json", str(campaign_paths.get(16384, out_dir / "missing"))]
     rc, div, stderr, elapsed = base.run_json(div_cmd, timeout=900)
+    div_res = "did-not-run" if (rc == 2 or rc is None or test_rc is None) else ("failed" if div is None else div.get("status", "failed"))
     events.append(dict(cell="nucleus/divergences", command=div_cmd, returncode=rc, elapsed_ms=elapsed,
                        harness_returncode=test_rc, subject_digest=base.digest(div) if div else None,
-                       observed=div, stderr_tail=stderr, result=(div or {}).get("status", "did-not-run")))
-    if rc == 2 or rc is None or div is None or test_rc is None:
+                       observed=div, stderr_tail=stderr, result=div_res))
+    if rc == 2 or rc is None or test_rc is None:
         unrun.append(DIVERGENCES)
-    else:
+    elif div is not None:
         cells.append(dict(scope="nucleus", name="divergences", producer=DIVERGENCES, run=run_id, tree=full_tree,
                           status=div.get("status") if test_rc == 0 else f"harness exit {test_rc}", observed=div,
                           binaries={"divergences-tests": records["divergences-tests"], "refine": records["refine"]},
@@ -444,6 +475,11 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
         self.assertEqual(self.codes(cells, trees, runs), [("StaleResult", "product", "LAB.04"),
                                                           ("StaleResult", "readiness", "LAB.11"),
                                                           ("StaleBinary", "nucleus", "divergences")])
+        cells_u, trees_u, runs_u = _inventory()
+        cells_u[_find(cells_u, "product", "LAB.04")]["tree"] = "unbound"
+        cells_u[_find(cells_u, "nucleus", "divergences")]["binaries"] = {"divergences-tests": {}}
+        self.assertEqual(self.codes(cells_u, trees_u | {"unbound"}, runs_u),
+                         [("StaleResult", "product", "LAB.04"), ("StaleBinary", "nucleus", "divergences")])
 
     def test_foreign_wrong_producer_failed_and_empty_cells_never_pass(self) -> None:
         cells, trees, runs = _inventory()
@@ -475,6 +511,7 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
 
     def test_hand_worked_needs_both_page_sizes_and_each_seeded_fault(self) -> None:
         for observed in (dict(page_sizes=[4096], seeded_faults_caught=list(SEEDED)),
+                         dict(page_sizes=[4096.0, 16384.0], seeded_faults_caught=list(SEEDED)),
                          dict(page_sizes=list(PAGE_SIZES), seeded_faults_caught=["Rights", "Quiescence"])):
             cells, trees, runs = _inventory()
             cells[_find(cells, "nucleus", "hand-worked")]["observed"] = observed
@@ -484,6 +521,7 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
         good = _inventory()[0][_find(_inventory()[0], "nucleus", "divergences")]["observed"]
         for change in (dict(registry=dict(status="failed")), dict(campaign=None),
                        dict(independence_errors=["fos_nucleus import"]),
+                       dict(independence_errors=None),
                        dict(seeded_controls=[dict(caught=True), dict(caught=False)]),
                        dict(seeded_controls=[dict(caught="false")])):
             cells, trees, runs = _inventory()

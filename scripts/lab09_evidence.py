@@ -157,7 +157,10 @@ def _decode_unique(text: str) -> dict:
             raise ValueError("duplicate JSON key")
         return dict(pairs)
 
-    return json.loads(text, object_pairs_hook=_unique)
+    def _reject_constant(token: str):
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
 
 
 def _check_cargo_harness(log: str, rc: int | None) -> str:
@@ -349,7 +352,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             foreign=[],
             replay_cmd=REPLAY_CMD,
         )
-        if summary != want_summary:
+        if any(type(summary[k]) is not type(v) or summary[k] != v for k, v in want_summary.items()):
             raise ValueError("invalid lab09 summary")
 
     return len(seen_steps) == count and summary is not None
@@ -537,9 +540,13 @@ class Lab09EvidenceTests(unittest.TestCase):
         )
         self.assertEqual(judge(valid_log, 124, manifest, lane), "did not run")
         self.assertEqual(judge(valid_log + "test another_case ... FAILED\n", 124, manifest, lane), "failed")
-        # Zero-row summary with bool passed=False must not spoof integer 0.
+        # Zero-row summary with bool passed=False, float-spoofed counts, and NaN constants must fail closed.
         bool_zero_summary = dict(summary, passed=False)
         self.assertEqual(judge(self._render(harness, [], bool_zero_summary), 0, manifest, lane), "failed")
+        float_summary = dict(summary, passed=float(len(CASES)))
+        self.assertEqual(judge(self._render(harness, rows, float_summary), 0, manifest, lane), "failed")
+        nan_log = valid_log.replace('"elapsed_ms": 2', '"elapsed_ms": NaN', 1)
+        self.assertEqual(judge(nan_log, 0, manifest, lane), "failed")
 
 
 def main(argv: list[str] | None = None) -> int:

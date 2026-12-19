@@ -812,7 +812,7 @@ fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
             "i64" | "i32" => {
                 if raw.starts_with('+')
                     || (raw.starts_with('0') && raw.len() > 1)
-                    || (raw.starts_with("-0") && raw.len() > 2)
+                    || raw.starts_with("-0")
                 {
                     return Err("non-canonical signed integer".into());
                 }

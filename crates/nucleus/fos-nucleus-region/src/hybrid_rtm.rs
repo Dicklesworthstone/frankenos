@@ -77,6 +77,8 @@ pub struct HybridRuntime {
     next_tls_tp: u64,
     workers: FallibleVec<HybridWorker>,
     control_pages: FallibleVec<ControlPageSlot>,
+    /// Exact `(child_pid, child_tid, parent_pid, parent_tid)` waiters for vfork resume.
+    vfork_waiters: FallibleVec<(u64, u64, u64, u64)>,
 }
 
 impl HybridRuntime {
@@ -87,6 +89,7 @@ impl HybridRuntime {
             next_tls_tp: 0x0000_7000_0000_1000,
             workers: FallibleVec::new(),
             control_pages: FallibleVec::new(),
+            vfork_waiters: FallibleVec::new(),
         }
     }
 
@@ -283,6 +286,9 @@ impl HybridRuntime {
         if parent.suspended_for_vfork {
             return Err(HybridError::ParentSuspendedInVfork);
         }
+        if parent.vfork_parent_pid.is_some() && !parent.vfork_exec_completed {
+            return Err(HybridError::VforkGatewayFencedBeforeExec);
+        }
         self.spawn_worker(pid, new_tid, parent.persona, tls_sentinel, budget)
     }
 
@@ -299,6 +305,9 @@ impl HybridRuntime {
         let parent = self.worker(parent_pid, parent_tid)?;
         if parent.suspended_for_vfork {
             return Err(HybridError::ParentSuspendedInVfork);
+        }
+        if parent.vfork_parent_pid.is_some() && !parent.vfork_exec_completed {
+            return Err(HybridError::VforkGatewayFencedBeforeExec);
         }
         self.spawn_worker(
             child_pid,
@@ -350,6 +359,9 @@ impl HybridRuntime {
         if parent.suspended_for_vfork {
             return Err(HybridError::ParentSuspendedInVfork);
         }
+        if parent.vfork_parent_pid.is_some() && !parent.vfork_exec_completed {
+            return Err(HybridError::VforkGatewayFencedBeforeExec);
+        }
         if self
             .workers
             .as_slice()
@@ -374,6 +386,15 @@ impl HybridRuntime {
             first_tls_read_gen: None,
         };
         if self.workers.try_push(child, budget).is_err() {
+            let _ = self.control_pages.pop();
+            return Err(HybridError::OutOfMemory);
+        }
+        if self
+            .vfork_waiters
+            .try_push((child_pid, child_tid, parent_pid, parent_tid), budget)
+            .is_err()
+        {
+            let _ = self.workers.pop();
             let _ = self.control_pages.pop();
             return Err(HybridError::OutOfMemory);
         }
@@ -418,10 +439,19 @@ impl HybridRuntime {
             wm.tls_tp = new_tp;
             wm.first_tls_read_gen = None;
         }
-        // Resume suspended vfork parent!
+        // Resume ONLY the exact suspended vfork parent thread `(parent_pid, parent_tid)`!
+        let parent_tid = self
+            .vfork_waiters
+            .as_slice()
+            .iter()
+            .find(|&&(cp, ct, pp, _)| cp == child_pid && ct == child_tid && pp == parent_pid)
+            .map(|&(_, _, _, pt)| pt);
         for i in 0..self.workers.len() {
-            if self.workers.as_slice()[i].pid == parent_pid
-                && self.workers.as_slice()[i].suspended_for_vfork
+            let w = self.workers.as_slice()[i];
+            let tid_matches = parent_tid.is_none_or(|pt| w.tid == pt);
+            if w.pid == parent_pid
+                && tid_matches
+                && w.suspended_for_vfork
                 && let Some(pm) = self.workers.get_mut(i)
             {
                 pm.suspended_for_vfork = false;

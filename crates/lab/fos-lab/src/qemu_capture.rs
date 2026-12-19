@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::crashpack::sha256_hex;
+use crate::crashpack::{ct_eq_bytes, sha256_hex};
 
 pub const CAPTURE_SCHEMA_V2: u32 = 2;
 pub const CAPTURE_ORIGIN_QEMU_TCG: &str = "qemu_tcg_icount";
@@ -244,11 +244,21 @@ pub fn parse_and_verify_permitted_inputs(
         };
         match k {
             "total" => {
+                if total.is_some() {
+                    return Err(QemuCaptureError::MalformedInputLog(
+                        "duplicate input header key `total`".to_string(),
+                    ));
+                }
                 total = Some(v.parse().map_err(|_| {
                     QemuCaptureError::MalformedInputLog(format!("invalid total `{v}`"))
                 })?);
             }
             "head_sha256" => {
+                if declared_head.is_some() {
+                    return Err(QemuCaptureError::MalformedInputLog(
+                        "duplicate input header key `head_sha256`".to_string(),
+                    ));
+                }
                 if !is_hex(v, 64) {
                     return Err(QemuCaptureError::MalformedInputLog(
                         "invalid head_sha256".to_string(),
@@ -324,7 +334,9 @@ pub fn parse_and_verify_permitted_inputs(
             return Err(QemuCaptureError::InputChainCorrupted { seq });
         }
         let recomputed = input_entry_sha256(&expected_prev, seq, kind.as_str(), payload);
-        if prev != expected_prev || sha != recomputed {
+        if !ct_eq_bytes(prev.as_bytes(), expected_prev.as_bytes())
+            || !ct_eq_bytes(sha.as_bytes(), recomputed.as_bytes())
+        {
             return Err(QemuCaptureError::InputChainCorrupted { seq });
         }
         out.push(PermittedInputEntry {
@@ -344,7 +356,7 @@ pub fn parse_and_verify_permitted_inputs(
             observed_seq: total + 1,
         });
     }
-    if expected_prev != declared_head {
+    if !ct_eq_bytes(expected_prev.as_bytes(), declared_head.as_bytes()) {
         return Err(QemuCaptureError::InputChainCorrupted { seq: total });
     }
     Ok((out, expected_prev))
@@ -1115,7 +1127,7 @@ fn read_bytes_checked(
     let bytes =
         fs::read(dir.join(file)).map_err(|e| QemuCaptureError::Io(format!("{file}: {e}")))?;
     let observed = sha256_hex(&bytes);
-    if observed != expected_sha {
+    if !ct_eq_bytes(observed.as_bytes(), expected_sha.as_bytes()) {
         return Err(QemuCaptureError::DigestMismatch {
             file,
             expected: expected_sha.to_string(),
@@ -1402,7 +1414,10 @@ pub fn verify_qemu_capture_dir(
         &manifest.snapshot_disk_sha256,
         &pre_ckpt_marker_prefix,
     );
-    if manifest.checkpoint_sha256 != expected_ckpt_sha {
+    if !ct_eq_bytes(
+        manifest.checkpoint_sha256.as_bytes(),
+        expected_ckpt_sha.as_bytes(),
+    ) {
         return Err(QemuCaptureError::CheckpointTampered {
             expected: expected_ckpt_sha,
             observed: manifest.checkpoint_sha256,

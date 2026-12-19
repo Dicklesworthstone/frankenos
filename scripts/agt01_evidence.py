@@ -111,6 +111,7 @@ def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
             if (
                 type(summary["passed"]) is not int
                 or type(summary["expected"]) is not int
+                or type(summary["source_sha256_unchanged"]) is not bool
                 or summary["passed"] != 0
                 or summary["expected"] != count
             ):
@@ -197,9 +198,10 @@ def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
             replay_cmd=REPLAY,
             source_sha256_unchanged=True,
         )
-        if type(summary["passed"]) is not int or type(summary["expected"]) is not int:
-            raise ValueError("invalid AGT.01 summary counts")
-        if summary != expected_summary:
+        if any(
+            type(summary[k]) is not type(v) or summary[k] != v
+            for k, v in expected_summary.items()
+        ):
             raise ValueError("invalid AGT.01 summary")
         if missing_cases or not all_surfaces_executed:
             return False

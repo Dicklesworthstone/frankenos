@@ -30,6 +30,13 @@ The REL.01 harness seals the loader's own linked program there
 key instead of the public fixture. `verify --release-key HEX` checks
 against that key. Only the dev root's certificate in the selector lets the
 guest [run the sealed init](boot.md#sealed-init-under-the-local-dev-root).
+`--program PATH=FILE` seals `/etc/program` instead: the path of a [Linux
+program on the data volume](boot.md#a-pinned-linux-program-on-the-data-volume)
+and the SHA-256 of `FILE`, a static program for the image's ISA of at most
+8 MiB. Each `--program-arg TEXT` after it seals one argument. It does not put
+the file on the volume. A slot takes `--init` or `--program`, never both.
+`verify` reports the pin it read back. The QEMU image is 16 MiB, so DATA has
+room for the largest program.
 
 Seal the two whole-volume SHA-256 digests in A then B order in the read-only
 raw slot bootfs file `/boot/qemu-esp.sha256`. Check both volumes on every
@@ -69,8 +76,12 @@ planned and the FRM.02 or FRM.03 suite passed on the same EFI. Each row
 also carries the sealed init's digest and the loaded program's exit line.
 The planned disks are the seven above, plus one certified by the fixture
 key and one certified by a stranger key; both are refused at the loader.
-While the loader embeds the owner's dev root, the two dev-root disks are
-planned as well.
+While the loader embeds the owner's dev root, the two dev-root disks and
+the four Linux program disks (`fos-a5chj`) are planned as well. The run's
+`linux-program-<isa>` lane builds that program from the same tree, and each of
+those rows carries its digest in place of the sealed init's. The harness
+writes the ext4 volume itself and works out the expected page count from the
+file's segments.
 
 ## Objects and transitions
 

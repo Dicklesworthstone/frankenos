@@ -112,6 +112,11 @@ pub trait Regs {
     fn wait_interrupt(&mut self) -> Option<u64> {
         None
     }
+    /// Nanoseconds of a clock that never goes back, or `None` without one. A
+    /// wait for a completion is bounded by it, and by a count without it.
+    fn now(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 /// A queue's or the configuration's MSI-X vector: none.

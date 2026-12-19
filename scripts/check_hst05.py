@@ -113,6 +113,21 @@ HOSTED_ALLOWED_POSTURES = frozenset({"COOPERATIVE_GATE", "OBSERVE_ONLY", "BROKER
 NATIVE_ALLOWED_POSTURES = frozenset({"KERNEL_FENCED"})
 
 
+def _strict_json_loads(raw: str) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+
+
 def frozen_corpus_digest() -> str:
     canonical = json.dumps(FROZEN_CORPUS, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
@@ -195,6 +210,13 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
 
     if not isinstance(bundle, dict):
         return verdict(1, "failed", "MalformedBundle", "parity bundle root must be a JSON object")
+    if type(bundle.get("schema")) is not int or bundle["schema"] != 1:
+        return verdict(
+            1,
+            "failed",
+            "MalformedBundle",
+            f"unsupported parity bundle schema {bundle.get('schema')!r}",
+        )
 
     hosted = bundle.get("hosted")
     native = bundle.get("native")
@@ -204,6 +226,23 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return verdict(2, "did-not-run", "MissingBackend", "hosted backend observations missing or empty")
     if not isinstance(native, dict) or not isinstance(native.get("results"), list) or not native["results"]:
         return verdict(2, "did-not-run", "MissingBackend", "native backend observations missing or empty")
+
+    if hosted.get("embedding") != "Hosted":
+        return verdict(
+            1,
+            "failed",
+            "EmbeddingMismatch",
+            f"hosted side reported embedding={hosted.get('embedding')!r}, expected 'Hosted'",
+            {"side": "hosted", "embedding": hosted.get("embedding")},
+        )
+    if native.get("embedding") != "Native":
+        return verdict(
+            1,
+            "failed",
+            "EmbeddingMismatch",
+            f"native side reported embedding={native.get('embedding')!r}, expected 'Native'",
+            {"side": "native", "embedding": native.get("embedding")},
+        )
 
     # 2. Enforce identical input revision & lock & frozen corpus digest (`fos-hwxk`)!
     for rev_field in ("source_revision", "constellation_lock_sha256", "corpus_digest"):
@@ -352,7 +391,7 @@ def main() -> int:
         print(json.dumps({"status": "did-not-run", "error_code": "MissingInputFile", "path": str(p)}))
         return 2
     try:
-        bundle = json.loads(p.read_text(encoding="utf-8"))
+        bundle = _strict_json_loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(json.dumps({"status": "failed", "error_code": "MalformedJson", "detail": str(exc)}))
         return 1

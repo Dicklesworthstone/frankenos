@@ -1485,6 +1485,87 @@ fn crashpack_never_grants_native_provenance_from_flags_or_generated_bytes() {
         CrashpackError::UnverifiedNativeProvenance
     );
 
+    // Manifest newline injection and unredacted secrets in manifest fields are refused before write!
+    assert!(matches!(
+        write_crashpack(
+            &tmp.join("injected"),
+            &CrashpackSpec {
+                embedding: CrashpackEmbedding::Simulated,
+                build_id: "ok\nreplayable=false",
+                seed: 1,
+                oracle_fired: "o",
+                first_bad_transition: "t",
+                config: "c\n",
+                schedule_text: "0:noop:0\n",
+                fault_plan: "f\n",
+                trace: "t\n",
+            },
+        ),
+        Err(CrashpackError::MalformedManifest(_))
+    ));
+    assert_eq!(
+        write_crashpack(
+            &tmp.join("secret_manifest"),
+            &CrashpackSpec {
+                embedding: CrashpackEmbedding::Simulated,
+                build_id: "CANARY_IN_BUILD_ID",
+                seed: 1,
+                oracle_fired: "o",
+                first_bad_transition: "t",
+                config: "c\n",
+                schedule_text: "0:noop:0\n",
+                fault_plan: "f\n",
+                trace: "t\n",
+            },
+        ),
+        Err(CrashpackError::UnredactedSecret {
+            file: "manifest.txt"
+        })
+    );
+
+    // Unknown manifest keys, malformed non-hex digests, and secrets in manifest.txt fail closed!
+    let valid_dir = tmp.join("valid_manifest_checks");
+    let valid_manifest = write_crashpack(
+        &valid_dir,
+        &CrashpackSpec {
+            embedding: CrashpackEmbedding::Simulated,
+            build_id: "unbound",
+            seed: 2,
+            oracle_fired: "o",
+            first_bad_transition: "t",
+            config: "c\n",
+            schedule_text: "0:noop:0\n",
+            fault_plan: "f\n",
+            trace: "t\n",
+        },
+    )
+    .unwrap();
+    let base_text = valid_manifest.to_canonical_text();
+    assert!(
+        fos_lab::crashpack::CrashpackManifest::from_canonical_text(&format!(
+            "{base_text}rogue_key=1\n"
+        ))
+        .is_err()
+    );
+    assert!(
+        fos_lab::crashpack::CrashpackManifest::from_canonical_text(&base_text.replace(
+            &valid_manifest.config_sha256,
+            "not-a-64-char-hex-digest"
+        ))
+        .is_err()
+    );
+    std::fs::write(
+        valid_dir.join("manifest.txt"),
+        base_text.replace("build_id=unbound", "build_id=SECRET_LEAK"),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_crashpack_before_exec(&valid_dir).unwrap_err(),
+        CrashpackError::UnredactedSecret {
+            file: "manifest.txt"
+        }
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -1751,6 +1832,24 @@ fn qemu_capture_verifies_identity_restore_position_gaps_and_access_refusal() {
                 file: "serial_cold.txt"
             }
         );
+
+        // 11. Duplicate header keys in inputs.txt fail closed!
+        let (good_inputs, good_head) =
+            fos_lab::qemu_capture::serialize_permitted_inputs(arch, &attempt, 77, &inputs).unwrap();
+        let dup_total = good_inputs.replacen("total=", "total=1 total=", 1);
+        assert!(matches!(
+            fos_lab::qemu_capture::parse_and_verify_permitted_inputs(&dup_total, arch, &attempt, 77),
+            Err(QemuCaptureError::MalformedInputLog(_))
+        ));
+        let dup_head = good_inputs.replacen(
+            &format!("head_sha256={good_head}"),
+            &format!("head_sha256={good_head} head_sha256={good_head}"),
+            1,
+        );
+        assert!(matches!(
+            fos_lab::qemu_capture::parse_and_verify_permitted_inputs(&dup_head, arch, &attempt, 77),
+            Err(QemuCaptureError::MalformedInputLog(_))
+        ));
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

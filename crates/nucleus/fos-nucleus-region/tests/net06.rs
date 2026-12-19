@@ -57,6 +57,39 @@ fn fos_bhb2_substituted_zone_generation_rejected_without_contacting_endpoint() {
     );
     assert_eq!(broker.upstream_dispatches, 0);
     assert_eq!(broker.credentials_injected, 0);
+
+    // Regression: register_zone must refuse generation 0 and monotonic generation rollback!
+    broker.register_zone(7, 0);
+    broker.register_zone(7, 10);
+    assert_eq!(
+        broker.dispatch_http(&base_meta(10), &req, 0).unwrap_err(),
+        EgressError::ZoneGenerationMismatch {
+            expected: 42,
+            observed: 10
+        }
+    );
+
+    // Regression: multicast (224/4) and broadcast (255.255.255.255) destinations fail closed!
+    for blocked_ip in [[224, 0, 0, 1], [255, 255, 255, 255]] {
+        let mut m = base_meta(42);
+        m.orig_dst_ip = blocked_ip;
+        assert_eq!(
+            broker.dispatch_http(&m, &req, 0).unwrap_err(),
+            EgressError::MetadataOrLoopbackBlocked(blocked_ip)
+        );
+    }
+
+    // Regression: empty or control-character bound_name fails closed before grant lookup!
+    let mut empty_name_meta = base_meta(42);
+    empty_name_meta.bound_name = String::new();
+    let mut empty_name_req = req;
+    empty_name_req.sni_host = String::new();
+    empty_name_req.http_authority = String::new();
+    assert!(matches!(
+        broker.dispatch_http(&empty_name_meta, &empty_name_req, 0),
+        Err(EgressError::SniAuthorityMismatch { .. })
+    ));
+    assert_eq!(broker.upstream_dispatches, 0);
 }
 
 #[test]
@@ -141,8 +174,40 @@ fn fos_t0n0_changed_body_under_same_operation_key_fails_without_second_spend() {
         broker.dispatch_http(&meta, &diff_method, 0),
         Err(EgressError::ImmutableBodyMismatch { .. })
     ));
+    // Regression: replaying the same operation_key with a different stream_cost_units MUST fail closed!
+    let mut diff_cost = diff_method;
+    diff_cost.method = "POST".into();
+    diff_cost.stream_cost_units = 50;
+    assert!(matches!(
+        broker.dispatch_http(&meta, &diff_cost, 0),
+        Err(EgressError::ImmutableBodyMismatch { .. })
+    ));
+    // Regression: empty operation_key MUST fail closed so unrelated requests never collide!
+    let mut empty_op = diff_cost;
+    empty_op.stream_cost_units = 25;
+    empty_op.operation_key = "   ".into();
+    assert!(matches!(
+        broker.dispatch_http(&meta, &empty_op, 0),
+        Err(EgressError::ImmutableBodyMismatch { .. })
+    ));
     assert_eq!(broker.total_spend_events, 1);
     assert_eq!(broker.upstream_dispatches, 1);
+
+    // Regression: committed_ops is scoped by zone_generation — a restarted zone incarnation
+    // (gen 43) using the same operation_key with a fresh body dispatches independently instead of
+    // replaying or colliding with the retired generation 42!
+    broker.register_zone(7, 43);
+    let meta_gen43 = base_meta(43);
+    let mut req_gen43 = empty_op;
+    req_gen43.operation_key = "op-immutable-1".into();
+    req_gen43.body_digest = d2;
+    let r_gen43 = broker
+        .dispatch_http(&meta_gen43, &req_gen43, 0)
+        .expect("fresh zone generation dispatches cleanly without colliding with retired generation");
+    assert!(!r_gen43.replayed_idempotent);
+    assert_eq!(r_gen43.body_digest, d2);
+    assert_eq!(broker.total_spend_events, 2);
+    assert_eq!(broker.upstream_dispatches, 2);
 }
 
 #[test]

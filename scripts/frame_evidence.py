@@ -8,6 +8,8 @@ import uuid
 
 LANES = {"FRM.02 QEMU x86_64": "x86_64", "FRM.03 QEMU aarch64": "aarch64"}
 BUILDS = {"efi-" + arch: arch for arch in LANES.values()}
+# fos-a5chj: the ordinary Linux program that the REL.01 disks run from the guest's ext4 volume.
+PROGRAMS = {"linux-program-" + arch: arch for arch in LANES.values()}
 PREFIX = {"x86_64": "frm02", "aarch64": "frm03"}
 Q35 = "qemu64,+smep,+smap,+x2apic,+rdrand"
 NO_HW_RNG = "qemu64,+smep,+smap,+x2apic,-rdrand,-rdseed"
@@ -48,6 +50,8 @@ CASES = {
         ("fos-lbmwn-x86_64-kill-restart", "restart", "q35", Q35, None),
         # fos-lsuqz: the same with personality=linux.
         ("fos-lsuqz-x86_64-linux-restart", "linux", "q35", Q35, None),
+        # fos-w6o81: the host holds the disk still for eight seconds.
+        ("fos-w6o81-x86_64-disk-stands-still", "still", "q35", Q35, None),
         *((f"fos-n2tl3-x86_64-{key}", key, "q35", Q35, ("loader", "reason=" + reason))
           for key, reason in SIGNED_REFUSALS),
     ),
@@ -70,6 +74,7 @@ CASES = {
           for key, reason in LOADED_DEFECTS),
         ("fos-lbmwn-aarch64-kill-restart", "restart", VIRT, "max", None),
         ("fos-lsuqz-aarch64-linux-restart", "linux", VIRT, "max", None),
+        ("fos-w6o81-aarch64-disk-stands-still", "still", VIRT, "max", None),
         *((f"fos-n2tl3-aarch64-{key}", key, VIRT, "max", ("loader", "reason=" + reason))
           for key, reason in SIGNED_REFUSALS),
     ),
@@ -80,6 +85,22 @@ MEBIBYTES = {"fos-m65l-aarch64-numa-acpi": 144, "fos-m65l-aarch64-numa-dtb": 144
 
 def product(arch):
     return f"target-frame-{arch}/{arch}-unknown-uefi/release/fos-boot.efi"
+
+
+def program(arch):
+    return f"target-program-{arch}/{arch}-unknown-linux-musl/release/examples/linux_hello"
+
+
+def program_build(arch):
+    """The cargo arguments that link it, with the toolchain's own linker and libc, at the fixed address
+    where GNU ld links a static program (fos-2kcsk). Frame's own program is the static PIE."""
+    target = arch + "-unknown-linux-musl"
+    fixed = ["-Crelocation-model=static", "-Clink-arg=--image-base=0x400000"]
+    return ["build", "-j", "2", "--locked", "--manifest-path", "crates/frame/fos-boot/Cargo.toml",
+            "--example", "linux_hello", "--target", target, "--release",
+            "--config", f'target.{target}.linker="rust-lld"', "--config", "profile.release.strip=true",
+            "--config", f"target.{target}.rustflags={fixed}",
+            "--config", "unstable.build-dir-new-layout=false"]
 
 
 def script(arch):
@@ -220,10 +241,18 @@ REL_CASES = (
 )
 # Planned only while the loader embeds the owner's dev root: its certificate grants execution, the
 # sealed init runs and exits 0, and a sealed init with its first data byte inverted exits 6.
-REL_DEV_CASES = (("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")))
+# fos-a5chj: the last four slots pin a Linux program on the unsigned data volume in place of an init.
+# Intact it runs; with one code byte inverted, or cut in half, it is refused; ungranted, it is left alone.
+REL_DEV_CASES = (("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")),
+                 ("dev-linux", None), ("dev-linux-code", ("ready", "reason=loaded_digest")),
+                 ("dev-linux-short", ("ready", "reason=loaded_elf")), ("linux-withheld", None))
+REL_PROGRAM = {"dev-linux", "dev-linux-code", "dev-linux-short", "linux-withheld"}
 REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", "firmware_sha256", "init_sha256")
 REL_PROC = {"clean-1": "pages=335 yields=2 status=0 ok", "clean-2": "pages=335 yields=2 status=0 ok",
-            "dev-root": "pages=335 yields=2 status=0 ok", "dev-root-init": "pages=335 yields=0 status=6 ok"}
+            "dev-root": "pages=335 yields=2 status=0 ok", "dev-root-init": "pages=335 yields=0 status=6 ok",
+            # The harness derives the exact count from the file's segments.
+            "dev-linux": "pages=[1-5][0-9]{2} yields=0 status=0 personality=linux ok",
+            "linux-withheld": "pages=335 yields=2 status=0 ok"}
 DEV_ROOT_SOURCE = "crates/frame/fos-boot/src/cold.rs"
 
 
@@ -260,7 +289,8 @@ def rel_observation(row, manifest, arch, step, cases=REL_CASES):
     expected = dict(run=run, tree=manifest["tree"], arch=arch, case=case, step=step, attempt=attempt,
                     embedding="Native", status="passed", machine=machine, cpu=cpu,
                     first_stage="loader", stop="exit", returncode=0)
-    measured = {*REL_DIGESTS, "vars_template_sha256", "stack_depth", "marker_lines", "slot_lines", "proc_lines"}
+    measured = {*REL_DIGESTS, "program_sha256", "vars_template_sha256", "stack_depth", "marker_lines", "slot_lines",
+                "proc_lines"}
     if set(row) != expected.keys() | measured:
         raise ValueError("row schema")
     for key, value in expected.items():
@@ -270,7 +300,12 @@ def rel_observation(row, manifest, arch, step, cases=REL_CASES):
     stores = ("vars_template_sha256",) if arch == "x86_64" or case != "raw-missing" else ()
     if not stores and row["vars_template_sha256"] is not None:
         raise ValueError("vars_template_sha256")
-    for key in (*REL_DIGESTS, *stores):
+    # A slot seals an init or pins a program, never both.
+    absent, present = (("init_sha256", "program_sha256") if case in REL_PROGRAM
+                       else ("program_sha256", "init_sha256"))
+    if row[absent] is not None:
+        raise ValueError(absent)
+    for key in (*(digest for digest in REL_DIGESTS if digest != absent), present, *stores):
         digest = row[key]
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
             raise ValueError(key)
@@ -281,13 +316,28 @@ def rel_observation(row, manifest, arch, step, cases=REL_CASES):
         raise ValueError("stack_depth")
     marker_stream(row["marker_lines"], arch, machine, cpu, attempt, refusal, 128)
     # The slot line names what the selection granted; only a verified slot reports it.
-    grant = "authority=execute init=sealed" if case.startswith("dev-") else "authority=validate init=withheld"
-    slot = [f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 {grant} ok"]
-    if row["slot_lines"] != (slot if case in REL_PROC else []):
+    if row["slot_lines"] != rel_slot_lines(case, arch, attempt, row["program_sha256"]):
         raise ValueError("slot_lines")
-    proc = [f"FOS_PROC:exit arch={arch} attempt={attempt} {REL_PROC[case]}"] if case in REL_PROC else []
-    if row["proc_lines"] != proc:
+    lines = row["proc_lines"]
+    if not isinstance(lines, list) or len(lines) != int(case in REL_PROC):
         raise ValueError("proc_lines")
+    prefix = f"FOS_PROC:exit arch={arch} attempt={attempt} "
+    if lines and not (isinstance(lines[0], str) and lines[0].startswith(prefix)
+                      and re.fullmatch(REL_PROC[case], lines[0].removeprefix(prefix))):
+        raise ValueError("proc_lines")
+
+
+def rel_slot_lines(case, arch, attempt, program):
+    """What the guest says of the slot it verified, and of the file that slot pins."""
+    if case not in REL_PROC and case not in REL_PROGRAM:
+        return []
+    start = f"arch={arch} attempt={attempt}"
+    grant = ("authority=validate init=withheld" if not case.startswith("dev-") else
+             "authority=execute init=pinned" if case in REL_PROGRAM else "authority=execute init=sealed")
+    lines = [f"FOS_SLOT:verified {start} slot=1 generation=1 bootfs=1 file=1 {grant} ok"]
+    if case in REL_PROGRAM and case.startswith("dev-"):
+        lines.append(f"FOS_SLOT:program {start} path=bin/hello sha256={program} ok")
+    return lines
 
 
 # fos-tk1b9, fos-i12zh: each loader runs on EDK2's 128 KiB DXE stack, with a guard page below it.

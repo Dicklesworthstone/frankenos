@@ -56,6 +56,23 @@ def canonical(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _strict_json_loads(raw: str | bytes) -> Any:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+
+
 def sha256_text(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -341,7 +358,7 @@ def check_generated_reference(binary: Path, source: Path, directory: Path | None
     def compile_bundle(src: Path, dest: Path) -> None:
         proc = subprocess.run([str(binary), "generate", str(src), "--out", str(dest)],
                               capture_output=True, timeout=20, check=False)
-        if proc.returncode or json.loads(proc.stdout).get("status") != "passed":
+        if proc.returncode or _strict_json_loads(proc.stdout).get("status") != "passed":
             raise ValueError("Nerve compiler rejected the input")
 
     compile_bundle(source, fresh)
@@ -350,7 +367,7 @@ def check_generated_reference(binary: Path, source: Path, directory: Path | None
         return {"status": "did-not-run", "code": "MissingBundle"}
     inventory = subprocess.run([str(binary), "verify-bundle", "--dir", str(published)],
                                capture_output=True, timeout=20, check=False)
-    if inventory.returncode or json.loads(inventory.stdout).get("status") != "passed":
+    if inventory.returncode or _strict_json_loads(inventory.stdout).get("status") != "passed":
         return {"status": "failed", "code": "InvalidBundle"}
     if rename:
         changed = text.replace("rel_path: RelPath", "subtree_path: RelPath", 1)
@@ -365,7 +382,7 @@ def check_generated_reference(binary: Path, source: Path, directory: Path | None
 
     def inspect_bundle(dirname: Path, contract: dict[str, Any]) -> str:
         md = (dirname / "reference.md").read_text(encoding="utf-8")
-        cli = json.loads((dirname / "cli_surface.json").read_bytes())
+        cli = _strict_json_loads((dirname / "cli_surface.json").read_bytes())
         rows = cli["commands"]
         signatures = [line[1:-1] for line in md.splitlines() if line.startswith("`fos ") and line.endswith("`")]
         methods = contract["methods"]
@@ -460,7 +477,7 @@ def check_typo_alias_policy(
         if not _edit_distance_one(alias, target):
             errors.append({"code": "EditDistanceExceedsOne", "alias": alias, "target": target})
             continue
-        if not methods[target].get("local_r0_discovery") or sum(_edit_distance_one(alias, m) for m in methods) != 1:
+        if methods[target].get("local_r0_discovery") is not True or sum(_edit_distance_one(alias, m) for m in methods) != 1:
             errors.append({"code": "NotPublicDiscovery", "alias": alias, "target": target})
             continue
         admitted[alias] = target
@@ -517,7 +534,7 @@ def run_manual_examples_in_isolated_profile(
     key = secrets.token_hex(16)
     checks = [
         lambda p: p.get("empty") is True,
-        lambda p: p["dry_run"] is True and p["mutations"] == 0 and p["planned_path"]["text"] == "src/net",
+        lambda p: p["dry_run"] is True and type(p["mutations"]) is int and p["mutations"] == 0 and p["planned_path"]["text"] == "src/net",
         lambda p: p["id"] == "lease-0001" and p["token"] == str((1 << 53) + 1) and p["replayed"] is False,
         lambda p: p["id"] == "lease-0001" and p["path"]["value"]["untrusted"] == "src/net" and "reason" not in p,
         lambda p: p["lease"] == "lease-0001" and p["dry_run"] is True and p["handoff"] == "SyncPending"
@@ -528,7 +545,7 @@ def run_manual_examples_in_isolated_profile(
         try:
             if not select.select([server.stdout], [], [], 10)[0]:
                 raise TimeoutError("sample did not start")
-            ready = json.loads(server.stdout.readline())
+            ready = _strict_json_loads(server.stdout.readline())
             if (ready["status"] != "ready" or ready["embedding"] != "Hosted"
                     or ready["scope"] != "single-session-fixture"):
                 raise ValueError("invalid sample identity")
@@ -547,7 +564,7 @@ def run_manual_examples_in_isolated_profile(
                         data = {"empty": (lines[:1] == ["ok: true"] and "  leases[0]:" in lines
                                           and "  embedding: Hosted" in lines and "  schema: fos.lease.list.v1" in lines)}
                     else:
-                        reply = json.loads(proc.stdout)
+                        reply = _strict_json_loads(proc.stdout)
                         if proc.returncode or reply["ok"] is not True or reply["meta"]["embedding"] != "Hosted":
                             error = reply.get("error", {}).get("code", error)
                             raise ValueError("failed invocation")
@@ -566,14 +583,14 @@ def run_manual_examples_in_isolated_profile(
             before_close = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "list",
                                            "--format", "json"], **isolated, stdin=subprocess.DEVNULL,
                                           capture_output=True, timeout=20)
-            rows = json.loads(before_close.stdout)["data"]["leases"]
+            rows = _strict_json_loads(before_close.stdout)["data"]["leases"]
             if (before_close.returncode or before_close.stderr or len(rows) != 1
                     or rows[0]["id"] != "lease-0001" or rows[0]["token"] != str((1 << 53) + 1)):
                 raise ValueError("preview changed the live lease")
             recovered = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "status",
                                         "--idempotency-key", key, "--format", "json"], **isolated,
                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-            receipt = json.loads(recovered.stdout)
+            receipt = _strict_json_loads(recovered.stdout)
             if (recovered.returncode or recovered.stderr or key.encode() in recovered.stdout
                     or receipt["ok"] is not True or receipt["meta"]["embedding"] != "Hosted"
                     or receipt["data"]["replayed"] is not True or receipt["data"]["live_binding"] is not True

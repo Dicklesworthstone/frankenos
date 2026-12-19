@@ -14,6 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 fn jstr(s: &str) -> JsonValue {
     JsonValue::Str(s.to_string())
@@ -1029,8 +1030,14 @@ pub struct RetryMatrixReport {
 fn send_line_expect_reply(sock_path: &Path, line: &str) -> Result<JsonValue, String> {
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("connect {} failed: {e}", sock_path.display()))?;
+    let timeout = Some(Duration::from_secs(5));
+    stream
+        .set_read_timeout(timeout)
+        .and_then(|()| stream.set_write_timeout(timeout))
+        .map_err(|e| format!("socket timeout setup failed: {e}"))?;
     stream
         .write_all(format!("{line}\n").as_bytes())
+        .and_then(|()| stream.flush())
         .map_err(|e| format!("write failed: {e}"))?;
     let mut reader = BufReader::new(stream).take(1 << 20);
     let mut resp = String::new();

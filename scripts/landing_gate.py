@@ -399,6 +399,7 @@ ISOLATED = {
                 "fos_we21_r8g6_guests_obligations_and_injected_leaks",
                 "fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
                 "fos_vn5h_two_granule_hand_worked_12_unit_cost_trace",
+                "fos_75pq_tcp_stream_survives_loss_windows_and_calls",
             ],
             "nuc02_e2e": [
                 "nuc02_e2e_harness_passes_controls",
@@ -440,6 +441,7 @@ ISOLATED = {
                 "nuc19_block_probe_fails_closed",
                 "nuc19_block_probe_rereads_a_bootfs_page",
                 "nuc19_block_probe_multi_sector_fails_closed",
+                "nuc19_a_disk_that_stands_still_is_waited_for_by_time",
                 "nuc19_block_probe_writes_durably",
                 "nuc19_block_probe_write_fails_closed",
                 "nuc19_blockd_volume_io_reaches_the_virtio_disk",
@@ -578,6 +580,7 @@ ISOLATED = {
         targets={"src/lib.rs": ("lib", "fos_frame_mm", "fos-frame-mm")},
         cases={"fos-frame-mm": [
             "tests::carves_one_aligned_user_run_for_good",
+            "tests::carves_spare_runs_and_keeps_half_of_the_pool",
             "tests::holes_exhaustion_and_reuse",
             "tests::refuses_bad_ranges_and_detects_lost_page",
         ]},
@@ -665,6 +668,7 @@ ISOLATED = {
                 "fos_w4qs_x86_smp_admits_a_report_only_inside_the_window_of_its_own_generation",
                 "fos_w4qs_x86_smp_line_reports_counts_missing_and_refusals",
                 "fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly",
+                "fos_2kcsk_x86_fixed_program_replaces_only_its_own_identity_block",
                 "fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact",
                 "fos_lsuqz_x86_thread_state_starts_clear_and_takes_only_user_fs_bases",
             ],
@@ -694,6 +698,7 @@ ISOLATED = {
                 "fos_m65l_aarch64_numa_from_srat_and_slit_and_from_the_tree",
                 "fos_m65l_aarch64_discovery_names_each_listed_processor",
                 "fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly",
+                "fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block",
                 "fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact",
             ],
         },
@@ -720,6 +725,13 @@ ISOLATED = {
                 "nucleus::tests::supervisor_kills_the_first_instance_at_a_yield_and_restarts_it",
                 "nucleus::tests::init_supervisor_orders_the_native_restart",
                 "nucleus::tests::init_supervisor_refuses_overlap_and_a_second_restart",
+                "nucleus::signal::tests::fos_m9w0_frame_gives_back_what_it_took",
+                "nucleus::signal::tests::fos_m9w0_signals_wait_once",
+                "nucleus::signal::tests::fos_m9w0_actions_follow_their_process",
+                "nucleus::tests::fos_2yv79_the_audit_log_goes_on_in_its_oldest_block",
+                "nucleus::tests::fos_tm82l_large_files_change_in_place_and_keep_every_byte",
+                "nucleus::tests::fos_tm82l_ext4_reads_place_each_extent_and_never_show_old_blocks",
+                "nucleus::tests::fos_a5chj_a_pinned_file_loads_like_memory_and_only_with_its_digest",
             ],
             "fos-boot": [
                 "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",
@@ -761,6 +773,8 @@ ISOLATED = {
                 "fos_jotdz_loaded_image_layout_and_call_sites",
                 "fos_jotdz_loaded_record_order_and_line",
                 "fos_jotdz_loaded_window_accepts_only_exact_composed_pages",
+                "fos_mgrdz_wrapping_clock_keeps_time_across_wraps",
+                "fos_m9w0_a_running_program_gains_no_executable_page",
             ],
         },
     ),
@@ -810,7 +824,10 @@ ISOLATED = {
             "tests/sta10_sta11.rs": ("test", "sta10_sta11", "sta10_sta11"),
         },
         cases={
-            "hosted-plane": ["bus::supervised_exit_tests::observe_real_worker_terminations"],
+            "hosted-plane": [
+                "bus::supervised_exit_tests::observe_real_worker_terminations",
+                "json::tests::decodes_utf16_surrogate_pairs_and_rejects_unpaired_and_leading_zeros",
+            ],
             "agt08_agt09": [
                 "fos_ocvk_fos_dbon_budget_carve_race_cleanup_protection_and_cancel_reconcile",
                 "fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt",
@@ -849,6 +866,7 @@ ISOLATED = {
                 "fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction",
                 "fos_dq7u_python_e2e_harness_passes",
                 "fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed",
+                "witness_rejects_nul_in_op_id_and_principal_preventing_preimage_ambiguity",
             ],
             "sec06": [
                 "fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer",
@@ -861,6 +879,7 @@ ISOLATED = {
             "sec11": [
                 "fos_apl0_fos_udx2_merkle_completeness_non_use_rebuild_and_gap_withholding",
                 "fos_9rk0_python_e2e_harness_passes",
+                "audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree_normalization",
             ],
             "sta07": [
                 "fos_vezt_race_authority_head_schema_owner_and_one_way_generated_views",
@@ -905,6 +924,8 @@ ISOLATED = {
                 "fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery",
                 "fos_mhng_fos_3gdx_hosted_ext4_remount_and_python_e2e_harness",
                 "fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal",
+                "ext4_corrupt_inode_extent_and_append_fail_closed",
+                "ffsd_json_parser_linear_on_large_payload_and_decodes_surrogate_pairs",
             ],
             "sto07": [
                 "fos_926s_fos_du26_publication_rename_overflow_rescan_and_pl_build",
@@ -971,13 +992,18 @@ ISOLATED = {
             "tests/run01.rs": ("test", "run01", "run01"),
         },
         cases={
-            "fos-sh": ["plane_client::tests::plane_client_enforces_request_id_correlation_and_error_envelopes"],
+            "fos-sh": [
+                "plane_client::tests::plane_client_enforces_request_id_correlation_and_error_envelopes",
+                "exec::zone_confinement_tests::host_zone_blocks_dangling_and_parent_symlink_escapes_and_confines_cp_and_zones_state",
+            ],
             "run01": [
                 "run01_nested_substitutions_and_quoted_delimiters_match_posix",
                 "run01_pipeline_admission_failure_retires_stages_pipes_and_reservations",
                 "run01_nerve_completion_quotes_whitespace_and_blocks_substitutions",
                 "run01_interrupt_blocked_reader_drains_job_region_with_sigint_status",
                 "fos_x1v6_python_e2e_harness_passes",
+                "fos_sh_ext4_volume_corrupt_inode_extent_and_append_fail_closed",
+                "plane_client_json_parser_linear_on_large_strings_and_strict_surrogates",
             ],
         },
     ),
@@ -2706,9 +2732,10 @@ def rel_diagnostic(line):
     return "".join(" " + item for item in found)
 
 
-def rel_verdict(log, rc, manifest, arch, efi, builder, frame_result):
-    """Every planned disk in order, from this run's verified EFI and fos-image. A disk boot does not
-    stand in for the loader's own positive and refusal sets: the FRM lane on that EFI must pass too."""
+def rel_verdict(log, rc, manifest, arch, efi, builder, frame_result, program=None):
+    """Every planned disk in order, from this run's verified EFI, fos-image and Linux program. A disk
+    boot does not stand in for the loader's own positive and refusal sets: the FRM lane on that EFI
+    must pass too."""
     if rc is None or rc in (2, 102, 103, 120, 124) or rc < 0:
         return MISSING
     if rc != 0:
@@ -2719,10 +2746,11 @@ def rel_verdict(log, rc, manifest, arch, efi, builder, frame_result):
             rows.append(rel_row(line, manifest, arch, len(rows) + 1))
         except ValueError:
             return FAIL
-    if not efi or not builder:
+    if not efi or not builder or (not program and any(row["program_sha256"] for row in rows)):
         return MISSING
     if len(rows) != len(frame.rel_cases(ROOT)) or any(
-            row["efi_sha256"] != efi or row["builder_sha256"] != builder for row in rows):
+            row["efi_sha256"] != efi or row["builder_sha256"] != builder
+            or row["program_sha256"] not in (None, program) for row in rows):
         return FAIL
     return frame_result if frame_result in (PASS, FAIL) else MISSING
 
@@ -2801,6 +2829,7 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     lab02_result, lab02_binaries = ("", None), None
     frame_logs, nic_logs, rel_logs, efi = {}, {}, {}, {}
     rel01_builder = None
+    programs = {}
     seen = set()
     for receipt in report["receipts"]:
         require(isinstance(receipt, dict) and set(receipt) == {"target", "binding", "log", "exit"},
@@ -2861,8 +2890,9 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
             else:
                 lab02_binaries = dict(zip(LAB02_BINARIES, hashes[0], strict=True))
                 results[target] = PASS
-        elif target == REL01_BUILD:
-            hashes = re.findall(r"(?m)^row=rel01-build ([a-f0-9]{64})$", log)
+        elif target == REL01_BUILD or target in frame.PROGRAMS:
+            row = "rel01-build" if target == REL01_BUILD else "linux-program"
+            hashes = re.findall(rf"(?m)^row={row} ([a-f0-9]{{64}})$", log)
             if rc is None or rc in (102, 103, 120, 124) or rc < 0:
                 results[target] = MISSING
             elif rc != 0 or len(hashes) > 1:
@@ -2870,7 +2900,10 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
             elif not hashes or "Finished " not in log or "profile" not in log:
                 results[target] = MISSING
             else:
-                rel01_builder = hashes[0]
+                if target == REL01_BUILD:
+                    rel01_builder = hashes[0]
+                else:
+                    programs[frame.PROGRAMS[target]] = hashes[0]
                 results[target] = PASS
         elif target == mir.LANE:
             if "mir_fixtures" in expected:
@@ -2934,7 +2967,7 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         arch = frame.REL_LANES[name]
         suite = {isa: lane for lane, isa in frame.LANES.items()}[arch]
         results[name] = rel_verdict(log, rc, expected, arch, efi.get(arch), rel01_builder,
-                                    results.get(suite, MISSING))
+                                    results.get(suite, MISSING), programs.get(arch))
     if (results.get(g0_inv.OBLIGATION) == PASS
             and lanes.get(g0_inv.OBLIGATION, {}).get("checker") == g0_inv.CHECKER):
         results[g0_inv.OBLIGATION] = invariant_executions(expected, results)
@@ -3090,18 +3123,25 @@ def rel01_product(target):
     return sha(path) if path.is_file() and path.resolve() == path and path.stat().st_size else None
 
 
+def program_product(arch):
+    path = ROOT / frame.program(arch)
+    return sha(path) if path.is_file() and path.resolve() == path and path.stat().st_size else None
+
+
 def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False, agt01_only=False):
     records = []
     verified_lab02 = None
     verified_efi = {}
     verified_rel01 = None
+    verified_programs = {}
     # Every QEMU lane boots the EFI this run built and verified, from the export.
     guests = frame.LANES | frame.NIC_LANES | frame.REL_LANES
     for name, command in manifest["commands"].items():
         if agt01_only and name != agt01.LANE:
             records.append(record(manifest, name, None, "not executed in --agt01-only mode"))
             continue
-        if frame_only and name not in frame.BUILDS and name not in guests and name != REL01_BUILD:
+        if (frame_only and name not in frame.BUILDS and name not in frame.PROGRAMS and name not in guests
+                and name != REL01_BUILD):
             records.append(record(manifest, name, None, "not executed in --frame-only mode"))
             continue
         if (static_only and name not in ("fmt", LAB10_LANE)
@@ -3125,6 +3165,12 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
                 directory = ROOT / ("target-frame-" + arch)
                 if directory.exists() or directory.is_symlink():
                     raise OSError("Frame requires a fresh export")
+                env = {**os.environ, "CARGO_TARGET_DIR": str(directory)}
+            if name in frame.PROGRAMS:
+                arch = frame.PROGRAMS[name]
+                directory = ROOT / ("target-program-" + arch)
+                if directory.exists() or directory.is_symlink():
+                    raise OSError("the Linux program requires a fresh export")
                 env = {**os.environ, "CARGO_TARGET_DIR": str(directory)}
             if name in guests:
                 arch = guests[name]
@@ -3157,6 +3203,9 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
             if name in frame.REL_LANES and (
                     not verified_rel01 or rel01_product(manifest["lab02_target"]) != verified_rel01):
                 raise OSError("fos-image unavailable or changed")
+            if name in frame.REL_LANES and (
+                    arch not in verified_programs or program_product(arch) != verified_programs[arch]):
+                raise OSError("Linux program unavailable or changed")
             if name == mir.G2_LANE:
                 env = {**os.environ, "FOS_GENMC_RUN": manifest["run"],
                        "RCH_BUILD_SOURCE": manifest["tree"]}
@@ -3189,8 +3238,16 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
                     log += "\nrow=efi " + digest
             if name in guests and efi_product(arch) != verified_efi[arch]:
                 rc = 1
-            if name in frame.REL_LANES and rel01_product(manifest["lab02_target"]) != verified_rel01:
+            if name in frame.REL_LANES and (rel01_product(manifest["lab02_target"]) != verified_rel01
+                                            or program_product(arch) != verified_programs[arch]):
                 rc = 1
+            if name in frame.PROGRAMS and rc == 0:
+                digest = program_product(arch)
+                if not digest or not verify_source(log, command, manifest["files"]):
+                    rc = None
+                else:
+                    verified_programs[arch] = digest
+                    log += "\nrow=linux-program " + digest
             if name == REL01_BUILD and rc == 0:
                 digest = rel01_product(manifest["lab02_target"])
                 if not digest or not verify_source(log, command, manifest["files"]):
@@ -3304,9 +3361,11 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
     for name, isa in frame.NIC_LANES.items():
         commands[name] = ["python3", "-IB", frame.NIC_SCRIPT, "--arch", isa, "--efi", frame.product(isa)]
     commands[REL01_BUILD] = rel01_build_command(remote, lab02_target)
+    for name, isa in frame.PROGRAMS.items():
+        commands[name] = remote + frame.program_build(isa)
     for name, isa in frame.REL_LANES.items():
         commands[name] = ["python3", "-IB", frame.REL_SCRIPT, "--bin", rel01_bin(lab02_target),
-                          "--arch", isa, "--efi", frame.product(isa)]
+                          "--arch", isa, "--efi", frame.product(isa), "--program", frame.program(isa)]
     # This isolated package has its own workspace and lock. Gate every target
     # and clippy, leaving only the kit-dependent live GenMC test ignored.
     commands["fos-mir-gate-clippy"] = remote + [

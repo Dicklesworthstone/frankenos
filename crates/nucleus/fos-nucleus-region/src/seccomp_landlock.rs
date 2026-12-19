@@ -109,7 +109,11 @@ impl VerifiedBpfProgram {
         for (pc, insn) in insns.iter().enumerate() {
             match insn.code {
                 BPF_LD_W_ABS => {
-                    if !insn.k.is_multiple_of(4) || (insn.k as usize) + 4 > SECCOMP_DATA_LEN {
+                    if !insn.k.is_multiple_of(4)
+                        || u64::from(insn.k)
+                            .checked_add(4)
+                            .is_none_or(|end| end > SECCOMP_DATA_LEN as u64)
+                    {
                         return Err(FilterError::OutOfBoundsDataOffset { pc, offset: insn.k });
                     }
                 }
@@ -398,15 +402,19 @@ impl ThreadGroupSeccomp {
         if !caller.no_new_privs {
             return Err(FilterError::NoNewPrivsRequired);
         }
-        let caller_ids: Vec<u64> = caller.filters.iter().map(|f| f.id).collect();
         // Phase 1: check ALL siblings before mutating ANY thread!
+        // Require full VerifiedBpfProgram prefix equality (not just caller-supplied id)
+        // so an ID collision can never overwrite and weaken a sibling's filter stack.
         for (&tid, sibling) in &self.threads {
             if tid == caller_tid {
                 continue;
             }
-            let sib_ids: Vec<u64> = sibling.filters.iter().map(|f| f.id).collect();
-            let is_ancestor = sib_ids.len() <= caller_ids.len()
-                && sib_ids.iter().zip(caller_ids.iter()).all(|(a, b)| a == b);
+            let is_ancestor = sibling.filters.len() <= caller.filters.len()
+                && sibling
+                    .filters
+                    .iter()
+                    .zip(caller.filters.iter())
+                    .all(|(a, b)| a == b);
             if !is_ancestor {
                 return Err(FilterError::TsyncIncompatibleSibling { tid });
             }

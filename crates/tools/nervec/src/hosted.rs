@@ -267,6 +267,14 @@ pub(crate) fn valid_lease_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// Auth/MAC-bound identifiers (`principal`, `session`, `idempotency_key`,
+/// `approval_id`, `approval_token`) must be nonempty and free of control bytes
+/// (especially `\n`, which separates fields in `fos.session.v1` / `fos.approval.v1`
+/// MAC preimages).
+fn valid_auth_token(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
 impl LeaseState {
     // Index only outstanding reservations. Exact names and proper ancestors
     // are point lookups. All descendants sort together under the slash prefix.
@@ -376,6 +384,19 @@ impl LeaseState {
                 "failed to atomically replace {}: {e}",
                 path.display()
             ));
+        }
+        if let Some(parent) = path.parent() {
+            let dir_path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let dir = fs::File::open(dir_path).map_err(|e| {
+                format!("failed to open parent directory {}: {e}", dir_path.display())
+            })?;
+            dir.sync_all().map_err(|e| {
+                format!("failed to sync parent directory {}: {e}", dir_path.display())
+            })?;
         }
         Ok(())
     }
@@ -652,20 +673,28 @@ impl LeaseState {
             return Err("durable store embedding mismatch (refusing cross-mode load)".into());
         }
         self.session = get_str("session")?;
+        if !valid_auth_token(&self.session) {
+            return Err("durable store session is empty or contains control bytes".into());
+        }
         self.valid_sessions.clear();
-        if let Some(arr) = state_doc
-            .get("valid_sessions")
-            .and_then(JsonValue::as_array)
-        {
+        if let Some(val) = state_doc.get("valid_sessions") {
+            let arr = val
+                .as_array()
+                .ok_or("durable store valid_sessions must be an array")?;
             for item in arr {
-                if let Some(s) = item.as_str() {
-                    self.valid_sessions.insert(s.to_string());
-                }
+                let s = item
+                    .as_str()
+                    .filter(|s| valid_auth_token(s))
+                    .ok_or("durable store valid_sessions contains invalid session token")?;
+                self.valid_sessions.insert(s.to_string());
             }
         }
         self.valid_sessions.insert(self.session.clone());
         self.epoch = get_u64("epoch")?;
         self.session_secret = get_str("session_secret")?;
+        if !valid_auth_token(&self.session_secret) {
+            return Err("durable store session_secret is empty or contains control bytes".into());
+        }
         self.now_ms = get_u64("now_ms")?;
         self.next_id = get_u64("next_id")?;
         self.next_token = get_u64("next_token")?;
@@ -732,6 +761,12 @@ impl LeaseState {
                 mode: s("mode")?,
                 key: s("key")?,
             };
+            if !valid_auth_token(&key.principal)
+                || !valid_auth_token(&key.session)
+                || !valid_auth_token(&key.key)
+            {
+                return Err("durable store idempotency entry contains invalid auth token".into());
+            }
             let lease_snapshot = match item.get("lease_snapshot") {
                 Some(JsonValue::Null) | None => None,
                 Some(other) => Some(Self::lease_record_from_store_json(other)?),
@@ -808,6 +843,13 @@ impl LeaseState {
                     .and_then(JsonValue::as_str)
                     .map(str::to_string),
             };
+            if !valid_auth_token(&rec.challenge_id)
+                || !valid_auth_token(&rec.principal)
+                || !valid_auth_token(&rec.session)
+                || !valid_auth_token(&rec.idempotency_key)
+            {
+                return Err("durable store approval entry contains invalid auth token".into());
+            }
             self.approvals.insert(rec.challenge_id.clone(), rec);
         }
         Ok(())
@@ -1226,7 +1268,7 @@ impl LeaseState {
         };
         if !valid_sample_frame(req)
             || !wire_proto_ok
-            || principal.trim().is_empty()
+            || !valid_auth_token(principal)
             || !matches!(surface, "ipc" | "mcp" | "cli")
             || req.get("surface").is_some_and(|v| v.as_str().is_none())
             || req.get("args").is_some_and(|v| v.as_object().is_none())
@@ -1241,7 +1283,7 @@ impl LeaseState {
                 .any(|k| args.get(*k).is_some_and(|v| v.as_bool().is_none()))
             || args
                 .get("holder")
-                .is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+                .is_some_and(|v| v.as_str().is_none_or(|s| !valid_auth_token(s)))
             || args.get("fields").is_some_and(|v| {
                 v.as_str().is_none_or(|s| {
                     !s.split(',').all(|f| {
@@ -1254,7 +1296,7 @@ impl LeaseState {
             })
             || args
                 .get("idempotency_key")
-                .is_some_and(|v| v.as_str().is_none_or(|key| key.trim().is_empty()))
+                .is_some_and(|v| v.as_str().is_none_or(|key| !valid_auth_token(key)))
             || [
                 "ttl",
                 "key_ttl",
@@ -1265,7 +1307,7 @@ impl LeaseState {
             .iter()
             .any(|k| {
                 args.get(*k)
-                    .is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+                    .is_some_and(|v| v.as_str().is_none_or(|s| !valid_auth_token(s)))
             })
             || args
                 .get("dir")
@@ -1319,7 +1361,7 @@ impl LeaseState {
         // Resolve & authenticate session + epoch.
         let req_session = match req.get("session") {
             None => self.session.clone(),
-            Some(v) => match v.as_str().filter(|s| !s.trim().is_empty()) {
+            Some(v) => match v.as_str().filter(|s| valid_auth_token(s)) {
                 Some(s) => s.to_string(),
                 None => {
                     return self.err_envelope(
@@ -1329,7 +1371,7 @@ impl LeaseState {
                         2,
                         "usage",
                         "INVALID_REQUEST",
-                        "session must be a nonempty string",
+                        "session must be a nonempty string without control bytes",
                         "none",
                         false,
                     );
@@ -2767,7 +2809,7 @@ impl LeaseState {
 
                 let sub_principal = match op_map.get("principal") {
                     None => principal.to_string(),
-                    Some(v) => match v.as_str().filter(|s| !s.trim().is_empty()) {
+                    Some(v) => match v.as_str().filter(|s| valid_auth_token(s)) {
                         Some(s) => s.to_string(),
                         None => {
                             break 'dispatch self.err_envelope(
@@ -2777,7 +2819,7 @@ impl LeaseState {
                                 2,
                                 "usage",
                                 "INVALID_REQUEST",
-                                "batch item principal must be a nonempty string",
+                                "batch item principal must be a nonempty string without control bytes",
                                 "none",
                                 false,
                             );
@@ -2786,7 +2828,7 @@ impl LeaseState {
                 };
                 let sub_session = match op_map.get("session") {
                     None => session.to_string(),
-                    Some(v) => match v.as_str().filter(|s| !s.trim().is_empty()) {
+                    Some(v) => match v.as_str().filter(|s| valid_auth_token(s)) {
                         Some(s) => s.to_string(),
                         None => {
                             break 'dispatch self.err_envelope(
@@ -2796,7 +2838,7 @@ impl LeaseState {
                                 2,
                                 "usage",
                                 "INVALID_REQUEST",
-                                "batch item session must be a nonempty string",
+                                "batch item session must be a nonempty string without control bytes",
                                 "none",
                                 false,
                             );
@@ -3513,7 +3555,7 @@ fn allowed_cli_request(req: &JsonValue) -> bool {
     let text = |name: &str| {
         args.get(name)
             .and_then(JsonValue::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
+            .is_some_and(valid_auth_token)
     };
     let dry_run = args.get("dry_run").and_then(JsonValue::as_bool) == Some(true);
     let key = text("idempotency_key");
@@ -3723,13 +3765,22 @@ fn start_sample_with_config(
     initial_state.require_r2_approval = config.require_r2_approval;
     initial_state.require_session_auth = config.require_session_auth;
     if let Some(secret) = config.session_secret.clone() {
+        if !valid_auth_token(&secret) {
+            return Err("session_secret must be nonempty without control bytes".into());
+        }
         initial_state.session_secret = secret;
     }
     if let Some(sess) = config.session.clone() {
+        if !valid_auth_token(&sess) {
+            return Err("session must be nonempty without control bytes".into());
+        }
         initial_state.session = sess.clone();
         initial_state.valid_sessions.insert(sess);
     }
     for extra in &config.extra_sessions {
+        if !valid_auth_token(extra) {
+            return Err("extra_sessions contains empty or control-byte token".into());
+        }
         initial_state.valid_sessions.insert(extra.clone());
     }
     if let Some(ep) = config.epoch {

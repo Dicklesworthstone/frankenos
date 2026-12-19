@@ -126,6 +126,20 @@ class Lab14UnitTests(unittest.TestCase):
         self.assertEqual(res3["code"], "M22_HISTORY_DIVERGENCE")
         self.assertEqual(res3["first_differing_step"], 1)
 
+        # Non-string / whitespace-only publication_proof or non-bool claims_durable must fail VOLATILE_AS_DURABLE.
+        ws_proof = [dict(ev) for ev in ref]
+        ws_proof[4]["publication_proof"] = "   "
+        self.assertEqual(
+            lab14.verify_m22_history(ws_proof, ref, admitted_code_digest=digests["binary_sha256"])["code"],
+            "VOLATILE_AS_DURABLE",
+        )
+        bool_proof = [dict(ev) for ev in ref]
+        bool_proof[4]["publication_proof"] = True
+        self.assertEqual(
+            lab14.verify_m22_history(bool_proof, ref, admitted_code_digest=digests["binary_sha256"])["code"],
+            "VOLATILE_AS_DURABLE",
+        )
+
 
 def invoke_checker(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()

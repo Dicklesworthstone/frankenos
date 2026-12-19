@@ -229,13 +229,26 @@ impl<'a> Parser<'a> {
                     }
                 }
                 c if c < 0x80 => out.push(char::from(c)),
-                _ => {
+                lead => {
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|_| "invalid utf-8 in string")?;
-                    let ch = rest.chars().next().ok_or("empty utf-8 char")?;
+                    let width = if lead & 0xE0 == 0xC0 {
+                        2
+                    } else if lead & 0xF0 == 0xE0 {
+                        3
+                    } else if lead & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        return Err("invalid utf-8 in string");
+                    };
+                    let end = start.checked_add(width).ok_or("invalid utf-8 in string")?;
+                    let slice = self
+                        .bytes
+                        .get(start..end)
+                        .ok_or("invalid utf-8 in string")?;
+                    let s = std::str::from_utf8(slice).map_err(|_| "invalid utf-8 in string")?;
+                    let ch = s.chars().next().ok_or("empty utf-8 char")?;
                     out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    self.pos = end;
                 }
             }
         }

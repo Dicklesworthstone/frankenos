@@ -18,7 +18,7 @@ use std::process::Command;
 use fos_boot::cold::CommittedSelection;
 use fos_boot::kernel::{Architecture, KernelImage};
 use fos_frame_sync::AllocBudget;
-use fos_image::bootfs::{BootfsEntry, BootfsError, decode_bootfs, encode_bootfs};
+use fos_image::bootfs::{BootfsEntry, BootfsError, ProgramPin, decode_bootfs, encode_bootfs};
 use fos_image::candidate::{
     Arch, DEFAULT_PAYLOAD_OFFSET, DEFAULT_SIDECAR_OFFSET, ENVELOPE_BODY_BYTES,
     ENVELOPE_TOTAL_BYTES, ImageBuildSpec, Installation, VerifiedCandidate, VerifyError,
@@ -73,6 +73,7 @@ fn sample_spec(arch: Arch, disk_tag: u8) -> ImageBuildSpec {
     ImageBuildSpec {
         arch,
         init_elf: None,
+        program: None,
         version: "0.1.0-g1".to_string(),
         build_id: format!("rel01-{}-g1", arch.as_str()),
         slot_generation: 1,
@@ -1072,7 +1073,7 @@ fn check_initial_journal(arch: Arch) {
 /// here is a scratch key that exists only in this test; nothing executes.
 fn check_qemu_authority(arch: Arch, esp: &[u8], pin: [u8; 32]) {
     use fos_boot::cold::{Authority, QemuSelection, dev_certificate_message};
-    use fos_boot::nucleus::boot_volumes;
+    use fos_boot::nucleus::{SealedProgram, boot_volumes};
     use fos_nucleus_region::block_ring::{BlockBackend, SimDisk};
 
     let (isa, other) = match arch {
@@ -1147,7 +1148,10 @@ fn check_qemu_authority(arch: Arch, esp: &[u8], pin: [u8; 32]) {
     let granted = QemuSelection::parse_with_root(&wire, isa, Some(root)).unwrap();
     assert_eq!(granted.authority(), Authority::Execute);
     // Under the grant Nucleus reads exactly the sealed file.
-    assert_eq!(boot(&built, &granted), Ok(Some(init.clone())));
+    assert_eq!(
+        boot(&built, &granted),
+        Ok(Some(SealedProgram::Init(init.clone())))
+    );
     // The loader's embedded root is the owner's, never this scratch root nor a
     // fixture: the same grant confers nothing on it.
     let embedded = fos_boot::cold::QEMU_DEV_ROOT;
@@ -1208,6 +1212,52 @@ fn check_qemu_authority(arch: Arch, esp: &[u8], pin: [u8; 32]) {
     let bare_grant = grant(&selector(&bare), &root_seed, isa, release);
     let selection = QemuSelection::parse_with_root(&bare_grant, isa, Some(root)).unwrap();
     assert_eq!(boot(&bare, &selection), Err("raw_init"));
+    // `fos-a5chj`: a pinned program is what the same guest code reads back,
+    // and only under the grant. A slot never seals both.
+    let args = ["sh", "-c", "echo \"a  b\" \\; exit 0", ""].map(str::to_owned);
+    let program = ProgramPin::new("bin/hello", [0xA7; 32], &args).unwrap();
+    spec.program = Some(program.clone());
+    let pinned = build_qemu_image(&spec, esp, pin).unwrap();
+    let verify = |built: &fos_image::candidate::BuiltImage| {
+        verify_candidate_image(
+            &built.image_bytes,
+            arch,
+            None,
+            &[built.public_key],
+            1,
+            &spec.journal_key,
+        )
+    };
+    assert_eq!(verify(&pinned).unwrap().program, Some(program.clone()));
+    let wire = grant(&selector(&pinned), &root_seed, isa, release);
+    let selection = QemuSelection::parse_with_root(&wire, isa, Some(root)).unwrap();
+    let Ok(Some(SealedProgram::Pinned(read))) = boot(&pinned, &selection) else {
+        panic!("the guest read no pin");
+    };
+    assert_eq!((read.path(), read.sha256), (program.path(), program.sha256));
+    assert_eq!(read.args().collect::<Vec<_>>(), program.args());
+    let mut both = spec.clone();
+    both.init_elf = Some(init.clone());
+    assert_eq!(
+        build_qemu_image(&both, esp, pin).err(),
+        Some(VerifyError::ProgramMismatch)
+    );
+    for path in ["", "/bin/hello", "../hello", "a//b", "a/b/c/d/e", "a b"] {
+        assert!(ProgramPin::new(path, [0; 32], &[]).is_err(), "{path:?}");
+    }
+    // 256 bytes of sealed lines and eight of them are the guest's limits too.
+    let most = "x".repeat(256 - "arg=\n".len());
+    for (args, sealed) in [
+        (vec![most.clone()], true),
+        (vec![most + "x"], false),
+        (vec!["x".into(); 8], true),
+        (vec!["x".into(); 9], false),
+        (vec!["a\nb".into()], false),
+        (vec!["\u{e9}".into()], false),
+    ] {
+        let pin = ProgramPin::new("bin/hello", [0; 32], &args);
+        assert_eq!(pin.is_ok(), sealed, "{args:?}");
+    }
     // The fixtures validate a disk that carries init and read none of it.
     let mut validated = sample_spec(arch, 0x19);
     validated.init_elf = Some(init);
@@ -1592,7 +1642,7 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
         Authority, BootMode, QEMU_AB_DEV_SELECTOR_BYTES, QEMU_AB_SELECTOR_BYTES, QemuSelection,
         VerifiedSlotSummary, dev_certificate_message,
     };
-    use fos_boot::nucleus::boot_volumes_with_slot;
+    use fos_boot::nucleus::{SealedProgram, boot_volumes_with_slot};
     use fos_nucleus_region::block_ring::{BlockBackend, SimDisk};
 
     let isa = match arch {
@@ -2032,7 +2082,7 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     let (_, _, init, summary) =
         boot_volumes_with_slot(&mut sim, None, Some(&granted_ex_sel), &mut budget, |_| Ok(()))
             .unwrap();
-    assert_eq!(init, Some(init_b));
+    assert_eq!(init, Some(SealedProgram::Init(init_b)));
     assert_eq!(summary.unwrap().slot, 2);
 
     // Corrupt SLOT-B -> rolls back and extracts SLOT-A's distinct /sbin/init!
@@ -2041,7 +2091,7 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     let (_, _, init, summary) =
         boot_volumes_with_slot(&mut sim, None, Some(&granted_ex_sel), &mut budget, |_| Ok(()))
             .unwrap();
-    assert_eq!(init, Some(init_a));
+    assert_eq!(init, Some(SealedProgram::Init(init_a)));
     assert_eq!(
         summary,
         Some(VerifiedSlotSummary {

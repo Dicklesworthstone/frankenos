@@ -39,7 +39,14 @@ def reconcile(cases, events):
 def check_fields(expected, observed):
     for key, value in expected.items():
         # JSON booleans, integers and floats are distinct on this interface.
-        if key not in observed or json.dumps(observed[key], sort_keys=True) != json.dumps(value, sort_keys=True):
+        if key not in observed:
+            return f"incorrect or missing {key}"
+        try:
+            obs_json = json.dumps(observed[key], sort_keys=True, allow_nan=False)
+            exp_json = json.dumps(value, sort_keys=True, allow_nan=False)
+        except ValueError:
+            return f"incorrect or missing {key}"
+        if obs_json != exp_json:
             return f"incorrect or missing {key}"
     return None
 
@@ -153,8 +160,8 @@ def main(lab, script, binary, cases, run_suite, argv=None):
                     embedding="Simulated",
                     target=lab09_ev.TARGET,
                     fixture=gate_fixture,
-                    expected=int(exp_exit) if isinstance(exp_exit, int) else 0,
-                    observed=int(obs_exit) if isinstance(obs_exit, int) else 2,
+                    expected=exp_exit if type(exp_exit) is int else 0,
+                    observed=obs_exit if type(obs_exit) is int else 2,
                     parser_target=pmeta["parser_target"],
                     error_code=pmeta["error_code"],
                     replay_digest=pmeta["replay_digest"],

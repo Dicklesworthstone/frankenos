@@ -129,8 +129,16 @@ impl NetdCluster {
             .map_err(|_| NetdError::OutOfMemory)?;
         let base_port = 40_000u16;
         for sid in 0..shard_count {
-            let p_start = base_port + (sid as u16) * ports_per_shard;
-            let p_end = p_start + ports_per_shard;
+            let sid_u16 = u16::try_from(sid).map_err(|_| NetdError::InvalidShard)?;
+            let offset = sid_u16
+                .checked_mul(ports_per_shard)
+                .ok_or(NetdError::InvalidShard)?;
+            let p_start = base_port
+                .checked_add(offset)
+                .ok_or(NetdError::InvalidShard)?;
+            let p_end = p_start
+                .checked_add(ports_per_shard)
+                .ok_or(NetdError::InvalidShard)?;
             shards
                 .try_push(
                     ShardState {
@@ -433,7 +441,7 @@ impl NetdCluster {
         if !s.alive || s.control_gen != st.shard_control_gen {
             return Err(NetdError::StreamReset);
         }
-        if st.bytes_len + data.len() > st.bytes.len() {
+        if data.len() > st.bytes.len().saturating_sub(st.bytes_len) {
             return Err(NetdError::OutOfMemory);
         }
         if let Some(sm) = self.streams.get_mut(pos) {

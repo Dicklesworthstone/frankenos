@@ -102,8 +102,8 @@ pub struct EgressBroker {
     live_zone_generations: BTreeMap<u64, u64>,
     /// Keyed by `(zone_id, lowercase_name, port)`.
     grants: BTreeMap<(u64, String, u16), EgressGrant>,
-    /// Committed effect units keyed by `(zone_id, operation_key)` -> full immutable effect binding.
-    committed_ops: BTreeMap<(u64, String), CommittedOp>,
+    /// Committed effect units keyed by `(zone_id, zone_generation, operation_key)` -> full immutable effect binding.
+    committed_ops: BTreeMap<(u64, u64, String), CommittedOp>,
     /// Shared-IP backend table mapping real IP -> set of distinct hostnames.
     shared_ips: BTreeMap<[u8; 4], BTreeSet<String>>,
     /// Independent sink counters for verifying ZERO unintended dispatch/injection/relay on refusal!
@@ -135,7 +135,16 @@ impl EgressBroker {
     }
 
     pub fn register_zone(&mut self, zone_id: u64, generation: u64) {
-        self.live_zone_generations.insert(zone_id, generation);
+        if generation == 0 {
+            return;
+        }
+        match self.live_zone_generations.get_mut(&zone_id) {
+            Some(existing) if *existing >= generation => {}
+            Some(existing) => *existing = generation,
+            None => {
+                self.live_zone_generations.insert(zone_id, generation);
+            }
+        }
     }
 
     pub fn register_backend_name(&mut self, ip: [u8; 4], name: &str) {
@@ -177,17 +186,21 @@ impl EgressBroker {
             });
         }
 
-        // 3. Block link-local metadata & loopback targets unconditionally
+        // 3. Block link-local metadata, loopback, unspecified, multicast, and broadcast targets unconditionally
         let ip = meta.orig_dst_ip;
-        if (ip[0] == 169 && ip[1] == 254) || ip[0] == 127 || ip[0] == 0 {
+        if (ip[0] == 169 && ip[1] == 254) || ip[0] == 127 || ip[0] == 0 || ip[0] >= 224 {
             return Err(EgressError::MetadataOrLoopbackBlocked(ip));
         }
 
-        // 4. Require consistent bound_name == SNI == HTTP :authority BEFORE credential injection (`fos-ldab`)!
+        // 4. Require non-empty, control-free, consistent bound_name == SNI == HTTP :authority BEFORE credential injection (`fos-ldab`)!
         let bound = meta.bound_name.to_ascii_lowercase();
         let sni = req.sni_host.to_ascii_lowercase();
         let auth = req.http_authority.to_ascii_lowercase();
-        if sni != bound || auth != bound {
+        if bound.trim().is_empty()
+            || bound.chars().any(char::is_control)
+            || sni != bound
+            || auth != bound
+        {
             return Err(EgressError::SniAuthorityMismatch {
                 bound_name: bound,
                 sni_host: sni,
@@ -215,12 +228,21 @@ impl EgressBroker {
             });
         }
 
-        // 7. Immutable effect-unit check (`fos-t0n0`): same operation_key with ANY differing
-        //    body, target host/IP/port, method, path, or upgrade MUST fail closed WITHOUT a second
-        //    budget spend; exact identical retry returns an idempotent receipt!
-        let op_key = (meta.zone_id, req.operation_key.clone());
+        // 7. Immutable effect-unit check (`fos-t0n0`): reject empty operation keys; same
+        //    `(zone_id, zone_generation, operation_key)` with ANY differing body, cost, target
+        //    host/IP/port, method, path, or upgrade MUST fail closed WITHOUT a second budget spend;
+        //    exact identical retry returns an idempotent receipt!
+        if req.operation_key.trim().is_empty() {
+            return Err(EgressError::ImmutableBodyMismatch {
+                operation_key: req.operation_key.clone(),
+                approved_digest: 0,
+                submitted_digest: req.body_digest,
+            });
+        }
+        let op_key = (meta.zone_id, meta.zone_generation, req.operation_key.clone());
         if let Some(existing) = self.committed_ops.get(&op_key) {
             if existing.receipt.body_digest != req.body_digest
+                || existing.receipt.debited_units != req.stream_cost_units
                 || existing.receipt.bound_name != bound
                 || existing.receipt.resolved_endpoint_ip != meta.orig_dst_ip
                 || existing.orig_dst_port != meta.orig_dst_port

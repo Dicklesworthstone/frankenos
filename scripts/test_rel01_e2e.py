@@ -35,8 +35,10 @@ from collections import Counter
 import base64
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import shlex
 import shutil
 import struct
 import subprocess
@@ -81,17 +83,21 @@ def run_bin(
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
-def cold_partition_start(image: bytes) -> int:
-    """Locate the initial sector independently using the primary GPT."""
+def partition_start(image: bytes, wanted: str) -> int:
+    """The first byte of a partition, found independently in the primary GPT."""
     entry = 2 * 512
     for offset in range(entry, entry + 128 * 128, 128):
         name = image[offset + 56:offset + 128].decode("utf-16-le").rstrip("\0")
-        if name == "COLD-JOURNAL":
+        if name == wanted:
             first = int.from_bytes(image[offset + 32:offset + 40], "little")
             last = int.from_bytes(image[offset + 40:offset + 48], "little")
             if first + 16 <= last and (last + 1) * 512 <= len(image):
                 return first * 512
-    raise ValueError("missing or undersized COLD-JOURNAL in built image")
+    raise ValueError(f"missing or undersized {wanted} in built image")
+
+
+def cold_partition_start(image: bytes) -> int:
+    return partition_start(image, "COLD-JOURNAL")
 
 
 def prepare_esp(root: Path, arch: str, efi: bytes, attempt: str, *, bad_mac: bool = False) -> bytes:
@@ -130,12 +136,86 @@ GUEST_CASES = ("clean-1", "clean-2", "journal-mac", *RAW_REFUSALS, *AUTHORITY_RE
 # init runs and exits 0, and a sealed init with its first data byte inverted exits 6 at check 6.
 DEV_ROOT_KEY = Path.home() / ".config" / "frankenos" / "qemu-dev-root.pem"
 DEV_ROOT_CASES = ("dev-root", "dev-root-init")
+# fos-a5chj: these slots seal no init. They pin a Linux program, built for *-unknown-linux-musl and
+# otherwise unchanged, that the guest reads from its own ext4 volume. Under the grant it runs and
+# exits 0; with one code byte inverted, or cut in half, it is refused before it starts; without the
+# grant the same slot runs nothing from the volume.
+PROGRAM_PATH = "bin/hello"
+PROGRAM_ARGS = ("two words",)
+PROGRAM_REFUSALS = {"dev-linux-code": "loaded_digest", "dev-linux-short": "loaded_elf"}
+PROGRAM_CASES = ("dev-linux", *PROGRAM_REFUSALS, "linux-withheld")
+GRANTED_CASES = (*DEV_ROOT_CASES, *PROGRAM_CASES[:-1])
+MAGIC = b"\x7fELF"
+# fos-p3cu: QEMU's network stays closed to the host and the internet, but for one service at the
+# gateway's address. QEMU moves its own to the spare one and starts `tcp_peer` for a connection.
+TCP_UPLOAD = bytes(i % 251 for i in range(300_000))
+TCP_SPARE_GATEWAY = "10.0.2.9"
+PROGRAM_OUTPUT = (
+    b'hello from std: [("blue", 1), ("fish", 4), ("one", 1), ("red", 1), ("two", 1)] '
+    + f"roots={sum(math.sqrt(n) for n in range(1, 65)):.6f} ".encode("ascii")
+    + f"args={json.dumps([PROGRAM_PATH, *PROGRAM_ARGS])}\n".encode("ascii")
+    + b"heap sum=134209536 monotonic=true\n"
+    + f'own file: {json.dumps([PROGRAM_PATH.rpartition("/")[2]])} magic={list(MAGIC)} whole=true\n'.encode("ascii")
+    # fos-mgrdz: the program's sleep of a second, as `tcp_peer` timed it and as the guest did.
+    + f'tcp: "{len(TCP_UPLOAD)} bytes slept=1 {hashlib.sha256(TCP_UPLOAD).hexdigest()}" '.encode("ascii")
+    + b'slept=1 closed="connection refused" denied="permission denied"\n'
+    # fos-tak1: the same file twice as a child, from `posix_spawn` and from `fork`.
+    + b'children: [(Some(7), true), (Some(7), true)] missing="entity not found"\n'
+    # fos-mgrdz: a nap while a child sleeps. fos-m9w0: the next child is killed in its sleep.
+    + b"naps: woke first=true child=Some(7) later=true killed=Some(9)\n")
+
+
+def tcp_args(gateway: str) -> list[str]:
+    """The QEMU arguments that put `tcp_peer` in the guest's reach, at `gateway`."""
+    peer = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), "--tcp-peer"])
+    return ["-set", f"netdev.n0.host={TCP_SPARE_GATEWAY}",
+            "-set", f"netdev.n0.guestfwd=tcp:{gateway}:7-cmd:{peer}"]
+
+
+# The audit records of those connections: kind, decision, outcome, target. A permit is on the disk
+# before its first packet leaves, so it cannot say how the connection ends. The second record is the
+# program's label, raised by what it read from the network. The last is a denial, with its errno.
+TCP_AUDIT = ((5, 1, 0, b"10.0.2.2:7"), (10, 1, 0, b"taint=net_raw"),
+             (5, 1, 0, b"10.0.2.2:8"), (7, 2, 13, b"10.0.2.99:7"))
+
+
+def audited(before: bytes) -> bytes:
+    """The image with exactly those records in the first block of its audit log, which follows the
+    genesis block of the WITNESS partition: the block's head, whose hash of what came before is zero,
+    and each record chained to the one before by SHA-256."""
+    link = bytes(32)
+    block = struct.pack("<8sI20x", b"FOSWITS1", 1) + link
+    for number, (kind, decision, outcome, target) in enumerate(TCP_AUDIT, 1):
+        body = struct.pack("<8sIHBB16s", b"FOSWIT01", number, kind, decision, outcome, target)
+        link = hashlib.sha256(link + body).digest()
+        block += body + link
+    at = partition_start(before, "WITNESS") + 512
+    return before[:at] + block + before[at + len(block):]
+
+
+def tcp_peer() -> int:
+    """One connection, on standard input and output: let the sender's window fill, say when all has
+    come, and time the sender's sleep from there to the end of its stream. Answer in two parts with
+    the count, the whole seconds it slept and the digest of what came."""
+    time.sleep(1.0)
+    count, digest, told = 0, hashlib.sha256(), 0.0
+    while piece := os.read(0, 4096):
+        count += len(piece)
+        digest.update(piece)
+        if count >= len(TCP_UPLOAD) and not told:
+            told = time.monotonic()
+            os.write(1, b".")
+    slept = int(time.monotonic() - told)
+    os.write(1, f"{count} bytes slept={slept} ".encode("ascii"))
+    time.sleep(0.3)
+    os.write(1, digest.hexdigest().encode("ascii"))
+    return 0
 
 
 def planned_cases(source: Path = ROOT) -> tuple[str, ...]:
     import frame_evidence
 
-    return GUEST_CASES + (DEV_ROOT_CASES if frame_evidence.dev_root(source) is not None else ())
+    return GUEST_CASES + (DEV_ROOT_CASES + PROGRAM_CASES if frame_evidence.dev_root(source) is not None else ())
 
 
 def authority_signer(case: str, scratch: Path) -> tuple[Path, bytes | None]:
@@ -147,7 +227,7 @@ def authority_signer(case: str, scratch: Path) -> tuple[Path, bytes | None]:
     if case == "impostor-root":
         pem, _, public = scratch_key(scratch, "impostor")
         return pem, public
-    if case in DEV_ROOT_CASES:
+    if case in GRANTED_CASES:
         return DEV_ROOT_KEY, None
     raise ValueError(f"{case} is certified by no one")
 
@@ -162,6 +242,88 @@ def status_defect(elf: bytes) -> bytes:
         if kind == 1 and flags & 2 and filesz:
             return elf[:offset] + bytes([elf[offset] ^ 0xFF]) + elf[offset + 1:]
     raise ValueError("no writable segment to invert")
+
+
+def code_defect(elf: bytes) -> bytes:
+    """The program with one byte of its entry point's instructions inverted."""
+    entry, phoff = struct.unpack_from("<QQ", elf, 24)
+    phentsize, phnum = struct.unpack_from("<HH", elf, 54)
+    for index in range(phnum):
+        kind, _, offset, va, _, filesz = struct.unpack_from("<IIQQQQ", elf, phoff + index * phentsize)
+        if kind == 1 and va <= entry < va + filesz:
+            at = offset + entry - va
+            return elf[:at] + bytes([elf[at] ^ 0xFF]) + elf[at + 1:]
+    raise ValueError("the entry point is in no segment")
+
+
+def program_facts(elf: bytes) -> str:
+    """What Frame reports of this program's clean exit. A Linux program's window is 511 pages, at
+    0x400000 for one linked at a fixed address. All are mapped but the stack's guard and the whole
+    pages its segments leave before and between them."""
+    phoff, = struct.unpack_from("<Q", elf, 32)
+    phentsize, phnum = struct.unpack_from("<HH", elf, 54)
+    end = 0x400 if elf[16] == 2 else 0
+    gaps = 0
+    for index in range(phnum):
+        kind, _, _, va, _, _, memsz = struct.unpack_from("<IIQQQQQ", elf, phoff + index * phentsize)
+        if kind == 1:
+            gaps += va // 4096 - end
+            end = -(-(va + memsz) // 4096)
+    return f"pages={510 - gaps} yields=0 status=0 personality=linux ok"
+
+
+def ext4_volume(blocks: int, path: str, data: bytes) -> bytes:
+    """A one-group ext4 volume of `blocks` 4 KiB blocks whose only file is `path`: the superblock,
+    its group, both bitmaps and a 128-inode table, then one block for each directory and the file in
+    one extent."""
+    size, inodes, table = 4096, 128, 8
+    names = [b"", *(name.encode("ascii") for name in path.split("/"))]
+    dirs = len(names) - 1
+    first = 4 + table
+    need = -(-len(data) // size)
+    used = first + dirs + need
+    if not need or used > blocks or blocks > 32768:
+        raise ValueError(f"{used} blocks do not fit an ext4 volume of {blocks}")
+    # The root is inode 2; the rest follow the ten reserved ones.
+    inode = [2, *range(11, 11 + dirs)]
+    image = bytearray(blocks * size)
+    free_inodes = inodes - 10 - dirs
+    sb = 1024
+    for at, value in ((0, inodes), (4, blocks), (12, blocks - used), (16, free_inodes), (24, 2), (28, 2),
+                      (32, 32768), (36, 32768), (40, inodes), (76, 1), (84, 11), (96, 0x42)):
+        struct.pack_into("<I", image, sb + at, value)
+    for at, value in ((54, 0xFFFF), (56, 0xEF53), (58, 1), (60, 1), (88, 256)):
+        struct.pack_into("<H", image, sb + at, value)
+    struct.pack_into("<IIIHHH", image, size, 2, 3, 4, blocks - used, free_inodes, dirs)
+    for block, taken, real in ((2, used, blocks), (3, 10 + dirs, inodes)):
+        for bit in (*range(taken), *range(real, size * 8)):
+            image[block * size + bit // 8] |= 1 << bit % 8
+
+    def put_inode(number: int, mode: int, links: int, length: int, block: int, count: int) -> None:
+        at = 4 * size + (number - 1) * 256
+        struct.pack_into("<H", image, at, mode)
+        struct.pack_into("<I", image, at + 4, length)
+        struct.pack_into("<HII", image, at + 26, links, count * 8, 0x80000)
+        struct.pack_into("<HHHHIIHHI", image, at + 40, 0xF30A, 1, 4, 0, 0, 0, count, 0, block)
+        struct.pack_into("<H", image, at + 128, 32)
+
+    for depth in range(dirs):
+        leaf = depth == dirs - 1
+        entries = ((inode[depth], 2, b"."), (inode[max(depth - 1, 0)], 2, b".."),
+                   (inode[depth + 1], 1 if leaf else 2, names[depth + 1]))
+        at = (first + depth) * size
+        end = at + size
+        for index, (number, kind, name) in enumerate(entries):
+            length = end - at if index == 2 else 12
+            struct.pack_into("<IHBB", image, at, number, length, len(name), kind)
+            image[at + 8:at + 8 + len(name)] = name
+            at += length
+        put_inode(inode[depth], 0o40755, 2 if leaf else 3, size, first + depth, 1)
+    put_inode(inode[-1], 0o100755, 1, len(data), first + dirs, need)
+    image[(first + dirs) * size:(first + dirs) * size + len(data)] = data
+    return bytes(image)
+
+
 # The public REL.01 release seed (fos-image's default). Its key validates and is never a root.
 FIXTURE_SEED = b"FOS-REL01-CHANNEL-SEED-V1\0" + bytes.fromhex("112233445566")
 DEV_CERT_DOMAIN = b"FOS-QEMU-DEV-RELEASE-V1\0"
@@ -293,7 +455,7 @@ def deadline_unrun(result: dict[str, Any], before: bytes, after: bytes) -> bool:
 
 
 def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str,
-                   timeout_s: float = 20.0) -> None:
+                   timeout_s: float = 20.0, program: Path | None = None) -> None:
     import test_frm02_e2e as frame
     from test_frm03_e2e import VIRT_INVENTORY
 
@@ -334,10 +496,20 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         out.write(init)
     event["init_sha256"] = hashlib.sha256(init).hexdigest()
     sealing = ["--init", str(init_path)]
+    sealed = ["--expected-init", event["init_sha256"]]
+    event["program_sha256"] = None
+    if case in PROGRAM_CASES:
+        if program is None:
+            raise FileNotFoundError("no Linux program for this architecture")
+        linux = program.read_bytes()
+        event.update(init_sha256=None, program_sha256=hashlib.sha256(linux).hexdigest())
+        sealing = ["--program", f"{PROGRAM_PATH}={program}",
+                   *(word for arg in PROGRAM_ARGS for word in ("--program-arg", arg))]
+        sealed = []
     trust = []
-    if case in DEV_ROOT_CASES and not DEV_ROOT_KEY.is_file():
+    if case in GRANTED_CASES and not DEV_ROOT_KEY.is_file():
         raise FileNotFoundError("the owner's dev root key is not on this machine")
-    if case in AUTHORITY_REFUSALS or case in DEV_ROOT_CASES:
+    if case in AUTHORITY_REFUSALS or case in GRANTED_CASES:
         # A throwaway release key for this disk, certified below by a key that is no root.
         _, seed, release_key = scratch_key(root, "release")
         seed_path = root / "release.seed"
@@ -365,19 +537,21 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         raise ValueError("missing ESP pin must name --expected-esp and leave no output")
     builds = [command(["build", "--qemu-esp", str(volume), *sealing, "--out", str(target)])
               for target in (guest, repeat)]
-    if builds[0]["init_sha256"] != event["init_sha256"]:
-        raise ValueError("generated image sealed a different init")
+    pinned = (dict(path=PROGRAM_PATH, sha256=event["program_sha256"], args=list(PROGRAM_ARGS))
+              if case in PROGRAM_CASES else None)
+    if builds[0]["init_sha256"] != event["init_sha256"] or builds[0]["program"] != pinned:
+        raise ValueError("generated image sealed a different init or program")
     before = guest.read_bytes()
     digest = hashlib.sha256(before).hexdigest()
     if (builds[0] != builds[1] or repeat.read_bytes() != before
-            or builds[0]["image_sha256"] != digest or len(before) != 8 * 1024 * 1024):
+            or builds[0]["image_sha256"] != digest or len(before) != 16 * 1024 * 1024):
         raise ValueError("generated image digest, size or repeat build differs")
     layout = builds[0]["layout_identity"]
     event.update(image_sha256=digest, layout_identity=layout, esp_sha256=pin)
-    verify = ["verify", *trust, "--expected-init", event["init_sha256"], "--expected-layout", layout, "--image"]
+    verify = ["verify", *trust, *sealed, "--expected-layout", layout, "--image"]
     original = command([*verify, str(guest)])
-    if original["payload_sha256"] != builds[0]["payload_sha256"]:
-        raise ValueError("verification selected a different payload")
+    if original["payload_sha256"] != builds[0]["payload_sha256"] or original["program"] != pinned:
+        raise ValueError("verification selected a different payload or program")
     wrong_pin = hashlib.sha256(esp + b"changed").hexdigest()
     rc, out, _, _, leak = run_bin(
         bin_path, [*verify, str(guest), "--arch", arch, "--expected-esp", wrong_pin], canary
@@ -423,7 +597,7 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         selector = selector[:8] + bytes([selector[8] ^ 1]) + selector[9:]
     if case == "raw-missing":
         selector = None
-    if case in AUTHORITY_REFUSALS or case in DEV_ROOT_CASES:
+    if case in AUTHORITY_REFUSALS or case in GRANTED_CASES:
         selector = granted_selector(selector, arch, bytes.fromhex(trust[1]), authority_signer(case, root)[0], root)
     event["selector_sha256"] = hashlib.sha256(selector).hexdigest() if selector else None
 
@@ -448,11 +622,24 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         if not expected_verify["reason"].startswith(reason):
             raise ValueError("wrong host refusal of damaged raw partition")
         event["fault_offset"] = offset
+    if case in PROGRAM_CASES:
+        # The slot and its signature never change. Only the unsigned data volume differs.
+        content = {"dev-linux-code": code_defect(linux), "dev-linux-short": linux[:len(linux) // 2]}.get(case, linux)
+        start, length, _ = frame.data_volume(before)
+        volume_at, volume_blocks = (start + 8) * 512, (length - 8) // 8
+        before = (before[:volume_at] + ext4_volume(volume_blocks, PROGRAM_PATH, content)
+                  + before[volume_at + volume_blocks * 4096:])
+        guest = root / "program.img"
+        with guest.open("xb") as out:
+            out.write(before)
+        if command([*verify, str(guest)]) != original:
+            raise ValueError("the data volume changed the signed verification")
     event["before_sha256"] = hashlib.sha256(before).hexdigest()
     disk = frame.disk_facts(guest)
     if guest.read_bytes() != before:
         raise ValueError("generated disk changed before boot")
-    result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, [], attempt, timeout_s,
+    network = tcp_args(frame.LAB_GATEWAY) if case == "dev-linux" else []
+    result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, network, attempt, timeout_s,
                                  rel01_selector=selector)
     loader_reason = "reason=journal_mac" if case == "journal-mac" else f"reason={AUTHORITY_REFUSALS.get(case)}"
     required = (("FOS_BOOT:loader", loader_reason, "fail") if refuse else
@@ -475,13 +662,24 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
             return
         why = "serial fell silent" if result["stop"] == "quiet" else "no shutdown within the cap"
         raise ValueError(f"guest deadline: {why}, first stage {event['first_stage']}")
-    grant = "authority=execute init=sealed" if case in DEV_ROOT_CASES else "authority=validate init=withheld"
+    grant = ("authority=validate init=withheld" if case not in GRANTED_CASES else
+             "authority=execute init=pinned" if case in PROGRAM_CASES else "authority=execute init=sealed")
     expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
-                      f"{grant} ok"] if event["mode"] in ("pass", "loaded") else [])
+                      f"{grant} ok"] if event["mode"] in ("pass", "loaded", "program") else [])
+    if case in PROGRAM_CASES and case in GRANTED_CASES:
+        expected_slot.append(f"FOS_SLOT:program arch={arch} attempt={attempt} path={PROGRAM_PATH} "
+                             f"sha256={event['program_sha256']} ok")
+    if case == "dev-linux":
+        printed = result.get("console") or b""
+        if not printed.endswith(PROGRAM_OUTPUT):
+            raise ValueError(f"the program printed {printed[-240:]!r}; markers {lines[-1:]}")
+        result.update(console=printed.removesuffix(PROGRAM_OUTPUT), program_facts=program_facts(linux))
     if case == "dev-root-init":
         # Only the sealed copy fails its own check 6: the loader's embedded program exits 0.
         problem = frame.case_divergence(result, arch, attempt, "loaded",
                                         ("reason=loaded_status", frame.LOADED["status"][1]))
+    elif case in PROGRAM_REFUSALS:
+        problem = frame.case_divergence(result, arch, attempt, "loaded", (f"reason={PROGRAM_REFUSALS[case]}", None))
     elif case in RAW_REFUSALS:
         # A post-firmware refusal must end at ready, before either program.
         reason = f"reason={RAW_REFUSALS[case]}"
@@ -493,7 +691,8 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
                                         frame.case_inventory(inventory, []), disk)
     if not problem and result["slot_lines"] != expected_slot:
         problem = "wrong or missing raw slot verification marker"
-    problem = problem or frame.image_divergence(before, after, event["mode"])
+    expected = audited(before) if case == "dev-linux" else before
+    problem = problem or frame.image_divergence(expected, after, event["mode"])
     if problem:
         raise ValueError(problem)
     if command([*verify, str(guest)], reject=damaged) != expected_verify:
@@ -519,7 +718,7 @@ def guest_verdict(events: list[dict[str, Any]],
 
 
 def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
-               timeout_s: float = 20.0) -> dict[str, Any]:
+               timeout_s: float = 20.0, programs: dict[str, Path] | None = None) -> dict[str, Any]:
     events = []
     arches = tuple(arch for arch in ("x86_64", "aarch64") if arch in images)
     for arch in arches:
@@ -528,10 +727,12 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
             event = {"run": run, "arch": arch, "case": case, "step": len(events) + 1,
                      "attempt": f"{run}-{arch}-{case}", "status": "did-not-run",
                      "mode": "refuse" if case in (*RAW_REFUSALS, *AUTHORITY_REFUSALS, "journal-mac")
-                     else "loaded" if case == "dev-root-init" else "pass"}
+                     else "loaded" if case == "dev-root-init" or case in PROGRAM_REFUSALS
+                     else "program" if case == "dev-linux" else "pass"}
             events.append(event)
             try:
-                boot_generated(bin_path, images[arch].read_bytes(), event, canary, timeout_s)
+                boot_generated(bin_path, images[arch].read_bytes(), event, canary, timeout_s,
+                               (programs or {}).get(arch))
             except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
                 event["detail"] = str(exc)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
@@ -545,7 +746,7 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
 # The landing gate judges these fields of each guest case (frame_evidence.rel_observation).
 ROW_KEYS = ("run", "tree", "arch", "case", "step", "attempt", "status", "machine", "cpu",
             "efi_sha256", "loader_sha256", "stack_depth", "firmware_sha256", "vars_template_sha256",
-            "image_sha256", "init_sha256", "first_stage", "stop", "returncode", "slot_lines", "proc_lines")
+            "image_sha256", "init_sha256", "program_sha256", "first_stage", "stop", "returncode", "slot_lines", "proc_lines")
 
 
 def gate_rows(native: dict[str, Any], tree: str) -> list[str]:
@@ -813,6 +1014,8 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--tcp-peer"]:
+        return tcp_peer()
     parser = argparse.ArgumentParser(description="REL.01 G1+G2 Image Builder & Candidate Verifier E2E harness")
     parser.add_argument("--bin", required=True, help="Path to compiled fos-image binary")
     parser.add_argument("--efi-x86_64", type=Path)
@@ -820,6 +1023,11 @@ def main() -> int:
     # The landing gate's per-ISA lane: only the Native generated-disk cases, one row each.
     parser.add_argument("--arch", choices=("x86_64", "aarch64"))
     parser.add_argument("--efi", type=Path)
+    # The static PIE that the Linux cases put on the data volume (the fos-boot example linux_hello).
+    # Without one, those cases do not run.
+    parser.add_argument("--program", type=Path)
+    parser.add_argument("--program-x86_64", type=Path)
+    parser.add_argument("--program-aarch64", type=Path)
     parser.add_argument("--timeout", type=float, default=20.0,
                         help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
     args = parser.parse_args()
@@ -843,7 +1051,8 @@ def main() -> int:
             print(json.dumps({"run": run_id, "tree": tree, "arch": args.arch, "status": "did-not-run",
                               "reason": "unbound tree" if tree == "unbound" else f"missing {args.efi}"}))
             return 2
-        native = run_guests(bin_path, {args.arch: args.efi}, run_id, canary, args.timeout)
+        programs = {args.arch: args.program} if args.program and args.program.is_file() else {}
+        native = run_guests(bin_path, {args.arch: args.efi}, run_id, canary, args.timeout, programs)
         print(json.dumps({"status": native["status"], "tree": tree, "native": native}, indent=2, sort_keys=True))
         if landing:
             print("\n".join(gate_rows(native, tree)))

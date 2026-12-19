@@ -1091,7 +1091,8 @@ aarch64_source = "probe:other-aarch64"
         }
         // A consistent change to both the observation and the row is the only way to move a value.
         let mut regs = live.clone();
-        regs.linux_constants = last(&live.linux_constants, "\"EPERM\": 1,", "\"EPERM\": 90,");
+        // No error has this number, so only its own row disagrees.
+        regs.linux_constants = last(&live.linux_constants, "\"EPERM\": 1,", "\"EPERM\": 4000,");
         let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
         assert_eq!(
             (err.key.as_str(), err.reason),
@@ -1103,7 +1104,7 @@ aarch64_source = "probe:other-aarch64"
             .expect("EPERM aarch64 value");
         regs.linux_abi.replace_range(
             eperm..eperm + "aarch64_value = 1".len(),
-            "aarch64_value = 90",
+            "aarch64_value = 4000",
         );
         check_registry_texts(&regs.as_texts(), &[], &edges)
             .expect("consistent observation and row");

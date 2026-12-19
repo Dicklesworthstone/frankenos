@@ -73,6 +73,7 @@ EXPECTED: dict[tuple[str, str], tuple[str, ...]] = {
 def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[dict[str, object]]:
     """Return every mismatch in inventory order; an empty list is a match."""
     out: list[dict[str, object]] = []
+    valid_trees = {t for t in trees if t and t != "unbound"}
 
     def bad(code: str, cell: dict, expected: object, observed: object) -> None:
         out.append(dict(code=code, scope=cell.get("scope"), name=cell.get("name"),
@@ -80,6 +81,10 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
 
     counts: Counter = Counter()
     for cell in cells:
+        if not isinstance(cell, dict):
+            out.append(dict(code="ForeignCell", scope=None, name=None,
+                            expected="cell dict", observed=type(cell).__name__, replay=None))
+            continue
         identity = (cell.get("scope"), cell.get("name"))
         producers = EXPECTED.get(identity)
         if producers is None:
@@ -95,10 +100,17 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
         if cell.get("run") not in runs:
             bad("StaleResult", cell, "a run launched by this integration", cell.get("run"))
             continue
-        if cell.get("tree") not in trees:
+        if cell.get("tree") not in valid_trees:
             bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
             continue
-        stale = sorted(name for name, rec in cell.get("binaries", {}).items() if rec.get("stale"))
+        binaries = cell.get("binaries")
+        if binaries is not None and not isinstance(binaries, dict):
+            bad("StaleBinary", cell, "binaries metadata dict", type(binaries).__name__)
+            continue
+        stale = sorted(
+            name for name, rec in (binaries or {}).items()
+            if not isinstance(rec, dict) or rec.get("stale") is not False
+        )
         if stale:
             bad("StaleBinary", cell, "binaries built after their sources", stale)
             continue
@@ -125,11 +137,20 @@ def readiness_detections(events: list[dict]) -> dict[str, list[str]]:
     """Map each oracle class to the readiness cases whose seeded control caught it."""
     found: dict[str, list[str]] = {}
     for event in events:
-        observed = event.get("observed") or {}
-        if event.get("first_divergence") is not None or observed.get("status", "passed") != "passed":
+        if not isinstance(event, dict):
             continue
-        for control in observed.get("controls") or [observed]:
-            if control.get("detected") is True and isinstance(control.get("observed_fault"), str):
+        observed = event.get("observed") or {}
+        if (
+            not isinstance(observed, dict)
+            or event.get("first_divergence") is not None
+            or event.get("leaked_canary")
+            or observed.get("status", "passed") != "passed"
+        ):
+            continue
+        controls = observed.get("controls")
+        rows = controls if isinstance(controls, list) else [observed]
+        for control in rows:
+            if isinstance(control, dict) and control.get("detected") is True and isinstance(control.get("observed_fault"), str):
                 for fault in control["observed_fault"].split("|"):
                     found.setdefault(fault, []).append(str(event.get("case")))
     return found
@@ -196,8 +217,8 @@ def run_cli(cmd: list[str], timeout: int = 900) -> tuple[int | None, dict | None
     except subprocess.TimeoutExpired:
         return None, None, b"", int((time.monotonic() - started) * 1000)
     try:
-        report = json.loads(proc.stdout)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        report = base._strict_json_loads(proc.stdout)
+    except (ValueError, UnicodeDecodeError, RecursionError):
         report = None
     elapsed = int((time.monotonic() - started) * 1000)
     return proc.returncode, report if isinstance(report, dict) else None, proc.stdout, elapsed
@@ -252,11 +273,14 @@ def main(argv: list[str] | None = None) -> int:
     }
     for subject, (cmd, used) in commands.items():
         rc, summary, stderr, elapsed = base.run_json(cmd, timeout=1800)
+        res = "did-not-run" if (rc == 2 or rc is None) else ("failed" if summary is None else summary.get("status", "failed"))
         events.append(dict(cell=f"product/{subject}", command=cmd, elapsed_ms=elapsed, returncode=rc,
                            subject_digest=base.digest(summary) if summary else None, observed=summary,
-                           stderr_tail=stderr, result=(summary or {}).get("status", "did-not-run")))
-        if rc == 2 or rc is None or summary is None:
+                           stderr_tail=stderr, result=res))
+        if rc == 2 or rc is None:
             unrun.append(subject)
+            continue
+        if summary is None:
             continue
         runs.add(str(summary.get("run")))
         cell = base.product_cell(subject, summary, {name: records[name] for name in used}, cmd)
@@ -267,14 +291,24 @@ def main(argv: list[str] | None = None) -> int:
     ready_cmd = ["python3", "-IB", READINESS, "--bin", str(bins["oracle"]), "--tree", full_tree or "unbound",
                  "--events", str(ready_events_path)]
     rc, summary, stderr, elapsed = base.run_json(ready_cmd, timeout=900)
-    ready_events = ([json.loads(line) for line in ready_events_path.read_text().splitlines() if line.strip()]
-                    if ready_events_path.is_file() else [])
+    ready_events = []
+    ready_corrupt = False
+    if ready_events_path.is_file():
+        try:
+            ready_events = [base._strict_json_loads(line) for line in ready_events_path.read_text().splitlines() if line.strip()]
+            if not all(isinstance(ev, dict) for ev in ready_events):
+                ready_corrupt = True
+                ready_events = []
+        except (ValueError, RecursionError):
+            ready_corrupt = True
+            ready_events = []
+    res = "did-not-run" if (rc == 2 or rc is None) else ("failed" if (summary is None or ready_corrupt) else summary.get("status", "failed"))
     events.append(dict(cell="reference/readiness", command=ready_cmd, elapsed_ms=elapsed, returncode=rc,
                        subject_digest=base.digest(summary) if summary else None, observed=summary,
-                       stderr_tail=stderr, result=(summary or {}).get("status", "did-not-run")))
-    if rc == 2 or rc is None or summary is None:
+                       stderr_tail=stderr, result=res))
+    if rc == 2 or rc is None:
         unrun.append("LAB.04 readiness")
-    else:
+    elif summary is not None and not ready_corrupt:
         runs.add(str(summary.get("run")))
         context = dict(tree=summary.get("tree"), binaries={"oracle": records["oracle"]})
         cells.extend(reference_cells(summary, ready_events, context))
@@ -293,20 +327,22 @@ def main(argv: list[str] | None = None) -> int:
     context = dict(run=run_id, tree=full_tree, binaries={"refine": records["refine"]})
     hand_cmd = [str(bins["refine"]), "hand-worked"]
     rc, report, raw, elapsed = run_cli(hand_cmd)
+    hand_res = "did-not-run" if rc is None else ("failed" if report is None else report.get("status", "failed"))
     events.append(dict(cell="nucleus/hand-worked", command=hand_cmd, returncode=rc, elapsed_ms=elapsed,
-                       subject_digest=base.sha256_bytes(raw), result=(report or {}).get("status", "did-not-run"),
+                       subject_digest=base.sha256_bytes(raw), result=hand_res,
                        observed={k: (report or {}).get(k) for k in ("check", "status", "page_sizes",
                                                                     "seeded_faults_caught")}))
-    if rc is None or report is None:
+    if rc is None:
         unrun.append(HAND_WORKED)
     cells.extend(nucleus_cells(report, dict(context, replay=" ".join(hand_cmd))))
     clean_cmd = [str(bins["refine"]), "objects-v1", str(args.seeds), "4096"]
     rc, clean_report, _, elapsed = run_cli(clean_cmd)
+    clean_res = "did-not-run" if rc is None else ("failed" if clean_report is None else clean_report.get("status", "failed"))
     events.append(dict(cell="nucleus/clean", command=clean_cmd, returncode=rc, elapsed_ms=elapsed,
-                       result=(clean_report or {}).get("status", "did-not-run"),
+                       result=clean_res,
                        observed={k: (clean_report or {}).get(k) for k in ("seeds", "total_steps", "divergences",
                                                                           "oracle_faults")}))
-    if rc is None or clean_report is None:
+    if rc is None:
         unrun.append(OBJECTS_V1)
     cells.extend(clean_cell(clean_report, args.seeds, dict(context, replay=" ".join(clean_cmd))))
 
@@ -425,6 +461,11 @@ class Lab04IntegrationUnitTests(unittest.TestCase):
         self.assertEqual(self.codes(cells, trees, runs), [("StaleResult", "product", "NUC.01"),
                                                           ("StaleResult", "reference", "Authority"),
                                                           ("StaleBinary", "nucleus", "clean")])
+        cells_u, trees_u, runs_u = _inventory()
+        cells_u[_find(cells_u, "product", "NUC.01")]["tree"] = "unbound"
+        cells_u[_find(cells_u, "nucleus", "clean")]["binaries"] = {"refine": {}}
+        self.assertEqual(self.codes(cells_u, trees_u | {"unbound"}, runs_u),
+                         [("StaleResult", "product", "NUC.01"), ("StaleBinary", "nucleus", "clean")])
 
     def test_foreign_wrong_producer_failed_and_empty_cells_never_pass(self) -> None:
         cells, trees, runs = _inventory()
@@ -445,6 +486,8 @@ class Lab04IntegrationUnitTests(unittest.TestCase):
             dict(case="c", first_divergence="step 3", observed=dict(detected=True, observed_fault="Quiescence")),
             dict(case="d", first_divergence=None, observed=dict(status="failed", detected=True,
                                                                 observed_fault="Settlement")),
+            dict(case="e", first_divergence=None, leaked_canary=True,
+                 observed=dict(status="passed", detected=True, observed_fault="Ownership")),
         ]
         self.assertEqual(readiness_detections(events), {"Budget": ["a"], "Rights": ["b"]})
 

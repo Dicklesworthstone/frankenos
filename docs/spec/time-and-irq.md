@@ -18,6 +18,7 @@ This specification fixes the `FRM.06` safe Frame contract for `Clock`, `Deadline
    * Compare raw ticks before conversion, including changes smaller than a nanosecond. Refuse an unrepresentable timestamp or countdown. A refused sample leaves both watermarks unchanged.
    * A ppm limit is inclusive. Compare the exact elapsed reference ticks to the requested interval before truncating to nanoseconds. Round a nonzero fractional ppm up for reporting and admission. Round a hardware countdown up to whole ticks.
    * *Recovery path:* Uncalibrated or failed reference sources prevent timer bring-up before scheduling starts (`FOS_BOOT:timer ... fail`).
+   * *Loaded programs (`fos-mgrdz`):* `LoadedStep::Clock` reads the clock on the boot CPU. On Arm it is the generic counter at `CNTFRQ_EL0`. On x86_64 it is the ACPI PM timer, which wraps after 4.7 s at 24 bits, so `WrappingClock` extends it. The TSC only tells how often the timer wrapped between two readings, at the rate that both counted since the start, so no rate of it has to be trusted. A wrap is lost only if that rate errs by half a wrap (2.3 s) between two readings. The first hundredth of a second of readings sets the rate. If the timer or the TSC stands still then, or the loader found no PM timer in I/O space, there is no clock. A counter that goes back is refused (`reason=clock`).
 
 2. **One-shot deadline timer (`DeadlineTimer`).**
    * *Owner:* Single CPU (paired with its `CpuRunQueue` in [sched.md](sched.md)).

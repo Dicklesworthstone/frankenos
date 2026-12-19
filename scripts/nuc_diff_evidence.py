@@ -180,7 +180,7 @@ def payload_digest(payload: dict) -> str:
         "oracle_faults",
     )
     projected = {k: payload.get(k) for k in keys if k in payload}
-    return hashlib.sha256(json.dumps(projected, sort_keys=True).encode("utf-8")).hexdigest()
+    return hashlib.sha256(json.dumps(projected, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()
 
 
 def objects_diagnostic(page: int, seeds: int) -> str:
@@ -254,7 +254,10 @@ def _decode_unique(text: str) -> dict:
             raise ValueError("duplicate JSON key")
         return dict(pairs)
 
-    return json.loads(text, object_pairs_hook=_unique)
+    def _reject_constant(token: str):
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
 
 
 def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 180) -> tuple[int, dict | None, bool, str]:

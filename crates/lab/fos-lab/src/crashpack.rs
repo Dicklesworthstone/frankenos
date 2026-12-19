@@ -109,6 +109,25 @@ fn contains_unredacted_secret(text: &str) -> bool {
     text.contains("CANARY_") || text.contains("SECRET_") || text.contains("BEARER ")
 }
 
+pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_manifest_scalar(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 // ---------------------------------------------------------------------------
 // `fos-z8o`: Three-step race discovery & delta-debugging shrink (10k -> 3)
 // ---------------------------------------------------------------------------
@@ -535,9 +554,8 @@ impl CrashpackManifest {
                 return Err(format!("manifest line {}: duplicate key `{k}`", idx + 1));
             }
         }
-        let get = |k: &str| -> Result<String, String> {
-            kv.get(k)
-                .cloned()
+        let mut get = |k: &str| -> Result<String, String> {
+            kv.remove(k)
                 .ok_or_else(|| format!("missing manifest key `{k}`"))
         };
         let schema: u32 = get("schema")?.parse().map_err(|_| "invalid schema")?;
@@ -545,22 +563,51 @@ impl CrashpackManifest {
             return Err(format!("unsupported crashpack schema {schema}"));
         }
         let embedding = CrashpackEmbedding::parse(&get("embedding")?)?;
+        let build_id = get("build_id")?;
         let seed: u64 = get("seed")?.parse().map_err(|_| "invalid seed")?;
+        let oracle_fired = get("oracle_fired")?;
+        let first_bad_transition = get("first_bad_transition")?;
         let replayable: bool = get("replayable")?
             .parse()
             .map_err(|_| "invalid replayable flag")?;
+        let config_sha256 = get("config_sha256")?;
+        let schedule_sha256 = get("schedule_sha256")?;
+        let fault_plan_sha256 = get("fault_plan_sha256")?;
+        let trace_sha256 = get("trace_sha256")?;
+        if let Some((extra, _)) = kv.into_iter().next() {
+            return Err(format!("unknown manifest key `{extra}`"));
+        }
+        for (name, val) in [
+            ("build_id", build_id.as_str()),
+            ("oracle_fired", oracle_fired.as_str()),
+            ("first_bad_transition", first_bad_transition.as_str()),
+        ] {
+            if !is_valid_manifest_scalar(val) {
+                return Err(format!("invalid manifest field `{name}`"));
+            }
+        }
+        for (name, digest) in [
+            ("config_sha256", config_sha256.as_str()),
+            ("schedule_sha256", schedule_sha256.as_str()),
+            ("fault_plan_sha256", fault_plan_sha256.as_str()),
+            ("trace_sha256", trace_sha256.as_str()),
+        ] {
+            if !is_hex_64(digest) {
+                return Err(format!("invalid sha256 for `{name}`"));
+            }
+        }
         Ok(Self {
             schema,
             embedding,
-            build_id: get("build_id")?,
+            build_id,
             seed,
-            oracle_fired: get("oracle_fired")?,
-            first_bad_transition: get("first_bad_transition")?,
+            oracle_fired,
+            first_bad_transition,
             replayable,
-            config_sha256: get("config_sha256")?,
-            schedule_sha256: get("schedule_sha256")?,
-            fault_plan_sha256: get("fault_plan_sha256")?,
-            trace_sha256: get("trace_sha256")?,
+            config_sha256,
+            schedule_sha256,
+            fault_plan_sha256,
+            trace_sha256,
         })
     }
 }
@@ -660,6 +707,17 @@ pub fn write_crashpack(
     if spec.embedding == CrashpackEmbedding::Native {
         return Err(CrashpackError::UnverifiedNativeProvenance);
     }
+    for (name, val) in [
+        ("build_id", spec.build_id),
+        ("oracle_fired", spec.oracle_fired),
+        ("first_bad_transition", spec.first_bad_transition),
+    ] {
+        if !is_valid_manifest_scalar(val) {
+            return Err(CrashpackError::MalformedManifest(format!(
+                "invalid manifest field `{name}`"
+            )));
+        }
+    }
     for (name, body) in [
         ("config.txt", spec.config),
         ("schedule.txt", spec.schedule_text),
@@ -670,7 +728,6 @@ pub fn write_crashpack(
             return Err(CrashpackError::UnredactedSecret { file: name });
         }
     }
-    fs::create_dir_all(dir).map_err(|e| CrashpackError::Io(e.to_string()))?;
     let manifest = CrashpackManifest {
         schema: 1,
         embedding: spec.embedding,
@@ -684,6 +741,13 @@ pub fn write_crashpack(
         fault_plan_sha256: sha256_hex(spec.fault_plan.as_bytes()),
         trace_sha256: sha256_hex(spec.trace.as_bytes()),
     };
+    let manifest_text = manifest.to_canonical_text();
+    if contains_unredacted_secret(&manifest_text) {
+        return Err(CrashpackError::UnredactedSecret {
+            file: "manifest.txt",
+        });
+    }
+    fs::create_dir_all(dir).map_err(|e| CrashpackError::Io(e.to_string()))?;
     fs::write(dir.join("config.txt"), spec.config)
         .map_err(|e| CrashpackError::Io(e.to_string()))?;
     fs::write(dir.join("schedule.txt"), spec.schedule_text)
@@ -691,7 +755,7 @@ pub fn write_crashpack(
     fs::write(dir.join("fault_plan.txt"), spec.fault_plan)
         .map_err(|e| CrashpackError::Io(e.to_string()))?;
     fs::write(dir.join("trace.txt"), spec.trace).map_err(|e| CrashpackError::Io(e.to_string()))?;
-    fs::write(dir.join("manifest.txt"), manifest.to_canonical_text())
+    fs::write(dir.join("manifest.txt"), manifest_text)
         .map_err(|e| CrashpackError::Io(e.to_string()))?;
     Ok(manifest)
 }
@@ -700,6 +764,11 @@ pub fn write_crashpack(
 pub fn verify_crashpack_before_exec(dir: &Path) -> Result<VerifiedCrashpack, CrashpackError> {
     let manifest_raw = fs::read_to_string(dir.join("manifest.txt"))
         .map_err(|e| CrashpackError::Io(format!("manifest.txt: {e}")))?;
+    if contains_unredacted_secret(&manifest_raw) {
+        return Err(CrashpackError::UnredactedSecret {
+            file: "manifest.txt",
+        });
+    }
     let manifest = CrashpackManifest::from_canonical_text(&manifest_raw)
         .map_err(CrashpackError::MalformedManifest)?;
     if manifest.embedding == CrashpackEmbedding::Native {
@@ -713,7 +782,7 @@ pub fn verify_crashpack_before_exec(dir: &Path) -> Result<VerifiedCrashpack, Cra
             return Err(CrashpackError::UnredactedSecret { file });
         }
         let observed = sha256_hex(body.as_bytes());
-        if observed != expected {
+        if !ct_eq_bytes(observed.as_bytes(), expected.as_bytes()) {
             return Err(CrashpackError::DigestMismatch {
                 file,
                 expected: expected.to_string(),

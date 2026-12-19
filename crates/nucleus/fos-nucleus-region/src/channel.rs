@@ -2238,108 +2238,121 @@ impl IpcRuntime {
         self.pop_activation_from_thread(server, act_id);
     }
 
+    /// Fence one activation record into a `DetachedCancelled` tombstone. Returns `true` iff it
+    /// transitioned from unfenced to detached in this call.
+    fn fence_single_activation(&mut self, idx: usize) -> bool {
+        let (server_tid, donor_reg, already_detached) = {
+            let Some(act) = self.activations.as_slice().get(idx) else {
+                return false;
+            };
+            (
+                act.server_thread,
+                if act.counted_as_guest {
+                    Some(act.donor_region)
+                } else {
+                    None
+                },
+                act.detached_once,
+            )
+        };
+        if already_detached {
+            return false;
+        }
+        let disp = self
+            .threads
+            .as_slice()
+            .get(server_tid.0)
+            .and_then(|t| t.dispatcher);
+        let (grace_cpu, sup_win, fenced_cont, rec_unit) = match disp {
+            Some(d) => (
+                d.reserved_grace_cpu,
+                d.supervisory_grace_window,
+                d.supervisor_continuation,
+                d.recovery_unit_id,
+            ),
+            None => (0, 0, 0, 0),
+        };
+        if let Some(reg) = donor_reg
+            && let Some(g) = self.region_guests.get_mut(reg)
+        {
+            *g = g.saturating_sub(1);
+        }
+        let new_gen = if let Some(act) = self.activations.get_mut(idx) {
+            act.generation += 1;
+            act.counted_as_guest = false;
+            act.detached_once = true;
+            act.phase = ActivationPhase::DetachedCancelled {
+                grace_remaining: grace_cpu,
+                supervisory_deadline: self.now_ns.saturating_add(sup_win),
+                fenced_continuation: fenced_cont,
+                recovery_unit_id: rec_unit,
+            };
+            act.generation
+        } else {
+            0
+        };
+        // §10.4 DetachedCancelled: if this activation was actively running on `server_tid`'s
+        // stack, REPLACE the stack entry in-place with the tombstone so the interrupted thread
+        // can NEVER fall back to home privileges before an explicit `cx_exit_finish`!
+        // Immediately drop donated priority back to base/remaining active donations.
+        if let Some(st) = self.threads.get_mut(server_tid.0) {
+            for s_idx in 0..st.active_stack.len() {
+                if let Some(entry) = st.active_stack.get_mut(s_idx)
+                    && entry.index == idx
+                {
+                    entry.generation = new_gen;
+                }
+            }
+        }
+        self.recompute_thread_priority(server_tid);
+        true
+    }
+
     /// Transitively fence `root_act` AND every nested inner activation / call (`fos-bvo4`, `fos-hh7k`)!
     /// Under the SAME generation transition:
     /// - bumps activation generation so any saved/suspended `ActivationId` is immediately stale
     /// - decrements each affected donor region's guest count ONCE (preserving other guests)
     /// - replaces the activation with a `DetachedCancelled` tombstone holding server reserved grace
     /// - settles any nested child calls owned by that activation with `Cancelled(ParentCancelled)`
+    ///
+    /// Uses a zero-allocation fixed-point sweep so wide fan-out trees (> 32 children) are NEVER truncated!
     fn fence_activation_tree(&mut self, root_act: ActivationId) {
-        // Depth-bounded iterative sweep (MAX_CHAIN_DEPTH <= 8) so no unbounded recursion/alloc!
-        let mut to_fence = [usize::MAX; 32];
-        let mut head = 0usize;
-        let mut tail = 0usize;
-        to_fence[tail] = root_act.index;
-        tail += 1;
-
-        while head < tail {
-            let idx = to_fence[head];
-            head += 1;
-            let (server_tid, donor_reg, already_detached) = {
-                let Some(act) = self.activations.as_slice().get(idx) else {
-                    continue;
-                };
-                (
-                    act.server_thread,
-                    if act.counted_as_guest {
-                        Some(act.donor_region)
-                    } else {
-                        None
-                    },
-                    act.detached_once,
-                )
-            };
-
-            if !already_detached {
-                let disp = self
-                    .threads
-                    .as_slice()
-                    .get(server_tid.0)
-                    .and_then(|t| t.dispatcher);
-                let (grace_cpu, sup_win, fenced_cont, rec_unit) = match disp {
-                    Some(d) => (
-                        d.reserved_grace_cpu,
-                        d.supervisory_grace_window,
-                        d.supervisor_continuation,
-                        d.recovery_unit_id,
-                    ),
-                    None => (0, 0, 0, 0),
-                };
-                if let Some(reg) = donor_reg
-                    && let Some(g) = self.region_guests.get_mut(reg)
-                {
-                    *g = g.saturating_sub(1);
-                }
-                let new_gen = if let Some(act) = self.activations.get_mut(idx) {
-                    act.generation += 1;
-                    act.counted_as_guest = false;
-                    act.detached_once = true;
-                    act.phase = ActivationPhase::DetachedCancelled {
-                        grace_remaining: grace_cpu,
-                        supervisory_deadline: self.now_ns.saturating_add(sup_win),
-                        fenced_continuation: fenced_cont,
-                        recovery_unit_id: rec_unit,
-                    };
-                    act.generation
-                } else {
-                    0
-                };
-                // §10.4 DetachedCancelled: if this activation was actively running on `server_tid`'s
-                // stack, REPLACE the stack entry in-place with the tombstone so the interrupted thread
-                // can NEVER fall back to home privileges before an explicit `cx_exit_finish`!
-                // Immediately drop donated priority back to base/remaining active donations.
-                if let Some(st) = self.threads.get_mut(server_tid.0) {
-                    for s_idx in 0..st.active_stack.len() {
-                        if let Some(entry) = st.active_stack.get_mut(s_idx)
-                            && entry.index == idx
-                        {
-                            entry.generation = new_gen;
-                        }
-                    }
-                }
-                self.recompute_thread_priority(server_tid);
-            }
-
-            // Enqueue all nested inner activations whose `parent_activation` points at `idx`,
-            // and settle their calls with `Cancelled(ParentCancelled)`!
+        let _ = self.fence_single_activation(root_act.index);
+        let mut progress = true;
+        while progress {
+            progress = false;
             for c_idx in 0..self.calls.len() {
-                let is_child = self.calls.as_slice()[c_idx]
+                let parent_fenced = self.calls.as_slice()[c_idx]
                     .parent_activation
-                    .is_some_and(|p| p.index == idx);
-                if is_child {
-                    let child_act = self.calls.as_slice()[c_idx].adopted_activation;
-                    let _ = self.settle_call_once(
-                        CallId(c_idx),
-                        CallTerminal::Cancelled(CancelKind::ParentCancelled),
-                        false,
-                    );
-                    if let Some(ca) = child_act
-                        && tail < to_fence.len()
-                        && !to_fence[..tail].contains(&ca.index)
-                    {
-                        to_fence[tail] = ca.index;
-                        tail += 1;
-                    }
+                    .and_then(|p| self.activations.as_slice().get(p.index))
+                    .is_some_and(|pa| pa.detached_once);
+                if !parent_fenced {
+                    continue;
+                }
+                let child_act = self.calls.as_slice()[c_idx].adopted_activation;
+                if self.settle_call_once(
+                    CallId(c_idx),
+                    CallTerminal::Cancelled(CancelKind::ParentCancelled),
+                    false,
+                ) {
+                    progress = true;
+                }
+                if let Some(ca) = child_act
+                    && self.fence_single_activation(ca.index)
+                {
+                    progress = true;
+                }
+            }
+            for a_idx in 0..self.activations.len() {
+                let should_fence = {
+                    let a = &self.activations.as_slice()[a_idx];
+                    !a.detached_once
+                        && a.parent_activation
+                            .and_then(|p| self.activations.as_slice().get(p.index))
+                            .is_some_and(|pa| pa.detached_once)
+                };
+                if should_fence && self.fence_single_activation(a_idx) {
+                    progress = true;
                 }
             }
         }
@@ -2424,9 +2437,15 @@ impl IpcRuntime {
             if my.phase != EndpointPhase::Open {
                 return Err(ChannelError::PeerClosed);
             }
+            if my.shared_ring_active {
+                return Err(ChannelError::UpgradeParameterMismatch);
+            }
             let peer = self.endpoint(peer_ref)?;
             if peer.phase != EndpointPhase::Open {
                 return Err(ChannelError::PeerClosed);
+            }
+            if peer.shared_ring_active {
+                return Err(ChannelError::UpgradeParameterMismatch);
             }
             (my.label, peer.label, peer.shared_ring_pending)
         };

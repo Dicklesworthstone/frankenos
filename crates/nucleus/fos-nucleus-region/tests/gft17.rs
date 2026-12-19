@@ -139,6 +139,19 @@ fn fos_0yil_tsync_incompatible_sibling_atomic_rollback_and_sigsys_metadata() {
     assert_eq!(tg.threads[&1002].filters.len(), 1);
     assert_eq!(tg.threads[&1003].filters.len(), 1);
 
+    // Regression: same caller-supplied filter ID with a DIFFERENT filter body on sibling 1003
+    // MUST still be rejected so TSYNC can never weaken a sibling's policy via ID collision!
+    let mut t3_same_id_diff_body = FilteredThread::new(1003);
+    t3_same_id_diff_body.set_no_new_privs();
+    t3_same_id_diff_body
+        .install_filter(filter_for_nr(1, 60, SECCOMP_RET_ERRNO | 13))
+        .unwrap();
+    tg.add_thread(t3_same_id_diff_body);
+    assert_eq!(
+        tg.install_with_tsync(1001, trap_new.clone()),
+        Err(FilterError::TsyncIncompatibleSibling { tid: 1003 })
+    );
+
     // Replace incompatible sibling with compatible one -> TSYNC succeeds atomically!
     let mut t3_ok = FilteredThread::new(1003);
     t3_ok.set_no_new_privs();

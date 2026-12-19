@@ -40,20 +40,26 @@ T_CRIT_95: dict[int, float] = {
     10: 2.2281,
     11: 2.2010,
     12: 2.1788,
+    13: 2.1604,
+    14: 2.1448,
     15: 2.1314,
+    16: 2.1199,
+    17: 2.1098,
+    18: 2.1009,
+    19: 2.0930,
     20: 2.0860,
 }
 
 
 def sha256_json(obj: Any) -> str:
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
 def t_critical_95(df: int) -> float:
     if df in T_CRIT_95:
         return T_CRIT_95[df]
-    return 1.9600 if df > 20 else T_CRIT_95[max(1, min(df, 12))]
+    return 1.9600 if df > 20 else T_CRIT_95[1]
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +72,14 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
     Swapped boot identities or missing boots NEVER silently drop a block: the invalid/incomplete
     block is preserved in `retained_blocks` and flagged in `invalid_blocks`.
     """
+    if not isinstance(bundle, dict):
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "MALFORMED_BUNDLE",
+            "detail": "bundle root must be an object",
+        }
     predeclared = bundle.get("predeclared_blocks")
     blocks = bundle.get("blocks")
     instrumentation = bundle.get("instrumentation_valid", True)
@@ -195,7 +209,9 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
 
         valid_blocks.append(blk)
 
-    stopping_violation = len(blocks) > predeclared
+    stopping_violation = len(blocks) > predeclared or (
+        len(valid_blocks) >= MIN_ABBA_BLOCKS and len(blocks) < predeclared
+    )
     has_invalid = len(invalid_blocks) > 0
     if stopping_violation:
         status = "failed"
@@ -230,11 +246,33 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
 
 def check_incumbent_contract(pair: dict[str, Any]) -> dict[str, Any]:
     """Verify incumbent/candidate parity strictly BEFORE computing any performance ratio."""
-    cand = pair.get("candidate") if isinstance(pair, dict) and isinstance(pair.get("candidate"), dict) else {}
-    inc = pair.get("incumbent") if isinstance(pair, dict) and isinstance(pair.get("incumbent"), dict) else {}
+    if not isinstance(pair, dict):
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "MALFORMED_CONTRACT",
+            "detail": "incumbent pair must be an object",
+            "ratio_computed": False,
+            "ratio": None,
+        }
+    for flag in ("destructive_precondition", "hardware_authorized", "allow_maintenance_self_compare"):
+        if flag in pair and type(pair[flag]) is not bool:
+            return {
+                "status": "failed",
+                "embedding": "FixtureReadiness",
+                "qualifies_product_performance": False,
+                "code": "MALFORMED_CONTRACT",
+                "detail": f"flag `{flag}` must be a boolean",
+                "ratio_computed": False,
+                "ratio": None,
+            }
+
+    cand = pair.get("candidate") if isinstance(pair.get("candidate"), dict) else {}
+    inc = pair.get("incumbent") if isinstance(pair.get("incumbent"), dict) else {}
 
     # Destructive storage preconditioning on bare metal requires explicit hardware authorization.
-    if isinstance(pair, dict) and pair.get("destructive_precondition") and not pair.get("hardware_authorized"):
+    if pair.get("destructive_precondition") is True and pair.get("hardware_authorized") is not True:
         return {
             "status": "unavailable",
             "embedding": "FixtureReadiness",
@@ -258,7 +296,7 @@ def check_incumbent_contract(pair: dict[str, Any]) -> dict[str, Any]:
         }
 
     # Self-speedup without live external incumbent is MAINTENANCE, never a comparative win.
-    if cand_os == inc_os and not pair.get("allow_maintenance_self_compare", False):
+    if cand_os == inc_os and pair.get("allow_maintenance_self_compare") is not True:
         return {
             "status": "failed",
             "embedding": "FixtureReadiness",
@@ -364,6 +402,14 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
       and `rate` (higher is better: ratio > 1 -> WIN, ratio < 1 -> LOSS).
     - Checks variance/stability gate via geometric CV / half-width threshold.
     """
+    if not isinstance(spec, dict):
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "MALFORMED_SERIES",
+            "detail": "series spec must be an object",
+        }
     polarity = spec.get("polarity")
     if polarity not in ("cost", "rate"):
         return {
@@ -447,6 +493,15 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
         log_ratios.append(math.log(r))
 
     n = len(log_ratios)
+    if n >= MIN_ABBA_BLOCKS and n < predeclared:
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "STOPPING_RULE_VIOLATION",
+            "detail": f"observed {n} blocks stopped early before predeclared stopping rule {predeclared}",
+            "retained_samples": n,
+        }
     mean_log = sum(log_ratios) / n
     if n > 1:
         var_log = sum((x - mean_log) ** 2 for x in log_ratios) / (n - 1)
@@ -515,20 +570,55 @@ def evaluate_scaling_and_ledger(report: dict[str, Any]) -> dict[str, Any]:
     - Any measured claim without a matching ledger row fails (`MISSING_LEDGER_ROW`).
     - Any `[TARGET]` row presented as a measured result fails (`TARGET_NOT_MEASUREMENT`).
     """
-    cells = report.get("scaling_cells", [])
+    def malformed(code: str, detail: str) -> dict[str, Any]:
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": code,
+            "detail": detail,
+            "preserved_cells": [],
+            "failed_cells": [],
+            "scaling_claim_withheld": True,
+            "magnitude_claim_withheld": True,
+            "ledger_violations": [f"{code}:{detail}"],
+        }
+
+    if not isinstance(report, dict):
+        return malformed("MALFORMED_LEDGER_REPORT", "report root must be an object")
+
+    cells = report.get("scaling_cells")
     ledger_rows = report.get("ledger_rows", [])
     claims = report.get("claims", [])
+    if not isinstance(cells, list) or not cells:
+        return malformed("EMPTY_SCALING_CELLS", "scaling_cells must be a non-empty list")
+    if not isinstance(ledger_rows, list) or not isinstance(claims, list):
+        return malformed("MALFORMED_LEDGER_REPORT", "ledger_rows and claims must be lists")
 
     preserved_cells: list[dict[str, Any]] = []
     failed_cores: list[int] = []
-    for cell in cells:
-        cores = int(cell["cores"])
+    seen_cores: set[int] = set()
+    for idx, cell in enumerate(cells):
+        if not isinstance(cell, dict):
+            return malformed("MALFORMED_SCALING_CELL", f"cell {idx} is not an object")
+        cores = cell.get("cores")
+        if type(cores) is not int or cores <= 0:
+            return malformed("MALFORMED_SCALING_CELL", f"cell {idx} cores must be a positive integer")
+        if cores in seen_cores:
+            return malformed("DUPLICATE_SCALING_CELL", f"duplicate scaling cell for cores={cores}")
+        seen_cores.add(cores)
         cell_status = cell.get("status")
+        if cell_status not in ("passed", "failed", "did-not-run"):
+            return malformed("MALFORMED_SCALING_CELL", f"cell {cores} has invalid status {cell_status!r}")
+        ratio = cell.get("ratio")
+        if cell_status == "passed":
+            if type(ratio) not in (int, float) or not math.isfinite(ratio) or float(ratio) <= 0.0:
+                return malformed("MALFORMED_SCALING_CELL", f"passed cell {cores} must have a finite positive ratio")
         preserved_cells.append({
             "cores": cores,
             "status": cell_status,
             "reason": cell.get("reason"),
-            "ratio": cell.get("ratio"),
+            "ratio": ratio,
         })
         if cell_status != "passed":
             failed_cores.append(cores)
@@ -536,15 +626,37 @@ def evaluate_scaling_and_ledger(report: dict[str, Any]) -> dict[str, Any]:
     scaling_withheld = len(failed_cores) > 0
     magnitude_withheld = len(failed_cores) > 0
 
-    ledger_by_id = {row["id"]: row for row in ledger_rows if isinstance(row, dict) and "id" in row}
+    ledger_by_id: dict[str, dict[str, Any]] = {}
     ledger_violations: list[str] = []
-    for claim in claims:
+    for idx, row in enumerate(ledger_rows):
+        if not isinstance(row, dict):
+            ledger_violations.append(f"MALFORMED_LEDGER_ROW:index={idx}")
+            continue
+        rid = row.get("id")
+        if not isinstance(rid, str) or not rid.strip():
+            ledger_violations.append(f"MALFORMED_LEDGER_ROW:index={idx}")
+            continue
+        if rid in ledger_by_id:
+            ledger_violations.append(f"DUPLICATE_LEDGER_ROW:{rid}")
+            continue
+        ledger_by_id[rid] = row
+
+    for idx, claim in enumerate(claims):
+        if not isinstance(claim, dict):
+            ledger_violations.append(f"MALFORMED_CLAIM:index={idx}")
+            continue
         cid = claim.get("ledger_id")
+        if not isinstance(cid, str) or not cid.strip():
+            ledger_violations.append(f"MALFORMED_CLAIM:index={idx}")
+            continue
+        if "presented_as_measurement" in claim and type(claim["presented_as_measurement"]) is not bool:
+            ledger_violations.append(f"MALFORMED_CLAIM:{cid}")
+            continue
         if cid not in ledger_by_id:
             ledger_violations.append(f"MISSING_LEDGER_ROW:{cid}")
             continue
         row = ledger_by_id[cid]
-        if row.get("tag") == "[TARGET]" and claim.get("presented_as_measurement"):
+        if row.get("tag") == "[TARGET]" and claim.get("presented_as_measurement") is True:
             ledger_violations.append(f"TARGET_NOT_MEASUREMENT:{cid}")
 
     if ledger_violations:
@@ -564,8 +676,8 @@ def evaluate_scaling_and_ledger(report: dict[str, Any]) -> dict[str, Any]:
         "code": code,
         "preserved_cells": preserved_cells,
         "failed_cells": failed_cores,
-        "scaling_claim_withheld": scaling_withheld,
-        "magnitude_claim_withheld": magnitude_withheld,
+        "scaling_claim_withheld": scaling_withheld or bool(ledger_violations),
+        "magnitude_claim_withheld": magnitude_withheld or bool(ledger_violations),
         "ledger_violations": ledger_violations,
     }
 

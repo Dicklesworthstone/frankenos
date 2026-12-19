@@ -113,15 +113,17 @@ impl ReclaimController {
     }
 
     pub fn register_region(&mut self, region_id: u64, sealed_floor_pages: usize) {
-        self.regions.insert(
-            region_id,
-            RegionMemoryLedger {
+        self.regions
+            .entry(region_id)
+            .and_modify(|ledger| {
+                ledger.sealed_floor_pages = sealed_floor_pages;
+            })
+            .or_insert(RegionMemoryLedger {
                 region_id,
                 anonymous_pages_charged: 0,
                 sealed_mapped_pages: 0,
                 sealed_floor_pages,
-            },
-        );
+            });
     }
 
     pub fn insert_page(

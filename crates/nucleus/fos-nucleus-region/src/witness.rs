@@ -762,11 +762,11 @@ impl WitnessStore {
                     return Err(WitnessError::PrefixNotStable);
                 }
                 if let WitnessKind::EffectIntent(iid) = r.kind {
-                    let resolved = self
-                        .records
-                        .as_slice()
-                        .iter()
-                        .any(|o| o.kind == WitnessKind::EffectReceipt(iid));
+                    let resolved = self.records.as_slice().iter().any(|o| {
+                        o.flushed
+                            && o.seq <= committed_seq
+                            && o.kind == WitnessKind::EffectReceipt(iid)
+                    });
                     if !resolved {
                         let captured = best_complete.is_some_and(|c| {
                             c.covered_seq >= r.seq

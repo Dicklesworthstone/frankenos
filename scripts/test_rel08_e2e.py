@@ -109,6 +109,8 @@ class Rel08UnitTests(unittest.TestCase):
 
         public = {"methods": {"capabilities": {"effect": "R0", "local_r0_discovery": True}}}
         self.assertEqual(rel08.check_typo_alias_policy(public, {"capabilitie": "capabilities"})["status"], "passed")
+        fake_public = {"methods": {"capabilities": {"effect": "R0", "local_r0_discovery": "false"}}}
+        self.assertEqual(rel08.check_typo_alias_policy(fake_public, {"capabilitie": "capabilities"})["code"], "NotPublicDiscovery")
         self.assertEqual(rel08.check_typo_alias_policy(ref, {"lst": "list"})["code"], "NotPublicDiscovery")
         self.assertEqual(rel08.check_typo_alias_policy(ref, {"show": "list"})["code"], "AliasCollision")
         self.assertEqual(rel08.check_typo_alias_policy(ref, {"revok": "revoke"})["code"], "NonR0IntentCorrectionForbidden")

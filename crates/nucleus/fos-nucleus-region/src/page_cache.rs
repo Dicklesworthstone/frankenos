@@ -1406,9 +1406,18 @@ impl PageCacheRuntime {
         }
 
         if !io_ok {
-            // FOS-INV-31: sticky writeback error until reported to EVERY holder; dirty bit NEVER cleared!
+            // FOS-INV-31: sticky writeback error until reported to EVERY holder; dirty bit NEVER
+            // cleared on live frames! If the frame was already quarantined by truncate/revocation
+            // and now has zero pins and no remaining writeback, release it so it cannot leak forever.
             if let Some(vm) = self.vmos.get_mut(wb.vmo_id.0) {
                 vm.sticky_error_epoch += 1;
+            }
+            let f = self.frames.as_slice()[wb.frame_id];
+            if f.lifecycle == FrameLifecycle::QuarantinedPinned
+                && f.pin_count == 0
+                && !f.under_writeback
+            {
+                self.release_frame_to_free(wb.frame_id);
             }
             return Ok(WritebackOutcome::IoErrorSticky);
         }

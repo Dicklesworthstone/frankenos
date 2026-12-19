@@ -166,8 +166,10 @@ general loader path in place of the program linked into the loader. A
 granted slot without that file is refused (`reason=raw_init`). Without a
 grant, read nothing more from the bootfs and run only the linked program.
 
-The `FOS_SLOT:verified` line ends with `authority=validate init=withheld`
-or `authority=execute init=sealed` before `ok`. REL.01 refuses a
+The `FOS_SLOT:verified` line ends with `authority=validate init=withheld`,
+`authority=execute init=sealed` or, for a [pinned
+program](#a-pinned-linux-program-on-the-data-volume),
+`authority=execute init=pinned` before `ok`. REL.01 refuses a
 certificate signed by the fixture key and one signed by any other key on
 every machine. While the loader embeds a root, two more cases are due:
 - a granted disk whose sealed init exits 0;
@@ -177,6 +179,51 @@ every machine. While the loader embeds a root, two more cases are due:
 
 Both cases need the owner's key on the machine; without it they did not
 run.
+
+### A pinned Linux program on the data volume
+
+A slot bootfs may seal `/etc/program` instead of `/sbin/init`
+(`fos-a5chj`). An ordinary program is larger than the archive has room for,
+so its bytes stay on the ext4 DATA volume, which is writable and unsigned.
+The slot pins which bytes may run, and with what arguments. The file is mode
+r-- and one page. It holds `path=` with a relative path of at most 64 bytes,
+then `sha256=` with 64 lower-case hex digits, then at most eight `arg=` lines
+of printable ASCII, 256 bytes in all. The program's `argv` is the path and
+those arguments; its environment is empty. Under a grant, a present but
+malformed file fails the boot (`reason=raw_program`); it never falls back
+to `/sbin/init`. Without a grant it is not read, and the linked program
+runs.
+
+Nucleus validates the program's first block as a static ELF, then reads the
+file once, in order. Each block is hashed and the same buffer is staged into
+the program's window. Compare the digest after the last block and before the
+start, so bytes that were not hashed never run. Nothing keeps a whole copy
+of the file. Each refusal ends at ready:
+- `reason=loaded_file`: the file is missing or a read fails;
+- `reason=loaded_elf`: not a loadable static program for this ISA, or a
+  segment past the end of the file;
+- `reason=loaded_span`: linked at an address outside the [fixed
+  window](trap-and-user.md#a-program-linked-at-a-fixed-address);
+- `reason=loaded_digest`: any byte differs from the pinned file.
+
+The program always runs under the Linux personality. A second line,
+`FOS_SLOT:program arch=<isa> attempt=<attempt> path=<path> sha256=<digest>
+ok`, names the file that the verified slot pins; the `FOS_PROC:exit` line is
+what shows that it ran. REL.01 builds `examples/linux_hello.rs`, which uses
+only the standard library, for `<isa>-unknown-linux-musl` and plans four
+disks:
+- a granted one that runs it to exit 0 with exactly the expected output. It
+  also talks TCP to the one service that QEMU's closed network holds for this
+  disk: 300,000 bytes to a reader that starts late, the end of its side, and
+  then an answer in two parts (`fos-p3cu`). It is refused on a port where
+  nobody listens and at an address that no policy allows;
+- one with a byte of its code inverted;
+- one with half of the file;
+- an ungranted one, where the linked program runs instead.
+
+The test program is linked at 0x400000, as a distribution links its static
+programs. A static PIE runs too, in the window that the loader's own program
+uses.
 
 [FRM.01, G0](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (`fos-hb9ap`, §§6.4, 21.3, 22.9, 31.5 and DEC-01 / DEC-02) defines the UEFI loader (`fos-boot`) hand-off contract, content-addressed signed image bundle format, `BootInfo` ownership and memory-map invariants, and fixed early-console marker grammar for both `x86_64` (4 KiB granule) and `aarch64` (4 KiB and 16 KiB granules).
 

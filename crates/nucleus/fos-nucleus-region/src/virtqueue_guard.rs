@@ -371,6 +371,7 @@ pub struct VirtqueueGuard {
     negotiated_features: u64,
     msix: MsixWindow,
     reset_epoch: u64,
+    reset_in_progress: bool,
     atc_invalidation_pending: bool,
     max_mq_pairs: u16,
     active_mq_pairs: u16,
@@ -458,6 +459,7 @@ impl VirtqueueGuard {
             negotiated_features: requested_features,
             msix,
             reset_epoch: 1,
+            reset_in_progress: false,
             atc_invalidation_pending: false,
             max_mq_pairs,
             active_mq_pairs: 1,
@@ -867,7 +869,7 @@ impl VirtqueueGuard {
             if b.pinned_by_queue || b.live_desc_pins != 0 || b.live_gpu_pins != 0 {
                 return Err(GuardError::DuplicateOrInteriorPublication);
             }
-            if b.sealed || !Rights::READ.union(Rights::WRITE).is_subset_of(b.rights) {
+            if b.sealed || b.executable || !Rights::READ.union(Rights::WRITE).is_subset_of(b.rights) {
                 return Err(GuardError::ReversedDmaDirection);
             }
             if b.len_bytes < need {
@@ -1486,6 +1488,7 @@ impl VirtqueueGuard {
     /// Mark delayed ATC invalidation pending (retains all buffer pins until completion!).
     pub fn begin_device_reset(&mut self, require_atc_drain: bool) -> u64 {
         self.reset_epoch += 1;
+        self.reset_in_progress = true;
         // A reset device runs one pair, and any command in flight is void.
         self.active_mq_pairs = 1;
         self.net_control = None;
@@ -1495,16 +1498,17 @@ impl VirtqueueGuard {
         self.reset_epoch
     }
 
-    /// `fos-59b1`: Complete verified reset retirement ONLY on matching `reset_epoch` (rejects forged
-    /// / stale reset replies without unpinning buffers!), restoring every queue's FIFO free list and
-    /// clearing any sticky quarantine!
+    /// `fos-59b1`: Complete verified reset retirement ONLY while a reset is in progress AND on
+    /// matching `reset_epoch` (rejects unrequested, duplicate, or forged/stale reset replies
+    /// without unpinning live DMA buffers!), restoring every queue's FIFO free list and clearing
+    /// any sticky quarantine!
     pub fn complete_verified_reset(
         &mut self,
         reply_epoch: u64,
         atc_drained: bool,
         budget: &mut AllocBudget,
     ) -> Result<(), GuardError> {
-        if reply_epoch != self.reset_epoch {
+        if !self.reset_in_progress || reply_epoch != self.reset_epoch {
             self.record_refusal(GuardError::StaleOrForgedResetReply, reply_epoch, budget);
             return Err(GuardError::StaleOrForgedResetReply);
         }
@@ -1512,6 +1516,7 @@ impl VirtqueueGuard {
             self.record_refusal(GuardError::DelayedAtcPending, reply_epoch, budget);
             return Err(GuardError::DelayedAtcPending);
         }
+        self.reset_in_progress = false;
         self.atc_invalidation_pending = false;
         self.live_descs.clear();
         self.gpu_pins.clear();

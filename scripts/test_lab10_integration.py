@@ -69,8 +69,24 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _strict_json_loads(raw: str | bytes) -> object:
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+
+
 def digest(obj: object) -> str:
-    return sha256_bytes(json.dumps(obj, sort_keys=True).encode())
+    return sha256_bytes(json.dumps(obj, sort_keys=True, allow_nan=False).encode())
 
 
 def git(*args: str) -> str:
@@ -145,8 +161,8 @@ def last_json(stdout: str) -> dict | None:
     if start < 0:
         return None
     try:
-        value = json.loads(text[start:])
-    except json.JSONDecodeError:
+        value = _strict_json_loads(text[start:])
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -154,6 +170,7 @@ def last_json(stdout: str) -> dict | None:
 def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[dict[str, object]]:
     """Return every mismatch, ordered by subject and kind; an empty list is a match."""
     out: list[dict[str, object]] = []
+    valid_trees = {t for t in trees if t and t != "unbound"}
 
     def bad(code: str, cell: dict, expected: object, observed: object) -> None:
         out.append(dict(code=code, subject=cell.get("subject"), kind=cell.get("kind"),
@@ -161,6 +178,10 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
 
     counts: Counter = Counter()
     for cell in cells:
+        if not isinstance(cell, dict):
+            out.append(dict(code="ForeignSubject", subject=None, kind=None,
+                            expected="cell dict", observed=type(cell).__name__, replay=None))
+            continue
         subject, kind = cell.get("subject"), cell.get("kind")
         spec = SUBJECTS.get(str(subject))
         if spec is None or kind not in KINDS:
@@ -179,10 +200,17 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
         if cell.get("run") not in runs:
             bad("StaleResult", cell, "a run launched by this integration", cell.get("run"))
             continue
-        if cell.get("tree") not in trees:
+        if cell.get("tree") not in valid_trees:
             bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
             continue
-        stale_bins = sorted(name for name, rec in cell.get("binaries", {}).items() if rec.get("stale"))
+        binaries = cell.get("binaries")
+        if binaries is not None and not isinstance(binaries, dict):
+            bad("StaleBinary", cell, "binaries metadata dict", type(binaries).__name__)
+            continue
+        stale_bins = sorted(
+            name for name, rec in (binaries or {}).items()
+            if not isinstance(rec, dict) or rec.get("stale") is not False
+        )
         if stale_bins:
             bad("StaleBinary", cell, "binaries built after their sources", stale_bins)
             continue
@@ -267,8 +295,8 @@ def replay(binary: Path, args: list[str]) -> dict[str, object]:
         if rc != 0 or not raw.strip():
             return None
         try:
-            obj = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            obj = _strict_json_loads(raw)
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return None
         steps_val = obj.get("steps") if isinstance(obj, dict) else None
         return steps_val if isinstance(steps_val, list) else None
@@ -338,9 +366,11 @@ def main(argv: list[str] | None = None) -> int:
         rc, summary, stderr, elapsed = run_json(cmd, timeout=1800)
         event = dict(cell=f"{subject}/product", command=cmd, elapsed_ms=elapsed, returncode=rc,
                      subject_digest=digest(summary) if summary else None, observed=summary, stderr_tail=stderr)
-        if rc == 2 or rc is None or summary is None:
+        if rc == 2 or rc is None:
             unrun.append(subject)
             event["result"] = "did-not-run"
+        elif summary is None:
+            event["result"] = "failed"
         else:
             runs.add(str(summary.get("run")))
             cells.append(product_cell(subject, summary, {name: records[name] for name in used}, cmd))
@@ -351,14 +381,24 @@ def main(argv: list[str] | None = None) -> int:
     ready_cmd = ["python3", "-IB", READINESS_PRODUCER, "--lane", "bounded-readiness",
                  "--tree", full_tree or "unbound", "--events", str(ready_events_path)]
     rc, summary, stderr, elapsed = run_json(ready_cmd, timeout=900)
-    ready_events = ([json.loads(line) for line in ready_events_path.read_text().splitlines() if line.strip()]
-                    if ready_events_path.is_file() else [])
+    ready_events = []
+    ready_events_corrupt = False
+    if ready_events_path.is_file():
+        try:
+            ready_events = [_strict_json_loads(line) for line in ready_events_path.read_text().splitlines() if line.strip()]
+            if not all(isinstance(ev, dict) for ev in ready_events):
+                ready_events_corrupt = True
+                ready_events = []
+        except (ValueError, RecursionError):
+            ready_events_corrupt = True
+            ready_events = []
+    ready_result = "did-not-run" if (rc == 2 or rc is None) else ("failed" if (summary is None or ready_events_corrupt) else summary.get("status", "failed"))
     events.append(dict(cell="LAB.10/readiness", command=ready_cmd, elapsed_ms=elapsed, returncode=rc,
                        subject_digest=digest(summary) if summary else None, observed=summary, stderr_tail=stderr,
-                       result=(summary or {}).get("status", "did-not-run")))
-    if rc == 2 or rc is None or summary is None:
+                       result=ready_result))
+    if rc == 2 or rc is None:
         unrun.append("LAB.10 readiness")
-    else:
+    elif summary is not None and not ready_events_corrupt:
         runs.add(str(summary.get("run")))
         cells.extend(readiness_cells(summary, ready_events))
 
@@ -457,6 +497,12 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
         cells, trees, runs = _cells()
         cells[4] = dict(cells[4], binaries={"region": dict(stale=True), "refine": dict(stale=False)})
         self.assertEqual(self.codes(cells, trees, runs), [("StaleBinary", "NUC.02", "product")])
+        cells_missing, trees_m, runs_m = _cells()
+        cells_missing[4] = dict(cells_missing[4], binaries={"region": {}})
+        self.assertEqual(self.codes(cells_missing, trees_m, runs_m), [("StaleBinary", "NUC.02", "product")])
+        cells_unbound, trees_u, runs_u = _cells()
+        cells_unbound[0] = dict(cells_unbound[0], tree="unbound")
+        self.assertEqual(self.codes(cells_unbound, trees_u | {"unbound"}, runs_u), [("StaleResult", "FRM.18", "product")])
 
     def test_readiness_receipt_substituted_for_a_product_is_rejected(self) -> None:
         cells, trees, runs = _cells()
@@ -522,6 +568,8 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
         self.assertEqual(last_json('{"status": "passed"}'), {"status": "passed"})
         self.assertIsNone(last_json("no json here"))
         self.assertIsNone(last_json('{\n  "status": '))
+        self.assertIsNone(last_json('{"status": "passed", "status": "failed"}'))
+        self.assertIsNone(last_json('{"status": "passed", "v": NaN}'))
 
 
 if __name__ == "__main__":

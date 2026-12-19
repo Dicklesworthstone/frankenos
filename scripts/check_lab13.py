@@ -593,7 +593,7 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     def bind(cls: str, raw: Any) -> str:
         tbl = tables[cls]
-        key = json.dumps(raw, sort_keys=True) if isinstance(raw, (dict, list)) else raw
+        key = json.dumps(raw, sort_keys=True, separators=(",", ":"), allow_nan=False)
         if key not in tbl:
             tbl[key] = f"<{cls}#{len(tbl) + 1}>"
         return tbl[key]
@@ -662,11 +662,26 @@ def load_divergence_registry(
     return rows
 
 
+def _strict_json_loads(raw: str) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+
+
 def load_captured_linux_traces(path: Path = LINUX_TRACES) -> dict[str, Any]:
     """Load the committed dual-arch stock Linux black-box captures (`fos-h1ux`)."""
     if not path.is_file():
         raise FileNotFoundError(f"missing stock Linux trace capture fixture: {path}")
-    return json.loads(path.read_text(encoding="utf-8"))
+    return _strict_json_loads(path.read_text(encoding="utf-8"))
 
 
 def _exact_equal(lhs: Any, rhs: Any) -> bool:
@@ -1061,9 +1076,9 @@ def main() -> int:
     if args.compare:
         try:
             reg = load_divergence_registry()
-            ref_t = json.loads(Path(args.compare[0]).read_text(encoding="utf-8"))
-            cand_t = json.loads(Path(args.compare[1]).read_text(encoding="utf-8"))
-        except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+            ref_t = _strict_json_loads(Path(args.compare[0]).read_text(encoding="utf-8"))
+            cand_t = _strict_json_loads(Path(args.compare[1]).read_text(encoding="utf-8"))
+        except (ValueError, FileNotFoundError, OSError) as exc:
             print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True))
             return 2
         rep = compare_traces(ref_t, cand_t, reg)

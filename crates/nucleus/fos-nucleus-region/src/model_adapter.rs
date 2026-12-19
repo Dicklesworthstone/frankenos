@@ -156,7 +156,7 @@ impl ModelProviderAdapter {
             .get(&req.scope_id)
             .copied()
             .unwrap_or(0);
-        if req.max_reserve_tokens > avail {
+        if req.max_reserve_tokens == 0 || req.max_reserve_tokens > avail {
             return Err(ModelAdapterError::InsufficientTokenBudget {
                 requested: req.max_reserve_tokens,
                 available: avail,
@@ -272,9 +272,21 @@ impl ModelProviderAdapter {
             .get(parent_stream_id)
             .cloned()
             .ok_or_else(|| ModelAdapterError::UnknownStream(parent_stream_id.to_string()))?;
+        let avail = self
+            .scope_available_tokens
+            .get(&parent_scope)
+            .copied()
+            .unwrap_or(0);
         let retained = match parent_status {
+            StreamStatus::InFlight { reserved_tokens } => {
+                return Err(ModelAdapterError::UnfundedContinuationRefused {
+                    parent_stream: parent_stream_id.to_string(),
+                    retained_reservation: reserved_tokens,
+                    available_budget: avail,
+                });
+            }
             StreamStatus::UnresolvedInterrupted { reserved_tokens } => reserved_tokens,
-            _ => 0,
+            StreamStatus::Settled { .. } => 0,
         };
         if continuation_req.scope_id != parent_scope {
             return Err(ModelAdapterError::UnfundedContinuationRefused {
@@ -283,12 +295,7 @@ impl ModelProviderAdapter {
                 available_budget: 0,
             });
         }
-        let avail = self
-            .scope_available_tokens
-            .get(&parent_scope)
-            .copied()
-            .unwrap_or(0);
-        if continuation_req.max_reserve_tokens > avail {
+        if continuation_req.max_reserve_tokens == 0 || continuation_req.max_reserve_tokens > avail {
             return Err(ModelAdapterError::UnfundedContinuationRefused {
                 parent_stream: parent_stream_id.to_string(),
                 retained_reservation: retained,

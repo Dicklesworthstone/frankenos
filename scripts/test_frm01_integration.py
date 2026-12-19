@@ -114,8 +114,8 @@ def cell_problem(identity: tuple[str, str], cell: dict) -> str | None:
     scope, name = identity
     if cell.get("status") != "passed":
         return f"status={cell.get('status')}"
-    if cell.get("leaked_canary"):
-        return "canary leaked"
+    if cell.get("leaked_canary") is not False:
+        return "canary leaked or missing leaked_canary"
     passed = cell.get("cases_passed")
     total = cell.get("cases_total")
     floor = MIN_CASES[identity]
@@ -165,11 +165,15 @@ def cell_problem(identity: tuple[str, str], cell: dict) -> str | None:
             or rec.get("ok") is not True
             or type(rec.get("passed")) is not int
             or rec["passed"] < floor
-            or observed.get("missing_lanes")
+            or observed.get("missing_lanes") != []
         ):
             return f"lab06 reconciliation={rec} missing={observed.get('missing_lanes')}"
     elif name == "BootInfo-Fuzz":
-        if observed.get("invalid_terminals") or observed.get("failures") or observed.get("unrun"):
+        if (
+            observed.get("invalid_terminals") is not False
+            or observed.get("failures") != []
+            or observed.get("unrun") != []
+        ):
             return (
                 f"invalid={observed.get('invalid_terminals')} "
                 f"failures={observed.get('failures')} unrun={observed.get('unrun')}"
@@ -196,6 +200,10 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
 
     counts: Counter = Counter()
     for cell in cells:
+        if not isinstance(cell, dict):
+            out.append(dict(code="ForeignCell", scope=None, name=None,
+                            expected="cell dict", observed=type(cell).__name__, replay=None))
+            continue
         identity = (cell.get("scope"), cell.get("name"))
         producer = EXPECTED.get(identity)
         if producer is None:
@@ -212,7 +220,14 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
         if cell.get("tree") not in valid_trees:
             bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
             continue
-        stale = sorted(bname for bname, rec in (cell.get("binaries") or {}).items() if rec.get("stale"))
+        binaries = cell.get("binaries")
+        if binaries is not None and not isinstance(binaries, dict):
+            bad("StaleBinary", cell, "binaries metadata dict", type(binaries).__name__)
+            continue
+        stale = sorted(
+            bname for bname, rec in (binaries or {}).items()
+            if not isinstance(rec, dict) or rec.get("stale") is not False
+        )
         if stale:
             bad("StaleBinary", cell, "binaries built after their sources", stale)
             continue
@@ -354,6 +369,15 @@ def main(argv: list[str] | None = None) -> int:
         except subprocess.TimeoutExpired:
             rc, summary, stderr_tail, leaked = None, None, f"did not finish within {timeout}s", False
         elapsed = int((time.monotonic() - started) * 1000)
+        res = (
+            "failed"
+            if leaked
+            else "did-not-run"
+            if (rc == 2 or rc is None)
+            else "failed"
+            if summary is None
+            else summary.get("status", "failed")
+        )
         events.append(
             dict(
                 cell=f"{scope}/{name}",
@@ -364,11 +388,13 @@ def main(argv: list[str] | None = None) -> int:
                 subject_digest=base.digest(summary) if summary else None,
                 observed=summary,
                 stderr_tail=stderr_tail,
-                result="failed" if leaked else (summary or {}).get("status", "did-not-run"),
+                result=res,
             )
         )
-        if rc == 2 or rc is None or summary is None:
+        if rc == 2 or rc is None:
             unrun.append(f"{scope}/{name}")
+            return None
+        if summary is None:
             return None
         runs.add(str(summary.get("run")))
         rec = summary.get("reconciliation") if isinstance(summary.get("reconciliation"), dict) else None
@@ -749,6 +775,14 @@ class Frm01IntegrationUnitTests(unittest.TestCase):
         idx = _find(cells, "product", "BootInfo-Fuzz")
         cells[idx]["observed"] = dict(cells[idx]["observed"], unrun=["efi-x86_64-4096-1"])
         self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "product", "BootInfo-Fuzz")])
+
+        cells_empty, trees_e, runs_e = _inventory()
+        cells_empty[_find(cells_empty, "product", "BootInfo-Fuzz")]["observed"] = {}
+        self.assertEqual(self.codes(cells_empty, trees_e, runs_e), [("FailedResult", "product", "BootInfo-Fuzz")])
+
+        cells_ms, trees_ms, runs_ms = _inventory()
+        cells_ms[_find(cells_ms, "product", "FRM.03")]["binaries"] = {"arm-efi": {}}
+        self.assertEqual(self.codes(cells_ms, trees_ms, runs_ms), [("StaleBinary", "product", "FRM.03")])
 
     def test_readiness_cell_requires_complete_reconciliation_and_no_canary_leak(self) -> None:
         cells, trees, runs = _inventory()

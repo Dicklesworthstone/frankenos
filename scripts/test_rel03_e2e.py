@@ -230,6 +230,45 @@ class Rel03UnitTests(unittest.TestCase):
         dmpath.write_text(json.dumps(dmdoc), encoding="utf-8")
         self.assertEqual(rel03.verify_dsr_release(bundle_dup)["error_code"], "DuplicateQualificationCriterion")
 
+        # Duplicate JSON keys, symlinked artifacts, rogue evidence_files, multi-line .sha256,
+        # and fixture-signed qualifies_production_release=True must all fail closed.
+        bundle_dupkey = self.tmp / "dup-json-key"
+        rel03.assemble_dsr_release(bundle_dupkey, build_id="dsr-dk", source_commit="abc123")
+        (bundle_dupkey / "release_manifest.json").write_text('{"envelope":{},"envelope":{},"signature":"x"}', encoding="utf-8")
+        self.assertEqual(rel03.verify_dsr_release(bundle_dupkey)["error_code"], "MalformedManifest")
+
+        bundle_sym = self.tmp / "sym-art"
+        rel03.assemble_dsr_release(bundle_sym, build_id="dsr-sym", source_commit="abc123")
+        ext_target = self.tmp / "external-payload"
+        ext_target.write_bytes((bundle_sym / "fos-sdk.tar").read_bytes())
+        (bundle_sym / "fos-sdk.tar").unlink()
+        (bundle_sym / "fos-sdk.tar").symlink_to(ext_target)
+        self.assertEqual(rel03.verify_dsr_release(bundle_sym)["error_code"], "SymlinkNotPermitted")
+
+        bundle_ml = self.tmp / "multiline-sha"
+        rel03.assemble_dsr_release(bundle_ml, build_id="dsr-ml", source_commit="abc123")
+        sha_hex = rel03.sha256_file(bundle_ml / "fos-sdk.tar")
+        (bundle_ml / "fos-sdk.tar.sha256").write_text(f"{sha_hex}\nfos-sdk.tar\n", encoding="utf-8")
+        self.assertEqual(rel03.verify_dsr_release(bundle_ml)["error_code"], "ChecksumMismatch")
+
+        bundle_ev = self.tmp / "extra-ev"
+        rel03.assemble_dsr_release(bundle_ev, build_id="dsr-eev", source_commit="abc123")
+        evpath = bundle_ev / "release_manifest.json"
+        evdoc = json.loads(evpath.read_text(encoding="utf-8"))
+        evdoc["envelope"]["evidence_files"]["rogue.toml"] = "0" * 64
+        evdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, evdoc["envelope"])
+        evpath.write_text(json.dumps(evdoc), encoding="utf-8")
+        self.assertEqual(rel03.verify_dsr_release(bundle_ev)["error_code"], "UnexpectedEvidenceEntry")
+
+        bundle_prod = self.tmp / "dishonest-prod"
+        rel03.assemble_dsr_release(bundle_prod, build_id="dsr-prod", source_commit="abc123")
+        ppath = bundle_prod / "release_manifest.json"
+        pdoc = json.loads(ppath.read_text(encoding="utf-8"))
+        pdoc["envelope"]["qualifies_production_release"] = True
+        pdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, pdoc["envelope"])
+        ppath.write_text(json.dumps(pdoc), encoding="utf-8")
+        self.assertEqual(rel03.verify_dsr_release(bundle_prod)["error_code"], "DishonestReleaseQualification")
+
 
 def run_cli(args: list[str], canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()

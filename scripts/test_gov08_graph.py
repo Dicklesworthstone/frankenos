@@ -62,6 +62,22 @@ class GraphParseError(ValueError):
     """Raised on malformed plan task rows or malformed dependency specifications."""
 
 
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _strict_json_loads(raw: str) -> object:
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+
+
 def parse_plan_tasks(plan_text: str) -> dict[str, dict[str, object]]:
     """Extract §33.4 tasks and their declared direct dependencies from the plan markdown."""
     match = re.search(r"^### 33\.4 Tasks\n(.*?)(?=^### 33\.5|^## 34\.|\Z)", plan_text, re.M | re.S)
@@ -338,8 +354,8 @@ def verify_ucr_reciprocal_links(
                         if not line.strip():
                             continue
                         try:
-                            obj = json.loads(line)
-                        except json.JSONDecodeError:
+                            obj = _strict_json_loads(line)
+                        except ValueError:
                             continue
                         if isinstance(obj, dict) and isinstance(obj.get("id"), str):
                             idx[obj["id"]] = line
@@ -488,8 +504,8 @@ def main(argv: list[str] | None = None) -> int:
                 if not line.strip():
                     continue
                 try:
-                    row = json.loads(line)
-                except json.JSONDecodeError as exc:
+                    row = _strict_json_loads(line)
+                except ValueError as exc:
                     print(json.dumps(dict(status="failed", run=run_id, error=f"invalid JSONL line {line_no}: {exc}"), indent=2))
                     return 1
                 if not isinstance(row, dict):
@@ -609,6 +625,10 @@ class Gov08GraphUnitTests(unittest.TestCase):
             build_bead_graph([dict(id="b1", dependencies="not-a-list")])
         with self.assertRaises(GraphParseError):
             build_bead_graph([dict(id="b1", dependencies=["not-a-dict"])])
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"id":"b1","id":"b2"}')
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"id":"b1","x":NaN}')
 
     def test_rejects_disconnected_readiness_split(self) -> None:
         tasks = parse_plan_tasks(self.SAMPLE_PLAN)

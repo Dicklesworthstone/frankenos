@@ -445,8 +445,11 @@ impl SessionRuntime {
         else {
             return Err(SessionError::SessionNotFound);
         };
-        let total = self.sessions.as_slice()[pos].total_budget_units;
-        if unresolved > total {
+        let sess = self.sessions.as_slice()[pos];
+        if sess.state != SessionState::Active {
+            return Err(SessionError::SessionClosed);
+        }
+        if unresolved > sess.total_budget_units {
             return Err(SessionError::BudgetOvercommitted);
         }
         if let Some(sm) = self.sessions.get_mut(pos) {

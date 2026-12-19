@@ -656,14 +656,26 @@ impl DescriptorAliasManager {
                         },
                         budget,
                     ) {
-                        let _ = mgr.release(accounting, child_table, child_handle, budget);
+                        let mut rollback_budget = AllocBudget::unlimited();
+                        let _ = mgr.release(
+                            accounting,
+                            child_table,
+                            child_handle,
+                            &mut rollback_budget,
+                        );
                         return Err(err.into());
                     }
                     if let Err(err) =
                         ofd_map.try_push((parent_ofd_id, child_handle, new_ofd_id, 1), budget)
                     {
                         let _ = self.ofds.pop();
-                        let _ = mgr.release(accounting, child_table, child_handle, budget);
+                        let mut rollback_budget = AllocBudget::unlimited();
+                        let _ = mgr.release(
+                            accounting,
+                            child_table,
+                            child_handle,
+                            &mut rollback_budget,
+                        );
                         return Err(err.into());
                     }
                     new_ofd_id
@@ -936,20 +948,25 @@ impl DescriptorAliasManager {
                 return Err(DescriptorError::Object(ObjectError::Busy));
             }
         }
+        let mut released = 0usize;
+        while let Some(flight_entry) = self
+            .channels
+            .get(chan_id)
+            .expect("channel checked")
+            .peek_front()
+        {
+            mgr.release(accounting, flight_table, flight_entry.handle, budget)?;
+            let _ = self
+                .channels
+                .get_mut(chan_id)
+                .expect("channel checked")
+                .pop_front();
+            released += 1;
+        }
         self.channels
             .get_mut(chan_id)
             .expect("channel checked")
             .closed = true;
-        let mut released = 0usize;
-        while let Some(flight_entry) = self
-            .channels
-            .get_mut(chan_id)
-            .expect("channel checked")
-            .pop_front()
-        {
-            mgr.release(accounting, flight_table, flight_entry.handle, budget)?;
-            released += 1;
-        }
         Ok(released)
     }
 

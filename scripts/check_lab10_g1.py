@@ -1255,13 +1255,20 @@ def check_g1_receipts(receipts: list[dict[str, Any]], root: Path = ROOT) -> dict
             continue
         replay = CHECKERS[mid]("none")
         checked_states = rec.get("checked_states")
+        try:
+            bounds_match = (
+                json.dumps(rec.get("bounds"), sort_keys=True, allow_nan=False)
+                == json.dumps(replay["bounds"], sort_keys=True, allow_nan=False)
+            )
+        except (TypeError, ValueError):
+            bounds_match = False
         if (
             rec.get("status") != "passed"
             or rec.get("mutant") != "none"
             or type(checked_states) is not int
             or checked_states != replay["states_explored"]
             or rec.get("non_claims") != replay["non_claims"]
-            or json.dumps(rec.get("bounds"), sort_keys=True) != json.dumps(replay["bounds"], sort_keys=True)
+            or not bounds_match
         ):
             mismatches.append({"code": "ReplayMismatch", "model_id": mid})
 

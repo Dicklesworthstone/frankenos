@@ -815,6 +815,15 @@ class Agt14G3UnitTests(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             agt14.load_g3_thresholds(ROOT / "registries" / "nonexistent_thresholds.toml")
         self.assertEqual(str(ctx.exception), "MISSING_THRESHOLDS_REGISTRY")
+        with tempfile.TemporaryDirectory(prefix="fos-agt14-thr-") as td:
+            bad_thr = Path(td) / "bad_thresholds.toml"
+            bad_thr.write_text(
+                agt14.THRESHOLDS_PATH.read_text(encoding="utf-8").replace("schema_version = 1", "schema_version = true", 1),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx2:
+                agt14.load_g3_thresholds(bad_thr)
+            self.assertEqual(str(ctx2.exception), "INVALID_THRESHOLDS_REGISTRY")
 
     def test_fos_3qp4_extra_manual_repair_counted_separately_on_both_arms(self) -> None:
         base_out = agt14.evaluate_g3_suite(agt14.default_g3_suite())
@@ -918,6 +927,20 @@ class Agt14G3UnitTests(unittest.TestCase):
             r["latency_ms"] = 0
         out_mem_zero_lat = agt14.evaluate_g3_suite(s_mem_zero_lat)
         self.assertEqual((out_mem_zero_lat["status"], out_mem_zero_lat["code"]), ("failed", "PL_MEMORY_P95_LATENCY_UNMET"))
+
+        # 8. Swapped arm labels in auxiliary panels, NaN in orientation JSON, and non-list lab rows fail closed.
+        s_wrong_arm = agt14.default_g3_suite()
+        s_wrong_arm["panels"]["pl_memory"]["arms"]["frankenos_eidetic"]["records"][0]["arm"] = "ubuntu_equipped"
+        out_wrong_arm = agt14.evaluate_g3_suite(s_wrong_arm)
+        self.assertEqual((out_wrong_arm["status"], out_wrong_arm["code"]), ("failed", "WRONG_ARM"))
+
+        self.assertFalse(
+            agt14.orientation_reply_ok(
+                "lease_list_json",
+                b'{"ok":true,"tool_version":"fos 1.0.0","meta":{"schema":"fos.lease.list.v1"},"data":{"leases":[NaN]}}',
+            )
+        )
+        self.assertEqual(agt14.verify_lab_family_rows("not-a-list")["code"], "INVALID_LAB_FAMILY_ROW")  # type: ignore[arg-type]
 
     def test_fos_sxo6_omit_any_baseline_arm_rejected(self) -> None:
         # Direct evaluate_paired_arms empty baseline arm

@@ -187,8 +187,35 @@ pub fn load_static_elf64(
     ledger: &mut LoaderResourceLedger,
     budget: &mut AllocBudget,
 ) -> Result<StagedElfImage, ElfError> {
-    let res = parse_elf64_inner(
+    load_static_elf64_head(
         image,
+        image.len() as u64,
+        expected_isa,
+        page_size,
+        pie_load_bias,
+        allow_exec_stack,
+        ledger,
+        budget,
+    )
+}
+
+/// The same checks for a file of `file_len` bytes of which only the first,
+/// `head`, are in memory (`fos-a5chj`). The ELF header and the whole program
+/// header table must lie in `head`; every segment must lie in the file.
+#[allow(clippy::too_many_arguments)]
+pub fn load_static_elf64_head(
+    head: &[u8],
+    file_len: u64,
+    expected_isa: TargetIsa,
+    page_size: u64,
+    pie_load_bias: u64,
+    allow_exec_stack: bool,
+    ledger: &mut LoaderResourceLedger,
+    budget: &mut AllocBudget,
+) -> Result<StagedElfImage, ElfError> {
+    let res = parse_elf64_inner(
+        head,
+        file_len,
         expected_isa,
         page_size,
         pie_load_bias,
@@ -215,12 +242,16 @@ pub fn release_staged_elf(staged: StagedElfImage, ledger: &mut LoaderResourceLed
 
 fn parse_elf64_inner(
     image: &[u8],
+    file_len: u64,
     expected_isa: TargetIsa,
     page_size: u64,
     pie_load_bias: u64,
     allow_exec_stack: bool,
     budget: &mut AllocBudget,
 ) -> Result<StagedElfImage, ElfError> {
+    if (image.len() as u64) > file_len {
+        return Err(ElfError::TruncatedImage);
+    }
     if page_size == 0 || !page_size.is_power_of_two() || !pie_load_bias.is_multiple_of(page_size) {
         return Err(ElfError::SegmentAlignmentMismatch);
     }
@@ -300,7 +331,7 @@ fn parse_elf64_inner(
                 let f_end = p_offset
                     .checked_add(p_filesz)
                     .ok_or(ElfError::SegmentFileOverrun)?;
-                if f_end > image.len() as u64 {
+                if f_end > file_len {
                     return Err(ElfError::SegmentFileOverrun);
                 }
                 let align = if p_align == 0 { 1 } else { p_align };
@@ -325,7 +356,7 @@ fn parse_elf64_inner(
                 let file_end = p_offset
                     .checked_add(p_filesz)
                     .ok_or(ElfError::SegmentFileOverrun)?;
-                if file_end > image.len() as u64 {
+                if file_end > file_len {
                     return Err(ElfError::SegmentFileOverrun);
                 }
                 if p_align != 0 && !p_align.is_power_of_two() {
@@ -447,11 +478,11 @@ impl InitialUserStack {
 /// `fos-9wgp`: Build the exact System V initial user stack (`argc`, `argv`, `NULL`, `envp`, `NULL`,
 /// `auxv`, `AT_NULL`), handling empty argument entries cleanly and guaranteeing `initial_sp % 16 == 0`!
 #[allow(clippy::too_many_arguments)]
-pub fn build_initial_stack(
+pub fn build_initial_stack<S: AsRef<[u8]>>(
     staged: &StagedElfImage,
     stack_top: u64,
-    argv: &[&str],
-    envp: &[&str],
+    argv: &[S],
+    envp: &[S],
     vdso_base: u64,
     random_bytes: [u8; 16],
     budget: &mut AllocBudget,
@@ -467,8 +498,8 @@ pub fn build_initial_stack(
     // Place argv & envp NUL-terminated string bytes (empty strings still get a valid 1-byte NUL VA!).
     let mut argv_ptrs =
         FallibleVec::try_with_capacity(argv.len(), budget).map_err(|_| ElfError::OutOfMemory)?;
-    for &a in argv {
-        let sz = (a.len() as u64) + 1;
+    for a in argv {
+        let sz = (a.as_ref().len() as u64) + 1;
         sp = sp.checked_sub(sz).ok_or(ElfError::StackOverflow)?;
         argv_ptrs
             .try_push(sp, budget)
@@ -476,8 +507,8 @@ pub fn build_initial_stack(
     }
     let mut envp_ptrs =
         FallibleVec::try_with_capacity(envp.len(), budget).map_err(|_| ElfError::OutOfMemory)?;
-    for &e in envp {
-        let sz = (e.len() as u64) + 1;
+    for e in envp {
+        let sz = (e.as_ref().len() as u64) + 1;
         sp = sp.checked_sub(sz).ok_or(ElfError::StackOverflow)?;
         envp_ptrs
             .try_push(sp, budget)

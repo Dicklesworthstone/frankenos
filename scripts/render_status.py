@@ -79,8 +79,16 @@ def load_gate_report(path: Path | None) -> dict:
         if len(pairs) != len(dict(pairs)):
             raise StatusError("GateReport", "lanes", "DuplicateKey")
         return dict(pairs)
+
+    def reject_constant(token):
+        raise StatusError("GateReport", "lanes", f"NonFiniteConstant:{token}")
+
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        raw = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=unique,
+            parse_constant=reject_constant,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise StatusError("GateReport", path.name, "ParseError") from exc
     if not isinstance(raw, dict):

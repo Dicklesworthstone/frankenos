@@ -465,11 +465,15 @@ class Frm01UnitTests(unittest.TestCase):
             manifest["bootinfo_sha256"] = sha256_bytes(wire)
             updated = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
             duplicate = b'{"slot_id":1,' + fx["manifest_bytes"][1:]
+            nan_manifest = b'{"nan_probe":NaN,' + fx["manifest_bytes"][1:]
             for code, record in (
                 ("DumpableLoaderTransfer", dict(fx, bootinfo=wire, manifest_bytes=updated,
                                                 signature=frm01.sign_manifest(updated))),
                 ("MalformedManifest", dict(fx, manifest_bytes=duplicate,
                                            signature=frm01.sign_manifest(duplicate))),
+                ("MalformedManifest", dict(fx, manifest_bytes=nan_manifest,
+                                           signature=frm01.sign_manifest(nan_manifest))),
+                ("MalformedFixture", []),
                 ("SignatureMismatch", dict(fx, signature="é" * 64)),
             ):
                 with self.subTest(arch=arch, page=page, code=code):

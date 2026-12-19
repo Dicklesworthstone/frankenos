@@ -670,12 +670,51 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
         ]
         observed_rc, diag, rep = run_checker(binary, case_dir, rows)
         reasons = {(f["reason"], f["edge"]) for f in (rep or {}).get("findings", [])}
-        matched = (
+        base_ok = (
             observed_rc == 1
             and ("SameCratePolicyBypass", "fos-nucleus-region::warden") in reasons
             and ("UnauthorizedKernelModule", "fos-nucleus-region::stealth_billing_policy") in reasons
         )
-        detail = diag
+
+        # Regression: #[path] / #[cfg_attr(..., path = ...)] smuggling under an authorized module name,
+        # self::/super:: misplaced module imports/paths, inline unprefixed std::, and macro std smuggling.
+        ev_dir = case_dir / "evasion_controls"
+        write_fixture(
+            ev_dir,
+            "crates/nucleus/fos-nucleus-region/src/lib.rs",
+            '#![no_std]\n'
+            '#[path = "warden.rs"]\npub mod bootfs;\n'
+            '#[cfg_attr(all(), path = "elf_loader.rs")]\npub mod channel;\n'
+            'use self::warden::PolicyDecision;\n'
+            'pub fn leak_std() { let _ = std::fs::read("x"); }\n'
+            'macro_rules! smuggle_std { ($c:ident) => { use $c::fs; }; }\n'
+            'smuggle_std!(std);\n',
+        )
+        write_fixture(
+            ev_dir,
+            "crates/nucleus/fos-nucleus-region/src/vfs.rs",
+            "use super::warden::PolicyDecision;\n"
+            "pub fn inline_leak() { let _ = super::elf_loader::load(); }\n",
+        )
+        ev_rows = [
+            ("fos-nucleus-region", "lib", "fos_nucleus_region", "Native", "x86_64-unknown-uefi", "0", "fos_frame_sync", "crate", "crates/nucleus/fos-nucleus-region/src/lib.rs"),
+        ]
+        ev_rc, ev_diag, ev_rep = run_checker(binary, ev_dir, ev_rows)
+        ev_findings = (ev_rep or {}).get("findings", [])
+        ev_edges = {(f["reason"], f["edge"]) for f in ev_findings}
+        evasion_ok = (
+            ev_rc == 1
+            and ("SameCratePolicyBypass", "fos-nucleus-region::bootfs") in ev_edges
+            and ("GraftInKernelCrate", "fos-nucleus-region::channel") in ev_edges
+            and ("SameCratePolicyBypass", "fos-nucleus-region->self::warden::PolicyDecision") in ev_edges
+            and ("SameCratePolicyBypass", "fos-nucleus-region->super::warden::PolicyDecision") in ev_edges
+            and ("GraftInKernelCrate", "fos-nucleus-region->super::elf_loader::load") in ev_edges
+            and ("ForbiddenLayerImport", "fos-nucleus-region->std::fs::read") in ev_edges
+            and any(f["reason"] == "MacroBypassImport" and "std" in f["edge"] for f in ev_findings)
+        )
+        matched = base_ok and evasion_ok
+        observed_rc = 1 if matched else 0
+        detail = f"base=[{diag}] evasion=[{ev_diag}]"
 
     elif case_id == "negative-boot-uses-misplaced-service-mod":
         write_fixture(
@@ -773,11 +812,63 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
         ]
         observed_rc, diag, rep = run_checker(binary, case_dir, rows)
         wardend_findings = [f for f in (rep or {}).get("findings", []) if f["package"] == "wardend"]
-        matched = observed_rc == 1 and any(
+        base_ok = observed_rc == 1 and any(
             f["reason"] == "ForbiddenServiceReexport" and "fos_nucleus_object::ObjectManager" in f["edge"]
             for f in wardend_findings
         )
-        detail = diag
+
+        # Regression: inline qualified path without `use`, 2-hop non-`crate::` relative re-export,
+        # and intra-crate `super::bridge::...` inline qualified path.
+        inline_dir = case_dir / "inline_and_relative_reexport"
+        write_fixture(
+            inline_dir,
+            "crates/services/fos-svc-helper/src/inner.rs",
+            "pub use fos_nucleus_object::ObjectManager as HiddenCap;\n",
+        )
+        write_fixture(
+            inline_dir,
+            "crates/services/fos-svc-helper/src/lib.rs",
+            "pub mod inner;\npub use inner::HiddenCap as PublicCap;\n",
+        )
+        write_fixture(
+            inline_dir,
+            "crates/services/wardend/src/lib.rs",
+            "pub mod caller;\npub fn direct() { let _ = fos_svc_helper::PublicCap::new(); }\n",
+        )
+        write_fixture(
+            inline_dir,
+            "crates/services/wardend/src/bridge.rs",
+            "pub use fos_nucleus_object as hidden;\n",
+        )
+        write_fixture(
+            inline_dir,
+            "crates/services/wardend/src/caller.rs",
+            "pub fn via_super() { let _ = super::bridge::hidden::ObjectManager::new(); }\n",
+        )
+        in_rows = [
+            ("fos-svc-helper", "lib", "fos_svc_helper", "Hosted", "host", "0", "fos_sdk", "crate", "crates/services/fos-svc-helper/src/lib.rs"),
+            ("wardend", "lib", "wardend", "Hosted", "host", "0", "fos_sdk,fos_svc_helper", "crate", "crates/services/wardend/src/lib.rs"),
+        ]
+        in_rc, in_diag, in_rep = run_checker(binary, inline_dir, in_rows)
+        in_wardend = [f for f in (in_rep or {}).get("findings", []) if f["package"] == "wardend"]
+        inline_ok = (
+            in_rc == 1
+            and any(
+                f["reason"] == "TransitiveForbiddenImport"
+                and "fos_nucleus_object::ObjectManager" in f["edge"]
+                and "fos_svc_helper::PublicCap::new" in f["edge"]
+                for f in in_wardend
+            )
+            and any(
+                f["reason"] == "TransitiveForbiddenImport"
+                and "fos_nucleus_object::ObjectManager" in f["edge"]
+                and "super::bridge::hidden::ObjectManager::new" in f["edge"]
+                for f in in_wardend
+            )
+        )
+        matched = base_ok and inline_ok
+        observed_rc = 1 if matched else 0
+        detail = f"base=[{diag}] inline=[{in_diag}]"
 
     elif case_id == "negative-macro-bypass-raw-and-expanded":
         raw_src = write_fixture(
@@ -1110,14 +1201,26 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
         rc_man, diag_man, _ = run_checker(
             binary, case_dir, rows, extra_args=["--placement-manifest", str(case_dir / "absent.toml")]
         )
-        observed_rc = 2 if (rc_sym == 2 and rc_man == 2) else 1
+        # Regression: intermediate symlinked directory inside workspace root must also fail closed (rc=2).
+        dir_sym_case = case_dir / "intermediate_dir_symlink"
+        real_dir_file = write_fixture(dir_sym_case, "real_src/lib.rs", "pub fn ok() {}\n")
+        link_parent = dir_sym_case / "crates/services/wardend"
+        link_parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(real_dir_file.parent, link_parent / "src")
+        dir_sym_rows = [
+            ("wardend", "lib", "wardend", "Hosted", "host", "0", "-", "crate", "crates/services/wardend/src/lib.rs"),
+        ]
+        rc_dir_sym, diag_dir_sym, _ = run_checker(binary, dir_sym_case, dir_sym_rows)
+        observed_rc = 2 if (rc_sym == 2 and rc_man == 2 and rc_dir_sym == 2) else 1
         matched = (
             rc_sym == 2
             and "status=unavailable" in diag_sym
+            and rc_dir_sym == 2
+            and "status=unavailable" in diag_dir_sym
             and rc_man == 2
             and "reason=MissingManifest" in diag_man
         )
-        detail = f"symlink=[{diag_sym}] missing_manifest=[{diag_man}]"
+        detail = f"symlink=[{diag_sym}] dir_symlink=[{diag_dir_sym}] missing_manifest=[{diag_man}]"
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     return {

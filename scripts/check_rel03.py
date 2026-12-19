@@ -130,7 +130,9 @@ def sign_artifact_record(
 
 
 def sign_bundle_envelope(key: bytes, envelope_body: dict[str, Any]) -> str:
-    canonical = json.dumps(envelope_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canonical = json.dumps(
+        envelope_body, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
     return hmac.new(key, b"FOS-REL03-BUNDLE-ENV-V1\0" + canonical, hashlib.sha256).hexdigest()
 
 
@@ -369,9 +371,27 @@ def _default_source_commit() -> str:
 
 
 def _load_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if path.is_symlink():
+        return None, f"{path.name}: symlink not permitted"
+
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_reject_constant,
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         return None, f"{path.name}: {exc}"
     if not isinstance(parsed, dict):
         return None, f"{path.name}: expected JSON object"
@@ -399,6 +419,8 @@ def verify_dsr_release(
         }
 
     manifest_path = bundle_dir / "release_manifest.json"
+    if manifest_path.is_symlink():
+        return fail("SymlinkNotPermitted", f"symlink release manifest not permitted: {manifest_path}", "manifest")
     if not manifest_path.is_file():
         return {
             "status": "did-not-run",
@@ -420,11 +442,20 @@ def verify_dsr_release(
         return fail("MalformedManifest", "missing envelope or signature", "manifest")
 
     # 1. Verify outer bundle signature and schema.
-    expected_env_sig = sign_bundle_envelope(signing_key, env_body)
+    try:
+        expected_env_sig = sign_bundle_envelope(signing_key, env_body)
+    except ValueError as exc:
+        return fail("MalformedManifest", f"envelope cannot be canonically encoded: {exc}", "manifest")
     if not _const_eq(expected_env_sig, env_sig):
         return fail("BundleSignatureInvalid", "outer release manifest signature mismatch", "manifest")
     if type(env_body.get("schema")) is not int or env_body["schema"] != 1:
         return fail("MalformedManifest", f"unsupported manifest schema {env_body.get('schema')!r}", "manifest")
+    if signing_key == FIXTURE_DSR_SIGNING_KEY and env_body.get("qualifies_production_release") is not False:
+        return fail(
+            "DishonestReleaseQualification",
+            "fixture-signed bundle must set qualifies_production_release=false",
+            "manifest",
+        )
 
     # 2. Enforce Standing Policy: DSR Only — Never GitHub Actions!
     raw_prov = env_body.get("provenance_tool")
@@ -443,6 +474,9 @@ def verify_dsr_release(
         )
 
     # 3. Verify all required §32.9 artifacts and evidence files exist (`fos-fyhu`).
+    for name in REQUIRED_ARTIFACTS:
+        if (bundle_dir / name).is_symlink():
+            return fail("SymlinkNotPermitted", f"symlink artifact not permitted: {name}", "artifacts")
     missing_art = [name for name in REQUIRED_ARTIFACTS if not (bundle_dir / name).is_file()]
     raw_declared_missing = env_body.get("missing_artifacts")
     if not isinstance(raw_declared_missing, list) or not all(
@@ -460,7 +494,10 @@ def verify_dsr_release(
         )
 
     for ev_name in REQUIRED_EVIDENCE_FILES:
-        if not (bundle_dir / ev_name).is_file():
+        ev_path = bundle_dir / ev_name
+        if ev_path.is_symlink():
+            return fail("SymlinkNotPermitted", f"symlink evidence file not permitted: {ev_name}", "evidence")
+        if not ev_path.is_file():
             return fail("MissingEvidenceFile", f"missing required evidence file {ev_name}", "evidence")
 
     for field in ("build_id", "source_commit", "candidate_digest", "build_witness_root"):
@@ -490,6 +527,14 @@ def verify_dsr_release(
     declared_evidence = env_body.get("evidence_files")
     if not isinstance(declared_evidence, dict):
         return fail("MalformedManifest", "missing evidence_files map", "evidence")
+    expected_ev_keys = {"constellation.lock", "unsafe_ledger.toml", "c_census.toml", "qualification_table.json"}
+    extra_ev = sorted(set(declared_evidence.keys()) - expected_ev_keys)
+    if extra_ev:
+        return fail(
+            "UnexpectedEvidenceEntry",
+            f"unexpected manifest evidence_files entries: {extra_ev}",
+            "evidence",
+        )
     for ev_name in ("constellation.lock", "unsafe_ledger.toml", "c_census.toml", "qualification_table.json"):
         actual_ev_sha = sha256_file(bundle_dir / ev_name)
         if not _const_eq(actual_ev_sha, declared_evidence.get(ev_name)):
@@ -598,20 +643,24 @@ def verify_dsr_release(
         art_path = bundle_dir / name
         sha_path = bundle_dir / f"{name}.sha256"
         sig_path = bundle_dir / f"{name}.sig.json"
+        if sha_path.is_symlink() or sig_path.is_symlink():
+            return fail("SymlinkNotPermitted", f"symlink sidecar not permitted for {name}", "sidecar")
         if not sha_path.is_file() or not sig_path.is_file():
             return fail("MissingSidecar", f"missing checksum or signature sidecar for {name}", "sidecar")
 
         actual_sha = sha256_file(art_path)
         try:
-            sha_line = sha_path.read_text(encoding="utf-8").strip().split()
+            sha_raw = sha_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             return fail("ChecksumMismatch", f"{name}.sha256 unreadable: {exc}", "checksum")
+        sha_lines = sha_raw.splitlines()
+        sha_line = sha_lines[0].strip().split() if len(sha_lines) == 1 else []
         if len(sha_line) != 2 or not _const_eq(sha_line[0], actual_sha) or sha_line[1] != name:
             return fail("ChecksumMismatch", f"{name}.sha256 does not match disk bytes", "checksum")
         if not _const_eq(env_artifacts.get(name), actual_sha):
             return fail("ManifestChecksumMismatch", f"manifest digest mismatch for {name}", "checksum")
         qrow = rows_by_criterion.get(f"artifact:{name}")
-        if not qrow or qrow.get("verdict") != "passed" or qrow.get("sha256") != actual_sha:
+        if not qrow or qrow.get("verdict") != "passed" or not _const_eq(qrow.get("sha256"), actual_sha):
             return fail(
                 "IncompleteQualificationTable",
                 f"qualification_table missing matching passed row for artifact:{name}",

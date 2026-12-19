@@ -113,7 +113,7 @@ impl SignalProcess {
     }
 
     pub fn queue_signal(&mut self, sig: u8) {
-        if sig == 0 || sig > 64 {
+        if sig == 0 || sig > 64 || matches!(self.state, ProcRunState::Terminated(_)) {
             return;
         }
         if sig == SIGCONT {
@@ -122,7 +122,9 @@ impl SignalProcess {
             if matches!(self.state, ProcRunState::Stopped(_)) {
                 self.state = ProcRunState::Running;
             }
-            self.delivered_log.push(SIGCONT);
+            if !self.handlers.contains_key(&SIGCONT) {
+                self.delivered_log.push(SIGCONT);
+            }
         }
         self.pending_mask |= sig_bit(sig);
     }
@@ -133,7 +135,12 @@ impl SignalProcess {
         if matches!(self.state, ProcRunState::Terminated(_)) {
             return None;
         }
-        let deliverable = self.pending_mask & !self.blocked_mask;
+        let deliverable = if matches!(self.state, ProcRunState::Stopped(_)) {
+            // POSIX: a stopped process delivers ONLY SIGKILL until SIGCONT resumes it.
+            self.pending_mask & sig_bit(SIGKILL)
+        } else {
+            self.pending_mask & !self.blocked_mask
+        };
         if deliverable == 0 {
             return None;
         }
@@ -243,10 +250,16 @@ impl ControllingSession {
     /// Deliver a terminal-generated signal (`SIGINT`, `SIGTSTP`, `SIGQUIT`) STRICTLY to
     /// the foreground process group selected at the moment of the event (`fos-1onx`, `fos-jsup`).
     pub fn send_terminal_signal(&mut self, sig: u8) -> Vec<u64> {
+        if self.hung_up {
+            return Vec::new();
+        }
         let mut recipients = Vec::new();
         let target_pgid = self.fg_pgid;
         for proc_state in self.procs.values_mut() {
-            if proc_state.sid == self.sid && proc_state.pgid == target_pgid {
+            if proc_state.sid == self.sid
+                && proc_state.pgid == target_pgid
+                && !matches!(proc_state.state, ProcRunState::Terminated(_))
+            {
                 proc_state.queue_signal(sig);
                 let _ = proc_state.deliver_next();
                 recipients.push(proc_state.pid);
@@ -278,7 +291,8 @@ impl ControllingSession {
         self.hung_up = true;
         let mut notified = BTreeSet::new();
         for proc_state in self.procs.values_mut() {
-            if proc_state.sid != self.sid {
+            if proc_state.sid != self.sid || matches!(proc_state.state, ProcRunState::Terminated(_))
+            {
                 continue;
             }
             let was_stopped = matches!(proc_state.state, ProcRunState::Stopped(_));

@@ -306,6 +306,24 @@ fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
     Some(acc)
 }
 
+fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first == b' ' || first == b'\t' {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last == b' ' || last == b'\t' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 /// `fos-p3cu`: BusyBox HTTP/1.1 fetch client reassembling arbitrarily fragmented TCP response
 /// chunks over `GraftStreamSocket`, verifying status line + `Content-Length` + complete body!
 pub fn run_busybox_http_fetch(
@@ -338,20 +356,56 @@ pub fn run_busybox_http_fetch(
     let headers = &data[..hdr_end];
     let body_slice = &data[hdr_end + 4..];
 
-    // Parse HTTP/1.1 status code ("HTTP/1.1 200 OK")
-    if headers.len() < 12 || !headers.starts_with(b"HTTP/1.") {
+    // Parse HTTP/1.x status line strictly ("HTTP/1.1 200 OK")
+    let status_end = find_subslice(headers, b"\r\n").ok_or(GraftSockError::HttpMalformed)?;
+    let status_line = &headers[..status_end];
+    if status_line.len() < 12
+        || !status_line.starts_with(b"HTTP/1.")
+        || !matches!(status_line[7], b'0' | b'1')
+        || status_line[8] != b' '
+        || (status_line.len() > 12 && status_line[12] != b' ')
+    {
         return Err(GraftSockError::HttpMalformed);
     }
-    let status_val = parse_ascii_usize(&headers[9..12]).ok_or(GraftSockError::HttpMalformed)?;
+    let status_val = parse_ascii_usize(&status_line[9..12]).ok_or(GraftSockError::HttpMalformed)?;
     let status_code = u16::try_from(status_val).map_err(|_| GraftSockError::HttpMalformed)?;
 
-    // Parse Content-Length header!
-    let cl_marker = b"Content-Length: ";
-    let cl_pos = find_subslice(headers, cl_marker).ok_or(GraftSockError::HttpMalformed)?;
-    let after_cl = &headers[cl_pos + cl_marker.len()..];
-    let line_end = find_subslice(after_cl, b"\r\n").unwrap_or(after_cl.len());
-    let content_length =
-        parse_ascii_usize(&after_cl[..line_end]).ok_or(GraftSockError::HttpMalformed)?;
+    // Parse header lines strictly per RFC 9112:
+    // - case-insensitive header names
+    // - reject whitespace in header field names (e.g. `Content-Length :`)
+    // - reject duplicate Content-Length and any Transfer-Encoding (anti-smuggling)
+    let mut content_length: Option<usize> = None;
+    let mut rest = &headers[status_end + 2..];
+    while !rest.is_empty() {
+        let (line, next) = match find_subslice(rest, b"\r\n") {
+            Some(pos) => (&rest[..pos], &rest[pos + 2..]),
+            None => (rest, &[][..]),
+        };
+        let colon = line
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or(GraftSockError::HttpMalformed)?;
+        let name = &line[..colon];
+        if name.is_empty()
+            || name
+                .iter()
+                .any(|&b| b <= b' ' || b >= 0x7f)
+        {
+            return Err(GraftSockError::HttpMalformed);
+        }
+        let val = trim_http_ows(&line[colon + 1..]);
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            return Err(GraftSockError::HttpMalformed);
+        }
+        if name.eq_ignore_ascii_case(b"content-length") {
+            if content_length.is_some() {
+                return Err(GraftSockError::HttpMalformed);
+            }
+            content_length = Some(parse_ascii_usize(val).ok_or(GraftSockError::HttpMalformed)?);
+        }
+        rest = next;
+    }
+    let content_length = content_length.ok_or(GraftSockError::HttpMalformed)?;
 
     if body_slice.len() < content_length {
         return Err(GraftSockError::HttpTruncated);
