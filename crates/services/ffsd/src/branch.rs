@@ -734,7 +734,7 @@ impl BranchStack {
         let v_ino = self
             .resolve_path_v_ino(src)
             .ok_or_else(|| BranchError::NotFound(src.to_string()))?;
-        if src == dst {
+        if src == dst || self.resolve_path_v_ino(dst) == Some(v_ino) {
             return Ok(true);
         }
         let old_dst_info = self
@@ -884,10 +884,18 @@ impl BranchStack {
                     kind: DiffKind::Deleted,
                 }),
                 (true, Some(v_ino)) => {
-                    let meta_only = self
-                        .upper_nodes
-                        .get(&v_ino)
-                        .is_some_and(|u| u.data.is_none());
+                    let same_base_ino = self
+                        .base
+                        .links
+                        .get(path)
+                        .and_then(|l| self.origin_index.get(l))
+                        .copied()
+                        == Some(v_ino);
+                    let meta_only = same_base_ino
+                        && self
+                            .upper_nodes
+                            .get(&v_ino)
+                            .is_some_and(|u| u.data.is_none());
                     entries.push(DiffEntry {
                         path: path.to_string(),
                         kind: if meta_only {

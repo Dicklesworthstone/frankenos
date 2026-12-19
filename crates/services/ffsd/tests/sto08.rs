@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use ffsd::branch::{
-    BaseLayer, BranchError, BranchStack, RenameCrashStage, SealPhase, three_way_merge,
+    BaseLayer, BranchError, BranchStack, DiffKind, RenameCrashStage, SealPhase, three_way_merge,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -133,6 +133,43 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
     assert_eq!(merged_hl.merged_files["shared/a.txt"].0, 0o600);
     assert_eq!(merged_hl.merged_files["shared/b.txt"].0, 0o600);
     assert_eq!(left_hl.used_upper_bytes(), 0);
+
+    // Regression: POSIX rename between hard links to the SAME inode is a no-op keeping both links!
+    let mut same_hl = BranchStack::from_frozen_base(sample_base(), 8192);
+    assert!(
+        same_hl
+            .rename_with_whiteout_journaled("shared/a.txt", "shared/b.txt", None)
+            .unwrap()
+    );
+    assert_eq!(same_hl.stat("shared/a.txt").unwrap().nlink, 2);
+    assert_eq!(same_hl.stat("shared/b.txt").unwrap().nlink, 2);
+    assert_eq!(same_hl.read_file("shared/a.txt").unwrap(), b"LOWER-HARDLINK-PAYLOAD");
+    assert_eq!(same_hl.used_upper_bytes(), 0);
+
+    // Regression: renaming a metadata-only copied-up file over another base file MUST report Modified, not MetadataOnly!
+    let mut meta_over = BranchStack::from_frozen_base(sample_base(), 8192);
+    meta_over.chmod("shared/a.txt", 0o600).unwrap();
+    assert!(
+        meta_over
+            .rename_with_whiteout_journaled("shared/a.txt", "rename/orig.txt", None)
+            .unwrap()
+    );
+    assert_eq!(meta_over.read_file("rename/orig.txt").unwrap(), b"LOWER-HARDLINK-PAYLOAD");
+    let diff_over = meta_over.incremental_diff();
+    assert_eq!(
+        diff_over
+            .iter()
+            .find(|e| e.path == "rename/orig.txt")
+            .map(|e| &e.kind),
+        Some(&DiffKind::Modified)
+    );
+    assert_eq!(
+        diff_over
+            .iter()
+            .find(|e| e.path == "shared/b.txt")
+            .map(|e| &e.kind),
+        Some(&DiffKind::MetadataOnly)
+    );
 
     // `fos-hfox`: disjoint edits on opposite branches + conflict on one path verified against independent full walk!
     let base = sample_base();
