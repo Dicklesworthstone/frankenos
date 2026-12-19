@@ -150,6 +150,8 @@ def complete(log, manifest, decode, interrupted):
         if not line.startswith("row=gov09 "):
             raise ValueError("unexpected MIR row")
         row = decode(line.partition(" ")[2])
+        if not isinstance(row, dict):
+            raise ValueError("malformed MIR row")
         step = row["step"]
         if type(step) is not int or not 1 <= step <= count or step in seen:
             raise ValueError("duplicate or unknown MIR step")
@@ -172,7 +174,8 @@ def complete(log, manifest, decode, interrupted):
                 or not diagnostic(case, code, tokens, row["diagnostic"], receipts)):
             raise ValueError(f"invalid MIR observation at step {step}")
     if summary is not None and (
-            type(summary["passed"]) is not int or type(summary["expected"]) is not int
+            not isinstance(summary, dict)
+            or type(summary.get("passed")) is not int or type(summary.get("expected")) is not int
             or summary != dict(run=run, attempt=identity[0], tree=identity[1], embedding="Static",
                                expected=count, passed=count, failed=[], unrun=[], duplicates=[],
                                foreign=[], events="events.jsonl", replay_cmd=REPLAY)):
@@ -245,6 +248,8 @@ def complete_g1(log, manifest, decode, interrupted):
         if not line.startswith("row=gov09-g1 "):
             raise ValueError("unexpected G1 row")
         row = decode(line.partition(" ")[2])
+        if not isinstance(row, dict):
+            raise ValueError("malformed G1 row")
         step = row["step"]
         if type(step) is not int or not 1 <= step <= count or step in seen:
             raise ValueError("duplicate or unknown G1 step")
@@ -271,7 +276,8 @@ def complete_g1(log, manifest, decode, interrupted):
                 or not all(tok in row["diagnostic"] for tok in tokens)):
             raise ValueError(f"invalid G1 observation at step {step}")
     if summary is not None and (
-            type(summary["passed"]) is not int or type(summary["expected"]) is not int
+            not isinstance(summary, dict)
+            or type(summary.get("passed")) is not int or type(summary.get("expected")) is not int
             or summary != dict(run=identity[0], tree=identity[2], embedding="Static",
                                expected=count, passed=count, failed=[], unrun=[], duplicates=[],
                                foreign=[], events="events.jsonl", replay_cmd=G1_REPLAY)):
@@ -308,6 +314,8 @@ def judge_g2(log, rc, manifest, decode, interrupted):
             summary = decode(lines.pop().partition(" ")[2])
         except (ValueError, KeyError, TypeError):
             return "failed"
+        if not isinstance(summary, dict):
+            return "failed"
     count = len(G2_CASES)
     if not lines:
         if rc == 1 or rc == 0:
@@ -327,6 +335,8 @@ def judge_g2(log, rc, manifest, decode, interrupted):
         try:
             row = decode(line.partition(" ")[2])
         except (ValueError, KeyError, TypeError):
+            return "failed"
+        if not isinstance(row, dict):
             return "failed"
         step = row.get("step")
         if type(step) is not int or not 1 <= step <= count or step in seen:

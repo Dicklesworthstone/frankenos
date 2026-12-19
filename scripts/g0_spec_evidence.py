@@ -500,7 +500,12 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if summary is not None:
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed g0-specs summary")
-            if summary["passed"] != 0 or summary["expected"] != count:
+            if (
+                type(summary["passed"]) is not int
+                or type(summary["expected"]) is not int
+                or summary["passed"] != 0
+                or summary["expected"] != count
+            ):
                 raise ValueError("forged g0-specs summary for zero rows")
         return False
 

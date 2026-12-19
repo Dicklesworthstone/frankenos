@@ -108,7 +108,12 @@ def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
         if summary is not None:
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("invalid AGT.01 summary")
-            if summary["passed"] != 0 or summary["expected"] != count:
+            if (
+                type(summary["passed"]) is not int
+                or type(summary["expected"]) is not int
+                or summary["passed"] != 0
+                or summary["expected"] != count
+            ):
                 raise ValueError("forged AGT.01 summary for zero rows")
         return False
 
