@@ -108,13 +108,17 @@ def build_clean_fixture() -> dict[str, Any]:
     }
 
 
-def _writable_alias_count(obj: dict[str, Any]) -> int:
-    return (
-        int(obj.get("writable_cpu_aliases", 0))
-        + int(obj.get("writable_handle_aliases", 0))
-        + int(obj.get("writable_dma_aliases", 0))
-        + int(obj.get("writable_pager_aliases", 0))
-    )
+def _has_writable_alias_or_invalid(obj: dict[str, Any]) -> bool:
+    for field in (
+        "writable_cpu_aliases",
+        "writable_handle_aliases",
+        "writable_dma_aliases",
+        "writable_pager_aliases",
+    ):
+        val = obj.get(field, 0)
+        if isinstance(val, bool) or not isinstance(val, int) or val != 0:
+            return True
+    return False
 
 
 def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
@@ -148,7 +152,7 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
         return _refuse("RevokedSigningKey", f"key {cert_body['key_id']} is revoked")
     if now_epoch > int(cert_body["expires_epoch"]):
         return _refuse("ExpiredReleaseKey", f"expired at {cert_body['expires_epoch']}")
-    if cert_body["key_digest"] != sha256_bytes(release_key):
+    if not hmac.compare_digest(str(cert_body.get("key_digest", "")), sha256_bytes(release_key)):
         return _refuse("ReleaseKeyDigestMismatch", "release key does not match cert")
 
     manifest = fixture["manifest"]
@@ -165,9 +169,9 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
         )
 
     # `fos-xzlj`: verify immutable executable & interpreter digests BEFORE activation!
-    if fixture.get("observed_artifact_digest") != m_body["artifact_digest"]:
+    if not hmac.compare_digest(str(fixture.get("observed_artifact_digest", "")), str(m_body.get("artifact_digest", ""))):
         return _refuse("ArtifactDigestMismatch", "observed artifact digest differs from sealed manifest")
-    if fixture.get("observed_interpreter_digest") != m_body["interpreter_digest"]:
+    if not hmac.compare_digest(str(fixture.get("observed_interpreter_digest", "")), str(m_body.get("interpreter_digest", ""))):
         return _refuse("InterpreterDigestMismatch", "observed interpreter digest changed after manifest seal")
 
     # Phase 1: check sealed source & zero writable aliases (`FOS-INV-11`, §9.3).
@@ -176,7 +180,7 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
         return _refuse("SourceObjectIdMismatch", "check object_id differs from manifest")
     if obj_check.get("sealed") is not True:
         return _refuse("UnsealedExecutableSource", "source object is not sealed at check")
-    if _writable_alias_count(obj_check) > 0:
+    if _has_writable_alias_or_invalid(obj_check):
         return _refuse("WritableAliasPresent", "FOS-INV-11 forbids writable aliases on executable source")
     if int(obj_check["sealed_generation"]) != int(m_body["sealed_generation"]):
         return _refuse("ManifestSealedGenerationMismatch", "source sealed_generation differs from manifest")
@@ -191,15 +195,20 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
     token_mac = sign_mac(admission_key, "FOS-ADMISSION-TOKEN-V1", token_body)
 
     # Phase 2: bind candidate RX mapping to exact sealed generation & W^X (`fos-uvkq`).
-    perms = str(fixture.get("requested_mapping_perms", "RX"))
-    if "W" in perms and "X" in perms:
+    raw_perms = fixture.get("requested_mapping_perms", "RX")
+    if not isinstance(raw_perms, str):
+        return _refuse("InvalidMappingPerms", "mapping perms must be a string")
+    perms_upper = raw_perms.upper()
+    if "W" in perms_upper and "X" in perms_upper:
         return _refuse("WXViolation", "FOS-INV-11 forbids simultaneous W+X mapping")
+    if raw_perms not in ("RX", "X"):
+        return _refuse("InvalidMappingPerms", f"unsupported executable mapping perms {raw_perms!r}")
     obj_map = fixture["source_object_at_map"]
     if obj_map.get("object_id") != token_body["object_id"]:
         return _refuse("MappingObjectIdMismatch", "candidate mapping object_id mismatch")
     if obj_map.get("sealed") is not True:
         return _refuse("UnsealedAtMapping", "candidate source lost sealed status before map")
-    if _writable_alias_count(obj_map) > 0:
+    if _has_writable_alias_or_invalid(obj_map):
         return _refuse("WritableAliasAtMapping", "FOS-INV-11 writable alias appeared before RX map")
     if int(obj_map["sealed_generation"]) != int(token_body["sealed_generation"]):
         return _refuse(

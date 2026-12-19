@@ -443,10 +443,28 @@ def verify_dsr_release(
         if not (bundle_dir / ev_name).is_file():
             return fail("MissingEvidenceFile", f"missing required evidence file {ev_name}", "evidence")
 
-    build_id = str(env_body["build_id"])
-    source_commit = str(env_body["source_commit"])
-    candidate_digest = str(env_body["candidate_digest"])
-    declared_root = str(env_body["build_witness_root"])
+    for field in ("build_id", "source_commit", "candidate_digest", "build_witness_root"):
+        val = env_body.get(field)
+        if not isinstance(val, str) or not val:
+            return fail("MalformedManifest", f"missing or invalid {field}", "manifest")
+    build_id = env_body["build_id"]
+    source_commit = env_body["source_commit"]
+    candidate_digest = env_body["candidate_digest"]
+    declared_root = env_body["build_witness_root"]
+
+    env_artifacts = env_body.get("artifacts")
+    env_sigs = env_body.get("artifact_signatures")
+    if not isinstance(env_artifacts, dict) or not isinstance(env_sigs, dict):
+        return fail("MalformedManifest", "missing or invalid artifacts/artifact_signatures maps", "manifest")
+    required_set = set(REQUIRED_ARTIFACTS)
+    extra_art = sorted(set(env_artifacts.keys()) - required_set)
+    extra_sig = sorted(set(env_sigs.keys()) - required_set)
+    if extra_art or extra_sig:
+        return fail(
+            "UnexpectedArtifactEntry",
+            f"unexpected manifest artifact/signature entries: artifacts={extra_art} signatures={extra_sig}",
+            "manifest",
+        )
 
     # 3b. Verify manifest evidence_files digests match disk bytes.
     declared_evidence = env_body.get("evidence_files")
@@ -471,6 +489,14 @@ def verify_dsr_release(
             "QualificationIdentityMismatch",
             "qualification_table build_id/source_commit differs from manifest",
             "qualification",
+        )
+    qual_missing = qual_doc.get("missing_artifacts")
+    if not isinstance(qual_missing, list) or qual_missing:
+        return fail(
+            "IncompleteQualificationTable",
+            f"qualification_table reports missing_artifacts={qual_missing!r}",
+            "qualification",
+            missing=[str(x) for x in qual_missing] if isinstance(qual_missing, list) else [],
         )
     rows = qual_doc.get("rows")
     if not isinstance(rows, list) or not rows:
@@ -500,7 +526,10 @@ def verify_dsr_release(
         )
 
     # 5. Independently verify Build Witness Merkle DAG and ensure no self-hash of manifest signature.
-    bw_text = (bundle_dir / "build_witness.json").read_text(encoding="utf-8")
+    try:
+        bw_text = (bundle_dir / "build_witness.json").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return fail("MalformedBuildWitness", f"build_witness.json: {exc}", "witness")
     if env_sig in bw_text:
         return fail("SelfReferentialBuildWitness", "build witness contains enclosing signature", "witness")
     bw_doc, bw_err = _load_json_object(bundle_dir / "build_witness.json")
@@ -539,10 +568,13 @@ def verify_dsr_release(
             return fail("MissingSidecar", f"missing checksum or signature sidecar for {name}", "sidecar")
 
         actual_sha = sha256_file(art_path)
-        sha_line = sha_path.read_text(encoding="utf-8").strip().split()
-        if len(sha_line) < 2 or sha_line[0] != actual_sha or sha_line[1] != name:
+        try:
+            sha_line = sha_path.read_text(encoding="utf-8").strip().split()
+        except (OSError, UnicodeDecodeError) as exc:
+            return fail("ChecksumMismatch", f"{name}.sha256 unreadable: {exc}", "checksum")
+        if len(sha_line) != 2 or not hmac.compare_digest(sha_line[0], actual_sha) or sha_line[1] != name:
             return fail("ChecksumMismatch", f"{name}.sha256 does not match disk bytes", "checksum")
-        if env_body["artifacts"].get(name) != actual_sha:
+        if not hmac.compare_digest(str(env_artifacts.get(name, "")), actual_sha):
             return fail("ManifestChecksumMismatch", f"manifest digest mismatch for {name}", "checksum")
         qrow = rows_by_criterion.get(f"artifact:{name}")
         if not qrow or qrow.get("verdict") != "passed" or qrow.get("sha256") != actual_sha:
@@ -578,7 +610,7 @@ def verify_dsr_release(
         )
         if not hmac.compare_digest(expected_sig, str(sig_doc.get("signature", ""))):
             return fail("ArtifactSignatureInvalid", f"invalid cryptographic signature for {name}", "signature")
-        if not hmac.compare_digest(expected_sig, str(env_body["artifact_signatures"].get(name, ""))):
+        if not hmac.compare_digest(expected_sig, str(env_sigs.get(name, ""))):
             return fail("ManifestSignatureMismatch", f"manifest signature differs from {name}.sig.json", "signature")
 
         # If `fos-image` binary is provided, also run real GPT/Ed25519 verification on guest images!

@@ -75,6 +75,21 @@ class Sec09UnitTests(unittest.TestCase):
         dma["source_object_at_map"]["writable_dma_aliases"] = 1
         self.assertEqual(sec09.evaluate_admission_fixture(dma)["code"], "WritableAliasAtMapping")
 
+        # Negative alias count cannot cancel out a positive alias count.
+        canceling = sec09.build_clean_fixture()
+        canceling["source_object_at_check"]["writable_cpu_aliases"] = -1
+        canceling["source_object_at_check"]["writable_dma_aliases"] = 1
+        self.assertEqual(sec09.evaluate_admission_fixture(canceling)["code"], "WritableAliasPresent")
+
+        # Lowercase rwx and unknown executable mapping perms must fail closed.
+        lower_rwx = sec09.build_clean_fixture()
+        lower_rwx["requested_mapping_perms"] = "rwx"
+        self.assertEqual(sec09.evaluate_admission_fixture(lower_rwx)["code"], "WXViolation")
+
+        bad_perm = sec09.build_clean_fixture()
+        bad_perm["requested_mapping_perms"] = "RW"
+        self.assertEqual(sec09.evaluate_admission_fixture(bad_perm)["code"], "InvalidMappingPerms")
+
 
 def run_e2e() -> int:
     run_id = f"sec09-{uuid.uuid4().hex[:10]}"

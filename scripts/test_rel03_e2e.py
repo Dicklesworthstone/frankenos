@@ -163,6 +163,39 @@ class Rel03UnitTests(unittest.TestCase):
         self.assertEqual(ver["status"], "failed")
         self.assertEqual(ver["error_code"], "MalformedManifest")
 
+        # Missing required manifest fields fail closed instead of raising KeyError.
+        bundle_missing = self.tmp / "missing-field"
+        rel03.assemble_dsr_release(bundle_missing, build_id="dsr-mf", source_commit="abc123")
+        mpath = bundle_missing / "release_manifest.json"
+        mdoc = json.loads(mpath.read_text(encoding="utf-8"))
+        del mdoc["envelope"]["build_id"]
+        mdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, mdoc["envelope"])
+        mpath.write_text(json.dumps(mdoc), encoding="utf-8")
+        ver_mf = rel03.verify_dsr_release(bundle_missing)
+        self.assertEqual(ver_mf["status"], "failed")
+        self.assertEqual(ver_mf["error_code"], "MalformedManifest")
+
+        # Extra unverified artifact entries in manifest fail closed.
+        bundle_extra = self.tmp / "extra-art"
+        rel03.assemble_dsr_release(bundle_extra, build_id="dsr-ex", source_commit="abc123")
+        epath = bundle_extra / "release_manifest.json"
+        edoc = json.loads(epath.read_text(encoding="utf-8"))
+        edoc["envelope"]["artifacts"]["rogue.bin"] = "0" * 64
+        edoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, edoc["envelope"])
+        epath.write_text(json.dumps(edoc), encoding="utf-8")
+        ver_ex = rel03.verify_dsr_release(bundle_extra)
+        self.assertEqual(ver_ex["status"], "failed")
+        self.assertEqual(ver_ex["error_code"], "UnexpectedArtifactEntry")
+
+        # Trailing garbage in .sha256 sidecar fails closed.
+        bundle_sha = self.tmp / "bad-sha"
+        rel03.assemble_dsr_release(bundle_sha, build_id="dsr-sha", source_commit="abc123")
+        spath = bundle_sha / "fos-sdk.tar.sha256"
+        spath.write_text(spath.read_text(encoding="utf-8").strip() + " extra\n", encoding="utf-8")
+        ver_sha = rel03.verify_dsr_release(bundle_sha)
+        self.assertEqual(ver_sha["status"], "failed")
+        self.assertEqual(ver_sha["error_code"], "ChecksumMismatch")
+
 
 def run_cli(args: list[str], canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
