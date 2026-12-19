@@ -1,7 +1,11 @@
-//! `NUC.05` first increment (`fos-ovzy`, `docs/spec/vm.md`): address spaces as
-//! trees of areas, mappings linked on their owning region's list, anonymous,
-//! physical and sealed memory objects, map limits with named payers, and the
-//! §9.3 mapping rules behind `FOS-INV-11`.
+//! `NUC.05` Nucleus virtual memory (`fos-ovzy`, `fos-i2be`, `fos-r0w8`,
+//! `fos-5z37`, `fos-bjud`, `fos-urkl`, `fos-molk`, `fos-71g2`, `docs/spec/vm.md`):
+//! address spaces as trees of areas, mappings linked on both their owning
+//! region's list and their backing object's reverse index, anonymous/physical/
+//! sealed memory objects, 4 KiB and 16 KiB sparse page-table companions,
+//! per-root-slot lock-ordered multi-root operations (zero whole-space lock),
+//! generation-validated reverse walks, separate execute publication, safe
+//! pinned/unpinned cloning, and the `FrameEpoch` COW freeze protocol.
 //!
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external
 //! crates, fallible allocation through `AllocBudget`. Every operation checks
@@ -13,16 +17,26 @@
 
 extern crate alloc;
 
+mod clone;
+mod cow;
+mod exec_pub;
 mod fault;
+mod locking;
+mod reverse;
 mod table;
 
-pub use table::{LEVELS, slot_span};
+pub use cow::{ActiveWritableTlb, FrameEpoch, FrameMeta};
+pub use exec_pub::ExecPubState;
+pub use locking::{LockKind, LockOracle, LockViolation, MAX_RECORDED_LOCKS};
+pub use reverse::{ReverseAction, ReverseEntry, ReverseStepOutcome, ReverseWalk};
+pub use table::{LEVELS, slot_span, slot_span_for};
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::{CollectionError, FallibleMap, FallibleVec};
 pub use fos_nucleus_object::{RegionId, Rights};
 
 pub const PAGE: u64 = 4096;
+pub const PAGE_16K: u64 = 16384;
 /// The canonical lower half on both ISAs, minus the null page.
 pub const USER_START: u64 = 0x1000;
 pub const USER_END: u64 = 1 << 47;
@@ -36,6 +50,48 @@ pub const MAPPING_BYTES: u64 = 32;
 pub const MAX_AREAS: usize = 64;
 pub const MAX_SPACE_MAPPINGS: usize = 256;
 pub const MAX_REGION_MAPPINGS: usize = 256;
+
+pub type CpuId = u16;
+
+/// Architectural translation granule (`Plan §6.5, §6.6`, `fos-71g2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Granule {
+    /// 4 KiB pages, 4 levels, 512 slots per table (9 bits/level, L4 slot = 512 GiB).
+    #[default]
+    K4,
+    /// 16 KiB pages, 3 levels, 2048 slots per table (11 bits/level, L3 slot = 64 GiB).
+    K16,
+}
+
+impl Granule {
+    pub const fn page_size(self) -> u64 {
+        match self {
+            Self::K4 => PAGE,
+            Self::K16 => PAGE_16K,
+        }
+    }
+
+    pub const fn levels(self) -> u8 {
+        match self {
+            Self::K4 => 4,
+            Self::K16 => 3,
+        }
+    }
+
+    pub const fn fanout(self) -> usize {
+        match self {
+            Self::K4 => 512,
+            Self::K16 => 2048,
+        }
+    }
+
+    pub const fn bits_per_level(self) -> u64 {
+        match self {
+            Self::K4 => 9,
+            Self::K16 => 11,
+        }
+    }
+}
 
 /// Area rights (Appendix A.4). `CODEGEN` is outside this increment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +165,8 @@ pub enum VmError {
     Limit,
     NoMemory,
     Stale,
-    /// The region still homes a live address space or memory object.
+    /// The region still homes a live address space or memory object, or a
+    /// pinned/freezing frame has active external writers or pending shootdowns.
     Busy,
 }
 
@@ -143,17 +200,31 @@ pub enum Access {
     Execute,
 }
 
-/// What the faulting thread observes (§9.4). Graft turns an event into the
-/// Linux signal.
+/// What the faulting thread observes (§9.4, §9.6). Graft turns an event into the
+/// Linux signal or waits for instruction publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultEvent {
     NoMapping,
     Permission,
+    /// The PTE grants `RX`, but this CPU's instruction stream is not yet
+    /// synchronized to `required_gen` (`fos-bjud`).
+    ExecNotPublished {
+        required_gen: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolved {
-    Mapped { frame: FrameId, committed: bool },
+    Mapped {
+        frame: FrameId,
+        committed: bool,
+    },
+    /// A competing write fault observed `FrameEpoch::Freezing` and parked
+    /// cancellably until the writer shootdown completes (`fos-molk`).
+    Parked {
+        frame: FrameId,
+        freeze_gen: u64,
+    },
     Event(FaultEvent),
 }
 
@@ -184,6 +255,7 @@ pub struct Area {
 pub struct Object {
     pub kind: ObjectKind,
     pub pages: u64,
+    pub page_size: u64,
     pub no_dump: bool,
     pub home: RegionId,
     /// The physical address of page 0 when the backing is pinned (`vmo_pin`).
@@ -203,6 +275,10 @@ pub struct Mapping {
     pub ceiling: Rights,
     pub sharing: Sharing,
     pub region: RegionId,
+    /// Monotonic generation assigned at creation/move for reverse-walk revalidation (`fos-5z37`).
+    pub generation: u64,
+    /// When set, `as_clone` replaces this mapping with a fresh zero-filled object (`fos-urkl`).
+    pub wipe_on_clone: bool,
 }
 
 /// Everything `vm_map` needs besides the area and the handle.
@@ -220,8 +296,9 @@ pub struct MapRequest {
 struct Space {
     home: RegionId,
     root: AreaId,
-    /// The root page table (level 4).
+    /// The root page table (level 4 for 4 KiB, level 3 for 16 KiB).
     table: usize,
+    granule: Granule,
     areas: usize,
     mappings: usize,
 }
@@ -244,6 +321,20 @@ pub enum Seed {
     KeepTranslations,
     SkipTableClear,
     AcceptPinnedOverlap,
+    /// `fos-r0w8`: fail to roll back the first root slot when the last slot fails preallocation.
+    PartialMultiRootCommit,
+    /// `fos-5z37`: hold `ObjectReverse` while acquiring `RootSlot` during reverse walks.
+    ReverseWalkLockInversion,
+    /// `fos-5z37`: match reverse-walk targets by address without revalidating mapping generation.
+    SkipReverseGenerationCheck,
+    /// `fos-bjud`: allow `Access::Execute` on a CPU without matching instruction-sync generation.
+    SkipExecSyncCheck,
+    /// `fos-urkl`: permit cloning a pinned private frame while external writers are active.
+    AllowUnstabilizedPinnedClone,
+    /// `fos-urkl`: redirect the parent away from its pinned frame during `vmo_clone`.
+    RedirectParentPinnedFrame,
+    /// `fos-molk`: skip the COW freeze fence and copy before delayed writer shootdown ACKs.
+    SkipFreezeFence,
 }
 
 /// The first discrepancy an oracle finds, in a fixed order.
@@ -269,6 +360,18 @@ pub enum CensusFault {
     Coverage(MappingId),
     /// Two live objects pin the same physical frame.
     PinnedAlias(ObjectId, ObjectId),
+    /// Object reverse-mapping index disagrees with live mappings (`fos-5z37`, `fos-r0w8`).
+    ReverseIndex(ObjectId),
+    /// Lock hierarchy or ascending slot order violated (`fos-5z37`, `fos-r0w8`).
+    LockOrder(LockViolation),
+    /// Stale or unsafe per-CPU execute-publication proof (`fos-bjud`).
+    ExecPublication {
+        cpu: CpuId,
+        space: SpaceId,
+        page: u64,
+    },
+    /// Frame freeze / pin / writable-TLB invariant violated (`fos-molk`, `fos-urkl`).
+    FrameState(FrameId),
 }
 
 #[derive(Debug, Default)]
@@ -279,11 +382,26 @@ pub struct Vm {
     mappings: FallibleVec<Option<Mapping>>,
     regions: FallibleVec<Option<Region>>,
     tables: FallibleVec<Option<table::Table>>,
+    /// Per-object reverse mapping lists (`fos-5z37`, `fos-r0w8`).
+    object_reverse: FallibleVec<Option<FallibleVec<ReverseEntry>>>,
     /// (object, object page) to its committed frame.
     committed: FallibleMap<(usize, u64), FrameId>,
+    /// Per-frame metadata (payer, content tag, pins, external writers, FrameEpoch).
+    frames: FallibleMap<FrameId, FrameMeta>,
     /// (space, page address) to its installed translation.
     translations: FallibleMap<(usize, u64), Translation>,
+    /// Active multi-CPU writable TLB entries for COW shootdown tracking (`fos-molk`).
+    active_writable_tlbs: FallibleVec<ActiveWritableTlb>,
+    /// Independent mapping & execute-publication generations per `(space, page)` (`fos-bjud`).
+    exec_pub: FallibleMap<(usize, u64), ExecPubState>,
+    /// Per-CPU synchronized execute generation for `(cpu, space, page)` (`fos-bjud`).
+    cpu_exec_sync: FallibleMap<(CpuId, usize, u64), u64>,
+    /// Currently parked CPUs excluded from execute publication until re-entry (`fos-bjud`).
+    parked_cpus: FallibleMap<CpuId, bool>,
+    locks: LockOracle,
     next_frame: usize,
+    next_mapping_gen: u64,
+    next_exec_gen: u64,
     seed: Option<Seed>,
 }
 
@@ -292,11 +410,17 @@ const fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
 }
 
 /// A nonempty page-aligned `[start, start + len)` inside `[lo, hi)`.
-fn span(start: u64, len: u64, lo: u64, hi: u64) -> Result<(u64, u64), VmError> {
+fn span_with_page(
+    start: u64,
+    len: u64,
+    lo: u64,
+    hi: u64,
+    page_size: u64,
+) -> Result<(u64, u64), VmError> {
     let end = start.checked_add(len).ok_or(VmError::Range)?;
     if len == 0
-        || !start.is_multiple_of(PAGE)
-        || !len.is_multiple_of(PAGE)
+        || !start.is_multiple_of(page_size)
+        || !len.is_multiple_of(page_size)
         || start < lo
         || end > hi
     {
@@ -315,8 +439,30 @@ impl Vm {
         self.seed = Some(seed);
     }
 
+    /// Clear any active seeded fault.
+    pub fn clear_seed(&mut self) {
+        self.seed = None;
+    }
+
     fn seeded(&self, seed: Seed) -> bool {
         self.seed == Some(seed)
+    }
+
+    /// Locks acquired by the most recent VM operation (for the lock-set oracle).
+    pub fn last_lock_set(&self) -> ([Option<LockKind>; MAX_RECORDED_LOCKS], usize) {
+        (self.locks.last_op_locks(), self.locks.last_op_len())
+    }
+
+    pub fn lock_violation(&self) -> Option<LockViolation> {
+        self.locks.violation()
+    }
+
+    pub fn space_granule(&self, id: SpaceId) -> Option<Granule> {
+        self.space(id).ok().map(|s| s.granule)
+    }
+
+    pub fn committed_frame(&self, object: ObjectId, page_idx: u64) -> Option<FrameId> {
+        self.committed.get(&(object.0, page_idx)).copied()
     }
 
     pub fn region_open(
@@ -356,7 +502,7 @@ impl Vm {
         self.region(id).ok().map(|r| r.list.as_slice())
     }
 
-    fn afford(&self, id: RegionId, bytes: u64) -> Result<(), VmError> {
+    pub(crate) fn afford(&self, id: RegionId, bytes: u64) -> Result<(), VmError> {
         let region = self.region(id)?;
         match region.charged.checked_add(bytes) {
             Some(total) if total <= region.limit => Ok(()),
@@ -364,13 +510,13 @@ impl Vm {
         }
     }
 
-    fn charge(&mut self, id: RegionId, bytes: u64) {
+    pub(crate) fn charge(&mut self, id: RegionId, bytes: u64) {
         if let Ok(region) = self.region_mut(id) {
             region.charged += bytes;
         }
     }
 
-    fn refund(&mut self, id: RegionId, bytes: u64) {
+    pub(crate) fn refund(&mut self, id: RegionId, bytes: u64) {
         if let Ok(region) = self.region_mut(id) {
             region.charged -= bytes;
         }
@@ -422,15 +568,24 @@ impl Vm {
 
     /// Is any child area or mapping directly under `area` inside `range`?
     fn occupied(&self, area: AreaId, range: (u64, u64)) -> bool {
-        self.areas()
-            .any(|(_, a)| a.parent == Some(area) && overlaps((a.start, a.end), range))
-            || self
-                .mappings()
-                .any(|(_, m)| m.area == area && overlaps((m.start, m.end), range))
+        self.occupied_excluding(area, range, None)
     }
 
-    /// Create an address space over `[start, end)` whose root area holds
-    /// every right. The home region pays for every area record.
+    fn occupied_excluding(
+        &self,
+        area: AreaId,
+        range: (u64, u64),
+        exclude: Option<MappingId>,
+    ) -> bool {
+        self.areas()
+            .any(|(_, a)| a.parent == Some(area) && overlaps((a.start, a.end), range))
+            || self.mappings().any(|(id, m)| {
+                Some(id) != exclude && m.area == area && overlaps((m.start, m.end), range)
+            })
+    }
+
+    /// Create a 4 KiB-granule address space over `[start, end)` whose root area
+    /// holds every right. The home region pays for every area record and page table.
     pub fn space_create(
         &mut self,
         home: RegionId,
@@ -438,8 +593,28 @@ impl Vm {
         end: u64,
         alloc: &mut AllocBudget,
     ) -> Result<(SpaceId, AreaId), VmError> {
-        let (start, end) = span(start, end.wrapping_sub(start), USER_START, USER_END)?;
-        self.afford(home, AREA_BYTES + PAGE)?;
+        self.space_create_with_granule(home, start, end, Granule::K4, alloc)
+    }
+
+    /// Create an address space with an explicit translation granule (`Granule::K4`
+    /// or `Granule::K16`, `fos-71g2`).
+    pub fn space_create_with_granule(
+        &mut self,
+        home: RegionId,
+        start: u64,
+        end: u64,
+        granule: Granule,
+        alloc: &mut AllocBudget,
+    ) -> Result<(SpaceId, AreaId), VmError> {
+        let page_size = granule.page_size();
+        let (start, end) = span_with_page(
+            start,
+            end.wrapping_sub(start),
+            USER_START,
+            USER_END,
+            page_size,
+        )?;
+        self.afford(home, AREA_BYTES + page_size)?;
         let space = SpaceId(self.spaces.len());
         let root = AreaId(self.areas.len());
         self.areas.try_push(
@@ -452,7 +627,7 @@ impl Vm {
             }),
             alloc,
         )?;
-        let table = match self.new_table(space, LEVELS, 0, None, home, alloc) {
+        let table = match self.new_table(space, granule, granule.levels(), 0, None, home, alloc) {
             Ok(table) => table,
             Err(e) => {
                 self.areas.pop();
@@ -463,6 +638,7 @@ impl Vm {
             home,
             root,
             table,
+            granule,
             areas: 1,
             mappings: 0,
         };
@@ -491,11 +667,11 @@ impl Vm {
         {
             return Err(VmError::Rights);
         }
-        let range = span(start, len, p.start, p.end)?;
+        let space = *self.space(p.space)?;
+        let range = span_with_page(start, len, p.start, p.end, space.granule.page_size())?;
         if self.occupied(parent, range) {
             return Err(VmError::Overlap);
         }
-        let space = *self.space(p.space)?;
         if space.areas >= MAX_AREAS {
             return Err(VmError::Limit);
         }
@@ -529,9 +705,9 @@ impl Vm {
         }
     }
 
-    /// Remove one mapping, its region link and its charge. Never fails for a
-    /// live mapping: the link is found and removed without allocation.
-    fn drop_mapping(&mut self, id: MappingId) {
+    /// Remove one mapping, its region link, its object reverse-index entry, and
+    /// its charge. Never allocates.
+    pub(crate) fn drop_mapping(&mut self, id: MappingId) {
         let Some(m) = self.mappings.get_mut(id.0).and_then(Option::take) else {
             return;
         };
@@ -542,11 +718,13 @@ impl Vm {
             let table = space.table;
             self.assign(table, m.start, m.end, None);
         }
-        if !self.seeded(Seed::ForgetUnlink)
-            && let Ok(region) = self.region_mut(m.region)
-            && let Some(at) = region.list.as_slice().iter().position(|&x| x == id)
-        {
-            let _ = region.list.try_swap_remove(at);
+        if !self.seeded(Seed::ForgetUnlink) {
+            if let Ok(region) = self.region_mut(m.region)
+                && let Some(at) = region.list.as_slice().iter().position(|&x| x == id)
+            {
+                let _ = region.list.try_swap_remove(at);
+            }
+            self.reverse_remove(m.object, id);
         }
         self.refund(m.region, MAPPING_BYTES);
         if let Ok(space) = self.space_mut(m.space) {
@@ -554,9 +732,7 @@ impl Vm {
         }
     }
 
-    /// Remove `top` and everything beneath it in one step, without
-    /// allocating. A child is always created after its parent, so walking ids
-    /// downwards removes descendants before the links that reach them.
+    /// Remove `top` and everything beneath it in one step, without allocating.
     fn drop_subtree(&mut self, top: AreaId) {
         for i in 0..self.mappings.len() {
             let inside = self
@@ -607,8 +783,33 @@ impl Vm {
         Ok(())
     }
 
-    /// `vmo_create`: an anonymous or physical object. Sealed objects come
-    /// only from [`Vm::vmo_seal`].
+    /// Cleanup helper for rolling back newly created objects on failed `as_clone`.
+    pub(crate) fn destroy_unmapped_object(&mut self, oid: ObjectId) {
+        while let Some(&(key, frame)) = self
+            .committed
+            .as_slice()
+            .iter()
+            .find(|((o, _), _)| *o == oid.0)
+        {
+            self.committed.remove(&key);
+            let still_shared = self.committed.as_slice().iter().any(|(_, f)| *f == frame);
+            if !still_shared
+                && let Some(meta) = self.frames.remove(&frame)
+                && let Some(payer) = meta.payer
+            {
+                self.refund(payer, meta.page_size);
+            }
+        }
+        if let Some(slot) = self.object_reverse.get_mut(oid.0) {
+            *slot = None;
+        }
+        if let Some(slot) = self.objects.get_mut(oid.0) {
+            *slot = None;
+        }
+    }
+
+    /// `vmo_create`: a 4 KiB-granule anonymous or physical object. Sealed
+    /// objects come only from [`Vm::vmo_seal`].
     pub fn vmo_create(
         &mut self,
         home: RegionId,
@@ -617,8 +818,22 @@ impl Vm {
         no_dump: bool,
         alloc: &mut AllocBudget,
     ) -> Result<ObjectHandle, VmError> {
+        self.vmo_create_granule(home, pages, kind, no_dump, Granule::K4, alloc)
+    }
+
+    /// Create an anonymous or physical object with an explicit translation granule.
+    pub fn vmo_create_granule(
+        &mut self,
+        home: RegionId,
+        pages: u64,
+        kind: ObjectKind,
+        no_dump: bool,
+        granule: Granule,
+        alloc: &mut AllocBudget,
+    ) -> Result<ObjectHandle, VmError> {
         self.region(home)?;
-        if pages == 0 || pages.checked_mul(PAGE).is_none() {
+        let page_size = granule.page_size();
+        if pages == 0 || pages.checked_mul(page_size).is_none() {
             return Err(VmError::Range);
         }
         let rights = match kind {
@@ -634,22 +849,22 @@ impl Vm {
             Some(Object {
                 kind,
                 pages,
+                page_size,
                 no_dump,
                 home,
                 base: None,
             }),
             alloc,
         )?;
+        if let Err(e) = self.reverse_init_object(alloc) {
+            self.objects.pop();
+            return Err(e);
+        }
         Ok(ObjectHandle { object, rights })
     }
 
-    /// `vmo_pin`: an object over `pages` frames that already exist at the
-    /// physical address `base`, such as a verified program image, a boot page or
-    /// a device window. A fault installs those frames and never allocates or
-    /// charges one. `Sealed` receives `EXECUTE` only when `admitted`, as from
-    /// `vmo_seal`; `Physical` maps read or read-write and never executes.
-    /// Pinned extents never overlap, so each physical frame belongs to one
-    /// object and a sealed frame has no writable alias.
+    /// `vmo_pin`: a 4 KiB-granule object over `pages` frames that already exist
+    /// at the physical address `base`.
     pub fn vmo_pin(
         &mut self,
         home: RegionId,
@@ -659,11 +874,27 @@ impl Vm {
         admitted: bool,
         alloc: &mut AllocBudget,
     ) -> Result<ObjectHandle, VmError> {
+        self.vmo_pin_granule(home, pages, kind, base, admitted, Granule::K4, alloc)
+    }
+
+    /// `vmo_pin_granule`: pinned backing with an explicit granule.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vmo_pin_granule(
+        &mut self,
+        home: RegionId,
+        pages: u64,
+        kind: ObjectKind,
+        base: u64,
+        admitted: bool,
+        granule: Granule,
+        alloc: &mut AllocBudget,
+    ) -> Result<ObjectHandle, VmError> {
         self.region(home)?;
+        let page_size = granule.page_size();
         let end = pages
-            .checked_mul(PAGE)
+            .checked_mul(page_size)
             .and_then(|size| base.checked_add(size));
-        let Some(end) = end.filter(|_| pages != 0 && base.is_multiple_of(PAGE)) else {
+        let Some(end) = end.filter(|_| pages != 0 && base.is_multiple_of(page_size)) else {
             return Err(VmError::Range);
         };
         let rights = match kind {
@@ -674,12 +905,10 @@ impl Vm {
             }
             ObjectKind::Sealed => Rights::READ.union(Rights::MAP_READ),
         };
-        let overlaps = self
-            .objects
-            .as_slice()
-            .iter()
-            .flatten()
-            .any(|o| o.base.is_some_and(|b| b < end && base < b + o.pages * PAGE));
+        let overlaps = self.objects.as_slice().iter().flatten().any(|o| {
+            o.base
+                .is_some_and(|b| b < end && base < b + o.pages * o.page_size)
+        });
         if overlaps && !self.seeded(Seed::AcceptPinnedOverlap) {
             return Err(VmError::Overlap);
         }
@@ -688,17 +917,23 @@ impl Vm {
             Some(Object {
                 kind,
                 pages,
+                page_size,
                 no_dump: false,
                 home,
                 base: Some(base),
             }),
             alloc,
         )?;
+        if let Err(e) = self.reverse_init_object(alloc) {
+            self.objects.pop();
+            return Err(e);
+        }
         Ok(ObjectHandle { object, rights })
     }
 
     /// `vmo_seal`: a new immutable object. Only a caller that has admitted the
     /// contents as executable (§22.9) receives `EXECUTE`. `NO_DUMP` carries over.
+    /// Refuses with `VmError::Busy` if any committed page is pinned (`Plan §9.3`).
     pub fn vmo_seal(
         &mut self,
         source: ObjectHandle,
@@ -713,6 +948,17 @@ impl Vm {
         if o.kind == ObjectKind::Physical || o.base.is_some() {
             return Err(VmError::Rule);
         }
+        // Plan §9.3 rule 4: reject sealing while active DMA / registered pins hold frames.
+        for &((oid, _), frame) in self.committed.as_slice() {
+            if oid == source.object.0
+                && self
+                    .frames
+                    .get(&frame)
+                    .is_some_and(|m| m.pin_count > 0 || m.external_writers > 0)
+            {
+                return Err(VmError::Busy);
+            }
+        }
         let object = ObjectId(self.objects.len());
         self.objects.try_push(
             Some(Object {
@@ -721,6 +967,10 @@ impl Vm {
             }),
             alloc,
         )?;
+        if let Err(e) = self.reverse_init_object(alloc) {
+            self.objects.pop();
+            return Err(e);
+        }
         let rights = Rights::READ.union(Rights::MAP_READ);
         let rights = if admitted {
             rights.union(Rights::EXECUTE)
@@ -740,8 +990,9 @@ impl Vm {
         Ok(())
     }
 
-    /// `vm_map` at a fixed address. Every check and the charge precede the
-    /// single insertion that also links the owning region's list.
+    /// `vm_map` at a fixed address. Every check, root-slot lock acquisition (in
+    /// ascending order), page-table boundary preallocation, region-list and
+    /// reverse-index insertion, and budget charge precede publication.
     pub fn vm_map(
         &mut self,
         area: AreaId,
@@ -749,16 +1000,43 @@ impl Vm {
         req: MapRequest,
         alloc: &mut AllocBudget,
     ) -> Result<MappingId, VmError> {
+        self.vm_map_inner(area, handle, req, false, alloc)
+    }
+
+    /// `vm_map` with `WIPE_ON_CLONE` enabled (`Plan §7.8, §9.4`, `fos-urkl`).
+    pub fn vm_map_wipe_on_clone(
+        &mut self,
+        area: AreaId,
+        handle: ObjectHandle,
+        req: MapRequest,
+        alloc: &mut AllocBudget,
+    ) -> Result<MappingId, VmError> {
+        self.vm_map_inner(area, handle, req, true, alloc)
+    }
+
+    fn vm_map_inner(
+        &mut self,
+        area: AreaId,
+        handle: ObjectHandle,
+        req: MapRequest,
+        wipe_on_clone: bool,
+        alloc: &mut AllocBudget,
+    ) -> Result<MappingId, VmError> {
         let a = *self.area(area).ok_or(VmError::Stale)?;
         let o = *self.object(handle.object).ok_or(VmError::Stale)?;
+        let sp = *self.space(a.space)?;
+        let page_size = sp.granule.page_size();
         let listed = self.region(req.region)?.list.len();
         if !a.rights.contains(AreaRights::MAP) || !handle.rights.contains(req.perm.needs()) {
             return Err(VmError::Rights);
         }
         Self::rule(o.kind, req.perm)?;
-        let range = span(req.start, req.len, a.start, a.end)?;
-        let size = o.pages * PAGE;
-        if !req.offset.is_multiple_of(PAGE)
+        if o.page_size != page_size {
+            return Err(VmError::Range);
+        }
+        let range = span_with_page(req.start, req.len, a.start, a.end, page_size)?;
+        let size = o.pages * o.page_size;
+        if !req.offset.is_multiple_of(page_size)
             || req.offset.checked_add(req.len).is_none_or(|end| end > size)
         {
             return Err(VmError::Range);
@@ -766,45 +1044,193 @@ impl Vm {
         if self.occupied(area, range) && !self.seeded(Seed::AcceptOverlap) {
             return Err(VmError::Overlap);
         }
-        if self.space(a.space)?.mappings >= MAX_SPACE_MAPPINGS || listed >= MAX_REGION_MAPPINGS {
+        if sp.mappings >= MAX_SPACE_MAPPINGS || listed >= MAX_REGION_MAPPINGS {
             return Err(VmError::Limit);
         }
         self.afford(req.region, MAPPING_BYTES)?;
-        let table = self.space(a.space)?.table;
-        let splits = self.boundaries(table, [range.0, range.1], alloc)?;
-        // Re-check when `req.region` is also `space.home` and just paid for page tables.
-        if let Err(e) = self.afford(req.region, MAPPING_BYTES) {
-            self.unsplit_all(&splits);
-            return Err(e);
-        }
-        let id = MappingId(self.mappings.len());
-        if let Err(e) = self.mappings.try_push(
-            Some(Mapping {
+
+        // Acquire only the root slots covering `[range.0, range.1)` in ascending order.
+        self.locks.begin_op();
+        let slots = self.root_slot_range(sp.granule, range.0, range.1);
+        for slot in slots.0..=slots.1 {
+            self.locks.acquire(LockKind::RootSlot {
                 space: a.space,
-                area,
+                slot,
+            });
+        }
+
+        let res = (|| {
+            let splits = self.boundaries(sp.table, [range.0, range.1], alloc)?;
+            // Re-check when `req.region` is also `space.home` and just paid for page tables.
+            if let Err(e) = self.afford(req.region, MAPPING_BYTES) {
+                self.unsplit_all(&splits);
+                return Err(e);
+            }
+            let id = MappingId(self.mappings.len());
+            let generation = self.next_mapping_gen.saturating_add(1);
+            if let Err(e) = self.mappings.try_push(
+                Some(Mapping {
+                    space: a.space,
+                    area,
+                    start: range.0,
+                    end: range.1,
+                    object: handle.object,
+                    offset: req.offset,
+                    perm: req.perm,
+                    ceiling: handle.rights,
+                    sharing: req.sharing,
+                    region: req.region,
+                    generation,
+                    wipe_on_clone,
+                }),
+                alloc,
+            ) {
+                self.unsplit_all(&splits);
+                return Err(e.into());
+            }
+            if let Err(e) = self.region_mut(req.region)?.list.try_push(id, alloc) {
+                self.mappings.pop();
+                self.unsplit_all(&splits);
+                return Err(e.into());
+            }
+            let rev_entry = ReverseEntry {
+                mapping: id,
+                space: a.space,
                 start: range.0,
                 end: range.1,
-                object: handle.object,
                 offset: req.offset,
-                perm: req.perm,
-                ceiling: handle.rights,
-                sharing: req.sharing,
-                region: req.region,
-            }),
-            alloc,
-        ) {
-            self.unsplit_all(&splits);
-            return Err(e.into());
+                generation,
+            };
+            if let Err(e) = self.reverse_insert(handle.object, rev_entry, alloc) {
+                let _ = self.region_mut(req.region).map(|r| r.list.pop());
+                self.mappings.pop();
+                self.unsplit_all(&splits);
+                return Err(e);
+            }
+            self.next_mapping_gen = generation;
+            self.assign(sp.table, range.0, range.1, Some(id));
+            self.charge(req.region, MAPPING_BYTES);
+            self.space_mut(a.space)?.mappings += 1;
+            Ok(id)
+        })();
+
+        self.release_root_slot_range(a.space, Some(slots));
+        res
+    }
+
+    /// Atomic cross-root or intra-root mapping move (`fos-r0w8`, Plan §9.5):
+    /// moves the exact live mapping `[src_start, src_start + len)` from `src_area`
+    /// to `[dst_start, dst_start + len)` in `dst_area` (same address space).
+    ///
+    /// Acquires ALL involved root slots across both old and new ranges in strict
+    /// ascending order, preallocates every page-table boundary BEFORE mutating
+    /// any slot or reverse entry, and rolls back completely if preallocation fails
+    /// on the last slot.
+    pub fn vm_move(
+        &mut self,
+        src_area: AreaId,
+        src_start: u64,
+        dst_area: AreaId,
+        dst_start: u64,
+        len: u64,
+        alloc: &mut AllocBudget,
+    ) -> Result<MappingId, VmError> {
+        let sa = *self.area(src_area).ok_or(VmError::Stale)?;
+        let da = *self.area(dst_area).ok_or(VmError::Stale)?;
+        if sa.space != da.space {
+            return Err(VmError::Rule);
         }
-        if let Err(e) = self.region_mut(req.region)?.list.try_push(id, alloc) {
-            self.mappings.pop();
-            self.unsplit_all(&splits);
-            return Err(e.into());
+        if !sa.rights.contains(AreaRights::UNMAP) || !da.rights.contains(AreaRights::MAP) {
+            return Err(VmError::Rights);
         }
-        self.assign(table, range.0, range.1, Some(id));
-        self.charge(req.region, MAPPING_BYTES);
-        self.space_mut(a.space)?.mappings += 1;
-        Ok(id)
+        let sp = *self.space(sa.space)?;
+        let page_size = sp.granule.page_size();
+        let src_range = span_with_page(src_start, len, sa.start, sa.end, page_size)?;
+        let dst_range = span_with_page(dst_start, len, da.start, da.end, page_size)?;
+
+        let (mid, m) = self
+            .mappings()
+            .find(|(_, m)| m.area == src_area && m.start == src_range.0 && m.end == src_range.1)
+            .map(|(id, m)| (id, *m))
+            .ok_or(VmError::Range)?;
+
+        if src_area == dst_area && src_range == dst_range {
+            return Ok(mid);
+        }
+        if self.occupied_excluding(dst_area, dst_range, Some(mid)) {
+            return Err(VmError::Overlap);
+        }
+
+        // Collect all unique root slots touched by either source or destination,
+        // sorted strictly ascending so multi-root lock acquisition never deadlocks.
+        let s_slots = self.root_slot_range(sp.granule, src_range.0, src_range.1);
+        let d_slots = self.root_slot_range(sp.granule, dst_range.0, dst_range.1);
+        let lo = s_slots.0.min(d_slots.0);
+        let hi = s_slots.1.max(d_slots.1);
+        let in_span = |slot: u16| {
+            (slot >= s_slots.0 && slot <= s_slots.1) || (slot >= d_slots.0 && slot <= d_slots.1)
+        };
+        self.locks.begin_op();
+        for slot in lo..=hi {
+            if in_span(slot) {
+                self.locks.acquire(LockKind::RootSlot {
+                    space: sa.space,
+                    slot,
+                });
+            }
+        }
+
+        let res = (|| {
+            // Phase 1: preallocate ALL destination boundaries before mutating anything!
+            let dst_splits = self.boundaries(sp.table, [dst_range.0, dst_range.1], alloc)?;
+            // Phase 2 (no allocation): invalidate old translations, install destination slots
+            // FIRST (preserving shared leaf tables when source and destination share a leaf
+            // or overlap), then clear only `src_range \ dst_range`, update metadata +
+            // generation, and synchronize the reverse index.
+            self.invalidate(sa.space, src_range.0, src_range.1);
+            self.assign(sp.table, dst_range.0, dst_range.1, Some(mid));
+            if !overlaps(src_range, dst_range) {
+                self.assign(sp.table, src_range.0, src_range.1, None);
+            } else if src_range.0 < dst_range.0 {
+                self.assign(sp.table, src_range.0, dst_range.0, None);
+            } else if dst_range.1 < src_range.1 {
+                self.assign(sp.table, dst_range.1, src_range.1, None);
+            }
+            let next_gen = self.next_mapping_gen.saturating_add(1);
+            self.next_mapping_gen = next_gen;
+            if let Some(slot) = self.mappings.get_mut(mid.0).and_then(Option::as_mut) {
+                slot.area = dst_area;
+                slot.start = dst_range.0;
+                slot.end = dst_range.1;
+                slot.generation = next_gen;
+            }
+            let rev_lock = LockKind::ObjectReverse(m.object);
+            self.locks.acquire(rev_lock);
+            if let Some(list) = self
+                .object_reverse
+                .get_mut(m.object.0)
+                .and_then(Option::as_mut)
+                && let Some(pos) = list.as_slice().iter().position(|e| e.mapping == mid)
+                && let Some(e) = list.get_mut(pos)
+            {
+                e.start = dst_range.0;
+                e.end = dst_range.1;
+                e.generation = next_gen;
+            }
+            self.locks.release(rev_lock);
+            let _ = dst_splits;
+            Ok(mid)
+        })();
+
+        for slot in (lo..=hi).rev() {
+            if in_span(slot) {
+                self.locks.release(LockKind::RootSlot {
+                    space: sa.space,
+                    slot,
+                });
+            }
+        }
+        res
     }
 
     /// The range in `area`, refused if a child area intersects it: a child
@@ -820,7 +1246,8 @@ impl Vm {
         if !a.rights.contains(right) {
             return Err(VmError::Rights);
         }
-        let range = span(start, len, a.start, a.end)?;
+        let page_size = self.space(a.space)?.granule.page_size();
+        let range = span_with_page(start, len, a.start, a.end, page_size)?;
         if self
             .areas()
             .any(|(_, c)| c.parent == Some(area) && overlaps((c.start, c.end), range))
@@ -832,7 +1259,8 @@ impl Vm {
 
     /// `vm_unmap`: remove, trim or split every mapping in `area` that meets
     /// the range. Only a split adds a record, and at most one mapping can be
-    /// split, so its limit and charge are checked before anything changes.
+    /// split, so its limit, charge, table boundaries, and reverse-index entry
+    /// are checked and prepared before anything commits.
     pub fn vm_unmap(
         &mut self,
         area: AreaId,
@@ -848,74 +1276,104 @@ impl Vm {
             return Ok(());
         }
         let space = self.area(area).ok_or(VmError::Stale)?.space;
-        let table = self.space(space)?.table;
+        let sp = *self.space(space)?;
         let split = self
             .mappings()
             .find(|(_, m)| m.area == area && m.start < s && e < m.end)
             .map(|(id, m)| (id, *m));
         if let Some((_, m)) = split {
             let listed = self.region(m.region)?.list.len();
-            if self.space(m.space)?.mappings >= MAX_SPACE_MAPPINGS || listed >= MAX_REGION_MAPPINGS
-            {
+            if sp.mappings >= MAX_SPACE_MAPPINGS || listed >= MAX_REGION_MAPPINGS {
                 return Err(VmError::Limit);
             }
             self.afford(m.region, MAPPING_BYTES)?;
         }
-        let splits = self.boundaries(table, [s, e], alloc)?;
-        if let Some((_, m)) = split {
-            // Re-check when `m.region` is also `space.home` and just paid for page tables.
-            if let Err(err) = self.afford(m.region, MAPPING_BYTES) {
-                self.unsplit_all(&splits);
-                return Err(err);
-            }
-            let right = MappingId(self.mappings.len());
-            if let Err(err) = self.mappings.try_push(
-                Some(Mapping {
+
+        self.locks.begin_op();
+        let slots = self.root_slot_range(sp.granule, s, e);
+        for slot in slots.0..=slots.1 {
+            self.locks.acquire(LockKind::RootSlot { space, slot });
+        }
+
+        let res = (|| {
+            let splits = self.boundaries(sp.table, [s, e], alloc)?;
+            if let Some((_, m)) = split {
+                // Re-check when `m.region` is also `space.home` and just paid for page tables.
+                if let Err(err) = self.afford(m.region, MAPPING_BYTES) {
+                    self.unsplit_all(&splits);
+                    return Err(err);
+                }
+                let right = MappingId(self.mappings.len());
+                let right_gen = self.next_mapping_gen.saturating_add(1);
+                let right_offset = m.offset + (e - m.start);
+                if let Err(err) = self.mappings.try_push(
+                    Some(Mapping {
+                        start: e,
+                        offset: right_offset,
+                        generation: right_gen,
+                        ..m
+                    }),
+                    alloc,
+                ) {
+                    self.unsplit_all(&splits);
+                    return Err(err.into());
+                }
+                if let Err(err) = self.region_mut(m.region)?.list.try_push(right, alloc) {
+                    self.mappings.pop();
+                    self.unsplit_all(&splits);
+                    return Err(err.into());
+                }
+                let rev_entry = ReverseEntry {
+                    mapping: right,
+                    space: m.space,
                     start: e,
-                    offset: m.offset + (e - m.start),
-                    ..m
-                }),
-                alloc,
-            ) {
-                self.unsplit_all(&splits);
-                return Err(err.into());
+                    end: m.end,
+                    offset: right_offset,
+                    generation: right_gen,
+                };
+                if let Err(err) = self.reverse_insert(m.object, rev_entry, alloc) {
+                    let _ = self.region_mut(m.region).map(|r| r.list.pop());
+                    self.mappings.pop();
+                    self.unsplit_all(&splits);
+                    return Err(err);
+                }
+                self.next_mapping_gen = right_gen;
+                self.assign(sp.table, e, m.end, Some(right));
+                self.charge(m.region, MAPPING_BYTES);
+                self.space_mut(m.space)?.mappings += 1;
             }
-            if let Err(err) = self.region_mut(m.region)?.list.try_push(right, alloc) {
-                self.mappings.pop();
-                self.unsplit_all(&splits);
-                return Err(err.into());
+            self.invalidate(space, s, e);
+            self.assign(sp.table, s, e, None);
+            for i in 0..self.mappings.len() {
+                let id = MappingId(i);
+                let Some(m) = self.mapping(id).copied() else {
+                    continue;
+                };
+                if m.area != area || !overlaps((m.start, m.end), (s, e)) {
+                    continue;
+                }
+                if split.is_some_and(|(sid, _)| sid == id) || m.start < s {
+                    self.set_span(id, m.object, m.start, s, m.offset);
+                } else if m.end <= e {
+                    self.drop_mapping(id);
+                } else {
+                    self.set_span(id, m.object, e, m.end, m.offset + (e - m.start));
+                }
             }
-            self.assign(table, e, m.end, Some(right));
-            self.charge(m.region, MAPPING_BYTES);
-            self.space_mut(m.space)?.mappings += 1;
-        }
-        self.invalidate(space, s, e);
-        self.assign(table, s, e, None);
-        for i in 0..self.mappings.len() {
-            let id = MappingId(i);
-            let Some(m) = self.mapping(id).copied() else {
-                continue;
-            };
-            if m.area != area || !overlaps((m.start, m.end), (s, e)) {
-                continue;
-            }
-            if split.is_some_and(|(sid, _)| sid == id) || m.start < s {
-                self.set_span(id, m.start, s, m.offset);
-            } else if m.end <= e {
-                self.drop_mapping(id);
-            } else {
-                self.set_span(id, e, m.end, m.offset + (e - m.start));
-            }
-        }
-        Ok(())
+            Ok(())
+        })();
+
+        self.release_root_slot_range(space, Some(slots));
+        res
     }
 
-    fn set_span(&mut self, id: MappingId, start: u64, end: u64, offset: u64) {
+    fn set_span(&mut self, id: MappingId, object: ObjectId, start: u64, end: u64, offset: u64) {
         if let Some(m) = self.mappings.get_mut(id.0).and_then(Option::as_mut) {
             m.start = start;
             m.end = end;
             m.offset = offset;
         }
+        self.reverse_update_span(object, id, start, end, offset);
     }
 
     /// `vm_protect` over whole mappings. The new permission stays within the
@@ -928,34 +1386,46 @@ impl Vm {
         perm: Perm,
     ) -> Result<usize, VmError> {
         let range = self.direct_range(area, AreaRights::PROTECT, start, len)?;
-        let mut count = 0;
-        for (_, m) in self.mappings() {
-            if m.area != area || !overlaps((m.start, m.end), range) {
-                continue;
-            }
-            if m.start < range.0 || range.1 < m.end {
-                return Err(VmError::Range);
-            }
-            if !m.ceiling.contains(perm.needs()) && !self.seeded(Seed::ProtectAllowsRx) {
-                return Err(VmError::Rights);
-            }
-            let kind = self.object(m.object).ok_or(VmError::Stale)?.kind;
-            if !(self.seeded(Seed::ProtectAllowsRx) && perm == Perm::RX) {
-                Self::rule(kind, perm)?;
-            }
-            count += 1;
-        }
-        for i in 0..self.mappings.len() {
-            if let Some(m) = self.mappings.get_mut(i).and_then(Option::as_mut)
-                && m.area == area
-                && overlaps((m.start, m.end), range)
-            {
-                m.perm = perm;
-            }
-        }
         let space = self.area(area).ok_or(VmError::Stale)?.space;
-        self.invalidate(space, range.0, range.1);
-        Ok(count)
+        let sp = *self.space(space)?;
+        self.locks.begin_op();
+        let slots = self.root_slot_range(sp.granule, range.0, range.1);
+        for slot in slots.0..=slots.1 {
+            self.locks.acquire(LockKind::RootSlot { space, slot });
+        }
+
+        let res = (|| {
+            let mut count = 0;
+            for (_, m) in self.mappings() {
+                if m.area != area || !overlaps((m.start, m.end), range) {
+                    continue;
+                }
+                if m.start < range.0 || range.1 < m.end {
+                    return Err(VmError::Range);
+                }
+                if !m.ceiling.contains(perm.needs()) && !self.seeded(Seed::ProtectAllowsRx) {
+                    return Err(VmError::Rights);
+                }
+                let kind = self.object(m.object).ok_or(VmError::Stale)?.kind;
+                if !(self.seeded(Seed::ProtectAllowsRx) && perm == Perm::RX) {
+                    Self::rule(kind, perm)?;
+                }
+                count += 1;
+            }
+            for i in 0..self.mappings.len() {
+                if let Some(m) = self.mappings.get_mut(i).and_then(Option::as_mut)
+                    && m.area == area
+                    && overlaps((m.start, m.end), range)
+                {
+                    m.perm = perm;
+                }
+            }
+            self.invalidate(space, range.0, range.1);
+            Ok(count)
+        })();
+
+        self.release_root_slot_range(space, Some(slots));
+        res
     }
 
     /// Close a region: remove every mapping on its list from every address
@@ -996,13 +1466,19 @@ impl Vm {
     /// Recompute every invariant from the raw records (`docs/spec/vm.md`,
     /// Invariants). The order of checks, and so of faults, is fixed.
     pub fn census(&self) -> Result<(), CensusFault> {
+        if let Some(v) = self.locks.violation() {
+            return Err(CensusFault::LockOrder(v));
+        }
         self.census_shape()?;
         self.census_wx()?;
         self.census_regions()?;
         self.census_counts()?;
         self.census_translations()?;
         self.census_tables()?;
-        self.census_pinned()
+        self.census_pinned()?;
+        self.census_reverse_index()?;
+        self.census_exec_publication()?;
+        self.census_frames()
     }
 
     /// Pinned extents of live objects are pairwise disjoint.
@@ -1014,7 +1490,7 @@ impl Vm {
                 .enumerate()
                 .filter_map(|(id, o)| {
                     let o = o.as_ref()?;
-                    Some((ObjectId(id), o.base?, o.base? + o.pages * PAGE))
+                    Some((ObjectId(id), o.base?, o.base? + o.pages * o.page_size))
                 })
         };
         for (a, a0, a1) in pinned() {
@@ -1027,7 +1503,8 @@ impl Vm {
 
     /// Phase one of every table change: make each address a slot boundary.
     /// On failure every table created by this call is released and its parent
-    /// slot restored, leaving pre-existing tables untouched.
+    /// slot restored, leaving pre-existing tables untouched (unless the
+    /// `Seed::PartialMultiRootCommit` negative control is active).
     fn boundaries(
         &mut self,
         table: usize,
@@ -1038,7 +1515,9 @@ impl Vm {
         let s1 = match self.materialize(table, addrs[1], alloc) {
             Ok(split) => split,
             Err(e) => {
-                self.unsplit(s0);
+                if !self.seeded(Seed::PartialMultiRootCommit) {
+                    self.unsplit(s0);
+                }
                 return Err(e);
             }
         };
@@ -1095,9 +1574,10 @@ impl Vm {
                 let mixed = (m.perm.writable() && n.perm.executable())
                     || (m.perm.executable() && n.perm.writable());
                 if mixed && overlaps(a, b) {
+                    let page_size = self.object(m.object).map_or(PAGE, |o| o.page_size);
                     return Err(CensusFault::WritableExecutable {
                         object: m.object,
-                        page: a.0.max(b.0) / PAGE,
+                        page: a.0.max(b.0) / page_size,
                     });
                 }
             }
@@ -1116,7 +1596,7 @@ impl Vm {
 
     /// Every mapping is on its region's list exactly once, every list entry is
     /// a live mapping of that region, and each region's charge equals its
-    /// records.
+    /// records plus unique committed frames.
     fn census_regions(&self) -> Result<(), CensusFault> {
         for (id, m) in self.mappings() {
             let listed = self
@@ -1141,9 +1621,15 @@ impl Vm {
                 .areas()
                 .filter(|(_, a)| self.space(a.space).is_ok_and(|s| s.home == rid))
                 .count() as u64;
-            let tables = self.tables.as_slice().iter().flatten();
-            let tables = tables.filter(|t| t.payer == rid).count() as u64;
-            let records = maps * MAPPING_BYTES + areas * AREA_BYTES + tables * PAGE;
+            let table_bytes: u64 = self
+                .tables
+                .as_slice()
+                .iter()
+                .flatten()
+                .filter(|t| t.payer == rid)
+                .map(|t| t.granule.page_size())
+                .sum();
+            let records = maps * MAPPING_BYTES + areas * AREA_BYTES + table_bytes;
             if region.charged != records + self.committed_bytes(rid)
                 || region.charged > region.limit
             {

@@ -336,6 +336,8 @@ fn nuc05_wx_rules_and_per_page_census() {
         })
     );
     let _ = (rw, r_anon);
+
+    fos_bjud_separate_execute_publication_from_mapping_permission();
 }
 
 #[test]
@@ -384,6 +386,8 @@ fn nuc05_region_close_removes_exactly_its_mappings() {
     s.vm.vm_unmap(s.root, BASE, PAGE, &mut alloc()).unwrap();
     assert_eq!(s.vm.mapping(id), None);
     assert_eq!(s.vm.census(), Err(CensusFault::RegionEntry(s.owner)));
+
+    fos_5z37_reverse_walks_outside_mapping_locks_and_generation_revalidation();
 }
 
 #[test]
@@ -564,7 +568,10 @@ fn nuc05_limits_budget_and_allocation_failure() {
         let mut fu = world();
         // Fill `tables`, `mappings`, and `owner.list` to exact power-of-two
         // capacity (4) so every split allocation triggers a real growth!
-        let _ = fu.vm.space_create(fu.home, BASE, TOP, &mut alloc()).unwrap();
+        let _ = fu
+            .vm
+            .space_create(fu.home, BASE, TOP, &mut alloc())
+            .unwrap();
         let big = fu
             .vm
             .vmo_create(fu.home, 512, ObjectKind::Anonymous, false, &mut alloc())
@@ -587,7 +594,11 @@ fn nuc05_limits_budget_and_allocation_failure() {
         let got = fu
             .vm
             .vm_unmap(fu.root, BASE + PAGE, PAGE, &mut AllocBudget::fail_on(nth));
-        assert_eq!(fu.vm.census(), Ok(()), "unmap split failure at growth {nth}");
+        assert_eq!(
+            fu.vm.census(),
+            Ok(()),
+            "unmap split failure at growth {nth}"
+        );
         if got.is_ok() {
             break;
         }
@@ -601,7 +612,62 @@ fn nuc05_limits_budget_and_allocation_failure() {
         );
         unmap_failed += 1;
     }
-    assert!((3..8).contains(&unmap_failed), "{unmap_failed} unmap growth sites");
+    assert!(
+        (3..8).contains(&unmap_failed),
+        "{unmap_failed} unmap growth sites"
+    );
+
+    // `fos-ovzy`: Exceed the mapping limit with a foreign VMO (homed in another region).
+    // Refuse publication without adding reverse entries or changing home charges.
+    {
+        let mut w = world();
+        let foreign_home = w.vm.region_open(1 << 20, &mut alloc()).unwrap();
+        let foreign_vmo =
+            w.vm.vmo_create(foreign_home, 4, ObjectKind::Anonymous, false, &mut alloc())
+                .unwrap();
+        for i in 0..MAX_SPACE_MAPPINGS as u64 {
+            w.vm.vm_map(
+                w.root,
+                w.anon,
+                req(BASE + i * PAGE, 1, Perm::R, w.owner),
+                &mut alloc(),
+            )
+            .unwrap();
+        }
+        let before_ovzy = (
+            snapshot(&w.vm, &[w.home, w.owner, foreign_home]),
+            w.vm.object_reverse_entries(foreign_vmo.object)
+                .unwrap()
+                .len(),
+        );
+        assert_eq!(
+            w.vm.vm_map(
+                w.root,
+                foreign_vmo,
+                req(
+                    BASE + (MAX_SPACE_MAPPINGS as u64) * PAGE,
+                    1,
+                    Perm::RW,
+                    w.owner
+                ),
+                &mut alloc(),
+            ),
+            Err(VmError::Limit)
+        );
+        assert_eq!(
+            (
+                snapshot(&w.vm, &[w.home, w.owner, foreign_home]),
+                w.vm.object_reverse_entries(foreign_vmo.object)
+                    .unwrap()
+                    .len(),
+            ),
+            before_ovzy
+        );
+        assert_eq!(w.vm.region_charged(foreign_home), Some(0));
+        assert_eq!(w.vm.census(), Ok(()));
+    }
+
+    fos_r0w8_multi_root_atomicity_and_lock_disjointness();
 }
 
 /// An independent sequential reference: a flat list of ranges per space.
@@ -667,6 +733,8 @@ fn nuc05_sequential_reference_differential() {
         assert_eq!(model, pages);
         assert_eq!(w.vm.census(), Ok(()));
     }
+
+    fos_71g2_interleaved_protect_unmap_and_close_at_both_granules();
 }
 
 #[test]
@@ -818,6 +886,8 @@ fn nuc05_fault_commits_on_first_touch_and_invalidates_on_change() {
             page: BASE
         })
     );
+
+    fos_molk_delay_writer_shootdown_through_cow_and_frame_freeze();
 }
 
 #[test]
@@ -1192,4 +1262,1100 @@ fn nuc05_pinned_backing_models_the_boot_user_image() {
         page: STACK,
     };
     assert_eq!(w.vm.census(), Err(stale));
+
+    fos_urkl_clone_pinned_and_unpinned_memory_safely();
+}
+
+/// `fos-r0w8`: Multi-root range operations across a 512 GiB root-slot boundary
+/// are atomic (failure on the last slot preserves the first slot and every
+/// reverse index) and operations in distinct root slots take disjoint table locks.
+fn fos_r0w8_multi_root_atomicity_and_lock_disjointness() {
+    use fos_nucleus_vm::{Access, LockKind, LockOracle, Resolved, slot_span};
+    const ROOT_SPAN: u64 = slot_span(4); // 512 GiB on 4 KiB granule
+    const TWO_ROOTS: u64 = ROOT_SPAN * 2; // 1 TiB
+
+    let mut vm = Vm::new();
+    let home = vm.region_open(1 << 24, &mut alloc()).unwrap();
+    let owner = vm.region_open(1 << 20, &mut alloc()).unwrap();
+    let (space, root) = vm
+        .space_create(home, BASE, TWO_ROOTS, &mut alloc())
+        .unwrap();
+    let obj0 = vm
+        .vmo_create(home, 16, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    let obj1 = vm
+        .vmo_create(home, 16, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+
+    // 1. Disjoint root slots take strictly disjoint RootSlot locks (no whole-space lock).
+    vm.vm_map(root, obj0, req(BASE, 1, Perm::RW, owner), &mut alloc())
+        .unwrap();
+    let (locks0, len0) = vm.last_lock_set();
+    vm.vm_map(
+        root,
+        obj1,
+        req(ROOT_SPAN + BASE, 1, Perm::RW, owner),
+        &mut alloc(),
+    )
+    .unwrap();
+    let (locks1, len1) = vm.last_lock_set();
+    assert!(LockOracle::root_slots_disjoint(
+        &locks0, len0, &locks1, len1
+    ));
+    assert!(locks0[..len0].contains(&Some(LockKind::RootSlot { space, slot: 0 })));
+    assert!(locks1[..len1].contains(&Some(LockKind::RootSlot { space, slot: 1 })));
+    assert_eq!(vm.lock_violation(), None);
+    assert_eq!(vm.census(), Ok(()));
+
+    // 2. Cross-root 512 GiB boundary map:
+    // (a) Deterministic region-budget exhaustion on the EXACT last slot: allow
+    //     only root_table + 3 tables (slot 0's L3/L2/L1), so slot 0 materializes
+    //     and slot 1 fails NoMemory — slot 0's 3 tables MUST roll back completely.
+    let cross_start = ROOT_SPAN - PAGE;
+    {
+        let mut tvm = Vm::new();
+        let tight_home = tvm
+            .region_open(AREA_BYTES + 4 * PAGE, &mut alloc())
+            .unwrap();
+        let tight_owner = tvm.region_open(1 << 20, &mut alloc()).unwrap();
+        let (ts, tr) = tvm
+            .space_create(tight_home, BASE, TWO_ROOTS, &mut alloc())
+            .unwrap();
+        let tobj = tvm
+            .vmo_create(tight_home, 4, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        assert_eq!(
+            tvm.vm_map(
+                tr,
+                tobj,
+                req(cross_start, 2, Perm::RW, tight_owner),
+                &mut alloc()
+            ),
+            Err(VmError::NoMemory)
+        );
+        assert_eq!([1, 2, 3].map(|l| tvm.tables_at(ts, l)), [0, 0, 0]);
+        assert_eq!(tvm.object_reverse_entries(tobj.object).unwrap().len(), 0);
+        assert_eq!(tvm.region_charged(tight_home), Some(AREA_BYTES + PAGE));
+        assert_eq!(tvm.census(), Ok(()));
+    }
+
+    // (b) Sweep EVERY fallible allocation site on a cross-root map.
+    let cross_obj = vm
+        .vmo_create(home, 4, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    let before = (
+        snapshot(&vm, &[home, owner]),
+        [1, 2, 3].map(|l| vm.tables_at(space, l)),
+        vm.object_reverse_entries(cross_obj.object).unwrap().len(),
+    );
+    let mut failed_sites = 0usize;
+    for nth in 1..64 {
+        let mut a = AllocBudget::fail_on(nth);
+        match vm.vm_map(
+            root,
+            cross_obj,
+            req(cross_start, 2, Perm::RW, owner),
+            &mut a,
+        ) {
+            Ok(_) => break,
+            Err(VmError::NoMemory) => {
+                assert_eq!(
+                    (
+                        snapshot(&vm, &[home, owner]),
+                        [1, 2, 3].map(|l| vm.tables_at(space, l)),
+                        vm.object_reverse_entries(cross_obj.object).unwrap().len(),
+                    ),
+                    before,
+                    "cross-root map alloc failure #{nth} leaked partial state"
+                );
+                assert_eq!(vm.census(), Ok(()));
+                failed_sites += 1;
+            }
+            Err(other) => panic!("unexpected error on alloc fail #{nth}: {other:?}"),
+        }
+    }
+    assert!(
+        failed_sites >= 2,
+        "expected >=2 cross-root growth sites, saw {failed_sites}"
+    );
+    let (cross_locks, cross_len) = vm.last_lock_set();
+    assert_eq!(cross_locks[0], Some(LockKind::RootSlot { space, slot: 0 }));
+    assert_eq!(cross_locks[1], Some(LockKind::RootSlot { space, slot: 1 }));
+    assert!(cross_len >= 2);
+    assert_eq!(
+        vm.object_reverse_entries(cross_obj.object).unwrap().len(),
+        1
+    );
+    assert!(matches!(
+        vm.fault(space, cross_start, Access::Write, &mut alloc()),
+        Ok(Resolved::Mapped {
+            committed: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        vm.fault(space, ROOT_SPAN, Access::Write, &mut alloc()),
+        Ok(Resolved::Mapped {
+            committed: true,
+            ..
+        })
+    ));
+    assert_eq!(vm.census(), Ok(()));
+
+    // 3. Cross-root atomic vm_move: test BOTH deterministic home-budget exhaustion
+    // on the destination boundary AND `AllocBudget::fail_on(nth)` growth refusal on
+    // a fresh power-of-2 boundary, verifying source slot 0 and reverse index stay intact.
+    let mv_src = BASE + 0x40_0000;
+    let mv_dst = ROOT_SPAN + 0x80_0000;
+    {
+        // Tight home budget: fits root + 3 tables for mv_src (slot 0), short of slot 1's L3 table.
+        let mut mvm = Vm::new();
+        let mhome = mvm
+            .region_open(AREA_BYTES + 4 * PAGE, &mut alloc())
+            .unwrap();
+        let mowner = mvm.region_open(1 << 20, &mut alloc()).unwrap();
+        let (ms, mr) = mvm
+            .space_create(mhome, BASE, TWO_ROOTS, &mut alloc())
+            .unwrap();
+        let mobj = mvm
+            .vmo_create(mhome, 2, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        mvm.vm_map(mr, mobj, req(mv_src, 2, Perm::RW, mowner), &mut alloc())
+            .unwrap();
+        let before_m = (
+            snapshot(&mvm, &[mhome, mowner]),
+            [1, 2, 3].map(|l| mvm.tables_at(ms, l)),
+            mvm.object_reverse_entries(mobj.object).unwrap().to_vec(),
+        );
+        // Budget refusal on destination boundary preallocation:
+        assert_eq!(
+            mvm.vm_move(mr, mv_src, mr, mv_dst, 2 * PAGE, &mut alloc()),
+            Err(VmError::NoMemory)
+        );
+        assert_eq!(
+            (
+                snapshot(&mvm, &[mhome, mowner]),
+                [1, 2, 3].map(|l| mvm.tables_at(ms, l)),
+                mvm.object_reverse_entries(mobj.object).unwrap().to_vec(),
+            ),
+            before_m
+        );
+        assert_eq!(mvm.census(), Ok(()));
+    }
+    {
+        // Fresh Vm has `tables.len() == 4` (exact power-of-2 cap) after mapping `mv_src`,
+        // so moving to `mv_dst` (slot 1, needing 3 new tables) hits real `FallibleVec` growth!
+        let mut mvm = Vm::new();
+        let mhome = mvm.region_open(1 << 24, &mut alloc()).unwrap();
+        let mowner = mvm.region_open(1 << 20, &mut alloc()).unwrap();
+        let (_, mr) = mvm
+            .space_create(mhome, BASE, TWO_ROOTS, &mut alloc())
+            .unwrap();
+        let mobj = mvm
+            .vmo_create(mhome, 2, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        let mvid = mvm
+            .vm_map(mr, mobj, req(mv_src, 2, Perm::RW, mowner), &mut alloc())
+            .unwrap();
+        let before_mv = (
+            snapshot(&mvm, &[mhome, mowner]),
+            mvm.object_reverse_entries(mobj.object).unwrap().to_vec(),
+        );
+        let mut mv_fails = 0usize;
+        for nth in 1..32 {
+            let mut a = AllocBudget::fail_on(nth);
+            match mvm.vm_move(mr, mv_src, mr, mv_dst, 2 * PAGE, &mut a) {
+                Ok(id) => {
+                    assert_eq!(id, mvid);
+                    break;
+                }
+                Err(VmError::NoMemory) => {
+                    assert_eq!(
+                        (
+                            snapshot(&mvm, &[mhome, mowner]),
+                            mvm.object_reverse_entries(mobj.object).unwrap().to_vec(),
+                        ),
+                        before_mv,
+                        "vm_move alloc failure #{nth} mutated source or reverse index"
+                    );
+                    assert_eq!(mvm.census(), Ok(()));
+                    mv_fails += 1;
+                }
+                Err(other) => panic!("unexpected vm_move error: {other:?}"),
+            }
+        }
+        assert!(
+            mv_fails >= 1,
+            "expected vm_move alloc failure sites, saw {mv_fails}"
+        );
+        let rev = mvm.object_reverse_entries(mobj.object).unwrap();
+        assert_eq!(rev.len(), 1);
+        assert_eq!((rev[0].start, rev[0].end), (mv_dst, mv_dst + 2 * PAGE));
+        assert_eq!(mvm.census(), Ok(()));
+    }
+
+    let mv_obj = vm
+        .vmo_create(home, 2, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    let mv_id = vm
+        .vm_map(root, mv_obj, req(mv_src, 2, Perm::RW, owner), &mut alloc())
+        .unwrap();
+    assert_eq!(
+        vm.vm_move(root, mv_src, root, mv_dst, 2 * PAGE, &mut alloc()),
+        Ok(mv_id)
+    );
+    let rev = vm.object_reverse_entries(mv_obj.object).unwrap();
+    assert_eq!(rev.len(), 1);
+    assert_eq!((rev[0].start, rev[0].end), (mv_dst, mv_dst + 2 * PAGE));
+    assert_eq!(vm.census(), Ok(()));
+
+    // 3b. Same-L1-leaf non-overlapping move & overlapping 2 MiB-aligned/unaligned moves
+    // must preserve shared leaf tables and pass full table/coverage census.
+    let same_leaf_dst = mv_dst + 4 * PAGE;
+    vm.vm_move(root, mv_dst, root, same_leaf_dst, 2 * PAGE, &mut alloc())
+        .unwrap();
+    assert_eq!(vm.census(), Ok(()));
+
+    let span_2m = 512 * PAGE;
+    let big_obj = vm
+        .vmo_create(home, 512, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    let big_base = ROOT_SPAN + 0x2000_0000;
+    vm.vm_map(
+        root,
+        big_obj,
+        req(big_base, 512, Perm::RW, owner),
+        &mut alloc(),
+    )
+    .unwrap();
+    // Overlapping shift right: 2 MiB whole-slot -> unaligned!
+    vm.vm_move(root, big_base, root, big_base + PAGE, span_2m, &mut alloc())
+        .unwrap();
+    assert_eq!(vm.census(), Ok(()));
+    // Overlapping shift left: unaligned -> 2 MiB whole-slot!
+    vm.vm_move(root, big_base + PAGE, root, big_base, span_2m, &mut alloc())
+        .unwrap();
+    assert_eq!(vm.census(), Ok(()));
+
+    // 4. Seeded defect: PartialMultiRootCommit leaks slot 0 tables when slot 1 fails!
+    // Home budget fits root + 3 tables (slot 0's L3/L2/L1), so slot 1 deterministically
+    // fails inside `boundaries()` and the seeded defect skips `unsplit(s0)`!
+    let mut bad = Vm::new();
+    let bh = bad
+        .region_open(AREA_BYTES + 4 * PAGE, &mut alloc())
+        .unwrap();
+    let bo = bad.region_open(1 << 20, &mut alloc()).unwrap();
+    let (_, broot) = bad.space_create(bh, BASE, TWO_ROOTS, &mut alloc()).unwrap();
+    let bobj = bad
+        .vmo_create(bh, 4, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    bad.seed(Seed::PartialMultiRootCommit);
+    assert_eq!(
+        bad.vm_map(broot, bobj, req(cross_start, 2, Perm::R, bo), &mut alloc()),
+        Err(VmError::NoMemory)
+    );
+    assert!(
+        matches!(bad.census(), Err(CensusFault::Table(_))),
+        "seeded PartialMultiRootCommit must be caught by table census: {:?}",
+        bad.census()
+    );
+}
+
+/// `fos-5z37`: Reverse walks release `ObjectReverse` BEFORE acquiring any
+/// `RootSlot` mapping lock, revalidate generations on same-address replacements,
+/// and preserve replacements without lock inversion.
+fn fos_5z37_reverse_walks_outside_mapping_locks_and_generation_revalidation() {
+    use fos_nucleus_vm::{Access, LockViolation, Resolved, ReverseAction, ReverseStepOutcome};
+    let mut w = world();
+    let obj_a =
+        w.vm.vmo_create(w.home, 4, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+    let obj_b =
+        w.vm.vmo_create(w.home, 4, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+    let (space2, root2) =
+        w.vm.space_create(w.home, BASE, BASE + 0x100_0000, &mut alloc())
+            .unwrap();
+
+    // Map obj_a in two spaces.
+    let m1 =
+        w.vm.vm_map(w.root, obj_a, req(BASE, 1, Perm::RW, w.owner), &mut alloc())
+            .unwrap();
+    let m2 =
+        w.vm.vm_map(root2, obj_a, req(BASE, 1, Perm::RW, w.owner), &mut alloc())
+            .unwrap();
+    assert_eq!(w.vm.object_reverse_entries(obj_a.object).unwrap().len(), 2);
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // Begin reverse walk on obj_a (releases ObjectReverse before returning).
+    let mut walk = w.vm.reverse_walk_begin(obj_a.object, &mut alloc()).unwrap();
+    assert_eq!(walk.remaining(), 2);
+
+    // Race: unmap m1 at BASE in w.space and install a brand-new mapping of obj_b
+    // at the EXACT SAME ADDRESS BASE before the walk reaches it!
+    w.vm.vm_unmap(w.root, BASE, PAGE, &mut alloc()).unwrap();
+    let replacement =
+        w.vm.vm_map(w.root, obj_b, req(BASE, 1, Perm::RW, w.owner), &mut alloc())
+            .unwrap();
+    assert_ne!(w.vm.mapping(replacement).unwrap().generation, 0);
+
+    // Step 1: snapshotted m1 is stale -> skipped, preserving `replacement` untouched!
+    let step1 =
+        w.vm.reverse_walk_step(&mut walk, ReverseAction::Unmap)
+            .unwrap();
+    assert_eq!(
+        step1,
+        ReverseStepOutcome::SkippedStale {
+            mapping: m1,
+            space: w.space,
+            start: BASE,
+        }
+    );
+    assert!(w.vm.mapping(replacement).is_some());
+    assert_eq!(w.vm.mapping(replacement).unwrap().object, obj_b.object);
+
+    // Step 2: snapshotted m2 in space2 is still valid -> unmapped cleanly!
+    let step2 =
+        w.vm.reverse_walk_step(&mut walk, ReverseAction::Unmap)
+            .unwrap();
+    assert_eq!(
+        step2,
+        ReverseStepOutcome::Applied {
+            mapping: m2,
+            space: space2,
+            start: BASE,
+        }
+    );
+    assert!(w.vm.mapping(m2).is_none());
+    assert_eq!(
+        w.vm.reverse_walk_step(&mut walk, ReverseAction::Unmap)
+            .unwrap(),
+        ReverseStepOutcome::Done
+    );
+    assert_eq!(w.vm.lock_violation(), None);
+    assert_eq!(w.vm.census(), Ok(()));
+    assert!(matches!(
+        w.vm.fault(w.space, BASE, Access::Write, &mut alloc()),
+        Ok(Resolved::Mapped { .. })
+    ));
+
+    // Seeded defect 1: ReverseWalkLockInversion holds ObjectReverse while acquiring RootSlot!
+    let mut inv = world();
+    let inv_obj = inv
+        .vm
+        .vmo_create(inv.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    inv.vm
+        .vm_map(
+            inv.root,
+            inv_obj,
+            req(BASE, 1, Perm::R, inv.owner),
+            &mut alloc(),
+        )
+        .unwrap();
+    inv.vm.seed(Seed::ReverseWalkLockInversion);
+    let mut inv_walk = inv
+        .vm
+        .reverse_walk_begin(inv_obj.object, &mut alloc())
+        .unwrap();
+    let _ = inv
+        .vm
+        .reverse_walk_step(&mut inv_walk, ReverseAction::InvalidateTranslations)
+        .unwrap();
+    assert!(
+        matches!(
+            inv.vm.census(),
+            Err(CensusFault::LockOrder(LockViolation::Inversion { .. }))
+        ),
+        "seeded lock inversion must fail LockOrder oracle: {:?}",
+        inv.vm.census()
+    );
+
+    // Seeded defect 2: SkipReverseGenerationCheck clobbers the same-address replacement!
+    let mut bad = world();
+    let ba = bad
+        .vm
+        .vmo_create(bad.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    let bb = bad
+        .vm
+        .vmo_create(bad.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    bad.vm
+        .vm_map(
+            bad.root,
+            ba,
+            req(BASE, 1, Perm::RW, bad.owner),
+            &mut alloc(),
+        )
+        .unwrap();
+    let mut bwalk = bad.vm.reverse_walk_begin(ba.object, &mut alloc()).unwrap();
+    bad.vm.vm_unmap(bad.root, BASE, PAGE, &mut alloc()).unwrap();
+    let brepl = bad
+        .vm
+        .vm_map(
+            bad.root,
+            bb,
+            req(BASE, 1, Perm::RW, bad.owner),
+            &mut alloc(),
+        )
+        .unwrap();
+    bad.vm.seed(Seed::SkipReverseGenerationCheck);
+    let clobbered = bad
+        .vm
+        .reverse_walk_step(&mut bwalk, ReverseAction::Unmap)
+        .unwrap();
+    assert_eq!(
+        clobbered,
+        ReverseStepOutcome::Applied {
+            mapping: brepl,
+            space: bad.space,
+            start: BASE,
+        }
+    );
+    assert!(bad.vm.mapping(brepl).is_none());
+}
+
+/// `fos-bjud`: Separate execute publication from mapping permission.
+/// Delaying instruction sync blocks execution on the unsynchronized CPU until
+/// the exact generation publishes on that CPU; parked CPUs require re-entry
+/// barriers and PTE changes invalidate stale sync proofs.
+fn fos_bjud_separate_execute_publication_from_mapping_permission() {
+    use fos_nucleus_vm::{Access, FaultEvent, Resolved};
+    let mut w = world();
+    let code = w.vm.vmo_seal(w.anon, true, &mut alloc()).unwrap();
+    w.vm.vm_map(w.root, code, req(BASE, 1, Perm::RX, w.owner), &mut alloc())
+        .unwrap();
+
+    // 1. Delay instruction synchronization after PTE install: CPU 0 MUST be blocked!
+    let blocked0 =
+        w.vm.fault_on_cpu(0, w.space, BASE, Access::Execute, &mut alloc())
+            .unwrap();
+    let required_gen = match blocked0 {
+        Resolved::Event(FaultEvent::ExecNotPublished { required_gen }) => required_gen,
+        other => panic!("expected ExecNotPublished on unsynced CPU 0, got {other:?}"),
+    };
+    assert!(required_gen > 0);
+    assert_eq!(w.vm.cpu_synced_exec_gen(0, w.space, BASE), None);
+
+    // 2. Local sync on CPU 0 certifies ONLY CPU 0, NEVER CPU 1!
+    let synced_gen =
+        w.vm.sync_icache_for_exec(w.space, BASE, 0, &mut alloc())
+            .unwrap();
+    assert_eq!(synced_gen, required_gen);
+    assert!(matches!(
+        w.vm.fault_on_cpu(0, w.space, BASE, Access::Execute, &mut alloc()),
+        Ok(Resolved::Mapped { .. })
+    ));
+    assert_eq!(
+        w.vm.fault_on_cpu(1, w.space, BASE, Access::Execute, &mut alloc()),
+        Ok(Resolved::Event(FaultEvent::ExecNotPublished {
+            required_gen
+        }))
+    );
+
+    // 3. Sync CPU 1 -> CPU 1 can now execute; park CPU 1 -> excluded until re-entry + re-sync!
+    w.vm.sync_icache_for_exec(w.space, BASE, 1, &mut alloc())
+        .unwrap();
+    assert!(matches!(
+        w.vm.fault_on_cpu(1, w.space, BASE, Access::Execute, &mut alloc()),
+        Ok(Resolved::Mapped { .. })
+    ));
+    w.vm.cpu_park(1, &mut alloc()).unwrap();
+    assert_eq!(
+        w.vm.sync_icache_for_exec(w.space, BASE, 1, &mut alloc()),
+        Err(VmError::Busy)
+    );
+    w.vm.cpu_reenter(1);
+    assert_eq!(
+        w.vm.fault_on_cpu(1, w.space, BASE, Access::Execute, &mut alloc()),
+        Ok(Resolved::Event(FaultEvent::ExecNotPublished {
+            required_gen
+        }))
+    );
+    w.vm.sync_icache_for_exec(w.space, BASE, 1, &mut alloc())
+        .unwrap();
+    assert!(matches!(
+        w.vm.fault_on_cpu(1, w.space, BASE, Access::Execute, &mut alloc()),
+        Ok(Resolved::Mapped { .. })
+    ));
+
+    // 4. PTE change (protect R -> RX) advances exec_gen and invalidates both CPUs!
+    w.vm.vm_protect(w.root, BASE, PAGE, Perm::R).unwrap();
+    w.vm.vm_protect(w.root, BASE, PAGE, Perm::RX).unwrap();
+    let post_change =
+        w.vm.fault_on_cpu(0, w.space, BASE, Access::Execute, &mut alloc())
+            .unwrap();
+    let new_gen = match post_change {
+        Resolved::Event(FaultEvent::ExecNotPublished { required_gen: g }) => g,
+        other => panic!("expected new ExecNotPublished after PTE change, got {other:?}"),
+    };
+    assert!(new_gen > required_gen);
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // 5. Seeded defect: SkipExecSyncCheck permits execution on unsynchronized CPU 2!
+    w.vm.seed(Seed::SkipExecSyncCheck);
+    assert!(matches!(
+        w.vm.fault_on_cpu(2, w.space, BASE, Access::Execute, &mut alloc()),
+        Ok(Resolved::Mapped { .. })
+    ));
+}
+
+/// `fos-urkl`: Cloning pinned private frames under active external writes
+/// returns `BUSY` until stabilized; once stabilized, clones eagerly into a
+/// private copy while the parent keeps its pinned device frame. Also verifies
+/// `WIPE_ON_CLONE`, `Sharing::Shared` preservation, and monotone `NO_DUMP`.
+fn fos_urkl_clone_pinned_and_unpinned_memory_safely() {
+    use fos_nucleus_vm::{Access, Resolved};
+    let mut w = world();
+    let child_home = w.vm.region_open(1 << 20, &mut alloc()).unwrap();
+
+    // 1. Pin a shared zero anonymous page (no_dump=true) -> materializes private zeroed frame!
+    let secret_obj =
+        w.vm.vmo_create(w.home, 2, ObjectKind::Anonymous, true, &mut alloc())
+            .unwrap();
+    let wipe_obj =
+        w.vm.vmo_create(w.home, 1, ObjectKind::Anonymous, true, &mut alloc())
+            .unwrap();
+    let shared_obj =
+        w.vm.vmo_create(w.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+
+    let pinned_frame = w.vm.frame_pin(secret_obj.object, 0, &mut alloc()).unwrap();
+    assert_eq!(w.vm.frame_meta(pinned_frame).unwrap().pin_count, 1);
+    assert!(w.vm.frame_meta(pinned_frame).unwrap().no_dump);
+    w.vm.write_frame_content(pinned_frame, 0x1111).unwrap();
+
+    // Sealing a pinned object must fail with Busy (`Plan §9.3`).
+    assert_eq!(
+        w.vm.vmo_seal(secret_obj, false, &mut alloc()),
+        Err(VmError::Busy)
+    );
+
+    w.vm.vm_map(
+        w.root,
+        secret_obj,
+        req(BASE, 2, Perm::RW, w.owner),
+        &mut alloc(),
+    )
+    .unwrap();
+    w.vm.vm_map_wipe_on_clone(
+        w.root,
+        wipe_obj,
+        req(BASE + 4 * PAGE, 1, Perm::RW, w.owner),
+        &mut alloc(),
+    )
+    .unwrap();
+    w.vm.vm_map(
+        w.root,
+        shared_obj,
+        MapRequest {
+            sharing: Sharing::Shared,
+            ..req(BASE + 8 * PAGE, 1, Perm::RW, w.owner)
+        },
+        &mut alloc(),
+    )
+    .unwrap();
+    // Commit secret data in wipe_obj and shared_obj.
+    let Ok(Resolved::Mapped {
+        frame: wipe_frame, ..
+    }) =
+        w.vm.fault(w.space, BASE + 4 * PAGE, Access::Write, &mut alloc())
+    else {
+        panic!("expected wipe_obj commit");
+    };
+    w.vm.write_frame_content(wipe_frame, 0xDEAD_BEEF).unwrap();
+    let Ok(Resolved::Mapped {
+        frame: sh_frame, ..
+    }) =
+        w.vm.fault(w.space, BASE + 8 * PAGE, Access::Write, &mut alloc())
+    else {
+        panic!("expected shared_obj commit");
+    };
+    w.vm.write_frame_content(sh_frame, 0x5555).unwrap();
+
+    // 2. Start an external DMA write on the pinned private frame -> vmo_clone & as_clone MUST return BUSY!
+    w.vm.external_writer_begin(pinned_frame).unwrap();
+    let before = snapshot(&w.vm, &[w.home, w.owner, child_home]);
+    assert_eq!(
+        w.vm.vmo_clone(secret_obj, child_home, &mut alloc()),
+        Err(VmError::Busy)
+    );
+    assert_eq!(
+        w.vm.as_clone(w.space, child_home, &mut alloc()),
+        Err(VmError::Busy)
+    );
+    assert_eq!(snapshot(&w.vm, &[w.home, w.owner, child_home]), before);
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // 3. Stabilize external write (delivers 0x2222) -> as_clone succeeds with eager private copy!
+    w.vm.external_writer_drain(pinned_frame, Some(0x2222))
+        .unwrap();
+    let (child_space, _) = w.vm.as_clone(w.space, child_home, &mut alloc()).unwrap();
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // Parent kept its EXACT pinned frame; child received a distinct private copy with 0x2222 & no_dump!
+    assert_eq!(
+        w.vm.committed_frame(secret_obj.object, 0),
+        Some(pinned_frame)
+    );
+    let Ok(Resolved::Mapped {
+        frame: child_priv, ..
+    }) = w.vm.fault(child_space, BASE, Access::Read, &mut alloc())
+    else {
+        panic!("expected child pinned-copy read");
+    };
+    assert_ne!(child_priv, pinned_frame);
+    assert_eq!(w.vm.frame_content(child_priv), Some(0x2222));
+    assert!(w.vm.frame_meta(child_priv).unwrap().no_dump);
+
+    // Later external DMA write to parent's pinned frame reaches parent ONLY, never child!
+    w.vm.external_writer_begin(pinned_frame).unwrap();
+    w.vm.external_writer_drain(pinned_frame, Some(0x3333))
+        .unwrap();
+    assert_eq!(w.vm.frame_content(pinned_frame), Some(0x3333));
+    assert_eq!(w.vm.frame_content(child_priv), Some(0x2222));
+
+    // WIPE_ON_CLONE mapping in child starts zeroed (0 != 0xDEAD_BEEF) and preserves no_dump!
+    let Ok(Resolved::Mapped {
+        frame: child_wipe, ..
+    }) =
+        w.vm.fault(child_space, BASE + 4 * PAGE, Access::Read, &mut alloc())
+    else {
+        panic!("expected child wipe_on_clone read");
+    };
+    assert_ne!(child_wipe, wipe_frame);
+    assert_eq!(w.vm.frame_content(child_wipe), Some(0));
+    assert!(w.vm.frame_meta(child_wipe).unwrap().no_dump);
+
+    // Sharing::Shared mapping stays shared with the exact same frame!
+    let Ok(Resolved::Mapped {
+        frame: child_sh, ..
+    }) =
+        w.vm.fault(child_space, BASE + 8 * PAGE, Access::Read, &mut alloc())
+    else {
+        panic!("expected child shared read");
+    };
+    assert_eq!(child_sh, sh_frame);
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // 4. Seeded defect A: AllowUnstabilizedPinnedClone accepts clone during external write!
+    w.vm.external_writer_begin(pinned_frame).unwrap();
+    w.vm.seed(Seed::AllowUnstabilizedPinnedClone);
+    assert!(w.vm.vmo_clone(secret_obj, child_home, &mut alloc()).is_ok());
+    w.vm.clear_seed();
+    w.vm.external_writer_drain(pinned_frame, None).unwrap();
+
+    // 5. Seeded defect B: RedirectParentPinnedFrame steals parent's pinned device frame!
+    w.vm.seed(Seed::RedirectParentPinnedFrame);
+    let _ =
+        w.vm.vmo_clone(secret_obj, child_home, &mut alloc())
+            .unwrap();
+    assert_ne!(
+        w.vm.committed_frame(secret_obj.object, 0),
+        Some(pinned_frame),
+        "seeded RedirectParentPinnedFrame must visibly redirect parent away from pinned frame"
+    );
+}
+
+/// `fos-molk`: Delay writer shootdown during COW, park competing faults,
+/// capture CPU 1's late store in the frozen image, reject stale-generation ACKs,
+/// and prove CPU 2's COW successor receives the late store while the frozen
+/// parent preserves it.
+fn fos_molk_delay_writer_shootdown_through_cow_and_frame_freeze() {
+    use fos_nucleus_vm::{Access, FrameEpoch, Resolved};
+    let mut w = world();
+    let child_home = w.vm.region_open(1 << 20, &mut alloc()).unwrap();
+    w.vm.vm_map(
+        w.root,
+        w.anon,
+        req(BASE, 1, Perm::RW, w.owner),
+        &mut alloc(),
+    )
+    .unwrap();
+
+    // CPU 1 faults writable and writes initial value 0xAAAA.
+    let Ok(Resolved::Mapped {
+        frame: orig,
+        committed: true,
+    }) =
+        w.vm.fault_on_cpu(1, w.space, BASE, Access::Write, &mut alloc())
+    else {
+        panic!("expected CPU 1 writable fault");
+    };
+    w.vm.write_frame_content(orig, 0xAAAA).unwrap();
+
+    // Clone parent -> unpinned frame enters FrameEpoch::Freezing waiting on CPU 1 shootdown ACK!
+    let (child_space, _) = w.vm.as_clone(w.space, child_home, &mut alloc()).unwrap();
+    let freeze_gen = match w.vm.frame_meta(orig).unwrap().epoch {
+        FrameEpoch::Freezing {
+            generation,
+            pending_len: 1,
+            enumeration_sealed: true,
+            ..
+        } => generation,
+        other => panic!("expected Freezing with 1 pending CPU, got {other:?}"),
+    };
+
+    // Competing COW write fault on CPU 2 MUST park rather than copying an unstable frame!
+    let parked =
+        w.vm.fault_on_cpu(2, child_space, BASE, Access::Write, &mut alloc())
+            .unwrap();
+    assert_eq!(
+        parked,
+        Resolved::Parked {
+            frame: orig,
+            freeze_gen,
+        }
+    );
+
+    // Stale-generation ACK MUST be refused!
+    assert_eq!(
+        w.vm.ack_shootdown(orig, 1, freeze_gen + 7),
+        Err(VmError::Stale)
+    );
+
+    // CPU 1 performs a late store (0xBBBB) through its stale writable TLB BEFORE ACKing!
+    assert_eq!(
+        w.vm.late_store_via_stale_tlb(1, w.space, BASE, 0xBBBB),
+        Ok(orig)
+    );
+    // Still parked before ACK!
+    assert_eq!(
+        w.vm.fault_on_cpu(2, child_space, BASE, Access::Write, &mut alloc())
+            .unwrap(),
+        Resolved::Parked {
+            frame: orig,
+            freeze_gen,
+        }
+    );
+
+    // CPU 1 sends its matching-generation ACK -> frame seals as Frozen with 0xBBBB!
+    assert_eq!(w.vm.ack_shootdown(orig, 1, freeze_gen), Ok(true));
+    assert_eq!(
+        w.vm.frame_meta(orig).unwrap().epoch,
+        FrameEpoch::Frozen {
+            generation: freeze_gen,
+            frozen_content: 0xBBBB,
+        }
+    );
+    // Late store AFTER ACK must be refused!
+    assert_eq!(
+        w.vm.late_store_via_stale_tlb(1, w.space, BASE, 0xFFFF),
+        Err(VmError::Stale)
+    );
+
+    // Now CPU 2 wakes, retries COW write fault -> successor frame starts with 0xBBBB (late store)!
+    let Ok(Resolved::Mapped {
+        frame: child_frame,
+        committed: true,
+    }) =
+        w.vm.fault_on_cpu(2, child_space, BASE, Access::Write, &mut alloc())
+    else {
+        panic!("expected CPU 2 COW break after freeze");
+    };
+    assert_ne!(child_frame, orig);
+    assert_eq!(w.vm.frame_content(child_frame), Some(0xBBBB));
+    assert_eq!(
+        w.vm.frame_meta(child_frame).unwrap().epoch,
+        FrameEpoch::Mutable {
+            generation: freeze_gen + 1,
+        }
+    );
+    // CPU 2 writes 0xCCCC to its private successor -> frozen parent still holds 0xBBBB!
+    w.vm.write_frame_content(child_frame, 0xCCCC).unwrap();
+    assert_eq!(w.vm.frame_content(orig), Some(0xBBBB));
+    assert_eq!(w.vm.frame_content(child_frame), Some(0xCCCC));
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // Parent also breaks COW -> old frozen `orig` has zero remaining references and is
+    // reclaimed + refunded immediately with zero frame leak!
+    let home_before_parent_cow = w.vm.region_charged(w.home).unwrap();
+    let Ok(Resolved::Mapped {
+        frame: parent_new,
+        committed: true,
+    }) =
+        w.vm.fault_on_cpu(1, w.space, BASE, Access::Write, &mut alloc())
+    else {
+        panic!("expected parent COW break");
+    };
+    assert_ne!(parent_new, orig);
+    assert_ne!(parent_new, child_frame);
+    assert_eq!(w.vm.frame_content(parent_new), Some(0xBBBB));
+    assert_eq!(
+        w.vm.frame_meta(orig),
+        None,
+        "unreferenced frozen frame must be reclaimed"
+    );
+    assert_eq!(w.vm.region_charged(w.home), Some(home_before_parent_cow));
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // Seeded defect: SkipFreezeFence lets CPU 2 copy BEFORE CPU 1's late store lands,
+    // losing 0xBBBB and leaving child with stale 0xAAAA!
+    let mut bad = world();
+    let bh = bad.vm.region_open(1 << 20, &mut alloc()).unwrap();
+    bad.vm
+        .vm_map(
+            bad.root,
+            bad.anon,
+            req(BASE, 1, Perm::RW, bad.owner),
+            &mut alloc(),
+        )
+        .unwrap();
+    let Ok(Resolved::Mapped { frame: borig, .. }) =
+        bad.vm
+            .fault_on_cpu(1, bad.space, BASE, Access::Write, &mut alloc())
+    else {
+        panic!("expected seeded CPU 1 fault");
+    };
+    bad.vm.write_frame_content(borig, 0xAAAA).unwrap();
+    let (bchild, _) = bad.vm.as_clone(bad.space, bh, &mut alloc()).unwrap();
+    bad.vm.seed(Seed::SkipFreezeFence);
+    let Ok(Resolved::Mapped {
+        frame: early_copy, ..
+    }) = bad
+        .vm
+        .fault_on_cpu(2, bchild, BASE, Access::Write, &mut alloc())
+    else {
+        panic!("seeded SkipFreezeFence should bypass parking");
+    };
+    bad.vm
+        .late_store_via_stale_tlb(1, bad.space, BASE, 0xBBBB)
+        .unwrap();
+    assert_eq!(bad.vm.frame_content(early_copy), Some(0xAAAA));
+    assert_ne!(
+        bad.vm.frame_content(early_copy),
+        bad.vm.frame_content(borig)
+    );
+}
+
+/// `fos-71g2`: Interleave protect, unmap, move, fault, and close at BOTH
+/// 4 KiB and 16 KiB granules, verifying a legal history against an independent
+/// flat reference and zero surviving translations/tables/charges on teardown.
+fn fos_71g2_interleaved_protect_unmap_and_close_at_both_granules() {
+    use fos_nucleus_vm::{Access, Granule, PAGE_16K, Resolved, slot_span_for};
+
+    for granule in [Granule::K4, Granule::K16] {
+        let psize = granule.page_size();
+        let root_span = slot_span_for(granule, granule.levels());
+        let base = psize * 16; // aligned to both 4 KiB and 16 KiB
+        let end = root_span * 2;
+
+        let mut vm = Vm::new();
+        let home = vm.region_open(1 << 24, &mut alloc()).unwrap();
+        let reg_a = vm.region_open(1 << 20, &mut alloc()).unwrap();
+        let reg_b = vm.region_open(1 << 20, &mut alloc()).unwrap();
+        let (space, root) = vm
+            .space_create_with_granule(home, base, end, granule, &mut alloc())
+            .unwrap();
+        assert_eq!(vm.space_granule(space), Some(granule));
+
+        let obj_a = vm
+            .vmo_create_granule(
+                home,
+                4096,
+                ObjectKind::Anonymous,
+                false,
+                granule,
+                &mut alloc(),
+            )
+            .unwrap();
+        let obj_b = vm
+            .vmo_create_granule(
+                home,
+                64,
+                ObjectKind::Anonymous,
+                false,
+                granule,
+                &mut alloc(),
+            )
+            .unwrap();
+
+        if granule == Granule::K16 {
+            // 16 KiB space refuses 4 KiB-only alignment and 4 KiB objects (no permission unioning!).
+            let obj_4k = vm
+                .vmo_create(home, 4, ObjectKind::Anonymous, false, &mut alloc())
+                .unwrap();
+            assert_eq!(
+                vm.vm_map(
+                    root,
+                    obj_4k,
+                    MapRequest {
+                        start: base,
+                        len: PAGE_16K,
+                        offset: 0,
+                        perm: Perm::RW,
+                        sharing: Sharing::Private,
+                        region: reg_a,
+                    },
+                    &mut alloc(),
+                ),
+                Err(VmError::Range)
+            );
+            assert_eq!(
+                vm.vm_map(
+                    root,
+                    obj_a,
+                    MapRequest {
+                        start: base + PAGE,
+                        len: PAGE_16K,
+                        offset: 0,
+                        perm: Perm::RW,
+                        sharing: Sharing::Private,
+                        region: reg_a,
+                    },
+                    &mut alloc(),
+                ),
+                Err(VmError::Range)
+            );
+
+            // Sparse 32 MiB-aligned (L2 slot) reservation on 16 KiB granule allocates ZERO leaf tables!
+            let l2_span = slot_span_for(Granule::K16, 2); // 32 MiB
+            vm.vm_map(
+                root,
+                obj_a,
+                MapRequest {
+                    start: l2_span,
+                    len: l2_span,
+                    offset: 0,
+                    perm: Perm::R,
+                    sharing: Sharing::Private,
+                    region: reg_a,
+                },
+                &mut alloc(),
+            )
+            .unwrap();
+            assert_eq!(vm.tables_at(space, 1), 0);
+            assert!(matches!(
+                vm.fault(space, l2_span, Access::Read, &mut alloc()),
+                Ok(Resolved::Mapped {
+                    committed: true,
+                    ..
+                })
+            ));
+            assert_eq!(vm.tables_at(space, 1), 1);
+            vm.vm_unmap(root, l2_span, l2_span, &mut alloc()).unwrap();
+            assert_eq!(vm.tables_at(space, 1), 0);
+        }
+
+        // Independent flat page reference model: page_va -> (region, perm)
+        let mut model: std::collections::BTreeMap<u64, (RegionId, Perm)> =
+            std::collections::BTreeMap::new();
+        let assert_agrees = |vm: &Vm, model: &std::collections::BTreeMap<u64, (RegionId, Perm)>| {
+            let mut actual = std::collections::BTreeMap::new();
+            for (_, m) in vm.mappings() {
+                if m.space != space {
+                    continue;
+                }
+                let mut va = m.start;
+                while va < m.end {
+                    assert!(actual.insert(va, (m.region, m.perm)).is_none());
+                    va += psize;
+                }
+            }
+            assert_eq!(&actual, model, "granule={granule:?} reference mismatch");
+            assert_eq!(vm.census(), Ok(()), "granule={granule:?} census failed");
+        };
+
+        // Interleave map, fault on 2 CPUs, protect, partial split unmap, cross-root move,
+        // region_close, and space_destroy.
+        let r0 = base + 8 * psize;
+        let r1 = root_span - psize; // crosses root-slot boundary (512 GiB on K4, 64 GiB on K16)
+        vm.vm_map(
+            root,
+            obj_a,
+            MapRequest {
+                start: r0,
+                len: 4 * psize,
+                offset: 0,
+                perm: Perm::RW,
+                sharing: Sharing::Private,
+                region: reg_a,
+            },
+            &mut alloc(),
+        )
+        .unwrap();
+        for i in 0..4 {
+            model.insert(r0 + i * psize, (reg_a, Perm::RW));
+        }
+        assert_agrees(&vm, &model);
+
+        vm.vm_map(
+            root,
+            obj_b,
+            MapRequest {
+                start: r1,
+                len: 2 * psize,
+                offset: 0,
+                perm: Perm::RW,
+                sharing: Sharing::Private,
+                region: reg_b,
+            },
+            &mut alloc(),
+        )
+        .unwrap();
+        for i in 0..2 {
+            model.insert(r1 + i * psize, (reg_b, Perm::RW));
+        }
+        assert_agrees(&vm, &model);
+
+        // Fault both mappings across CPU 0 and CPU 1.
+        assert!(matches!(
+            vm.fault_on_cpu(0, space, r0, Access::Write, &mut alloc()),
+            Ok(Resolved::Mapped { .. })
+        ));
+        assert!(matches!(
+            vm.fault_on_cpu(1, space, r0 + 2 * psize, Access::Write, &mut alloc()),
+            Ok(Resolved::Mapped { .. })
+        ));
+        assert!(matches!(
+            vm.fault_on_cpu(0, space, r1, Access::Write, &mut alloc()),
+            Ok(Resolved::Mapped { .. })
+        ));
+        assert!(matches!(
+            vm.fault_on_cpu(1, space, r1 + psize, Access::Write, &mut alloc()),
+            Ok(Resolved::Mapped { .. })
+        ));
+
+        // Interleave protect RW -> R on cross-root mapping r1.
+        assert_eq!(vm.vm_protect(root, r1, 2 * psize, Perm::R), Ok(1));
+        for i in 0..2 {
+            model.insert(r1 + i * psize, (reg_b, Perm::R));
+        }
+        assert_eq!(vm.translation(space, r1), None);
+        assert_eq!(vm.translation(space, r1 + psize), None);
+        assert_agrees(&vm, &model);
+
+        // Interleave split unmap of middle page of r0.
+        vm.vm_unmap(root, r0 + psize, psize, &mut alloc()).unwrap();
+        model.remove(&(r0 + psize));
+        assert_eq!(vm.translation(space, r0 + psize), None);
+        assert_agrees(&vm, &model);
+
+        // Close reg_a: removes BOTH split halves of r0 while keeping reg_b's r1 intact!
+        assert_eq!(vm.region_close(reg_a), Ok(2));
+        model.retain(|_, (r, _)| *r != reg_a);
+        assert_eq!(vm.translation(space, r0), None);
+        assert_eq!(vm.translation(space, r0 + 2 * psize), None);
+        assert_agrees(&vm, &model);
+
+        // Re-fault r1 Read, then close reg_b -> zero mappings and zero translations survive!
+        assert!(matches!(
+            vm.fault_on_cpu(0, space, r1, Access::Read, &mut alloc()),
+            Ok(Resolved::Mapped { .. })
+        ));
+        assert_eq!(vm.region_close(reg_b), Ok(1));
+        model.clear();
+        assert_eq!(vm.translation(space, r1), None);
+        assert_eq!(vm.translation(space, r1 + psize), None);
+        assert_agrees(&vm, &model);
+
+        // Destroy address space: zero tables remain, zero lock violations, clean census!
+        vm.space_destroy(space).unwrap();
+        for lvl in 1..=granule.levels() {
+            assert_eq!(vm.tables_at(space, lvl), 0);
+        }
+        assert_eq!(vm.lock_violation(), None);
+        assert_eq!(vm.census(), Ok(()));
+    }
 }
