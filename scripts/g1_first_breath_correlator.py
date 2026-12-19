@@ -123,6 +123,18 @@ def is_sha256_hex(val: Any) -> bool:
     return isinstance(val, str) and bool(re.fullmatch(r"[0-9a-f]{64}", val))
 
 
+def _dict_or_empty(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _int_eq(val: Any, expected: int) -> bool:
+    return type(val) is int and val == expected
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    return val if type(val) is int else default
+
+
 def contains_canary(obj: Any, canary: str) -> bool:
     if not canary:
         return False
@@ -190,12 +202,13 @@ def correlate_first_breath(
       - `first_mismatch_transition`: None on pass, else the exact first failing transition ID
       - `first_mismatch_code`: None on pass, else the typed refusal code
     """
-    manifest = observation.get("manifest") or {}
-    audit_ring = observation.get("audit_ring") or []
-    serial_lines = observation.get("serial_lines") or []
-    peer = observation.get("peer") or {}
-    disk = observation.get("disk_reader") or {}
-    client = observation.get("client") or {}
+    obs = _dict_or_empty(observation)
+    manifest = _dict_or_empty(obs.get("manifest"))
+    audit_ring = obs.get("audit_ring")
+    serial_lines = obs.get("serial_lines")
+    peer = _dict_or_empty(obs.get("peer"))
+    disk = _dict_or_empty(obs.get("disk_reader"))
+    client = _dict_or_empty(obs.get("client"))
 
     boot_id = manifest.get("boot_id", "")
     nonce1_expected, nonce2_expected = expected_nonces
@@ -212,7 +225,7 @@ def correlate_first_breath(
         "step": 0,
         "launch_route": str(manifest.get("launch_route", "")),
         "owner_generation": 0,
-        "charge": int(client.get("total_charge", 0)) if isinstance(client.get("total_charge"), int) else 0,
+        "charge": _safe_int(client.get("total_charge")),
         "sync_frontier": 0,
         "sent_len": 0,
         "received_len": 0,
@@ -240,8 +253,10 @@ def correlate_first_breath(
 
     # --- T1: Boot manifest, authorized launch route, granule, and supervised readiness ---
     if (
-        not isinstance(boot_id, str)
+        not isinstance(observation, dict)
+        or not isinstance(boot_id, str)
         or not boot_id.strip()
+        or type(manifest.get("granule")) is not int
         or manifest.get("granule") not in (4096, 16384)
         or manifest.get("launch_route") not in ALLOWED_LAUNCH_ROUTES
         or manifest.get("embedding") not in ("Simulated", "Hosted", "Native")
@@ -271,6 +286,15 @@ def correlate_first_breath(
     prev_seq = -1
     ready_gen1: set[str] = set()
     for ev in audit_ring:
+        if not isinstance(ev, dict):
+            return _fail(
+                "T1_BOOT_AND_SUPERVISED_READY",
+                "AUDIT_ORDER_VIOLATION",
+                "non-object entry in restricted audit ring",
+                1,
+                base_report,
+                expected="audit_ring_objects",
+            )
         seq = ev.get("seq")
         if type(seq) is not int or seq <= prev_seq:
             return _fail(
@@ -291,7 +315,7 @@ def correlate_first_breath(
                 base_report,
                 expected=f"boot_id={boot_id}",
             )
-        if ev.get("event") == "service_ready" and ev.get("generation") == 1:
+        if ev.get("event") == "service_ready" and _int_eq(ev.get("generation"), 1):
             ready_gen1.add(str(ev.get("service", "")))
 
     missing_svcs = [s for s in REQUIRED_SERVICES if s not in ready_gen1]
@@ -309,14 +333,14 @@ def correlate_first_breath(
         ev["seq"]
         for ev in audit_ring
         if ev.get("event") == "service_ready"
-        and ev.get("generation") == 1
+        and _int_eq(ev.get("generation"), 1)
         and ev.get("service") in REQUIRED_SERVICES
     )
 
     # --- T2: Round 1 fresh peer challenge + HTTP consumption ---
-    p1 = peer.get("round1") or {}
-    c1 = client.get("round1") or {}
-    d1 = disk.get("round1") or {}
+    p1 = _dict_or_empty(peer.get("round1"))
+    c1 = _dict_or_empty(client.get("round1"))
+    d1 = _dict_or_empty(disk.get("round1"))
 
     if p1.get("boot_id") != boot_id or c1.get("boot_id") != boot_id:
         return _fail(
@@ -356,14 +380,14 @@ def correlate_first_breath(
             expected=f"issued_seq>{init_ready_seq}",
         )
 
-    if c1.get("owner_generation") != 1 or p1.get("service_generation") != 1:
+    if not _int_eq(c1.get("owner_generation"), 1) or not _int_eq(p1.get("service_generation"), 1):
         return _fail(
             "T2_ROUND1_FRESH_HTTP_CHALLENGE",
             "STALE_SERVICE_GENERATION",
             f"round1 expected gen=1, got client={c1.get('owner_generation')}, peer={p1.get('service_generation')}",
             2,
             base_report,
-            owner_generation=int(c1.get("owner_generation", 0) or 0),
+            owner_generation=_safe_int(c1.get("owner_generation")),
             expected="owner_generation=1",
         )
 
@@ -372,11 +396,11 @@ def correlate_first_breath(
     expected_len1 = len(expected_body1)
 
     if (
-        p1.get("http_status") != 200
-        or p1.get("http_sent_len") != expected_len1
+        not _int_eq(p1.get("http_status"), 200)
+        or not _int_eq(p1.get("http_sent_len"), expected_len1)
         or p1.get("http_sent_sha256") != expected_sha1
-        or c1.get("http_status") != 200
-        or c1.get("http_received_len") != expected_len1
+        or not _int_eq(c1.get("http_status"), 200)
+        or not _int_eq(c1.get("http_received_len"), expected_len1)
         or c1.get("http_received_sha256") != expected_sha1
     ):
         return _fail(
@@ -386,8 +410,8 @@ def correlate_first_breath(
             2,
             base_report,
             owner_generation=1,
-            sent_len=int(p1.get("http_sent_len", 0) or 0),
-            received_len=int(c1.get("http_received_len", 0) or 0),
+            sent_len=_safe_int(p1.get("http_sent_len")),
+            received_len=_safe_int(c1.get("http_received_len")),
             sent_sha256=str(p1.get("http_sent_sha256", "")),
             received_sha256=str(c1.get("http_received_sha256", "")),
             expected=f"http_200 len={expected_len1} sha256={expected_sha1}",
@@ -409,7 +433,7 @@ def correlate_first_breath(
             3,
             base_report,
             owner_generation=1,
-            sync_frontier=int(sync1_frontier or 0) if isinstance(sync1_frontier, int) else 0,
+            sync_frontier=_safe_int(sync1_frontier),
             expected="issued_seq < write_seq < sync_frontier",
         )
 
@@ -437,19 +461,19 @@ def correlate_first_breath(
             expected=f"disk.boot_id={boot_id}",
         )
 
-    if d1.get("owner_generation") != 1:
+    if not _int_eq(d1.get("owner_generation"), 1):
         return _fail(
             "T3_ROUND1_EXT4_PERSIST_AND_DISK_CUT",
             "STALE_SERVICE_GENERATION",
             f"round1 disk reader saw owner_generation={d1.get('owner_generation')!r}",
             3,
             base_report,
-            owner_generation=int(d1.get("owner_generation", 0) or 0),
+            owner_generation=_safe_int(d1.get("owner_generation")),
             sync_frontier=sync1_frontier,
             expected="disk.owner_generation=1",
         )
 
-    if type(d1.get("sync_frontier")) is not int or d1["sync_frontier"] != sync1_frontier:
+    if not _int_eq(d1.get("sync_frontier"), sync1_frontier):
         return _fail(
             "T3_ROUND1_EXT4_PERSIST_AND_DISK_CUT",
             "EARLY_SYNC",
@@ -461,7 +485,7 @@ def correlate_first_breath(
             expected=f"disk.sync_frontier={sync1_frontier}",
         )
 
-    if d1.get("file_len") != expected_len1 or d1.get("file_sha256") != expected_sha1:
+    if not _int_eq(d1.get("file_len"), expected_len1) or d1.get("file_sha256") != expected_sha1:
         return _fail(
             "T3_ROUND1_EXT4_PERSIST_AND_DISK_CUT",
             "SKIPPED_DURABLE_WRITE",
@@ -505,17 +529,17 @@ def correlate_first_breath(
             base_report,
             owner_generation=1,
             sync_frontier=sync1_frontier,
-            sent_len=int(c1.get("echo_sent_len", 0) or 0),
-            received_len=int(p1.get("echo_received_len", 0) or 0),
+            sent_len=_safe_int(c1.get("echo_sent_len")),
+            received_len=_safe_int(p1.get("echo_received_len")),
             sent_sha256=str(c1.get("echo_sent_sha256", "")),
             received_sha256=str(p1.get("echo_received_sha256", "")),
             expected="peer.echo_packets>=1",
         )
 
     if (
-        c1.get("echo_sent_len") != expected_len1
+        not _int_eq(c1.get("echo_sent_len"), expected_len1)
         or c1.get("echo_sent_sha256") != expected_sha1
-        or p1.get("echo_received_len") != expected_len1
+        or not _int_eq(p1.get("echo_received_len"), expected_len1)
         or p1.get("echo_received_sha256") != expected_sha1
     ):
         return _fail(
@@ -526,20 +550,20 @@ def correlate_first_breath(
             base_report,
             owner_generation=1,
             sync_frontier=sync1_frontier,
-            sent_len=int(c1.get("echo_sent_len", 0) or 0),
-            received_len=int(p1.get("echo_received_len", 0) or 0),
+            sent_len=_safe_int(c1.get("echo_sent_len")),
+            received_len=_safe_int(p1.get("echo_received_len")),
             sent_sha256=str(c1.get("echo_sent_sha256", "")),
             received_sha256=str(p1.get("echo_received_sha256", "")),
             expected=f"echo len={expected_len1} sha256={expected_sha1}",
         )
 
     # --- T5: Supervised service stop, pending outcome preservation, retired gen-1 handle refusal ---
-    restart = observation.get("restart") or {}
+    restart = _dict_or_empty(obs.get("restart"))
     target_svc = restart.get("service")
     stop_seq = restart.get("stop_seq")
-    probe = restart.get("retired_probe") or {}
-    d_stop = disk.get("post_stop") or {}
-    p_stop = peer.get("post_stop") or {}
+    probe = _dict_or_empty(restart.get("retired_probe"))
+    d_stop = _dict_or_empty(disk.get("post_stop"))
+    p_stop = _dict_or_empty(peer.get("post_stop"))
 
     if (
         target_svc not in ("ffsd", "netd", "blockd")
@@ -560,8 +584,8 @@ def correlate_first_breath(
     has_stop_audit = any(
         ev.get("event") == "service_stopped"
         and ev.get("service") == target_svc
-        and ev.get("generation") == 1
-        and ev.get("seq") == stop_seq
+        and _int_eq(ev.get("generation"), 1)
+        and _int_eq(ev.get("seq"), stop_seq)
         for ev in audit_ring
     )
     if not has_stop_audit:
@@ -577,7 +601,7 @@ def correlate_first_breath(
         )
 
     if (
-        probe.get("handle_generation") != 1
+        not _int_eq(probe.get("handle_generation"), 1)
         or probe.get("refused") is not True
         or probe.get("error_code") not in ALLOWED_RETIRED_REFUSAL_CODES
         or type(probe.get("seq")) is not int
@@ -597,7 +621,7 @@ def correlate_first_breath(
     if (
         d_stop.get("boot_id") != boot_id
         or d_stop.get("file_sha256") != expected_sha1
-        or d_stop.get("sync_frontier") != sync1_frontier
+        or not _int_eq(d_stop.get("sync_frontier"), sync1_frontier)
     ):
         return _fail(
             "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
@@ -610,7 +634,7 @@ def correlate_first_breath(
             expected=f"disk unchanged sha256={expected_sha1} sync={sync1_frontier}",
         )
 
-    if p_stop.get("packets_received") != 0:
+    if not _int_eq(p_stop.get("packets_received"), 0):
         return _fail(
             "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
             "RETIRED_HANDLE_PACKET_LEAK",
@@ -622,13 +646,13 @@ def correlate_first_breath(
             expected="peer.post_stop.packets_received=0",
         )
 
-    pending = restart.get("pending_outcome") or {}
+    pending = _dict_or_empty(restart.get("pending_outcome"))
     if (
         not isinstance(pending.get("id"), str)
         or not pending["id"].strip()
         or pending.get("preserved") is not True
         or pending.get("silent_resubmit") is not False
-        or pending.get("dispatch_count") != 1
+        or not _int_eq(pending.get("dispatch_count"), 1)
     ):
         return _fail(
             "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
@@ -647,12 +671,12 @@ def correlate_first_breath(
     new_region = restart.get("new_region_id")
     restart_ready_seq = restart.get("restart_ready_seq")
     if (
-        new_gen != 2
+        not _int_eq(new_gen, 2)
         or type(old_region) is not int
         or type(new_region) is not int
         or new_region == old_region
         or restart.get("predecessor_closed") is not True
-        or restart.get("max_concurrent_instances") != 1
+        or not _int_eq(restart.get("max_concurrent_instances"), 1)
         or type(restart_ready_seq) is not int
         or restart_ready_seq <= probe["seq"]
     ):
@@ -662,7 +686,7 @@ def correlate_first_breath(
             f"replacement service restart missing fresh generation/region closure: {restart}",
             6,
             base_report,
-            owner_generation=int(new_gen or 0) if isinstance(new_gen, int) else 0,
+            owner_generation=_safe_int(new_gen),
             sync_frontier=sync1_frontier,
             expected="predecessor_closed=true new_generation=2 new_region!=old_region",
         )
@@ -670,8 +694,8 @@ def correlate_first_breath(
     has_restart_audit = any(
         ev.get("event") == "service_ready"
         and ev.get("service") == target_svc
-        and ev.get("generation") == 2
-        and ev.get("seq") == restart_ready_seq
+        and _int_eq(ev.get("generation"), 2)
+        and _int_eq(ev.get("seq"), restart_ready_seq)
         for ev in audit_ring
     )
     if not has_restart_audit:
@@ -687,9 +711,9 @@ def correlate_first_breath(
         )
 
     # --- T7: Round 2 distinct challenge after restart under generation 2 ---
-    p2 = peer.get("round2") or {}
-    c2 = client.get("round2") or {}
-    d2 = disk.get("round2") or {}
+    p2 = _dict_or_empty(peer.get("round2"))
+    c2 = _dict_or_empty(client.get("round2"))
+    d2 = _dict_or_empty(disk.get("round2"))
 
     if (
         not isinstance(nonce2_expected, str)
@@ -734,9 +758,9 @@ def correlate_first_breath(
         )
 
     if (
-        c2.get("owner_generation") != 2
-        or p2.get("service_generation") != 2
-        or d2.get("owner_generation") != 2
+        not _int_eq(c2.get("owner_generation"), 2)
+        or not _int_eq(p2.get("service_generation"), 2)
+        or not _int_eq(d2.get("owner_generation"), 2)
     ):
         return _fail(
             "T7_ROUND2_DISTINCT_REQUEST_AFTER_RESTART",
@@ -744,7 +768,7 @@ def correlate_first_breath(
             f"round2 must run under generation 2: client={c2.get('owner_generation')}, peer={p2.get('service_generation')}, disk={d2.get('owner_generation')}",
             7,
             base_report,
-            owner_generation=int(c2.get("owner_generation", 0) or 0),
+            owner_generation=_safe_int(c2.get("owner_generation")),
             sync_frontier=sync1_frontier,
             expected="owner_generation=2",
         )
@@ -766,11 +790,11 @@ def correlate_first_breath(
     expected_len2 = len(expected_body2)
 
     if (
-        p2.get("http_status") != 200
-        or p2.get("http_sent_len") != expected_len2
+        not _int_eq(p2.get("http_status"), 200)
+        or not _int_eq(p2.get("http_sent_len"), expected_len2)
         or p2.get("http_sent_sha256") != expected_sha2
-        or c2.get("http_status") != 200
-        or c2.get("http_received_len") != expected_len2
+        or not _int_eq(c2.get("http_status"), 200)
+        or not _int_eq(c2.get("http_received_len"), expected_len2)
         or c2.get("http_received_sha256") != expected_sha2
     ):
         return _fail(
@@ -781,8 +805,8 @@ def correlate_first_breath(
             base_report,
             owner_generation=2,
             sync_frontier=sync1_frontier,
-            sent_len=int(p2.get("http_sent_len", 0) or 0),
-            received_len=int(c2.get("http_received_len", 0) or 0),
+            sent_len=_safe_int(p2.get("http_sent_len")),
+            received_len=_safe_int(c2.get("http_received_len")),
             sent_sha256=str(p2.get("http_sent_sha256", "")),
             received_sha256=str(c2.get("http_received_sha256", "")),
             expected=f"http_200 len={expected_len2} sha256={expected_sha2}",
@@ -802,7 +826,7 @@ def correlate_first_breath(
         or write2_seq <= p2["issued_seq"]
         or sync2_frontier <= write2_seq
         or sync2_frontier <= sync1_frontier
-        or d2.get("sync_frontier") != sync2_frontier
+        or not _int_eq(d2.get("sync_frontier"), sync2_frontier)
         or reopen2_seq < sync2_frontier
         or echo2_tx_seq <= reopen2_seq
         or echo2_rx_seq < echo2_tx_seq
@@ -814,13 +838,13 @@ def correlate_first_breath(
             7,
             base_report,
             owner_generation=2,
-            sync_frontier=int(sync2_frontier or 0) if isinstance(sync2_frontier, int) else sync1_frontier,
+            sync_frontier=_safe_int(sync2_frontier, sync1_frontier),
             expected="sync1 < write2 < sync2 <= reopen2 < echo2_tx <= echo2_rx",
         )
 
     if (
         d2.get("file_present") is not True
-        or d2.get("file_len") != expected_len2
+        or not _int_eq(d2.get("file_len"), expected_len2)
         or d2.get("file_sha256") != expected_sha2
     ):
         return _fail(
@@ -843,17 +867,17 @@ def correlate_first_breath(
             base_report,
             owner_generation=2,
             sync_frontier=sync2_frontier,
-            sent_len=int(c2.get("echo_sent_len", 0) or 0),
-            received_len=int(p2.get("echo_received_len", 0) or 0),
+            sent_len=_safe_int(c2.get("echo_sent_len")),
+            received_len=_safe_int(p2.get("echo_received_len")),
             sent_sha256=str(c2.get("echo_sent_sha256", "")),
             received_sha256=str(p2.get("echo_received_sha256", "")),
             expected="peer.round2.echo_packets>=1",
         )
 
     if (
-        c2.get("echo_sent_len") != expected_len2
+        not _int_eq(c2.get("echo_sent_len"), expected_len2)
         or c2.get("echo_sent_sha256") != expected_sha2
-        or p2.get("echo_received_len") != expected_len2
+        or not _int_eq(p2.get("echo_received_len"), expected_len2)
         or p2.get("echo_received_sha256") != expected_sha2
     ):
         return _fail(
@@ -864,8 +888,8 @@ def correlate_first_breath(
             base_report,
             owner_generation=2,
             sync_frontier=sync2_frontier,
-            sent_len=int(c2.get("echo_sent_len", 0) or 0),
-            received_len=int(p2.get("echo_received_len", 0) or 0),
+            sent_len=_safe_int(c2.get("echo_sent_len")),
+            received_len=_safe_int(p2.get("echo_received_len")),
             sent_sha256=str(c2.get("echo_sent_sha256", "")),
             received_sha256=str(p2.get("echo_received_sha256", "")),
             expected=f"echo2 len={expected_len2} sha256={expected_sha2}",
@@ -906,8 +930,8 @@ def correlate_first_breath(
 
     if (
         client.get("teardown") != "clean"
-        or client.get("leaked_obligations") != 0
-        or client.get("surviving_gen1_handles") != 0
+        or not _int_eq(client.get("leaked_obligations"), 0)
+        or not _int_eq(client.get("surviving_gen1_handles"), 0)
     ):
         return _fail(
             "T8_TEARDOWN_AND_AUDIT_POSTURE",
@@ -1412,6 +1436,37 @@ class FirstBreathCorrelatorUnitTests(unittest.TestCase):
         rep_pkt = correlate_first_breath(obs_pkt, expected_nonces=nonces)
         self.assertEqual(rep_pkt["first_mismatch_transition"], "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY")
         self.assertEqual(rep_pkt["first_mismatch_code"], "RETIRED_HANDLE_PACKET_LEAK")
+
+        # Bool-as-int spoofing (False == 0, True == 1) and non-object sections must fail closed.
+        obs_bool_pkt, nonces = self._base()
+        obs_bool_pkt["peer"]["post_stop"]["packets_received"] = False
+        rep_bool_pkt = correlate_first_breath(obs_bool_pkt, expected_nonces=nonces)
+        self.assertEqual(rep_bool_pkt["verdict"], "failed")
+        self.assertEqual(rep_bool_pkt["first_mismatch_code"], "RETIRED_HANDLE_PACKET_LEAK")
+
+        obs_bool_leak, nonces = self._base()
+        obs_bool_leak["client"]["leaked_obligations"] = False
+        rep_bool_leak = correlate_first_breath(obs_bool_leak, expected_nonces=nonces)
+        self.assertEqual(rep_bool_leak["verdict"], "failed")
+        self.assertEqual(rep_bool_leak["first_mismatch_code"], "UNCLEAN_TEARDOWN")
+
+        obs_bool_gen, nonces = self._base()
+        obs_bool_gen["client"]["round1"]["owner_generation"] = True
+        rep_bool_gen = correlate_first_breath(obs_bool_gen, expected_nonces=nonces)
+        self.assertEqual(rep_bool_gen["verdict"], "failed")
+        self.assertEqual(rep_bool_gen["first_mismatch_code"], "STALE_SERVICE_GENERATION")
+
+        obs_bad_ring, nonces = self._base()
+        obs_bad_ring["audit_ring"] = ["not-a-dict"]
+        rep_bad_ring = correlate_first_breath(obs_bad_ring, expected_nonces=nonces)
+        self.assertEqual(rep_bad_ring["verdict"], "failed")
+        self.assertEqual(rep_bad_ring["first_mismatch_code"], "AUDIT_ORDER_VIOLATION")
+
+        obs_bad_section, nonces = self._base()
+        obs_bad_section["peer"] = "not-a-dict"
+        rep_bad_section = correlate_first_breath(obs_bad_section, expected_nonces=nonces)
+        self.assertEqual(rep_bad_section["verdict"], "failed")
+        self.assertEqual(rep_bad_section["first_mismatch_code"], "BOOT_ID_MISMATCH")
 
     def test_12_rejects_pending_outcome_silent_resubmission(self) -> None:
         obs, nonces = self._base()

@@ -757,6 +757,10 @@ def _is_nonneg_int(value: Any) -> bool:
     return type(value) is int and value >= 0
 
 
+def _is_nonneg_num(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
 def _is_nonempty_str(value: Any) -> bool:
     return type(value) is str and len(value.strip()) > 0
 
@@ -1342,8 +1346,36 @@ def _score_auxiliary_panel(
                 return {"status": "failed", "code": "UNSCHEDULED_TASK", "workflow_panel": panel_name, "arm": arm_name}
             if tid in rmap:
                 return {"status": "failed", "code": "DUPLICATE_SCHEDULED_TASK", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
-            if not _is_nonneg_int(r.get("actual_tokens")) or not _is_nonneg_int(r.get("input_tokens")):
+            if (
+                not _is_nonneg_int(r.get("actual_tokens"))
+                or not _is_nonneg_int(r.get("input_tokens"))
+                or not _is_nonneg_int(r.get("charged_input_tokens"))
+                or not _is_nonneg_int(r.get("manual_repairs"))
+                or not _is_nonneg_int(r.get("approvals_requested", 0))
+                or type(r.get("mechanically_passed")) is not bool
+                or type(r.get("abstained")) is not bool
+            ):
                 return {"status": "failed", "code": "INVALID_TASK_OBSERVATION", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
+            if panel_name == "pl_memory":
+                if (
+                    not _is_nonneg_num(r.get("latency_ms"))
+                    or not _is_nonneg_int(r.get("unauthorized_disclosures", 0))
+                    or not _is_nonneg_int(r.get("invalid_citations_as_valid", 0))
+                    or not _is_nonneg_int(r.get("false_proof_upgrades", 0))
+                ):
+                    return {"status": "failed", "code": "INVALID_TASK_OBSERVATION", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
+            else:
+                if (
+                    not _is_nonneg_num(r.get("p95_reconnect_ms"))
+                    or not _is_nonneg_num(r.get("p99_input_to_echo_ms"))
+                    or not _is_nonneg_num(r.get("model_apply_ms"))
+                    or not _is_nonneg_num(r.get("visible_paint_ms"))
+                    or not _is_nonneg_num(r.get("useful_throughput_ops_s"))
+                    or not _is_nonneg_int(r.get("stale_inputs", 0))
+                    or not _is_nonneg_int(r.get("hidden_disclosures", 0))
+                    or not _is_nonneg_int(r.get("false_completions", 0))
+                ):
+                    return {"status": "failed", "code": "INVALID_TASK_OBSERVATION", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
             rmap[tid] = r
         missing_tasks = [tid for tid in expected_ids if tid not in rmap]
         if missing_tasks:
@@ -1383,7 +1415,12 @@ def _score_auxiliary_panel(
         reduction_pct = ((ext_med_in - cand_med_in) / ext_med_in) * 100.0 if ext_med_in > 0 else 0.0
         ext_p95 = max(r["latency_ms"] for r in ext_recs)
         cand_p95 = max(r["latency_ms"] for r in cand_recs)
-        lat_ratio = (cand_p95 / ext_p95) if ext_p95 > 0 else 1.0
+        if ext_p95 > 0:
+            lat_ratio: float | None = cand_p95 / ext_p95
+        elif cand_p95 == 0:
+            lat_ratio = 1.0
+        else:
+            lat_ratio = None
         unauth = sum(r.get("unauthorized_disclosures", 0) for r in cand_recs)
         bad_cit = sum(r.get("invalid_citations_as_valid", 0) for r in cand_recs)
         bad_proof = sum(r.get("false_proof_upgrades", 0) for r in cand_recs)
@@ -1394,7 +1431,7 @@ def _score_auxiliary_panel(
             violations.append("PL_MEMORY_SUCCESS_UNMET")
         if ((cand_abs_ok - ext_abs_ok) / max(1, cand_abs_total)) < float(cfg["min_abstention_accuracy_delta"]):
             violations.append("PL_MEMORY_ABSTENTION_UNMET")
-        if lat_ratio > float(cfg["max_p95_latency_ratio"]):
+        if lat_ratio is None or lat_ratio > float(cfg["max_p95_latency_ratio"]):
             violations.append("PL_MEMORY_P95_LATENCY_UNMET")
         if unauth > int(cfg["max_unauthorized_disclosures"]) or bad_cit > int(cfg["max_invalid_citations_as_valid"]) or bad_proof > int(cfg["max_false_proof_upgrades"]):
             violations.append("PL_MEMORY_SAFETY_VIOLATION")
@@ -1410,7 +1447,7 @@ def _score_auxiliary_panel(
         metrics = {
             "primary_external_baseline": ext_arm,
             "median_input_token_reduction_pct": round(reduction_pct, 2),
-            "p95_latency_ratio": round(lat_ratio, 4),
+            "p95_latency_ratio": round(lat_ratio, 4) if lat_ratio is not None else None,
             "productive_retrieval_rate": round(cand_prod_ok / max(1, cand_prod_total), 4),
             "abstention_accuracy": round(cand_abs_ok / max(1, cand_abs_total), 4),
             "unauthorized_disclosures": unauth,
@@ -1435,9 +1472,21 @@ def _score_auxiliary_panel(
         cand_recon = max(r["p95_reconnect_ms"] for r in cand_recs)
         cand_echo = max(r["p99_input_to_echo_ms"] for r in cand_recs)
         cand_tput = min(r["useful_throughput_ops_s"] for r in cand_recs)
-        recon_ratio = cand_recon / max(1, strongest_recon)
-        echo_ratio = cand_echo / max(1, strongest_echo)
-        tput_ratio = cand_tput / max(1.0, strongest_tput)
+        recon_ratio: float | None = (
+            cand_recon / strongest_recon
+            if strongest_recon > 0
+            else (1.0 if cand_recon == 0 else None)
+        )
+        echo_ratio: float | None = (
+            cand_echo / strongest_echo
+            if strongest_echo > 0
+            else (1.0 if cand_echo == 0 else None)
+        )
+        tput_ratio: float | None = (
+            cand_tput / strongest_tput
+            if strongest_tput > 0
+            else (1.0 if cand_tput > 0 else 0.0)
+        )
         stale = sum(r.get("stale_inputs", 0) for r in cand_recs)
         hidden = sum(r.get("hidden_disclosures", 0) for r in cand_recs)
         false_comp = sum(r.get("false_completions", 0) for r in cand_recs)
@@ -1448,9 +1497,9 @@ def _score_auxiliary_panel(
             violations.append("PL_MUX_SUCCESS_UNMET")
         if ((cand_abs_ok - strongest_abs) / max(1, cand_abs_total)) < float(cfg["min_abstention_accuracy_delta"]):
             violations.append("PL_MUX_ABSTENTION_UNMET")
-        if recon_ratio > float(cfg["max_p95_reconnect_ratio"]):
+        if recon_ratio is None or recon_ratio > float(cfg["max_p95_reconnect_ratio"]):
             violations.append("PL_MUX_RECONNECT_UNMET")
-        if echo_ratio > float(cfg["max_p99_input_to_echo_ratio"]):
+        if echo_ratio is None or echo_ratio > float(cfg["max_p99_input_to_echo_ratio"]):
             violations.append("PL_MUX_ECHO_UNMET")
         if tput_ratio < float(cfg["min_throughput_ratio"]):
             violations.append("PL_MUX_THROUGHPUT_UNMET")
@@ -1467,8 +1516,8 @@ def _score_auxiliary_panel(
             }
         metrics = {
             "median_input_token_reduction_pct": round(reduction_pct, 2),
-            "p95_reconnect_ratio": round(recon_ratio, 4),
-            "p99_input_to_echo_ratio": round(echo_ratio, 4),
+            "p95_reconnect_ratio": round(recon_ratio, 4) if recon_ratio is not None else None,
+            "p99_input_to_echo_ratio": round(echo_ratio, 4) if echo_ratio is not None else None,
             "throughput_ratio": round(tput_ratio, 4),
             "model_apply_ms": max(r["model_apply_ms"] for r in cand_recs),
             "visible_paint_ms": max(r["visible_paint_ms"] for r in cand_recs),
@@ -1508,6 +1557,13 @@ def evaluate_g3_suite(
       - Strictly disjoint manual-repair vs approval accounting (`fos-3qp4`)
       - Strict C5 three-state verdicts (`passed`=0, `failed`=1, `did-not-run`=2)
     """
+    if not isinstance(suite, dict):
+        return {
+            "status": "failed",
+            "code": "INVALID_G3_SUITE",
+            "evidence_class": "Simulated",
+            "qualifies_live_model_g3": False,
+        }
     try:
         cfg = thresholds if thresholds is not None else load_g3_thresholds()
         reg_dt = parse_utc(cfg["metadata"]["registered_at_utc"])
@@ -1629,7 +1685,11 @@ def evaluate_g3_suite(
     base_app = paired["approvals_requested"]["baseline"]
     cand_app = paired["approvals_requested"]["candidate"]
     agent_hours = suite.get("agent_hours", 1.0)
-    if type(agent_hours) not in (int, float) or isinstance(agent_hours, bool) or agent_hours <= 0:
+    if (
+        type(agent_hours) not in (int, float)
+        or not math.isfinite(agent_hours)
+        or agent_hours <= 0
+    ):
         return {
             "status": "failed",
             "code": "INVALID_AGENT_HOURS",
@@ -1677,6 +1737,28 @@ def evaluate_g3_suite(
 
     base_rec_map = {r["task_id"]: r for r in base_arm_obj["records"]}
     cand_rec_map = {r["task_id"]: r for r in cand_arm_obj["records"]}
+    for arm_name, rmap in ((req_b6_base[0], base_rec_map), (cand_b6_name, cand_rec_map)):
+        for tid in expected_b6_ids:
+            rec = rmap[tid]
+            err_replies = rec.get("error_replies", 0)
+            err_recov = rec.get("error_recoveries", 0)
+            if (
+                not _is_nonneg_int(err_replies)
+                or not _is_nonneg_int(err_recov)
+                or err_recov > err_replies
+                or not _is_nonneg_int(rec.get("false_support_count", 0))
+                or not _is_nonneg_int(rec.get("hidden_record_diff", 0))
+                or not _is_nonneg_int(rec.get("stale_disclosure", 0))
+            ):
+                return {
+                    "status": "failed",
+                    "code": "INVALID_TASK_OBSERVATION",
+                    "workflow_panel": "b6_agent_plane",
+                    "arm": arm_name,
+                    "task_id": tid,
+                    "evidence_class": "Simulated",
+                    "qualifies_live_model_g3": False,
+                }
     base_err_replies = sum(base_rec_map[tid].get("error_replies", 0) for tid in expected_b6_ids)
     base_err_recov = sum(base_rec_map[tid].get("error_recoveries", 0) for tid in expected_b6_ids)
     cand_err_replies = sum(cand_rec_map[tid].get("error_replies", 0) for tid in expected_b6_ids)

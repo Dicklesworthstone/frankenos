@@ -880,6 +880,45 @@ class Agt14G3UnitTests(unittest.TestCase):
         self.assertFalse(audit_bad["ok"])
         self.assertEqual(audit_bad["code"], "MANUAL_REPAIR_SEPARATION_VIOLATED")
 
+        # 5. Non-finite agent_hours (NaN/Inf) must not bypass the approval ceiling.
+        for bad_hours in (float("nan"), float("inf"), -float("inf")):
+            s_nf = agt14.default_g3_suite()
+            s_nf["agent_hours"] = bad_hours
+            out_nf = agt14.evaluate_g3_suite(s_nf)
+            self.assertEqual((out_nf["status"], out_nf["code"]), ("failed", "INVALID_AGENT_HOURS"))
+
+        # 6. Error recovery counts > error_replies or negative/bool must fail closed.
+        s_err = agt14.default_g3_suite()
+        s_err["panels"]["b6_agent_plane"]["arms"]["frankenos_lab"]["records"][0]["error_recoveries"] = 99
+        out_err = agt14.evaluate_g3_suite(s_err)
+        self.assertEqual((out_err["status"], out_err["code"]), ("failed", "INVALID_TASK_OBSERVATION"))
+
+        # 7. Auxiliary panel negative safety counters (-1 canceling +1) and negative charged tokens must fail closed.
+        s_mem_cancel = agt14.default_g3_suite()
+        mem_recs = s_mem_cancel["panels"]["pl_memory"]["arms"]["frankenos_eidetic"]["records"]
+        mem_recs[0]["unauthorized_disclosures"] = 1
+        mem_recs[1]["unauthorized_disclosures"] = -1
+        out_mem_cancel = agt14.evaluate_g3_suite(s_mem_cancel)
+        self.assertEqual((out_mem_cancel["status"], out_mem_cancel["code"]), ("failed", "INVALID_TASK_OBSERVATION"))
+
+        s_mux_cancel = agt14.default_g3_suite()
+        mux_recs = s_mux_cancel["panels"]["pl_mux"]["arms"]["frankenos_mux"]["records"]
+        mux_recs[0]["stale_inputs"] = 1
+        mux_recs[1]["stale_inputs"] = -1
+        out_mux_cancel = agt14.evaluate_g3_suite(s_mux_cancel)
+        self.assertEqual((out_mux_cancel["status"], out_mux_cancel["code"]), ("failed", "INVALID_TASK_OBSERVATION"))
+
+        s_mux_nan = agt14.default_g3_suite()
+        s_mux_nan["panels"]["pl_mux"]["arms"]["frankenos_mux"]["records"][0]["p95_reconnect_ms"] = float("nan")
+        out_mux_nan = agt14.evaluate_g3_suite(s_mux_nan)
+        self.assertEqual((out_mux_nan["status"], out_mux_nan["code"]), ("failed", "INVALID_TASK_OBSERVATION"))
+
+        s_mem_zero_lat = agt14.default_g3_suite()
+        for r in s_mem_zero_lat["panels"]["pl_memory"]["arms"]["ubuntu_equipped"]["records"]:
+            r["latency_ms"] = 0
+        out_mem_zero_lat = agt14.evaluate_g3_suite(s_mem_zero_lat)
+        self.assertEqual((out_mem_zero_lat["status"], out_mem_zero_lat["code"]), ("failed", "PL_MEMORY_P95_LATENCY_UNMET"))
+
     def test_fos_sxo6_omit_any_baseline_arm_rejected(self) -> None:
         # Direct evaluate_paired_arms empty baseline arm
         _, cand = agt14.default_paired_records()
