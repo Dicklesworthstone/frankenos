@@ -5,6 +5,14 @@ use fos_fuzz::boot_info::{
     BOOT_INFO_BRANCH_TOTAL, BootInfoCoverage, parse_boot_info, seeded_overflowing_extent_bytes,
     valid_boot_info,
 };
+use fos_fuzz::g1_abi::{
+    G1_BRANCH_TOTAL, G1TargetKind, TargetCoverage, frozen_g1_corpus, minimize_g1_failure,
+    parse_and_dispatch_ipc, parse_and_publish_net, parse_and_publish_storage, route_g1_target,
+    run_g1_campaign, run_g1_self_test, seeded_ipc_mutated_handle_count_hi,
+    seeded_ipc_mutated_handle_count_lo, seeded_net_truncated_final_field,
+    seeded_storage_truncated_last_extent, valid_ipc_bytes, valid_ipc_cancel_bytes, valid_net_bytes,
+    valid_storage_bytes,
+};
 use fos_fuzz::handle_ops::{
     HANDLE_OPS_BRANCH_TOTAL, HandleOpsCoverage, parse_and_replay_handle_ops,
     seeded_stale_generation_bytes, valid_handle_ops_stream,
@@ -603,11 +611,483 @@ fn cmd_nuc10(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_g1(args: &[String]) -> ExitCode {
+    let bad_arg = |msg: &str| {
+        println!(
+            r#"{{"status":"unavailable","code":"INVALID_ARG","message":{}}}"#,
+            json_escape(msg)
+        );
+        ExitCode::from(2)
+    };
+    let Some((sub, rest)) = args.split_first() else {
+        return bad_arg(
+            "usage: fos-fuzz g1 <corpus-replay|emit-fixtures|route-seed|minimize|fuzz-campaign|self-test> ...",
+        );
+    };
+    match sub.as_str() {
+        "corpus-replay" => {
+            let mut omit: Option<G1TargetKind> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--omit-target" => {
+                        let Some(val) = rest.get(i + 1).map(String::as_str) else {
+                            return bad_arg("--omit-target requires a value");
+                        };
+                        let Some(kind) = G1TargetKind::from_str_name(val) else {
+                            return bad_arg(&format!("unknown --omit-target `{val}`"));
+                        };
+                        omit = Some(kind);
+                        i += 2;
+                    }
+                    other => return bad_arg(&format!("unknown argument `{other}`")),
+                }
+            }
+            let mut ipc_cov = TargetCoverage::default();
+            let mut sto_cov = TargetCoverage::default();
+            let mut net_cov = TargetCoverage::default();
+            let mut cases_run = 0usize;
+            let mut expected_failures = 0usize;
+            let mut mismatches: Vec<String> = Vec::new();
+            let mut trace = String::new();
+            for (name, target, bytes, expect_valid) in frozen_g1_corpus() {
+                if omit == Some(target) {
+                    continue;
+                }
+                cases_run += 1;
+                if route_g1_target(&bytes) != Some(target) {
+                    mismatches.push(format!("{name}: misrouted"));
+                    continue;
+                }
+                match target {
+                    G1TargetKind::IpcAbi => match parse_and_dispatch_ipc(&bytes, &mut ipc_cov) {
+                        Ok(o) => {
+                            trace.push_str(&format!(
+                                "{name}:ok:tx={}:charge={}:cancel={}\n",
+                                o.transferred_handles, o.receiver_charge_delta, o.cancelled
+                            ));
+                            if !expect_valid {
+                                mismatches.push(format!("{name}: expected failure, passed"));
+                            }
+                        }
+                        Err(f) => {
+                            trace.push_str(&format!(
+                                "{name}:err:{}:{}\n",
+                                f.code,
+                                f.replay_digest()
+                            ));
+                            if expect_valid {
+                                mismatches.push(format!("{name}: unexpected error {}", f.code));
+                            } else if f.transferred_handles != 0 || f.receiver_charge_delta != 0 {
+                                mismatches
+                                    .push(format!("{name}: non-zero transfer/charge on refusal"));
+                            } else {
+                                expected_failures += 1;
+                            }
+                        }
+                    },
+                    G1TargetKind::StorageExtent => {
+                        match parse_and_publish_storage(&bytes, &mut sto_cov) {
+                            Ok(o) => {
+                                trace.push_str(&format!(
+                                    "{name}:ok:ext={}:blk={}\n",
+                                    o.published_extents, o.total_blocks
+                                ));
+                                if !expect_valid {
+                                    mismatches.push(format!("{name}: expected failure, passed"));
+                                }
+                            }
+                            Err(f) => {
+                                trace.push_str(&format!(
+                                    "{name}:err:{}:{}\n",
+                                    f.code,
+                                    f.replay_digest()
+                                ));
+                                if expect_valid {
+                                    mismatches.push(format!("{name}: unexpected error {}", f.code));
+                                } else if f.published_items != 0 {
+                                    mismatches.push(format!("{name}: partial publication"));
+                                } else {
+                                    expected_failures += 1;
+                                }
+                            }
+                        }
+                    }
+                    G1TargetKind::NetFrame => match parse_and_publish_net(&bytes, &mut net_cov) {
+                        Ok(o) => {
+                            trace.push_str(&format!(
+                                "{name}:ok:fields={}:bytes={}\n",
+                                o.published_fields, o.total_value_bytes
+                            ));
+                            if !expect_valid {
+                                mismatches.push(format!("{name}: expected failure, passed"));
+                            }
+                        }
+                        Err(f) => {
+                            trace.push_str(&format!(
+                                "{name}:err:{}:{}\n",
+                                f.code,
+                                f.replay_digest()
+                            ));
+                            if expect_valid {
+                                mismatches.push(format!("{name}: unexpected error {}", f.code));
+                            } else if f.published_items != 0 {
+                                mismatches.push(format!("{name}: partial publication"));
+                            } else {
+                                expected_failures += 1;
+                            }
+                        }
+                    },
+                }
+            }
+            let mut unfuzzed: Vec<&str> = Vec::new();
+            if ipc_cov.inputs_run == 0 {
+                unfuzzed.push("ipc_abi");
+            }
+            if sto_cov.inputs_run == 0 {
+                unfuzzed.push("storage_extent");
+            }
+            if net_cov.inputs_run == 0 {
+                unfuzzed.push("net_frame");
+            }
+            let ok = mismatches.is_empty() && unfuzzed.is_empty();
+            let unfuzzed_json: Vec<String> = unfuzzed.iter().map(|s| json_escape(s)).collect();
+            let mis_json: Vec<String> = mismatches.iter().map(|s| json_escape(s)).collect();
+            println!(
+                concat!(
+                    r#"{{"status":{},"evidence_class":"Simulated","cases_run":{},"expected_failures":{},"#,
+                    r#""mismatches":[{}],"trace_sha256":{},"coverage":{{"targets_total":3,"targets_covered":{},"#,
+                    r#""unfuzzed_targets":[{}],"#,
+                    r#""ipc_abi":{{"inputs":{},"branches_hit":{},"branches_total":{}}},"#,
+                    r#""storage_extent":{{"inputs":{},"branches_hit":{},"branches_total":{}}},"#,
+                    r#""net_frame":{{"inputs":{},"branches_hit":{},"branches_total":{}}}}}}}"#
+                ),
+                json_escape(if ok { "passed" } else { "failed" }),
+                cases_run,
+                expected_failures,
+                mis_json.join(","),
+                json_escape(&sha256_hex(trace.as_bytes())),
+                3 - unfuzzed.len(),
+                unfuzzed_json.join(","),
+                ipc_cov.inputs_run,
+                ipc_cov.branches_hit(),
+                G1_BRANCH_TOTAL,
+                sto_cov.inputs_run,
+                sto_cov.branches_hit(),
+                G1_BRANCH_TOTAL,
+                net_cov.inputs_run,
+                net_cov.branches_hit(),
+                G1_BRANCH_TOTAL,
+            );
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        "emit-fixtures" => {
+            if rest.len() != 2 || rest[0] != "--out" {
+                return bad_arg("usage: fos-fuzz g1 emit-fixtures --out <dir>");
+            }
+            let dir = PathBuf::from(&rest[1]);
+            if fs::create_dir_all(&dir).is_err() {
+                return bad_arg("failed to create fixture output directory");
+            }
+            let mut bad_ipc_ver = valid_ipc_bytes();
+            bad_ipc_ver[8..10].copy_from_slice(&99u16.to_le_bytes());
+            let mut bad_ipc_ver_padded = bad_ipc_ver.clone();
+            bad_ipc_ver_padded.extend_from_slice(&[0xaau8; 48]);
+
+            let mut bad_sto_ver = valid_storage_bytes();
+            bad_sto_ver[8..10].copy_from_slice(&99u16.to_le_bytes());
+            let mut bad_sto_ver_padded = bad_sto_ver.clone();
+            bad_sto_ver_padded.extend_from_slice(&[0xbbu8; 48]);
+
+            let mut bad_net_ver = valid_net_bytes();
+            bad_net_ver[8..10].copy_from_slice(&99u16.to_le_bytes());
+            let mut bad_net_ver_padded = bad_net_ver.clone();
+            bad_net_ver_padded.extend_from_slice(&[0xccu8; 48]);
+
+            let files: [(&str, Vec<u8>); 10] = [
+                ("ipc_valid.bin", valid_ipc_bytes()),
+                ("ipc_cancel.bin", valid_ipc_cancel_bytes()),
+                (
+                    "ipc_mutated_count_hi.bin",
+                    seeded_ipc_mutated_handle_count_hi(),
+                ),
+                (
+                    "ipc_mutated_count_lo.bin",
+                    seeded_ipc_mutated_handle_count_lo(),
+                ),
+                ("storage_valid.bin", valid_storage_bytes()),
+                (
+                    "storage_trunc_last.bin",
+                    seeded_storage_truncated_last_extent(),
+                ),
+                ("net_valid.bin", valid_net_bytes()),
+                ("net_trunc_final.bin", seeded_net_truncated_final_field()),
+                ("ipc_bad_ver_padded.bin", bad_ipc_ver_padded),
+                ("storage_bad_ver_padded.bin", bad_sto_ver_padded),
+            ];
+            let mut entries = Vec::new();
+            for (fname, data) in &files {
+                if fs::write(dir.join(fname), data).is_err() {
+                    return bad_arg("failed writing fixture");
+                }
+                entries.push(format!(
+                    "{}:{}",
+                    json_escape(fname),
+                    json_escape(&sha256_hex(data))
+                ));
+            }
+            if fs::write(dir.join("net_bad_ver_padded.bin"), &bad_net_ver_padded).is_err() {
+                return bad_arg("failed writing fixture");
+            }
+            entries.push(format!(
+                "{}:{}",
+                json_escape("net_bad_ver_padded.bin"),
+                json_escape(&sha256_hex(&bad_net_ver_padded))
+            ));
+            println!(
+                r#"{{"status":"passed","written":{},"digests":{{{}}}}}"#,
+                entries.len(),
+                entries.join(",")
+            );
+            ExitCode::SUCCESS
+        }
+        "route-seed" => {
+            if rest.len() != 1 {
+                return bad_arg("usage: fos-fuzz g1 route-seed <path>");
+            }
+            let Ok(bytes) = fs::read(&rest[0]) else {
+                return bad_arg("failed to read seed file");
+            };
+            let Some(target) = route_g1_target(&bytes) else {
+                println!(
+                    r#"{{"status":"failed","error_code":"UnknownTargetMagic","input_len":{},"input_sha256":{}}}"#,
+                    bytes.len(),
+                    json_escape(&sha256_hex(&bytes))
+                );
+                return ExitCode::FAILURE;
+            };
+            let mut cov = TargetCoverage::default();
+            match target {
+                G1TargetKind::IpcAbi => match parse_and_dispatch_ipc(&bytes, &mut cov) {
+                    Ok(o) => {
+                        println!(
+                            concat!(
+                                r#"{{"status":"passed","target":"ipc_abi","method_id":{},"region_id":{},"#,
+                                r#""declared_handles":{},"transferred_handles":{},"sender_handles_remaining":{},"#,
+                                r#""receiver_charge_delta":{},"cancelled":{},"input_len":{},"input_sha256":{}}}"#
+                            ),
+                            o.method_id,
+                            o.region_id,
+                            o.declared_handles,
+                            o.transferred_handles,
+                            o.sender_handles_remaining,
+                            o.receiver_charge_delta,
+                            o.cancelled,
+                            bytes.len(),
+                            json_escape(&sha256_hex(&bytes)),
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(f) => {
+                        println!(
+                            concat!(
+                                r#"{{"status":"failed","target":"ipc_abi","error_code":{},"semantic_witness":{},"#,
+                                r#""replay_digest":{},"transferred_handles":{},"receiver_charge_delta":{},"#,
+                                r#""published_items":{},"input_len":{},"input_sha256":{}}}"#
+                            ),
+                            json_escape(f.code),
+                            json_escape(&f.witness),
+                            json_escape(&f.replay_digest()),
+                            f.transferred_handles,
+                            f.receiver_charge_delta,
+                            f.published_items,
+                            bytes.len(),
+                            json_escape(&sha256_hex(&bytes)),
+                        );
+                        ExitCode::FAILURE
+                    }
+                },
+                G1TargetKind::StorageExtent => match parse_and_publish_storage(&bytes, &mut cov) {
+                    Ok(o) => {
+                        println!(
+                            concat!(
+                                r#"{{"status":"passed","target":"storage_extent","generation":{},"block_size":{},"#,
+                                r#""published_extents":{},"total_blocks":{},"input_len":{},"input_sha256":{}}}"#
+                            ),
+                            o.generation,
+                            o.block_size,
+                            o.published_extents,
+                            o.total_blocks,
+                            bytes.len(),
+                            json_escape(&sha256_hex(&bytes)),
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(f) => {
+                        println!(
+                            concat!(
+                                r#"{{"status":"failed","target":"storage_extent","error_code":{},"semantic_witness":{},"#,
+                                r#""replay_digest":{},"published_items":{},"input_len":{},"input_sha256":{}}}"#
+                            ),
+                            json_escape(f.code),
+                            json_escape(&f.witness),
+                            json_escape(&f.replay_digest()),
+                            f.published_items,
+                            bytes.len(),
+                            json_escape(&sha256_hex(&bytes)),
+                        );
+                        ExitCode::FAILURE
+                    }
+                },
+                G1TargetKind::NetFrame => match parse_and_publish_net(&bytes, &mut cov) {
+                    Ok(o) => {
+                        println!(
+                            concat!(
+                                r#"{{"status":"passed","target":"net_frame","src_port":{},"dst_port":{},"#,
+                                r#""flow_id":{},"published_fields":{},"total_value_bytes":{},"input_len":{},"input_sha256":{}}}"#
+                            ),
+                            o.src_port,
+                            o.dst_port,
+                            o.flow_id,
+                            o.published_fields,
+                            o.total_value_bytes,
+                            bytes.len(),
+                            json_escape(&sha256_hex(&bytes)),
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(f) => {
+                        println!(
+                            concat!(
+                                r#"{{"status":"failed","target":"net_frame","error_code":{},"semantic_witness":{},"#,
+                                r#""replay_digest":{},"published_items":{},"input_len":{},"input_sha256":{}}}"#
+                            ),
+                            json_escape(f.code),
+                            json_escape(&f.witness),
+                            json_escape(&f.replay_digest()),
+                            f.published_items,
+                            bytes.len(),
+                            json_escape(&sha256_hex(&bytes)),
+                        );
+                        ExitCode::FAILURE
+                    }
+                },
+            }
+        }
+        "minimize" => {
+            if rest.len() != 3 || rest[1] != "--out" {
+                return bad_arg("usage: fos-fuzz g1 minimize <in> --out <out>");
+            }
+            let Ok(bytes) = fs::read(&rest[0]) else {
+                return bad_arg("failed to read input seed");
+            };
+            let Some((min_bytes, fail)) = minimize_g1_failure(&bytes) else {
+                println!(r#"{{"status":"failed","error_code":"NotAFailingSeed"}}"#);
+                return ExitCode::FAILURE;
+            };
+            if fs::write(&rest[2], &min_bytes).is_err() {
+                return bad_arg("failed to write minimized seed");
+            }
+            println!(
+                concat!(
+                    r#"{{"status":"passed","target":{},"error_code":{},"semantic_witness":{},"#,
+                    r#""replay_digest":{},"original_len":{},"original_sha256":{},"#,
+                    r#""minimized_len":{},"minimized_sha256":{}}}"#
+                ),
+                json_escape(fail.target.as_str()),
+                json_escape(fail.code),
+                json_escape(&fail.witness),
+                json_escape(&fail.replay_digest()),
+                bytes.len(),
+                json_escape(&sha256_hex(&bytes)),
+                min_bytes.len(),
+                json_escape(&sha256_hex(&min_bytes)),
+            );
+            ExitCode::SUCCESS
+        }
+        "fuzz-campaign" => {
+            let mut seed: u64 = 20261219;
+            let mut iterations: usize = 256;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--seed" => {
+                        let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                            return bad_arg("--seed requires u64");
+                        };
+                        seed = v;
+                        i += 2;
+                    }
+                    "--iterations" => {
+                        let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                            return bad_arg("--iterations requires usize");
+                        };
+                        if v == 0 || v > 100_000 {
+                            return bad_arg("--iterations must be in 1..=100000");
+                        }
+                        iterations = v;
+                        i += 2;
+                    }
+                    other => return bad_arg(&format!("unknown argument `{other}`")),
+                }
+            }
+            let st = run_g1_campaign(seed, iterations);
+            let ok = st.zero_charge_violations == 0 && st.partial_publish_violations == 0;
+            println!(
+                concat!(
+                    r#"{{"status":{},"evidence_class":"Simulated","seed":{},"iterations":{},"#,
+                    r#""campaign_digest":{},"zero_charge_violations":{},"partial_publish_violations":{},"#,
+                    r#""ipc_abi":{{"inputs":{},"branches_hit":{},"branches_total":{}}},"#,
+                    r#""storage_extent":{{"inputs":{},"branches_hit":{},"branches_total":{}}},"#,
+                    r#""net_frame":{{"inputs":{},"branches_hit":{},"branches_total":{}}}}}"#
+                ),
+                json_escape(if ok { "passed" } else { "failed" }),
+                st.seed,
+                st.iterations,
+                json_escape(&st.campaign_digest),
+                st.zero_charge_violations,
+                st.partial_publish_violations,
+                st.ipc_cov.inputs_run,
+                st.ipc_cov.branches_hit(),
+                G1_BRANCH_TOTAL,
+                st.storage_cov.inputs_run,
+                st.storage_cov.branches_hit(),
+                G1_BRANCH_TOTAL,
+                st.net_cov.inputs_run,
+                st.net_cov.branches_hit(),
+                G1_BRANCH_TOTAL,
+            );
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        "self-test" => match run_g1_self_test() {
+            Ok((unit_checks, seeded_faults_caught)) => {
+                println!(
+                    r#"{{"status":"passed","evidence_class":"Simulated","unit_checks":{unit_checks},"seeded_faults_caught":{seeded_faults_caught}}}"#
+                );
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                println!(r#"{{"status":"failed","error":{}}}"#, json_escape(&msg));
+                ExitCode::FAILURE
+            }
+        },
+        other => bad_arg(&format!("unknown g1 subcommand `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: fos-fuzz <corpus-replay|loader-replay|route-seed|minimize|emit-fixtures|fuzz-campaign|nuc10> ..."
+            "usage: fos-fuzz <corpus-replay|loader-replay|route-seed|minimize|emit-fixtures|fuzz-campaign|nuc10|g1> ..."
         );
         return ExitCode::from(2);
     };
@@ -619,6 +1099,7 @@ fn main() -> ExitCode {
         "emit-fixtures" => cmd_emit_fixtures(rest),
         "fuzz-campaign" => cmd_fuzz_campaign(rest),
         "nuc10" => cmd_nuc10(rest),
+        "g1" => cmd_g1(rest),
         other => {
             eprintln!("unknown subcommand `{other}`");
             ExitCode::from(2)
