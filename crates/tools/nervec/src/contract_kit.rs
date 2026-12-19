@@ -10,7 +10,7 @@ use crate::json::{JsonValue, decode_strict_u64, parse_json};
 use crate::parser::parse_and_validate;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -71,25 +71,41 @@ impl EpistemicValue {
                 if obj.contains_key("how") {
                     return Err("ambiguous Known variant also carries Withheld `how`".into());
                 }
+                if obj.len() != 2 {
+                    return Err("Known variant must carry only `state` and `value`".into());
+                }
                 Ok(Self::Known(v.clone()))
             }
-            "Pending" => Ok(Self::Pending {
-                since: obj
-                    .get("since")
-                    .and_then(JsonValue::as_str)
-                    .ok_or_else(|| "Pending variant missing `since`".to_string())?
-                    .to_string(),
-            }),
-            "Unknown" => Ok(Self::Unknown {
-                reason: obj
-                    .get("reason")
-                    .and_then(JsonValue::as_str)
-                    .ok_or_else(|| "Unknown variant missing `reason`".to_string())?
-                    .to_string(),
-            }),
+            "Pending" => {
+                if obj.len() != 2 {
+                    return Err("Pending variant must carry only `state` and `since`".into());
+                }
+                Ok(Self::Pending {
+                    since: obj
+                        .get("since")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "Pending variant missing `since`".to_string())?
+                        .to_string(),
+                })
+            }
+            "Unknown" => {
+                if obj.len() != 2 {
+                    return Err("Unknown variant must carry only `state` and `reason`".into());
+                }
+                Ok(Self::Unknown {
+                    reason: obj
+                        .get("reason")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "Unknown variant missing `reason`".to_string())?
+                        .to_string(),
+                })
+            }
             "Withheld" => {
                 if obj.contains_key("value") {
                     return Err("Withheld variant must never carry hidden `value`".into());
+                }
+                if obj.len() != 2 {
+                    return Err("Withheld variant must carry only `state` and `how`".into());
                 }
                 Ok(Self::Withheld {
                     how: obj
@@ -99,13 +115,18 @@ impl EpistemicValue {
                         .to_string(),
                 })
             }
-            "Stale" => Ok(Self::Stale {
-                as_of: obj
-                    .get("as_of")
-                    .and_then(JsonValue::as_str)
-                    .ok_or_else(|| "Stale variant missing `as_of`".to_string())?
-                    .to_string(),
-            }),
+            "Stale" => {
+                if obj.len() != 2 {
+                    return Err("Stale variant must carry only `state` and `as_of`".into());
+                }
+                Ok(Self::Stale {
+                    as_of: obj
+                        .get("as_of")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "Stale variant missing `as_of`".to_string())?
+                        .to_string(),
+                })
+            }
             "Absent" => {
                 if obj.len() != 1 {
                     return Err("Absent variant must carry only `state`".into());
@@ -1011,13 +1032,13 @@ fn send_line_expect_reply(sock_path: &Path, line: &str) -> Result<JsonValue, Str
     stream
         .write_all(format!("{line}\n").as_bytes())
         .map_err(|e| format!("write failed: {e}"))?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(1 << 20);
     let mut resp = String::new();
     let n = reader
         .read_line(&mut resp)
         .map_err(|e| format!("read failed: {e}"))?;
-    if n == 0 {
-        return Err("connection closed before reply (lost live reply)".into());
+    if n == 0 || !resp.ends_with('\n') {
+        return Err("connection closed before complete reply (lost live reply)".into());
     }
     parse_json(resp.trim()).map_err(|e| format!("reply parse error: {e}"))
 }

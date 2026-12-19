@@ -3689,5 +3689,72 @@ mod agt02_g1_suite {
             Some(1),
             "rolled-back acquire must not appear in live hosted lease table"
         );
+
+        // --- 4. Fresh-eyes regressions: atomic batch structural pre-validation & strict EpistemicValue shape ---
+        let mut batch_lab = LabTransport::new();
+        let valid_acq = jobj(vec![
+            ("method", jstr("acquire")),
+            (
+                "args",
+                jobj(vec![
+                    ("dir", jstr("workspace")),
+                    ("rel_path", jstr("src/must-not-mutate")),
+                    ("ttl", jstr("5s")),
+                    ("reason", jstr("atomic-batch-check")),
+                    ("idempotency_key", jstr("k-batch-preval-1")),
+                ]),
+            ),
+        ]);
+        for bad_trailing in [
+            jstr("not-an-object"),
+            jobj(vec![
+                ("method", jstr("batch")),
+                ("args", jobj(vec![("operations", JsonValue::Array(vec![]))])),
+            ]),
+        ] {
+            let resp = batch_lab
+                .call(&jobj(vec![
+                    ("surface", jstr("ipc")),
+                    ("method", jstr("batch")),
+                    ("principal", jstr(SAMPLE_PRINCIPAL)),
+                    ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+                    (
+                        "args",
+                        jobj(vec![(
+                            "operations",
+                            JsonValue::Array(vec![valid_acq.clone(), bad_trailing]),
+                        )]),
+                    ),
+                ]))
+                .expect("malformed trailing batch item");
+            assert_eq!(resp.get("ok"), Some(&JsonValue::Bool(false)));
+            assert_eq!(resp.get("exit_code"), Some(&JsonValue::Int(2)));
+            assert_eq!(
+                resp.get("error")
+                    .and_then(|e| e.get("wrote"))
+                    .and_then(JsonValue::as_str),
+                Some("none")
+            );
+            assert_eq!(
+                batch_lab.effect_dispatches(),
+                0,
+                "malformed trailing batch item must not execute earlier items before returning wrote=none"
+            );
+        }
+
+        // Strict canonical key shape on EpistemicValue variants prevents smuggling extra fields / hidden values.
+        for bad_epistemic in [
+            r#"{"state":"Unknown","reason":"x","value":"LEAK"}"#,
+            r#"{"state":"Pending","since":"2026-12-19T00:00:00Z","value":"LEAK"}"#,
+            r#"{"state":"Stale","as_of":"cut-1","value":"LEAK"}"#,
+            r#"{"state":"Withheld","how":"clearance","secret":"LEAK"}"#,
+            r#"{"state":"Known","value":"ok","extra":1}"#,
+        ] {
+            let parsed = parse_json(bad_epistemic).expect("valid json");
+            assert!(
+                nervec::contract_kit::EpistemicValue::from_json(&parsed).is_err(),
+                "EpistemicValue must reject non-canonical extra keys: {bad_epistemic}"
+            );
+        }
     }
 }

@@ -840,17 +840,24 @@ fn cmd_fos_scenario(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--nerve" => {
                 i += 1;
-                if let Some(p) = args.get(i) {
-                    nerve_path = PathBuf::from(p);
-                }
+                let Some(p) = args.get(i) else {
+                    eprintln!("--nerve requires a path");
+                    return ExitCode::from(2);
+                };
+                nerve_path = PathBuf::from(p);
             }
             "--socket" => {
                 i += 1;
-                if let Some(p) = args.get(i) {
-                    sock_path = Some(PathBuf::from(p));
-                }
+                let Some(p) = args.get(i) else {
+                    eprintln!("--socket requires a path");
+                    return ExitCode::from(2);
+                };
+                sock_path = Some(PathBuf::from(p));
             }
-            _ => {}
+            other => {
+                eprintln!("unknown fos-scenario option `{other}`");
+                return ExitCode::from(2);
+            }
         }
         i += 1;
     }
@@ -913,7 +920,10 @@ fn cmd_fos_verify_stream(args: &[String]) -> ExitCode {
             "--expect-replayed" => {
                 expect_replayed = Some(true);
             }
-            _ => {}
+            other => {
+                eprintln!("unknown fos-verify-stream option `{other}`");
+                return ExitCode::from(2);
+            }
         }
         i += 1;
     }
@@ -1726,12 +1736,12 @@ fn send_plane_rpc(sock: &PathBuf, req: &JsonValue) -> Result<JsonValue, String> 
         .and_then(|()| stream.flush())
         .map_err(|e| format!("write nerve.sock failed: {e}"))?;
     let mut line = String::new();
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(1 << 20);
     let n = reader
         .read_line(&mut line)
         .map_err(|e| format!("read nerve.sock failed: {e}"))?;
-    if n == 0 {
-        return Err("nerve.sock closed without reply".into());
+    if n == 0 || !line.ends_with('\n') {
+        return Err("nerve.sock closed before complete reply".into());
     }
     parse_json(line.trim()).map_err(|e| format!("malformed nerve.sock reply: {e:?}"))
 }

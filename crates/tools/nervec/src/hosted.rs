@@ -890,10 +890,10 @@ impl LeaseState {
         while let Some((due, id)) = self.deadlines.first()
             && *due <= now
         {
-            let rec = self
-                .leases
-                .get_mut(id)
-                .ok_or_else(|| "lease deadline has no record".to_string())?;
+            let Some(rec) = self.leases.get_mut(id) else {
+                self.rollback_to(snapshot);
+                return Err("lease deadline has no record".to_string());
+            };
             if !rec.fenced {
                 rec.fence(&mut self.next_token);
                 changed = true;
@@ -2697,13 +2697,11 @@ impl LeaseState {
                 false,
             );
         }
-        let mut results = Vec::new();
-        let mut succeeded = 0usize;
-        let mut failed = 0usize;
-        let mut any_wrote = false;
-        let mut any_unknown = false;
+        // Pre-validate batch item structure BEFORE executing any item so a malformed
+        // trailing item never returns `wrote="none"` after earlier items mutated state.
+        let mut parsed_ops = Vec::with_capacity(ops.len());
         for op in ops {
-            let Some(mut op_map) = op.as_object().cloned() else {
+            let Some(op_map) = op.as_object().cloned() else {
                 return self.err_envelope(
                     surface,
                     "batch",
@@ -2729,6 +2727,14 @@ impl LeaseState {
                     false,
                 );
             }
+            parsed_ops.push(op_map);
+        }
+        let mut results = Vec::new();
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut any_wrote = false;
+        let mut any_unknown = false;
+        for mut op_map in parsed_ops {
             let sub_method = op_map
                 .get("method")
                 .and_then(JsonValue::as_str)

@@ -2174,7 +2174,11 @@ impl FosRuntime {
             .take(MAX_DYNAMIC_REPLY_BYTES + 1)
             .read_line(&mut reply_line);
         let n = match read_res {
-            Ok(n) if n > 0 && (n as u64) <= MAX_DYNAMIC_REPLY_BYTES => n,
+            Ok(n)
+                if n > 0 && (n as u64) <= MAX_DYNAMIC_REPLY_BYTES && reply_line.ends_with('\n') =>
+            {
+                n
+            }
             _ => {
                 if is_live_mutation {
                     return self.err_reply(
