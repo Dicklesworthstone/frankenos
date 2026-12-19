@@ -6,7 +6,7 @@ use fos_frame_sync::AllocBudget;
 use fos_nucleus_vm::{
     AREA_BYTES, Access, AreaId, AreaRights, CensusFault, MAPPING_BYTES, MAX_SPACE_MAPPINGS,
     MapRequest, Mapping, ObjectHandle, ObjectKind, PAGE, Perm, RegionId, Rights, Seed, Sharing,
-    SpaceId, Vm, VmError,
+    SpaceId, Translation, Vm, VmError,
 };
 
 const BASE: u64 = 0x1000_0000;
@@ -734,14 +734,12 @@ fn nuc05_limits_budget_and_allocation_failure() {
     for nth in 1..=20 {
         let mut c = world();
         let child_home = c.vm.region_open(PAGE * 64, &mut alloc()).unwrap();
-        let obj_a = c
-            .vm
-            .vmo_create(c.home, 1, ObjectKind::Anonymous, false, &mut alloc())
-            .unwrap();
-        let obj_b = c
-            .vm
-            .vmo_create(c.home, 1, ObjectKind::Anonymous, false, &mut alloc())
-            .unwrap();
+        let obj_a =
+            c.vm.vmo_create(c.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+                .unwrap();
+        let obj_b =
+            c.vm.vmo_create(c.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+                .unwrap();
         c.vm.vm_map(c.root, obj_a, req(BASE, 1, Perm::RW, c.owner), &mut alloc())
             .unwrap();
         c.vm.vm_map(
@@ -757,10 +755,9 @@ fn nuc05_limits_budget_and_allocation_failure() {
         else {
             panic!("expected fa");
         };
-        let _ = c
-            .vm
-            .fault_on_cpu(0, c.space, BASE + 2 * PAGE, Access::Write, &mut alloc())
-            .unwrap();
+        let _ =
+            c.vm.fault_on_cpu(0, c.space, BASE + 2 * PAGE, Access::Write, &mut alloc())
+                .unwrap();
         let mut fail = AllocBudget::fail_on(nth);
         let res = c.vm.as_clone(c.space, child_home, &mut fail);
         assert_eq!(c.vm.census(), Ok(()), "as_clone census at fail_on({nth})");
@@ -786,29 +783,29 @@ fn nuc05_limits_budget_and_allocation_failure() {
     {
         let mut p = world();
         let child_home = p.vm.region_open(PAGE * 64, &mut alloc()).unwrap();
-        let src = p
-            .vm
-            .vmo_create(p.home, 1, ObjectKind::Anonymous, false, &mut alloc())
-            .unwrap();
+        let src =
+            p.vm.vmo_create(p.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+                .unwrap();
         p.vm.vm_map(p.root, src, req(BASE, 1, Perm::RW, p.owner), &mut alloc())
             .unwrap();
         let fos_nucleus_vm::Resolved::Mapped { frame: f0, .. } =
-            p.vm.fault(p.space, BASE, Access::Write, &mut alloc()).unwrap()
+            p.vm.fault(p.space, BASE, Access::Write, &mut alloc())
+                .unwrap()
         else {
             panic!("expected f0");
         };
         let (child_space, _) = p.vm.as_clone(p.space, child_home, &mut alloc()).unwrap();
         assert_eq!(p.vm.frame_pin(src.object, 0, &mut alloc()), Ok(f0));
         // Both child and parent break COW away from `f0`.
-        let fos_nucleus_vm::Resolved::Mapped { frame: fc, .. } = p
-            .vm
-            .fault(child_space, BASE, Access::Write, &mut alloc())
-            .unwrap()
+        let fos_nucleus_vm::Resolved::Mapped { frame: fc, .. } =
+            p.vm.fault(child_space, BASE, Access::Write, &mut alloc())
+                .unwrap()
         else {
             panic!("expected child COW break");
         };
         let fos_nucleus_vm::Resolved::Mapped { frame: fp, .. } =
-            p.vm.fault(p.space, BASE, Access::Write, &mut alloc()).unwrap()
+            p.vm.fault(p.space, BASE, Access::Write, &mut alloc())
+                .unwrap()
         else {
             panic!("expected parent COW break");
         };
@@ -831,16 +828,14 @@ fn nuc05_limits_budget_and_allocation_failure() {
     {
         let mut s = world();
         let child_home = s.vm.region_open(PAGE * 64, &mut alloc()).unwrap();
-        let src = s
-            .vm
-            .vmo_create(s.home, 1, ObjectKind::Anonymous, false, &mut alloc())
-            .unwrap();
+        let src =
+            s.vm.vmo_create(s.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+                .unwrap();
         s.vm.vm_map(s.root, src, req(BASE, 1, Perm::RW, s.owner), &mut alloc())
             .unwrap();
-        let _ = s
-            .vm
-            .fault_on_cpu(1, s.space, BASE, Access::Write, &mut alloc())
-            .unwrap();
+        let _ =
+            s.vm.fault_on_cpu(1, s.space, BASE, Access::Write, &mut alloc())
+                .unwrap();
         let _ = s.vm.vmo_clone(src, child_home, &mut alloc()).unwrap();
         assert_eq!(s.vm.vmo_seal(src, true, &mut alloc()), Err(VmError::Busy));
         assert_eq!(s.vm.census(), Ok(()));
@@ -2039,6 +2034,37 @@ fn fos_bjud_separate_execute_publication_from_mapping_permission() {
     assert!(new_gen > required_gen);
     assert_eq!(w.vm.census(), Ok(()));
 
+    // 4a. Pinned sealed executable frames MUST refuse external DMA writes (`DEC-25` /
+    // `FOS-INV-11`) while still permitting read-only pin + execute publication.
+    {
+        let pinned_code =
+            w.vm.vmo_pin(
+                w.home,
+                1,
+                ObjectKind::Sealed,
+                0x9000_0000,
+                true,
+                &mut alloc(),
+            )
+            .unwrap();
+        let pin_va = BASE + 16 * PAGE;
+        w.vm.vm_map(
+            w.root,
+            pinned_code,
+            req(pin_va, 1, Perm::RX, w.owner),
+            &mut alloc(),
+        )
+        .unwrap();
+        let pin_frame = w.vm.frame_pin(pinned_code.object, 0, &mut alloc()).unwrap();
+        assert_eq!(w.vm.external_writer_begin(pin_frame), Err(VmError::Rule));
+        assert!(
+            w.vm.sync_icache_for_exec(w.space, pin_va, 0, &mut alloc())
+                .is_ok()
+        );
+        assert_eq!(w.vm.census(), Ok(()));
+        w.vm.frame_unpin(pin_frame).unwrap();
+    }
+
     // 4b. Non-canonical / out-of-range addresses fail closed (no OOB panic) on both granules.
     for bad_addr in [fos_nucleus_vm::USER_END, 1u64 << 48, u64::MAX] {
         assert_eq!(
@@ -2062,10 +2088,9 @@ fn fos_bjud_separate_execute_publication_from_mapping_permission() {
     let right_page = split_base + 2 * PAGE;
     w.vm.sync_icache_for_exec(w.space, left_page, 0, &mut alloc())
         .unwrap();
-    let pre_split_right_gen = w
-        .vm
-        .sync_icache_for_exec(w.space, right_page, 0, &mut alloc())
-        .unwrap();
+    let pre_split_right_gen =
+        w.vm.sync_icache_for_exec(w.space, right_page, 0, &mut alloc())
+            .unwrap();
     assert!(matches!(
         w.vm.fault_on_cpu(0, w.space, right_page, Access::Execute, &mut alloc()),
         Ok(Resolved::Mapped { .. })
@@ -2074,10 +2099,9 @@ fn fos_bjud_separate_execute_publication_from_mapping_permission() {
     assert_eq!(w.vm.census(), Ok(()));
     assert!(w.vm.cpu_synced_exec_gen(0, w.space, left_page).is_some());
     assert_eq!(w.vm.cpu_synced_exec_gen(0, w.space, right_page), None);
-    let post_split = w
-        .vm
-        .fault_on_cpu(0, w.space, right_page, Access::Execute, &mut alloc())
-        .unwrap();
+    let post_split =
+        w.vm.fault_on_cpu(0, w.space, right_page, Access::Execute, &mut alloc())
+            .unwrap();
     match post_split {
         Resolved::Event(FaultEvent::ExecNotPublished { required_gen: g }) => {
             assert!(g > pre_split_right_gen);
@@ -2362,6 +2386,25 @@ fn fos_molk_delay_writer_shootdown_through_cow_and_frame_freeze() {
         }
     );
 
+    // A read fault on a writable (`Perm::RW`) COW mapping while the shared frame is
+    // `Freezing` MUST downgrade the hardware translation to `Perm::R` (never `Perm::RW`),
+    // so the reader cannot silently mutate the freezing frame!
+    assert!(matches!(
+        w.vm.fault_on_cpu(2, child_space, BASE, Access::Read, &mut alloc()),
+        Ok(Resolved::Mapped {
+            frame,
+            committed: false
+        }) if frame == orig
+    ));
+    assert_eq!(
+        w.vm.translation(child_space, BASE),
+        Some(Translation {
+            frame: orig,
+            perm: Perm::R,
+        })
+    );
+    assert_eq!(w.vm.census(), Ok(()));
+
     // Stale-generation ACK MUST be refused!
     assert_eq!(
         w.vm.ack_shootdown(orig, 1, freeze_gen + 7),
@@ -2397,6 +2440,24 @@ fn fos_molk_delay_writer_shootdown_through_cow_and_frame_freeze() {
         w.vm.late_store_via_stale_tlb(1, w.space, BASE, 0xFFFF),
         Err(VmError::Stale)
     );
+
+    // A read fault on a writable (`Perm::RW`) mapping backed by a `Frozen` COW frame MUST
+    // install a read-only (`Perm::R`) hardware translation rather than `Perm::RW`!
+    assert!(matches!(
+        w.vm.fault_on_cpu(1, w.space, BASE, Access::Read, &mut alloc()),
+        Ok(Resolved::Mapped {
+            frame,
+            committed: false
+        }) if frame == orig
+    ));
+    assert_eq!(
+        w.vm.translation(w.space, BASE),
+        Some(Translation {
+            frame: orig,
+            perm: Perm::R,
+        })
+    );
+    assert_eq!(w.vm.census(), Ok(()));
 
     // Now CPU 2 wakes, retries COW write fault -> successor frame starts with 0xBBBB (late store)!
     let Ok(Resolved::Mapped {
@@ -2441,6 +2502,13 @@ fn fos_molk_delay_writer_shootdown_through_cow_and_frame_freeze() {
         "unreferenced frozen frame must be reclaimed"
     );
     assert_eq!(w.vm.region_charged(w.home), Some(home_before_parent_cow));
+    assert_eq!(
+        w.vm.translation(w.space, BASE),
+        Some(Translation {
+            frame: parent_new,
+            perm: Perm::RW,
+        })
+    );
     assert_eq!(w.vm.census(), Ok(()));
 
     // Seeded defect: SkipFreezeFence lets CPU 2 copy BEFORE CPU 1's late store lands,

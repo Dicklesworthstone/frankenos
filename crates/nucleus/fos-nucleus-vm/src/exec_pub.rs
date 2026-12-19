@@ -9,7 +9,7 @@
 //! consumes writer-retirement evidence and publishes that exact generation on
 //! that specific CPU. A local cache sync on CPU 0 never certifies CPU 1.
 
-use crate::{CensusFault, CpuId, ObjectId, SpaceId, Vm, VmError};
+use crate::{CensusFault, CpuId, FrameId, ObjectId, SpaceId, Vm, VmError};
 use fos_frame_sync::AllocBudget;
 
 /// Independent mapping and instruction-publication generations for `(space, page)`.
@@ -123,6 +123,22 @@ impl Vm {
         Ok(state)
     }
 
+    /// Resolve the backing frame for `(object, obj_page)` across both pinned
+    /// physical objects (`object.base`) and committed anonymous/sealed frames.
+    pub(crate) fn backing_frame(
+        &self,
+        object: ObjectId,
+        obj_page: u64,
+        page_size: u64,
+    ) -> Option<FrameId> {
+        match self.object(object)?.base {
+            Some(base) => base
+                .checked_add(obj_page.checked_mul(page_size)?)
+                .map(FrameId::Physical),
+            None => self.committed.get(&(object.0, obj_page)).copied(),
+        }
+    }
+
     /// Synchronize the instruction stream on `cpu` for `(space, addr)` (`fos-bjud`,
     /// Plan §9.6 `sync_icache_for_exec`).
     ///
@@ -158,8 +174,9 @@ impl Vm {
         if self.has_writable_alias(m.object, obj_page, page_size) {
             return Err(VmError::Busy);
         }
-        // Check that any committed frame is not mid-freeze with pending writers.
-        if let Some(&frame) = self.committed.get(&(m.object.0, obj_page))
+        // Check that any backing frame (committed or pinned physical) is not
+        // mid-freeze or held by an active external DMA writer.
+        if let Some(frame) = self.backing_frame(m.object, obj_page, page_size)
             && self.frame_has_pending_writers(frame)
         {
             return Err(VmError::Busy);
@@ -273,6 +290,9 @@ impl Vm {
             if !m.perm.executable()
                 || m.generation != pub_state.mapping_gen
                 || self.has_writable_alias(m.object, obj_page, page_size)
+                || self
+                    .backing_frame(m.object, obj_page, page_size)
+                    .is_some_and(|f| self.frame_has_pending_writers(f))
             {
                 return Err(CensusFault::ExecPublication {
                     cpu,

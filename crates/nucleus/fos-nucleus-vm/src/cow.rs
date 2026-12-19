@@ -235,13 +235,71 @@ impl Vm {
         Ok(())
     }
 
+    /// True if `frame` backs any `ObjectKind::Sealed` object (pinned physical or
+    /// committed model) or any live executable (`Perm::RX`) mapping (`DEC-25` /
+    /// `FOS-INV-11`: no sealed/executable frame may accept external DMA writes).
+    fn frame_is_sealed_or_executable(&self, frame: FrameId) -> bool {
+        match frame {
+            FrameId::Physical(phys) => {
+                for (oid, obj) in self.objects.as_slice().iter().enumerate() {
+                    let Some(obj) = obj else {
+                        continue;
+                    };
+                    let Some(base) = obj.base else {
+                        continue;
+                    };
+                    let end = base.saturating_add(obj.pages.saturating_mul(obj.page_size));
+                    if base <= phys && phys < end {
+                        if obj.kind == ObjectKind::Sealed {
+                            return true;
+                        }
+                        let byte_off = phys - base;
+                        if self.mappings().any(|(_, m)| {
+                            m.object.0 == oid
+                                && m.perm.executable()
+                                && m.offset <= byte_off
+                                && byte_off < m.offset + (m.end - m.start)
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            FrameId::Model(_) => {
+                for &((oid, obj_page), f) in self.committed.as_slice() {
+                    if f != frame {
+                        continue;
+                    }
+                    let Some(obj) = self.object(ObjectId(oid)) else {
+                        continue;
+                    };
+                    if obj.kind == ObjectKind::Sealed {
+                        return true;
+                    }
+                    let byte_off = obj_page.saturating_mul(obj.page_size);
+                    if self.mappings().any(|(_, m)| {
+                        m.object.0 == oid
+                            && m.perm.executable()
+                            && m.offset <= byte_off
+                            && byte_off < m.offset + (m.end - m.start)
+                    }) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     /// Begin an external DMA/device write against a pinned frame (`fos-urkl`).
     pub fn external_writer_begin(&mut self, frame: FrameId) -> Result<(), VmError> {
+        let sealed_or_exec = self.frame_is_sealed_or_executable(frame);
         let fg = LockKind::FrameGuard(frame);
         self.locks.acquire(fg);
         let res = match self.frames.get_mut(&frame) {
             Some(meta) => {
-                if meta.pin_count == 0 {
+                if meta.pin_count == 0 || sealed_or_exec {
                     Err(VmError::Rule)
                 } else if !matches!(meta.epoch, FrameEpoch::Mutable { .. }) {
                     Err(VmError::Busy)

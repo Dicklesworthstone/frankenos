@@ -87,7 +87,7 @@ impl Vm {
             let obj_page = (m.offset + (page - m.start)) / page_size;
             let key = (m.object.0, obj_page);
             if access == Access::Write
-                && let Some(&existing_frame) = self.committed.get(&key)
+                && let Some(existing_frame) = self.backing_frame(m.object, obj_page, page_size)
                 && let Some(meta) = self.frames.get(&existing_frame)
                 && let FrameEpoch::Freezing { generation, .. } = meta.epoch
                 && !self.seeded(Seed::SkipFreezeFence)
@@ -197,14 +197,24 @@ impl Vm {
         if let Some(base) = object.base {
             // Pinned backing is present from creation: nothing to commit.
             let frame = FrameId::Physical(base + obj_page * page_size);
+            let frame_epoch = self
+                .frames
+                .get(&frame)
+                .map_or(FrameEpoch::Mutable { generation: 1 }, |fm| fm.epoch);
+            let effective_perm =
+                if m.perm.writable() && !matches!(frame_epoch, FrameEpoch::Mutable { .. }) {
+                    Perm::R
+                } else {
+                    m.perm
+                };
             let translation = Translation {
                 frame,
-                perm: m.perm,
+                perm: effective_perm,
             };
             self.translations
                 .try_insert((space.0, page), translation, alloc)?;
             if let Some(cid) = cpu
-                && access == Access::Write
+                && effective_perm.writable()
                 && let Err(e) = self.record_writable_tlb(
                     ActiveWritableTlb {
                         cpu: cid,
@@ -213,7 +223,7 @@ impl Vm {
                         object: m.object,
                         obj_page,
                         frame,
-                        generation: 1,
+                        generation: frame_epoch.generation(),
                     },
                     alloc,
                 )
@@ -345,12 +355,23 @@ impl Vm {
             self.afford(object.home, page_size)?;
         }
         let frame = existing.unwrap_or(FrameId::Model(self.next_frame));
-        let frame_gen = existing
-            .and_then(|f| self.frames.get(&f).map(|fm| fm.epoch.generation()))
-            .unwrap_or(1);
+        let frame_epoch = existing
+            .and_then(|f| self.frames.get(&f).map(|fm| fm.epoch))
+            .unwrap_or(FrameEpoch::Mutable { generation: 1 });
+        let frame_gen = frame_epoch.generation();
+        // A read fault on a writable mapping backed by a Freezing or Frozen COW
+        // frame MUST install a read-only (`Perm::R`) hardware translation so a
+        // subsequent store traps into COW break instead of mutating the shared
+        // or frozen frame (`Plan §9.6`, `fos-molk`).
+        let effective_perm =
+            if m.perm.writable() && !matches!(frame_epoch, FrameEpoch::Mutable { .. }) {
+                Perm::R
+            } else {
+                m.perm
+            };
         let translation = Translation {
             frame,
-            perm: m.perm,
+            perm: effective_perm,
         };
         self.translations
             .try_insert((space.0, page), translation, alloc)?;
@@ -376,7 +397,7 @@ impl Vm {
             self.next_frame += 1;
         }
         if let Some(cid) = cpu
-            && access == Access::Write
+            && effective_perm.writable()
             && let Err(e) = self.record_writable_tlb(
                 ActiveWritableTlb {
                     cpu: cid,
@@ -469,7 +490,15 @@ impl Vm {
                 Some(base) => Some(FrameId::Physical(base + key.1 * page_size)),
                 None => self.committed.get(&key).copied(),
             };
-            if m.perm != t.perm || frame != Some(t.frame) {
+            let expected_perm = match frame.and_then(|f| self.frames.get(&f)) {
+                Some(meta)
+                    if m.perm.writable() && !matches!(meta.epoch, FrameEpoch::Mutable { .. }) =>
+                {
+                    Perm::R
+                }
+                _ => m.perm,
+            };
+            if expected_perm != t.perm || frame != Some(t.frame) {
                 return Err(fault);
             }
         }
