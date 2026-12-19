@@ -360,6 +360,9 @@ pub fn run_busybox_http_fetch(
     let status_end = find_subslice(headers, b"\r\n").ok_or(GraftSockError::HttpMalformed)?;
     let status_line = &headers[..status_end];
     if status_line.len() < 12
+        || status_line
+            .iter()
+            .any(|&b| matches!(b, b'\r' | b'\n' | 0))
         || !status_line.starts_with(b"HTTP/1.")
         || !matches!(status_line[7], b'0' | b'1')
         || status_line[8] != b' '
@@ -369,10 +372,14 @@ pub fn run_busybox_http_fetch(
     }
     let status_val = parse_ascii_usize(&status_line[9..12]).ok_or(GraftSockError::HttpMalformed)?;
     let status_code = u16::try_from(status_val).map_err(|_| GraftSockError::HttpMalformed)?;
+    if !(100..=599).contains(&status_code) {
+        return Err(GraftSockError::HttpMalformed);
+    }
 
     // Parse header lines strictly per RFC 9112:
     // - case-insensitive header names
     // - reject whitespace in header field names (e.g. `Content-Length :`)
+    // - reject bare CR/LF/NUL inside header lines (anti-smuggling)
     // - reject duplicate Content-Length and any Transfer-Encoding (anti-smuggling)
     let mut content_length: Option<usize> = None;
     let mut rest = &headers[status_end + 2..];
@@ -381,6 +388,9 @@ pub fn run_busybox_http_fetch(
             Some(pos) => (&rest[..pos], &rest[pos + 2..]),
             None => (rest, &[][..]),
         };
+        if line.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(GraftSockError::HttpMalformed);
+        }
         let colon = line
             .iter()
             .position(|&b| b == b':')

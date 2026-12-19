@@ -955,18 +955,36 @@ pub fn decode_icmp_error(bytes: &[u8]) -> Result<IcmpError, NetError> {
     }
     let icmp_type = bytes[0];
     let code = bytes[1];
-    let (inner_ip, inner_l4) = decode_ipv4(&bytes[8..])?;
-    if inner_l4.len() < 4 {
-        return Err(NetError::TruncatedPacket);
+    // RFC 792 ICMPv4 error types carrying a quoted IPv4 header + >=8 bytes of original L4 header.
+    if !matches!(icmp_type, 3 | 4 | 5 | 11 | 12) {
+        return Err(NetError::InvalidIpHeader);
     }
+    let inner = &bytes[8..];
+    let version = inner[0] >> 4;
+    let ihl = usize::from(inner[0] & 0x0F) * 4;
+    if version != 4 || ihl < IPV4_MIN_HEADER_LEN || ihl + 8 > inner.len() {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let total_len = usize::from(u16::from_be_bytes([inner[2], inner[3]]));
+    if total_len < ihl + 8 {
+        return Err(NetError::InvalidIpHeader);
+    }
+    if internet_checksum(&inner[..ihl]) != 0 {
+        return Err(NetError::BadChecksum);
+    }
+    let flags_frag = u16::from_be_bytes([inner[6], inner[7]]);
+    if (flags_frag & 0x1FFF) != 0 {
+        return Err(NetError::InvalidIpHeader);
+    }
+    let inner_l4 = &inner[ihl..];
     let quoted_src_port = u16::from_be_bytes([inner_l4[0], inner_l4[1]]);
     let quoted_dst_port = u16::from_be_bytes([inner_l4[2], inner_l4[3]]);
     Ok(IcmpError {
         icmp_type,
         code,
-        quoted_proto: inner_ip.protocol,
-        quoted_src_ip: inner_ip.src,
-        quoted_dst_ip: inner_ip.dst,
+        quoted_proto: inner[9],
+        quoted_src_ip: [inner[12], inner[13], inner[14], inner[15]],
+        quoted_dst_ip: [inner[16], inner[17], inner[18], inner[19]],
         quoted_src_port,
         quoted_dst_port,
     })
@@ -1155,6 +1173,7 @@ struct OooSeg {
     seq: u32,
     len: usize,
     payload: [u8; 128],
+    fin: bool,
     valid: bool,
 }
 
@@ -1428,6 +1447,7 @@ impl TcpEndpoint {
     }
 
     fn drain_ooo(&mut self, budget: &mut AllocBudget) -> Result<(), NetError> {
+        let mut fin_consumed = matches!(self.state, TcpState::CloseWait | TcpState::Closed);
         loop {
             let mut advanced = false;
             for i in 0..self.ooo_queue.len() {
@@ -1436,6 +1456,26 @@ impl TcpEndpoint {
                     continue;
                 }
                 let seg_end = seg.seq.wrapping_add(seg.len as u32);
+                if seg.len == 0 {
+                    if seg.fin && seg.seq == self.rcv_nxt && !fin_consumed {
+                        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                        self.state = match self.state {
+                            TcpState::FinWait1 => TcpState::Closed,
+                            _ => TcpState::CloseWait,
+                        };
+                        if let Some(om) = self.ooo_queue.get_mut(i) {
+                            om.valid = false;
+                        }
+                        fin_consumed = true;
+                        break;
+                    }
+                    if seq_le(seg_end, self.rcv_nxt)
+                        && let Some(om) = self.ooo_queue.get_mut(i)
+                    {
+                        om.valid = false;
+                    }
+                    continue;
+                }
                 if seq_le(seg_end, self.rcv_nxt) {
                     // Fully duplicate segment -> discard cleanly!
                     if let Some(om) = self.ooo_queue.get_mut(i) {
@@ -1458,10 +1498,19 @@ impl TcpEndpoint {
                     if let Some(om) = self.ooo_queue.get_mut(i) {
                         om.valid = false;
                     }
+                    if seg.fin && !fin_consumed {
+                        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                        self.state = match self.state {
+                            TcpState::FinWait1 => TcpState::Closed,
+                            _ => TcpState::CloseWait,
+                        };
+                        fin_consumed = true;
+                        break;
+                    }
                     advanced = true;
                 }
             }
-            if !advanced {
+            if !advanced || fin_consumed {
                 break;
             }
         }
@@ -1542,6 +1591,8 @@ impl TcpEndpoint {
             self.process_ack(h.ack, now_ms);
         }
         let mut need_ack = false;
+        let has_fin = (h.flags & TCP_FIN) != 0;
+        let mut buffered_ooo_fin = false;
         if seg.len > 0 {
             let seg_end = h.seq.wrapping_add(seg.len as u32);
             if seq_le(seg_end, self.rcv_nxt) {
@@ -1564,19 +1615,61 @@ impl TcpEndpoint {
                 need_ack = true;
             } else {
                 // Out-of-order future segment -> buffer for deterministic reassembly!
-                let dup_ooo = self
+                if let Some(pos) = self
                     .ooo_queue
                     .as_slice()
                     .iter()
-                    .any(|o| o.valid && o.seq == h.seq && o.len == seg.len);
-                // Past the bound it is dropped, and the peer sends it again.
-                if !dup_ooo && self.ooo_queue.len() < MAX_OOO_SEGMENTS {
+                    .position(|o| o.valid && o.seq == h.seq && o.len == seg.len)
+                {
+                    if has_fin && let Some(om) = self.ooo_queue.get_mut(pos) {
+                        om.fin = true;
+                    }
+                    buffered_ooo_fin = has_fin;
+                } else if self.ooo_queue.len() < MAX_OOO_SEGMENTS {
                     self.ooo_queue
                         .try_push(
                             OooSeg {
                                 seq: h.seq,
                                 len: seg.len,
                                 payload: seg.payload,
+                                fin: has_fin,
+                                valid: true,
+                            },
+                            budget,
+                        )
+                        .map_err(|_| NetError::OutOfMemory)?;
+                    buffered_ooo_fin = has_fin;
+                }
+                need_ack = true;
+            }
+        }
+        if has_fin && !buffered_ooo_fin {
+            let fin_seq = h.seq.wrapping_add(seg.len as u32);
+            if fin_seq == self.rcv_nxt && !matches!(self.state, TcpState::CloseWait | TcpState::Closed)
+            {
+                self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                self.state = match self.state {
+                    TcpState::FinWait1 => TcpState::Closed,
+                    _ => TcpState::CloseWait,
+                };
+                need_ack = true;
+            } else if seq_lt(fin_seq, self.rcv_nxt) {
+                // Retransmitted FIN whose prior ACK was lost -> always re-ACK!
+                need_ack = true;
+            } else if seg.len == 0 && seq_lt(self.rcv_nxt, fin_seq) {
+                let dup_fin = self
+                    .ooo_queue
+                    .as_slice()
+                    .iter()
+                    .any(|o| o.valid && o.fin && o.seq.wrapping_add(o.len as u32) == fin_seq);
+                if !dup_fin && self.ooo_queue.len() < MAX_OOO_SEGMENTS {
+                    self.ooo_queue
+                        .try_push(
+                            OooSeg {
+                                seq: fin_seq,
+                                len: 0,
+                                payload: [0u8; 128],
+                                fin: true,
                                 valid: true,
                             },
                             budget,
@@ -1585,14 +1678,6 @@ impl TcpEndpoint {
                 }
                 need_ack = true;
             }
-        }
-        if (h.flags & TCP_FIN) != 0 && h.seq.wrapping_add(seg.len as u32) == self.rcv_nxt {
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-            self.state = match self.state {
-                TcpState::FinWait1 => TcpState::Closed,
-                _ => TcpState::CloseWait,
-            };
-            need_ack = true;
         }
         if need_ack {
             return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
@@ -1707,7 +1792,7 @@ pub fn decode_tcp_eth_frame(
         return Err(NetError::UnsupportedEtherType);
     }
     let (ip, l4) = decode_ipv4(l3)?;
-    if ip.protocol != PROTO_TCP {
+    if ip.protocol != PROTO_TCP || ip.more_fragments || ip.frag_offset_bytes != 0 {
         return Err(NetError::InvalidIpHeader);
     }
     let (tcp, payload) = decode_tcp_ipv4(ip.src, ip.dst, l4)?;
@@ -1748,11 +1833,14 @@ fn ingest_large_tcp_payload(
         let chunk = &payload[offset..end];
         let mut buf = [0u8; 128];
         buf[..chunk.len()].copy_from_slice(chunk);
-        let chunk_flags = if is_last {
+        let mut chunk_flags = if is_last {
             hdr.flags
         } else {
             hdr.flags & !TCP_FIN
         };
+        if offset > 0 {
+            chunk_flags &= !TCP_SYN;
+        }
         let seg = TcpSegment {
             hdr: TcpHeader {
                 seq: hdr.seq.wrapping_add(offset as u32),
@@ -2338,8 +2426,8 @@ where
     if path.is_empty()
         || !path.starts_with('/')
         || host.is_empty()
-        || host.bytes().any(|b| matches!(b, b'\r' | b'\n' | b' '))
-        || path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b' '))
+        || host.bytes().any(|b| b <= 0x20 || b >= 0x7F)
+        || path.bytes().any(|b| b <= 0x20 || b >= 0x7F)
     {
         return Err(NetError::InvalidIpHeader);
     }
@@ -2360,7 +2448,14 @@ where
     let report = tcp_l2_request_response(cfg, req.as_slice(), 0, max_steps, transport, budget)?;
     let raw_slice = report.response.as_slice();
     // Parse "HTTP/1.x NNN ..." status line and "\r\n\r\n" header terminator strictly!
-    if raw_slice.len() < 12 || !raw_slice.starts_with(b"HTTP/1.") || raw_slice[8] != b' ' {
+    if raw_slice.len() < 12
+        || !raw_slice.starts_with(b"HTTP/1.")
+        || !matches!(raw_slice[7], b'0' | b'1')
+        || raw_slice[8] != b' '
+        || (raw_slice.len() > 12
+            && raw_slice[12] != b' '
+            && !raw_slice[12..].starts_with(b"\r\n"))
+    {
         return Err(NetError::TruncatedPacket);
     }
     let d0 = raw_slice[9].wrapping_sub(b'0');
@@ -2503,7 +2598,7 @@ pub fn decode_udp_eth_frame(frame: &[u8]) -> Result<(EthHeader, Ipv4Header, u16,
         return Err(NetError::InvalidIpHeader);
     }
     let (ip, udp_bytes) = decode_ipv4(ip_bytes)?;
-    if ip.protocol != PROTO_UDP {
+    if ip.protocol != PROTO_UDP || ip.more_fragments || ip.frag_offset_bytes != 0 {
         return Err(NetError::InvalidIpHeader);
     }
     let (src_port, dst_port, payload) = decode_udp_ipv4(ip.src, ip.dst, udp_bytes)?;

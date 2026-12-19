@@ -124,7 +124,11 @@ impl SignalProcess {
             }
             if !self.handlers.contains_key(&SIGCONT) {
                 self.delivered_log.push(SIGCONT);
+                return;
             }
+        } else if sig == SIGSTOP || sig == SIGTSTP {
+            // POSIX: queuing a stop signal discards any pending SIGCONT!
+            self.pending_mask &= !sig_bit(SIGCONT);
         }
         self.pending_mask |= sig_bit(sig);
     }
@@ -144,7 +148,12 @@ impl SignalProcess {
         if deliverable == 0 {
             return None;
         }
-        let sig = (deliverable.trailing_zeros() as u8) + 1;
+        let sig = if (deliverable & sig_bit(SIGKILL)) != 0 {
+            // POSIX: SIGKILL terminates immediately ahead of lower-numbered catchable signals.
+            SIGKILL
+        } else {
+            (deliverable.trailing_zeros() as u8) + 1
+        };
         self.pending_mask &= !sig_bit(sig);
 
         if sig == SIGKILL {

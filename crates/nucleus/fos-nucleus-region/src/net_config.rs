@@ -342,14 +342,38 @@ impl ZoneDnsResolver {
 
     pub fn seed_upstream_record(&mut self, name: &str, ip: [u8; 4]) {
         let lower = name.to_ascii_lowercase();
-        self.upstream_records.insert(lower.clone(), ip);
+        if let Some(old_ip) = self.upstream_records.insert(lower.clone(), ip)
+            && old_ip != ip
+            && let Some(old_set) = self.shared_backend_names.get_mut(&old_ip)
+        {
+            old_set.remove(&lower);
+            if old_set.is_empty() {
+                self.shared_backend_names.remove(&old_ip);
+            }
+        }
         self.shared_backend_names.entry(ip).or_default().insert(lower);
     }
 
+    fn is_valid_dns_hostname(lower: &str) -> bool {
+        let trimmed = lower.strip_suffix('.').unwrap_or(lower);
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return false;
+        }
+        trimmed.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        })
+    }
+
     fn matches_wildcard(&self, lower: &str) -> bool {
-        self.admitted_wildcard_suffixes
-            .iter()
-            .any(|sfx| lower.ends_with(sfx) && lower.len() > sfx.len())
+        Self::is_valid_dns_hostname(lower)
+            && self
+                .admitted_wildcard_suffixes
+                .iter()
+                .any(|sfx| lower.ends_with(sfx) && lower.len() > sfx.len())
     }
 
     fn alloc_generation(&mut self) -> u64 {
@@ -366,7 +390,7 @@ impl ZoneDnsResolver {
         ttl_ms: u64,
     ) -> Result<DnsBinding, NetConfigError> {
         let lower = name.to_ascii_lowercase();
-        if is_forbidden_hostname(&lower) {
+        if !Self::is_valid_dns_hostname(&lower) || is_forbidden_hostname(&lower) {
             return Err(NetConfigError::ForbiddenName(lower));
         }
 
@@ -394,12 +418,24 @@ impl ZoneDnsResolver {
         };
 
         if is_exact {
-            if let Some(existing) = self.exact_bindings.get_mut(&lower)
+            if let Some(existing) = self.exact_bindings.get(&lower)
                 && !existing.revoked
             {
-                existing.ttl_expires_ms = now_ms.saturating_add(ttl_ms);
-                existing.real_upstream_ip = real_ip;
-                return Ok(existing.clone());
+                let needs_new_gen =
+                    existing.real_upstream_ip != real_ip || now_ms >= existing.ttl_expires_ms;
+                let new_gen = if needs_new_gen {
+                    Some(self.alloc_generation())
+                } else {
+                    None
+                };
+                if let Some(existing) = self.exact_bindings.get_mut(&lower) {
+                    if let Some(g) = new_gen {
+                        existing.generation = g;
+                    }
+                    existing.ttl_expires_ms = now_ms.saturating_add(ttl_ms);
+                    existing.real_upstream_ip = real_ip;
+                    return Ok(existing.clone());
+                }
             }
             let idx = self.next_exact_index;
             let synthetic_ip = if idx <= 254 {
@@ -430,12 +466,24 @@ impl ZoneDnsResolver {
         }
 
         // Wildcard lookup (`fos-m469`): exact reservations are untouched!
-        if let Some(existing) = self.wildcard_bindings.get_mut(&lower)
+        if let Some(existing) = self.wildcard_bindings.get(&lower)
             && !existing.revoked
         {
-            existing.ttl_expires_ms = now_ms.saturating_add(ttl_ms);
-            existing.real_upstream_ip = real_ip;
-            return Ok(existing.clone());
+            let needs_new_gen =
+                existing.real_upstream_ip != real_ip || now_ms >= existing.ttl_expires_ms;
+            let new_gen = if needs_new_gen {
+                Some(self.alloc_generation())
+            } else {
+                None
+            };
+            if let Some(existing) = self.wildcard_bindings.get_mut(&lower) {
+                if let Some(g) = new_gen {
+                    existing.generation = g;
+                }
+                existing.ttl_expires_ms = now_ms.saturating_add(ttl_ms);
+                existing.real_upstream_ip = real_ip;
+                return Ok(existing.clone());
+            }
         }
 
         // If a revoked binding exists for `lower`, retire its old synthetic IP into cooldown

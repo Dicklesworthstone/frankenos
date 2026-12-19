@@ -85,6 +85,59 @@ fn fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn() {
     p.queue_signal(SIGKILL);
     assert!(p.deliver_next().is_none());
     assert_eq!(p.state, ProcRunState::Terminated(SIGKILL));
+
+    // Regression: queuing SIGSTOP discards any pending SIGCONT (symmetric to SIGCONT clearing
+    // SIGSTOP), unhandled SIGCONT leaves no phantom pending bit, and SIGKILL preempts lower-numbered
+    // catchable signals such as SIGINT!
+    let mut p2 = SignalProcess::new(20, 20, 20, 0x5000);
+    p2.set_blocked_mask(sig_bit(SIGCONT));
+    assert!(p2.install_action(
+        SIGCONT,
+        SigAction {
+            handler_addr: 0x9200,
+            sa_mask: 0,
+            sa_flags: 0,
+        }
+    ));
+    p2.queue_signal(SIGCONT);
+    assert_ne!(p2.pending_mask & sig_bit(SIGCONT), 0);
+    p2.queue_signal(SIGSTOP);
+    assert_eq!(
+        p2.pending_mask & sig_bit(SIGCONT),
+        0,
+        "queuing SIGSTOP must discard pending SIGCONT"
+    );
+    assert!(p2.deliver_next().is_none());
+    assert_eq!(p2.state, ProcRunState::Stopped(SIGSTOP));
+    p2.set_blocked_mask(0);
+    p2.queue_signal(SIGCONT);
+    assert_eq!(p2.state, ProcRunState::Running);
+    let f_cont = p2.deliver_next().expect("fresh SIGCONT delivers once");
+    assert_eq!(f_cont.sig, SIGCONT);
+    p2.sigreturn(f_cont.ucontext);
+
+    // Unhandled SIGCONT while blocked does not leave a phantom pending bit!
+    let mut p3 = SignalProcess::new(30, 30, 30, 0x6000);
+    p3.set_blocked_mask(sig_bit(SIGCONT));
+    p3.queue_signal(SIGCONT);
+    assert_eq!(p3.pending_mask & sig_bit(SIGCONT), 0);
+
+    // SIGKILL (9) must terminate immediately ahead of pending lower-numbered SIGINT (2)!
+    assert!(p3.install_action(
+        SIGINT,
+        SigAction {
+            handler_addr: 0x9300,
+            sa_mask: 0,
+            sa_flags: 0,
+        }
+    ));
+    p3.queue_signal(SIGINT);
+    p3.queue_signal(SIGKILL);
+    assert!(
+        p3.deliver_next().is_none(),
+        "SIGKILL must preempt pending SIGINT handler"
+    );
+    assert_eq!(p3.state, ProcRunState::Terminated(SIGKILL));
 }
 
 #[test]
