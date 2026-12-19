@@ -1221,8 +1221,89 @@ fn ext4_corrupt_inode_extent_and_append_fail_closed() {
         b"keep-me"
     );
     assert!(
-        full_vol.fsck_validate().expect("fsck after failed rename").valid,
+        full_vol
+            .fsck_validate()
+            .expect("fsck after failed rename")
+            .valid,
         "volume must stay fsck-clean after failed rename"
+    );
+    // Overwriting an existing file in place on a 0-free-block full volume succeeds cleanly.
+    let existing_target = format!("/dst/{:02}_{}", 0, "x".repeat(249));
+    full_vol
+        .rename(&src_name, &existing_target)
+        .expect("in-place overwrite rename on full volume");
+    assert_eq!(
+        full_vol
+            .read_file(&existing_target)
+            .expect("read overwritten"),
+        b"keep-me"
+    );
+    assert!(
+        full_vol
+            .fsck_validate()
+            .expect("fsck overwrite rename")
+            .valid
+    );
+
+    // 7. Corrupt `inode.size = u32::MAX` (4 GiB) on a 64-block image MUST fail closed
+    //    instead of OOM-aborting on `Vec::with_capacity(inode.size)`.
+    let mut bad_size = base_bytes.clone();
+    bad_size[inode_off + 0x04..inode_off + 0x08].copy_from_slice(&u32::MAX.to_le_bytes());
+    let v_bad_size = Ext4Volume::open_bytes(&bad_size).expect("open bad_size");
+    assert!(
+        v_bad_size.read_file("/hello.txt").is_err(),
+        "oversized corrupt inode.size must fail closed"
+    );
+
+    // 8. Corrupt `rec_len = 0` in directory block MUST fail closed on insert and unlink
+    //    (formerly infinite-looped in `insert_dir_entry` / `remove_dir_entry`).
+    let mut bad_reclen = base_bytes;
+    bad_reclen[root_blk_off + 4..root_blk_off + 6].copy_from_slice(&0u16.to_le_bytes());
+    let mut v_bad_rec = Ext4Volume::open_bytes(&bad_reclen).expect("open bad_reclen");
+    assert!(v_bad_rec.write_file("/new_in_corrupt.txt", b"x").is_err());
+    assert!(v_bad_rec.unlink("/hello.txt").is_err());
+
+    // 9. Cross-parent directory `rename` when `.` has `rec_len = 24` (placing `..` at
+    //    offset 24 instead of hardcoded 12) MUST update `..` at offset 24 without
+    //    clobbering bytes 12..16 inside `.` padding, keeping `fsck_validate()` clean.
+    let mut dir_vol = Ext4Volume::format_memory(64, "dotdot-off").expect("format");
+    let dir_a = dir_vol.mkdir("/a").expect("mkdir a");
+    let dir_b = dir_vol.mkdir("/b").expect("mkdir b");
+    let child = dir_vol.mkdir("/a/child").expect("mkdir child");
+    let mut dir_bytes = dir_vol.to_bytes();
+    let child_ioff =
+        (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + ((child as usize) - 1) * EXT4_INODE_SIZE;
+    let child_blk = u32::from_le_bytes(
+        dir_bytes[child_ioff + 0x3C..child_ioff + 0x40]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let cb_off = child_blk * BLOCK_SIZE;
+    // Widen `.` to rec_len=24 with sentinel at bytes 12..16, and shift `..` to offset 24.
+    dir_bytes[cb_off + 4..cb_off + 6].copy_from_slice(&24u16.to_le_bytes());
+    dir_bytes[cb_off + 12..cb_off + 16].copy_from_slice(&0x5555_5555u32.to_le_bytes());
+    dir_bytes[cb_off + 16..cb_off + 24].fill(0);
+    dir_bytes[cb_off + 24..cb_off + 28].copy_from_slice(&dir_a.to_le_bytes());
+    dir_bytes[cb_off + 28..cb_off + 30].copy_from_slice(&((BLOCK_SIZE - 24) as u16).to_le_bytes());
+    dir_bytes[cb_off + 30] = 2;
+    dir_bytes[cb_off + 31] = 2; // EXT4_FT_DIR
+    dir_bytes[cb_off + 32..cb_off + 34].copy_from_slice(b"..");
+    let mut v_shifted = Ext4Volume::open_bytes(&dir_bytes).expect("open shifted");
+    assert!(v_shifted.fsck_validate().expect("fsck shifted pre").valid);
+    v_shifted
+        .rename("/a/child", "/b/child")
+        .expect("rename shifted dir");
+    assert!(v_shifted.fsck_validate().expect("fsck shifted post").valid);
+    let post_bytes = v_shifted.to_bytes();
+    assert_eq!(
+        u32::from_le_bytes(post_bytes[cb_off + 12..cb_off + 16].try_into().unwrap()),
+        0x5555_5555,
+        "rename must not clobber hardcoded offset 12 when `..` is at offset 24"
+    );
+    assert_eq!(
+        u32::from_le_bytes(post_bytes[cb_off + 24..cb_off + 28].try_into().unwrap()),
+        dir_b,
+        "rename must update `..` at its true offset 24"
     );
 }
 

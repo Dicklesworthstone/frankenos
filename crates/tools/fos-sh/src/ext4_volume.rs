@@ -280,9 +280,18 @@ impl Ext4Volume {
     }
 
     pub fn open_file(path: &Path) -> Result<Self, String> {
-        let mut f = File::open(path).map_err(|e| e.to_string())?;
+        let f = File::open(path).map_err(|e| e.to_string())?;
+        let max_bytes = (MAX_VOLUME_BLOCKS as u64) * (BLOCK_SIZE as u64);
+        let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+        if file_len > max_bytes {
+            return Err(format!(
+                "ext4 image exceeds single-group bound ({file_len} > {max_bytes} bytes)"
+            ));
+        }
         let mut raw = Vec::new();
-        f.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        f.take(max_bytes + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| e.to_string())?;
         let mut vol = Self::open_bytes(&raw)?;
         vol.backing_path = Some(path.to_path_buf());
         Ok(vol)
@@ -333,6 +342,14 @@ impl Ext4Volume {
             inode_count: sb_inodes,
             clock: wtime,
         })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.blocks.len() * BLOCK_SIZE);
+        for blk in &self.blocks {
+            out.extend_from_slice(blk);
+        }
+        out
     }
 
     pub fn sync(&mut self) -> Result<(), String> {
@@ -747,6 +764,44 @@ impl Ext4Volume {
         Ok(entries.into_iter().find(|e| e.name == name))
     }
 
+    fn find_dir_entry_offset(
+        &self,
+        dir_ino: u32,
+        target: &str,
+    ) -> Result<Option<(u32, usize)>, String> {
+        let dir_inode = self.read_inode(dir_ino)?;
+        if !dir_inode.is_dir() {
+            return Err(format!("inode {dir_ino} is not a directory"));
+        }
+        for blk_num in dir_inode.phys_blocks() {
+            let blk = &self.blocks[blk_num as usize];
+            let mut off = 0usize;
+            while off < BLOCK_SIZE {
+                if off + 8 > BLOCK_SIZE {
+                    return Err("truncated ext4_dir_entry_2 header".into());
+                }
+                let cur_ino = get_u32(blk, off);
+                let rec_len = usize::from(get_u16(blk, off + 4));
+                let name_len = usize::from(blk[off + 6]);
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE {
+                    return Err(format!(
+                        "invalid ext4_dir_entry_2 rec_len={rec_len} at off={off}"
+                    ));
+                }
+                if cur_ino != 0 {
+                    if name_len == 0 || 8 + name_len > rec_len {
+                        return Err("invalid ext4_dir_entry_2 name_len".into());
+                    }
+                    if &blk[off + 8..off + 8 + name_len] == target.as_bytes() {
+                        return Ok(Some((blk_num, off)));
+                    }
+                }
+                off += rec_len;
+            }
+        }
+        Ok(None)
+    }
+
     fn insert_dir_entry(
         &mut self,
         dir_ino: u32,
@@ -775,6 +830,9 @@ impl Ext4Volume {
                     ));
                 }
                 let cur_name_len = usize::from(blk[off + 6]);
+                if cur_ino != 0 && (cur_name_len == 0 || 8 + cur_name_len > rec_len) {
+                    return Err("invalid ext4_dir_entry_2 name_len".into());
+                }
                 if cur_ino == 0 && rec_len >= need {
                     let rem = rec_len - need;
                     let use_len = if rem >= 8 { need } else { rec_len };
@@ -816,6 +874,7 @@ impl Ext4Volume {
         let next_logical = dir_inode.size / (BLOCK_SIZE as u32);
         if let Some(last) = dir_inode.extents.last_mut()
             && last.phys_start + u32::from(last.len) == new_blk
+            && last.len < EXT4_MAX_INIT_EXTENT_LEN
         {
             last.len += 1;
         } else {
@@ -868,10 +927,10 @@ impl Ext4Volume {
                 }
                 let name_len = usize::from(blk[off + 6]);
                 let file_type = blk[off + 7];
-                if cur_ino != 0
-                    && 8 + name_len <= rec_len
-                    && &blk[off + 8..off + 8 + name_len] == name.as_bytes()
-                {
+                if cur_ino != 0 && (name_len == 0 || 8 + name_len > rec_len) {
+                    return Err("invalid ext4_dir_entry_2 name_len".into());
+                }
+                if cur_ino != 0 && &blk[off + 8..off + 8 + name_len] == name.as_bytes() {
                     if let Some(p_off) = prev_off {
                         let p_len = usize::from(get_u16(blk, p_off + 4));
                         put_u16(blk, p_off + 4, (p_len + rec_len) as u16);
@@ -1121,7 +1180,13 @@ impl Ext4Volume {
         if !inode.is_reg() {
             return Err(format!("`{path}` is not a regular file"));
         }
+        let max_bytes = (self.block_count as usize) * BLOCK_SIZE;
         let total = inode.size as usize;
+        if total > max_bytes {
+            return Err(format!(
+                "inode {ino} size {total} exceeds volume capacity {max_bytes}"
+            ));
+        }
         let mut out = Vec::with_capacity(total);
         for blk_num in inode.phys_blocks() {
             if out.len() >= total {
@@ -1240,6 +1305,14 @@ impl Ext4Volume {
             EntryKind::Directory => EXT4_FT_DIR,
             EntryKind::File => EXT4_FT_REG_FILE,
         };
+        let dotdot_loc = if src_entry.kind == EntryKind::Directory && src_parent != dst_parent {
+            Some(
+                self.find_dir_entry_offset(src_entry.ino, "..")?
+                    .ok_or_else(|| "missing `..` entry in moved directory".to_string())?,
+            )
+        } else {
+            None
+        };
         let replaced_dst = if let Some(existing_dst) = self.lookup_in_dir(dst_parent, dst_name)? {
             if existing_dst.kind == EntryKind::Directory {
                 return Err(format!("cannot overwrite existing directory `{dst}`"));
@@ -1250,25 +1323,30 @@ impl Ext4Volume {
                 ));
             }
             let old_inode = self.read_inode(existing_dst.ino)?;
-            let _ = self.remove_dir_entry(dst_parent, dst_name)?;
+            let (dst_blk, dst_off) = self
+                .find_dir_entry_offset(dst_parent, dst_name)?
+                .ok_or_else(|| "missing destination directory entry".to_string())?;
+            put_u32(&mut self.blocks[dst_blk as usize], dst_off, src_entry.ino);
+            self.dirty_blocks.insert(dst_blk);
             Some((existing_dst.ino, old_inode))
         } else {
+            // Insert destination entry BEFORE unlinking source so ENOSPC or extent-limit
+            // failure on growing `dst_parent` never orphans `src_entry.ino`!
+            self.insert_dir_entry(dst_parent, dst_name, src_entry.ino, file_type)?;
             None
         };
-        // Insert destination entry BEFORE unlinking source so ENOSPC or extent-limit
-        // failure on growing `dst_parent` never orphans `src_entry.ino`!
-        self.insert_dir_entry(dst_parent, dst_name, src_entry.ino, file_type)?;
         let _ = self.remove_dir_entry(src_parent, src_name)?;
         if let Some((old_ino, old_inode)) = replaced_dst {
             self.free_extents(&old_inode.extents);
             self.free_inode(old_ino)?;
         }
-        if src_entry.kind == EntryKind::Directory && src_parent != dst_parent {
-            let moved_inode = self.read_inode(src_entry.ino)?;
-            if let Some(&first_blk) = moved_inode.phys_blocks().first() {
-                put_u32(&mut self.blocks[first_blk as usize], 12, dst_parent);
-                self.dirty_blocks.insert(first_blk);
-            }
+        if let Some((dotdot_blk, dotdot_off)) = dotdot_loc {
+            put_u32(
+                &mut self.blocks[dotdot_blk as usize],
+                dotdot_off,
+                dst_parent,
+            );
+            self.dirty_blocks.insert(dotdot_blk);
             let mut old_p = self.read_inode(src_parent)?;
             old_p.links_count = old_p.links_count.saturating_sub(1);
             self.write_inode(src_parent, &old_p)?;

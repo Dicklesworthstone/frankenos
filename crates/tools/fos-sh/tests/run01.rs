@@ -1339,11 +1339,24 @@ fn fos_sh_ext4_volume_corrupt_inode_extent_and_append_fail_closed() {
     assert!(v_unwritten.read_file("/hello.txt").is_err());
 
     // 3. `append_file` on corrupt regular file fails closed instead of overwriting.
-    let mut bad_magic = base_bytes;
+    let mut bad_magic = base_bytes.clone();
     bad_magic[inode_off + 0x28..inode_off + 0x2A].copy_from_slice(&0xDEADu16.to_le_bytes());
     let mut v_corrupt = Ext4Volume::open_bytes(&bad_magic).expect("open bytes");
     assert!(v_corrupt.append_file("/hello.txt", b"-appended").is_err());
     assert!(v_corrupt.read_file("/hello.txt").is_err());
+
+    // 3b. Corrupt `inode.size = u32::MAX` (4 GiB) MUST fail closed instead of OOM-aborting.
+    let mut bad_size = base_bytes.clone();
+    bad_size[inode_off + 0x04..inode_off + 0x08].copy_from_slice(&u32::MAX.to_le_bytes());
+    let v_bad_size = Ext4Volume::open_bytes(&bad_size).expect("open bad_size");
+    assert!(v_bad_size.read_file("/hello.txt").is_err());
+
+    // 3c. Corrupt `rec_len = 0` in directory block MUST fail closed on insert and unlink.
+    let mut bad_reclen = base_bytes;
+    bad_reclen[root_blk_off + 4..root_blk_off + 6].copy_from_slice(&0u16.to_le_bytes());
+    let mut v_bad_rec = Ext4Volume::open_bytes(&bad_reclen).expect("open bad_reclen");
+    assert!(v_bad_rec.write_file("/new_in_corrupt.txt", b"x").is_err());
+    assert!(v_bad_rec.unlink("/hello.txt").is_err());
 
     // 4. `rename` regressions: nonexistent self-rename fails closed; ENOSPC on destination
     //    directory growth leaves source intact and volume fsck-clean (no orphaned inode/blocks).
@@ -1360,7 +1373,9 @@ fn fos_sh_ext4_volume_corrupt_inode_extent_and_append_fail_closed() {
     let free_blks = v_ren.fsck_validate().expect("fsck pre").free_blocks as usize;
     if free_blks > 0 {
         let filler = vec![0x5Au8; free_blks * BLOCK_SIZE];
-        v_ren.write_file("/filler.bin", &filler).expect("consume free blocks");
+        v_ren
+            .write_file("/filler.bin", &filler)
+            .expect("consume free blocks");
     }
     assert_eq!(v_ren.fsck_validate().expect("fsck full").free_blocks, 0);
     let long_dst = format!("/full_dst/overflow_{}", "y".repeat(235));
@@ -1369,10 +1384,67 @@ fn fos_sh_ext4_volume_corrupt_inode_extent_and_append_fail_closed() {
         "rename into full dir with 0 free blocks must fail"
     );
     assert_eq!(
-        v_ren.read_file("/src.txt").expect("src must survive ENOSPC rename"),
+        v_ren
+            .read_file("/src.txt")
+            .expect("src must survive ENOSPC rename"),
         b"keep-me"
     );
-    assert!(v_ren.fsck_validate().expect("fsck post-ENOSPC rename").valid);
+    assert!(
+        v_ren
+            .fsck_validate()
+            .expect("fsck post-ENOSPC rename")
+            .valid
+    );
+    // In-place overwrite rename on 0-free-block full volume succeeds cleanly.
+    let existing_target = format!("/full_dst/{:02}_{}", 0, "x".repeat(240));
+    v_ren
+        .rename("/src.txt", &existing_target)
+        .expect("in-place overwrite rename");
+    assert_eq!(
+        v_ren.read_file(&existing_target).expect("read overwritten"),
+        b"keep-me"
+    );
+    assert!(v_ren.fsck_validate().expect("fsck overwrite rename").valid);
+
+    // 5. Cross-parent directory `rename` when `.` has `rec_len = 24` (placing `..` at
+    //    offset 24 instead of hardcoded 12) MUST update `..` at offset 24 without
+    //    clobbering bytes 12..16 inside `.` padding.
+    let mut dir_vol = Ext4Volume::format_memory(64, "sh-dotdot").expect("format");
+    let dir_a = dir_vol.mkdir("/a").expect("mkdir a");
+    let dir_b = dir_vol.mkdir("/b").expect("mkdir b");
+    let child = dir_vol.mkdir("/a/child").expect("mkdir child");
+    let mut dir_bytes = dir_vol.to_bytes();
+    let child_ioff =
+        (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + ((child as usize) - 1) * EXT4_INODE_SIZE;
+    let child_blk = u32::from_le_bytes(
+        dir_bytes[child_ioff + 0x3C..child_ioff + 0x40]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let cb_off = child_blk * BLOCK_SIZE;
+    dir_bytes[cb_off + 4..cb_off + 6].copy_from_slice(&24u16.to_le_bytes());
+    dir_bytes[cb_off + 12..cb_off + 16].copy_from_slice(&0x5555_5555u32.to_le_bytes());
+    dir_bytes[cb_off + 16..cb_off + 24].fill(0);
+    dir_bytes[cb_off + 24..cb_off + 28].copy_from_slice(&dir_a.to_le_bytes());
+    dir_bytes[cb_off + 28..cb_off + 30].copy_from_slice(&((BLOCK_SIZE - 24) as u16).to_le_bytes());
+    dir_bytes[cb_off + 30] = 2;
+    dir_bytes[cb_off + 31] = 2;
+    dir_bytes[cb_off + 32..cb_off + 34].copy_from_slice(b"..");
+    let mut v_shifted = Ext4Volume::open_bytes(&dir_bytes).expect("open shifted");
+    assert!(v_shifted.fsck_validate().expect("fsck shifted pre").valid);
+    v_shifted
+        .rename("/a/child", "/b/child")
+        .expect("rename shifted dir");
+    assert!(v_shifted.fsck_validate().expect("fsck shifted post").valid);
+    let post_bytes = v_shifted.to_bytes();
+    assert_eq!(
+        u32::from_le_bytes(post_bytes[cb_off + 12..cb_off + 16].try_into().unwrap()),
+        0x5555_5555
+    );
+    assert_eq!(
+        u32::from_le_bytes(post_bytes[cb_off + 24..cb_off + 28].try_into().unwrap()),
+        dir_b
+    );
 }
 
 #[test]
