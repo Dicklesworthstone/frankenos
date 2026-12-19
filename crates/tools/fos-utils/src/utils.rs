@@ -425,6 +425,19 @@ fn is_unsafe_rm_target(path: &Path) -> bool {
     if path.as_os_str().is_empty() || path.file_name().is_none() {
         return true;
     }
+    // Rust's `Path::components()` and `Path::file_name()` silently strip
+    // non-leading `.` segments (e.g. `foo/.` -> `foo`), so check the raw path
+    // string after trimming trailing `/` separators to refuse `.` and `..`.
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with("/.")
+        || trimmed.ends_with("/..")
+    {
+        return true;
+    }
     matches!(
         path.components().next_back(),
         Some(
@@ -981,6 +994,27 @@ fn format_wc_row(
     line
 }
 
+fn count_wc_bytes(bytes: &[u8]) -> (usize, usize, usize) {
+    let lines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let words = match std::str::from_utf8(bytes) {
+        Ok(s) => s.split_whitespace().count(),
+        Err(_) => {
+            let mut count = 0usize;
+            let mut in_word = false;
+            for &b in bytes {
+                if b.is_ascii_whitespace() {
+                    in_word = false;
+                } else if !in_word {
+                    count += 1;
+                    in_word = true;
+                }
+            }
+            count
+        }
+    };
+    (lines, words, bytes.len())
+}
+
 fn cmd_wc(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutput {
     let mut fl = false;
     let mut fw = false;
@@ -1014,13 +1048,17 @@ fn cmd_wc(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
         }
     }
     if files.len() <= 1 {
-        let content = match read_input(&files, stdin_override) {
-            Ok(s) => s,
-            Err(e) => return CmdOutput::err("wc", json, 1, "IO_ERROR", &e),
+        let content = match files.first().map(String::as_str) {
+            None | Some("-") => match read_stdin_bytes(stdin_override) {
+                Ok(b) => b,
+                Err(e) => return CmdOutput::err("wc", json, 1, "IO_ERROR", &e),
+            },
+            Some(f) => match fs::read(f) {
+                Ok(b) => b,
+                Err(e) => return CmdOutput::err("wc", json, 1, "IO_ERROR", &format!("{f}: {e}")),
+            },
         };
-        let lines = content.bytes().filter(|&b| b == b'\n').count();
-        let words = content.split_whitespace().count();
-        let bytes = content.len();
+        let (lines, words, bytes) = count_wc_bytes(&content);
         let label = files.first().map(String::as_str);
         return format_rows(
             "wc",
@@ -1036,23 +1074,21 @@ fn cmd_wc(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
     for f in &files {
         let content = if f == "-" {
             if stdin_consumed {
-                String::new()
+                Vec::new()
             } else {
                 stdin_consumed = true;
-                match read_stdin_string(stdin_override) {
-                    Ok(s) => s,
+                match read_stdin_bytes(stdin_override) {
+                    Ok(b) => b,
                     Err(e) => return CmdOutput::err("wc", json, 1, "IO_ERROR", &e),
                 }
             }
         } else {
-            match fs::read_to_string(f) {
-                Ok(s) => s,
+            match fs::read(f) {
+                Ok(b) => b,
                 Err(e) => return CmdOutput::err("wc", json, 1, "IO_ERROR", &format!("{f}: {e}")),
             }
         };
-        let lines = content.bytes().filter(|&b| b == b'\n').count();
-        let words = content.split_whitespace().count();
-        let bytes = content.len();
+        let (lines, words, bytes) = count_wc_bytes(&content);
         total_l = total_l.saturating_add(lines);
         total_w = total_w.saturating_add(words);
         total_b = total_b.saturating_add(bytes);
@@ -1101,8 +1137,8 @@ fn cmd_sort(args: &[String], stdin_override: Option<&str>, json: bool, limit: Op
     let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
     if numeric {
         lines.sort_by(|a, b| {
-            let pa = parse_leading_i64(a);
-            let pb = parse_leading_i64(b);
+            let pa = parse_leading_i128(a);
+            let pb = parse_leading_i128(b);
             pa.cmp(&pb).then_with(|| a.cmp(b))
         });
     } else {
@@ -1117,7 +1153,7 @@ fn cmd_sort(args: &[String], stdin_override: Option<&str>, json: bool, limit: Op
     format_rows("sort", json, false, limit, lines)
 }
 
-fn parse_leading_i64(s: &str) -> i64 {
+fn parse_leading_i128(s: &str) -> i128 {
     let trimmed = s.trim_start();
     let end = trimmed
         .char_indices()
@@ -1125,7 +1161,14 @@ fn parse_leading_i64(s: &str) -> i64 {
         .map(|(idx, c)| idx + c.len_utf8())
         .last()
         .unwrap_or(0);
-    trimmed[..end].parse::<i64>().unwrap_or(0)
+    match trimmed[..end].parse::<i128>() {
+        Ok(v) => v,
+        Err(e) => match e.kind() {
+            std::num::IntErrorKind::PosOverflow => i128::MAX,
+            std::num::IntErrorKind::NegOverflow => i128::MIN,
+            _ => 0,
+        },
+    }
 }
 
 fn cmd_uniq(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
@@ -1338,7 +1381,9 @@ fn cmd_tr(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
         content
             .chars()
             .map(|c| {
-                if let Some(pos) = s1.iter().position(|&x| x == c) {
+                // POSIX/GNU tr: when a character appears multiple times in SET1,
+                // the LAST occurrence determines its replacement in SET2.
+                if let Some(pos) = s1.iter().rposition(|&x| x == c) {
                     s2.get(pos).or_else(|| s2.last()).copied().unwrap_or(c)
                 } else {
                     c

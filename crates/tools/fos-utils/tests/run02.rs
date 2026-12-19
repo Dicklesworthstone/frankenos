@@ -460,6 +460,54 @@ fn fos_rlps_extended_option_boundaries_and_sha256_vectors() {
     assert_eq!(sha_lines.len(), 2);
     assert_ne!(sha_lines[0], sha_lines[1]);
     assert!(sha_lines[1].starts_with("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+    // Fresh-eyes regressions:
+    // 1. POSIX rm must refuse trailing `.` and `..` segments (e.g. `dir/.`, `dir/./`, `dir/..`)
+    //    without deleting the enclosing directory.
+    let keep_dir = root.join("keep_dir");
+    fs::create_dir_all(&keep_dir).expect("mkdir keep_dir");
+    let keep_file = keep_dir.join("marker.txt");
+    fs::write(&keep_file, "safe\n").expect("write marker");
+    for bad_rm in [
+        format!("{}/.", keep_dir.display()),
+        format!("{}/./", keep_dir.display()),
+        format!("{}/..", keep_dir.display()),
+    ] {
+        let rm_out = run_utility("rm", &["-rf".into(), bad_rm.clone()], None);
+        assert_eq!(rm_out.exit_code, 2, "rm -rf {bad_rm} must be refused");
+        assert!(keep_file.exists(), "rm -rf {bad_rm} deleted protected file");
+    }
+
+    // 2. POSIX/GNU tr: duplicate characters in SET1 take the LAST occurrence in SET2.
+    let tr_dup = run_utility("tr", &["aa".into(), "xy".into()], Some("a"));
+    assert_eq!(tr_dup.exit_code, 0);
+    assert_eq!(tr_dup.stdout, "y");
+    let tr_dup2 = run_utility("tr", &["aba".into(), "xyz".into()], Some("ab"));
+    assert_eq!(tr_dup2.exit_code, 0);
+    assert_eq!(tr_dup2.stdout, "zy");
+
+    // 3. wc must succeed on binary / non-UTF-8 files (lines, ASCII-whitespace words, exact bytes).
+    let bin_file = root.join("binary.dat");
+    fs::write(&bin_file, b"\xff\xfe hello\nworld\x80\n").expect("write binary.dat");
+    let wc_bin = run_utility("wc", &[bin_file.display().to_string()], None);
+    assert_eq!(wc_bin.exit_code, 0, "wc failed on binary file: {}", wc_bin.stderr);
+    assert_eq!(wc_bin.stdout, format!("2 3 16 {}\n", bin_file.display()));
+    let wc_bin_c = run_utility("wc", &["-c".into(), bin_file.display().to_string()], None);
+    assert_eq!(wc_bin_c.exit_code, 0);
+    assert_eq!(wc_bin_c.stdout, format!("16 {}\n", bin_file.display()));
+
+    // 4. sort -n must preserve relative order of overflowing integers instead of turning them into 0.
+    let sort_big = run_utility(
+        "sort",
+        &["-n".into()],
+        Some("99999999999999999999999999999999999999999\n1\n-99999999999999999999999999999999999999999\n-1\n0\n"),
+    );
+    assert_eq!(sort_big.exit_code, 0);
+    assert_eq!(
+        sort_big.stdout,
+        "-99999999999999999999999999999999999999999\n-1\n0\n1\n99999999999999999999999999999999999999999\n"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }
 

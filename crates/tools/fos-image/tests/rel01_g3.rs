@@ -4,10 +4,13 @@
 use fos_image::candidate::{Arch, ImageBuildSpec, build_guest_image};
 use fos_image::installer::{
     HostProvisioningBundle, InstallCutStage, InstallerError, compare_raw_images,
-    install_to_disposable_image, run_rel01_g3_case,
+    install_to_disposable_image, run_rel01_g3_case, validate_disposable_target_from,
 };
+use fos_image::journal::{JOURNAL_SEG1_OFFSET, JOURNAL_SEGMENT_BYTES};
 use fos_kernel_crypto::sha256::sha256;
 use std::env;
+use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -104,6 +107,135 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
             "forbidden provisioning sidecar {bad_sidecar} was not rejected: {res:?}"
         );
     }
+
+    // Fresh-eyes regressions: relative paths in a forbidden CWD and dangling ancestor
+    // symlinks must both fail closed with RealDeviceTargetForbidden.
+    for forbidden_cwd in ["/dev", "/etc", "/boot"] {
+        let res = validate_disposable_target_from(Path::new(forbidden_cwd), Path::new("disk.img"));
+        assert!(
+            matches!(res, Err(InstallerError::RealDeviceTargetForbidden(_))),
+            "relative target under {forbidden_cwd} was not rejected: {res:?}"
+        );
+    }
+    let reg_root = env::temp_dir().join(format!("fos-rel01-g3-reg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&reg_root);
+    fs::create_dir_all(&reg_root).expect("mkdir reg_root");
+    let dangling_dir = reg_root.join("dangling_dir");
+    symlink("/dev/fos-nonexistent-block-dev", &dangling_dir).expect("symlink dangling_dir");
+    let dangling_res = install_to_disposable_image(
+        &dangling_dir.join("nested/out.img"),
+        &reg_root.join("prov.json"),
+        &built,
+        &prov,
+        InstallCutStage::BeforeWrite,
+    );
+    assert!(
+        matches!(dangling_res, Err(InstallerError::RealDeviceTargetForbidden(_))),
+        "dangling ancestor symlink was not rejected: {dangling_res:?}"
+    );
+
+    // Fresh-eyes regressions on fos-image CLI:
+    // 1. `--program-arg` containing single quotes must produce valid RFC 8259 JSON (no `\'`).
+    // 2. `inspect-journal` must reject split-brain duplicate generations (including even gen 4).
+    let bin = env::var("FOS_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
+    let mut stub_elf = vec![0u8; 64];
+    stub_elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    stub_elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    stub_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    let elf_path = reg_root.join("prog.elf");
+    fs::write(&elf_path, &stub_elf).expect("write stub elf");
+    let cli_img = reg_root.join("cli-prog.img");
+    let build_out = Command::new(&bin)
+        .args([
+            "build",
+            "--arch",
+            "x86_64",
+            "--out",
+            &cli_img.display().to_string(),
+            "--program",
+            &format!("bin/sh={}", elf_path.display()),
+            "--program-arg",
+            "-c",
+            "--program-arg",
+            "echo 'hi'",
+        ])
+        .output()
+        .expect("run fos-image build");
+    assert!(
+        build_out.status.success(),
+        "fos-image build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_stdout = String::from_utf8_lossy(&build_out.stdout);
+    assert!(
+        build_stdout.contains("\"args\":[\"-c\",\"echo 'hi'\"]") && !build_stdout.contains("\\'"),
+        "program_json emitted invalid JSON: {build_stdout}"
+    );
+    let verify_out = Command::new(&bin)
+        .args([
+            "verify",
+            "--image",
+            &cli_img.display().to_string(),
+            "--arch",
+            "x86_64",
+        ])
+        .output()
+        .expect("run fos-image verify");
+    assert!(
+        verify_out.status.success(),
+        "fos-image verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(
+        verify_stdout.contains("\"args\":[\"-c\",\"echo 'hi'\"]") && !verify_stdout.contains("\\'"),
+        "verify program_json emitted invalid JSON: {verify_stdout}"
+    );
+
+    // Stage and commit a trial so generation 4 (even) lands in seg0, then clone seg0 -> seg1
+    // to build an even-generation split-brain journal and assert inspect-journal fails closed.
+    let commit_out = Command::new(&bin)
+        .args([
+            "stage-trial",
+            "--image",
+            &cli_img.display().to_string(),
+            "--arch",
+            "x86_64",
+            "--commit",
+        ])
+        .output()
+        .expect("run fos-image stage-trial --commit");
+    assert!(
+        commit_out.status.success(),
+        "fos-image stage-trial --commit failed: {}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+    let mut split_disk = fs::read(&cli_img).expect("read committed image");
+    let split_gpt = fos_image::gpt::validate_gpt_image(&split_disk).expect("gpt");
+    let cold = split_gpt.partition("COLD-JOURNAL").expect("COLD-JOURNAL");
+    let cold_off = cold.byte_offset();
+    let seg0_copy = split_disk[cold_off..cold_off + JOURNAL_SEGMENT_BYTES].to_vec();
+    split_disk[cold_off + JOURNAL_SEG1_OFFSET..cold_off + JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES]
+        .copy_from_slice(&seg0_copy);
+    let split_img = reg_root.join("split-even.img");
+    fs::write(&split_img, &split_disk).expect("write split-even.img");
+    let split_out = Command::new(&bin)
+        .args(["inspect-journal", "--image", &split_img.display().to_string()])
+        .output()
+        .expect("run fos-image inspect-journal on split-brain image");
+    assert!(
+        !split_out.status.success(),
+        "inspect-journal accepted even-generation split-brain: {}",
+        String::from_utf8_lossy(&split_out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&split_out.stderr)
+            .contains("conflicting journal segments both claim generation"),
+        "unexpected split-brain stderr: {}",
+        String::from_utf8_lossy(&split_out.stderr)
+    );
+    let _ = fs::remove_dir_all(&reg_root);
 }
 
 #[test]

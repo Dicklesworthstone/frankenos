@@ -1274,8 +1274,11 @@ fn check_qemu_disk(arch: Arch) {
     use fos_nucleus_region::block_ring::{BlockBackend, SimDisk};
 
     // Exercise the actual FRM formatter, with a PE header only. No code runs.
+    let repo_root = env::var("FOS_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."));
     let fixture = Command::new("python3")
-        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+        .current_dir(&repo_root)
         .args([
             "-IB",
             "-c",

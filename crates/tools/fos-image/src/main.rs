@@ -99,6 +99,10 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -159,13 +163,19 @@ fn pin_program(arg: &str, args: &[String], arch: Arch) -> Result<ProgramPin, Str
 
 fn program_json(pin: Option<&ProgramPin>) -> String {
     match pin {
-        Some(pin) => format!(
-            "{{\"path\":\"{}\",\"sha256\":\"{}\",\"args\":{:?}}}",
-            pin.path(),
-            hex_encode(&pin.sha256),
-            // Printable ASCII: Rust quotes it as JSON does.
-            pin.args()
-        ),
+        Some(pin) => {
+            let args_json: Vec<String> = pin
+                .args()
+                .iter()
+                .map(|a| format!("\"{}\"", json_escape(a)))
+                .collect();
+            format!(
+                "{{\"path\":\"{}\",\"sha256\":\"{}\",\"args\":[{}]}}",
+                json_escape(pin.path()),
+                hex_encode(&pin.sha256),
+                args_json.join(","),
+            )
+        }
         None => "null".into(),
     }
 }
@@ -1050,7 +1060,13 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
     .ok();
     let (active_seg, active) = match (seg0.as_ref(), seg1.as_ref()) {
         (Some(a), Some(b)) => {
-            if a.generation >= b.generation {
+            if a.generation == b.generation {
+                return Err(format!(
+                    "conflicting journal segments both claim generation {}",
+                    a.generation
+                ));
+            }
+            if a.generation > b.generation {
                 (0u8, a)
             } else {
                 (1u8, b)

@@ -213,6 +213,14 @@ fn validate_path_components(path: &Path, raw: &str) -> Result<(), InstallerError
 }
 
 fn validate_disposable_path(path: &Path, allowed_exts: &[&str]) -> Result<(), InstallerError> {
+    validate_disposable_path_in(None, path, allowed_exts)
+}
+
+fn validate_disposable_path_in(
+    base_dir: Option<&Path>,
+    path: &Path,
+    allowed_exts: &[&str],
+) -> Result<(), InstallerError> {
     let raw = path.to_string_lossy().into_owned();
     validate_path_components(path, &raw)?;
 
@@ -221,19 +229,46 @@ fn validate_disposable_path(path: &Path, allowed_exts: &[&str]) -> Result<(), In
         return Err(InstallerError::InvalidTargetExtension(raw));
     }
 
+    // Resolve relative targets against the effective working directory so a
+    // forbidden CWD (e.g. `/dev`, `/etc`, `/boot`) cannot bypass prefix checks.
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let base = match base_dir {
+            Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+            Some(dir) => std::env::current_dir()
+                .map_err(|_| InstallerError::RealDeviceTargetForbidden(raw.clone()))?
+                .join(dir),
+            None => std::env::current_dir()
+                .map_err(|_| InstallerError::RealDeviceTargetForbidden(raw.clone()))?,
+        };
+        let joined = base.join(path);
+        validate_path_components(&joined, &raw)?;
+        joined
+    };
+
     // Reject symlinks or non-regular files at the leaf path itself.
-    if let Ok(meta) = fs::symlink_metadata(path)
+    if let Ok(meta) = fs::symlink_metadata(&resolved)
         && (!meta.file_type().is_file() || meta.file_type().is_symlink())
     {
         return Err(InstallerError::RealDeviceTargetForbidden(raw));
     }
 
-    // Canonicalize the deepest existing ancestor directory and verify it does not
-    // resolve into a forbidden device or system directory via an ancestor symlink.
-    let mut ancestor = path.parent();
+    // Walk ancestors up to the deepest existing real directory:
+    // - Reject dangling intermediate symlinks (where `canonicalize` fails even
+    //   though the symlink entry exists and may point into `/dev` or `/etc`).
+    // - Canonicalize the deepest existing ancestor directory and verify it does
+    //   not resolve into a forbidden device or system directory via a symlink.
+    let mut ancestor = resolved.parent();
     while let Some(dir) = ancestor {
         if dir.as_os_str().is_empty() {
             break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(dir)
+            && meta.file_type().is_symlink()
+            && fs::canonicalize(dir).is_err()
+        {
+            return Err(InstallerError::RealDeviceTargetForbidden(raw));
         }
         if let Ok(canon) = fs::canonicalize(dir) {
             validate_path_components(&canon, &raw)?;
@@ -260,6 +295,12 @@ fn reject_non_regular_staging(path: &Path) -> Result<(), InstallerError> {
 /// or host system directory before touching the filesystem!
 pub fn validate_disposable_target(path: &Path) -> Result<(), InstallerError> {
     validate_disposable_path(path, &["img", "raw"])
+}
+
+/// Same hard safety guardrail as [`validate_disposable_target`], resolving
+/// relative paths against an explicit `base_dir` rather than process CWD.
+pub fn validate_disposable_target_from(base_dir: &Path, path: &Path) -> Result<(), InstallerError> {
+    validate_disposable_path_in(Some(base_dir), path, &["img", "raw"])
 }
 
 /// Build a reproducible guest image strictly ignoring `BuildEnvContext`
