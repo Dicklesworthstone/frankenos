@@ -633,14 +633,14 @@ pub fn crc32c_scalar(data: &[u8]) -> u32 {
 
 /// Pure safe-Rust scalar RFC 1071 Internet checksum.
 pub fn internet_checksum_scalar(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
+    let mut sum = 0u64;
     let mut i = 0;
     while i + 1 < data.len() {
-        sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        sum += u64::from(u16::from_be_bytes([data[i], data[i + 1]]));
         i += 2;
     }
     if i < data.len() {
-        sum += u32::from(u16::from_be_bytes([data[i], 0]));
+        sum += u64::from(u16::from_be_bytes([data[i], 0]));
     }
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -905,8 +905,10 @@ impl GenerationGuardedRing {
         {
             return Err("StaleRingGenerationReuse");
         }
+        let committed_gen = meta.generation;
         meta.in_use = false;
-        Ok(meta.generation)
+        meta.generation = meta.generation.wrapping_add(1);
+        Ok(committed_gen)
     }
 
     pub fn slot_meta(&self, slot: usize) -> Option<RingSlotMeta> {

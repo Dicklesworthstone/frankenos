@@ -74,6 +74,13 @@ fn fos_tdm_bounded_models_pass_clean_and_catch_weakened_guard_plus_pin_checks() 
     let tok = double_commit.acquire_and_validate(0, 7).expect("acquire");
     assert!(double_commit.commit(tok, true).is_ok());
     assert_eq!(double_commit.commit(tok, true), Err("SlotNotInUse"));
+    let tok2 = double_commit.acquire_and_validate(0, 7).expect("reacquire");
+    assert_ne!(tok2.validated_generation, tok.validated_generation);
+    assert_eq!(
+        double_commit.commit(tok, true),
+        Err("StaleRingGenerationReuse")
+    );
+    assert!(double_commit.commit(tok2, true).is_ok());
 
     let race_caught = fos_frm11::run_g1_ring_generation_harness(true, false);
     assert_eq!(race_caught.status, "passed");
@@ -112,6 +119,11 @@ fn fos_g2vf3_simd_kat_and_injected_mismatch_fallback_to_scalar() {
         internet_checksum_scalar(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]),
         0x220d
     );
+    #[cfg(not(miri))]
+    {
+        let big = vec![0xffu8; 131_076];
+        assert_eq!(internet_checksum_scalar(&big), 0x0000);
+    }
 
     for isa in ["x86_64", "aarch64"] {
         let ok = run_simd_selftest(isa, false, false).expect("clean selftest");
