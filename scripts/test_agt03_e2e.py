@@ -202,11 +202,14 @@ def evaluate_due_path_coverage(
         for cli, iface, method, eff, vis_f, held_f, vis_n, held_n in due_spec
     }
     first_div: str | None = None
-    if noun_catalog_count != expected_noun_catalog_count:
+    if type(noun_catalog_count) is not int or noun_catalog_count != expected_noun_catalog_count:
         first_div = f"noun_catalog_count_drift:{noun_catalog_count}!={expected_noun_catalog_count}"
 
     seen_obs: dict[str, dict[str, Any]] = {}
     for entry in observed_methods:
+        if not isinstance(entry, dict):
+            first_div = first_div or "unbound_method:<non-dict>"
+            continue
         cli = entry.get("cli")
         if not isinstance(cli, str) or not cli:
             first_div = first_div or "unbound_method:<missing-cli>"
@@ -241,7 +244,7 @@ def evaluate_due_path_coverage(
                     or obs.get("effect") != spec["effect"]
                 ):
                     first_div = first_div or f"binding_mismatch:{cli}"
-                elif bool(obs.get("held")) != spec["expected_held"]:
+                elif not isinstance(obs.get("held"), bool) or obs["held"] != spec["expected_held"]:
                     first_div = first_div or f"held_mismatch:{cli}"
         else:
             if obs is not None:
@@ -252,6 +255,9 @@ def evaluate_due_path_coverage(
 
     exercised = 0
     for step in observed_steps:
+        if not isinstance(step, dict):
+            first_div = first_div or "step_failed:<non-dict>"
+            continue
         path = str(step.get("path", "<unknown>"))
         if step.get("requires_receiver") and not step.get("receiver_observed"):
             first_div = first_div or f"missing_expected_receiver:{path}"
@@ -260,7 +266,11 @@ def evaluate_due_path_coverage(
             tag = "alias_misrouted" if step.get("is_alias") else "method_mismatch"
             first_div = first_div or f"{tag}:{path}"
             continue
-        if step.get("observed_effects") != step.get("expected_effects"):
+        if (
+            type(step.get("observed_effects")) is not int
+            or type(step.get("expected_effects")) is not int
+            or step["observed_effects"] != step["expected_effects"]
+        ):
             first_div = first_div or f"effect_count_mismatch:{path}"
             continue
         if step.get("ok") is not True:
