@@ -107,9 +107,9 @@ def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
     unsafe_re = re.compile(r"\bunsafe\b")
     for lineno, line in enumerate(port_rs.read_text(encoding="utf-8").splitlines(), start=1):
         stripped = line.strip()
-        if stripped.startswith("//") or stripped.startswith("#![forbid(unsafe_code)]"):
+        if stripped.startswith("//"):
             continue
-        code = stripped.split("//", 1)[0]
+        code = stripped.split("//", 1)[0].replace("#![forbid(unsafe_code)]", "")
         if unsafe_re.search(code):
             errors.append(f"port.rs:{lineno}: unexpected unsafe token")
     return errors
@@ -237,7 +237,7 @@ def evaluate(
     failed = sum(1 for ev in events if ev["status"] == "failed")
     unrun = sum(1 for ev in events if ev["status"] == "did-not-run")
 
-    if failed > 0 or hygiene_errors:
+    if failed > 0 or lrc != 0 or hygiene_errors:
         status, rc = "failed", 1
     elif unrun > 0 or missing_tests or passed != len(FROZEN_ROWS):
         status, rc = "did-not-run", 2
@@ -315,7 +315,11 @@ print("test {NUC22_TEST} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored
         rc, s = evaluate(leak)
         assert rc == 1 and s["status"] == "failed" and any(e["leaked_canary"] for e in s["events"]), s
 
-    print(json.dumps({"self_test": "passed", "negative_controls_verified": 4}, indent=2))
+        list_crash = make_mock_bin(tmp / "list_crash", "import sys\nsys.exit(1)\n")
+        rc, s = evaluate(list_crash)
+        assert rc == 1 and s["status"] == "failed", s
+
+    print(json.dumps({"self_test": "passed", "negative_controls_verified": 5}, indent=2))
     return 0
 
 

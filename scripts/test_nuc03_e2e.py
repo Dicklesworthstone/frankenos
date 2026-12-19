@@ -192,9 +192,9 @@ def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
     for rs in sorted((crate_dir / "src").glob("*.rs")):
         for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), start=1):
             stripped = line.strip()
-            if stripped.startswith("//") or stripped.startswith("#![forbid(unsafe_code)]"):
+            if stripped.startswith("//"):
                 continue
-            code = stripped.split("//", 1)[0]
+            code = stripped.split("//", 1)[0].replace("#![forbid(unsafe_code)]", "")
             if unsafe_re.search(code):
                 errors.append(f"{rs.name}:{lineno}: unexpected unsafe token")
     return errors
@@ -338,9 +338,13 @@ def evaluate(
         sub = [test_results[t] for t in unit_tests]
         any_unrun = any(r["unrun"] for r in sub)
         any_leaked = any(r["leaked"] for r in sub)
-        first_div = next((r["divergence"] for r in sub if r["divergence"] is not None), None)
+        any_failed = any((not r["unrun"]) and (not r["ok"] or r["leaked"]) for r in sub)
+        first_div = next(
+            (r["divergence"] for r in sub if (not r["unrun"]) and r["divergence"] is not None),
+            next((r["divergence"] for r in sub if r["divergence"] is not None), None),
+        )
         elapsed_ms = sum(r["elapsed_ms"] for r in sub)
-        row_status = "did-not-run" if any_unrun else ("passed" if first_div is None else "failed")
+        row_status = "failed" if any_failed else ("did-not-run" if any_unrun else "passed")
         replay_cmd = " && ".join(
             f"{bin_path.name} --exact {t} --nocapture" for t in unit_tests
         )
@@ -384,6 +388,7 @@ def evaluate(
 
     hard_errors = (
         failed > 0
+        or list_rc != 0
         or bool(hygiene_errors)
         or bool(unexpected_tests)
         or bool(duplicate_tests)
@@ -512,7 +517,28 @@ print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
         assert rc == 1 and s["status"] == "failed", s
         assert any(e["leaked_canary"] for e in s["events"]), s
 
-    print(json.dumps({"self_test": "passed", "negative_controls_verified": 5}, indent=2))
+        mixed_bin = make_mock_bin(
+            tmp / "mock_mixed_fail_unrun",
+            f"""import sys
+tests = {list(FROZEN_NUC03_TESTS[:-1])!r}
+if "--list" in sys.argv:
+    for t in tests: print(f"{{t}}: test")
+    sys.exit(0)
+t = sys.argv[sys.argv.index("--exact") + 1]
+if t == "two_thread_timer_driven_preemption_and_tickless_deadlines":
+    print(f"test {{t}} ... FAILED\\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;")
+    sys.exit(101)
+print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
+""",
+        )
+        rc, s = evaluate(mixed_bin)
+        assert rc == 1 and s["status"] == "failed" and s["cases_failed"] == 1, s
+
+        list_crash = make_mock_bin(tmp / "mock_list_crash", "import sys\nsys.exit(1)\n")
+        rc, s = evaluate(list_crash)
+        assert rc == 1 and s["status"] == "failed", s
+
+    print(json.dumps({"self_test": "passed", "negative_controls_verified": 7}, indent=2))
     return 0
 
 
