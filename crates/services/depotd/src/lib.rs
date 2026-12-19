@@ -493,7 +493,10 @@ impl Backing {
             let Some((checksum, body)) = line.split_once('|') else {
                 return Err(DepotError::IoError("corrupt Depot log frame".into()));
             };
-            if blake3_hex(body.as_bytes()) != checksum {
+            if !fos_kernel_crypto::sha256::ct_eq(
+                blake3_hex(body.as_bytes()).as_bytes(),
+                checksum.as_bytes(),
+            ) {
                 return Err(DepotError::IoError("Depot log checksum mismatch".into()));
             }
             verified.push(body.to_string());
@@ -753,18 +756,27 @@ impl Depot {
                     );
                 }
                 Some("TRANSFER") if parts.len() == 2 => {
-                    // A WAL acknowledgement alone cannot release a hold.
-                    if !self.provisional_pins.contains_key(parts[1])
-                        || !transfers.insert(parts[1].to_owned())
-                    {
+                    // A WAL acknowledgement alone cannot release a hold, and a cancelled
+                    // publication can never be transferred afterward.
+                    let pin = self
+                        .provisional_pins
+                        .get(parts[1])
+                        .ok_or(DepotError::InvalidManifest)?;
+                    if pin.state == PinState::Aborted || !transfers.insert(parts[1].to_owned()) {
                         return Err(DepotError::InvalidManifest);
                     }
                 }
                 Some("ABORT") if parts.len() == 2 => {
+                    if transfers.contains(parts[1]) {
+                        return Err(DepotError::InvalidManifest);
+                    }
                     let pin = self
                         .provisional_pins
                         .get_mut(parts[1])
                         .ok_or(DepotError::InvalidManifest)?;
+                    if pin.state == PinState::Aborted {
+                        return Err(DepotError::InvalidManifest);
+                    }
                     pin.state = PinState::Aborted;
                 }
                 _ => return Err(DepotError::InvalidManifest),
@@ -1022,7 +1034,7 @@ impl Depot {
     ) -> Result<PutReceipt, DepotError> {
         let manifest = scope.verify(digest, signature)?;
         let observed = blake3_hex(quarantine);
-        if observed != digest {
+        if !fos_kernel_crypto::sha256::ct_eq(observed.as_bytes(), digest.as_bytes()) {
             return Err(DepotError::DigestMismatch {
                 digest: digest.to_string(),
                 observed,
@@ -1207,7 +1219,9 @@ impl Depot {
         }
         let raw = self.backing.read_object(domain, digest)?;
         let observed = blake3_hex(&raw);
-        if observed != meta.digest || raw.len() != meta.byte_len {
+        if !fos_kernel_crypto::sha256::ct_eq(observed.as_bytes(), meta.digest.as_bytes())
+            || raw.len() != meta.byte_len
+        {
             meta.quarantined = true;
             return Err(DepotError::DigestMismatch {
                 digest: meta.digest.clone(),

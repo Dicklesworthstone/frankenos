@@ -909,6 +909,30 @@ fn sta05_fresh_eyes_hardening_reopen_monotonic_gen_pub_seq_and_input_validation(
         .expect("repair put");
     assert!(!repaired.dedup_hit);
     assert!(sim.seal("dom-a", &a.digest).is_ok());
+
+    // 3. Regression: empty-name USTAR header with non-empty prefix MUST be rejected by OCI parser!
+    let mut bad_tar = vec![0u8; 1536];
+    bad_tar[100..108].copy_from_slice(b"0000755\0");
+    bad_tar[108..116].copy_from_slice(b"0000000\0");
+    bad_tar[116..124].copy_from_slice(b"0000000\0");
+    bad_tar[124..136].copy_from_slice(b"00000000000\0");
+    bad_tar[136..148].copy_from_slice(b"00000000000\0");
+    bad_tar[148..156].copy_from_slice(b"        ");
+    bad_tar[156] = b'5';
+    bad_tar[257..263].copy_from_slice(b"ustar\0");
+    bad_tar[263..265].copy_from_slice(b"00");
+    bad_tar[345..348].copy_from_slice(b"foo");
+    let chksum: u64 = bad_tar[..512].iter().map(|&b| u64::from(b)).sum();
+    let chksum_str = format!("{chksum:06o}\0 ");
+    bad_tar[148..156].copy_from_slice(chksum_str.as_bytes());
+    let bad_layer = depotd::oci::Layer {
+        sha256: fos_kernel_crypto::sha256::sha256(&bad_tar),
+        archive: &bad_tar,
+    };
+    assert_eq!(
+        sim.import_oci_layers("dom-a", &[bad_layer], "tx-empty-name", "alice"),
+        Err(DepotError::InvalidLayer("empty name"))
+    );
 }
 
 fn check_log_recovery() -> Result<(), std::io::Error> {

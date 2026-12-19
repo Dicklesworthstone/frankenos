@@ -1,7 +1,7 @@
 //! Digest-pinned, uncompressed OCI layers. Paths remain data throughout.
 use super::{Depot, DepotError, ObjectKind, PutReceipt, validate_domain, validate_token};
 use DepotError::InvalidLayer;
-use fos_kernel_crypto::sha256::sha256;
+use fos_kernel_crypto::sha256::{ct_eq, sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const INDEX: &[u8] = b"FOS-OCI-LAYERS-V1\0";
@@ -117,6 +117,9 @@ impl Changes {
             }
             data = &rest[padded..];
             let name = field(&header[..100])?;
+            if name.is_empty() {
+                return Err(InvalidLayer("empty name"));
+            }
             let prefix = field(&header[345..500])?;
             let full = if prefix.is_empty() {
                 name.to_owned()
@@ -252,7 +255,7 @@ impl Import {
             .bytes
             .checked_sub(bytes.len())
             .ok_or(InvalidLayer("archive limit"))?;
-        if sha256(bytes) != expected {
+        if !ct_eq(&sha256(bytes), expected) {
             return Err(InvalidLayer("layer SHA-256"));
         }
         Changes::parse(bytes, &mut self.entries)?.apply(&mut self.image.entries)
