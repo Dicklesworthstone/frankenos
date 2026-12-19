@@ -51,7 +51,22 @@ class Sta02UnitTests(unittest.TestCase):
     def test_constellation_pin_and_pragma_readback(self) -> None:
         res = sta02.run_frozen_case("fos-q8ii-pin-closure-and-pragma-readback")
         self.assertTrue(res["matched"])
-        self.assertEqual(res["pin"]["observed_commit"], "09f567258")
+        self.assertEqual(
+            res["pin"]["observed_commit"],
+            "dea1854622cce9d295db4259ca993b527e009a93",
+        )
+        self.assertEqual(res["pin"]["ucr_states"]["UCR-07"], "verified")
+        self.assertEqual(res["pin"]["ucr_states"]["UCR-31"], "verified")
+        self.assertEqual(res["pin"]["ucr_states"]["UCR-06"], "open")
+        self.assertEqual(res["pin"]["ucr_states"]["UCR-42"], "open")
+
+    def test_verified_producer_never_grants_consumer_durable_pass(self) -> None:
+        self.assertEqual(sta02.durable_ucr_check_verdict("open", False), "blocked_upstream_ucr")
+        self.assertEqual(sta02.durable_ucr_check_verdict("verified", False), "did_not_run")
+        self.assertEqual(sta02.durable_ucr_check_verdict("verified", True), "passed")
+        res_jg5o = sta02.run_frozen_case("fos-jg5o-lost-update-reproduced-vs-single-writer-fenced")
+        self.assertTrue(res_jg5o["matched"])
+        self.assertEqual(res_jg5o["durable_check1_verdict"], "did_not_run")
 
     def test_sql_differential_matches_stock_sqlite_and_catches_corruption(self) -> None:
         res = sta02.run_frozen_case("fos-hjhv-sql-differential-and-corruption-detection")

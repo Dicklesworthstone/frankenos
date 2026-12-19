@@ -7,8 +7,10 @@ fallback.
 Implements all six §20.2 checks and publishes six explicit durable verdicts
 tied to the exact `frankensqlite` pin in `constellation.lock`:
   - Check 1 (`fos-jg5o`, `UCR-07`): multi-writer lost-update reproducer +
-    single-writer (`DEC-42`) coordination proof; durable verdict honestly
-    reflects open `UCR-07` in `constellation.lock`.
+    single-writer (`DEC-42`) coordination proof; durable verdict stays
+    `blocked_upstream_ucr` while `UCR-07` is open and `did_not_run` once the
+    upstream producer is verified until consumer-side durable FrankenSQLite
+    execution runs against Atlas Schema v1 (strict C5 separation).
   - Check 2 (`fos-hjhv`): frozen Atlas Schema v1 SQL differential corpus
     (including as-of `valid_from_seq`/`valid_to_seq` queries) checked
     row-for-row against stock `sqlite3` (CI oracle only, never shipped) +
@@ -37,6 +39,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import tempfile
@@ -102,9 +105,16 @@ def load_frankensqlite_pin(lock_path: Path = CONSTELLATION_LOCK) -> dict[str, An
     if proj is None:
         raise ValueError("frankensqlite entry missing from constellation.lock")
     ucr_states: dict[str, str] = {}
+    ucr_details: dict[str, dict[str, str]] = {}
     for u in data.get("ucr", []):
         if u.get("id") in ("UCR-06", "UCR-07", "UCR-31", "UCR-42"):
             ucr_states[u["id"]] = u.get("state", "unknown")
+            ucr_details[u["id"]] = {
+                "state": u.get("state", "unknown"),
+                "producer_commit": u.get("producer_commit", ""),
+                "producer_lock_sha256": u.get("producer_lock_sha256", ""),
+                "producer_evidence": u.get("producer_evidence", ""),
+            }
     return {
         "id": proj["id"],
         "observed_commit": proj.get("observed_commit", ""),
@@ -112,8 +122,23 @@ def load_frankensqlite_pin(lock_path: Path = CONSTELLATION_LOCK) -> dict[str, An
         "asupersync_line": proj.get("asupersync_line", ""),
         "open_ucrs": list(proj.get("open_ucrs", [])),
         "ucr_states": ucr_states,
+        "ucr_details": ucr_details,
         "nested_crates": [c["crate"] for c in proj.get("nested_crates", [])],
     }
+
+
+def durable_ucr_check_verdict(ucr_state: str, consumer_linked_passed: bool = False) -> str:
+    """Map upstream UCR state to a consumer durable check verdict under C5.
+
+    A verified upstream producer never grants consumer-side durable pass credit:
+    while the UCR is open the verdict is `blocked_upstream_ucr`; once verified,
+    it remains `did_not_run` until a linked consumer run actually executes.
+    """
+    if ucr_state == "open":
+        return "blocked_upstream_ucr"
+    if ucr_state == "verified":
+        return "passed" if consumer_linked_passed else "did_not_run"
+    return "did_not_run"
 
 
 def apply_and_readback_pragmas(conn: sqlite3.Connection, requested: list[tuple[str, str]]) -> tuple[bool, str | None, dict[str, str]]:
@@ -296,10 +321,22 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
         )
         ok_bad, err_bad, _ = apply_and_readback_pragmas(conn, [("nonexistent_magic_pragma", "1")])
         conn.close()
+        commit_hex = bool(re.fullmatch(r"[0-9a-f]{7,40}", pin["observed_commit"]))
+        lock_hex = bool(re.fullmatch(r"[0-9a-f]{8,64}", pin["observed_lock_sha256"]))
+        verified_ucrs_consistent = all(
+            (
+                bool(det["producer_evidence"].strip())
+                and det["producer_commit"] == pin["observed_commit"]
+                and det["producer_lock_sha256"] == pin["observed_lock_sha256"]
+            )
+            for det in pin["ucr_details"].values()
+            if det["state"] == "verified"
+        )
         pin_ok = (
-            pin["observed_commit"] == "09f567258"
-            and pin["observed_lock_sha256"] == "ce979e7d"
+            commit_hex
+            and lock_hex
             and set(pin["open_ucrs"]) == {"UCR-06", "UCR-07", "UCR-31", "UCR-42"}
+            and verified_ucrs_consistent
         )
         matched = pin_ok and ok_good and not ok_bad and (err_bad or "").startswith("UNALLOWLISTED_PRAGMA")
         return {
@@ -382,10 +419,18 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
             committed_val += 1
         single_writer_exact = committed_val == 32 and stale_writer_refused
 
-        # 3. Durable UCR-07 status remains honestly blocked while open in constellation.lock!
-        ucr07_open = pin["ucr_states"].get("UCR-07") == "open"
-        durable_check1_verdict = "blocked_upstream_ucr" if ucr07_open else "passed"
-        matched = lost_update_reproduced and single_writer_exact and durable_check1_verdict == "blocked_upstream_ucr"
+        # 3. Durable UCR-07 consumer check NEVER turns `passed` without a linked
+        #    FrankenSQLite consumer run (`blocked_upstream_ucr` while open,
+        #    `did_not_run` once the upstream producer is verified).
+        ucr07_state = pin["ucr_states"].get("UCR-07", "unknown")
+        durable_check1_verdict = durable_ucr_check_verdict(ucr07_state, consumer_linked_passed=False)
+        expected_check1 = "blocked_upstream_ucr" if ucr07_state == "open" else "did_not_run"
+        matched = (
+            lost_update_reproduced
+            and single_writer_exact
+            and durable_check1_verdict == expected_check1
+            and durable_check1_verdict != "passed"
+        )
         return {
             "case": case_id,
             "unit": "fos-jg5o",
@@ -394,6 +439,7 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
             "lost_update_reproduced": lost_update_reproduced,
             "single_writer_exact": single_writer_exact,
             "stale_writer_refused": stale_writer_refused,
+            "ucr07_state": ucr07_state,
             "durable_check1_verdict": durable_check1_verdict,
         }
 
@@ -413,14 +459,22 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
         ok_reb, applied, chain = project_events_sqlite(conn, FROZEN_WITNESS_EVENTS)
         conn.close()
         rebuilt_ok = ok_reb and applied == witness_head_seq and chain == witness_head_hash
-        durable_check3_verdict = "blocked_upstream_ucr" if ucr06_open else "passed"
-        matched = ahead_detected and rebuilt_ok and durable_check3_verdict == "blocked_upstream_ucr"
+        ucr06_state = pin["ucr_states"].get("UCR-06", "unknown")
+        durable_check3_verdict = durable_ucr_check_verdict(ucr06_state, consumer_linked_passed=False)
+        expected_check3 = "blocked_upstream_ucr" if ucr06_state == "open" else "did_not_run"
+        matched = (
+            ahead_detected
+            and rebuilt_ok
+            and durable_check3_verdict == expected_check3
+            and durable_check3_verdict != "passed"
+        )
         return {
             "case": case_id,
             "unit": "fos-71rx",
             "embedding": "Simulated+Hosted",
             "matched": matched,
             "ucr06_open": ucr06_open,
+            "ucr06_state": ucr06_state,
             "ahead_of_witness_detected": ahead_detected,
             "rebuilt_seq": applied,
             "durable_check3_verdict": durable_check3_verdict,
@@ -448,11 +502,15 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
         ref_cat = pure_reference_catalog(FROZEN_WITNESS_EVENTS)
         memory_ok = ok1 and ok2 and seq1 == seq2 == target_seq and ch1 == ch2 and cat1 == cat2 == ref_cat
 
-        # 3. Publish ALL SIX explicit §20.2 verdicts for pinned frankensqlite@09f567258!
+        # 3. Publish ALL SIX explicit §20.2 verdicts for the pinned frankensqlite revision.
         verdicts = {
-            "check_1_ucr07_lost_update": "blocked_upstream_ucr" if pin["ucr_states"].get("UCR-07") == "open" else "passed",
+            "check_1_ucr07_lost_update": durable_ucr_check_verdict(
+                pin["ucr_states"].get("UCR-07", "unknown"), consumer_linked_passed=False
+            ),
             "check_2_sql_differential": "passed" if memory_ok else "failed",
-            "check_3_crash_campaign_ucr06": "blocked_upstream_ucr" if pin["ucr_states"].get("UCR-06") == "open" else "passed",
+            "check_3_crash_campaign_ucr06": durable_ucr_check_verdict(
+                pin["ucr_states"].get("UCR-06", "unknown"), consumer_linked_passed=False
+            ),
             "check_4_single_writer_concurrent_readers": "passed" if memory_ok else "failed",
             "check_5_rebuild_digest_equality": "passed" if memory_ok else "failed",
             "check_6_pl_atlas_thresholds": "did_not_run",
