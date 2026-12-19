@@ -1040,8 +1040,30 @@ impl Depot {
         );
         // Either the durable manifest pin now covers the payload, or the
         // failed import must relinquish its standalone provisional hold.
-        self.cancel_publish(&payload.pub_id)?;
-        offer
+        self.release_intermediate_holds(vec![payload.pub_id], offer)
+    }
+
+    pub(crate) fn release_intermediate_holds(
+        &mut self,
+        holds: Vec<String>,
+        offer: Result<PutReceipt, DepotError>,
+    ) -> Result<PutReceipt, DepotError> {
+        let mut cancel_err: Option<DepotError> = None;
+        for id in holds {
+            if let Err(err) = self.cancel_publish(&id)
+                && cancel_err.is_none()
+            {
+                cancel_err = Some(err);
+            }
+        }
+        match (offer, cancel_err) {
+            (Err(err), _) => Err(err),
+            (Ok(receipt), Some(err)) => {
+                let _ = self.cancel_publish(&receipt.pub_id);
+                Err(err)
+            }
+            (Ok(receipt), None) => Ok(receipt),
+        }
     }
 
     /// Activate by name. Never infer signature status from the root log,

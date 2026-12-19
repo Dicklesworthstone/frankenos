@@ -286,10 +286,7 @@ impl Depot {
             }
             self.put(domain, ObjectKind::OciImage, &index, &children, tx, owner)
         })();
-        for id in holds {
-            self.cancel_publish(&id)?;
-        }
-        offer
+        self.release_intermediate_holds(holds, offer)
     }
 
     /// Rebuild the authorized layer view from a durable root, including after restart.

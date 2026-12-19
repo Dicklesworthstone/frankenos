@@ -172,6 +172,115 @@ fn fos_bzo5_cp_tree_preserves_symlink_identity_and_rm_quarantines_outside_branch
         .exit_code,
         2
     );
+
+    // Regression: `ls` on a single regular file & multiple directories, `du` on multiple targets,
+    // `cp`/`mv` into an existing directory, `rm` atomic pre-validation (no partial mutation),
+    // quarantine-inside-target refusal, and `--` end-of-options with `--dry-run` filename!
+    let reg_file = root.join("solo.txt");
+    fs::write(&reg_file, "abcde").expect("write solo");
+    let ls_file = run_utility("ls", &[reg_file.display().to_string()], None);
+    assert_eq!(ls_file.exit_code, 0, "ls on regular file must succeed: {}", ls_file.stderr);
+    assert_eq!(ls_file.stdout.trim(), reg_file.display().to_string());
+
+    let dir_a = root.join("dir_a");
+    let dir_b = root.join("dir_b");
+    fs::create_dir_all(&dir_a).expect("mkdir dir_a");
+    fs::create_dir_all(&dir_b).expect("mkdir dir_b");
+    fs::write(dir_a.join("a.txt"), "123").expect("write a");
+    fs::write(dir_b.join("b.txt"), "123456").expect("write b");
+    let ls_multi = run_utility(
+        "ls",
+        &[dir_a.display().to_string(), dir_b.display().to_string()],
+        None,
+    );
+    assert_eq!(ls_multi.exit_code, 0);
+    assert!(ls_multi.stdout.contains("a.txt") && ls_multi.stdout.contains("b.txt"));
+
+    let du_multi = run_utility(
+        "du",
+        &["-sb".into(), dir_a.display().to_string(), dir_b.display().to_string()],
+        None,
+    );
+    assert_eq!(du_multi.exit_code, 0);
+    assert!(du_multi.stdout.contains(&format!("3\t{}", dir_a.display())));
+    assert!(du_multi.stdout.contains(&format!("6\t{}", dir_b.display())));
+
+    // `cp file existing_dir` and `mv file existing_dir` place into existing_dir/<basename>
+    let cp_into = run_utility(
+        "cp",
+        &[reg_file.display().to_string(), dir_a.display().to_string()],
+        None,
+    );
+    assert_eq!(cp_into.exit_code, 0, "cp into existing dir failed: {}", cp_into.stderr);
+    assert_eq!(fs::read_to_string(dir_a.join("solo.txt")).expect("copied"), "abcde");
+
+    let mv_src = root.join("mover.txt");
+    fs::write(&mv_src, "moved").expect("write mover");
+    let mv_into = run_utility(
+        "mv",
+        &[mv_src.display().to_string(), dir_b.display().to_string()],
+        None,
+    );
+    assert_eq!(mv_into.exit_code, 0, "mv into existing dir failed: {}", mv_into.stderr);
+    assert!(!mv_src.exists());
+    assert_eq!(fs::read_to_string(dir_b.join("mover.txt")).expect("moved"), "moved");
+
+    // `rm` pre-validates all targets before mutating any earlier target
+    let keep_victim = root.join("keep_victim.txt");
+    fs::write(&keep_victim, "do-not-touch").expect("write victim");
+    let rm_partial_unsafe = run_utility(
+        "rm",
+        &[
+            "--quarantine".into(),
+            quarantine.display().to_string(),
+            keep_victim.display().to_string(),
+            "/".into(),
+        ],
+        None,
+    );
+    assert_eq!(rm_partial_unsafe.exit_code, 2);
+    assert!(keep_victim.exists(), "rm must not mutate earlier target when later target is unsafe");
+    let rm_partial_dir = run_utility(
+        "rm",
+        &[
+            "--branch".into(),
+            keep_victim.display().to_string(),
+            dir_a.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(rm_partial_dir.exit_code, 1);
+    assert!(keep_victim.exists(), "rm must not unlink earlier target when later target is a dir without -r");
+
+    // Quarantine directory inside target directory must be refused
+    let rm_self_q = run_utility(
+        "rm",
+        &[
+            "-r".into(),
+            "--quarantine".into(),
+            dir_a.join("q_inside").display().to_string(),
+            dir_a.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(rm_self_q.exit_code, 2);
+    assert!(dir_a.exists());
+
+    // `--` end-of-options allows removing a literal `--dry-run`-named file inside `--branch`
+    let dash_dir = root.join("dash_case");
+    fs::create_dir_all(&dash_dir).expect("mkdir dash_case");
+    let dash_file = dash_dir.join("--dry-run");
+    fs::write(&dash_file, "literal").expect("write dash file");
+    let stat_dash = run_utility("stat", &["--".into(), dash_file.display().to_string()], None);
+    assert_eq!(stat_dash.exit_code, 0);
+    // Relative or dash-prefixed operand after `--` must not trigger dry-run mode
+    let rm_dash = run_utility(
+        "rm",
+        &["--branch".into(), "--".into(), dash_file.display().to_string()],
+        None,
+    );
+    assert_eq!(rm_dash.exit_code, 0);
+    assert!(!dash_file.exists());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -265,6 +374,75 @@ fn fos_rlps_extended_option_boundaries_and_sha256_vectors() {
         run_utility("tr", &["\0-\u{10FFFF}".into(), "x".into()], Some("abc")).exit_code,
         2
     );
+
+    // Regression: `--` end-of-options must prevent stealing literal `--json`/`--dry-run` patterns,
+    // `--limit --` must fail closed, `cat -n --json` must preserve numbering, `tr` must reject
+    // reversed ranges and support `--` for literal `-`, and `grep`/`wc` handle multi-file & combined flags.
+    let grep_lit_json = run_utility(
+        "grep",
+        &["--".into(), "--json".into()],
+        Some("alpha\n--json line\nomega\n"),
+    );
+    assert_eq!(grep_lit_json.exit_code, 0);
+    assert_eq!(grep_lit_json.stdout, "--json line\n");
+
+    let grep_json_lit_dry = run_utility(
+        "grep",
+        &["--json".into(), "--".into(), "--dry-run".into()],
+        Some("skip\nuse --dry-run now\n"),
+    );
+    assert_eq!(grep_json_lit_dry.exit_code, 0);
+    assert!(grep_json_lit_dry.stdout.contains("\"ok\":true"));
+    assert!(grep_json_lit_dry.stdout.contains("\"dry_run\":false"));
+    assert!(grep_json_lit_dry.stdout.contains("use --dry-run now"));
+
+    let grep_vn = run_utility("grep", &["-vn".into(), "skip".into()], Some("skip\nkeep\n"));
+    assert_eq!(grep_vn.exit_code, 0);
+    assert_eq!(grep_vn.stdout, "2:keep\n");
+
+    assert_eq!(
+        run_utility("grep", &["--limit".into(), "--".into(), "foo".into()], Some("foo\n")).exit_code,
+        2
+    );
+
+    let cat_n_json = run_utility("cat", &["-n".into(), "--json".into()], Some("one\ntwo\n"));
+    assert_eq!(cat_n_json.exit_code, 0);
+    assert!(cat_n_json.stdout.contains("1\\tone") && cat_n_json.stdout.contains("2\\ttwo"));
+
+    let tr_dash = run_utility("tr", &["-d".into(), "--".into(), "-".into()], Some("a-b-c"));
+    assert_eq!(tr_dash.exit_code, 0);
+    assert_eq!(tr_dash.stdout, "abc");
+    assert_eq!(run_utility("tr", &["z-a".into(), "x".into()], Some("abc")).exit_code, 2);
+    assert_eq!(run_utility("tr", &["-d".into(), "a".into(), "b".into()], Some("abc")).exit_code, 2);
+
+    let root = env::temp_dir().join(format!("fos-run02-rlps-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("mkdir rlps");
+    let f1 = root.join("f1.txt");
+    let f2 = root.join("f2.txt");
+    fs::write(&f1, "hit\nmiss\n").expect("write f1");
+    fs::write(&f2, "miss\nhit\n").expect("write f2");
+    let grep_multi = run_utility(
+        "grep",
+        &["-n".into(), "hit".into(), f1.display().to_string(), f2.display().to_string()],
+        None,
+    );
+    assert_eq!(grep_multi.exit_code, 0);
+    assert_eq!(
+        grep_multi.stdout,
+        format!("{}:1:hit\n{}:2:hit\n", f1.display(), f2.display())
+    );
+    let wc_multi = run_utility(
+        "wc",
+        &["-l".into(), f1.display().to_string(), f2.display().to_string()],
+        None,
+    );
+    assert_eq!(wc_multi.exit_code, 0);
+    assert_eq!(
+        wc_multi.stdout,
+        format!("2 {}\n2 {}\n4 total\n", f1.display(), f2.display())
+    );
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

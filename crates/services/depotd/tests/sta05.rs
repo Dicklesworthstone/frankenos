@@ -200,6 +200,27 @@ fn fos_3dj_layers_mask_only_inherited_paths_and_reject_bad_archives() -> Result<
         d.open_oci("dom-a", "img"),
         Err(DepotError::DigestMismatch { .. })
     ));
+
+    // Regression: mid-import failure must release all prior layer holds and return primary error.
+    let mut clean = Depot::new_simulated();
+    let conflict = clean.put(
+        "dom-a",
+        ObjectKind::SealedExecutable,
+        &upper,
+        &[],
+        "seed",
+        "user",
+    )?;
+    assert!(matches!(
+        clean.import_oci_layers("dom-a", &layers, "fail-second", "user"),
+        Err(DepotError::ConflictingMetadata(_))
+    ));
+    let sw = clean.sweep()?;
+    assert!(
+        sw.reclaimed.iter().any(|(_, h)| h == &blake3_hex(&lower)),
+        "first layer hold must be cancelled when second layer put fails"
+    );
+    assert!(clean.has_object("dom-a", &conflict.digest));
     Ok(())
 }
 
