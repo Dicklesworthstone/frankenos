@@ -1278,3 +1278,88 @@ fn build_minimal_x86_64_cat_elf() -> Vec<u8> {
     img[0x1000..0x1000 + code.len()].copy_from_slice(code);
     img
 }
+
+#[test]
+fn fos_sh_ext4_volume_corrupt_inode_extent_and_append_fail_closed() {
+    use fos_sh::ext4_volume::{
+        BLOCK_SIZE, EXT4_INODE_SIZE, Ext4Volume, FIRST_DATA_BLOCK_NUM, INODE_TABLE_START_BLOCK,
+    };
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "fos-sh-ext4-corrupt-{}-{}.img",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut vol = Ext4Volume::create_file(&tmp_path, 64, "sh-guard").expect("create ext4");
+    let ino = vol
+        .write_file("/hello.txt", b"original-payload")
+        .expect("write");
+    vol.append_file("/created_by_append.txt", b"fresh")
+        .expect("append missing file");
+    assert_eq!(
+        vol.read_file("/created_by_append.txt").expect("read fresh"),
+        b"fresh"
+    );
+    let base_bytes = std::fs::read(&tmp_path).expect("read image bytes");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let inode_off =
+        (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + ((ino as usize) - 1) * EXT4_INODE_SIZE;
+
+    // 1. Corrupt directory entry inode `0x10_0000` fails closed instead of panicking.
+    let mut bad_dir_ino = base_bytes.clone();
+    let root_blk_off = (FIRST_DATA_BLOCK_NUM as usize) * BLOCK_SIZE;
+    bad_dir_ino[root_blk_off + 24..root_blk_off + 28]
+        .copy_from_slice(&0x0010_0000u32.to_le_bytes());
+    let v_bad_dir = Ext4Volume::open_bytes(&bad_dir_ino).expect("open bytes");
+    assert!(v_bad_dir.read_file("/hello.txt").is_err());
+
+    // 2. Out-of-range extent physical starts and unwritten extents fail closed.
+    for bad_phys in [999_999u32, 0u32, u32::MAX] {
+        let mut bad_ext = base_bytes.clone();
+        bad_ext[inode_off + 0x3C..inode_off + 0x40].copy_from_slice(&bad_phys.to_le_bytes());
+        let v_ext = Ext4Volume::open_bytes(&bad_ext).expect("open bytes");
+        assert!(v_ext.read_file("/hello.txt").is_err());
+    }
+    let mut bad_unwritten = base_bytes.clone();
+    bad_unwritten[inode_off + 0x38..inode_off + 0x3A].copy_from_slice(&0x8001u16.to_le_bytes());
+    let v_unwritten = Ext4Volume::open_bytes(&bad_unwritten).expect("open bytes");
+    assert!(v_unwritten.read_file("/hello.txt").is_err());
+
+    // 3. `append_file` on corrupt regular file fails closed instead of overwriting.
+    let mut bad_magic = base_bytes;
+    bad_magic[inode_off + 0x28..inode_off + 0x2A].copy_from_slice(&0xDEADu16.to_le_bytes());
+    let mut v_corrupt = Ext4Volume::open_bytes(&bad_magic).expect("open bytes");
+    assert!(v_corrupt.append_file("/hello.txt", b"-appended").is_err());
+    assert!(v_corrupt.read_file("/hello.txt").is_err());
+}
+
+#[test]
+fn plane_client_json_parser_linear_on_large_strings_and_strict_surrogates() {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+
+    // 1. 512 KiB JSON string must parse in linear O(N) time (formerly O(N^2) tail rescan).
+    let payload = "a".repeat(524_288);
+    let raw = format!(r#"{{"data":"{payload}"}}"#);
+    let t0 = std::time::Instant::now();
+    let parsed = parse_json(&raw).expect("parse 512 KiB json string");
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        parsed.get("data").and_then(JsonVal::as_str),
+        Some(payload.as_str())
+    );
+    assert!(
+        elapsed.as_secs() < 5,
+        "512 KiB json string parse took {elapsed:?} (quadratic regression?)"
+    );
+
+    // 2. Valid UTF-16 surrogate pair decodes cleanly; unpaired surrogates and raw control bytes fail closed.
+    let emoji = parse_json(r#""hi \uD83D\uDE00""#).expect("decode surrogate pair");
+    assert_eq!(emoji.as_str(), Some("hi 😀"));
+    assert!(parse_json(r#""\uD83D""#).is_err());
+    assert!(parse_json(r#""\uDE00""#).is_err());
+    assert!(parse_json("\"raw\nnewline\"").is_err());
+}

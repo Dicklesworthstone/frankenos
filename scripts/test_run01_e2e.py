@@ -129,11 +129,21 @@ def main(argv: list[str] | None = None) -> int:
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
-    time.sleep(0.15)
-    os.killpg(proc_dash.pid, signal.SIGINT)
-    dash_rc = proc_dash.wait(timeout=5)
-    if proc_dash.stdin:
-        proc_dash.stdin.close()
+    try:
+        time.sleep(0.15)
+        os.killpg(proc_dash.pid, signal.SIGINT)
+        dash_rc = proc_dash.wait(timeout=5)
+    except Exception:
+        try:
+            os.killpg(proc_dash.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc_dash.wait()
+        raise
+    finally:
+        for pipe in (proc_dash.stdin, proc_dash.stdout, proc_dash.stderr):
+            if pipe is not None:
+                pipe.close()
     ref_sigint = 128 + (-dash_rc) if dash_rc < 0 else dash_rc
     events.append({
         "run": run_id,

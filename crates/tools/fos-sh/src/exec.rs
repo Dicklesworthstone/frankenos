@@ -45,11 +45,25 @@ impl ZoneRegistryState {
         }
     }
 
-    fn encode(&self) -> String {
+    fn encode(&self) -> Result<String, String> {
         let mut out = format!("ZSTATE\t{}\n", self.next_region_id);
         for rec in self.zones.values() {
             let tok = rec.active_token.as_deref().unwrap_or("-");
             let hr = rec.host_root.as_deref().unwrap_or("-");
+            for (field, val) in [
+                ("name", rec.name.as_str()),
+                ("image", rec.image.as_str()),
+                ("root_path", rec.root_path.as_str()),
+                ("rights", rec.rights.as_str()),
+                ("state", rec.state.as_str()),
+                ("last_exec_mode", rec.last_exec_mode.as_str()),
+                ("active_token", tok),
+                ("host_root", hr),
+            ] {
+                if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(format!("zones.state `{field}` contains control character"));
+                }
+            }
             out.push_str(&format!(
                 "ZONE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{tok}\t{hr}\n",
                 rec.name,
@@ -64,9 +78,12 @@ impl ZoneRegistryState {
             ));
         }
         for rev in &self.revoked_tokens {
+            if rev.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err("zones.state revoked token contains control character".into());
+            }
             out.push_str(&format!("ZREVOKED\t{rev}\n"));
         }
-        out
+        Ok(out)
     }
 
     fn decode(text: &str) -> Result<Self, String> {
@@ -484,31 +501,62 @@ impl ShellState {
         self.resolve_logical_and_physical(raw).map(|(_, phys)| phys)
     }
 
-    /// Resolve a path strictly inside `self.zone_host_root`, refusing both `..` escapes
-    /// and symlinks pointing outside the materialized zone directory (`FOS-INV-10` / C12).
+    /// Resolve a path strictly inside `self.zone_host_root`, refusing `..` escapes,
+    /// symlinked ancestors/targets pointing outside the materialized zone directory,
+    /// and dangling symlinks (`FOS-INV-10` / C12 / C8).
     fn resolve_host_zone_path(&self, raw: &str) -> Result<PathBuf, String> {
         let root = self
             .zone_host_root
             .as_deref()
             .ok_or_else(|| "no host zone root mounted".to_string())?;
+        let canon_root = fs::canonicalize(root)
+            .map_err(|e| format!("zone host root `{}` unavailable: {e}", root.display()))?;
         let (logical, _) = self.resolve_logical_and_physical(raw)?;
         let rel = logical.trim_start_matches('/');
-        let joined = if rel.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(rel)
-        };
-        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if joined.exists() {
-            let canon_target = fs::canonicalize(&joined).map_err(|e| e.to_string())?;
-            if !canon_target.starts_with(&canon_root) {
-                return Err(format!(
-                    "PERMISSION_DENIED: symlink escape outside zone `{}` refused",
-                    root.display()
-                ));
+        if rel.is_empty() {
+            return Ok(canon_root);
+        }
+        let mut cur = canon_root.clone();
+        let mut components = rel.split('/').filter(|s| !s.is_empty()).peekable();
+        while let Some(seg) = components.next() {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    let is_symlink = meta.file_type().is_symlink();
+                    match fs::canonicalize(&cur) {
+                        Ok(canon) => {
+                            if !canon.starts_with(&canon_root) {
+                                return Err(format!(
+                                    "PERMISSION_DENIED: symlink escape outside zone `{}` refused",
+                                    root.display()
+                                ));
+                            }
+                            if is_symlink {
+                                cur = canon;
+                            }
+                        }
+                        Err(_) if is_symlink => {
+                            return Err(format!(
+                                "PERMISSION_DENIED: dangling symlink escape risk inside zone `{}` refused",
+                                root.display()
+                            ));
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Remaining components do not yet exist and contain no `..`
+                    // (already normalized by `resolve_logical_and_physical`), so
+                    // appending them under the verified `canon_root` prefix stays confined.
+                    for rest in components {
+                        cur.push(rest);
+                    }
+                    break;
+                }
+                Err(e) => return Err(e.to_string()),
             }
         }
-        Ok(joined)
+        Ok(cur)
     }
 
     fn open_ext4(&self) -> Result<Ext4Backend, String> {
@@ -612,9 +660,10 @@ impl ShellState {
 
     fn persist_zones_if_mounted(&self) -> Result<(), String> {
         if self.has_ext4_root() {
+            let encoded = self.zones.encode()?;
             let mut vol = self.open_ext4()?;
             vol.mkdir_p("/var/lib/fos")?;
-            vol.write_file(ZONES_STATE_PATH, self.zones.encode().as_bytes())?;
+            vol.write_file(ZONES_STATE_PATH, encoded.as_bytes())?;
         }
         Ok(())
     }
@@ -1652,6 +1701,37 @@ impl ShellState {
                     .stat(&dst_phys)
                     .is_ok_and(|s| s.kind == EntryKind::Directory)
                 && let Some(base) = src_log.rsplit('/').next()
+            {
+                dst = if dst_log == "/" {
+                    format!("/{base}")
+                } else {
+                    format!("{dst_log}/{base}")
+                };
+            }
+        } else if self.zone_host_root.is_some() {
+            let (src_log, _) = match self.resolve_logical_and_physical(&args[0]) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    stderr.push_str(&format!("cp: {}: {e}\n", args[0]));
+                    return 1;
+                }
+            };
+            let (dst_log, _) = match self.resolve_logical_and_physical(&dst) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    stderr.push_str(&format!("cp: {dst}: {e}\n"));
+                    return 1;
+                }
+            };
+            let dst_host = match self.resolve_host_zone_path(&dst) {
+                Ok(p) => p,
+                Err(e) => {
+                    stderr.push_str(&format!("cp: {dst}: {e}\n"));
+                    return 1;
+                }
+            };
+            if dst_host.is_dir()
+                && let Some(base) = src_log.rsplit('/').next().filter(|s| !s.is_empty())
             {
                 dst = if dst_log == "/" {
                     format!("/{base}")
@@ -7453,10 +7533,18 @@ impl ShellState {
                     match zargs[i].as_str() {
                         "--image" => {
                             i += 1;
-                            if let Some(v) = zargs.get(i) {
-                                image = v.clone();
-                                explicit_image = true;
+                            let Some(v) = zargs.get(i) else {
+                                stderr.push_str("fos zone create: --image requires a value\n");
+                                return 2;
+                            };
+                            if v.is_empty() || v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                                stderr.push_str(&format!(
+                                    "fos zone create: invalid image ref `{v}`\n"
+                                ));
+                                return 2;
                             }
+                            image = v.clone();
+                            explicit_image = true;
                         }
                         "--ro" => rights = String::from("ro"),
                         "--overwrite" => overwrite = true,
@@ -7503,6 +7591,15 @@ impl ShellState {
                         stderr.push_str("fos zone create: oci.materialize missing zone_root\n");
                         return 1;
                     };
+                    if zroot.is_empty()
+                        || zroot == "-"
+                        || zroot.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    {
+                        stderr.push_str(
+                            "fos zone create: oci.materialize returned invalid zone_root\n",
+                        );
+                        return 1;
+                    }
                     host_root = Some(zroot.to_string());
                     if self.has_ext4_root() {
                         let copy_res = self.open_ext4().and_then(|mut vol| {
@@ -7917,7 +8014,7 @@ impl ShellState {
         let child = self.make_confined_zone_shell(rec);
         let mut mapped_args = Vec::with_capacity(cmd_args.len());
         for a in cmd_args {
-            if a.starts_with('/') {
+            if a.starts_with('/') || a.split('/').any(|seg| seg == "..") {
                 match child.resolve_host_zone_path(a) {
                     Ok(p) => mapped_args.push(p.display().to_string()),
                     Err(e) => {
@@ -7986,7 +8083,17 @@ impl ShellState {
             let _ = fs::remove_dir_all(&stage_dir);
             return 1;
         }
-        let bin_rel = zone_cmd.trim_start_matches('/').trim_start_matches("./");
+        let child = self.make_confined_zone_shell(rec);
+        let bin_rel = match child.resolve_logical_and_physical(zone_cmd) {
+            Ok((logical, _)) => logical.trim_start_matches('/').to_string(),
+            Err(e) => {
+                stderr.push_str(&format!(
+                    "fos zone exec: binary `{zone_cmd}` refused: {e}\n"
+                ));
+                let _ = fs::remove_dir_all(&stage_dir);
+                return 1;
+            }
+        };
         let bin_path = stage_dir.join(bin_rel);
         #[cfg(unix)]
         {
@@ -7994,12 +8101,11 @@ impl ShellState {
             let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755));
         }
 
-        // Remap zone-absolute file arguments (e.g. `/etc/os-release`) to the materialized zone tree,
+        // Remap zone-absolute and relative `..` file arguments to the materialized zone tree,
         // rejecting any `..` escape attempts!
         let mut mapped_args = Vec::with_capacity(cmd_args.len());
-        let child = self.make_confined_zone_shell(rec);
         for a in cmd_args {
-            if a.starts_with('/') {
+            if a.starts_with('/') || a.split('/').any(|seg| seg == "..") {
                 match child.resolve_logical_and_physical(a) {
                     Ok((logical, _)) => {
                         let rel = logical.trim_start_matches('/');
@@ -8043,6 +8149,17 @@ fn extract_ext4_subtree(vol: &Ext4Backend, ext4_dir: &str, host_dir: &Path) -> R
     fs::create_dir_all(host_dir).map_err(|e| e.to_string())?;
     let entries = vol.list_dir(ext4_dir)?;
     for entry in entries {
+        if entry.name.is_empty()
+            || entry.name == "."
+            || entry.name == ".."
+            || entry.name.contains('/')
+            || entry.name.contains('\0')
+        {
+            return Err(format!(
+                "refusing invalid ext4 directory entry name `{}`",
+                entry.name
+            ));
+        }
         let child_ext4 = if ext4_dir == "/" {
             format!("/{}", entry.name)
         } else {
@@ -8865,4 +8982,131 @@ pub fn sha256_hex(data: &[u8]) -> String {
         let _ = write!(&mut out, "{word:08x}");
     }
     out
+}
+
+#[cfg(test)]
+mod zone_confinement_tests {
+    use super::*;
+
+    #[test]
+    fn host_zone_blocks_dangling_and_parent_symlink_escapes_and_confines_cp_and_zones_state() {
+        let base = std::env::temp_dir().join(format!(
+            "fos-sh-zone-confine-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let zone_dir = base.join("zone");
+        let outside_dir = base.join("outside");
+        let sub_dir = zone_dir.join("sub");
+        fs::create_dir_all(&sub_dir).expect("create zone sub");
+        fs::create_dir_all(&outside_dir).expect("create outside");
+        fs::write(zone_dir.join("src.txt"), b"hello-zone").expect("write src");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside_dir, zone_dir.join("dir_link")).expect("symlink outside dir");
+            symlink(
+                outside_dir.join("created_via_dangling.txt"),
+                zone_dir.join("dangling"),
+            )
+            .expect("symlink dangling outside");
+            symlink(&sub_dir, zone_dir.join("good_link")).expect("symlink inside sub");
+        }
+
+        let mut sh = ShellState::new();
+        sh.zone_jail_root = Some("/zones/test".to_string());
+        sh.zone_host_root = Some(zone_dir.clone());
+
+        #[cfg(unix)]
+        {
+            // 1. Writing a brand-new file through a symlinked parent dir escaping the zone fails closed.
+            let res = sh
+                .eval_script("echo pwn > /dir_link/new_escape.txt")
+                .expect("eval dir_link write");
+            assert_ne!(res.exit_code, 0);
+            assert!(
+                res.stderr.contains("PERMISSION_DENIED"),
+                "expected PERMISSION_DENIED, got: {}",
+                res.stderr
+            );
+            assert!(!outside_dir.join("new_escape.txt").exists());
+
+            // 2. Creating a directory through an escaping symlinked parent fails closed.
+            let mk = sh
+                .eval_script("mkdir /dir_link/escaped_dir")
+                .expect("eval mkdir escape");
+            assert_ne!(mk.exit_code, 0);
+            assert!(!outside_dir.join("escaped_dir").exists());
+
+            // 3. Writing or touching a dangling symlink pointing outside fails closed.
+            let dang = sh
+                .eval_script("echo pwn > /dangling")
+                .expect("eval dangling write");
+            assert_ne!(dang.exit_code, 0);
+            assert!(
+                dang.stderr.contains("PERMISSION_DENIED"),
+                "expected PERMISSION_DENIED on dangling symlink, got: {}",
+                dang.stderr
+            );
+            assert!(!outside_dir.join("created_via_dangling.txt").exists());
+
+            // 4. Legitimate symlink staying inside the zone continues to work.
+            let ok = sh
+                .eval_script("echo inside-ok > /good_link/inside.txt")
+                .expect("eval in-zone symlink write");
+            assert_eq!(ok.exit_code, 0, "stderr={}", ok.stderr);
+            assert_eq!(
+                fs::read(sub_dir.join("inside.txt")).expect("read inside.txt"),
+                b"inside-ok\n"
+            );
+        }
+
+        // 5. `cp /src.txt /sub` resolves `/sub` inside the host zone rather than probing host `/sub`.
+        let cp = sh.eval_script("cp /src.txt /sub").expect("eval cp");
+        assert_eq!(cp.exit_code, 0, "stderr={}", cp.stderr);
+        assert_eq!(
+            fs::read(sub_dir.join("src.txt")).expect("read copied file"),
+            b"hello-zone"
+        );
+
+        // 6. Relative `..` escape attempts fail closed.
+        assert!(sh.resolve_host_zone_path("../outside").is_err());
+
+        // 7. `fos zone create` rejects control chars / TSV injection in `--image`, and
+        //    `ZoneRegistryState::encode` fails closed if any record contains control bytes.
+        let mut host_sh = ShellState::new();
+        let inj = host_sh
+            .eval_script("fos zone create bad --image 'alpine\tinjected'")
+            .expect("eval zone create injection");
+        assert_eq!(inj.exit_code, 2, "expected exit 2 on tab in --image");
+        let missing_img = host_sh
+            .eval_script("fos zone create bad2 --image")
+            .expect("eval missing --image arg");
+        assert_eq!(missing_img.exit_code, 2);
+
+        let mut bad_state = ZoneRegistryState::empty();
+        bad_state.zones.insert(
+            "z".to_string(),
+            ZoneRecord {
+                name: "z".to_string(),
+                image: "alpine\nZONE\tpwn".to_string(),
+                root_path: "/zones/z".to_string(),
+                rights: "rw".to_string(),
+                state: "open".to_string(),
+                region_id: 100,
+                generation: 1,
+                exec_count: 0,
+                last_exec_mode: "none".to_string(),
+                active_token: None,
+                host_root: None,
+            },
+        );
+        assert!(bad_state.encode().is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

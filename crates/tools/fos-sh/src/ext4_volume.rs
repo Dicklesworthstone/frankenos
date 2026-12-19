@@ -34,6 +34,8 @@ pub const EXT4_FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
 pub const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 pub const EXT4_EXTENT_MAGIC: u16 = 0xF30A;
 pub const EXT4_MAX_INLINE_EXTENTS: usize = 4;
+/// Maximum initialized leaf extent length in ext4 (`ee_len > 32768` marks unwritten extents).
+pub const EXT4_MAX_INIT_EXTENT_LEN: u16 = 32_768;
 
 pub const EXT4_S_IFREG: u16 = 0x8000;
 pub const EXT4_S_IFDIR: u16 = 0x4000;
@@ -207,8 +209,11 @@ impl InodeDisk {
                 let len = get_u16(buf, off + 4);
                 let start_hi = get_u16(buf, off + 6);
                 let phys_start = get_u32(buf, off + 8);
-                if start_hi != 0 || len == 0 {
-                    return Err("invalid extent start_hi or zero length".into());
+                if start_hi != 0 || len == 0 || len > EXT4_MAX_INIT_EXTENT_LEN {
+                    return Err("invalid extent start_hi, zero length, or unwritten extent".into());
+                }
+                if phys_start.checked_add(u32::from(len)).is_none() {
+                    return Err("extent physical block range overflows u32".into());
                 }
                 extents.push(Extent {
                     logical_block,
@@ -548,30 +553,32 @@ impl Ext4Volume {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let mut run_start = None;
-        let mut run_len = 0usize;
-        for b in (FIRST_DATA_BLOCK_NUM + 1)..self.block_count {
-            if !self.get_bitmap_bit(BLOCK_BITMAP_BLOCK, b) {
-                if run_start.is_none() {
-                    run_start = Some(b);
-                }
-                run_len += 1;
-                if run_len == count {
-                    let start = run_start.unwrap();
-                    for x in start..start + (count as u32) {
-                        self.set_bitmap_bit(BLOCK_BITMAP_BLOCK, x, true);
-                        self.blocks[x as usize].fill(0);
-                        self.dirty_blocks.insert(x);
+        if count <= usize::from(EXT4_MAX_INIT_EXTENT_LEN) {
+            let mut run_start = None;
+            let mut run_len = 0usize;
+            for b in (FIRST_DATA_BLOCK_NUM + 1)..self.block_count {
+                if !self.get_bitmap_bit(BLOCK_BITMAP_BLOCK, b) {
+                    if run_start.is_none() {
+                        run_start = Some(b);
                     }
-                    return Ok(vec![Extent {
-                        logical_block: 0,
-                        len: count as u16,
-                        phys_start: start,
-                    }]);
+                    run_len += 1;
+                    if run_len == count {
+                        let start = run_start.unwrap();
+                        for x in start..start + (count as u32) {
+                            self.set_bitmap_bit(BLOCK_BITMAP_BLOCK, x, true);
+                            self.blocks[x as usize].fill(0);
+                            self.dirty_blocks.insert(x);
+                        }
+                        return Ok(vec![Extent {
+                            logical_block: 0,
+                            len: count as u16,
+                            phys_start: start,
+                        }]);
+                    }
+                } else {
+                    run_start = None;
+                    run_len = 0;
                 }
-            } else {
-                run_start = None;
-                run_len = 0;
             }
         }
 
@@ -587,6 +594,7 @@ impl Ext4Volume {
             let mut len = 0u16;
             while b < self.block_count
                 && !self.get_bitmap_bit(BLOCK_BITMAP_BLOCK, b)
+                && len < EXT4_MAX_INIT_EXTENT_LEN
                 && ((allocated as usize) + usize::from(len)) < count
             {
                 len += 1;
@@ -655,11 +663,26 @@ impl Ext4Volume {
     }
 
     fn read_inode(&self, ino: u32) -> Result<InodeDisk, String> {
-        if !self.get_bitmap_bit(INODE_BITMAP_BLOCK, ino.saturating_sub(1)) {
+        // Bounds-check `ino` BEFORE indexing the inode bitmap so corrupt directory entries
+        // with `ino == 0` or `ino > inode_count` fail closed instead of panicking.
+        let (blk, off) = self.inode_location(ino)?;
+        if !self.get_bitmap_bit(INODE_BITMAP_BLOCK, ino - 1) {
             return Err(format!("inode {ino} is not allocated"));
         }
-        let (blk, off) = self.inode_location(ino)?;
-        InodeDisk::decode(&self.blocks[blk as usize][off..off + EXT4_INODE_SIZE])
+        let inode = InodeDisk::decode(&self.blocks[blk as usize][off..off + EXT4_INODE_SIZE])?;
+        for ext in &inode.extents {
+            let end = ext
+                .phys_start
+                .checked_add(u32::from(ext.len))
+                .ok_or_else(|| format!("inode {ino} extent block overflow"))?;
+            if ext.phys_start < FIRST_DATA_BLOCK_NUM || end > self.block_count {
+                return Err(format!(
+                    "inode {ino} references out-of-range extent blocks {}..{end} (volume blocks={})",
+                    ext.phys_start, self.block_count
+                ));
+            }
+        }
+        Ok(inode)
     }
 
     fn write_inode(&mut self, ino: u32, inode: &InodeDisk) -> Result<(), String> {
@@ -1047,7 +1070,13 @@ impl Ext4Volume {
     }
 
     pub fn append_file(&mut self, path: &str, suffix: &[u8]) -> Result<u32, String> {
-        let mut buf = self.read_file(path).unwrap_or_default();
+        let (parent_ino, name) = self.resolve_parent(path)?;
+        validate_name(name)?;
+        let mut buf = if self.lookup_in_dir(parent_ino, name)?.is_some() {
+            self.read_file(path)?
+        } else {
+            Vec::new()
+        };
         buf.extend_from_slice(suffix);
         self.write_file(path, &buf)
     }

@@ -229,6 +229,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        let hex = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "truncated \\u escape".to_string())?;
+        let s = std::str::from_utf8(hex).map_err(|_| "invalid \\u escape".to_string())?;
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid hex in \\u escape".to_string());
+        }
+        let code =
+            u32::from_str_radix(s, 16).map_err(|_| "invalid hex in \\u escape".to_string())?;
+        self.pos += 4;
+        Ok(code)
+    }
+
     fn parse_str(&mut self) -> Result<String, String> {
         if self.peek() != Some(b'"') {
             return Err("expected '\"'".into());
@@ -257,29 +272,46 @@ impl<'a> Parser<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let hex = self
-                            .bytes
-                            .get(self.pos..self.pos + 4)
-                            .ok_or_else(|| "truncated \\u escape".to_string())?;
-                        let s = std::str::from_utf8(hex)
-                            .map_err(|_| "invalid \\u escape".to_string())?;
-                        let code = u32::from_str_radix(s, 16)
-                            .map_err(|_| "invalid hex in \\u escape".to_string())?;
-                        self.pos += 4;
-                        let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
-                        out.push(ch);
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("unpaired UTF-16 high surrogate".into());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid UTF-16 low surrogate".into());
+                            }
+                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            let ch = char::from_u32(combined)
+                                .ok_or_else(|| "invalid unicode scalar".to_string())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unpaired UTF-16 low surrogate".into());
+                        } else {
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| "invalid unicode scalar".to_string())?;
+                            out.push(ch);
+                        }
                     }
                     _ => return Err("unknown json string escape".into()),
                 }
+            } else if b < 0x20 {
+                return Err(format!("unescaped control byte 0x{b:02x} in json string"));
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                // Consume the full contiguous unescaped run in O(run_len) rather than
+                // rescanning the tail of a multi-MiB reply on every byte (prevents O(N^2) hang).
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let nb = self.bytes[self.pos];
+                    if nb == b'"' || nb == b'\\' || nb < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let seg = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "invalid utf8 in json string".to_string())?;
-                let ch = rest
-                    .chars()
-                    .next()
-                    .ok_or_else(|| "unexpected end of string".to_string())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                out.push_str(seg);
             }
         }
         Err("unterminated json string".into())
@@ -570,8 +602,8 @@ impl PlaneClient {
         let mut stream = UnixStream::connect(&self.sock_path).map_err(|e| {
             PlaneError::BeforeDispatch(format!("connect {}: {e}", self.sock_path.display()))
         })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
         let mut wire = req.to_json_string();
         wire.push('\n');
