@@ -561,6 +561,9 @@ impl RadixWriter {
         let Some(new_slot) = self.free_slots.last().copied() else {
             return Err(CollectionError::SlotsExhausted);
         };
+        if (new_slot as u64) > SLOT_IDX_MASK {
+            return Err(CollectionError::Sync(SyncError::InvalidSlotIndex));
+        }
 
         let root_idx = key / RADIX_FANOUT;
         let leaf_off = key % RADIX_FANOUT;
@@ -603,7 +606,11 @@ impl RadixWriter {
         let packed = match pack_dir_entry(new_slot, new_gen) {
             Ok(p) => p,
             Err(err) => {
-                // Slot was published but never exposed; retire cleanly.
+                // Slot was published but never exposed; ensure reclaim headroom exists
+                // even on a fresh insert (`old_entry.is_none()`) so `new_slot` is not leaked.
+                if old_entry.is_none() {
+                    let _ = self.reclaim_queue.try_reserve_one(budget);
+                }
                 let _ = self
                     .reclaim_queue
                     .retire_reserved(&dir.domain, new_slot, new_gen, hook);
