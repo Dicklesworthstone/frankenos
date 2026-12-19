@@ -916,14 +916,30 @@ impl DescriptorAliasManager {
         chan_id: ScmChannelId,
         budget: &mut AllocBudget,
     ) -> Result<usize, DescriptorError> {
-        let flight_table = {
+        let (flight_table, flight_region, has_items) = {
             let ch = self
                 .channels
-                .get_mut(chan_id)
+                .get(chan_id)
                 .ok_or(DescriptorError::NoChannel)?;
-            ch.closed = true;
-            ch.flight_table
+            (ch.flight_table, ch.flight_region, ch.len > 0)
         };
+        // Pre-validate that every queued flight handle can actually be released before
+        // marking the channel closed so a refused close never leaves unread entries on a closed channel.
+        if has_items {
+            let phase = accounting.region_phase(flight_region)?;
+            if accounting.is_cleanup_fenced(flight_region)?
+                || matches!(phase, RegionPhase::Finalizing | RegionPhase::Closed)
+            {
+                return Err(DescriptorError::Object(ObjectError::RegionClosing));
+            }
+            if !accounting.is_member_at_home(flight_region)? {
+                return Err(DescriptorError::Object(ObjectError::Busy));
+            }
+        }
+        self.channels
+            .get_mut(chan_id)
+            .expect("channel checked")
+            .closed = true;
         let mut released = 0usize;
         while let Some(flight_entry) = self
             .channels

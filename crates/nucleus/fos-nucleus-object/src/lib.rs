@@ -1456,13 +1456,36 @@ impl ObjectManager {
                 {
                     return Err(ObjectError::InvalidSnapshot);
                 }
+                if entry.rights.contains(Rights::EXECUTE)
+                    && !(obj.sealed_executable && obj.kind.allows_sealed_execute())
+                {
+                    return Err(ObjectError::InvalidSnapshot);
+                }
+                if entry.rights.contains(Rights::REHOME)
+                    && (!entry.revocation_chain.is_empty()
+                        || !obj.kind.is_rehome_allowlisted()
+                        || obj.pinned
+                        || obj.custody_bound)
+                {
+                    return Err(ObjectError::InvalidSnapshot);
+                }
+                if (entry.rights.contains(Rights::DUPLICATE) && !obj.kind.allows_duplicate())
+                    || (entry.rights.contains(Rights::TRANSFER) && !obj.kind.allows_transfer())
+                    || (entry.rights.contains(Rights::DERIVE_REVOCABLE)
+                        && !obj.kind.allows_derive_revocable())
+                {
+                    return Err(ObjectError::InvalidSnapshot);
+                }
                 let chain = entry.revocation_chain.as_slice();
                 for (i, &cell_id) in chain.iter().enumerate() {
                     let cell = self
                         .cells
                         .get(cell_id)
                         .ok_or(ObjectError::InvalidSnapshot)?;
-                    if cell.object_id != entry.object_id || chain[i + 1..].contains(&cell_id) {
+                    if cell.object_id != entry.object_id
+                        || cell.object_generation != entry.object_generation
+                        || chain[i + 1..].contains(&cell_id)
+                    {
                         return Err(ObjectError::InvalidSnapshot);
                     }
                 }
@@ -3107,7 +3130,7 @@ impl AtomicRevocationObject {
                 Err(_) => {}
             }
         }
-        if stalled == 0 && self.remaining_active_mappings() == 0 {
+        if self.remaining_active_mappings() == 0 {
             self.cell_retired_sticky.store(true, Ordering::Release);
         }
         (next_gen, claimed, stalled)
@@ -3119,16 +3142,14 @@ impl AtomicRevocationObject {
         self.unlock_guard();
 
         let mut claimed = 0usize;
-        let mut stalled = 0usize;
         for slot in 0..self.published_slots.len() {
             match self.try_claim_slot(slot, TICKET_CELL) {
                 Ok(true) => claimed += 1,
-                Ok(false) => {}
-                Err(ObjectError::DmaStalled) => stalled += 1,
+                Ok(false) | Err(ObjectError::DmaStalled) => {}
                 Err(_) => {}
             }
         }
-        if stalled == 0 && self.remaining_active_mappings() == 0 {
+        if self.remaining_active_mappings() == 0 {
             self.cell_retired_sticky.store(true, Ordering::Release);
             (RevokeOutcome::Retired, claimed)
         } else {

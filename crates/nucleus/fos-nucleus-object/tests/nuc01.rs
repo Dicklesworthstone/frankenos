@@ -1137,6 +1137,30 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
     assert!(atomic_live.is_grant_live(0, 1));
     assert_eq!(atomic_live.consumer_close_range(0, 1), 1);
     assert!(!atomic_live.is_grant_live(0, 1));
+
+    // Pass-4 fresh-eyes regressions:
+    // `ObjectManager::restore_table` MUST reject snapshots that smuggle forbidden capability
+    // rights (`EXECUTE` on non-sealed object, `REHOME` on revocable/non-allowlisted object, or
+    // `DUPLICATE` on a one-shot/non-duplicable kind).
+    let mut exec_smuggle = mgr.snapshot_table(t_p3, &mut budget).unwrap();
+    if let SlotState::Occupied(ref mut entry) = exec_smuggle.slots.get_mut(h_a.slot).unwrap().state
+    {
+        entry.rights = entry.rights.union(Rights::EXECUTE);
+    }
+    assert_eq!(
+        mgr.restore_table(&exec_smuggle, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
+    let mut rehome_smuggle = mgr.snapshot_table(t_p3, &mut budget).unwrap();
+    if let SlotState::Occupied(ref mut entry) =
+        rehome_smuggle.slots.get_mut(h_a_der.slot).unwrap().state
+    {
+        entry.rights = entry.rights.union(Rights::REHOME);
+    }
+    assert_eq!(
+        mgr.restore_table(&rehome_smuggle, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
 }
 
 /// `fos-vet`: two holders and one object through transfer, close and final
@@ -1998,5 +2022,41 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
         dm.scm_close_channel(&mut mgr, &mut ledger, chan, &mut budget),
         Ok(0)
     );
+    assert_eq!(dm.verify_invariants(), Ok(()));
+
+    // Pass-4 regression: `scm_close_channel` with queued entries must fail closed WITHOUT marking
+    // the channel closed if the flight region is fenced/finalizing, preserving invariants.
+    let h_keep = mgr
+        .create_object(
+            &mut ledger,
+            t_a,
+            r_a,
+            CreateOptions::memory_object(77, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let f_keep = dm
+        .install_handle(&mgr, p_a, h_keep, false, &mut budget)
+        .unwrap();
+    let chan2 = dm
+        .create_scm_channel(&mgr, t_fl, r_fl, 2, &mut budget)
+        .unwrap();
+    dm.scm_send_fd(&mut mgr, &mut ledger, chan2, p_a, f_keep, None, &mut budget)
+        .unwrap();
+    ledger.set_cleanup_fenced(r_fl, true).unwrap();
+    assert_eq!(
+        dm.scm_close_channel(&mut mgr, &mut ledger, chan2, &mut budget),
+        Err(DescriptorError::Object(ObjectError::RegionClosing))
+    );
+    assert_eq!(dm.scm_in_flight(chan2), Ok(1));
+    assert_eq!(dm.verify_invariants(), Ok(()));
+    ledger.set_cleanup_fenced(r_fl, false).unwrap();
+    assert_eq!(
+        dm.scm_close_channel(&mut mgr, &mut ledger, chan2, &mut budget),
+        Ok(1)
+    );
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f_keep, &mut budget)
+        .unwrap();
     assert_eq!(dm.verify_invariants(), Ok(()));
 }
