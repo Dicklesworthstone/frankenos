@@ -507,7 +507,7 @@ def main() -> int:
             "step": len(events) + 1,
             "surface": surface,
             "case": case_id,
-            "status": "did-not-run" if unrun else ("passed" if (ok and not leaked) else "failed"),
+            "status": "failed" if leaked else ("did-not-run" if unrun else ("passed" if ok else "failed")),
             "fixture": hashlib.sha256(f"{case_id}:{replay}".encode()).hexdigest()[:16],
             "expected": expected_info if expected_info is not None else {"passed": True},
             "observed": observed_info if observed_info is not None else {"passed": ok and not leaked},

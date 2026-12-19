@@ -286,7 +286,7 @@ def run_live_kani(
             "replay_cmd": (f"KANI_HOME={kani_home} cargo kani --manifest-path "
                            f"crates/lab/fos-frm11/Cargo.toml {' '.join(cmd[1:])}"),
         })
-        if rc is not None and (divergence is not None or leaked):
+        if leaked or (rc is not None and divergence is not None):
             status = "failed"
             failures.append(f"fos-tdm-live-kani-{harness}: {divergence or 'canary leaked'}")
 
@@ -298,17 +298,18 @@ def run_live_kani(
         rc, stdout, stderr, payload = run_cli(bin_path, pin_args, canary)
         code = payload.get("code") if isinstance(payload, dict) else None
         divergence = None if (rc == 0 and code == "OK") else f"pin check rc={rc} code={code}"
+        pin_leaked = canary in stdout + stderr
         events.append({
             "run": run_id, "step": 104, "case": "fos-tdm-live-kani-pin", "tree": tree,
             "expected": {"code": "OK"},
             "observed": {"exit": rc, "code": code, "kani": version, "rustc": rustc,
                          "cbmc": cbmc, "checks": total_checks},
-            "first_divergence": divergence, "leaked_canary": canary in stdout + stderr,
+            "first_divergence": divergence, "leaked_canary": pin_leaked,
             "elapsed_ms": 0, "replay_cmd": " ".join([str(bin_path), *pin_args]),
         })
-        if divergence is not None:
+        if divergence is not None or pin_leaked:
             status = "failed"
-            failures.append(f"fos-tdm-live-kani-pin: {divergence}")
+            failures.append(f"fos-tdm-live-kani-pin: {divergence or 'canary leaked'}")
     return status
 
 
@@ -718,6 +719,10 @@ def run_suite(
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
+    cases_passed = sum(
+        1 for ev in events if ev.get("first_divergence") is None and not ev.get("leaked_canary")
+    )
+    cases_unrun = max(0, len(events) - cases_passed - len(failures))
     summary = {
         "run": run_id,
         "tree": tree,
@@ -729,8 +734,9 @@ def run_suite(
         # The Kani harnesses check fos-frm11's bounded models, never the later Frame subject proofs.
         "kani_subject": "fos-frm11 bounded models (not Frame subject proofs)",
         "cases_total": len(events),
-        "cases_passed": len(events) - len(failures),
+        "cases_passed": cases_passed,
         "cases_failed": len(failures),
+        "cases_unrun": cases_unrun,
         "live_miri_lane": live_miri_status,
         "live_kani_solver_lane": live_kani_status,
         "kani_binary_detected": bool(kani_bin),

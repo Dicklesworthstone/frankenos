@@ -187,8 +187,10 @@ def reconcile_events(expected: tuple[str, ...], rows: list[dict[str, object]]) -
     counts = Counter(str(r["case"]) for r in rows)
     duplicates = sorted(name for name, c in counts.items() if c > 1)
     foreign = sorted(name for name in counts if name not in expected)
-    unrun = [name for name in expected if name not in counts]
-    failed = [str(r["case"]) for r in rows if r.get("status") != "passed"]
+    unrun = [name for name in expected if name not in counts] + [
+        str(r["case"]) for r in rows if r.get("status") == "did-not-run" and r["case"] in expected
+    ]
+    failed = [str(r["case"]) for r in rows if r.get("status") not in ("passed", "did-not-run")]
     passed = [str(r["case"]) for r in rows if r.get("status") == "passed" and r["case"] in expected]
     ok = (
         len(expected) > 0
@@ -207,6 +209,22 @@ def reconcile_events(expected: tuple[str, ...], rows: list[dict[str, object]]) -
         "duplicates": duplicates,
         "foreign": foreign,
     }
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def classify_verdict(rec: dict[str, object], *, miri_timed_out: bool) -> tuple[str, int]:
+    """Failures and inventory errors (duplicates/foreign) ALWAYS outrank timeouts/did-not-run."""
+    if rec["failed"] or rec["duplicates"] or rec["foreign"]:
+        return "failed", 1
+    if miri_timed_out or rec["unrun"]:
+        return "did-not-run", 2
+    return ("passed", 0) if rec["ok"] else ("failed", 1)
 
 
 def boot_qemu_capture_serial(
@@ -544,7 +562,16 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
     r_d = reconcile_events(frozen, [{"case": "a", "status": "passed"}, {"case": "a", "status": "passed"}, {"case": "b", "status": "passed"}])
     r_f = reconcile_events(frozen, [{"case": "a", "status": "passed"}, {"case": "b", "status": "passed"}, {"case": "z", "status": "passed"}])
     r_ok = reconcile_events(frozen, [{"case": "a", "status": "passed"}, {"case": "b", "status": "passed"}])
-    rec_ok = (not r_m["ok"]) and (not r_d["ok"]) and (not r_f["ok"]) and bool(r_ok["ok"])
+    r_dnr = reconcile_events(frozen, [{"case": "a", "status": "passed"}, {"case": "b", "status": "did-not-run"}])
+    r_mix = reconcile_events(frozen, [{"case": "a", "status": "failed"}, {"case": "b", "status": "did-not-run"}])
+    rec_ok = (
+        (not r_m["ok"])
+        and (not r_d["ok"])
+        and (not r_f["ok"])
+        and bool(r_ok["ok"])
+        and classify_verdict(r_dnr, miri_timed_out=True) == ("did-not-run", 2)
+        and classify_verdict(r_mix, miri_timed_out=True) == ("failed", 1)
+    )
     rows.append(
         {
             "run": run_id,
@@ -947,7 +974,7 @@ def main(argv: list[str] | None = None) -> int:
                 ok, reason, obs = validate_mm_trace(arch, att, serial)
                 ok = ok and rc == 0
                 ready_kv = obs.get("ready") if isinstance(obs.get("ready"), dict) else {}
-                frames_val = int(ready_kv.get("frames", "0")) if isinstance(ready_kv, dict) else 0
+                frames_val = _safe_int(ready_kv.get("frames", "0")) if isinstance(ready_kv, dict) else 0
                 captures[arch] = (att, serial, frames_val)
                 rows.append(
                     {
@@ -986,7 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 ok, reason, obs = validate_mm_trace(arch, att, serial)
                 ready_kv = obs.get("ready") if isinstance(obs.get("ready"), dict) else {}
-                rep_frames = int(ready_kv.get("frames", "0")) if isinstance(ready_kv, dict) else 0
+                rep_frames = _safe_int(ready_kv.get("frames", "0")) if isinstance(ready_kv, dict) else 0
                 orig_frames = captures[arch][2]
                 if ok and rep_frames != orig_frames:
                     ok = False
@@ -1144,8 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
         miri_rows_ok = run_miri and (not miri_timed_out) and all(
             any(r["case"] == c and r.get("status") == "passed" for r in rows) for c in MIRI_CASES
         )
-        verdict = "did-not-run" if miri_timed_out else ("passed" if rec["ok"] else "failed")
-        exit_code = 2 if miri_timed_out else (0 if rec["ok"] else 1)
+        verdict, exit_code = classify_verdict(rec, miri_timed_out=miri_timed_out)
         qualifies_epic = (args.lane == "full") and (not args.unit_only) and rec["ok"] and miri_rows_ok
         summary = {
             "status": verdict,
