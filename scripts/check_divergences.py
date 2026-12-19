@@ -282,7 +282,7 @@ def validate_registry(
             warnings=[],
         )
 
-    if doc.get("schema_version") != 1:
+    if type(doc.get("schema_version")) is not int or doc["schema_version"] != 1:
         errors.append(
             dict(
                 code="UnsupportedSchemaVersion",
@@ -481,6 +481,7 @@ def validate_differential_campaign(
         # Any reported divergence, failure status, error message, or first_divergence fails!
         if (
             status != "passed"
+            or type(divergences) is not int
             or divergences != 0
             or payload.get("first_divergence") is not None
             or "error" in payload
@@ -502,7 +503,7 @@ def validate_differential_campaign(
                 dict(code="UnexpectedCheck", detail=f"payload #{idx}: check={payload.get('check')!r}")
             )
             continue
-        if oracle_faults != 0:
+        if type(oracle_faults) is not int or oracle_faults != 0:
             errors.append(
                 dict(code="OracleFault", detail=f"payload #{idx}: oracle_faults={oracle_faults!r}")
             )
@@ -834,6 +835,7 @@ subject_gate = "G1 (FRM.06)"
         p16k = _sample_campaign_payload(16384)
         for bad in (
             dict(p4k, divergences=1),
+            dict(p4k, divergences=False),
             dict(p4k, status="failed", error="divergence at seed=1 step=9"),
             dict(p4k, divergences=1, registered_divergence="DIV-ASY-03"),
         ):
@@ -842,6 +844,15 @@ subject_gate = "G1 (FRM.06)"
             self.assertIn(
                 "UnregisteredDifferentialDivergence", {e["code"] for e in res["errors"]}
             )
+        bool_fault = validate_differential_campaign([dict(p4k, oracle_faults=False), p16k])
+        self.assertEqual(bool_fault["status"], "failed")
+        self.assertIn("OracleFault", {e["code"] for e in bool_fault["errors"]})
+        bool_schema = validate_registry(
+            self.registry_toml.replace("schema_version = 1", "schema_version = true", 1),
+            {"divergences": self.div_tests},
+        )
+        self.assertEqual(bool_schema["status"], "failed")
+        self.assertIn("UnsupportedSchemaVersion", {e["code"] for e in bool_schema["errors"]})
         short = dict(p4k, total_steps=DEFAULT_CAMPAIGN_SEEDS * STEPS_PER_SEED - 1)
         res_short = validate_differential_campaign([short, p16k])
         self.assertEqual(res_short["status"], "failed")

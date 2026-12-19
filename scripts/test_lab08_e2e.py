@@ -179,6 +179,38 @@ class Lab08UnitTests(unittest.TestCase):
         self.assertEqual(res["code"], "LANE_MIRROR_MISMATCH")
         self.assertEqual(res["retained_block_count"], 6)
 
+        # Duplicate block / replayed invocation_id across blocks must fail closed.
+        replayed = lab08.make_valid_abba_bundle(6)
+        replayed["blocks"][1] = dict(replayed["blocks"][0])
+        r_rep = lab08.validate_abba_blocks(replayed)
+        self.assertEqual(r_rep["status"], "failed")
+        self.assertEqual(r_rep["code"], "ABBA_ASSIGNMENT_MISMATCH")
+
+        # Missing durability or output_sha256 on both sides must not match None == None.
+        missing_dur = lab08.make_valid_incumbent_pair()
+        missing_dur["candidate"].pop("durability")
+        missing_dur["incumbent"].pop("durability")
+        self.assertEqual(lab08.check_incumbent_contract(missing_dur)["code"], "MISSING_ENVIRONMENT_METADATA")
+        missing_sha = lab08.make_valid_incumbent_pair()
+        missing_sha["candidate"].pop("output_sha256")
+        missing_sha["incumbent"].pop("output_sha256")
+        self.assertEqual(lab08.check_incumbent_contract(missing_sha)["code"], "MISSING_ENVIRONMENT_METADATA")
+
+        # NaN max_log_sd must not bypass the variance gate; bool sample must be refused.
+        nan_sd = lab08.evaluate_paired_series({
+            "polarity": "cost",
+            "predeclared_blocks": 6,
+            "max_log_sd": float("nan"),
+            "block_pairs": [{"incumbent": 100.0, "candidate": 80.0} for _ in range(6)],
+        })
+        self.assertEqual((nan_sd["status"], nan_sd["code"]), ("failed", "INVALID_VARIANCE_THRESHOLD"))
+        bool_sample = lab08.evaluate_paired_series({
+            "polarity": "cost",
+            "predeclared_blocks": 6,
+            "block_pairs": [{"incumbent": True, "candidate": 80.0}],
+        })
+        self.assertEqual((bool_sample["status"], bool_sample["code"]), ("failed", "NON_POSITIVE_SAMPLE"))
+
 
 def run_e2e(events_path: Path | None, tree: str) -> int:
     scratch = Path(tempfile.mkdtemp(prefix="lab08-e2e-", dir=os.getenv("BIG_SCRATCH")))

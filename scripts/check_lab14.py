@@ -36,6 +36,12 @@ REQUIRED_OUTCOME_CLASSES: tuple[str, ...] = (
     "cancelled",
     "recovered",
 )
+REQUIRED_MANDATORY_OBLIGATIONS: tuple[str, ...] = (
+    "payer_preserved",
+    "authority_monotone",
+    "durability_honest",
+    "cleanup_bounded",
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -148,7 +154,14 @@ def validate_binding(
     if not isinstance(binding, dict):
         return {"status": "failed", "code": "MALFORMED_BINDING", "step": 0}
 
-    # 1. Validator version & complete coverage check (`§23.2`).
+    # 1. Interface identity, validator version & complete coverage check (`§23.2`).
+    if binding.get("interface") != contract["interface"]:
+        return {
+            "status": "failed",
+            "code": "INTERFACE_MISMATCH",
+            "detail": f"binding interface {binding.get('interface')!r} != {contract['interface']!r}",
+            "step": 1,
+        }
     if binding.get("validator_version") != VALIDATOR_VERSION:
         return {
             "status": "failed",
@@ -222,7 +235,7 @@ def validate_binding(
                 "step": step,
             }
 
-        # Reject unknown / inconclusive mandatory obligations.
+        # Reject missing, unknown, or inconclusive mandatory obligations.
         obligations = bm.get("mandatory_obligations")
         if not isinstance(obligations, dict) or not obligations:
             return {
@@ -230,6 +243,15 @@ def validate_binding(
                 "code": "INCONCLUSIVE_MANDATORY_OBLIGATION",
                 "method": mname,
                 "detail": "missing mandatory_obligations map",
+                "step": step,
+            }
+        missing_obs = [k for k in REQUIRED_MANDATORY_OBLIGATIONS if k not in obligations]
+        if missing_obs:
+            return {
+                "status": "failed",
+                "code": "INCONCLUSIVE_MANDATORY_OBLIGATION",
+                "method": mname,
+                "detail": f"missing required mandatory obligation(s): {missing_obs}",
                 "step": step,
             }
         for ob_name, ob_state in sorted(obligations.items()):
@@ -264,10 +286,28 @@ def validate_binding(
                 "step": step,
             }
 
-        # Effect class soundness: server effect cannot silently exceed declared client effect bound.
+        # Effect class soundness: binding cannot downgrade the Nerve spec's declared effect
+        # class, and server effect cannot silently exceed declared client effect bound.
         ceff = bm.get("client_effect")
         seff = bm.get("server_effect")
-        if ceff not in EFFECT_RANK or seff not in EFFECT_RANK or EFFECT_RANK[seff] > EFFECT_RANK[ceff]:
+        spec_eff = spec["effect"]
+        if ceff not in EFFECT_RANK or seff not in EFFECT_RANK:
+            return {
+                "status": "failed",
+                "code": "PRECONDITION_GAP",
+                "method": mname,
+                "detail": f"invalid client/server effect ({ceff!r}, {seff!r})",
+                "step": step,
+            }
+        if EFFECT_RANK[ceff] < EFFECT_RANK[spec_eff] or EFFECT_RANK[seff] < EFFECT_RANK[spec_eff]:
+            return {
+                "status": "failed",
+                "code": "AUTHORITY_RESTORATION",
+                "method": mname,
+                "detail": f"binding downgraded effect ({ceff!r}, {seff!r}) below spec effect {spec_eff!r}",
+                "step": step,
+            }
+        if EFFECT_RANK[seff] > EFFECT_RANK[ceff]:
             return {
                 "status": "failed",
                 "code": "PRECONDITION_GAP",
@@ -301,16 +341,17 @@ def validate_binding(
 
         # Durability honesty (`fos-n0cp`, `FOS-INV-57`): never rename volatile memory freeze to durable commit!
         dclaim = bm.get("durability_claim")
-        if not isinstance(dclaim, dict):
+        if not isinstance(dclaim, dict) or type(dclaim.get("claims_durable_commit")) is not bool:
             return {
                 "status": "failed",
                 "code": "VOLATILE_AS_DURABLE",
                 "method": mname,
-                "detail": "missing durability_claim",
+                "detail": "missing or malformed durability_claim",
                 "step": step,
             }
-        if dclaim.get("claims_durable_commit") is True:
-            if dclaim.get("durability_class") != "Durable" or not dclaim.get("certified_publication_proof"):
+        if dclaim["claims_durable_commit"]:
+            proof = dclaim.get("certified_publication_proof")
+            if dclaim.get("durability_class") != "Durable" or not isinstance(proof, str) or not proof.strip():
                 return {
                     "status": "failed",
                     "code": "VOLATILE_AS_DURABLE",
@@ -624,7 +665,12 @@ def verify_m22_history(
                     "minimized_reproducer": [observed[0], ev],
                 }
         # 8. Exact step-by-step comparison against hand-authored reference history (`fos-5tkf`).
-        if idx >= len(reference) or ev != reference[idx]:
+        if (
+            idx >= len(reference)
+            or type(ev.get("step")) is not int
+            or ev["step"] != step
+            or canonical_digest(ev) != canonical_digest(reference[idx])
+        ):
             return {
                 "status": "failed",
                 "code": "M22_HISTORY_DIVERGENCE",

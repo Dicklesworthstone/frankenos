@@ -106,6 +106,26 @@ class Lab14UnitTests(unittest.TestCase):
         self.assertEqual(res2["code"], "LOWERED_ACCESSIBLE_FLOOR")
         self.assertEqual(res2["first_differing_step"], 3)
 
+        # Omitting a required mandatory obligation key or downgrading spec effect class must fail closed!
+        b_omit = lab14.make_clean_binding(contract, digests)
+        b_omit["methods"]["acquire"]["mandatory_obligations"].pop("payer_preserved")
+        self.assertEqual(lab14.validate_binding(contract, b_omit, digests)["code"], "INCONCLUSIVE_MANDATORY_OBLIGATION")
+
+        b_eff = lab14.make_clean_binding(contract, digests)
+        b_eff["methods"]["revoke"]["client_effect"] = "R0"
+        b_eff["methods"]["revoke"]["server_effect"] = "R0"
+        self.assertEqual(lab14.validate_binding(contract, b_eff, digests)["code"], "AUTHORITY_RESTORATION")
+
+        b_iface = lab14.make_clean_binding(contract, digests)
+        b_iface["interface"] = "fos.other@1"
+        self.assertEqual(lab14.validate_binding(contract, b_iface, digests)["code"], "INTERFACE_MISMATCH")
+
+        bool_step = [dict(ev) for ev in ref]
+        bool_step[0]["step"] = True
+        res3 = lab14.verify_m22_history(bool_step, ref, admitted_code_digest=digests["binary_sha256"])
+        self.assertEqual(res3["code"], "M22_HISTORY_DIVERGENCE")
+        self.assertEqual(res3["first_differing_step"], 1)
+
 
 def invoke_checker(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()

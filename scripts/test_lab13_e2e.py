@@ -178,6 +178,25 @@ class Lab13UnitTests(unittest.TestCase):
         self.assertTrue(r_se["matched"])
         self.assertTrue(r_reg["matched"])
 
+        # Bool-as-int spoofing (0 == False) in syscall result and string clean_room_attested="false" must fail closed.
+        reg = lab13.load_divergence_registry()
+        ref, cand = lab13.sample_pair_all_7_classes("x86_64")
+        cand[4]["result"] = False  # reference clock_gettime result is integer 0
+        rep_bool = lab13.compare_traces(ref, cand, reg)
+        self.assertEqual((rep_bool["verdict"], rep_bool["reason_code"]), ("failed", "RESULT_DIVERGENCE"))
+
+        ok_att, err_att, _ = lab13.verify_sentinel_observation({
+            "arch": "x86_64",
+            "syscall": "pipe2",
+            "source": "probe:lab13-stock-linux-x86_64",
+            "clean_room_attested": "false",
+            "stride_bytes": 16,
+            "sentinel_before_hex": "a5" * 16,
+            "observed_after_hex": "00" * 16,
+        })
+        self.assertFalse(ok_att)
+        self.assertEqual(err_att, "missing_clean_room_attestation")
+
     def test_divergence_registry_rejects_unpermitted_source_and_abi_mismatch(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fos-lab13-div-") as td:
             bad_src = Path(td) / "bad_src.toml"
@@ -213,6 +232,32 @@ class Lab13UnitTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 lab13.load_divergence_registry(bad_abi)
+
+            dup_key = Path(td) / "dup_key.toml"
+            dup_key.write_text(
+                'schema_version = 1\n'
+                '[[divergence]]\n'
+                'id = "DIV-997"\n'
+                'syscall = "kexec_load"\n'
+                'field = "errno"\n'
+                'linux_observed = "EPERM"\n'
+                'graft_expected = "ENOSYS"\n'
+                'source = "plan Appendix B.3; man 2 kexec_load"\n'
+                'decision = "DEC-16"\n'
+                'owner = "GFT.01"\n'
+                '[[divergence]]\n'
+                'id = "DIV-996"\n'
+                'syscall = "kexec_load"\n'
+                'field = "errno"\n'
+                'linux_observed = "EPERM"\n'
+                'graft_expected = "ENOSYS"\n'
+                'source = "plan Appendix B.3; man 2 kexec_load"\n'
+                'decision = "DEC-16"\n'
+                'owner = "GFT.01"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                lab13.load_divergence_registry(dup_key)
 
     def test_strace_ptrace_parser_captures_nr_name_and_errno(self) -> None:
         sample = (

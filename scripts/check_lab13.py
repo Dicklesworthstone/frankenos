@@ -529,13 +529,15 @@ def verify_sentinel_observation(obs: dict[str, Any]) -> tuple[bool, str | None, 
     if arch not in ("x86_64", "aarch64"):
         return False, f"unsupported_arch:{arch}", {}
     source = obs.get("source", "")
-    if not any(source.startswith(p) for p in PERMITTED_PROVENANCE_PREFIXES):
+    if not isinstance(source, str) or not any(source.startswith(p) for p in PERMITTED_PROVENANCE_PREFIXES):
         return False, f"unpermitted_clean_room_source:{source}", {}
-    if not obs.get("clean_room_attested"):
+    if obs.get("clean_room_attested") is not True:
         return False, "missing_clean_room_attestation", {}
 
-    before_hex = obs.get("sentinel_before_hex", "")
-    after_hex = obs.get("observed_after_hex", "")
+    before_hex = obs.get("sentinel_before_hex")
+    after_hex = obs.get("observed_after_hex")
+    if not isinstance(before_hex, str) or not isinstance(after_hex, str):
+        return False, "invalid_hex:expected_string", {}
     try:
         before = bytes.fromhex(before_hex)
         after = bytes.fromhex(after_hex)
@@ -553,7 +555,7 @@ def verify_sentinel_observation(obs: dict[str, Any]) -> tuple[bool, str | None, 
         return False, f"offset_mismatch:expected={expected_offsets},observed={changed_offsets}", {}
 
     declared_stride = obs.get("stride_bytes")
-    if declared_stride != len(before):
+    if type(declared_stride) is not int or declared_stride != len(before):
         return False, f"stride_mismatch:declared={declared_stride},actual={len(before)}", {}
 
     trace_digest = "sha256:" + hashlib.sha256(
@@ -631,7 +633,7 @@ def load_divergence_registry(
     if not path.is_file():
         raise FileNotFoundError(f"missing divergence registry: {path}")
     data = tomllib.loads(path.read_text(encoding="utf-8"))
-    if data.get("schema_version") != 1:
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         raise ValueError("unsupported graft_divergences schema_version")
     abi_by_name: dict[str, dict[str, Any]] | None = None
     if abi_path is not None and abi_path.is_file():
@@ -640,7 +642,7 @@ def load_divergence_registry(
     rows: dict[tuple[str, str], dict[str, Any]] = {}
     for entry in data.get("divergence", []):
         source = entry.get("source", "")
-        if not any(source.startswith(p) for p in PERMITTED_PROVENANCE_PREFIXES):
+        if not isinstance(source, str) or not any(source.startswith(p) for p in PERMITTED_PROVENANCE_PREFIXES):
             raise ValueError(f"unpermitted clean-room source in {entry.get('id')}: {source}")
         call = entry["syscall"]
         if abi_by_name is not None:
@@ -653,7 +655,10 @@ def load_divergence_registry(
                         f"{entry.get('id')}: graft_expected={entry.get('graft_expected')} "
                         f"disagrees with linux_abi.toml refusal_errno={abi_row.get('refusal_errno')}"
                     )
-        rows[(call, entry["field"])] = entry
+        key = (call, entry["field"])
+        if key in rows:
+            raise ValueError(f"duplicate divergence registration for {key!r}")
+        rows[key] = entry
     return rows
 
 
@@ -664,14 +669,39 @@ def load_captured_linux_traces(path: Path = LINUX_TRACES) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _exact_equal(lhs: Any, rhs: Any) -> bool:
+    """Type-preserving equality (distinguishes bool from int and int from float)."""
+    try:
+        return json.dumps(lhs, sort_keys=True, separators=(",", ":"), allow_nan=False) == json.dumps(
+            rhs, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def compare_traces(
     reference_trace: list[dict[str, Any]],
     candidate_trace: list[dict[str, Any]],
     registry: dict[tuple[str, str], dict[str, Any]],
 ) -> dict[str, Any]:
     """Compare normalized reference Linux trace vs candidate trace (`fos-c7e8`, `fos-qcvc`)."""
-    norm_ref = normalize_trace(reference_trace)
-    norm_cand = normalize_trace(candidate_trace)
+    if not isinstance(reference_trace, list) or not isinstance(candidate_trace, list):
+        return {
+            "verdict": "failed",
+            "reason_code": "MALFORMED_TRACE",
+            "first_divergent_syscall": {"index": 0, "detail": "trace must be a list of syscall records"},
+            "registered_divergences": [],
+        }
+    try:
+        norm_ref = normalize_trace(reference_trace)
+        norm_cand = normalize_trace(candidate_trace)
+    except (KeyError, TypeError, ValueError) as exc:
+        return {
+            "verdict": "failed",
+            "reason_code": "MALFORMED_TRACE",
+            "first_divergent_syscall": {"index": 0, "detail": f"malformed syscall record: {exc}"},
+            "registered_divergences": [],
+        }
     registered_hits: list[dict[str, Any]] = []
 
     if len(norm_ref) != len(norm_cand):
@@ -702,13 +732,13 @@ def compare_traces(
 
     for idx, (r_rec, c_rec) in enumerate(zip(norm_ref, norm_cand)):
         for field, code in compare_fields:
-            if r_rec[field] == c_rec[field]:
+            if _exact_equal(r_rec[field], c_rec[field]):
                 continue
             reg = registry.get((r_rec["call"], field))
             if (
                 reg is not None
-                and reg.get("linux_observed") == r_rec[field]
-                and reg.get("graft_expected") == c_rec[field]
+                and _exact_equal(reg.get("linux_observed"), r_rec[field])
+                and _exact_equal(reg.get("graft_expected"), c_rec[field])
             ):
                 registered_hits.append({
                     "id": reg["id"],
@@ -729,7 +759,7 @@ def compare_traces(
                     "field": field,
                     "expected": r_rec[field],
                     "observed": c_rec[field],
-                    "return_values_equal": r_rec["result"] == c_rec["result"],
+                    "return_values_equal": _exact_equal(r_rec["result"], c_rec["result"]),
                 },
                 "registered_divergences": registered_hits,
                 "retained_reference": norm_ref[: idx + 1],

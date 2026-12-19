@@ -44,6 +44,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -125,7 +126,7 @@ def load_roster_toml(path: Path = DEFAULT_ROSTER_PATH) -> PassListRegistry:
     if not path.is_file():
         raise FileNotFoundError(f"missing pass-list registry: {path}")
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    if raw.get("schema_version") != 1:
+    if type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise ValueError(f"unsupported pass-list schema_version: {raw.get('schema_version')!r}")
     rows: list[RosterRow] = []
     for item in raw.get("cases", []):
@@ -221,12 +222,20 @@ def validate_roster_against_frozen(
     if b3_refused_syscalls is None:
         b3_refused_syscalls = load_b3_refused_syscalls()
 
-    if candidate_floor_pct is not None and candidate_floor_pct < frozen_floor_pct and not floor_decision_id:
-        return (
-            False,
-            "FLOOR_LOWERED_WITHOUT_DECISION",
-            f"floor_pct_target lowered from {frozen_floor_pct:.2f}% to {candidate_floor_pct:.2f}% without decision_id",
-        )
+    if candidate_floor_pct is not None:
+        has_floor_decision = isinstance(floor_decision_id, str) and bool(floor_decision_id.strip())
+        if (
+            type(candidate_floor_pct) not in (int, float)
+            or not math.isfinite(candidate_floor_pct)
+            or candidate_floor_pct < 0.0
+            or candidate_floor_pct > 100.0
+            or (candidate_floor_pct < frozen_floor_pct and not has_floor_decision)
+        ):
+            return (
+                False,
+                "FLOOR_LOWERED_WITHOUT_DECISION",
+                f"floor_pct_target lowered or invalid ({candidate_floor_pct!r} vs frozen {frozen_floor_pct:.2f}%) without decision_id",
+            )
 
     frozen_by_id = {r.case_id: r for r in frozen}
     cand_by_id: dict[str, RosterRow] = {}
@@ -249,7 +258,7 @@ def validate_roster_against_frozen(
                         "UNARGUED_NOT_APPLICABLE",
                         f"{row.case_id}: B.3 refusal_syscall `{row.refusal_syscall}` is not a Tier 4 refused row in registries/linux_abi.toml",
                     )
-        if row.expected_status == "expected-fail" and (not row.owner or not row.reason):
+        if row.expected_status == "expected-fail" and (not row.owner.strip() or not row.reason.strip()):
             return False, "UNOWNED_EXPECTED_FAIL", f"{row.case_id}: expected-fail requires owner and reason"
         cand_by_id[row.case_id] = row
 
@@ -259,10 +268,11 @@ def validate_roster_against_frozen(
     }
     for excl_key, meta in sorted(exclusions.items()):
         decision = meta.get("decision_id")
+        has_decision = isinstance(decision, str) and bool(decision.strip())
         if excl_key in frozen_mandatory_apps or (
             excl_key in frozen_by_id and frozen_by_id[excl_key].mandatory_tier0
         ):
-            if not decision:
+            if not has_decision:
                 return (
                     False,
                     "DENOMINATOR_SHRINKAGE_DETECTED",
@@ -279,7 +289,8 @@ def validate_roster_against_frozen(
             )
         crow = cand_by_id[cid]
         if frow.expected_status == "pass" and crow.expected_status != "pass":
-            if not crow.decision_id:
+            has_row_decision = isinstance(crow.decision_id, str) and bool(crow.decision_id.strip())
+            if not has_row_decision:
                 return (
                     False,
                     "DENOMINATOR_SHRINKAGE_DETECTED",
@@ -378,6 +389,10 @@ def evaluate_conformance_run(
     reason_code: str | None = None
 
     for item in observed_results:
+        if not isinstance(item, dict):
+            base_report["reason_code"] = "INVALID_OUTCOME"
+            base_report["first_divergence"] = f"malformed_observation:{type(item).__name__}"
+            return base_report
         cid = item.get("case_id")
         outcome = item.get("outcome")
         if not isinstance(cid, str) or cid not in roster_by_id:
@@ -397,7 +412,16 @@ def evaluate_conformance_run(
         row = roster_by_id[cid]
         if row.expected_status == "not-applicable":
             continue
-        if outcome == "passed":
+        if outcome == "not-applicable":
+            if row.expected_status == "pass":
+                regressions += 1
+                first_div = first_div or f"regression:{cid}:expected=pass,observed=not-applicable"
+                reason_code = reason_code or "SEEDED_REGRESSION_DETECTED"
+            else:
+                base_report["reason_code"] = "INVALID_OUTCOME"
+                base_report["first_divergence"] = f"invalid_outcome:{cid}:expected={row.expected_status},observed=not-applicable"
+                return base_report
+        elif outcome == "passed":
             passed += 1
         elif outcome == "expected-fail":
             if row.expected_status == "expected-fail":

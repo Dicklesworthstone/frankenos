@@ -78,7 +78,7 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
             "detail": "instrumentation validation failed; run is did-not-run (C5)",
             "retained_blocks": len(blocks) if isinstance(blocks, list) else 0,
         }
-    if not isinstance(predeclared, int) or predeclared <= 0 or not isinstance(blocks, list):
+    if type(predeclared) is not int or predeclared <= 0 or not isinstance(blocks, list):
         return {
             "status": "failed",
             "embedding": "FixtureReadiness",
@@ -90,8 +90,19 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
     retained_blocks: list[dict[str, Any]] = []
     valid_blocks: list[dict[str, Any]] = []
     invalid_blocks: list[dict[str, Any]] = []
+    seen_inv_ids: set[str] = set()
+    seen_boot_ids: set[str] = set()
 
     for idx, blk in enumerate(blocks):
+        if not isinstance(blk, dict):
+            entry_record = {"block_index": idx, "invocation_id": None, "boot_count": 0}
+            retained_blocks.append(entry_record)
+            invalid_blocks.append({
+                **entry_record,
+                "reason": "MALFORMED_BLOCK",
+                "detail": f"block {idx} is not an object",
+            })
+            continue
         inv_id = blk.get("invocation_id")
         boots = blk.get("boots")
         entry_record = {
@@ -100,11 +111,26 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
             "boot_count": len(boots) if isinstance(boots, list) else 0,
         }
         retained_blocks.append(entry_record)
+        if not isinstance(inv_id, str) or not inv_id.strip() or inv_id in seen_inv_ids:
+            invalid_blocks.append({
+                **entry_record,
+                "reason": "ABBA_ASSIGNMENT_MISMATCH",
+                "detail": f"block {idx} missing or duplicate invocation_id {inv_id!r}",
+            })
+            continue
+        seen_inv_ids.add(inv_id)
         if not isinstance(boots, list) or len(boots) != 4:
             invalid_blocks.append({
                 **entry_record,
                 "reason": "BLOCK_INCOMPLETE_MISSING_BOOT",
                 "detail": f"block {idx} has {entry_record['boot_count']} boots, expected 4 (ABBA)",
+            })
+            continue
+        if any(not isinstance(b, dict) for b in boots):
+            invalid_blocks.append({
+                **entry_record,
+                "reason": "MALFORMED_BLOCK",
+                "detail": f"block {idx} contains non-object boot entry",
             })
             continue
 
@@ -117,17 +143,17 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
             })
             continue
 
-        # Check boot identity prefix matches assigned role AND unique boot IDs within block!
-        seen_ids: set[str] = set()
+        # Check boot identity prefix matches assigned role AND unique boot IDs across blocks!
         mismatch: str | None = None
+        block_boot_ids: set[str] = set()
         for pos, b in enumerate(boots):
             bid = b.get("boot_id")
             role = b.get("role")
             expected_prefix = f"{role}-"
-            if not isinstance(bid, str) or bid in seen_ids:
+            if not isinstance(bid, str) or not bid.strip() or bid in block_boot_ids or bid in seen_boot_ids:
                 mismatch = f"duplicate or missing boot_id at pos {pos}"
                 break
-            seen_ids.add(bid)
+            block_boot_ids.add(bid)
             if not bid.startswith(expected_prefix):
                 mismatch = f"boot_id {bid!r} assigned to role {role!r} at pos {pos}"
                 break
@@ -141,6 +167,7 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
                 "detail": mismatch,
             })
             continue
+        seen_boot_ids.update(block_boot_ids)
 
         # Check randomized lane bundle order is mirrored inside the ABBA quadruple:
         # either identical across all 4 boots or mirrored second half (L, L, rev(L), rev(L)).
@@ -203,11 +230,11 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
 
 def check_incumbent_contract(pair: dict[str, Any]) -> dict[str, Any]:
     """Verify incumbent/candidate parity strictly BEFORE computing any performance ratio."""
-    cand = pair.get("candidate", {})
-    inc = pair.get("incumbent", {})
+    cand = pair.get("candidate") if isinstance(pair, dict) and isinstance(pair.get("candidate"), dict) else {}
+    inc = pair.get("incumbent") if isinstance(pair, dict) and isinstance(pair.get("incumbent"), dict) else {}
 
     # Destructive storage preconditioning on bare metal requires explicit hardware authorization.
-    if pair.get("destructive_precondition") and not pair.get("hardware_authorized"):
+    if isinstance(pair, dict) and pair.get("destructive_precondition") and not pair.get("hardware_authorized"):
         return {
             "status": "unavailable",
             "embedding": "FixtureReadiness",
@@ -217,8 +244,21 @@ def check_incumbent_contract(pair: dict[str, Any]) -> dict[str, Any]:
             "ratio": None,
         }
 
+    cand_os = cand.get("os")
+    inc_os = inc.get("os")
+    if not isinstance(cand_os, str) or not cand_os.strip() or not isinstance(inc_os, str) or not inc_os.strip():
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "MISSING_ENVIRONMENT_METADATA",
+            "detail": "missing required field `os`",
+            "ratio_computed": False,
+            "ratio": None,
+        }
+
     # Self-speedup without live external incumbent is MAINTENANCE, never a comparative win.
-    if cand.get("os") == inc.get("os") and not pair.get("allow_maintenance_self_compare", False):
+    if cand_os == inc_os and not pair.get("allow_maintenance_self_compare", False):
         return {
             "status": "failed",
             "embedding": "FixtureReadiness",
@@ -229,21 +269,36 @@ def check_incumbent_contract(pair: dict[str, Any]) -> dict[str, Any]:
             "ratio": None,
         }
 
+    cand_dur = cand.get("durability")
+    inc_dur = inc.get("durability")
+    if not isinstance(cand_dur, str) or not cand_dur.strip() or not isinstance(inc_dur, str) or not inc_dur.strip():
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "MISSING_ENVIRONMENT_METADATA",
+            "detail": "missing required field `durability`",
+            "ratio_computed": False,
+            "ratio": None,
+        }
+
     # Asymmetric durability MUST be rejected BEFORE computing any ratio (`fos-5e0`)!
-    if cand.get("durability") != inc.get("durability"):
+    if cand_dur != inc_dur:
         return {
             "status": "failed",
             "embedding": "FixtureReadiness",
             "qualifies_product_performance": False,
             "code": "ASYMMETRIC_DURABILITY",
-            "detail": f"candidate durability={cand.get('durability')!r} != incumbent durability={inc.get('durability')!r}",
+            "detail": f"candidate durability={cand_dur!r} != incumbent durability={inc_dur!r}",
             "ratio_computed": False,
             "ratio": None,
         }
 
     # Required matched environment metadata (§30.1).
     for field in ("mitigations", "idle_state", "storage_preconditioning", "cache_state"):
-        if not cand.get(field) or not inc.get(field):
+        cv = cand.get(field)
+        iv = inc.get(field)
+        if not isinstance(cv, str) or not cv.strip() or not isinstance(iv, str) or not iv.strip():
             return {
                 "status": "failed",
                 "embedding": "FixtureReadiness",
@@ -253,19 +308,31 @@ def check_incumbent_contract(pair: dict[str, Any]) -> dict[str, Any]:
                 "ratio_computed": False,
                 "ratio": None,
             }
-        if cand.get(field) != inc.get(field):
+        if cv != iv:
             return {
                 "status": "failed",
                 "embedding": "FixtureReadiness",
                 "qualifies_product_performance": False,
                 "code": "INCUMBENT_ENV_MISMATCH",
-                "detail": f"field `{field}` mismatch: cand={cand.get(field)!r} inc={inc.get(field)!r}",
+                "detail": f"field `{field}` mismatch: cand={cv!r} inc={iv!r}",
                 "ratio_computed": False,
                 "ratio": None,
             }
 
-    # Wrong output disqualifies regardless of speed!
-    if cand.get("output_sha256") != inc.get("output_sha256"):
+    # Wrong or missing output digest disqualifies regardless of speed!
+    cand_sha = cand.get("output_sha256")
+    inc_sha = inc.get("output_sha256")
+    if not isinstance(cand_sha, str) or not cand_sha.strip() or not isinstance(inc_sha, str) or not inc_sha.strip():
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "MISSING_ENVIRONMENT_METADATA",
+            "detail": "missing required field `output_sha256`",
+            "ratio_computed": False,
+            "ratio": None,
+        }
+    if cand_sha != inc_sha:
         return {
             "status": "failed",
             "embedding": "FixtureReadiness",
@@ -306,8 +373,25 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
             "code": "INVALID_POLARITY",
         }
     predeclared = spec.get("predeclared_blocks", MIN_ABBA_BLOCKS)
+    if type(predeclared) is not int or predeclared <= 0:
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "MALFORMED_SERIES",
+            "detail": "predeclared_blocks must be a positive integer",
+        }
     pairs = spec.get("block_pairs", [])
-    max_log_sd = float(spec.get("max_log_sd", 0.25))
+    raw_sd = spec.get("max_log_sd", 0.25)
+    if type(raw_sd) not in (int, float) or not math.isfinite(raw_sd) or raw_sd < 0.0:
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "INVALID_VARIANCE_THRESHOLD",
+            "detail": f"max_log_sd must be a finite non-negative number, got {raw_sd!r}",
+        }
+    max_log_sd = float(raw_sd)
 
     if not isinstance(pairs, list) or not pairs:
         return {
@@ -330,8 +414,26 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
     ratios: list[float] = []
     log_ratios: list[float] = []
     for idx, row in enumerate(pairs):
-        inc = float(row["incumbent"])
-        cand = float(row["candidate"])
+        if not isinstance(row, dict):
+            return {
+                "status": "failed",
+                "embedding": "FixtureReadiness",
+                "qualifies_product_performance": False,
+                "code": "NON_POSITIVE_SAMPLE",
+                "detail": f"block {idx} is not an object",
+            }
+        raw_inc = row.get("incumbent")
+        raw_cand = row.get("candidate")
+        if type(raw_inc) not in (int, float) or type(raw_cand) not in (int, float):
+            return {
+                "status": "failed",
+                "embedding": "FixtureReadiness",
+                "qualifies_product_performance": False,
+                "code": "NON_POSITIVE_SAMPLE",
+                "detail": f"block {idx} has non-numeric measurement",
+            }
+        inc = float(raw_inc)
+        cand = float(raw_cand)
         if not (math.isfinite(inc) and math.isfinite(cand)) or inc <= 0.0 or cand <= 0.0:
             return {
                 "status": "failed",

@@ -220,6 +220,36 @@ class Lab07UnitTests(unittest.TestCase):
         self.assertEqual(rep_unrun["verdict"], "did_not_run")
         self.assertEqual(rep_unrun["unrun_count"], 1)
 
+        # Emitting outcome="not-applicable" on a mandatory pass row or expected-fail row must fail closed!
+        obs_na_pass = [dict(x) for x in lab07.all_passing_observations(frozen)]
+        obs_na_pass[0]["outcome"] = "not-applicable"
+        rep_na_pass = lab07.evaluate_conformance_run(roster=frozen, frozen_roster=frozen, observed_results=obs_na_pass)
+        self.assertEqual(rep_na_pass["verdict"], "failed")
+        self.assertEqual(rep_na_pass["reason_code"], "SEEDED_REGRESSION_DETECTED")
+        self.assertEqual(rep_na_pass["regression_count"], 1)
+
+        obs_na_xfail = [dict(x) for x in lab07.all_passing_observations(frozen)]
+        for item in obs_na_xfail:
+            if item["case_id"] == "t0-gvisor-statx-compat":
+                item["outcome"] = "not-applicable"
+        rep_na_xfail = lab07.evaluate_conformance_run(roster=frozen, frozen_roster=frozen, observed_results=obs_na_xfail)
+        self.assertEqual(rep_na_xfail["verdict"], "did_not_run")
+        self.assertEqual(rep_na_xfail["reason_code"], "INVALID_OUTCOME")
+
+        # Non-finite floor_pct_target (NaN) and whitespace-only decision_id must be refused before scoring.
+        rep_nan_floor = lab07.evaluate_conformance_run(
+            roster=frozen, frozen_roster=frozen, observed_results=lab07.all_passing_observations(frozen),
+            floor_pct=float("nan"),
+        )
+        self.assertFalse(rep_nan_floor["scored"])
+        self.assertEqual(rep_nan_floor["reason_code"], "FLOOR_LOWERED_WITHOUT_DECISION")
+        rep_ws_dec = lab07.evaluate_conformance_run(
+            roster=frozen, frozen_roster=frozen, observed_results=lab07.all_passing_observations(frozen),
+            floor_pct=50.0, floor_decision_id="   ",
+        )
+        self.assertFalse(rep_ws_dec["scored"])
+        self.assertEqual(rep_ws_dec["reason_code"], "FLOOR_LOWERED_WITHOUT_DECISION")
+
     def test_floor_not_met_without_regression_fails_rc1(self) -> None:
         frozen = lab07.canonical_tier0_g1_roster()
         # Simulate a decision-approved downgrade of one mandatory pass row to expected-fail:
