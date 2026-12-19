@@ -487,11 +487,20 @@ impl WitnessStore {
             .copied()
     }
 
+    fn has_damaged_commit_slot(&self) -> bool {
+        self.commit_slots
+            .iter()
+            .any(|s| s.valid_written && !s.is_intact())
+    }
+
     /// `fos-coi0` (`FOS-INV-37`): Acknowledge a `Sync` append ONLY if EVERY lower sequence `1..=seq`
     /// is flushed AND the highest intact published commitment slot covers `>= seq`!
     pub fn acknowledge_sync(&mut self, seq: u64) -> Result<(), WitnessError> {
         if seq == 0 {
             return Err(WitnessError::InvalidSequence);
+        }
+        if self.has_damaged_commit_slot() {
+            return Err(WitnessError::IntegrityRepairRequired);
         }
         let (flushed_prefix, _) = self.contiguous_flushed_prefix();
         let highest_slot = self.highest_intact_slot().map_or(0, |s| s.committed_seq);
@@ -588,10 +597,8 @@ impl WitnessStore {
     ///   (`fos-1zpm`), publishing a covering commitment slot so it is recovered EXACTLY ONCE!
     pub fn recover_after_power_loss(&mut self) -> Result<RecoveryReport, WitnessError> {
         // 1. Check for damaged commitment slot (`fos-5iim`: NEVER silently accept shorter chain!).
-        for s in &self.commit_slots {
-            if s.valid_written && !s.is_intact() {
-                return Err(WitnessError::IntegrityRepairRequired);
-            }
+        if self.has_damaged_commit_slot() {
+            return Err(WitnessError::IntegrityRepairRequired);
         }
         let best_slot = self.highest_intact_slot();
         let committed_seq = best_slot.map_or(0, |s| s.committed_seq);
@@ -647,12 +654,10 @@ impl WitnessStore {
                 break;
             }
             if let WitnessKind::EffectIntent(iid) = r.kind {
-                let resolved = self
-                    .records
-                    .as_slice()
-                    .iter()
-                    .any(|o| o.seq <= max_seq && o.kind == WitnessKind::EffectReceipt(iid));
-                if !resolved {
+                let resolved = self.records.as_slice().iter().any(|o| {
+                    o.flushed && o.seq <= max_seq && o.kind == WitnessKind::EffectReceipt(iid)
+                });
+                if !resolved && !out[..count].contains(&iid) {
                     if count >= out.len() {
                         return Err(WitnessError::InvalidConfig);
                     }
@@ -672,6 +677,9 @@ impl WitnessStore {
         cover_seq: u64,
         interrupt_mid_publish: bool,
     ) -> Result<usize, WitnessError> {
+        if self.has_damaged_commit_slot() {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
         let (flushed_seq, _) = self.contiguous_flushed_prefix();
         let committed_seq = self.highest_intact_slot().map_or(0, |s| s.committed_seq);
         if cover_seq == 0 || cover_seq > flushed_seq || cover_seq > committed_seq {
@@ -717,7 +725,7 @@ impl WitnessStore {
                     .records
                     .as_slice()
                     .iter()
-                    .any(|r| r.kind == WitnessKind::EffectReceipt(iid))
+                    .any(|r| r.flushed && r.kind == WitnessKind::EffectReceipt(iid))
                     && cnt < out.len()
                 {
                     out[cnt] = iid;
@@ -735,7 +743,7 @@ impl WitnessStore {
                     .records
                     .as_slice()
                     .iter()
-                    .any(|o| o.kind == WitnessKind::EffectReceipt(iid));
+                    .any(|o| o.flushed && o.kind == WitnessKind::EffectReceipt(iid));
                 if !resolved && !out[..cnt].contains(&iid) && cnt < out.len() {
                     out[cnt] = iid;
                     cnt += 1;
@@ -749,6 +757,9 @@ impl WitnessStore {
     /// is uncommitted/unflushed OR if any unresolved intent in `segment_id` is NOT safely captured
     /// in a COMPLETE checkpoint area!
     pub fn reclaim_segment(&mut self, segment_id: u64) -> Result<usize, WitnessError> {
+        if self.has_damaged_commit_slot() {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
         let committed_seq = self.highest_intact_slot().map_or(0, |s| s.committed_seq);
         let best_complete = self
             .checkpoints

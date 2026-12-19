@@ -832,7 +832,14 @@ impl VfsRuntime {
         if !m.server_alive || m.mount_gen != parent_key.mount_gen {
             return Err(VfsError::StaleMountGeneration);
         }
+        let parent = self.node(parent_key)?;
+        if parent.unlinked || parent.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
         let fname = FixedName::try_from_str(name)?;
+        if fname.as_str().contains('/') || fname.as_str() == "." || fname.as_str() == ".." {
+            return Err(VfsError::InvalidName);
+        }
         if let Some(hit) = self.name_cache.as_slice().iter().find(|e| {
             e.valid
                 && e.mount_id == parent_key.mount_id

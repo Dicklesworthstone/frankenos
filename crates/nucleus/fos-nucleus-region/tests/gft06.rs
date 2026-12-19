@@ -118,4 +118,147 @@ fn fos_3w5y_fos_u9oa_cross_zone_isolation_and_object_identity_magic_links() {
         procfs.read_proc_node(&fd4_handle).unwrap(),
         "/tmp/target (deleted)"
     );
+
+    // Regression (vfs): lookup_cached rejects nonexistent/file/unlinked parents and invalid names
+    // without polluting the name cache.
+    {
+        use fos_frame_sync::AllocBudget;
+        use fos_nucleus_region::vfs::{NodeKey, NodeKind, ProbeState, VfsError, VfsRuntime};
+
+        let mut alloc = AllocBudget::unlimited();
+        let mut vfs = VfsRuntime::new();
+        let root = vfs.mount_zone_root(1, 1, &mut alloc).unwrap();
+        let dir = vfs
+            .create_entry(root, "sub", 10, NodeKind::Directory, None, 0, 0, 0o755, 0, &mut alloc)
+            .unwrap();
+        let file = vfs
+            .create_entry(root, "plain", 11, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+            .unwrap();
+        let bogus_parent = NodeKey {
+            mount_id: root.mount_id,
+            mount_gen: root.mount_gen,
+            inode_id: 9999,
+            inode_gen: 1,
+        };
+        assert_eq!(
+            vfs.lookup_cached(bogus_parent, "ghost", false, &mut alloc),
+            Err(VfsError::InvalidNode)
+        );
+        assert_eq!(
+            vfs.lookup_cached(file, "child", false, &mut alloc),
+            Err(VfsError::NotDirectory)
+        );
+        for bad in [".", "..", "a/b"] {
+            assert_eq!(
+                vfs.lookup_cached(dir, bad, false, &mut alloc),
+                Err(VfsError::InvalidName)
+            );
+        }
+        assert_eq!(
+            vfs.lookup_cached(dir, "missing", false, &mut alloc),
+            Ok(ProbeState::ProvenAbsent)
+        );
+        vfs.unlink(root, "sub").unwrap();
+        assert_eq!(
+            vfs.lookup_cached(dir, "missing", false, &mut alloc),
+            Err(VfsError::NotDirectory)
+        );
+    }
+
+    // Regression (elf_loader): build_initial_stack rejects kernel-half stack_top and guard-page SP;
+    // TlsThreadRuntime::spawn_thread_tls rejects corrupt file_size > mem_size and page-0 TLS base.
+    {
+        use fos_frame_sync::AllocBudget;
+        use fos_nucleus_region::elf_loader::{
+            DEFAULT_PIE_LOAD_BIAS, ET_EXEC, ElfError, LoaderResourceLedger, PF_R, PF_X, TargetIsa,
+            TlsTemplate, TlsThreadRuntime, build_initial_stack, build_minimal_elf64_image,
+            load_static_elf64, release_staged_elf,
+        };
+
+        let mut alloc = AllocBudget::unlimited();
+        let mut ledger = LoaderResourceLedger::default();
+        let img = build_minimal_elf64_image(
+            TargetIsa::X86_64,
+            ET_EXEC,
+            0x40_0000,
+            0x1000,
+            &[0x90; 16],
+            PF_R | PF_X,
+            false,
+            false,
+            None,
+            &mut alloc,
+        )
+        .unwrap();
+        let staged = load_static_elf64(
+            img.as_slice(),
+            TargetIsa::X86_64,
+            4096,
+            DEFAULT_PIE_LOAD_BIAS,
+            false,
+            &mut ledger,
+            &mut alloc,
+        )
+        .unwrap();
+        // Kernel-half stack_top must be refused.
+        assert_eq!(
+            build_initial_stack(
+                &staged,
+                0xFFFF_8000_0000_0000,
+                &["/bin/sh"],
+                &[],
+                0x0000_7FFF_E000_0000,
+                [0xAA; 16],
+                &mut alloc,
+            )
+            .err(),
+            Some(ElfError::StackOverflow)
+        );
+        // Stack top right at 4096 overflows into the page-0 guard page and must be refused.
+        assert_eq!(
+            build_initial_stack(
+                &staged,
+                4096,
+                &["/bin/sh"],
+                &[],
+                0x0000_7FFF_E000_0000,
+                [0xAA; 16],
+                &mut alloc,
+            )
+            .err(),
+            Some(ElfError::StackOverflow)
+        );
+        release_staged_elf(staged, &mut ledger);
+
+        let mut bad_base_rt = TlsThreadRuntime::new(TargetIsa::Aarch64, 0);
+        assert_eq!(
+            bad_base_rt.spawn_thread_tls(
+                1,
+                TlsTemplate {
+                    file_offset: 0,
+                    file_size: 8,
+                    mem_size: 16,
+                    align: 16,
+                },
+                1,
+                &mut alloc,
+            ),
+            Err(ElfError::InvalidTlsTemplate)
+        );
+        let mut ok_base_rt = TlsThreadRuntime::new(TargetIsa::X86_64, 0x0000_7000_0000_0000);
+        assert_eq!(
+            ok_base_rt.spawn_thread_tls(
+                1,
+                TlsTemplate {
+                    file_offset: 0,
+                    file_size: 32,
+                    mem_size: 16,
+                    align: 16,
+                },
+                1,
+                &mut alloc,
+            ),
+            Err(ElfError::InvalidTlsTemplate)
+        );
+    }
 }

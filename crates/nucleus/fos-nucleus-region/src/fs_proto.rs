@@ -747,35 +747,61 @@ impl FsProtoMount {
                 new_name_hash,
                 inode_id,
             } => {
-                if let Some(old_pos) = self
+                let old_pos = self
                     .applied_namespace
                     .as_slice()
                     .iter()
-                    .position(|e| e.name_hash == old_name_hash)
-                {
-                    let _ = self.applied_namespace.try_swap_remove(old_pos);
-                }
-                if let Some(new_pos) = self
+                    .position(|e| e.name_hash == old_name_hash);
+                let new_pos = self
                     .applied_namespace
                     .as_slice()
                     .iter()
-                    .position(|e| e.name_hash == new_name_hash)
-                {
-                    if let Some(em) = self.applied_namespace.get_mut(new_pos) {
-                        em.inode_id = inode_id;
-                        em.created_lsn = lsn;
+                    .position(|e| e.name_hash == new_name_hash);
+                match (old_pos, new_pos) {
+                    (Some(op), None) => {
+                        if let Some(em) = self.applied_namespace.get_mut(op) {
+                            em.name_hash = new_name_hash;
+                            em.inode_id = inode_id;
+                            em.created_lsn = lsn;
+                        }
                     }
-                } else {
-                    self.applied_namespace
-                        .try_push(
-                            NamespaceEntry {
-                                name_hash: new_name_hash,
-                                inode_id,
-                                created_lsn: lsn,
-                            },
-                            budget,
-                        )
-                        .map_err(|_| FsProtoError::OutOfMemory)?;
+                    (Some(op), Some(np)) if op == np => {
+                        if let Some(em) = self.applied_namespace.get_mut(op) {
+                            em.inode_id = inode_id;
+                            em.created_lsn = lsn;
+                        }
+                    }
+                    (Some(op), Some(_)) => {
+                        let _ = self.applied_namespace.try_swap_remove(op);
+                        if let Some(np) = self
+                            .applied_namespace
+                            .as_slice()
+                            .iter()
+                            .position(|e| e.name_hash == new_name_hash)
+                            && let Some(em) = self.applied_namespace.get_mut(np)
+                        {
+                            em.inode_id = inode_id;
+                            em.created_lsn = lsn;
+                        }
+                    }
+                    (None, Some(np)) => {
+                        if let Some(em) = self.applied_namespace.get_mut(np) {
+                            em.inode_id = inode_id;
+                            em.created_lsn = lsn;
+                        }
+                    }
+                    (None, None) => {
+                        self.applied_namespace
+                            .try_push(
+                                NamespaceEntry {
+                                    name_hash: new_name_hash,
+                                    inode_id,
+                                    created_lsn: lsn,
+                                },
+                                budget,
+                            )
+                            .map_err(|_| FsProtoError::OutOfMemory)?;
+                    }
                 }
                 self.evict_negative_cache(new_name_hash);
             }
@@ -832,9 +858,20 @@ impl FsProtoMount {
         if entry.applied || self.pending_verdicts.as_slice().contains(&lsn) {
             return Err(FsProtoError::AlreadyApplied);
         }
-        self.pending_verdicts
-            .try_push(lsn, budget)
-            .map_err(|_| FsProtoError::OutOfMemory)?;
+        // Apply immediately when in-order BEFORE touching `pending_verdicts` so OOM never
+        // leaves `lsn` wedged in `pending_verdicts` (blocking retries with `AlreadyApplied`).
+        if lsn == self.applied_lsn + 1 {
+            self.apply_mutation_to_namespace(lsn, entry.staging.kind, budget)?;
+            if let Some(cm) = self.committed_log.get_mut(pos) {
+                cm.applied = true;
+                cm.apply_count += 1;
+            }
+            self.applied_lsn = lsn;
+        } else {
+            self.pending_verdicts
+                .try_push(lsn, budget)
+                .map_err(|_| FsProtoError::OutOfMemory)?;
+        }
 
         // Drain contiguous ascending LSNs strictly in order!
         loop {

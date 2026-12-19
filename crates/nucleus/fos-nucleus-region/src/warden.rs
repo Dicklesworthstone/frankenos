@@ -1151,10 +1151,13 @@ impl WardenEngine {
             });
         }
 
-        // `FOS-INV-33` (`§7.10` rule 3): while audit is degraded, refuse a new R2 or R3 permit
-        // before any decision, permit or intent exists. R0/R1 proceed, and the retry above still
-        // returns what an existing intent holds.
-        if self.audit_degraded && proposal.identity.class >= EffectClass::R2 {
+        // `FOS-INV-33` (`§7.10` rule 3): while audit is degraded, refuse a new R2, R3, or
+        // ControlAdmin permit before any decision, permit or intent exists. Bounded R0/R1
+        // proceed, and the retry above still returns what an existing intent holds.
+        if self.audit_degraded
+            && (proposal.identity.class >= EffectClass::R2
+                || proposal.identity.family == EffectFamily::ControlAdmin)
+        {
             return Err(WardenError::AuditDegraded);
         }
 
@@ -1180,7 +1183,12 @@ impl WardenEngine {
 
         // 3. Validate grant allowance BEFORE pushing permit/intent, and debit ONLY after both
         //    pushes succeed so OOM never leaks grant allowance!
-        let mut permit_expires = proposal.context.deadline_ns;
+        let mut permit_expires = match proposal.identity.commitment {
+            EffectCommitment::StreamAdmission { expiry_ns, .. } => {
+                proposal.context.deadline_ns.min(expiry_ns)
+            }
+            EffectCommitment::FrozenEffect { .. } => proposal.context.deadline_ns,
+        };
         let debit_target: Option<(bool, usize)> = if let Some(gid) = rec.pure.matched_grant_id {
             if let Some(apos) = self
                 .snapshot
@@ -1291,6 +1299,7 @@ impl WardenEngine {
                 gm.bytes_remaining -= proposal.context.qty_bytes;
                 gm.cost_remaining -= proposal.context.qty_cost;
             }
+            self.snapshot.snapshot_seq += 1;
         }
         self.next_permit_id += 1;
         self.next_intent_id += 1;

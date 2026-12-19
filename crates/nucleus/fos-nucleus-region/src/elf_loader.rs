@@ -475,6 +475,10 @@ impl InitialUserStack {
     }
 }
 
+/// Canonical 48-bit user-half ceiling for initial user stacks (rejects kernel-half addresses
+/// while allowing high-user stacks above `USER_VA_LIMIT` such as `0x0000_7FFF_FFFE_0000`).
+const USER_STACK_MAX_VA: u64 = 0x0000_8000_0000_0000;
+
 /// `fos-9wgp`: Build the exact System V initial user stack (`argc`, `argv`, `NULL`, `envp`, `NULL`,
 /// `auxv`, `AT_NULL`), handling empty argument entries cleanly and guaranteeing `initial_sp % 16 == 0`!
 #[allow(clippy::too_many_arguments)]
@@ -487,7 +491,7 @@ pub fn build_initial_stack<S: AsRef<[u8]>>(
     random_bytes: [u8; 16],
     budget: &mut AllocBudget,
 ) -> Result<InitialUserStack, ElfError> {
-    if !stack_top.is_multiple_of(16) || stack_top < 4096 {
+    if !stack_top.is_multiple_of(16) || !(4096..=USER_STACK_MAX_VA).contains(&stack_top) {
         return Err(ElfError::StackOverflow);
     }
     let mut sp = stack_top;
@@ -598,6 +602,9 @@ pub fn build_initial_stack<S: AsRef<[u8]>>(
         sp = sp.checked_sub(8).ok_or(ElfError::StackOverflow)?;
     }
     sp = sp.checked_sub(frame_bytes).ok_or(ElfError::StackOverflow)?;
+    if sp < 4096 {
+        return Err(ElfError::StackOverflow);
+    }
     if !sp.is_multiple_of(16) {
         return Err(ElfError::InvariantViolation(
             "initial_sp not 16-byte aligned",
@@ -690,7 +697,11 @@ impl TlsThreadRuntime {
         if self.threads.as_slice().iter().any(|t| t.tid == tid) {
             return Err(ElfError::InvalidThread);
         }
-        if template.align == 0 || !template.align.is_power_of_two() {
+        if template.align == 0
+            || !template.align.is_power_of_two()
+            || template.file_size > template.mem_size
+            || self.next_tls_va < 4096
+        {
             return Err(ElfError::InvalidTlsTemplate);
         }
         let align = template.align.max(16);

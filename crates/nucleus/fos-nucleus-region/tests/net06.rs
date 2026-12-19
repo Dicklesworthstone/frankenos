@@ -262,4 +262,343 @@ fn fos_9hul_fos_9vb1_unapproved_upgrade_and_warden_crash_recovery_fail_closed() 
         .expect("fresh auth after Warden recovery");
     assert_eq!(ok.resolved_endpoint_ip, [203, 0, 113, 50]);
     assert_eq!(broker.upstream_dispatches, 1);
+
+    // Regression (warden): audit_degraded blocks ControlAdmin even at R0/R1,
+    // StreamAdmission expiry caps concrete permit expiry, and grant debits advance snapshot_seq.
+    {
+        use fos_frame_sync::AllocBudget;
+        use fos_nucleus_region::warden::{
+            ApprovalGrant, DecisionContext, EffectClass, EffectCommitment, EffectFamily,
+            EffectIdentity, EffectProposal, ExecutionProvenance, IndependentReceiver,
+            MediationPosture, ResolvedTarget, RetryResolution, StandingGrant, WardenEngine,
+            WardenError, compute_identity_hash,
+        };
+
+        let mut alloc = AllocBudget::unlimited();
+        let mut eng = WardenEngine::new(5, 2, MediationPosture::HostedBrokeredEffects);
+        let mut recv = IndependentReceiver::new();
+        let base_exec = ExecutionProvenance {
+            principal_generation: 2,
+            manifest_digest: [0x11; 32],
+            execution_generation: 1,
+            full_coverage: true,
+        };
+
+        // 1. ControlAdmin tagged R0 must still fail closed with AuditDegraded when audit is degraded.
+        let admin_r0 = EffectProposal {
+            identity: EffectIdentity {
+                family: EffectFamily::ControlAdmin,
+                class: EffectClass::R0,
+                session_principal: 10,
+                session_id: 20,
+                zone_id: 1,
+                execution: base_exec,
+                target: ResolvedTarget::AdminAction {
+                    action_code: 1,
+                    target_id: 2,
+                },
+                commitment: EffectCommitment::FrozenEffect {
+                    payload_digest: [0x22; 32],
+                    payload_size: 16,
+                },
+                broker_id: 9,
+                contract_version: 1,
+            },
+            context: DecisionContext {
+                region_id: 1,
+                trace_id: 1,
+                effective_label_conf: 0,
+                effective_label_taint: 0,
+                qty_bytes: 16,
+                qty_calls: 1,
+                qty_cost: 1,
+                operation_key: [0xA1; 32],
+                has_compensation: true,
+                deadline_ns: 10_000,
+                policy_epoch: 5,
+                decision_snapshot_seq: 1,
+            },
+        };
+        eng.register_approval_grant(
+            ApprovalGrant {
+                grant_id: 1,
+                approval_id: 101,
+                identity_hash: compute_identity_hash(&admin_r0.identity),
+                session_principal: 10,
+                session_id: 20,
+                zone_id: 1,
+                broker_id: 9,
+                policy_epoch: 5,
+                principal_generation: 2,
+                execution_generation: 1,
+                human_signed_display_verified: true,
+                max_uses: 2,
+                uses_remaining: 2,
+                max_bytes: 1024,
+                bytes_remaining: 1024,
+                max_cost: 100,
+                cost_remaining: 100,
+                expires_ns: 10_000,
+                revoked: false,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+        eng.observe_audit_degraded(true);
+        assert_eq!(
+            eng.reserve_permit_and_intent(&admin_r0, 100, &mut alloc),
+            Err(WardenError::AuditDegraded)
+        );
+        eng.observe_audit_degraded(false);
+
+        // 2. StreamAdmission expiry_ns (2_000) must cap permit expiry even when deadline_ns (10_000) is longer,
+        //    and debiting the standing grant must advance snapshot_seq.
+        eng.register_standing_grant(
+            StandingGrant {
+                grant_id: 2,
+                family: EffectFamily::NetEgress,
+                session_principal: 10,
+                session_id: 20,
+                zone_id: 1,
+                broker_id: 9,
+                policy_epoch: 5,
+                principal_generation: 2,
+                requires_full_coverage: true,
+                repo_scope_filter: None,
+                max_conf: 0xFF,
+                forbidden_taint: 0,
+                max_uses: 5,
+                uses_remaining: 5,
+                max_bytes: 4096,
+                bytes_remaining: 4096,
+                max_cost: 500,
+                cost_remaining: 500,
+                expires_ns: 10_000,
+                revoked: false,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+        let snap_before = eng.capture_snapshot(&mut alloc).unwrap();
+        let stream_prop = EffectProposal {
+            identity: EffectIdentity {
+                family: EffectFamily::NetEgress,
+                class: EffectClass::R3,
+                session_principal: 10,
+                session_id: 20,
+                zone_id: 1,
+                execution: base_exec,
+                target: ResolvedTarget::NetEndpoint {
+                    pinned_addr: [0; 16],
+                    port: 443,
+                    verified_host_hash: 0xBEEF,
+                },
+                commitment: EffectCommitment::StreamAdmission {
+                    admission_nonce: 7,
+                    max_units: 10,
+                    max_bytes: 1024,
+                    max_cost: 50,
+                    expiry_ns: 2_000,
+                    revocation_gen: 1,
+                },
+                broker_id: 9,
+                contract_version: 1,
+            },
+            context: DecisionContext {
+                region_id: 1,
+                trace_id: 2,
+                effective_label_conf: 0,
+                effective_label_taint: 0,
+                qty_bytes: 64,
+                qty_calls: 1,
+                qty_cost: 5,
+                operation_key: [0xB2; 32],
+                has_compensation: true,
+                deadline_ns: 10_000,
+                policy_epoch: 5,
+                decision_snapshot_seq: 1,
+            },
+        };
+        let RetryResolution::FreshReservation {
+            permit_id,
+            intent_id,
+        } = eng
+            .reserve_permit_and_intent(&stream_prop, 1_000, &mut alloc)
+            .unwrap()
+        else {
+            panic!("expected fresh stream reservation");
+        };
+        let snap_after = eng.capture_snapshot(&mut alloc).unwrap();
+        assert!(snap_after.snapshot_seq > snap_before.snapshot_seq);
+        eng.witness_sync_intent(intent_id).unwrap();
+        assert_eq!(
+            eng.broker_dispatch(permit_id, 9, 2_500, false, 5_000, &mut recv, &mut alloc),
+            Err(WardenError::PermitExpiredOrRevoked)
+        );
+        assert!(recv.dispatches().is_empty());
+    }
+
+    // Regression (witness): unflushed EffectReceipt must not hide unresolved intents during
+    // recovery, and a damaged peer commitment slot must fail closed on acknowledge_sync/checkpoint/reclaim.
+    {
+        use fos_frame_sync::AllocBudget;
+        use fos_nucleus_region::witness::{
+            DurabilityClass, WitnessError, WitnessKind, WitnessStore,
+        };
+
+        let mut alloc = AllocBudget::unlimited();
+        let mut ws = WitnessStore::new(42, 32, 8);
+        let s1 = ws
+            .append_framed(
+                42,
+                42,
+                1,
+                1,
+                0,
+                DurabilityClass::Sync,
+                WitnessKind::EffectIntent(909),
+                b"intent-909",
+                true,
+                &mut alloc,
+            )
+            .unwrap();
+        let _ = ws.publish_commit_slot(true).unwrap();
+        let _ = ws.rotate_checkpoint(s1, false).unwrap();
+        // Append an UNFLUSHED receipt for intent 909: must NOT resolve intent 909!
+        let _ = ws
+            .append_framed(
+                42,
+                42,
+                1,
+                1,
+                0,
+                DurabilityClass::Sync,
+                WitnessKind::EffectReceipt(909),
+                b"volatile-receipt",
+                false,
+                &mut alloc,
+            )
+            .unwrap();
+        let (intents, cnt) = ws.recover_unresolved_intents();
+        assert_eq!(cnt, 1);
+        assert_eq!(intents[0], 909);
+
+        // Damage alternate commit slot -> acknowledge_sync, rotate_checkpoint, and reclaim_segment
+        // must all refuse with IntegrityRepairRequired!
+        let mut ws2 = WitnessStore::new(42, 32, 8);
+        let a1 = ws2
+            .append_framed(
+                42,
+                42,
+                1,
+                1,
+                0,
+                DurabilityClass::Sync,
+                WitnessKind::Ordinary,
+                b"g1",
+                true,
+                &mut alloc,
+            )
+            .unwrap();
+        let _ = ws2.publish_commit_slot(true).unwrap();
+        let _ = ws2
+            .append_framed(
+                42,
+                42,
+                1,
+                1,
+                0,
+                DurabilityClass::Sync,
+                WitnessKind::Ordinary,
+                b"g2",
+                true,
+                &mut alloc,
+            )
+            .unwrap();
+        let _ = ws2.publish_commit_slot(true).unwrap();
+        ws2.inject_damage_peer_slot_and_lose_tail(1).unwrap();
+        assert_eq!(
+            ws2.acknowledge_sync(a1),
+            Err(WitnessError::IntegrityRepairRequired)
+        );
+        assert_eq!(
+            ws2.rotate_checkpoint(a1, false),
+            Err(WitnessError::IntegrityRepairRequired)
+        );
+        assert_eq!(
+            ws2.reclaim_segment(1),
+            Err(WitnessError::IntegrityRepairRequired)
+        );
+    }
+
+    // Regression (fs_proto): OOM during in-order deliver_shard_verdict must not wedge the LSN in
+    // pending_verdicts, and Rename of an existing entry must update in place without extra allocation.
+    {
+        use fos_frame_sync::AllocBudget;
+        use fos_nucleus_region::fs_proto::{
+            FsProtoError, FsProtoMount, MutationKind, StagingRef,
+        };
+
+        let mut alloc = AllocBudget::unlimited();
+        let mut m = FsProtoMount::try_new(1, 4, &mut alloc).unwrap();
+        // Commit lsn 1 (Create 0x1111) and lsn 2 (Rename 0x1111 -> 0x2222).
+        let g0 = m.reserve_slot(0, 10, 0).unwrap();
+        let s0 = StagingRef::freeze(
+            1,
+            1,
+            0,
+            g0,
+            10,
+            1,
+            MutationKind::Create {
+                name_hash: 0x1111,
+                inode_id: 500,
+            },
+            0xABCD,
+            0,
+            1,
+        );
+        m.submit_prepared(s0).unwrap();
+        let (lsn1, _) = m.commit_cas(0, g0, 10, 0xABCD, &mut alloc).unwrap();
+        assert_eq!(lsn1, 1);
+
+        let g1 = m.reserve_slot(1, 11, 1).unwrap();
+        let s1 = StagingRef::freeze(
+            1,
+            1,
+            1,
+            g1,
+            11,
+            2,
+            MutationKind::Rename {
+                old_name_hash: 0x1111,
+                new_name_hash: 0x2222,
+                inode_id: 500,
+            },
+            0xDCBA,
+            0,
+            2,
+        );
+        m.submit_prepared(s1).unwrap();
+        let (lsn2, _) = m.commit_cas(1, g1, 11, 0xDCBA, &mut alloc).unwrap();
+        assert_eq!(lsn2, 2);
+
+        // Park lsn 2 out-of-order first so pending_verdicts already has capacity.
+        assert_eq!(m.deliver_shard_verdict(1, lsn2, &mut alloc), Ok(0));
+
+        // Deliver lsn 1 with a failing budget -> must fail cleanly with OutOfMemory, NOT wedge lsn 1.
+        let mut oom = AllocBudget::fail_on(1);
+        assert_eq!(
+            m.deliver_shard_verdict(0, lsn1, &mut oom),
+            Err(FsProtoError::OutOfMemory)
+        );
+        assert_eq!(m.applied_lsn(), 0);
+
+        // Retry lsn 1 with working budget -> succeeds and drains parked lsn 2 (Rename updates in place!).
+        assert_eq!(m.deliver_shard_verdict(0, lsn1, &mut alloc), Ok(2));
+        assert_eq!(m.applied_lsn(), 2);
+        assert_eq!(m.applied_lookup(0x1111), None);
+        assert_eq!(m.applied_lookup(0x2222), Some(500));
+        assert_eq!(m.sync_through(2), Ok(2));
+    }
 }
