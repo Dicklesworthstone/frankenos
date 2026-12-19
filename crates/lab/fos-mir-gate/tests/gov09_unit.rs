@@ -1103,5 +1103,17 @@ line = 2
         asm_pass.findings
     );
 
+    // 4. Diagnostic JSON parser enforces RFC 8259 control/number rules and linear UTF-8 parsing.
+    assert_eq!(
+        fos_mir_gate::json::parse(r#""café \uD83D\uDE00""#).expect("utf8 + surrogate"),
+        fos_mir_gate::json::Value::Str("café 😀".into())
+    );
+    assert!(fos_mir_gate::json::parse("\"raw\nctl\"").is_err());
+    assert!(fos_mir_gate::json::parse("01").is_err());
+    assert!(fos_mir_gate::json::parse("1.").is_err());
+    assert!(fos_mir_gate::json::parse("1e+").is_err());
+    assert!(fos_mir_gate::json::parse("1e999").is_err());
+    assert!(fos_mir_gate::json::parse("\x0c{}").is_err());
+
     let _ = fs::remove_dir_all(&dir);
 }

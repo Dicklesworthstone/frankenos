@@ -76,7 +76,9 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\n' | b'\r' | b'\t')
+        {
             self.pos += 1;
         }
     }
@@ -216,18 +218,22 @@ impl<'a> Parser<'a> {
                         _ => return Err(format!("invalid escape byte {esc}")),
                     }
                 }
-                c if c < 0x80 => out.push(c as char),
+                c if c < 0x20 => {
+                    return Err(format!("unescaped control byte 0x{c:02x}"));
+                }
                 _ => {
-                    // Decode UTF-8 sequence starting at self.pos - 1.
+                    // Consume the contiguous unescaped run in linear O(run_len) time.
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
+                    while self.pos < self.bytes.len() {
+                        let nb = self.bytes[self.pos];
+                        if nb == b'"' || nb == b'\\' || nb < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let seg = std::str::from_utf8(&self.bytes[start..self.pos])
                         .map_err(|_| "invalid utf-8 in json string".to_owned())?;
-                    let ch = rest
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "empty utf-8 char".to_owned())?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    out.push_str(seg);
                 }
             }
         }
@@ -252,15 +258,30 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err("leading zero not permitted".to_owned());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("expected digit in json number".to_owned()),
         }
         let mut is_float = false;
         if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
+            let frac_start = self.pos;
             while self.peek().is_some_and(|b| b.is_ascii_digit()) {
                 self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err("missing fractional digits in json number".to_owned());
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -269,16 +290,22 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while self.peek().is_some_and(|b| b.is_ascii_digit()) {
                 self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err("missing exponent digits in json number".to_owned());
             }
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid number utf-8".to_owned())?;
         if is_float {
-            raw.parse::<f64>()
-                .map(Value::Float)
-                .map_err(|_| "invalid float".to_owned())
+            let f = raw.parse::<f64>().map_err(|_| "invalid float".to_owned())?;
+            if !f.is_finite() {
+                return Err("non-finite float in json".to_owned());
+            }
+            Ok(Value::Float(f))
         } else {
             raw.parse::<i64>()
                 .map(Value::Int)
