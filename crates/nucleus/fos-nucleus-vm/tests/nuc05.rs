@@ -729,6 +729,123 @@ fn nuc05_limits_budget_and_allocation_failure() {
         assert_eq!(lim.vm.census(), Ok(()));
     }
 
+    // `as_clone` failing midway on OOM must leave parent frames `Mutable` and parent
+    // translations completely intact (zero premature COW freeze).
+    for nth in 1..=20 {
+        let mut c = world();
+        let child_home = c.vm.region_open(PAGE * 64, &mut alloc()).unwrap();
+        let obj_a = c
+            .vm
+            .vmo_create(c.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        let obj_b = c
+            .vm
+            .vmo_create(c.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        c.vm.vm_map(c.root, obj_a, req(BASE, 1, Perm::RW, c.owner), &mut alloc())
+            .unwrap();
+        c.vm.vm_map(
+            c.root,
+            obj_b,
+            req(BASE + 2 * PAGE, 1, Perm::RW, c.owner),
+            &mut alloc(),
+        )
+        .unwrap();
+        let fos_nucleus_vm::Resolved::Mapped { frame: fa, .. } =
+            c.vm.fault_on_cpu(0, c.space, BASE, Access::Write, &mut alloc())
+                .unwrap()
+        else {
+            panic!("expected fa");
+        };
+        let _ = c
+            .vm
+            .fault_on_cpu(0, c.space, BASE + 2 * PAGE, Access::Write, &mut alloc())
+            .unwrap();
+        let mut fail = AllocBudget::fail_on(nth);
+        let res = c.vm.as_clone(c.space, child_home, &mut fail);
+        assert_eq!(c.vm.census(), Ok(()), "as_clone census at fail_on({nth})");
+        if res.is_err() {
+            assert_eq!(res, Err(VmError::NoMemory));
+            assert_eq!(c.vm.region_charged(child_home), Some(0));
+            assert!(
+                matches!(
+                    c.vm.frame_meta(fa).unwrap().epoch,
+                    fos_nucleus_vm::FrameEpoch::Mutable { .. }
+                ),
+                "failed as_clone must not freeze parent frame at fail_on({nth})"
+            );
+            assert!(
+                c.vm.translation(c.space, BASE).is_some(),
+                "failed as_clone must not invalidate parent translation at fail_on({nth})"
+            );
+        }
+    }
+
+    // Pinning a Frozen COW frame must keep that frame alive if every mapping breaks COW,
+    // and `frame_unpin` must reclaim and refund it once the last pin drops.
+    {
+        let mut p = world();
+        let child_home = p.vm.region_open(PAGE * 64, &mut alloc()).unwrap();
+        let src = p
+            .vm
+            .vmo_create(p.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        p.vm.vm_map(p.root, src, req(BASE, 1, Perm::RW, p.owner), &mut alloc())
+            .unwrap();
+        let fos_nucleus_vm::Resolved::Mapped { frame: f0, .. } =
+            p.vm.fault(p.space, BASE, Access::Write, &mut alloc()).unwrap()
+        else {
+            panic!("expected f0");
+        };
+        let (child_space, _) = p.vm.as_clone(p.space, child_home, &mut alloc()).unwrap();
+        assert_eq!(p.vm.frame_pin(src.object, 0, &mut alloc()), Ok(f0));
+        // Both child and parent break COW away from `f0`.
+        let fos_nucleus_vm::Resolved::Mapped { frame: fc, .. } = p
+            .vm
+            .fault(child_space, BASE, Access::Write, &mut alloc())
+            .unwrap()
+        else {
+            panic!("expected child COW break");
+        };
+        let fos_nucleus_vm::Resolved::Mapped { frame: fp, .. } =
+            p.vm.fault(p.space, BASE, Access::Write, &mut alloc()).unwrap()
+        else {
+            panic!("expected parent COW break");
+        };
+        assert_ne!(fc, f0);
+        assert_ne!(fp, f0);
+        // `f0` must remain alive while pinned and pass census.
+        assert_eq!(p.vm.frame_meta(f0).map(|m| m.pin_count), Some(1));
+        assert_eq!(p.vm.census(), Ok(()));
+        let charged_before_unpin = p.vm.region_charged(p.home).unwrap();
+        assert_eq!(p.vm.frame_unpin(f0), Ok(()));
+        assert!(p.vm.frame_meta(f0).is_none());
+        assert_eq!(
+            p.vm.region_charged(p.home),
+            Some(charged_before_unpin - PAGE)
+        );
+        assert_eq!(p.vm.census(), Ok(()));
+    }
+
+    // `vmo_seal` must refuse with `Busy` while a committed frame is `Freezing` (stale remote TLB writer).
+    {
+        let mut s = world();
+        let child_home = s.vm.region_open(PAGE * 64, &mut alloc()).unwrap();
+        let src = s
+            .vm
+            .vmo_create(s.home, 1, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        s.vm.vm_map(s.root, src, req(BASE, 1, Perm::RW, s.owner), &mut alloc())
+            .unwrap();
+        let _ = s
+            .vm
+            .fault_on_cpu(1, s.space, BASE, Access::Write, &mut alloc())
+            .unwrap();
+        let _ = s.vm.vmo_clone(src, child_home, &mut alloc()).unwrap();
+        assert_eq!(s.vm.vmo_seal(src, true, &mut alloc()), Err(VmError::Busy));
+        assert_eq!(s.vm.census(), Ok(()));
+    }
+
     fos_r0w8_multi_root_atomicity_and_lock_disjointness();
 }
 

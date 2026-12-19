@@ -161,10 +161,48 @@ impl Vm {
         {
             return Err(VmError::Busy);
         }
-        // Require the translation to be installed first, or establish its required exec_gen.
-        let state = self.record_exec_pte_install(space, page, m.generation, alloc)?;
+        // Publish exec_pub and cpu_exec_sync atomically: an OOM on either map must
+        // leave both maps, next_exec_gen, and every other CPU's proofs untouched.
+        if let Some(&existing) = self.exec_pub.get(&(space.0, page))
+            && existing.mapping_gen == m.generation
+        {
+            self.cpu_exec_sync
+                .try_insert((cpu, space.0, page), existing.exec_gen, alloc)?;
+            return Ok(existing.exec_gen);
+        }
+        let next_gen = self.next_exec_gen.saturating_add(1);
+        let state = ExecPubState {
+            mapping_gen: m.generation,
+            exec_gen: next_gen,
+        };
+        let prev_cpu_sync = self.cpu_exec_sync.get(&(cpu, space.0, page)).copied();
         self.cpu_exec_sync
             .try_insert((cpu, space.0, page), state.exec_gen, alloc)?;
+        if let Err(e) = self.exec_pub.try_insert((space.0, page), state, alloc) {
+            match prev_cpu_sync {
+                Some(old) => {
+                    let _ = self.cpu_exec_sync.try_insert(
+                        (cpu, space.0, page),
+                        old,
+                        &mut AllocBudget::unlimited(),
+                    );
+                }
+                None => {
+                    self.cpu_exec_sync.remove(&(cpu, space.0, page));
+                }
+            }
+            return Err(e.into());
+        }
+        self.next_exec_gen = next_gen;
+        // A new mapping generation invalidates every other CPU's prior I-cache sync proof.
+        while let Some(&(key, _)) = self
+            .cpu_exec_sync
+            .as_slice()
+            .iter()
+            .find(|((c, s, p), _)| *c != cpu && *s == space.0 && *p == page)
+        {
+            self.cpu_exec_sync.remove(&key);
+        }
         Ok(state.exec_gen)
     }
 

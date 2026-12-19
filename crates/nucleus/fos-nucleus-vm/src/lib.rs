@@ -794,6 +794,10 @@ impl Vm {
             self.committed.remove(&key);
             let still_shared = self.committed.as_slice().iter().any(|(_, f)| *f == frame);
             if !still_shared
+                && self
+                    .frames
+                    .get(&frame)
+                    .is_some_and(|meta| meta.pin_count == 0)
                 && let Some(meta) = self.frames.remove(&frame)
                 && let Some(payer) = meta.payer
             {
@@ -948,13 +952,14 @@ impl Vm {
         if o.kind == ObjectKind::Physical || o.base.is_some() {
             return Err(VmError::Rule);
         }
-        // Plan §9.3 rule 4: reject sealing while active DMA / registered pins hold frames.
+        // Plan §9.3 rule 4: reject sealing while active DMA / registered pins hold frames
+        // or a COW freeze still has unacknowledged remote writable TLB entries.
         for &((oid, _), frame) in self.committed.as_slice() {
             if oid == source.object.0
                 && self
                     .frames
                     .get(&frame)
-                    .is_some_and(|m| m.pin_count > 0 || m.external_writers > 0)
+                    .is_some_and(|m| m.pin_count > 0 || m.external_writers > 0 || m.epoch.is_freezing())
             {
                 return Err(VmError::Busy);
             }

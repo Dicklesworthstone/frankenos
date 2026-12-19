@@ -40,6 +40,16 @@ impl Vm {
         home: RegionId,
         alloc: &mut AllocBudget,
     ) -> Result<ObjectHandle, VmError> {
+        self.vmo_clone_inner(source, home, alloc, None)
+    }
+
+    fn vmo_clone_inner(
+        &mut self,
+        source: ObjectHandle,
+        home: RegionId,
+        alloc: &mut AllocBudget,
+        mut deferred_freeze: Option<&mut FallibleVec<FrameId>>,
+    ) -> Result<ObjectHandle, VmError> {
         self.region(home)?;
         let src = *self.object(source.object).ok_or(VmError::Stale)?;
         if !source.rights.contains(Rights::READ) {
@@ -56,6 +66,7 @@ impl Vm {
             FallibleVec::default();
         let mut eager_bytes: u64 = 0;
         let mut pinned_count: usize = 0;
+        let mut unpinned_count: usize = 0;
         for &((oid, page_idx), frame) in self.committed.as_slice() {
             if oid != source.object.0 {
                 continue;
@@ -85,6 +96,7 @@ impl Vm {
                         }
                     }
                 }
+                unpinned_count += 1;
                 pages_to_clone
                     .try_push((page_idx, frame, false, meta.content, meta.no_dump), alloc)?;
             }
@@ -93,12 +105,15 @@ impl Vm {
             self.afford(home, eager_bytes)?;
         }
 
-        // Pre-reserve rollback tracking vectors BEFORE mutating `self.objects`, `self.frames`,
-        // or `self.committed` so an OOM can never drop a newly inserted entry from rollback!
+        // Pre-reserve rollback tracking vectors and any deferred-freeze queue BEFORE
+        // mutating `self.objects`, `self.frames`, or `self.committed`.
         let mut inserted_keys: FallibleVec<(usize, u64)> = FallibleVec::default();
         inserted_keys.try_reserve(pages_to_clone.len(), alloc)?;
         let mut created_frames: FallibleVec<FrameId> = FallibleVec::default();
         created_frames.try_reserve(pinned_count, alloc)?;
+        if let Some(ref mut freeze_list) = deferred_freeze {
+            freeze_list.try_reserve(unpinned_count, alloc)?;
+        }
 
         let child_id = ObjectId(self.objects.len());
         let child_obj = Object {
@@ -180,10 +195,19 @@ impl Vm {
             return Err(e);
         }
 
-        // Non-fallible phase: transition all shared unpinned parent frames into FrameEpoch COW freeze.
-        for &(_, parent_frame, is_pinned, _, _) in pages_to_clone.as_slice() {
-            if !is_pinned {
-                let _ = self.begin_cow_freeze(parent_frame)?;
+        // Non-fallible phase: either defer COW freeze until an enclosing `as_clone`
+        // finishes all fallible work, or transition shared unpinned parent frames now.
+        if let Some(freeze_list) = deferred_freeze {
+            for &(_, parent_frame, is_pinned, _, _) in pages_to_clone.as_slice() {
+                if !is_pinned {
+                    let _ = freeze_list.try_push(parent_frame, &mut AllocBudget::unlimited());
+                }
+            }
+        } else {
+            for &(_, parent_frame, is_pinned, _, _) in pages_to_clone.as_slice() {
+                if !is_pinned {
+                    let _ = self.begin_cow_freeze(parent_frame)?;
+                }
             }
         }
 
@@ -220,20 +244,40 @@ impl Vm {
         let sp = *self.space(parent_space)?;
         let root_area = *self.area(sp.root).ok_or(VmError::Stale)?;
 
-        // Preflight: check pinned external writers across every Private non-wipe mapping
-        // before creating the child space so `Busy` leaves zero side effects.
+        // Preflight: validate every Private non-wipe mapping (object kind, pinned
+        // external writers, and MAX_PENDING_CPUS freeze cap) BEFORE creating the
+        // child space so refusals leave zero side effects.
         for (_, m) in self.mappings() {
             if m.space != parent_space || m.sharing != Sharing::Private || m.wipe_on_clone {
                 continue;
             }
+            let src_obj = *self.object(m.object).ok_or(VmError::Stale)?;
+            if src_obj.kind == ObjectKind::Physical || src_obj.base.is_some() {
+                return Err(VmError::Rule);
+            }
             for &((oid, _), frame) in self.committed.as_slice() {
                 if oid == m.object.0
                     && let Some(meta) = self.frames.get(&frame)
-                    && meta.pin_count > 0
-                    && meta.external_writers > 0
-                    && !self.seeded(Seed::AllowUnstabilizedPinnedClone)
                 {
-                    return Err(VmError::Busy);
+                    if meta.pin_count > 0
+                        && meta.external_writers > 0
+                        && !self.seeded(Seed::AllowUnstabilizedPinnedClone)
+                    {
+                        return Err(VmError::Busy);
+                    }
+                    if meta.pin_count == 0 && matches!(meta.epoch, FrameEpoch::Mutable { .. }) {
+                        let mut seen = [None; MAX_PENDING_CPUS];
+                        let mut seen_len = 0usize;
+                        for t in self.active_writable_tlbs.as_slice() {
+                            if t.frame == frame && !seen[..seen_len].contains(&Some(t.cpu)) {
+                                if seen_len >= MAX_PENDING_CPUS {
+                                    return Err(VmError::Limit);
+                                }
+                                seen[seen_len] = Some(t.cpu);
+                                seen_len += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -292,8 +336,11 @@ impl Vm {
         }
 
         // Recreate mappings, cloning private objects and zero-replacing wipe_on_clone mappings.
+        // Defer `begin_cow_freeze` until ALL fallible clone steps succeed so a mid-clone
+        // refusal never freezes parent frames or invalidates parent translations.
         let mut cloned_objs: FallibleVec<(ObjectId, ObjectHandle)> = FallibleVec::default();
         let mut created_objs: FallibleVec<ObjectId> = FallibleVec::default();
+        let mut frames_to_freeze: FallibleVec<FrameId> = FallibleVec::default();
         let cleanup_clone =
             |vm: &mut Self, child_space: SpaceId, created: &FallibleVec<ObjectId>| {
                 let _ = vm.space_destroy(child_space);
@@ -353,13 +400,14 @@ impl Vm {
                     rights: m.ceiling,
                 }
             } else {
-                let cloned = match self.vmo_clone(
+                let cloned = match self.vmo_clone_inner(
                     ObjectHandle {
                         object: m.object,
                         rights: m.ceiling.union(Rights::READ),
                     },
                     child_home,
                     alloc,
+                    Some(&mut frames_to_freeze),
                 ) {
                     Ok(h) => h,
                     Err(e) => {
@@ -399,6 +447,12 @@ impl Vm {
                 cleanup_clone(self, child_space, &created_objs);
                 return Err(e);
             }
+        }
+
+        // Non-fallible commit phase: freeze all shared unpinned parent frames now that
+        // every child area, object, and mapping is committed.
+        for &frame in frames_to_freeze.as_slice() {
+            let _ = self.begin_cow_freeze(frame)?;
         }
 
         Ok((child_space, child_root))

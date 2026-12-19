@@ -203,6 +203,9 @@ impl Vm {
     }
 
     /// Release one pin on `frame`. Refuses if external writers are still active on the last pin.
+    /// If the last pin drops on a model frame that is no longer referenced by any object
+    /// (for example after all COW mappings broke away while DMA held a pin), reclaims the
+    /// frame and refunds its payer.
     pub fn frame_unpin(&mut self, frame: FrameId) -> Result<(), VmError> {
         let fg = LockKind::FrameGuard(frame);
         self.locks.acquire(fg);
@@ -214,13 +217,22 @@ impl Vm {
                     Err(VmError::Busy)
                 } else {
                     meta.pin_count -= 1;
-                    Ok(())
+                    Ok(meta.pin_count == 0)
                 }
             }
             None => Err(VmError::Stale),
         };
         self.locks.release(fg);
-        res
+        let dropped_to_zero = res?;
+        if dropped_to_zero
+            && matches!(frame, FrameId::Model(_))
+            && !self.committed.as_slice().iter().any(|(_, f)| *f == frame)
+            && let Some(removed) = self.frames.remove(&frame)
+            && let Some(payer) = removed.payer
+        {
+            self.refund(payer, removed.page_size);
+        }
+        Ok(())
     }
 
     /// Begin an external DMA/device write against a pinned frame (`fos-urkl`).
@@ -539,6 +551,7 @@ impl Vm {
                 return Err(CensusFault::FrameState(fid));
             }
             if matches!(fid, FrameId::Model(_))
+                && meta.pin_count == 0
                 && !self.committed.as_slice().iter().any(|(_, f)| *f == fid)
             {
                 return Err(CensusFault::FrameState(fid));

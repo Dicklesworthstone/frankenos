@@ -317,13 +317,18 @@ impl Vm {
                     }
                 }
             }
-            // Reclaim `old_frame` if this COW break removed the last committed reference to it.
+            // Reclaim `old_frame` if this COW break removed the last committed reference to it
+            // and no DMA/buffer pins keep it alive (`frame_unpin` reclaims once pin_count == 0).
             let old_still_referenced = self
                 .committed
                 .as_slice()
                 .iter()
                 .any(|(_, f)| *f == old_frame);
             if !old_still_referenced
+                && self
+                    .frames
+                    .get(&old_frame)
+                    .is_some_and(|meta| meta.pin_count == 0)
                 && let Some(removed) = self.frames.remove(&old_frame)
                 && let Some(payer) = removed.payer
             {
