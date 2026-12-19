@@ -58,9 +58,99 @@ fn fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest() {
     let mut meta_tampered = b1.clone();
     meta_tampered.nested_fault_metadata_only = true;
     assert_eq!(
+        meta_tampered.verify_outer("key-alpha"),
+        Err(hosted_plane::crash::CrashError::TamperedRecord)
+    );
+    assert_eq!(
         meta_tampered.open("key-alpha"),
         Err(hosted_plane::crash::CrashError::TamperedRecord)
     );
+
+    // Plan §31.5 HPKE asymmetric separation & pre-unlock outer verification:
+    // sealing uses only recipient_pk + outer_mac_key (no recipient_sk);
+    // pre-unlock verification uses only outer_mac_key; inner HPKE AEAD rejects
+    // wrong recipient_sk and tampered enc/ciphertext even if outer_mac_key matches.
+    let recipient_pk = hosted_plane::crash::SealedCrashBlob::derive_recipient_pk("key-alpha");
+    let outer_key = hosted_plane::crash::SealedCrashBlob::derive_outer_mac_key("key-alpha");
+    let asym_blob = hosted_plane::crash::SealedCrashBlob::try_seal_with_public_key(
+        &rec,
+        3,
+        &recipient_pk,
+        outer_key,
+        "seed-asym",
+    )
+    .expect("public-key HPKE crash seal");
+    assert_eq!(asym_blob.nonce_hex.len(), 64, "32-byte HPKE enc");
+    assert_eq!(asym_blob.mac_hex.len(), 64, "32-byte outer HMAC-SHA256");
+    let hdr = asym_blob
+        .verify_outer_with_key(&outer_key)
+        .expect("pre-unlock outer verify succeeds without recipient private key");
+    assert_eq!(hdr.cpu_id, 3);
+    assert_eq!(hdr.flags, 0);
+    assert_eq!(
+        asym_blob.open("key-alpha").expect("HPKE open"),
+        rec
+    );
+    assert_eq!(
+        asym_blob.open("key-beta"),
+        Err(hosted_plane::crash::CrashError::TamperedRecord)
+    );
+    // Wrong recipient_sk with valid outer_key still fails inner HPKE AEAD.
+    assert_eq!(
+        asym_blob.open_with_keys(&[0x42u8; 32], &outer_key),
+        Err(hosted_plane::crash::CrashError::TamperedRecord)
+    );
+    // Tampering HPKE enc (`nonce_hex`) or `cpu_id` fails both outer verify and open.
+    let mut enc_tampered = asym_blob.clone();
+    let enc_flip = if enc_tampered.nonce_hex.starts_with("aa") {
+        "55"
+    } else {
+        "aa"
+    };
+    enc_tampered.nonce_hex.replace_range(0..2, enc_flip);
+    assert_eq!(
+        enc_tampered.verify_outer_with_key(&outer_key),
+        Err(hosted_plane::crash::CrashError::TamperedRecord)
+    );
+    assert_eq!(
+        enc_tampered.open("key-alpha"),
+        Err(hosted_plane::crash::CrashError::TamperedRecord)
+    );
+    let mut cpu_tampered = asym_blob.clone();
+    cpu_tampered.cpu_id = 4;
+    assert_eq!(
+        cpu_tampered.verify_outer_with_key(&outer_key),
+        Err(hosted_plane::crash::CrashError::TamperedRecord)
+    );
+    // Low-order all-zero recipient public key must fail closed on arming.
+    assert!(matches!(
+        hosted_plane::crash::SealedCrashBlob::try_seal_with_public_key(
+            &rec,
+            0,
+            &[0u8; 32],
+            outer_key,
+            "seed-low-order",
+        ),
+        Err(hosted_plane::crash::CrashError::Io(_))
+    ));
+    // Oversized payload (> MAX_CRASH_PAYLOAD) fails closed without panicking.
+    let huge_payload = "X".repeat(70_000);
+    let huge_rec = hosted_plane::crash::CrashRecord::capture(
+        "crash-huge-1",
+        hosted_plane::crash::CrashKind::CoreFault,
+        "test-comp",
+        hosted_plane::crash::CrashOrigin::Boot(hosted_plane::crash::BootSlot::SlotA),
+        "TRAP",
+        1,
+        vec![],
+        1,
+        &huge_payload,
+        false,
+    );
+    assert!(matches!(
+        hosted_plane::crash::SealedCrashBlob::try_seal(&huge_rec, 0, "key-alpha", "seed-huge"),
+        Err(hosted_plane::crash::CrashError::Io(_))
+    ));
 
     // Regression: newlines, commas (Rust generic frames), pipes, and colons must round-trip
     // cleanly without corrupting framing or colliding record digests.

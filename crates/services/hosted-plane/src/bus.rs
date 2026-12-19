@@ -6016,10 +6016,22 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let clearance_s = args
-            .get("clearance")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("public");
+        let clearance_s = match args.get("clearance") {
+            None | Some(JsonValue::Null) => "public",
+            Some(v) => match v.as_str() {
+                Some(s) => s,
+                None => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "invalid `clearance` (public|operator|private_secret)",
+                        JsonValue::Null,
+                    ));
+                }
+            },
+        };
         let Some(clearance) = Self::parse_clearance(clearance_s) else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -6133,7 +6145,20 @@ impl HostedState {
         }
         // The hosted store uses a single partition. Zero is a sealing context
         // index, not an observed guest CPU.
-        let blob = SealedCrashBlob::seal(record, 0, vault_key, &record.record_digest);
+        let blob = match SealedCrashBlob::try_seal(record, 0, vault_key, &record.record_digest) {
+            Ok(blob) => blob,
+            Err(err) => {
+                let (code, msg) = Self::map_crash_err(err);
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         let part_path = match self.jail.resolve_rel("crash_partition.sealed") {
             Ok(p) => p,
             Err(e) => {
@@ -6206,10 +6231,22 @@ impl HostedState {
         surface: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
-        let slot_s = args
-            .get("active_slot")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("slot-a");
+        let slot_s = match args.get("active_slot") {
+            None | Some(JsonValue::Null) => "slot-a",
+            Some(v) => match v.as_str() {
+                Some(s) => s,
+                None => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "invalid `active_slot` (slot-a|slot-b)",
+                        JsonValue::Null,
+                    ));
+                }
+            },
+        };
         let Some(active_slot) = Self::parse_boot_slot(slot_s) else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -6220,10 +6257,22 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let replay_last = args
-            .get("replay_last")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
+        let replay_last = match args.get("replay_last") {
+            None | Some(JsonValue::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "invalid `replay_last` (expected boolean)",
+                        JsonValue::Null,
+                    ));
+                }
+            },
+        };
         let res = if replay_last {
             match self.last_sealed_blob.clone() {
                 Some(blob) => self.crashes.harvest_explicit_blob(active_slot, blob),
@@ -6271,7 +6320,23 @@ impl HostedState {
         surface: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
-        if args.get("lock").and_then(JsonValue::as_bool) == Some(true) {
+        let lock_req = match args.get("lock") {
+            None | Some(JsonValue::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "invalid `lock` (expected boolean)",
+                        JsonValue::Null,
+                    ));
+                }
+            },
+        };
+        if lock_req {
             self.crashes.lock_vault();
             return DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
@@ -6336,10 +6401,22 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let clearance_s = args
-            .get("clearance")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("operator");
+        let clearance_s = match args.get("clearance") {
+            None | Some(JsonValue::Null) => "operator",
+            Some(v) => match v.as_str() {
+                Some(s) => s,
+                None => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "invalid `clearance` (public|operator|private_secret)",
+                        JsonValue::Null,
+                    ));
+                }
+            },
+        };
         let Some(clearance) = Self::parse_clearance(clearance_s) else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -6350,10 +6427,22 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let provided_key = args
-            .get("key")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty());
+        let provided_key = match args.get("key") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => match v.as_str().filter(|s| !s.is_empty()) {
+                Some(s) => Some(s),
+                None => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "invalid `key` (expected non-empty string)",
+                        JsonValue::Null,
+                    ));
+                }
+            },
+        };
         match self
             .crashes
             .read_harvested_core_fault(crash_id, clearance, provided_key)

@@ -6,8 +6,18 @@
 use crate::json::JsonValue;
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
+use fos_kernel_crypto::blake3 as kblake3;
+use fos_kernel_crypto::crash_seal::{
+    self, COMPLETION_MARKER, CRASH_ENVELOPE_SCHEMA, CrashEnvelopeHeader, HEADER_LEN, MARKER_LEN,
+    MAX_CRASH_PAYLOAD, OUTER_MAC_LEN, PrearmedCrashSlot, PrearmedCrashSpec,
+};
+use fos_kernel_crypto::hpke::{N_ENC, N_PK, N_SK, N_T};
+use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
+use fos_kernel_crypto::x25519;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -349,8 +359,11 @@ impl CrashRecord {
 }
 
 /// Authenticated sealed crash blob written to the dedicated crash partition by a
-/// single-use per-CPU context (`fos-qzqix`). Uses deterministic BLAKE3 keystream + MAC
-/// so plaintext is completely absent on disk before vault unlock.
+/// single-use per-CPU context (`fos-qzqix`, Plan §31.5). Backed by
+/// `fos_kernel_crypto::crash_seal::PrearmedCrashSlot` (RFC 9180 HPKE Base
+/// X25519/HKDF-SHA256/ChaCha20-Poly1305 + independent outer HMAC-SHA256) so
+/// sealing requires only the recipient public key and plaintext is absent on
+/// disk before vault unlock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedCrashBlob {
     pub crash_id: String,
@@ -358,32 +371,21 @@ pub struct SealedCrashBlob {
     pub kind: CrashKind,
     pub cpu_id: u32,
     pub nested_fault_metadata_only: bool,
+    /// Hex-encoded 32-byte RFC 9180 HPKE ephemeral encapsulation (`enc`).
     pub nonce_hex: String,
+    /// Hex-encoded ChaCha20-Poly1305 ciphertext concatenated with its 16-byte inner tag.
     pub ciphertext_hex: String,
+    /// Hex-encoded 32-byte independent outer HMAC-SHA256 authenticator.
     pub mac_hex: String,
 }
 
-fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= std::hint::black_box(x ^ y);
-    }
-    std::hint::black_box(diff) == 0
-}
-
-fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = std::hint::black_box(0);
-    }
-    std::hint::black_box(buf);
-}
+const CRASH_HPKE_SK_CONTEXT: &str = "fos-hosted-crash-hpke-sk-v3";
+const CRASH_OUTER_MAC_CONTEXT: &str = "fos-hosted-crash-outer-mac-v3";
+const CRASH_PLAINTEXT_MAGIC: &str = "fos-crash-pt-v3";
 
 fn zeroize_string(s: String) {
     let mut bytes = s.into_bytes();
-    zeroize_bytes(&mut bytes);
+    wipe_bytes(&mut bytes);
 }
 
 fn push_lp_u64(buf: &mut Vec<u8>, v: u64) {
@@ -415,23 +417,63 @@ fn take_lp_str(input: &mut &[u8]) -> Option<String> {
     String::from_utf8(head.to_vec()).ok()
 }
 
-fn xor_keystream(key: &str, nonce: &str, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut domain_prefix = Vec::with_capacity(32 + key.len() + nonce.len());
-    push_lp_str(&mut domain_prefix, "fos-crash-ks-v2");
-    push_lp_str(&mut domain_prefix, key);
-    push_lp_str(&mut domain_prefix, nonce);
-    let prefix_len = domain_prefix.len();
-    for (block_idx, chunk) in (0_u64..).zip(data.chunks(32)) {
-        domain_prefix.truncate(prefix_len);
-        push_lp_u64(&mut domain_prefix, block_idx);
-        let ks = depotd::blake3::hash(&domain_prefix);
-        for (i, &b) in chunk.iter().enumerate() {
-            out.push(b ^ ks[i]);
-        }
+fn derive_recipient_sk(vault_key: &str) -> [u8; N_SK] {
+    kblake3::derive_key(CRASH_HPKE_SK_CONTEXT, vault_key.as_bytes())
+}
+
+fn derive_outer_mac_key(vault_key: &str) -> [u8; OUTER_MAC_LEN] {
+    let mut key = kblake3::derive_key(CRASH_OUTER_MAC_CONTEXT, vault_key.as_bytes());
+    if key.iter().all(|&b| b == 0) {
+        key[0] = 1;
     }
-    zeroize_bytes(&mut domain_prefix);
-    out
+    key
+}
+
+fn build_crash_spec(
+    crash_id: &str,
+    origin: CrashOrigin,
+    kind: CrashKind,
+    cpu_id: u32,
+    nested_fault_metadata_only: bool,
+) -> PrearmedCrashSpec {
+    let mut id_input = Vec::with_capacity(32 + crash_id.len());
+    push_lp_str(&mut id_input, "fos-hosted-crash-id-v3");
+    push_lp_str(&mut id_input, crash_id);
+    let build_digest = kblake3::hash(&id_input);
+    let raw_id = u64::from_le_bytes(build_digest[..8].try_into().expect("8-byte prefix"));
+    let record_id = if raw_id == 0 { 1 } else { raw_id };
+
+    let binding = origin.binding(kind);
+    let mut label_input = Vec::with_capacity(48 + binding.len() + kind.as_str().len());
+    push_lp_str(&mut label_input, "fos-hosted-crash-label-v3");
+    push_lp_str(&mut label_input, &binding);
+    push_lp_str(&mut label_input, kind.as_str());
+    label_input.push(u8::from(nested_fault_metadata_only));
+    let label_join = kblake3::hash(&label_input);
+
+    PrearmedCrashSpec {
+        boot_incarnation: 1,
+        cpu_id,
+        recipient_gen: 1,
+        record_id,
+        build_digest,
+        label_join,
+        flags: u32::from(nested_fault_metadata_only),
+    }
+}
+
+fn encode_crash_header(spec: &PrearmedCrashSpec, payload_len: u32) -> [u8; HEADER_LEN] {
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0..4].copy_from_slice(&CRASH_ENVELOPE_SCHEMA.to_le_bytes());
+    hdr[4..8].copy_from_slice(&spec.flags.to_le_bytes());
+    hdr[8..16].copy_from_slice(&spec.boot_incarnation.to_le_bytes());
+    hdr[16..20].copy_from_slice(&spec.cpu_id.to_le_bytes());
+    hdr[20..24].copy_from_slice(&spec.recipient_gen.to_le_bytes());
+    hdr[24..32].copy_from_slice(&spec.record_id.to_le_bytes());
+    hdr[32..64].copy_from_slice(&spec.build_digest);
+    hdr[64..96].copy_from_slice(&spec.label_join);
+    hdr[96..100].copy_from_slice(&payload_len.to_le_bytes());
+    hdr
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -468,31 +510,33 @@ fn from_hex_nibble(b: u8) -> Option<u8> {
 }
 
 impl SealedCrashBlob {
-    fn compute_mac(&self, vault_key: &str) -> String {
-        let mut mac_input = Vec::new();
-        push_lp_str(&mut mac_input, "fos-crash-mac-v2");
-        push_lp_str(&mut mac_input, vault_key);
-        push_lp_str(&mut mac_input, &self.crash_id);
-        push_lp_str(&mut mac_input, &self.origin.binding(self.kind));
-        push_lp_u64(&mut mac_input, u64::from(self.cpu_id));
-        mac_input.push(u8::from(self.nested_fault_metadata_only));
-        push_lp_str(&mut mac_input, &self.nonce_hex);
-        push_lp_str(&mut mac_input, &self.ciphertext_hex);
-        let mac = blake3_hex(&mac_input);
-        zeroize_bytes(&mut mac_input);
-        mac
+    /// Derive the offline X25519 recipient public key from a vault secret,
+    /// wiping the intermediate private scalar before returning.
+    pub fn derive_recipient_pk(vault_key: &str) -> [u8; N_PK] {
+        let mut sk = derive_recipient_sk(vault_key);
+        let pk = x25519::public_key(&sk);
+        wipe_bytes(&mut sk);
+        pk
     }
 
-    pub fn seal(record: &CrashRecord, cpu_id: u32, vault_key: &str, nonce_seed: &str) -> Self {
-        let mut nonce_input = Vec::new();
-        push_lp_str(&mut nonce_input, "fos-crash-nonce-v2");
-        push_lp_str(&mut nonce_input, nonce_seed);
-        push_lp_u64(&mut nonce_input, u64::from(cpu_id));
-        push_lp_str(&mut nonce_input, &record.crash_id);
-        let nonce_hex = blake3_hex(&nonce_input);
+    /// Derive the independent outer-envelope HMAC-SHA256 verification key from
+    /// a vault secret (used for pre-unlock integrity verification).
+    pub fn derive_outer_mac_key(vault_key: &str) -> [u8; OUTER_MAC_LEN] {
+        derive_outer_mac_key(vault_key)
+    }
 
+    /// Seal a crash record using a prearmed single-use `PrearmedCrashSlot`
+    /// (Plan §31.5). Requires only the recipient public key and outer MAC key —
+    /// the recipient private key is never present on the sealing path.
+    pub fn try_seal_with_public_key(
+        record: &CrashRecord,
+        cpu_id: u32,
+        recipient_pk: &[u8; N_PK],
+        outer_mac_key: [u8; OUTER_MAC_LEN],
+        nonce_seed: &str,
+    ) -> Result<Self, CrashError> {
         let mut plaintext = Vec::new();
-        push_lp_str(&mut plaintext, "fos-crash-pt-v2");
+        push_lp_str(&mut plaintext, CRASH_PLAINTEXT_MAGIC);
         push_lp_str(&mut plaintext, &record.crash_id);
         push_lp_str(&mut plaintext, &record.component);
         push_lp_str(&mut plaintext, &record.trap_or_signal);
@@ -505,34 +549,162 @@ impl SealedCrashBlob {
         push_lp_str(&mut plaintext, &record.record_digest);
         push_lp_str(&mut plaintext, &record.private_payload);
 
-        let ct = xor_keystream(vault_key, &nonce_hex, &plaintext);
-        zeroize_bytes(&mut plaintext);
-        let ciphertext_hex = bytes_to_hex(&ct);
-        let mut blob = Self {
+        let Some(env_size) = crash_seal::envelope_len(plaintext.len()) else {
+            let len = plaintext.len();
+            wipe_bytes(&mut plaintext);
+            return Err(CrashError::Io(format!(
+                "crash record payload {len} bytes exceeds MAX_CRASH_PAYLOAD ({MAX_CRASH_PAYLOAD})"
+            )));
+        };
+
+        let spec = build_crash_spec(
+            &record.crash_id,
+            record.origin,
+            record.kind,
+            cpu_id,
+            record.nested_fault_metadata_only,
+        );
+
+        let mut ikm_input = Vec::new();
+        push_lp_str(&mut ikm_input, "fos-hosted-crash-ikm-v3");
+        push_lp_str(&mut ikm_input, nonce_seed);
+        push_lp_u64(&mut ikm_input, u64::from(cpu_id));
+        push_lp_str(&mut ikm_input, &record.crash_id);
+        push_lp_str(&mut ikm_input, &record.origin.binding(record.kind));
+        push_lp_str(&mut ikm_input, &record.record_digest);
+        let mut ephemeral_ikm = kblake3::hash(&ikm_input);
+        wipe_bytes(&mut ikm_input);
+        if ephemeral_ikm.iter().all(|&b| b == 0) {
+            ephemeral_ikm[0] = 1;
+        }
+
+        let slot_res = PrearmedCrashSlot::arm(recipient_pk, spec, outer_mac_key, &ephemeral_ikm);
+        wipe_bytes(&mut ephemeral_ikm);
+        let mut slot = match slot_res {
+            Ok(slot) => slot,
+            Err(err) => {
+                wipe_bytes(&mut plaintext);
+                return Err(CrashError::Io(format!("arm crash slot: {err}")));
+            }
+        };
+
+        let mut envelope = vec![0u8; env_size];
+        let seal_res = slot.seal_into(&plaintext, &mut envelope);
+        wipe_bytes(&mut plaintext);
+        let written = seal_res.map_err(|err| CrashError::Io(format!("seal crash slot: {err}")))?;
+        if written != env_size || !slot.is_wiped() {
+            return Err(CrashError::Io(
+                "crash slot failed single-use completion invariant".into(),
+            ));
+        }
+
+        let enc_start = MARKER_LEN + HEADER_LEN;
+        let ct_start = enc_start + N_ENC;
+        let mac_start = written - OUTER_MAC_LEN;
+        Ok(Self {
             crash_id: record.crash_id.clone(),
             origin: record.origin,
             kind: record.kind,
             cpu_id,
             nested_fault_metadata_only: record.nested_fault_metadata_only,
-            nonce_hex,
-            ciphertext_hex,
-            mac_hex: String::new(),
-        };
-        blob.mac_hex = blob.compute_mac(vault_key);
-        blob
+            nonce_hex: bytes_to_hex(&envelope[enc_start..ct_start]),
+            ciphertext_hex: bytes_to_hex(&envelope[ct_start..mac_start]),
+            mac_hex: bytes_to_hex(&envelope[mac_start..written]),
+        })
     }
 
-    pub fn open(&self, vault_key: &str) -> Result<CrashRecord, CrashError> {
-        let expected_mac = self.compute_mac(vault_key);
-        if !ct_eq_bytes(expected_mac.as_bytes(), self.mac_hex.as_bytes()) {
+    /// Fallible vault-key sealing helper that derives only the public key and
+    /// outer MAC key before invoking [`Self::try_seal_with_public_key`].
+    pub fn try_seal(
+        record: &CrashRecord,
+        cpu_id: u32,
+        vault_key: &str,
+        nonce_seed: &str,
+    ) -> Result<Self, CrashError> {
+        let recipient_pk = Self::derive_recipient_pk(vault_key);
+        let outer_mac_key = derive_outer_mac_key(vault_key);
+        Self::try_seal_with_public_key(record, cpu_id, &recipient_pk, outer_mac_key, nonce_seed)
+    }
+
+    pub fn seal(record: &CrashRecord, cpu_id: u32, vault_key: &str, nonce_seed: &str) -> Self {
+        Self::try_seal(record, cpu_id, vault_key, nonce_seed)
+            .expect("hosted crash record must fit within MAX_CRASH_PAYLOAD")
+    }
+
+    fn reassemble_envelope(&self) -> Result<(Vec<u8>, usize), CrashError> {
+        let enc = hex_to_bytes(&self.nonce_hex).ok_or(CrashError::TamperedRecord)?;
+        if enc.len() != N_ENC {
             return Err(CrashError::TamperedRecord);
         }
-        let ct = hex_to_bytes(&self.ciphertext_hex).ok_or(CrashError::TamperedRecord)?;
-        let mut pt_bytes = xor_keystream(vault_key, &self.nonce_hex, &ct);
+        let ct_and_tag = hex_to_bytes(&self.ciphertext_hex).ok_or(CrashError::TamperedRecord)?;
+        if ct_and_tag.len() < N_T {
+            return Err(CrashError::TamperedRecord);
+        }
+        let payload_len = ct_and_tag.len() - N_T;
+        if payload_len > MAX_CRASH_PAYLOAD {
+            return Err(CrashError::TamperedRecord);
+        }
+        let outer_mac = hex_to_bytes(&self.mac_hex).ok_or(CrashError::TamperedRecord)?;
+        if outer_mac.len() != OUTER_MAC_LEN {
+            return Err(CrashError::TamperedRecord);
+        }
+
+        let spec = build_crash_spec(
+            &self.crash_id,
+            self.origin,
+            self.kind,
+            self.cpu_id,
+            self.nested_fault_metadata_only,
+        );
+        let header = encode_crash_header(&spec, payload_len as u32);
+        let mut envelope =
+            Vec::with_capacity(MARKER_LEN + HEADER_LEN + N_ENC + ct_and_tag.len() + OUTER_MAC_LEN);
+        envelope.extend_from_slice(&COMPLETION_MARKER);
+        envelope.extend_from_slice(&header);
+        envelope.extend_from_slice(&enc);
+        envelope.extend_from_slice(&ct_and_tag);
+        envelope.extend_from_slice(&outer_mac);
+        Ok((envelope, payload_len))
+    }
+
+    /// Pre-unlock outer verification (Plan §31.5): verifies completion marker,
+    /// header framing, and outer HMAC-SHA256 using only `outer_mac_key`
+    /// (never requires the offline recipient private key).
+    pub fn verify_outer_with_key(
+        &self,
+        outer_mac_key: &[u8; OUTER_MAC_LEN],
+    ) -> Result<CrashEnvelopeHeader, CrashError> {
+        let (envelope, _) = self.reassemble_envelope()?;
+        crash_seal::verify_outer_envelope(&envelope, outer_mac_key)
+            .map_err(|_| CrashError::TamperedRecord)
+    }
+
+    /// Pre-unlock outer verification deriving only the outer HMAC key from
+    /// `vault_key`.
+    pub fn verify_outer(&self, vault_key: &str) -> Result<CrashEnvelopeHeader, CrashError> {
+        let mut outer_mac_key = derive_outer_mac_key(vault_key);
+        let res = self.verify_outer_with_key(&outer_mac_key);
+        wipe_bytes(&mut outer_mac_key);
+        res
+    }
+
+    /// Offline recovery using explicit recipient private key and outer MAC key.
+    pub fn open_with_keys(
+        &self,
+        recipient_sk: &[u8; N_SK],
+        outer_mac_key: &[u8; OUTER_MAC_LEN],
+    ) -> Result<CrashRecord, CrashError> {
+        let (envelope, payload_len) = self.reassemble_envelope()?;
+        let mut pt_bytes = vec![0u8; payload_len];
+        let opened = crash_seal::open_envelope(&envelope, recipient_sk, outer_mac_key, &mut pt_bytes);
+        let Ok((_, written_len)) = opened else {
+            wipe_bytes(&mut pt_bytes);
+            return Err(CrashError::TamperedRecord);
+        };
         let parsed = (|| -> Option<CrashRecord> {
-            let mut cur = pt_bytes.as_slice();
+            let mut cur = &pt_bytes[..written_len];
             let magic = take_lp_str(&mut cur)?;
-            if magic != "fos-crash-pt-v2" {
+            if magic != CRASH_PLAINTEXT_MAGIC {
                 return None;
             }
             let crash_id = take_lp_str(&mut cur)?;
@@ -544,13 +716,20 @@ impl SealedCrashBlob {
             let region_id = take_lp_u64(&mut cur)?;
             let witness_seq = take_lp_u64(&mut cur)?;
             let frame_count = usize::try_from(take_lp_u64(&mut cur)?).ok()?;
-            let mut frames = Vec::with_capacity(frame_count.min(1024));
+            if frame_count > cur.len() / 8 {
+                return None;
+            }
+            let mut frames = Vec::with_capacity(frame_count);
             for _ in 0..frame_count {
                 frames.push(take_lp_str(&mut cur)?);
             }
             let record_digest = take_lp_str(&mut cur)?;
             let private_payload = take_lp_str(&mut cur)?;
             if !cur.is_empty() {
+                return None;
+            }
+            if self.nested_fault_metadata_only && (!frames.is_empty() || !private_payload.is_empty())
+            {
                 return None;
             }
             let expected_digest = CrashRecord::compute_record_digest(
@@ -564,7 +743,7 @@ impl SealedCrashBlob {
                 &frames,
                 self.nested_fault_metadata_only,
             );
-            if !ct_eq_bytes(expected_digest.as_bytes(), record_digest.as_bytes()) {
+            if !ct_eq(expected_digest.as_bytes(), record_digest.as_bytes()) {
                 return None;
             }
             Some(CrashRecord {
@@ -581,8 +760,17 @@ impl SealedCrashBlob {
                 record_digest,
             })
         })();
-        zeroize_bytes(&mut pt_bytes);
+        wipe_bytes(&mut pt_bytes);
         parsed.ok_or(CrashError::TamperedRecord)
+    }
+
+    pub fn open(&self, vault_key: &str) -> Result<CrashRecord, CrashError> {
+        let mut recipient_sk = derive_recipient_sk(vault_key);
+        let mut outer_mac_key = derive_outer_mac_key(vault_key);
+        let res = self.open_with_keys(&recipient_sk, &outer_mac_key);
+        wipe_bytes(&mut recipient_sk);
+        wipe_bytes(&mut outer_mac_key);
+        res
     }
 }
 
@@ -633,7 +821,8 @@ impl PerCpuCrashContext {
             private_payload,
             metadata_only,
         );
-        let blob = SealedCrashBlob::seal(&rec, self.cpu_id, vault_key, "core-fault");
+        let seed = format!("core-fault:{}", self.captures_sealed);
+        let blob = SealedCrashBlob::seal(&rec, self.cpu_id, vault_key, &seed);
         self.captures_sealed += 1;
         self.in_capture = false;
         blob
@@ -750,7 +939,7 @@ impl LocalCrashStore {
             return Err(CrashError::VaultLocked);
         };
         if let Some(k) = provided_key
-            && !ct_eq_bytes(k.as_bytes(), unlocked_key.as_bytes())
+            && !ct_eq(k.as_bytes(), unlocked_key.as_bytes())
         {
             return Err(CrashError::WrongVaultKey);
         }
@@ -856,12 +1045,25 @@ pub fn run_rel06_integrated(
         vault_key,
         false,
     );
-    // Persist opaque sealed blob to isolated profile jail and confirm canary is NOT in ciphertext!
+    // Persist opaque sealed blob to isolated profile jail with 0o600 mode
+    // and confirm canary is NOT in ciphertext!
     let part_path = jail.resolve_rel("crash_partition.sealed")?;
-    fs::write(&part_path, &blob.ciphertext_hex).map_err(|e| PlaneError::Io(e.to_string()))?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&part_path)
+        .and_then(|mut f| f.write_all(blob.ciphertext_hex.as_bytes()))
+        .map_err(|e| PlaneError::Io(e.to_string()))?;
+    let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(0o600));
     let sealed_on_disk =
         fs::read_to_string(&part_path).map_err(|e| PlaneError::Io(e.to_string()))?;
     let sealed_opaque = !sealed_on_disk.contains(&canary);
+    // Plan §31.5: verify outer envelope integrity BEFORE vault unlock using only the outer MAC key.
+    let outer_verified_pre_unlock = blob
+        .verify_outer(vault_key)
+        .is_ok_and(|hdr| hdr.cpu_id == 0 && hdr.flags == 0);
 
     // Nested-fault metadata-only control
     let nested_blob = cpu0.capture_core_fault(
@@ -941,12 +1143,21 @@ pub fn run_rel06_integrated(
             Some(vault_key),
         )
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
-    // Tampered sealed blob fails MAC check!
+    // Tampered sealed blob fails both pre-unlock outer verification and inner HPKE AEAD!
     let mut tampered = blob;
-    tampered.ciphertext_hex.replace_range(0..2, "ff");
-    let tamper_caught = matches!(tampered.open(vault_key), Err(CrashError::TamperedRecord));
+    let flip = if tampered.ciphertext_hex.starts_with("ff") {
+        "00"
+    } else {
+        "ff"
+    };
+    tampered.ciphertext_hex.replace_range(0..2, flip);
+    let tamper_caught = matches!(
+        tampered.verify_outer(vault_key),
+        Err(CrashError::TamperedRecord)
+    ) && matches!(tampered.open(vault_key), Err(CrashError::TamperedRecord));
 
     let fos_qzqix = sealed_opaque
+        && outer_verified_pre_unlock
         && nested_ok
         && harvested_id == "crash-core-002"
         && store.harvested_count() == 1
