@@ -53,6 +53,7 @@ pub enum SshError {
     PresenceRequiredForSecurityKey,
     KeyRevoked { generation: u64 },
     ForwardingCapabilityRequired { kind: &'static str },
+    InvalidRequest(&'static str),
     UnknownServerBanner(String),
     SessionClosed,
 }
@@ -66,6 +67,7 @@ impl fmt::Display for SshError {
             Self::ForwardingCapabilityRequired { kind } => {
                 write!(f, "{kind} port forwarding refused: missing capability")
             }
+            Self::InvalidRequest(reason) => write!(f, "invalid SSH request: {reason}"),
             Self::UnknownServerBanner(b) => write!(f, "untrusted server banner `{b}`"),
             Self::SessionClosed => write!(f, "SSH session is closed"),
         }
@@ -96,6 +98,9 @@ impl SshClientSession {
         capabilities: BTreeSet<SshCap>,
         control_master: bool,
     ) -> Result<Self, SshError> {
+        if principal.is_empty() {
+            return Err(SshError::InvalidRequest("empty principal"));
+        }
         if let Some(generation) = key_revoked_gen {
             return Err(SshError::KeyRevoked { generation });
         }
@@ -105,6 +110,9 @@ impl SshClientSession {
                 return Err(SshError::PresenceRequiredForSecurityKey);
             }
             SshKeyKind::Ed25519 { fingerprint } | SshKeyKind::SkEd25519 { fingerprint, .. } => {
+                if fingerprint.is_empty() {
+                    return Err(SshError::InvalidRequest("empty key fingerprint"));
+                }
                 fingerprint.as_str()
             }
         };
@@ -130,9 +138,32 @@ impl SshClientSession {
             return Err(SshError::SessionClosed);
         }
         let (needed, kind, port) = match req {
-            ForwardRequest::Local { bind_port, .. } => (SshCap::LocalPortForward, "local", *bind_port),
-            ForwardRequest::Remote { bind_port, .. } => (SshCap::RemotePortForward, "remote", *bind_port),
-            ForwardRequest::Dynamic { bind_port } => (SshCap::DynamicSocksForward, "dynamic", *bind_port),
+            ForwardRequest::Local {
+                bind_port,
+                target_host,
+                target_port,
+            } => {
+                if *bind_port == 0 || *target_port == 0 || target_host.is_empty() {
+                    return Err(SshError::InvalidRequest("invalid local forward endpoint"));
+                }
+                (SshCap::LocalPortForward, "local", *bind_port)
+            }
+            ForwardRequest::Remote {
+                bind_port,
+                target_host,
+                target_port,
+            } => {
+                if *bind_port == 0 || *target_port == 0 || target_host.is_empty() {
+                    return Err(SshError::InvalidRequest("invalid remote forward endpoint"));
+                }
+                (SshCap::RemotePortForward, "remote", *bind_port)
+            }
+            ForwardRequest::Dynamic { bind_port } => {
+                if *bind_port == 0 {
+                    return Err(SshError::InvalidRequest("invalid dynamic forward port"));
+                }
+                (SshCap::DynamicSocksForward, "dynamic", *bind_port)
+            }
         };
         if !self.capabilities.contains(&needed) {
             return Err(SshError::ForwardingCapabilityRequired { kind });

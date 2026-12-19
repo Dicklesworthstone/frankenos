@@ -442,6 +442,17 @@ fn fos_rlps_extended_option_boundaries_and_sha256_vectors() {
         wc_multi.stdout,
         format!("2 {}\n2 {}\n4 total\n", f1.display(), f2.display())
     );
+    // Regression: cp file onto itself MUST fail closed without truncating the file!
+    let self_cp = run_utility("cp", &[f1.display().to_string(), f1.display().to_string()], None);
+    assert_eq!(self_cp.exit_code, 1);
+    assert_eq!(fs::read_to_string(&f1).expect("f1 preserved"), "hit\nmiss\n");
+    // Regression: sha256sum - - consumes stdin only once (second - sees empty EOF)!
+    let sha_dup_stdin = run_utility("sha256sum", &["-".into(), "-".into()], Some("abc"));
+    assert_eq!(sha_dup_stdin.exit_code, 0);
+    let sha_lines: Vec<&str> = sha_dup_stdin.stdout.lines().collect();
+    assert_eq!(sha_lines.len(), 2);
+    assert_ne!(sha_lines[0], sha_lines[1]);
+    assert!(sha_lines[1].starts_with("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -536,6 +547,29 @@ fn fos_3l7v_ssh_client_logs_into_both_servers_and_refuses_ungranted_port_forward
         sess.cancel_and_close();
         assert!(sess.closed);
     }
+
+    // Regression: empty principal, empty key fingerprint, and zero forward port fail closed!
+    assert_eq!(
+        SshClientSession::connect(SshServerKind::FosSshd, "", &ed_key, None, login_only.clone(), false)
+            .unwrap_err(),
+        SshError::InvalidRequest("empty principal")
+    );
+    assert_eq!(
+        SshClientSession::connect(
+            SshServerKind::FosSshd,
+            "alice",
+            &SshKeyKind::Ed25519 { fingerprint: String::new() },
+            None,
+            login_only,
+            false,
+        )
+        .unwrap_err(),
+        SshError::InvalidRequest("empty key fingerprint")
+    );
+    assert_eq!(
+        run_utility("ssh", &["-L".into(), "0".into(), "--allow-forward".into()], None).exit_code,
+        2
+    );
 }
 
 #[test]

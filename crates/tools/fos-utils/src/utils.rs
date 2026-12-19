@@ -502,6 +502,15 @@ fn copy_tree(
         return Ok(());
     }
     ops.push(format!("copy {} -> {}", src.display(), dst.display()));
+    if let (Ok(canon_src), Ok(canon_dst)) = (fs::canonicalize(src), fs::canonicalize(dst))
+        && canon_src == canon_dst
+    {
+        return Err(format!(
+            "cannot copy `{}` onto itself (`{}`)",
+            src.display(),
+            dst.display()
+        ));
+    }
     if !dry_run {
         fs::copy(src, dst)
             .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
@@ -1630,11 +1639,17 @@ fn cmd_sha256sum(args: &[String], stdin_override: Option<&str>, json: bool) -> C
         };
         rows.push(format!("{}  -", sha256_hex(&data)));
     } else {
+        let mut stdin_consumed = false;
         for p in &files {
             if p == "-" {
-                let data = match read_stdin_bytes(stdin_override) {
-                    Ok(b) => b,
-                    Err(e) => return CmdOutput::err("sha256sum", json, 1, "IO_ERROR", &e),
+                let data = if stdin_consumed {
+                    Vec::new()
+                } else {
+                    stdin_consumed = true;
+                    match read_stdin_bytes(stdin_override) {
+                        Ok(b) => b,
+                        Err(e) => return CmdOutput::err("sha256sum", json, 1, "IO_ERROR", &e),
+                    }
                 };
                 rows.push(format!("{}  -", sha256_hex(&data)));
                 continue;
@@ -1757,6 +1772,9 @@ fn cmd_ssh(args: &[String], json: bool) -> CmdOutput {
                 let Some(port) = args.get(i).and_then(|s| s.parse::<u16>().ok()) else {
                     return CmdOutput::err("ssh", json, 2, "USAGE_ERROR", "-L requires port");
                 };
+                if port == 0 {
+                    return CmdOutput::err("ssh", json, 2, "USAGE_ERROR", "-L port must be > 0");
+                }
                 forward_local = Some(port);
             }
             "--allow-forward" => grant_forward = true,
