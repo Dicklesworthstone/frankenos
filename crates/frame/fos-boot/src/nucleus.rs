@@ -6193,10 +6193,10 @@ pub fn compose_loaded<'a>(
     for &at in initial.argv_ptrs.as_slice() {
         put(at, LOADED_NAME.as_bytes())?;
     }
-    initial.write_random_bytes(&mut bytes).map_err(|_| STACK)?;
     for (i, word) in initial.words.as_slice().iter().enumerate() {
         put(initial.initial_sp + 8 * i as u64, &word.to_le_bytes())?;
     }
+    initial.write_random_bytes(&mut bytes).map_err(|_| STACK)?;
     let image = LoadedImage {
         spans,
         stack,
@@ -6539,9 +6539,10 @@ fn run_loaded<I: LoadedIo>(
         let mut proc_rng = boot_csprng
             .as_mut()
             .map(|b| b.spawn_process_rng(KILLED_THREAD, b"nucleus.proc.v1"));
-        let at_random = proc_rng
-            .as_mut()
-            .map_or([0u8; 16], fos_kernel_crypto::csprng::ProcessCsprng::fill_at_random);
+        let at_random = proc_rng.as_mut().map_or(
+            [0u8; 16],
+            fos_kernel_crypto::csprng::ProcessCsprng::fill_at_random,
+        );
         let composed = compose_loaded(elf, isa, window, linux_personality, budget, at_random)?;
         let inst = if linux_personality {
             run_linux_instance(
@@ -6582,9 +6583,10 @@ fn run_loaded<I: LoadedIo>(
     let mut proc_rng = boot_csprng
         .as_mut()
         .map(|b| b.spawn_process_rng(LOADED_THREAD, b"nucleus.proc.v1"));
-    let at_random = proc_rng
-        .as_mut()
-        .map_or([0u8; 16], fos_kernel_crypto::csprng::ProcessCsprng::fill_at_random);
+    let at_random = proc_rng.as_mut().map_or(
+        [0u8; 16],
+        fos_kernel_crypto::csprng::ProcessCsprng::fill_at_random,
+    );
     let composed = compose_loaded(elf, isa, window, linux_personality, budget, at_random)?;
     let dead = killed.map(|instance| DeadInstance {
         handles: instance.handles,
@@ -17364,10 +17366,7 @@ mod tests {
         let random = (auxv[&25] - base) as usize;
         assert_eq!(bytes[random..random + 16], at_random_a);
         assert_eq!(linux_bytes[random..random + 16], at_random_b);
-        assert_ne!(
-            bytes[random..random + 16],
-            linux_bytes[random..random + 16]
-        );
+        assert_ne!(bytes[random..random + 16], linux_bytes[random..random + 16]);
     }
 
     #[test]
@@ -20558,11 +20557,21 @@ mod tests {
         assert_eq!(gr_a1.len(), 2);
         assert_ne!(at_a1[0], [0u8; 16]);
         assert_ne!(at_a1[1], [0u8; 16]);
-        assert_ne!(at_a1[0], at_a1[1], "two instances in one boot must differ (AT_RANDOM)");
+        assert_ne!(
+            at_a1[0], at_a1[1],
+            "two instances in one boot must differ (AT_RANDOM)"
+        );
         assert_ne!(gr_a1[0], [0u8; 32]);
         assert_ne!(gr_a1[1], [0u8; 32]);
-        assert_ne!(gr_a1[0], gr_a1[1], "two instances in one boot must differ (getrandom)");
-        assert_ne!(&gr_a1[0][..16], &at_a1[0][..], "AT_RANDOM and getrandom must be independent");
+        assert_ne!(
+            gr_a1[0], gr_a1[1],
+            "two instances in one boot must differ (getrandom)"
+        );
+        assert_ne!(
+            &gr_a1[0][..16],
+            &at_a1[0][..],
+            "AT_RANDOM and getrandom must be independent"
+        );
 
         // Same boot seed -> deterministic identical AT_RANDOM and getrandom streams.
         let mut seed_a2 = Some([0x11u8; 32]);
@@ -20622,7 +20631,11 @@ mod tests {
                 ]
             );
             assert_eq!(at_m, [[0u8; 16]]);
-            assert_eq!(gr_m, [[0xCCu8; 32]], "refused getrandom must not overwrite user buffer");
+            assert_eq!(
+                gr_m,
+                [[0xCCu8; 32]],
+                "refused getrandom must not overwrite user buffer"
+            );
         }
 
         // AArch64 getrandom (nr=278): seeded determinism, distinctness, and missing-seed refusal.
@@ -20646,13 +20659,8 @@ mod tests {
             Some(&mut arm_seed_2),
             &arm_rand_script,
         );
-        let (ram_res, sam_seen, _, gram_buf) = run_entropy_probe(
-            &arm_elf,
-            TargetIsa::Aarch64,
-            false,
-            None,
-            &arm_rand_script,
-        );
+        let (ram_res, sam_seen, _, gram_buf) =
+            run_entropy_probe(&arm_elf, TargetIsa::Aarch64, false, None, &arm_rand_script);
         assert_eq!(ra1, Ok(()));
         assert_eq!(ra2, Ok(()));
         assert_eq!(ram_res, Ok(()));
@@ -20663,7 +20671,11 @@ mod tests {
         assert_ne!(gra1[0], gra2[0]);
         assert_eq!(
             sam_seen,
-            [Seen::Start, Seen::Linux((-LINUX_EAGAIN) as u64), Seen::Retire]
+            [
+                Seen::Start,
+                Seen::Linux((-LINUX_EAGAIN) as u64),
+                Seen::Retire
+            ]
         );
         assert_eq!(gram_buf, [[0xCCu8; 32]]);
 

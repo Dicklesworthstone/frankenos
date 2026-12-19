@@ -825,7 +825,9 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     }
 
     // 3. Qualify first-boot entropy sources (§6.8 — zero constant-seed fallback!).
-    let mut rndr_words = (!cfg.disable_hw_rng && features.rndr).then(sample_rndr_words).flatten();
+    let mut rndr_words = (!cfg.disable_hw_rng && features.rndr)
+        .then(sample_rndr_words)
+        .flatten();
     let mut fw = cfg.firmware_seed.take();
     let mut seed = match condition_boot_entropy(fw, rndr_words) {
         Ok(s) => s,
@@ -964,13 +966,24 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
 
     // Exercise the live pool with the new root active and IRQs masked.
     let mut ready = MarkerBuf::<READY_CAPACITY>::sized();
-    let result = cfg
-        .frames
-        .check_bootstrap(&mut ready)
-        .and_then(|()| run_workers(&cfg, enter, timer, claimed, nic, console, &mut boot_seed, &mut ready));
+    let result = cfg.frames.check_bootstrap(&mut ready).and_then(|()| {
+        run_workers(
+            &cfg,
+            enter,
+            timer,
+            claimed,
+            nic,
+            console,
+            &mut boot_seed,
+            &mut ready,
+        )
+    });
     match result {
         Ok(()) => emit_ready(cfg.attempt, ready.as_str(), true),
-        Err(reason) => { scrub_opt_seed(&mut boot_seed); emit_ready(cfg.attempt, reason, false); }
+        Err(reason) => {
+            scrub_opt_seed(&mut boot_seed);
+            emit_ready(cfg.attempt, reason, false);
+        }
     }
     psci_system_off();
 }
@@ -1216,7 +1229,8 @@ pub type BspEntry<'a> = &'a mut dyn FnMut(
     LoadedWindow,
     &BootPages,
     Option<&mut dyn fos_frame_pci::Disk>,
-    Option<&mut dyn fos_frame_pci::Nic>, Option<&mut dyn fos_frame_pci::Console>,
+    Option<&mut dyn fos_frame_pci::Nic>,
+    Option<&mut dyn fos_frame_pci::Console>,
     &mut Option<[u8; 32]>,
 ) -> Result<(), &'static str>;
 
@@ -1230,7 +1244,8 @@ fn run_workers(
     timer: BootTimer,
     claimed: Claimed,
     nic: Claimed,
-    console: Claimed, boot_seed: &mut Option<[u8; 32]>,
+    console: Claimed,
+    boot_seed: &mut Option<[u8; 32]>,
     out: &mut MarkerBuf<READY_CAPACITY>,
 ) -> Result<(), &'static str> {
     // The first guard and all protected stores ran in the trap stage.
@@ -1355,7 +1370,9 @@ fn run_workers(
         unsafe { &*HANDOFF.get() },
         lent.as_mut().map(|d| d as &mut dyn fos_frame_pci::Disk),
         lent_nic.as_mut().map(|n| n as &mut dyn fos_frame_pci::Nic),
-        lent_console.as_mut().map(|c| c as &mut dyn fos_frame_pci::Console),
+        lent_console
+            .as_mut()
+            .map(|c| c as &mut dyn fos_frame_pci::Console),
         boot_seed,
     );
     let entered = finish_boot_seed(entered, boot_seed);
