@@ -89,7 +89,7 @@ def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | Non
     observed = cell.get("observed") or {}
     if scope == "product":
         passed, total = cell.get("cases_passed"), cell.get("cases_total")
-        if not isinstance(passed, int) or passed < 1 or passed != total or cell.get("gaps"):
+        if type(passed) is not int or type(total) is not int or passed < 1 or passed != total or cell.get("gaps"):
             return f"{passed}/{total} gaps={cell.get('gaps')}"
     elif name == "hand-worked":
         caught = set(observed.get("seeded_faults_caught") or [])
@@ -98,15 +98,24 @@ def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | Non
     elif name.startswith("objects-v1/"):
         want = dict(page_size=int(name.split("/")[1]), seeds=seeds, total_steps=seeds * STEPS_PER_SEED,
                     divergences=0, oracle_faults=0)
-        wrong = {k: observed.get(k) for k, v in want.items() if observed.get(k) != v}
+        wrong = {
+            k: observed.get(k)
+            for k, v in want.items()
+            if type(observed.get(k)) is not int or observed.get(k) != v
+        }
         if wrong:
             return f"expected {want}, observed {wrong}"
     elif name == "divergences":
         reg = observed.get("registry") or {}
         campaign = observed.get("campaign") or {}
-        if (reg.get("status") != "passed" or campaign.get("status") != "passed"
-                or observed.get("independence_errors")
-                or not all(c.get("caught") for c in observed.get("seeded_controls") or [{}])):
+        controls = observed.get("seeded_controls")
+        if (
+            not isinstance(reg, dict) or reg.get("status") != "passed"
+            or not isinstance(campaign, dict) or campaign.get("status") != "passed"
+            or observed.get("independence_errors")
+            or not isinstance(controls, list) or not controls
+            or not all(isinstance(c, dict) and c.get("caught") is True for c in controls)
+        ):
             return "registry, campaign, independence or seeded controls did not pass"
     return None
 
@@ -144,7 +153,8 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
             continue
         problem = cell_problem(identity, cell, seeds)
         if problem is not None:
-            empty = identity[0] == "product" and not cell.get("cases_passed")
+            passed = cell.get("cases_passed")
+            empty = identity[0] == "product" and (type(passed) is not int or passed <= 0)
             bad("EmptyResult" if empty else "FailedResult", cell, "passed", problem)
     for identity in EXPECTED:
         n = counts[identity]
@@ -448,12 +458,16 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
 
     def test_campaign_needs_every_operation_and_no_difference(self) -> None:
         good = _inventory()[0][_find(_inventory()[0], "nucleus", "objects-v1/4096")]["observed"]
-        for change in (dict(divergences=1), dict(oracle_faults=1), dict(seeds=4), dict(total_steps=511),
+        for change in (dict(divergences=1), dict(divergences=False), dict(oracle_faults=1),
+                       dict(oracle_faults=False), dict(seeds=4), dict(total_steps=511),
                        dict(page_size=16384)):
             cells, trees, runs = _inventory()
             cells[_find(cells, "nucleus", "objects-v1/4096")]["observed"] = dict(good, **change)
             self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "nucleus", "objects-v1/4096")],
                              change)
+        cells, trees, runs = _inventory()
+        cells[_find(cells, "product", "NUC.02")].update(cases_passed=True, cases_total=True)
+        self.assertEqual(self.codes(cells, trees, runs), [("EmptyResult", "product", "NUC.02")])
         cells, trees, runs = _inventory()
         self.assertEqual(self.codes(cells, trees, runs, seeds=16384),
                          [("FailedResult", "nucleus", "objects-v1/4096"),
@@ -470,7 +484,8 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
         good = _inventory()[0][_find(_inventory()[0], "nucleus", "divergences")]["observed"]
         for change in (dict(registry=dict(status="failed")), dict(campaign=None),
                        dict(independence_errors=["fos_nucleus import"]),
-                       dict(seeded_controls=[dict(caught=True), dict(caught=False)])):
+                       dict(seeded_controls=[dict(caught=True), dict(caught=False)]),
+                       dict(seeded_controls=[dict(caught="false")])):
             cells, trees, runs = _inventory()
             cells[_find(cells, "nucleus", "divergences")]["observed"] = dict(good, **change)
             self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "nucleus", "divergences")], change)

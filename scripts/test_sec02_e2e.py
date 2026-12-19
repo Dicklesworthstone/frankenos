@@ -88,36 +88,47 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
+def _int_at_least(p: dict[str, Any], key: str, minimum: int) -> bool:
+    val = p.get(key)
+    return type(val) is int and val >= minimum
+
+
 def validate_case_payload(case_id: str, unit: str, p: dict[str, Any]) -> str | None:
     if p.get("status") != "passed" or p.get("unit") != unit or p.get("case") != case_id:
         return f"unexpected payload: {p}"
     if case_id == "fos-gu1g-reject-capability-outside-parent-preserve-balance":
-        if not (p.get("outside_cap_refused") and p.get("parent_balance_preserved") and p.get("witness_events", 0) >= 3):
+        if not (
+            p.get("outside_cap_refused") is True
+            and p.get("parent_balance_preserved") is True
+            and _int_at_least(p, "witness_events", 3)
+        ):
             return f"missing fos-gu1g invariants: {p}"
     elif case_id == "fos-gu1g-reject-standing-grant-escalation-and-oom-rollback":
         if not (
-            p.get("standing_grant_refused")
-            and p.get("mediation_refused")
-            and p.get("attenuation_audited")
-            and p.get("oom_rolled_back")
-            and p.get("witness_events", 0) >= 6
+            p.get("standing_grant_refused") is True
+            and p.get("mediation_refused") is True
+            and p.get("attenuation_audited") is True
+            and p.get("oom_rolled_back") is True
+            and _int_at_least(p, "witness_events", 6)
         ):
             return f"missing fos-gu1g standing/mediation/OOM invariants: {p}"
     elif case_id == "fos-4gf0-refuse-clearance-elevation-and-sibling-close-isolation":
         if not (
-            p.get("elevation_refused")
-            and p.get("sibling_budget_intact")
+            p.get("elevation_refused") is True
+            and p.get("sibling_budget_intact") is True
+            and type(p.get("sibling_obligations")) is int
             and p.get("sibling_obligations") == 1
-            and p.get("seeded_fault_caught")
+            and p.get("seeded_fault_caught") is True
         ):
             return f"missing fos-4gf0 invariants: {p}"
     elif case_id == "fos-qiva4-race-limit-change-before-transfer-commit-exact-release":
         if not (
-            p.get("limit_won_vectors") == 5
+            type(p.get("limit_won_vectors")) is int
+            and p.get("limit_won_vectors") == 5
             and p.get("matched_permitted_delivered") is True
             and p.get("exact_reservation_release") is True
             and p.get("zero_unauthorized_sink") is True
-            and p.get("witness_events", 0) >= 16
+            and _int_at_least(p, "witness_events", 16)
         ):
             return f"missing fos-qiva4 limit-first race invariants: {p}"
     elif case_id == "fos-qiva4-race-transfer-commits-before-limit-change-single-decision":
@@ -126,7 +137,7 @@ def validate_case_payload(case_id: str, unit: str, p: dict[str, Any]) -> str | N
             and p.get("conflicting_limit_refused") is True
             and p.get("post_release_limit_applied") is True
             and p.get("foreign_close_conserved") is True
-            and p.get("witness_events", 0) >= 8
+            and _int_at_least(p, "witness_events", 8)
         ):
             return f"missing fos-qiva4 transfer-first race invariants: {p}"
     elif case_id == "fos-qiva4-templates-session-pair-wf3-and-rights-amplification-refusal":
@@ -135,13 +146,13 @@ def validate_case_payload(case_id: str, unit: str, p: dict[str, Any]) -> str | N
             and p.get("session_pair_isolated") is True
             and p.get("rights_amplification_refused") is True
             and p.get("permitted_scratch_delivered") is True
-            and p.get("witness_events", 0) >= 10
+            and _int_at_least(p, "witness_events", 10)
         ):
             return f"missing fos-qiva4 template/session-pair invariants: {p}"
     elif case_id == "fos-qiva4-oom-rollback-and-seeded-negative-controls":
         if not (
-            p.get("begin_oom_hits", 0) >= 1
-            and p.get("commit_oom_hits", 0) >= 1
+            _int_at_least(p, "begin_oom_hits", 1)
+            and _int_at_least(p, "commit_oom_hits", 1)
             and p.get("reservation_leak_caught") is True
             and p.get("policy_breach_caught") is True
         ):
@@ -170,11 +181,15 @@ def reconcile_events(
             "mixed_runs": [],
         }
 
-    seen_pairs = Counter((e.get("case"), e.get("attempt")) for e in events)
+    seen_pairs = Counter(
+        (e.get("case"), e.get("attempt"))
+        for e in events
+        if type(e.get("attempt")) is int
+    )
     mixed_attempts = sorted(
         f"{e.get('case')}@attempt={e.get('attempt')}"
         for e in events
-        if e.get("attempt") not in (1, 2)
+        if type(e.get("attempt")) is not int or e.get("attempt") not in (1, 2)
     )
     mixed_runs = sorted(
         {str(e.get("run")) for e in events if e.get("run") != expected_run_id}
@@ -185,6 +200,7 @@ def reconcile_events(
         if all(
             any(
                 e.get("case") == c
+                and type(e.get("attempt")) is int
                 and e.get("attempt") == a
                 and e.get("run") == expected_run_id
                 and e.get("first_divergence") is None
@@ -253,7 +269,32 @@ def run_unit_self_tests() -> int:
         base_events[:-1] + [{"run": run_id, "case": "case-b", "attempt": 3, "observed": "passed", "first_divergence": None, "leaked_canary": False}],
         run_id,
     )
-    checks.append(("refuse_mixed_attempt_number", not mixed_att["ok"] and "case-b@attempt=3" in mixed_att["mixed_attempts"]))
+    bool_att = reconcile_events(
+        expected,
+        [{"run": run_id, "case": "case-a", "attempt": True, "observed": "passed", "first_divergence": None, "leaked_canary": False}] + base_events[1:],
+        run_id,
+    )
+    bad_bool_payload = validate_case_payload(
+        "fos-gu1g-reject-capability-outside-parent-preserve-balance",
+        "fos-gu1g",
+        {"status": "passed", "unit": "fos-gu1g", "case": "fos-gu1g-reject-capability-outside-parent-preserve-balance",
+         "outside_cap_refused": "false", "parent_balance_preserved": True, "witness_events": 3},
+    )
+    bad_int_payload = validate_case_payload(
+        "fos-qiva4-oom-rollback-and-seeded-negative-controls",
+        "fos-qiva4",
+        {"status": "passed", "unit": "fos-qiva4", "case": "fos-qiva4-oom-rollback-and-seeded-negative-controls",
+         "begin_oom_hits": True, "commit_oom_hits": True, "reservation_leak_caught": True, "policy_breach_caught": True},
+    )
+    checks.append((
+        "refuse_mixed_attempt_number",
+        not mixed_att["ok"]
+        and "case-b@attempt=3" in mixed_att["mixed_attempts"]
+        and not bool_att["ok"]
+        and "case-a@attempt=True" in bool_att["mixed_attempts"]
+        and bad_bool_payload is not None
+        and bad_int_payload is not None,
+    ))
     mixed_run = reconcile_events(
         expected,
         base_events[:-1] + [{**base_events[-1], "run": "foreign-run-id"}],

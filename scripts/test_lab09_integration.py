@@ -120,31 +120,40 @@ def cell_problem(identity: tuple[str, str], cell: dict, seed: int, iterations: i
                 return f"frm01 mismatches={observed.get('mismatches')} subs={subs}"
     elif name == "boot_info-efi":
         layouts = observed.get("layouts") or {}
-        if observed.get("divergences", 0) != 0:
-            return f"divergences={observed.get('divergences')}"
+        if not isinstance(layouts, dict):
+            return f"malformed layouts={layouts!r}"
+        div = observed.get("divergences")
+        if type(div) is not int or div != 0:
+            return f"divergences={div}"
         for key in LAYOUT_KEYS:
             row = layouts.get(key)
             if not isinstance(row, dict):
                 return f"missing layout {key}"
+            cases_run = row.get("cases_run")
+            accepted = row.get("accepted")
+            rejected = row.get("rejected")
             if (
                 row.get("status") != "passed"
                 or row.get("target") != "fos-boot"
-                or row.get("cases_run") != EXPECTED_EFI_CASES_PER_LAYOUT
-                or not (0 < (row.get("accepted") or 0) < EXPECTED_EFI_CASES_PER_LAYOUT)
-                or (row.get("accepted") or 0) + (row.get("rejected") or 0) != EXPECTED_EFI_CASES_PER_LAYOUT
+                or type(cases_run) is not int or cases_run != EXPECTED_EFI_CASES_PER_LAYOUT
+                or type(accepted) is not int or type(rejected) is not int
+                or not (0 < accepted < EXPECTED_EFI_CASES_PER_LAYOUT)
+                or accepted + rejected != EXPECTED_EFI_CASES_PER_LAYOUT
             ):
                 return f"layout {key} invalid: {row}"
         if observed.get("legacy_substitution_refused") is not True:
             return f"legacy_substitution_refused={observed.get('legacy_substitution_refused')}"
     elif name == "handle_ops-campaign":
         corpus = observed.get("corpus") or {}
-        cov = corpus.get("coverage") or {}
+        cov = corpus.get("coverage") if isinstance(corpus, dict) else None
+        cov = cov if isinstance(cov, dict) else {}
         if (
-            corpus.get("status") != "passed"
-            or corpus.get("cases_run", 0) < 5
+            not isinstance(corpus, dict)
+            or corpus.get("status") != "passed"
+            or type(corpus.get("cases_run")) is not int or corpus["cases_run"] < 5
             or corpus.get("mismatches")
-            or cov.get("targets_total") != 2
-            or cov.get("targets_covered") != 2
+            or type(cov.get("targets_total")) is not int or cov.get("targets_total") != 2
+            or type(cov.get("targets_covered")) is not int or cov.get("targets_covered") != 2
             or cov.get("unfuzzed_targets")
         ):
             return f"corpus invalid: {corpus}"
@@ -152,10 +161,12 @@ def cell_problem(identity: tuple[str, str], cell: dict, seed: int, iterations: i
             return f"unfuzzed_target_refused={observed.get('unfuzzed_target_refused')}"
         camp = observed.get("campaign") or {}
         if (
-            camp.get("status") != "passed"
-            or camp.get("seed") != seed
-            or camp.get("iterations") != iterations
-            or not re.fullmatch(r"[0-9a-f]{64}", str(camp.get("campaign_digest", "")))
+            not isinstance(camp, dict)
+            or camp.get("status") != "passed"
+            or type(camp.get("seed")) is not int or camp.get("seed") != seed
+            or type(camp.get("iterations")) is not int or camp.get("iterations") != iterations
+            or not isinstance(camp.get("campaign_digest"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", camp["campaign_digest"])
         ):
             return f"campaign invalid: {camp}"
         for target in ("boot_info", "handle_ops"):
@@ -221,7 +232,7 @@ def match_inventory(
         problem = cell_problem(identity, cell, seed, iterations)
         if problem is not None:
             passed = cell.get("cases_passed")
-            empty = identity[0] in ("product", "readiness") and (not isinstance(passed, int) or passed <= 0)
+            empty = identity[0] in ("product", "readiness") and (type(passed) is not int or passed <= 0)
             bad("EmptyResult" if empty else "FailedResult", cell, "passed", problem)
 
     for identity in EXPECTED:
@@ -902,6 +913,18 @@ class Lab09IntegrationUnitTests(unittest.TestCase):
         cells, trees, runs = _inventory()
         idx = _find(cells, "fuzz", "boot_info-efi")
         cells[idx]["observed"] = dict(cells[idx]["observed"], divergences=1)
+        self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "fuzz", "boot_info-efi")])
+
+        cells, trees, runs = _inventory()
+        idx = _find(cells, "fuzz", "boot_info-efi")
+        obs_no_div = dict(cells[idx]["observed"])
+        obs_no_div.pop("divergences", None)
+        cells[idx]["observed"] = obs_no_div
+        self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "fuzz", "boot_info-efi")])
+
+        cells, trees, runs = _inventory()
+        idx = _find(cells, "fuzz", "boot_info-efi")
+        cells[idx]["observed"] = dict(cells[idx]["observed"], divergences=False)
         self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "fuzz", "boot_info-efi")])
 
         cells, trees, runs = _inventory()

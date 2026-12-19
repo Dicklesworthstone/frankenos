@@ -191,8 +191,9 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
             continue
         if kind == "product":
             passed, total = cell.get("cases_passed"), cell.get("cases_total")
-            if not isinstance(passed, int) or passed < 1 or passed != total or cell.get("gaps"):
-                bad("EmptyResult" if not passed else "FailedResult", cell,
+            if type(passed) is not int or type(total) is not int or passed < 1 or passed != total or cell.get("gaps"):
+                empty = type(passed) is not int or passed <= 0
+                bad("EmptyResult" if empty else "FailedResult", cell,
                     "every case passed, at least one, no gaps", f"{passed}/{total} gaps={cell.get('gaps')}")
     for subject in SUBJECTS:
         for kind in KINDS:
@@ -262,13 +263,23 @@ def replay(binary: Path, args: list[str]) -> dict[str, object]:
     cmd = [str(binary), *args]
     outs = [subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=120) for _ in range(2)]
     first, second = outs[0].stdout, outs[1].stdout
-    steps = json.loads(first).get("steps", []) if outs[0].returncode == 0 and first.strip() else []
-    perturbed = perturb(steps)
-    return dict(command=cmd, identical=first == second and outs[0].returncode == outs[1].returncode == 0,
-                steps=len(steps), sha256=sha256_bytes(first),
-                replay_difference=first_step_difference(steps, json.loads(second).get("steps", []))
-                if second.strip() and outs[1].returncode == 0 else "replay failed",
-                perturbed_first_difference=first_step_difference(steps, perturbed))
+    def _steps(raw: bytes, rc: int) -> list | None:
+        if rc != 0 or not raw.strip():
+            return None
+        try:
+            obj = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        steps_val = obj.get("steps") if isinstance(obj, dict) else None
+        return steps_val if isinstance(steps_val, list) else None
+    steps = _steps(first, outs[0].returncode)
+    second_steps = _steps(second, outs[1].returncode)
+    perturbed = perturb(steps or [])
+    return dict(command=cmd, identical=first == second and outs[0].returncode == outs[1].returncode == 0 and steps is not None,
+                steps=len(steps) if steps is not None else 0, sha256=sha256_bytes(first),
+                replay_difference=first_step_difference(steps, second_steps)
+                if steps is not None and second_steps is not None else "replay failed",
+                perturbed_first_difference=first_step_difference(steps or [], perturbed))
 
 
 def scratch_dir(run_id: str, prefix: str = "lab10-integration") -> Path:
@@ -469,6 +480,9 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
         self.assertEqual(self.codes(cells, trees, runs), [("EmptyResult", "FRM.18", "product"),
                                                           ("FailedResult", "NUC.01", "product"),
                                                           ("FailedResult", "NUC.02", "product")])
+        cells_bool, trees_b, runs_b = _cells()
+        cells_bool[0] = dict(cells_bool[0], cases_passed=True, cases_total=True)
+        self.assertEqual(self.codes(cells_bool, trees_b, runs_b), [("EmptyResult", "FRM.18", "product")])
 
     def test_manifest_subjects_reconcile_and_a_new_subject_needs_a_result(self) -> None:
         self.assertEqual(manifest_mismatches(MANIFEST.read_text(encoding="utf-8")), [])

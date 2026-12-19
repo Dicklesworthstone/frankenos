@@ -107,8 +107,9 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
             continue
         if identity[0] == "product":
             passed, total = cell.get("cases_passed"), cell.get("cases_total")
-            if not isinstance(passed, int) or passed < 1 or passed != total or cell.get("gaps"):
-                bad("EmptyResult" if not passed else "FailedResult", cell,
+            if type(passed) is not int or type(total) is not int or passed < 1 or passed != total or cell.get("gaps"):
+                empty = type(passed) is not int or passed <= 0
+                bad("EmptyResult" if empty else "FailedResult", cell,
                     "every case passed, at least one, no gaps", f"{passed}/{total} gaps={cell.get('gaps')}")
     for identity in EXPECTED:
         n = counts[identity]
@@ -159,9 +160,13 @@ def nucleus_cells(report: dict | None, context: dict) -> list[dict]:
 def clean_cell(report: dict | None, seeds: int, context: dict) -> list[dict]:
     if not report or report.get("check") != "objects-v1-diff":
         return []
-    clean = (report.get("status") == "passed" and report.get("divergences") == 0
-             and report.get("oracle_faults") == 0 and report.get("seeds") == seeds
-             and report.get("total_steps") == seeds * STEPS_PER_SEED)
+    clean = (
+        report.get("status") == "passed"
+        and type(report.get("divergences")) is int and report.get("divergences") == 0
+        and type(report.get("oracle_faults")) is int and report.get("oracle_faults") == 0
+        and type(report.get("seeds")) is int and report.get("seeds") == seeds
+        and type(report.get("total_steps")) is int and report.get("total_steps") == seeds * STEPS_PER_SEED
+    )
     return [dict(context, scope="nucleus", name="clean", producer=OBJECTS_V1,
                  status="passed" if clean else "failed",
                  observed={k: report.get(k) for k in ("seeds", "total_steps", "divergences", "oracle_faults")})]
@@ -463,10 +468,15 @@ class Lab04IntegrationUnitTests(unittest.TestCase):
         good = dict(check="objects-v1-diff", status="passed", seeds=8, total_steps=8 * STEPS_PER_SEED,
                     divergences=0, oracle_faults=0)
         self.assertEqual(clean_cell(good, 8, {})[0]["status"], "passed")
-        for bad in (dict(good, divergences=1), dict(good, oracle_faults=2), dict(good, total_steps=1),
+        for bad in (dict(good, divergences=1), dict(good, divergences=False), dict(good, oracle_faults=2),
+                    dict(good, oracle_faults=False), dict(good, total_steps=1),
                     dict(good, seeds=4), dict(good, status="failed")):
             self.assertEqual(clean_cell(bad, 8, {})[0]["status"], "failed")
         self.assertEqual(clean_cell(None, 8, {}), [])
+
+        cells, trees, runs = _inventory()
+        cells[_find(cells, "product", "FRM.18")].update(cases_passed=True, cases_total=True)
+        self.assertEqual(self.codes(cells, trees, runs), [("EmptyResult", "product", "FRM.18")])
 
 
 if __name__ == "__main__":

@@ -100,11 +100,15 @@ def reconcile_events(
             "mixed_runs": [],
         }
 
-    seen_pairs = Counter((e.get("case"), e.get("attempt")) for e in events)
+    seen_pairs = Counter(
+        (e.get("case"), e.get("attempt"))
+        for e in events
+        if type(e.get("attempt")) is int
+    )
     mixed_attempts = sorted(
         f"{e.get('case')}@attempt={e.get('attempt')}"
         for e in events
-        if e.get("attempt") not in (1, 2)
+        if type(e.get("attempt")) is not int or e.get("attempt") not in (1, 2)
     )
     mixed_runs = sorted(
         {str(e.get("run")) for e in events if e.get("run") != expected_run_id}
@@ -115,6 +119,7 @@ def reconcile_events(
         if all(
             any(
                 e.get("case") == c
+                and type(e.get("attempt")) is int
                 and e.get("attempt") == a
                 and e.get("run") == expected_run_id
                 and e.get("first_divergence") is None
@@ -199,6 +204,11 @@ def run_unit_self_tests() -> int:
             not reconcile_events(
                 expected,
                 base[:-1] + [{**base[-1], "attempt": 3}],
+                run_id,
+            )["ok"]
+            and not reconcile_events(
+                expected,
+                [{**base[0], "attempt": True}] + base[1:],
                 run_id,
             )["ok"],
         ),

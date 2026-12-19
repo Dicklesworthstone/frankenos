@@ -127,14 +127,27 @@ def cell_problem(identity: tuple[str, str], cell: dict) -> str | None:
         or passed < floor
     ):
         return f"cases {passed}/{total} (floor {floor})"
-    if cell.get("cases_failed", 0) not in (0, None) or cell.get("cases_unrun", 0) not in (0, None):
-        return f"failed={cell.get('cases_failed')} unrun={cell.get('cases_unrun')}"
+    c_failed = cell.get("cases_failed")
+    c_unrun = cell.get("cases_unrun")
+    if (
+        (c_failed is not None and (type(c_failed) is not int or c_failed != 0))
+        or (c_unrun is not None and (type(c_unrun) is not int or c_unrun != 0))
+    ):
+        return f"failed={c_failed} unrun={c_unrun}"
     if cell.get("gaps"):
         return f"gaps={cell.get('gaps')}"
     observed = cell.get("observed") or {}
+    if not isinstance(observed, dict):
+        return f"malformed observed={observed!r}"
     if scope == "readiness":
         rec = observed.get("reconciliation") or {}
-        if rec.get("ok") is not True or rec.get("passed") != floor or rec.get("failed") != 0 or rec.get("unrun") != 0:
+        if (
+            not isinstance(rec, dict)
+            or rec.get("ok") is not True
+            or type(rec.get("passed")) is not int or rec.get("passed") != floor
+            or type(rec.get("failed")) is not int or rec.get("failed") != 0
+            or type(rec.get("unrun")) is not int or rec.get("unrun") != 0
+        ):
             return f"reconciliation={rec}"
         if observed.get("evidence_class") != "Simulated+Static":
             return f"unexpected readiness evidence_class={observed.get('evidence_class')}"
@@ -147,7 +160,13 @@ def cell_problem(identity: tuple[str, str], cell: dict) -> str | None:
             return f"stack {depth}/{budget}"
     elif name == "LAB.06":
         rec = observed.get("reconciliation") or {}
-        if rec.get("ok") is not True or rec.get("passed", 0) < floor or observed.get("missing_lanes"):
+        if (
+            not isinstance(rec, dict)
+            or rec.get("ok") is not True
+            or type(rec.get("passed")) is not int
+            or rec["passed"] < floor
+            or observed.get("missing_lanes")
+        ):
             return f"lab06 reconciliation={rec} missing={observed.get('missing_lanes')}"
     elif name == "BootInfo-Fuzz":
         if observed.get("invalid_terminals") or observed.get("failures") or observed.get("unrun"):
@@ -200,7 +219,7 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
         problem = cell_problem(identity, cell)
         if problem is not None:
             passed = cell.get("cases_passed")
-            empty = not isinstance(passed, int) or passed <= 0
+            empty = type(passed) is not int or passed <= 0
             bad("EmptyResult" if empty else "FailedResult", cell, "passed", problem)
 
     for identity in EXPECTED:
@@ -743,6 +762,10 @@ class Frm01IntegrationUnitTests(unittest.TestCase):
         cells, trees, runs = _inventory()
         cells[_find(cells, "product", "FRM.02")]["leaked_canary"] = True
         self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "product", "FRM.02")])
+
+        cells, trees, runs = _inventory()
+        cells[_find(cells, "product", "BootInfo-Fuzz")]["cases_failed"] = False
+        self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "product", "BootInfo-Fuzz")])
 
 
 if __name__ == "__main__":
