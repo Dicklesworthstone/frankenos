@@ -1078,7 +1078,9 @@ impl HostedState {
                             ("effect_repeated", JsonValue::Bool(false)),
                             ("receipt", receipt),
                         ]);
-                        DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, data))
+                        DispatchOutcome::Reply(Self::ok_envelope(
+                            request_id, posture, surface, data,
+                        ))
                     }
                     None => DispatchOutcome::Reply(Self::ok_envelope(
                         request_id,
@@ -1265,7 +1267,14 @@ impl HostedState {
                             .get("reset_view")
                             .and_then(JsonValue::as_bool)
                             .unwrap_or(false);
-                        query_workspace_records(&prof_root, Some(principal), kind, agent, path, reset_view)
+                        query_workspace_records(
+                            &prof_root,
+                            Some(principal),
+                            kind,
+                            agent,
+                            path,
+                            reset_view,
+                        )
                     }
                     "workspace.budget.carve" => {
                         let agent = args
@@ -1296,11 +1305,16 @@ impl HostedState {
                     }
                     "workspace.lease.list" => workspace_lease_list(&prof_root),
                     "workspace.edit" | "workspace.edit.status" => {
-                        let invalid = || DispatchOutcome::Reply(Self::err_envelope(
-                            request_id, posture, surface, "INVALID_ARGUMENT",
-                            "edit requires a path and text, optional nonnegative cost and nonempty key. Status accepts only the saved key",
-                            JsonValue::Null,
-                        ));
+                        let invalid = || {
+                            DispatchOutcome::Reply(Self::err_envelope(
+                                request_id,
+                                posture,
+                                surface,
+                                "INVALID_ARGUMENT",
+                                "edit requires a path and text, optional nonnegative cost and nonempty key. Status accepts only the saved key",
+                                JsonValue::Null,
+                            ))
+                        };
                         let Some(fields) = args.as_object() else {
                             return invalid();
                         };
@@ -1315,9 +1329,16 @@ impl HostedState {
                             };
                             workspace_edit_status(&prof_root, &ws_root, principal, key)
                         } else {
-                            if fields.keys().any(|k| !matches!(k.as_str(),
-                                "path" | "content" | "cost" | "idempotency_key" | "claim_posture"))
-                            {
+                            if fields.keys().any(|k| {
+                                !matches!(
+                                    k.as_str(),
+                                    "path"
+                                        | "content"
+                                        | "cost"
+                                        | "idempotency_key"
+                                        | "claim_posture"
+                                )
+                            }) {
                                 return invalid();
                             }
                             let (Some(JsonValue::Str(path)), Some(JsonValue::Str(content))) =
@@ -1330,7 +1351,15 @@ impl HostedState {
                                 Some(JsonValue::Int(n)) if *n >= 0 => *n as u64,
                                 _ => return invalid(),
                             };
-                            workspace_edit(profile, &ws_root, principal, path, content.as_bytes(), cost, key)
+                            workspace_edit(
+                                profile,
+                                &ws_root,
+                                principal,
+                                path,
+                                content.as_bytes(),
+                                cost,
+                                key,
+                            )
                         }
                     }
                     "workspace.undo" => {
@@ -1343,7 +1372,11 @@ impl HostedState {
                         workspace_undo(&prof_root, &ws_root, principal, filter_agent, to_seq, force)
                     }
                     "workspace.swarm.run" | "workspace.swarm.status" => live_swarm(
-                        profile, &ws_root, principal, args, method == "workspace.swarm.status",
+                        profile,
+                        &ws_root,
+                        principal,
+                        args,
+                        method == "workspace.swarm.status",
                     ),
                     "workspace.fork" => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
@@ -1400,8 +1433,7 @@ impl HostedState {
                                 JsonValue::obj(vec![("approval_op_id", JsonValue::str_val(aid))]),
                             ));
                         }
-                        let promo =
-                            workspace_promote(profile, &ws_root, branch, principal, force);
+                        let promo = workspace_promote(profile, &ws_root, branch, principal, force);
                         if promo.is_ok()
                             && let Some(aid) = approval_op
                         {
@@ -1454,7 +1486,10 @@ impl HostedState {
                     }
                     if method == "workspace.edit" {
                         return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id, posture, surface, "OUTCOME_UNKNOWN",
+                            request_id,
+                            posture,
+                            surface,
+                            "OUTCOME_UNKNOWN",
                             "could not refresh the edit result. Query workspace.edit.status with the saved key",
                             JsonValue::obj(vec![
                                 ("wrote", JsonValue::str_val("unknown")),
@@ -6098,6 +6133,8 @@ impl HostedState {
             }
             IdentityError::RecoveryEpochMismatch { .. } => "RECOVERY_EPOCH_MISMATCH",
             IdentityError::SelfApprovalForbidden => "SELF_APPROVAL_FORBIDDEN",
+            IdentityError::KeyRoleForbidden(_) => "KEY_ROLE_FORBIDDEN",
+            IdentityError::AuthorityUnavailable(_) => "AUTHORITY_UNAVAILABLE",
             IdentityError::MissingModelIdentityField => "MISSING_MODEL_IDENTITY_FIELD",
             IdentityError::UntaggedDeclaredModel(_) => "UNTAGGED_DECLARED_MODEL",
             IdentityError::IncompleteAttribution(_) => "INCOMPLETE_ATTRIBUTION",

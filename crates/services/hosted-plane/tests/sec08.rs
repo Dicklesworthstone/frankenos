@@ -1,7 +1,13 @@
 //! `SEC.08 G2` integration tests (`fos-tlkc3`: `fos-nffg`, `fos-6165`, `fos-84jd`).
 #![forbid(unsafe_code)]
 
-use hosted_plane::identity::run_sec08_integrated;
+use hosted_plane::identity::{
+    FirstAuthorityManifest, IdentityAuthority, IdentityError, LoginTransport, ModelIdentity,
+    StaleAtlasIdentityCache, assert_no_untagged_declared_model, check_attribution_completeness,
+    run_sec08_integrated,
+};
+use hosted_plane::json::JsonValue;
+use hosted_plane::witness::{HostedWitness, ProfileJail};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -15,17 +21,43 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
     let report = run_sec08_integrated(&dir, "unit-sec08", 1).expect("sec08 integrated");
     assert_eq!(report.get("fos_nffg").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("fos_6165").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(report.get("fos_84jd").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        report
+            .get("transitive_revocation_verified")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        report
+            .get("cold_restart_verified")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        report
+            .get("authority_unavailable_refused")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        report.get("witness_verified").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        report.get("all_passed").and_then(|v| v.as_bool()),
+        Some(true)
+    );
 
-    // Regression: `enroll_first_authority` MUST reject duplicate key IDs even with distinct
-    // fingerprints, and `register_delegated_key` MUST refuse overwriting an existing or revoked key!
+    // Regression: distinct key IDs & fingerprints, strict key-role separation, transitive
+    // multi-hop delegator revocation, cold-restart Witness replay, and authority-unavailable fail-closed!
     let dir2 = env::temp_dir().join(format!("fos-sec08-reg-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir2);
     fs::create_dir_all(&dir2).unwrap();
-    let jail = hosted_plane::witness::ProfileJail::open(&dir2).unwrap();
-    let witness = hosted_plane::witness::HostedWitness::open(&jail, "witness.log").unwrap();
-    let mut auth = hosted_plane::identity::IdentityAuthority::open("h1", "ch1", witness);
-    let bad_manifest = hosted_plane::identity::FirstAuthorityManifest {
+    let jail = ProfileJail::open(&dir2).unwrap();
+    let witness = HostedWitness::open(&jail, "witness.log").unwrap();
+    let mut auth = IdentityAuthority::try_open("h1", "ch1", witness).unwrap();
+    let bad_manifest = FirstAuthorityManifest {
         enrollment_id: "e1".into(),
         host_id: "h1".into(),
         host_challenge: "ch1".into(),
@@ -39,76 +71,183 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
     };
     assert_eq!(
         auth.enroll_first_authority(&bad_manifest),
-        Err(hosted_plane::identity::IdentityError::DistinctKeysRequired)
+        Err(IdentityError::DistinctKeysRequired)
     );
-    let good_manifest = hosted_plane::identity::FirstAuthorityManifest {
+    let good_manifest = FirstAuthorityManifest {
         approval_key_id: "appr-id".into(),
         ..bad_manifest
     };
     auth.enroll_first_authority(&good_manifest).unwrap();
+    // Duplicate key ID or duplicate pubkey fingerprint MUST be refused!
     assert_eq!(
         auth.register_delegated_key("same-id", "appr-id", "agent/x", "fp-agent"),
-        Err(hosted_plane::identity::IdentityError::DistinctKeysRequired)
+        Err(IdentityError::DistinctKeysRequired)
     );
-    auth.register_delegated_key("same-id", "del-1", "agent/x", "fp-del1").unwrap();
-    // Regression: DelegatedAgent key cannot authenticate via human `authenticate_key`, and
-    // human keys cannot bind delegated agent sessions; valid delegated session IDs strip `blake3:`!
-    let stale_atlas = hosted_plane::identity::StaleAtlasIdentityCache::default();
+    assert_eq!(
+        auth.register_delegated_key("same-id", "del-dup-fp", "agent/x", "fp1"),
+        Err(IdentityError::DistinctKeysRequired)
+    );
+    // Console recovery key MUST NEVER delegate agent keys!
     assert!(matches!(
-        auth.authenticate_key(
-            "del-1",
-            hosted_plane::identity::LoginTransport::RemoteNetwork,
-            None,
-            &stale_atlas,
-        ),
-        Err(hosted_plane::identity::IdentityError::IncompleteAttribution(_))
+        auth.register_delegated_key("rec-id", "del-from-rec", "agent/x", "fp-rec-del"),
+        Err(IdentityError::KeyRoleForbidden(_))
+    ));
+    // Approval key MUST NEVER authenticate interactive login sessions!
+    let mut stale_atlas = StaleAtlasIdentityCache::default();
+    stale_atlas.mark_active("appr-id");
+    stale_atlas.mark_active("same-id");
+    assert!(matches!(
+        auth.authenticate_key("appr-id", LoginTransport::RemoteNetwork, None, &stale_atlas),
+        Err(IdentityError::KeyRoleForbidden(_))
+    ));
+
+    // Multi-hop delegation: same-id -> del-1 -> del-2!
+    auth.register_delegated_key("same-id", "del-1", "agent/x", "fp-del1")
+        .unwrap();
+    auth.register_delegated_key("del-1", "del-2", "agent/y", "fp-del2")
+        .unwrap();
+
+    // DelegatedAgent cannot use human authenticate_key; human key cannot bind delegated session!
+    assert!(matches!(
+        auth.authenticate_key("del-1", LoginTransport::RemoteNetwork, None, &stale_atlas),
+        Err(IdentityError::IncompleteAttribution(_))
     ));
     assert!(matches!(
         auth.bind_delegated_session(
             "same-id",
             "closure:sha256:m1",
-            hosted_plane::identity::ModelIdentity {
+            ModelIdentity {
                 declared_model: "m".into(),
                 requested_at_broker: None,
                 local_verified_artifact_digest: None,
             },
         ),
-        Err(hosted_plane::identity::IdentityError::IncompleteAttribution(_))
+        Err(IdentityError::IncompleteAttribution(_))
     ));
     let bound = auth
         .bind_delegated_session(
             "del-1",
             "closure:sha256:m1",
-            hosted_plane::identity::ModelIdentity {
+            ModelIdentity {
                 declared_model: "m".into(),
-                requested_at_broker: None,
-                local_verified_artifact_digest: None,
+                requested_at_broker: Some("m-broker".into()),
+                local_verified_artifact_digest: Some("sha256:abc".into()),
             },
         )
         .unwrap();
     assert!(bound.session_id.starts_with("asess-"));
     assert!(!bound.session_id.contains("blake3:"));
     assert_eq!(bound.session_id.len(), "asess-".len() + 12);
-    // Revoked HumanApproval key MUST fail closed in `attempt_grant_approval_with_key`!
+    assert!(auth.verify_session_active(&bound.session_id).is_ok());
+
+    // Revoking `appr-id` refuses subsequent approvals AND double-revoke refuses cleanly!
     assert_eq!(auth.attempt_grant_approval_with_key("appr-id"), Ok(()));
     auth.revoke_key("human/admin", "appr-id").unwrap();
     assert_eq!(
         auth.attempt_grant_approval_with_key("appr-id"),
-        Err(hosted_plane::identity::IdentityError::KeyRevokedAuthoritatively("appr-id".into()))
+        Err(IdentityError::KeyRevokedAuthoritatively("appr-id".into()))
     );
-    auth.revoke_key("human/admin", "del-1").unwrap();
     assert_eq!(
-        auth.register_delegated_key("same-id", "del-1", "agent/x", "fp-del2"),
-        Err(hosted_plane::identity::IdentityError::KeyRevokedAuthoritatively("del-1".into()))
+        auth.revoke_key("human/admin", "appr-id"),
+        Err(IdentityError::KeyRevokedAuthoritatively("appr-id".into()))
     );
+
+    // Revoking root delegator `same-id` transitively revokes `del-1`, `del-2`, AND invalidates `bound`!
+    auth.revoke_key("human/admin", "same-id").unwrap();
+    assert_eq!(
+        auth.verify_session_active(&bound.session_id),
+        Err(IdentityError::KeyRevokedAuthoritatively("del-1".into()))
+    );
+    assert_eq!(
+        auth.bind_delegated_session(
+            "del-2",
+            "closure:sha256:m2",
+            ModelIdentity {
+                declared_model: "m".into(),
+                requested_at_broker: None,
+                local_verified_artifact_digest: None,
+            },
+        ),
+        Err(IdentityError::DelegatedKeyRevokedBeforeBind("del-2".into()))
+    );
+    assert_eq!(
+        auth.register_delegated_key("same-id", "del-3", "agent/z", "fp-del3"),
+        Err(IdentityError::KeyRevokedAuthoritatively("same-id".into()))
+    );
+
+    // Cold restart from disk `witness.log` preserves ALL revocations, epoch, and enrollment lock!
+    let pre_sink = auth.observe_identity_sink();
+    drop(auth);
+    let witness2 = HostedWitness::open(&jail, "witness.log").unwrap();
+    let mut reopened = IdentityAuthority::try_open("h1", "ch1", witness2).unwrap();
+    let post_sink = reopened.observe_identity_sink();
+    assert_eq!(post_sink.auth_epoch, pre_sink.auth_epoch);
+    assert_eq!(post_sink.enrolled_keys, pre_sink.enrolled_keys);
+    assert_eq!(post_sink.revoked_keys, pre_sink.revoked_keys);
+    assert_eq!(post_sink.active_sessions, pre_sink.active_sessions);
+    assert_eq!(
+        reopened.enroll_first_authority(&good_manifest),
+        Err(IdentityError::EnrollmentAlreadyConsumed("e1".into()))
+    );
+    assert_eq!(
+        reopened.verify_session_active(&bound.session_id),
+        Err(IdentityError::KeyRevokedAuthoritatively("del-1".into()))
+    );
+    assert_eq!(
+        reopened.authenticate_key("same-id", LoginTransport::RemoteNetwork, None, &stale_atlas),
+        Err(IdentityError::KeyRevokedAuthoritatively("same-id".into()))
+    );
+    // Epistemic-tag & attribution negative controls:
+    let verified_true_spoof = JsonValue::obj(vec![(
+        "model_identity",
+        JsonValue::obj(vec![(
+            "declared",
+            JsonValue::obj(vec![
+                ("epistemic_tag", JsonValue::str_val("declared")),
+                ("model", JsonValue::str_val("spoof")),
+                ("verified_fact", JsonValue::Bool(true)),
+            ]),
+        )]),
+    )]);
+    assert!(matches!(
+        assert_no_untagged_declared_model(&verified_true_spoof),
+        Err(IdentityError::UntaggedDeclaredModel(_))
+    ));
+    let mut bad_chain = bound.clone();
+    bad_chain.delegator_chain = vec!["agent/x".into()]; // missing human root delegator!
+    assert!(matches!(
+        check_attribution_completeness(&bad_chain),
+        Err(IdentityError::IncompleteAttribution(_))
+    ));
+    // Cross-host Witness media transplant MUST fail closed on replay (§22.10)!
+    let witness_wrong_host = HostedWitness::open(&jail, "witness.log").unwrap();
+    assert!(matches!(
+        IdentityAuthority::try_open("wrong-host", "ch1", witness_wrong_host),
+        Err(IdentityError::AuthorityUnavailable(_))
+    ));
+    // Authority-unavailable fail-closed control!
+    reopened.set_authority_unavailable("witness_unavailable");
+    assert!(matches!(
+        reopened.authenticate_key(
+            "rec-id",
+            LoginTransport::LocalConsole,
+            Some(reopened.auth_epoch()),
+            &stale_atlas,
+        ),
+        Err(IdentityError::AuthorityUnavailable(_))
+    ));
+    assert!(matches!(
+        reopened.describe_session_json(&bound.session_id),
+        Err(IdentityError::AuthorityUnavailable(_))
+    ));
     let _ = fs::remove_dir_all(&dir2);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fos_84jd_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -119,6 +258,19 @@ fn fos_84jd_python_e2e_harness_passes() {
                 .expect("repo root")
                 .to_path_buf()
         });
+    let out_unit = Command::new("python3")
+        .arg("-IB")
+        .arg(repo_root.join("scripts/test_sec08_e2e.py"))
+        .arg("--unit")
+        .current_dir(&repo_root)
+        .output()
+        .expect("invoke test_sec08_e2e.py --unit");
+    assert!(
+        out_unit.status.success(),
+        "test_sec08_e2e.py --unit failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_unit.stdout),
+        String::from_utf8_lossy(&out_unit.stderr)
+    );
     let out = Command::new("python3")
         .arg("-IB")
         .arg(repo_root.join("scripts/test_sec08_e2e.py"))
