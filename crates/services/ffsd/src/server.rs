@@ -1313,6 +1313,18 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
             let _ = stream.flush();
             return;
         }
+        Ok(_) if !line.ends_with('\n') => {
+            let err = error_json(
+                "TRUNCATED_FRAME",
+                "client closed connection before terminating JSON frame newline",
+                server.mount_gen(),
+                server.durable_seq(),
+            );
+            let _ = stream.write_all(err.as_bytes());
+            let _ = stream.write_all(b"\n");
+            let _ = stream.flush();
+            return;
+        }
         Ok(_) => {}
         Err(e) => {
             let err = error_json(
@@ -1350,14 +1362,14 @@ pub fn send_client_request(sock_path: &Path, req: &SocketRequest) -> Result<Stri
     let n = reader
         .read_line(&mut resp)
         .map_err(|e| FfsdError::Io(e.to_string()))?;
-    if n == 0 {
-        return Err(FfsdError::Io(
-            "ffsd server closed connection without reply".into(),
-        ));
-    }
     if n > MAX_FRAME_BYTES {
         return Err(FfsdError::Io(
             "ffsd server reply exceeded frame limit".into(),
+        ));
+    }
+    if n == 0 || !resp.ends_with('\n') {
+        return Err(FfsdError::Io(
+            "ffsd server closed connection without complete reply".into(),
         ));
     }
     Ok(resp.trim().to_owned())
@@ -1684,6 +1696,9 @@ fn parse_flat_json_object(input: &str) -> Result<BTreeMap<String, FlatVal>, Stri
                 let start = pos;
                 while pos < bytes.len() && bytes[pos].is_ascii_digit() {
                     pos += 1;
+                }
+                if bytes[start] == b'0' && pos - start > 1 {
+                    return Err("leading zero in JSON number".into());
                 }
                 let s = std::str::from_utf8(&bytes[start..pos])
                     .map_err(|_| "invalid utf8 number".to_owned())?;

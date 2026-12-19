@@ -909,7 +909,8 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
             (nanos & 0xffff_ffff) as u32
         ));
         let _ = std::fs::remove_file(&sock_path);
-        let ffsd_bin = env!("CARGO_BIN_EXE_ffsd");
+        let ffsd_bin = std::env::var("FOS_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_ffsd").to_string());
         struct FfsdGuard {
             child: std::process::Child,
             sock: PathBuf,
@@ -921,7 +922,7 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
                 let _ = std::fs::remove_file(&self.sock);
             }
         }
-        let child = Command::new(ffsd_bin)
+        let child = Command::new(&ffsd_bin)
             .args(["serve", "--image"])
             .arg(&img.0)
             .arg("--sock")
@@ -950,7 +951,7 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         }
 
         let run_cli = |args: &[&str]| {
-            let out = Command::new(ffsd_bin)
+            let out = Command::new(&ffsd_bin)
                 .arg("client")
                 .arg("--sock")
                 .arg(&sock_path)
@@ -1013,6 +1014,35 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
                 )),
             "watch-poll: out={out_poll} err={err_poll}"
         );
+        // Regression: truncated frame without trailing newline and RFC 8259 leading-zero integers fail closed.
+        {
+            use std::io::Write;
+            use std::net::Shutdown;
+            use std::os::unix::net::UnixStream;
+            let mut raw = UnixStream::connect(&sock_path).expect("raw connect");
+            raw.write_all(b"{\"op\":\"ping\",\"client_id\":\"trunc\",\"mount_gen\":7}")
+                .expect("write truncated");
+            let _ = raw.shutdown(Shutdown::Write);
+            let mut reply = String::new();
+            let mut rdr = BufReader::new(raw);
+            let _ = rdr.read_line(&mut reply);
+            assert!(
+                reply.contains("\"code\":\"TRUNCATED_FRAME\""),
+                "expected TRUNCATED_FRAME for unterminated request, got: {reply:?}"
+            );
+
+            let mut raw2 = UnixStream::connect(&sock_path).expect("raw connect 2");
+            raw2.write_all(b"{\"op\":\"ping\",\"client_id\":\"lz\",\"mount_gen\":07}\n")
+                .expect("write leading zero");
+            let mut reply2 = String::new();
+            let mut rdr2 = BufReader::new(raw2);
+            let _ = rdr2.read_line(&mut reply2);
+            assert!(
+                reply2.contains("\"code\":\"BAD_REQUEST\""),
+                "expected BAD_REQUEST for leading-zero integer, got: {reply2:?}"
+            );
+        }
+
         let (ok_cls, out_cls, err_cls) = run_cli(&["--client", "cli-watcher", "watch-close", "1"]);
         assert!(
             ok_cls && out_cls.contains("\"closed\":true"),

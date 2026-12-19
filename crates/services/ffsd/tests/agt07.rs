@@ -224,8 +224,19 @@ fn fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cut
 
     // Re-propose & pass new manifest -> succeeds!
     reg.propose_merge("p-2-reval", "ws-2").unwrap();
-    reg.run_checks("p-2-reval", v2_checks, false).unwrap();
-    let rec2 = reg.promote_proposal("p-2-reval", l2.token, 20, 202, None).unwrap();
+    // Regression: once `run_checks` observes a mutated check working copy, a later
+    // `run_checks(..., false)` cannot silently clear the tamper latch!
+    reg.run_checks("p-2-reval", v2_checks.clone(), true).unwrap();
+    reg.run_checks("p-2-reval", v2_checks.clone(), false).unwrap();
+    assert!(matches!(
+        reg.promote_proposal("p-2-reval", l2.token, 20, 202, None),
+        Err(WorkspaceError::CheckWorkingCopyMutated)
+    ));
+    reg.propose_merge("p-2-clean", "ws-2").unwrap();
+    reg.run_checks("p-2-clean", v2_checks, false).unwrap();
+    let rec2 = reg
+        .promote_proposal("p-2-clean", l2.token, 20, 202, None)
+        .unwrap();
     assert_eq!(reg.target_head_digest(), rec2.new_target_head);
     assert_eq!(reg.target_files()["audit.log"].1, b"seed\none\ntwo\n");
 }

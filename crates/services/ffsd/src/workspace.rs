@@ -564,8 +564,10 @@ impl WorkspaceRegistry {
             ));
         }
         prop.passed_checks = passed_checks;
-        prop.check_working_copy_mutated = mutate_working_copy;
-        if !mutate_working_copy {
+        if mutate_working_copy {
+            prop.check_working_copy_mutated = true;
+            prop.state = ProposalState::Proposed;
+        } else if !prop.check_working_copy_mutated {
             prop.state = ProposalState::Checked;
         }
         Ok(())
