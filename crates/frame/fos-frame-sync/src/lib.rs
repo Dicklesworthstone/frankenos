@@ -333,6 +333,7 @@ const SLOT_RECLAIMING: u8 = 3;
 const SLOT_CLAIMING: u8 = 4;
 const SLOT_STATE_SHIFT: u32 = 56;
 const MAX_SAFE_GENERATION: u64 = (1u64 << 47) - 1;
+static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 const fn pack_slot_meta(state: u8, generation: u64) -> u64 {
@@ -353,6 +354,7 @@ enum ReclaimOutcome {
 
 /// Generation-checked epoch reclamation domain shared by lock-free readers and writers.
 pub struct EpochDomain {
+    domain_id: u64,
     global_epoch: AtomicU64,
     reader_pins: Box<[AtomicU64]>,
     slot_meta: Box<[AtomicU64]>,
@@ -401,10 +403,16 @@ pub struct RetiredEntry {
     pub retire_epoch: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct QueuedEntry {
+    domain_id: u64,
+    entry: RetiredEntry,
+}
+
 /// Writer-side deferred reclamation queue with fallible enqueue.
 #[derive(Debug, Default)]
 pub struct ReclaimQueue {
-    retired: Vec<RetiredEntry>,
+    retired: Vec<QueuedEntry>,
 }
 
 impl ReclaimQueue {
@@ -452,10 +460,13 @@ impl ReclaimQueue {
             return Err(SyncError::AllocFailed);
         }
         let retire_epoch = domain.mark_retired(slot_idx, generation, hook)?;
-        self.retired.push(RetiredEntry {
-            slot_idx,
-            generation,
-            retire_epoch,
+        self.retired.push(QueuedEntry {
+            domain_id: domain.domain_id,
+            entry: RetiredEntry {
+                slot_idx,
+                generation,
+                retire_epoch,
+            },
         });
         Ok(retire_epoch)
     }
@@ -480,7 +491,11 @@ impl ReclaimQueue {
         hook.yield_at("epoch_reclaim_scan");
         let min_active = domain.min_pinned_epoch();
         let mut reclaimed = 0usize;
-        self.retired.retain(|entry| {
+        self.retired.retain(|queued| {
+            if queued.domain_id != domain.domain_id {
+                return true;
+            }
+            let entry = queued.entry;
             if entry.retire_epoch < min_active {
                 match domain.finish_reclaim(entry.slot_idx, entry.generation) {
                     ReclaimOutcome::Freed => {
@@ -523,6 +538,7 @@ impl EpochDomain {
             slot_payloads.push(AtomicU64::new(0));
         }
         Ok(Self {
+            domain_id: NEXT_DOMAIN_ID.fetch_add(1, Ordering::Relaxed),
             global_epoch: AtomicU64::new(1),
             reader_pins: reader_pins.into_boxed_slice(),
             slot_meta: slot_meta.into_boxed_slice(),

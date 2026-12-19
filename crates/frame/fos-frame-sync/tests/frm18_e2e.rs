@@ -2,14 +2,18 @@
 //! Invokes `scripts/test_frm18_e2e.py` against the compiled `fos-frame-sync` binary.
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
 #[cfg(not(miri))]
 fn frm18_e2e_harness_passes_controls() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let bin = env!("CARGO_BIN_EXE_fos-frame-sync");
+    let root = std::env::var_os("FOS_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."));
+    let bin = std::env::var_os("FOS_TEST_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_fos-frame-sync")));
 
     // 1. Run scoped `cli-controls` lane (17 deterministic positive & negative controls).
     let output = Command::new("python3")
@@ -20,7 +24,7 @@ fn frm18_e2e_harness_passes_controls() {
             "cli-controls",
             "--bin",
         ])
-        .arg(bin)
+        .arg(&bin)
         .current_dir(&root)
         .output()
         .expect("launch FRM.18 CLI controls harness");
@@ -50,7 +54,7 @@ fn frm18_e2e_harness_passes_controls() {
             "full",
             "--bin",
         ])
-        .arg(bin)
+        .arg(&bin)
         .current_dir(&root)
         .output()
         .expect("launch FRM.18 full did-not-run control");

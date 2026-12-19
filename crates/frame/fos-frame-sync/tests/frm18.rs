@@ -265,8 +265,9 @@ fn fos_tv9_epoch_reclamation_oracle_and_lock_order_refusals() {
     ));
     drop(g2);
 
-    // Passing a foreign EpochDomain with fewer slots to try_reclaim must neither panic OOB
-    // nor falsely drop/count the pending retirement from the real domain.
+    // Passing a foreign EpochDomain (smaller OR same-sized with a pinned reader on a
+    // higher epoch) to try_reclaim must neither panic OOB nor prematurely free the
+    // foreign domain's retired slot under a live ReadGuard.
     let gen3 = domain
         .publish_slot(3, 0xBEEF_0003, hook.as_ref())
         .expect("publish slot 3");
@@ -278,6 +279,30 @@ fn fos_tv9_epoch_reclamation_oracle_and_lock_order_refusals() {
     let smaller_foreign = EpochDomain::try_new(1, 2).expect("small foreign domain");
     assert_eq!(rq_foreign.try_reclaim(&smaller_foreign, hook.as_ref()), 0);
     assert_eq!(rq_foreign.pending_len(), 1);
+    let peer_foreign = EpochDomain::try_new(2, 4).expect("same-size foreign domain");
+    let mut peer_rq = ReclaimQueue::new();
+    for step in 0..4u64 {
+        let g = peer_foreign
+            .publish_slot(0, 0x1000 + step, hook.as_ref())
+            .expect("advance peer epoch");
+        peer_rq
+            .retire(&peer_foreign, 0, g, &mut b_foreign, hook.as_ref())
+            .expect("retire peer epoch");
+        assert_eq!(peer_rq.try_reclaim(&peer_foreign, hook.as_ref()), 1);
+    }
+    let peer_gen3 = peer_foreign
+        .publish_slot(3, 0xFACE_B00C, hook.as_ref())
+        .expect("publish peer slot 3");
+    assert_eq!(peer_gen3, gen3);
+    let peer_guard = peer_foreign.pin(0, hook.as_ref()).expect("pin peer reader");
+    peer_rq
+        .retire(&peer_foreign, 3, peer_gen3, &mut b_foreign, hook.as_ref())
+        .expect("retire peer slot 3 under pinned reader");
+    assert_eq!(rq_foreign.try_reclaim(&peer_foreign, hook.as_ref()), 0);
+    assert_eq!(rq_foreign.pending_len(), 1);
+    assert_eq!(peer_guard.read_slot(3, peer_gen3), Ok(0xFACE_B00C));
+    drop(peer_guard);
+    assert_eq!(peer_rq.try_reclaim(&peer_foreign, hook.as_ref()), 1);
     assert_eq!(rq_foreign.try_reclaim(&domain, hook.as_ref()), 1);
     assert_eq!(rq_foreign.pending_len(), 0);
 
