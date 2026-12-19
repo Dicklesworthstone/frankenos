@@ -1955,6 +1955,80 @@ fn fos_5z37_reverse_walks_outside_mapping_locks_and_generation_revalidation() {
         }
     );
     assert!(bad.vm.mapping(brepl).is_none());
+
+    // Fresh-eyes regression: a concurrent partial `vm_unmap` that trims a multi-page
+    // mapping (keeping the same MappingId and generation) must NOT allow surviving
+    // pages to escape ReverseAction::Unmap or ReverseAction::WriteProtect!
+    let mut trim = world();
+    let trim_obj = trim
+        .vm
+        .vmo_create(trim.home, 4, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    let trim_mid = trim
+        .vm
+        .vm_map(
+            trim.root,
+            trim_obj,
+            req(BASE, 2, Perm::RW, trim.owner),
+            &mut alloc(),
+        )
+        .unwrap();
+    let mut trim_walk = trim
+        .vm
+        .reverse_walk_begin(trim_obj.object, &mut alloc())
+        .unwrap();
+    // Trim right half [BASE + PAGE, BASE + 2*PAGE), leaving [BASE, BASE + PAGE) live.
+    trim.vm
+        .vm_unmap(trim.root, BASE + PAGE, PAGE, &mut alloc())
+        .unwrap();
+    let trim_step = trim
+        .vm
+        .reverse_walk_step(&mut trim_walk, ReverseAction::WriteProtect)
+        .unwrap();
+    assert_eq!(
+        trim_step,
+        ReverseStepOutcome::Applied {
+            mapping: trim_mid,
+            space: trim.space,
+            start: BASE,
+        }
+    );
+    assert_eq!(trim.vm.mapping(trim_mid).unwrap().perm, Perm::R);
+    // Trim left half on a second walk with ReverseAction::Unmap -> surviving page unmapped!
+    let trim_mid2 = trim
+        .vm
+        .vm_map(
+            trim.root,
+            trim_obj,
+            req(BASE + 4 * PAGE, 2, Perm::RW, trim.owner),
+            &mut alloc(),
+        )
+        .unwrap();
+    let mut trim_walk2 = trim
+        .vm
+        .reverse_walk_begin(trim_obj.object, &mut alloc())
+        .unwrap();
+    trim.vm
+        .vm_unmap(trim.root, BASE + 4 * PAGE, PAGE, &mut alloc())
+        .unwrap();
+    let mut unmapped_mid2 = false;
+    loop {
+        match trim
+            .vm
+            .reverse_walk_step(&mut trim_walk2, ReverseAction::Unmap)
+            .unwrap()
+        {
+            ReverseStepOutcome::Applied { mapping, start, .. } if mapping == trim_mid2 => {
+                assert_eq!(start, BASE + 5 * PAGE);
+                unmapped_mid2 = true;
+            }
+            ReverseStepOutcome::Done => break,
+            _ => {}
+        }
+    }
+    assert!(unmapped_mid2);
+    assert!(trim.vm.mapping(trim_mid2).is_none());
+    assert_eq!(trim.vm.census(), Ok(()));
 }
 
 /// `fos-bjud`: Separate execute publication from mapping permission.
@@ -2333,6 +2407,28 @@ fn fos_urkl_clone_pinned_and_unpinned_memory_safely() {
         Some(pinned_frame),
         "seeded RedirectParentPinnedFrame must visibly redirect parent away from pinned frame"
     );
+
+    // Fresh-eyes regressions:
+    // 1. Cloning a pinned Sealed object must not charge anonymous frame budget to child_home.
+    // 2. begin_cow_freeze must refuse FrameId::Physical backing with VmError::Rule.
+    let mut reg = world();
+    let sealed = reg.vm.vmo_seal(reg.anon, false, &mut alloc()).unwrap();
+    let _sealed_frame = reg.vm.frame_pin(sealed.object, 0, &mut alloc()).unwrap();
+    let zero_budget_region = reg.vm.region_open(0, &mut alloc()).unwrap();
+    let cloned_sealed = reg
+        .vm
+        .vmo_clone(sealed, zero_budget_region, &mut alloc())
+        .unwrap();
+    assert_eq!(reg.vm.region_charged(zero_budget_region), Some(0));
+    let cloned_frame = reg.vm.committed_frame(cloned_sealed.object, 0).unwrap();
+    assert_eq!(reg.vm.frame_meta(cloned_frame).unwrap().payer, None);
+    let phys_obj = reg
+        .vm
+        .vmo_pin(reg.home, 1, ObjectKind::Physical, 0x20_0000, false, &mut alloc())
+        .unwrap();
+    let phys_frame = reg.vm.frame_pin(phys_obj.object, 0, &mut alloc()).unwrap();
+    assert_eq!(reg.vm.begin_cow_freeze(phys_frame), Err(VmError::Rule));
+    assert_eq!(reg.vm.census(), Ok(()));
 }
 
 /// `fos-molk`: Delay writer shootdown during COW, park competing faults,

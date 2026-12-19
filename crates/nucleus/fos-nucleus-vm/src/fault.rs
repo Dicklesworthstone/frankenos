@@ -150,11 +150,12 @@ impl Vm {
                 return installed;
             }
 
-            // Only an installed translation needs the leaf table. A refusal after
-            // the split releases it, so the fault leaves no table or charge.
+            // Only an installed translation needs the leaf table. A refusal or
+            // non-mapped fault event after the split releases it, so the fault
+            // leaves no table or charge.
             let split = self.split_to_leaf(sp.table, page, alloc)?;
             let resolved = self.install(cpu, space, page, page_size, &m, access, alloc);
-            if resolved.is_err() {
+            if !matches!(resolved, Ok(Resolved::Mapped { .. })) {
                 self.unsplit(split);
             }
             resolved
@@ -201,6 +202,9 @@ impl Vm {
                 .frames
                 .get(&frame)
                 .map_or(FrameEpoch::Mutable { generation: 1 }, |fm| fm.epoch);
+            if access == Access::Write && !matches!(frame_epoch, FrameEpoch::Mutable { .. }) {
+                return Ok(Resolved::Event(FaultEvent::Permission));
+            }
             let effective_perm =
                 if m.perm.writable() && !matches!(frame_epoch, FrameEpoch::Mutable { .. }) {
                     Perm::R

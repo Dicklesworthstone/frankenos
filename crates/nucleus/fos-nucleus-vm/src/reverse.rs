@@ -228,14 +228,18 @@ impl Vm {
                 .find(|(_, m)| m.space == entry.space && m.start == entry.start)
                 .map(|(id, _)| id)
         } else {
-            // Safe path: revalidate exact mapping id, space, object, span, and generation.
+            // Safe path: revalidate exact mapping id, space, object, and generation.
+            // A concurrent partial `vm_unmap` may have trimmed `[start, end)` to a
+            // strict subrange while keeping `(mapping, space, object, generation)`;
+            // `[entry.start, entry.end)` already locked every covering root slot, so
+            // the surviving subrange must still be processed rather than escaping.
             self.mapping(entry.mapping)
                 .filter(|m| {
                     m.space == entry.space
                         && m.object == walk.object
-                        && m.start == entry.start
-                        && m.end == entry.end
                         && m.generation == entry.generation
+                        && entry.start <= m.start
+                        && m.end <= entry.end
                 })
                 .map(|_| entry.mapping)
         };

@@ -62,6 +62,7 @@ impl Vm {
         // Preflight: collect committed pages, check external writers on pinned frames,
         // verify unpinned Mutable frames fit within MAX_PENDING_CPUS for COW freeze,
         // and compute exact eager-copy charge before any state mutation!
+        let charged = src.kind == ObjectKind::Anonymous;
         let mut pages_to_clone: FallibleVec<(u64, FrameId, bool, u64, bool)> =
             FallibleVec::default();
         let mut eager_bytes: u64 = 0;
@@ -76,9 +77,11 @@ impl Vm {
                 if meta.external_writers > 0 && !self.seeded(Seed::AllowUnstabilizedPinnedClone) {
                     return Err(VmError::Busy);
                 }
-                eager_bytes = eager_bytes
-                    .checked_add(src.page_size)
-                    .ok_or(VmError::NoMemory)?;
+                if charged {
+                    eager_bytes = eager_bytes
+                        .checked_add(src.page_size)
+                        .ok_or(VmError::NoMemory)?;
+                }
                 pinned_count += 1;
                 pages_to_clone
                     .try_push((page_idx, frame, true, meta.content, meta.no_dump), alloc)?;
@@ -141,7 +144,7 @@ impl Vm {
                     // Stabilized pinned private frame: eager copy into a brand-new private frame!
                     let new_frame = FrameId::Model(self.next_frame);
                     let new_meta = FrameMeta {
-                        payer: Some(home),
+                        payer: if charged { Some(home) } else { None },
                         page_size: src.page_size,
                         content,
                         pin_count: 0,
@@ -165,8 +168,10 @@ impl Vm {
                     }
                     let _ = inserted_keys
                         .try_push((child_id.0, page_idx), &mut AllocBudget::unlimited());
-                    self.charge(home, src.page_size);
-                    charged_so_far += src.page_size;
+                    if charged {
+                        self.charge(home, src.page_size);
+                        charged_so_far += src.page_size;
+                    }
                 } else {
                     // Unpinned frame: insert shared COW entry first; freeze after all
                     // fallible allocations succeed so a failed clone touches nothing.

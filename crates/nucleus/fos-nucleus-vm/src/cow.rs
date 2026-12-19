@@ -398,6 +398,9 @@ impl Vm {
     /// enumeration, and transitions to `Frozen(g)` only once all writer shootdowns
     /// and external writers have completed.
     pub fn begin_cow_freeze(&mut self, frame: FrameId) -> Result<u64, VmError> {
+        if matches!(frame, FrameId::Physical(_)) {
+            return Err(VmError::Rule);
+        }
         let fg = LockKind::FrameGuard(frame);
         self.locks.acquire(fg);
         let cur = match self.frames.get(&frame) {
