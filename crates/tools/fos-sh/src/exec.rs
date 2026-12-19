@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 const SERVICES_STATE_PATH: &str = "/var/lib/fos/services.state";
 const ZONES_STATE_PATH: &str = "/var/lib/fos/zones.state";
+const MAX_CALL_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneRecord {
@@ -280,6 +281,7 @@ pub struct ShellState {
     pub errexit: bool,
     pub exit_requested: Option<i32>,
     pub return_requested: Option<i32>,
+    call_depth: usize,
     next_region_id: u64,
     pub job_regions_closed: usize,
     pub last_region_quiescent: bool,
@@ -316,6 +318,7 @@ impl ShellState {
             errexit: false,
             exit_requested: None,
             return_requested: None,
+            call_depth: 0,
             next_region_id: 1,
             job_regions_closed: 0,
             last_region_quiescent: true,
@@ -470,6 +473,12 @@ impl ShellState {
                     if let Some(ref jail) = self.zone_jail_root {
                         return Err(format!(
                             "PERMISSION_DENIED: zone escape above {jail} refused"
+                        ));
+                    }
+                    if let Some(ref host_root) = self.zone_host_root {
+                        return Err(format!(
+                            "PERMISSION_DENIED: zone escape above {} refused",
+                            host_root.display()
                         ));
                     }
                 } else {
@@ -877,6 +886,9 @@ impl ShellState {
                     self.errexit = false;
                     let c = self.eval_command(cond, stdin, stdout, stderr);
                     self.errexit = prev_errexit;
+                    if let Some(code) = self.exit_requested.or(self.return_requested) {
+                        return code;
+                    }
                     if c == 0 {
                         return self.eval_command(body, stdin, stdout, stderr);
                     }
@@ -911,6 +923,9 @@ impl ShellState {
                     self.errexit = false;
                     let c = self.eval_command(cond, stdin, stdout, stderr);
                     self.errexit = prev_errexit;
+                    if let Some(code) = self.exit_requested.or(self.return_requested) {
+                        return code;
+                    }
                     if c != 0 {
                         break;
                     }
@@ -1063,6 +1078,14 @@ impl ShellState {
         stderr: &mut String,
     ) -> i32 {
         if let Some(body) = self.functions.get(cmd_name).cloned() {
+            if self.call_depth >= MAX_CALL_DEPTH {
+                stderr.push_str(&format!(
+                    "fos-sh: {cmd_name}: maximum call depth ({MAX_CALL_DEPTH}) exceeded\n"
+                ));
+                self.last_status = 1;
+                return 1;
+            }
+            self.call_depth += 1;
             let prev_pos = std::mem::replace(&mut self.positional, args.to_vec());
             self.local_scopes.push(BTreeMap::new());
             let mut status = self.eval_command(&body, stdin, stdout, stderr);
@@ -1082,6 +1105,7 @@ impl ShellState {
                 }
             }
             self.positional = prev_pos;
+            self.call_depth -= 1;
             return status;
         }
 
@@ -1336,9 +1360,17 @@ impl ShellState {
                 _ => {}
             },
             WordPart::CmdSubst(script) => {
+                if self.call_depth >= MAX_CALL_DEPTH {
+                    stderr.push_str(&format!(
+                        "fos-sh: maximum call depth ({MAX_CALL_DEPTH}) exceeded\n"
+                    ));
+                    self.last_status = 1;
+                    return;
+                }
                 // Command substitution runs in an isolated subshell state so side effects
                 // don't mutate the parent shell's variables, and strips trailing '\n' per POSIX.
                 let mut sub = self.clone();
+                sub.call_depth = self.call_depth + 1;
                 sub.exit_requested = None;
                 sub.return_requested = None;
                 match sub.eval_script(script) {
@@ -1963,9 +1995,7 @@ impl ShellState {
             let raw_opt = if !end_of_opts && args[i] == "-n" {
                 i += 1;
                 args.get(i).map(String::as_str)
-            } else if !end_of_opts
-                && let Some(rest) = args[i].strip_prefix("-n")
-            {
+            } else if !end_of_opts && let Some(rest) = args[i].strip_prefix("-n") {
                 Some(rest)
             } else if !end_of_opts && args[i].starts_with('-') && args[i] != "-" {
                 stderr.push_str(&format!("{cmd}: unsupported option `{}`\n", args[i]));
@@ -1979,9 +2009,7 @@ impl ShellState {
                 stderr.push_str("head/tail: invalid -n count\n");
                 return 2;
             };
-            if !is_head
-                && let Some(plus) = v.strip_prefix('+')
-            {
+            if !is_head && let Some(plus) = v.strip_prefix('+') {
                 let Ok(k) = plus.parse::<usize>() else {
                     stderr.push_str("head/tail: invalid -n count\n");
                     return 2;
@@ -7722,9 +7750,8 @@ impl ShellState {
                         "--ro" => rights = String::from("ro"),
                         "--overwrite" => overwrite = true,
                         other => {
-                            stderr.push_str(&format!(
-                                "fos zone create: unknown option `{other}`\n"
-                            ));
+                            stderr
+                                .push_str(&format!("fos zone create: unknown option `{other}`\n"));
                             return 2;
                         }
                     }
@@ -7992,9 +8019,8 @@ impl ShellState {
                         return 1;
                     }
                 } else {
-                    stderr.push_str(
-                        "fos zone install-elf: zone has no mounted ext4 or host root\n",
-                    );
+                    stderr
+                        .push_str("fos zone install-elf: zone has no mounted ext4 or host root\n");
                     return 1;
                 }
                 stdout.push_str(&format!(
@@ -9111,18 +9137,14 @@ impl ShellState {
                     return 2;
                 };
                 fields_spec = Some(v.clone());
-            } else if !end_of_opts
-                && let Some(rest) = args[i].strip_prefix("-d")
-            {
+            } else if !end_of_opts && let Some(rest) = args[i].strip_prefix("-d") {
                 let mut chars = rest.chars();
                 let (Some(d), None) = (chars.next(), chars.next()) else {
                     stderr.push_str("cut: -d delimiter must be a single character\n");
                     return 2;
                 };
                 delim = d;
-            } else if !end_of_opts
-                && let Some(rest) = args[i].strip_prefix("-f")
-            {
+            } else if !end_of_opts && let Some(rest) = args[i].strip_prefix("-f") {
                 fields_spec = Some(rest.to_string());
             } else if !end_of_opts && args[i].starts_with('-') && args[i] != "-" {
                 stderr.push_str(&format!("cut: unsupported flag `{}`\n", args[i]));
@@ -9345,7 +9367,9 @@ impl ShellState {
                 stdout.push_str(&disp);
                 stdout.push('\n');
             }
-            if ft.is_dir() && let Ok(rd) = fs::read_dir(&hp) {
+            if ft.is_dir()
+                && let Ok(rd) = fs::read_dir(&hp)
+            {
                 let mut children: Vec<(String, PathBuf)> = rd
                     .filter_map(Result::ok)
                     .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
@@ -9572,10 +9596,7 @@ mod zone_confinement_tests {
         let outside_secret = outside_dir.join("host_secret.txt");
         fs::write(&outside_secret, b"secret").expect("write outside secret");
         let cond_host = sh
-            .eval_script(&format!(
-                "test -f '{}'",
-                outside_secret.display()
-            ))
+            .eval_script(&format!("test -f '{}'", outside_secret.display()))
             .expect("eval cond host path");
         assert_ne!(
             cond_host.exit_code, 0,
@@ -9603,14 +9624,18 @@ mod zone_confinement_tests {
         assert_eq!(pwd_in.stdout, "/sub\n");
         let _ = sh.eval_script("cd /").expect("cd back to /");
 
-        let mv_dir = sh.eval_script("mv /src.txt /sub").expect("eval mv into dir");
+        let mv_dir = sh
+            .eval_script("mv /src.txt /sub")
+            .expect("eval mv into dir");
         assert_eq!(mv_dir.exit_code, 0, "stderr={}", mv_dir.stderr);
         assert!(!zone_dir.join("src.txt").exists());
         assert_eq!(
             fs::read(sub_dir.join("src.txt")).expect("read moved file"),
             b"hello-zone"
         );
-        let rm_missing = sh.eval_script("rm -f /no-such-file").expect("rm -f missing");
+        let rm_missing = sh
+            .eval_script("rm -f /no-such-file")
+            .expect("rm -f missing");
         assert_eq!(rm_missing.exit_code, 0);
 
         // Read-only zone refuses `touch` on existing file AND `rm -f` on existing file!
@@ -9707,9 +9732,7 @@ mod zone_confinement_tests {
             assert_eq!(find_glob.exit_code, 0, "stderr={}", find_glob.stderr);
             assert_eq!(find_glob.stdout, "/sub/keep_me.txt\n");
 
-            let find_bad_type = sh
-                .eval_script("find /sub -type z")
-                .expect("find bad -type");
+            let find_bad_type = sh.eval_script("find /sub -type z").expect("find bad -type");
             assert_eq!(find_bad_type.exit_code, 2);
 
             let cut_range = sh
@@ -9726,7 +9749,11 @@ mod zone_confinement_tests {
             let tail_override = sh
                 .eval_script("tail -n +1 -n 1 /sub/keep_me.txt")
                 .expect("tail -n +1 -n 1");
-            assert_eq!(tail_override.exit_code, 0, "stderr={}", tail_override.stderr);
+            assert_eq!(
+                tail_override.exit_code, 0,
+                "stderr={}",
+                tail_override.stderr
+            );
             assert_eq!(tail_override.stdout, "100 gamma\n");
         }
 
@@ -9748,6 +9775,51 @@ mod zone_confinement_tests {
             },
         );
         assert!(bad_state.encode().is_err());
+
+        // 9. Bounded recursion depth on self-recursive functions and command substitutions,
+        //    plus `exit`/`return` propagation out of `if`/`while` condition lists and host-root
+        //    `..` confinement when only `zone_host_root` is configured.
+        let mut rec_sh = ShellState::new();
+        let rec_fn = rec_sh
+            .eval_script("f() { f; }; f")
+            .expect("recursive function must fail closed without stack overflow");
+        assert_eq!(rec_fn.exit_code, 1);
+        assert!(rec_fn.stderr.contains("maximum call depth"));
+
+        let mut subst_sh = ShellState::new();
+        let rec_subst = subst_sh
+            .eval_script("g() { echo $(g); }; g")
+            .expect("recursive command substitution must fail closed without stack overflow");
+        assert!(rec_subst.stderr.contains("maximum call depth"));
+
+        let mut if_exit_sh = ShellState::new();
+        let if_exit = if_exit_sh
+            .eval_script("if exit 7; then echo nope; fi; echo after")
+            .expect("exit inside if condition");
+        assert_eq!(if_exit.exit_code, 7);
+        assert_eq!(if_exit.stdout, "");
+
+        let mut while_exit_sh = ShellState::new();
+        let while_exit = while_exit_sh
+            .eval_script("while exit 9; do echo nope; done; echo after")
+            .expect("exit inside while condition");
+        assert_eq!(while_exit.exit_code, 9);
+        assert_eq!(while_exit.stdout, "");
+
+        let mut fn_ret_sh = ShellState::new();
+        let fn_ret = fn_ret_sh
+            .eval_script("h() { if return 5; then echo nope; fi; echo after; }; h; echo $?")
+            .expect("return inside if condition");
+        assert_eq!(fn_ret.exit_code, 0);
+        assert_eq!(fn_ret.stdout, "5\n");
+
+        let mut host_only_sh = ShellState::new();
+        host_only_sh.zone_host_root = Some(zone_dir.clone());
+        let host_esc = host_only_sh
+            .eval_script("cat /../outside.txt")
+            .expect("host_root-only escape check");
+        assert_ne!(host_esc.exit_code, 0);
+        assert!(host_esc.stderr.contains("PERMISSION_DENIED"));
 
         let _ = fs::remove_dir_all(&base);
     }
