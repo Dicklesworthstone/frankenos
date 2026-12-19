@@ -112,6 +112,25 @@ def strip_rust_comments_and_strings(source: str) -> str:
             else:
                 out.append(ch)
                 i += 1
+        elif ch == "'":
+            if i + 1 < n and source[i + 1] == "\\":
+                j = i + 2
+                if j < n:
+                    j += 1
+                while j < n and source[j] != "'" and source[j] != "\n":
+                    j += 1
+                if j < n and source[j] == "'":
+                    out.extend(" " * (j - i + 1))
+                    i = j + 1
+                else:
+                    out.append(ch)
+                    i += 1
+            elif i + 2 < n and source[i + 1] != "'" and source[i + 1] != "\n" and source[i + 2] == "'":
+                out.extend("   ")
+                i += 3
+            else:
+                out.append(ch)
+                i += 1
         elif ch == '"':
             out.append(" ")
             i += 1
@@ -204,10 +223,11 @@ def parse_cargo_test_log(log_text: str, target_stem: str = "divergences") -> dic
             banners.append(f"{m.group(1)} {m.group(2)}")
         elif doctest_re.match(raw):
             banners.append(line)
-        elif start_re.match(line):
+        elif m := start_re.match(line):
             if current is not None:
                 malformed = True
             current = dict(
+                declared_tests=int(m.group(1)),
                 passed_tests=[],
                 failed_or_ignored=[],
                 summary_status=None,
@@ -230,6 +250,14 @@ def parse_cargo_test_log(log_text: str, target_stem: str = "divergences") -> dic
                 current["summary_passed"] = int(m.group(2))
                 current["summary_failed"] = int(m.group(3))
                 current["summary_ignored"] = int(m.group(4))
+                if (
+                    current["declared_tests"]
+                    != current["summary_passed"] + current["summary_failed"] + current["summary_ignored"]
+                    or len(current["passed_tests"]) != current["summary_passed"]
+                    or len(current["failed_or_ignored"])
+                    != current["summary_failed"] + current["summary_ignored"]
+                ):
+                    malformed = True
                 blocks.append(current)
                 current = None
 
@@ -746,6 +774,11 @@ class DivergencesUnitTests(unittest.TestCase):
             cargo_test_log=split_log,
         )
         self.assertEqual(split_res["status"], "passed", split_res["errors"])
+        # Char literals containing `"` must not swallow subsequent Rust code or tests.
+        char_src = "fn helper<'a>(s: &'a str) -> char { let _ = b'\"'; let _ = '\\''; '\"' }\n#[test]\nfn hidden_after_quote() { let _ = fos_nucleus_region::leak(); }\n"
+        cleaned_char = strip_rust_comments_and_strings(char_src)
+        self.assertIn("fos_nucleus_region", cleaned_char)
+        self.assertEqual(discover_rust_tests(char_src), {"hidden_after_quote": False})
 
     def test_seeded_control_removed_test_fails(self) -> None:
         removed = "div_asy_01_forced_finalization_at_trap_boundaries"
@@ -834,6 +867,15 @@ subject_gate = "G1 (FRM.06)"
         )
         self.assertEqual(r_fail["status"], "failed")
         self.assertIn("TestExecutionFailed", {e["code"] for e in r_fail["errors"]})
+
+        # Mismatched `running N tests` vs summary count (truncated/forged log) must fail closed.
+        mismatch_log = self.full_log.replace("running 8 tests", "running 9 tests", 1)
+        r_mismatch = validate_registry(
+            self.registry_toml, {"divergences": self.div_tests}, cargo_test_log=mismatch_log
+        )
+        self.assertEqual(r_mismatch["status"], "failed")
+        self.assertTrue(r_mismatch["log_summary"]["malformed"])
+        self.assertIn("ZeroOrFailedTestSummary", {e["code"] for e in r_mismatch["errors"]})
 
     def test_seeded_control_unregistered_differential_divergence_fails(self) -> None:
         p4k = _sample_campaign_payload(4096)

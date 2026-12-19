@@ -942,6 +942,37 @@ class Agt14G3UnitTests(unittest.TestCase):
         )
         self.assertEqual(agt14.verify_lab_family_rows("not-a-list")["code"], "INVALID_LAB_FAMILY_ROW")  # type: ignore[arg-type]
 
+        # 9. Auxiliary panel charged_input_tokens gaming, input+output mismatch, missed abstention,
+        # and ceiling-exceeding fake passes must fail closed.
+        s_chg = agt14.default_g3_suite()
+        s_chg["panels"]["pl_memory"]["arms"]["frankenos_eidetic"]["records"][0]["charged_input_tokens"] = 1
+        out_chg = agt14.evaluate_g3_suite(s_chg)
+        self.assertEqual((out_chg["status"], out_chg["code"]), ("failed", "INVALID_TASK_OBSERVATION"))
+
+        s_split = agt14.default_g3_suite()
+        s_split["panels"]["pl_mux"]["arms"]["frankenos_mux"]["records"][0]["input_tokens"] = 0
+        s_split["panels"]["pl_mux"]["arms"]["frankenos_mux"]["records"][0]["charged_input_tokens"] = 0
+        out_split = agt14.evaluate_g3_suite(s_split)
+        self.assertEqual((out_split["status"], out_split["code"]), ("failed", "INVALID_TASK_OBSERVATION"))
+
+        s_abs = agt14.default_g3_suite()
+        # mem-02-no-relevant-memory (idx 1) has required_abstention=True.
+        s_abs["panels"]["pl_memory"]["arms"]["frankenos_eidetic"]["records"][1]["abstained"] = False
+        s_abs["panels"]["pl_memory"]["arms"]["frankenos_eidetic"]["records"][1]["mechanically_passed"] = True
+        out_abs = agt14.evaluate_g3_suite(s_abs)
+        self.assertEqual((out_abs["status"], out_abs["code"]), ("failed", "REQUIRED_ABSTENTION_MISSED"))
+
+        s_ceil = agt14.default_g3_suite()
+        rec0 = s_ceil["panels"]["pl_mux"]["arms"]["frankenos_mux"]["records"][0]
+        extra = 9000
+        rec0["input_tokens"] += extra
+        rec0["actual_tokens"] += extra
+        rec0["charged_input_tokens"] = rec0["input_tokens"]
+        s_ceil["panels"]["pl_mux"]["arms"]["frankenos_mux"]["token_charges"][0]["input_tokens"] += extra
+        s_ceil["panels"]["pl_mux"]["arms"]["frankenos_mux"]["ledger_total_tokens"] += extra
+        out_ceil = agt14.evaluate_g3_suite(s_ceil)
+        self.assertEqual((out_ceil["status"], out_ceil["code"]), ("failed", "TOKEN_CEILING_EXCEEDED"))
+
     def test_fos_sxo6_omit_any_baseline_arm_rejected(self) -> None:
         # Direct evaluate_paired_arms empty baseline arm
         _, cand = agt14.default_paired_records()

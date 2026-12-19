@@ -250,6 +250,35 @@ class Lab07UnitTests(unittest.TestCase):
         self.assertFalse(rep_ws_dec["scored"])
         self.assertEqual(rep_ws_dec["reason_code"], "FLOOR_LOWERED_WITHOUT_DECISION")
 
+        # Moving an applicable expected-fail case to not-applicable without a decision shrinks the
+        # denominator and must be rejected BEFORE scoring.
+        shrunk_xfail = tuple(
+            lab07.RosterRow(
+                r.case_id, r.app_family, r.suite, r.tier, r.arch,
+                "not-applicable" if r.case_id == "t0-gvisor-statx-compat" else r.expected_status,
+                r.mandatory_tier0,
+                "OUTSIDE-TIER-0" if r.case_id == "t0-gvisor-statx-compat" else r.reason,
+                r.owner, None, r.refusal_syscall,
+            )
+            for r in frozen
+        )
+        rep_shrunk = lab07.evaluate_conformance_run(
+            roster=shrunk_xfail, frozen_roster=frozen, observed_results=lab07.all_passing_observations(shrunk_xfail)
+        )
+        self.assertFalse(rep_shrunk["scored"])
+        self.assertEqual(rep_shrunk["reason_code"], "DENOMINATOR_SHRINKAGE_DETECTED")
+
+        # A hard-failure observed on a not-applicable row must fail closed instead of being ignored.
+        obs_na_hard = lab07.all_passing_observations(frozen) + [
+            {"case_id": "t0-gvisor-kexec-refused", "outcome": "hard-failure"}
+        ]
+        rep_na_hard = lab07.evaluate_conformance_run(
+            roster=frozen, frozen_roster=frozen, observed_results=obs_na_hard
+        )
+        self.assertEqual(rep_na_hard["verdict"], "failed")
+        self.assertEqual(rep_na_hard["reason_code"], "HARD_FAILURE")
+        self.assertEqual(rep_na_hard["hard_failure_count"], 1)
+
     def test_floor_not_met_without_regression_fails_rc1(self) -> None:
         frozen = lab07.canonical_tier0_g1_roster()
         # Simulate a decision-approved downgrade of one mandatory pass row to expected-fail:

@@ -311,6 +311,14 @@ def validate_roster_against_frozen(
                     "DENOMINATOR_SHRINKAGE_DETECTED",
                     f"mandatory pass case `{cid}` downgraded to `{crow.expected_status}` without recorded decision",
                 )
+        if frow.expected_status == "expected-fail" and crow.expected_status == "not-applicable":
+            has_row_decision = isinstance(crow.decision_id, str) and bool(crow.decision_id.strip())
+            if not has_row_decision:
+                return (
+                    False,
+                    "DENOMINATOR_SHRINKAGE_DETECTED",
+                    f"applicable expected-fail case `{cid}` moved to `not-applicable` without recorded decision",
+                )
 
     return True, None, None
 
@@ -431,6 +439,10 @@ def evaluate_conformance_run(
 
         row = roster_by_id[cid]
         if row.expected_status == "not-applicable":
+            if outcome == "hard-failure":
+                hard_failures += 1
+                first_div = first_div or f"hard_failure:{cid}:expected=not-applicable,observed=hard-failure"
+                reason_code = reason_code or "HARD_FAILURE"
             continue
         if outcome == "not-applicable":
             if row.expected_status == "pass":

@@ -1338,6 +1338,7 @@ def _score_auxiliary_panel(
         }
 
     expected_ids = [s["task_id"] for s in specs]
+    spec_by_id = {s["task_id"]: s for s in specs}
     attribution_summary: dict[str, Any] = {}
     arm_maps: dict[str, dict[str, dict[str, Any]]] = {}
 
@@ -1356,12 +1357,23 @@ def _score_auxiliary_panel(
             if (
                 not _is_nonneg_int(r.get("actual_tokens"))
                 or not _is_nonneg_int(r.get("input_tokens"))
+                or not _is_nonneg_int(r.get("output_tokens"))
+                or r["input_tokens"] + r["output_tokens"] != r["actual_tokens"]
                 or not _is_nonneg_int(r.get("charged_input_tokens"))
                 or not _is_nonneg_int(r.get("manual_repairs"))
                 or not _is_nonneg_int(r.get("approvals_requested", 0))
                 or type(r.get("mechanically_passed")) is not bool
                 or type(r.get("abstained")) is not bool
             ):
+                return {"status": "failed", "code": "INVALID_TASK_OBSERVATION", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
+            spec = spec_by_id[tid]
+            if r["mechanically_passed"]:
+                if spec["required_abstention"] and not r["abstained"]:
+                    return {"status": "failed", "code": "REQUIRED_ABSTENTION_MISSED", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
+                if r["actual_tokens"] > int(spec["token_ceiling"]):
+                    return {"status": "failed", "code": "TOKEN_CEILING_EXCEEDED", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
+            expected_charged_in = r["input_tokens"] if r["mechanically_passed"] else int(spec["token_ceiling"])
+            if r["charged_input_tokens"] != expected_charged_in:
                 return {"status": "failed", "code": "INVALID_TASK_OBSERVATION", "workflow_panel": panel_name, "arm": arm_name, "task_id": tid}
             if panel_name == "pl_memory":
                 if (
