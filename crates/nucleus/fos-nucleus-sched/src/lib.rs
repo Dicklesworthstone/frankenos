@@ -1092,6 +1092,9 @@ impl<'r> Scheduler<'r> {
             };
             t.state = ThreadState::Blocked;
             t.on_queue_cpu = None;
+            if t.slice_remaining_ns == 0 {
+                t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
+            }
             (t.group, held)
         };
         let pending_relinquish = if let Some((slot_id, slot_gen)) = held_slot {
@@ -1846,11 +1849,14 @@ impl<'r> Scheduler<'r> {
 
         let prev_cur = self.cpu(cpu)?.current;
         let current = prev_cur.map(|tid| self.thread(tid)).transpose()?;
+        let cur_throttled =
+            current.is_some_and(|t| self.groups.get(&t.group).is_some_and(|g| g.throttled));
         let expired = voluntary_yield
+            || cur_throttled
             || current.is_some_and(|t| t.budget.active_ns() == 0 || t.slice_remaining_ns == 0);
         // Include the caller at the tail on voluntary yield or slice expiry,
         // but leave it running until the winner's admission can commit.
-        let runnable = current.filter(|t| t.budget.active_ns() != 0);
+        let runnable = current.filter(|t| t.budget.active_ns() != 0 && !cur_throttled);
         let returning = runnable.filter(|_| expired).map(|t| t.id);
         let candidate = self.pick_from_queue(cpu, QueueTurn::Local { returning })?;
         let priority = candidate

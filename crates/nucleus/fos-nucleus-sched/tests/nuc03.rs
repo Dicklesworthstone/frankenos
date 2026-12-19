@@ -1565,6 +1565,55 @@ fn fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt() {
         SchedulerOracle::verify(&sched),
         Err(OracleFault::DonatedBudgetThrottled(50))
     );
+
+    // Regression checks:
+    // 1. A running thread whose group becomes throttled must be displaced even with slice remaining.
+    // 2. Blocking at slice_remaining_ns == 0 must replenish a fresh slice on wake instead of a 0 ns shot.
+    let mut b_reg = AllocBudget::unlimited();
+    let mut s_reg = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 4, &mut b_reg).unwrap();
+    s_reg.add_group(1, 100, None, &mut b_reg).unwrap();
+    s_reg.add_group(2, 100, None, &mut b_reg).unwrap();
+    s_reg
+        .spawn_thread(spec(1, 1, 6, LaneKind::Ready, 0, None), &mut b_reg, &hook)
+        .unwrap();
+    s_reg
+        .spawn_thread(spec(2, 2, 2, LaneKind::Ready, 0, None), &mut b_reg, &hook)
+        .unwrap();
+    assert!(matches!(
+        s_reg.dispatch_cpu(0, &mut b_reg, &hook).unwrap(),
+        DispatchAction::Switch { to: 1, .. }
+    ));
+    s_reg.group_mut(1).unwrap().throttled = true;
+    assert!(matches!(
+        s_reg.dispatch_cpu(0, &mut b_reg, &hook).unwrap(),
+        DispatchAction::Switch {
+            from: Some(1),
+            to: 2,
+            ..
+        }
+    ));
+    SchedulerOracle::verify(&s_reg).unwrap();
+    // Exhaust thread 2's slice, block it, wake it, and verify it receives a full slice upon re-dispatch.
+    let _ = s_reg
+        .charge_running(0, fos_nucleus_sched::DEFAULT_TIMESLICE_NS)
+        .unwrap();
+    assert_eq!(s_reg.thread(2).unwrap().slice_remaining_ns, 0);
+    let _ = s_reg.block_current(0, false, &mut b_reg, &hook).unwrap();
+    assert_eq!(
+        s_reg.thread(2).unwrap().slice_remaining_ns,
+        fos_nucleus_sched::DEFAULT_TIMESLICE_NS
+    );
+    let _ = s_reg.wake_remote(2, &hook).unwrap();
+    let redispatch = s_reg.dispatch_cpu(0, &mut b_reg, &hook).unwrap();
+    assert!(matches!(
+        redispatch,
+        DispatchAction::Switch {
+            to: 2,
+            next_deadline_ns: Some(dl),
+            ..
+        } if dl == fos_nucleus_sched::DEFAULT_TIMESLICE_NS
+    ));
+    SchedulerOracle::verify(&s_reg).unwrap();
 }
 
 fn check_exact_donation() {

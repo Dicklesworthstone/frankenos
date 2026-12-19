@@ -307,13 +307,17 @@ impl PortTable {
             };
             match b.trigger {
                 TriggerMode::LevelTriggered => {
-                    if !live.is_empty() && b.last_served_seq < best_level_seq {
+                    if !live.is_empty()
+                        && best_level_idx.is_none_or(|_| b.last_served_seq < best_level_seq)
+                    {
                         best_level_seq = b.last_served_seq;
                         best_level_idx = Some((i, live));
                     }
                 }
                 TriggerMode::EdgeTriggered | TriggerMode::OneShot => {
-                    if b.pending_edges > 0 && b.last_edge_seq < best_edge_seq {
+                    if b.pending_edges > 0
+                        && best_edge_idx.is_none_or(|_| b.last_edge_seq < best_edge_seq)
+                    {
                         best_edge_seq = b.last_edge_seq;
                         best_edge_idx = Some((i, live));
                     }
