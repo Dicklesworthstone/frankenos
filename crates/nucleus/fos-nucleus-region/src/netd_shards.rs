@@ -259,7 +259,12 @@ impl NetdCluster {
         if !s.alive {
             return Err(NetdError::ShardStopped);
         }
-        if s.rx_seq > observed_seq {
+        let has_undelivered = self
+            .rx_completions
+            .as_slice()
+            .iter()
+            .any(|c| c.shard_id == shard_id && c.delivered_count == 0);
+        if s.rx_seq > observed_seq || has_undelivered {
             return Ok(ArmOutcome::RecheckRequired {
                 pending_seq: s.rx_seq,
             });

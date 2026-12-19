@@ -438,7 +438,9 @@ impl ContainmentRuntime {
         if self.threads.as_slice()[tpos].stopped_at_rendezvous {
             return Err(ContainmentError::InstanceFaulted);
         }
-        if l.owner_thread == Some(thread_id) {
+        if l.owner_thread == Some(thread_id)
+            || self.threads.as_slice()[tpos].waiting_on_lock.is_some()
+        {
             return Err(ContainmentError::InvalidLock);
         }
         if l.owner_thread.is_none() {

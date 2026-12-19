@@ -484,7 +484,9 @@ impl LabelPolicyEngine {
         }
         let src = self.node(e.from_node)?;
         let dst = self.node(e.to_node)?;
-        if !src.effective_label.flows_to(dst.effective_label) {
+        if !src.effective_label.flows_to(dst.effective_label)
+            || (e.writable_alias && !dst.effective_label.flows_to(src.effective_label))
+        {
             return Err(LabelError::FlowDeniedByClearance);
         }
         Ok(())

@@ -552,4 +552,145 @@ fn fos_we21_closing_refuses_new_guests_and_keeps_each_way_out() {
         assert_eq!(terms(&rt, home), (3, 0, 1, 0));
     }
     rt.verify_invariants().unwrap();
+
+    // Regression: ZoneManager::verify_invariants MUST allow parent attenuation after child closes!
+    {
+        use fos_nucleus_object::Rights;
+        use fos_nucleus_region::cx::LabelSet;
+        use fos_nucleus_region::gateway::Personality;
+        use fos_nucleus_region::zone::{
+            ChildZoneSpec, ZoneCapGrant, ZoneId, ZoneLimitUpdate, ZoneManager, ZoneRole,
+        };
+        let parent_caps = [ZoneCapGrant {
+            object_id: 10,
+            rights: Rights::READ.union(Rights::WRITE),
+            path_hash: 0x1111,
+            standing_grant: false,
+        }];
+        let mut zm = ZoneManager::try_new_root(
+            ROOT_REGION,
+            1,
+            &parent_caps,
+            Budget {
+                cost: 100,
+                cpu: 100,
+                traffic: traffic(100, 10),
+                memory_guarantee: 16,
+                memory_limit: 32,
+                priority_ceiling: 2,
+                deadline: 1000,
+            },
+            LabelSet::new(0xFF, 0x00, 0xFF, 0xFF),
+            LabelSet::new(0x01, 0x10, 0x01, 0x01),
+            &mut b,
+        )
+        .unwrap();
+        let child_id = zm
+            .create_child_zone(
+                ZoneId(0),
+                &ChildZoneSpec {
+                    name_hash: 0x2222,
+                    template_hash: 0x3333,
+                    owner_principal: 2,
+                    personality: Personality::Native,
+                    role: ZoneRole::Helper,
+                    depot_image_digest: 0x4444,
+                    capabilities: &parent_caps,
+                    budget: Budget {
+                        cost: 20,
+                        cpu: 20,
+                        traffic: traffic(10, 1),
+                        memory_guarantee: 4,
+                        memory_limit: 32,
+                        priority_ceiling: 2,
+                        deadline: 1000,
+                    },
+                    clearance: LabelSet::new(0xFF, 0x00, 0xFF, 0xFF),
+                    initial_label: LabelSet::new(0x01, 0x10, 0x01, 0x01),
+                    allow_zone_create: false,
+                    mediation_level: 1,
+                },
+                &mut b,
+            )
+            .unwrap();
+        zm.close_zone(child_id, &mut b).unwrap();
+        let narrowed_caps = [ZoneCapGrant {
+            object_id: 10,
+            rights: Rights::READ,
+            path_hash: 0x1111,
+            standing_grant: false,
+        }];
+        zm.apply_limit_update(
+            ZoneId(0),
+            &ZoneLimitUpdate {
+                new_epoch: 2,
+                max_descriptors: None,
+                max_children: None,
+                memory_limit: Some(16),
+                clearance: Some(LabelSet::new(0x0F, 0x08, 0x0F, 0x0F)),
+                capabilities: Some(&narrowed_caps),
+                executable_policy: None,
+                autonomy_grades: None,
+                domain_split: None,
+            },
+            &mut b,
+        )
+        .unwrap();
+        zm.verify_invariants().unwrap();
+    }
+
+    // Regression: AtlasTransactor idempotent retry MUST reject mutated (key, value) even with matching digest!
+    {
+        use fos_nucleus_region::atlas::{AtlasError, AtlasTransactor};
+        let mut tx = AtlasTransactor::new(1);
+        assert_eq!(
+            tx.submit_conditional_batch(1, 500, 0xCAFE, 1, 11, 22, false, &mut b),
+            Ok(2)
+        );
+        assert_eq!(
+            tx.submit_conditional_batch(1, 500, 0xCAFE, 1, 11, 22, false, &mut b),
+            Ok(2)
+        );
+        assert_eq!(
+            tx.submit_conditional_batch(1, 500, 0xCAFE, 1, 11, 99, false, &mut b),
+            Err(AtlasError::ConflictingPayload)
+        );
+        assert_eq!(
+            tx.submit_conditional_batch(1, 500, 0xCAFE, 1, 12, 22, false, &mut b),
+            Err(AtlasError::ConflictingPayload)
+        );
+    }
+
+    // Regression: NetdCluster::arm_shard_interrupt MUST require recheck while undelivered completions exist!
+    {
+        use fos_nucleus_region::netd_shards::{ArmOutcome, NetdCluster};
+        let mut cl = NetdCluster::try_new([0x5A; 16], 2, 8, &mut b).unwrap();
+        let seq = cl.inject_rx_completion(0, 42, &mut b).unwrap();
+        assert_eq!(
+            cl.arm_shard_interrupt(0, seq).unwrap(),
+            ArmOutcome::RecheckRequired { pending_seq: seq }
+        );
+        let (polled_seq, count) = cl.poll_shard_rx(0).unwrap();
+        assert_eq!((polled_seq, count), (seq, 1));
+        assert_eq!(cl.arm_shard_interrupt(0, polled_seq).unwrap(), ArmOutcome::Armed);
+    }
+
+    // Regression: ContainmentRuntime::lock_acquire_or_wait MUST reject threads already blocked on a lock!
+    {
+        use fos_nucleus_region::containment::{ContainmentError, ContainmentRuntime};
+        let mut ct = ContainmentRuntime::new(64);
+        let inst = ct.create_instance(1, 1, 0x1000_0000, 8, 1000, &mut b).unwrap();
+        ct.register_thread(1, inst, 0xA001, &mut b).unwrap();
+        ct.register_thread(2, inst, 0xA002, &mut b).unwrap();
+        ct.create_lock(10, inst, &mut b).unwrap();
+        ct.create_lock(20, inst, &mut b).unwrap();
+        assert_eq!(ct.lock_acquire_or_wait(10, 1, 5), Ok(true));
+        assert_eq!(ct.lock_acquire_or_wait(10, 2, 2), Ok(false));
+        assert_eq!(
+            ct.lock_acquire_or_wait(20, 2, 1),
+            Err(ContainmentError::InvalidLock)
+        );
+        assert_eq!(ct.lock(20).unwrap().owner_thread, None);
+        assert_eq!(ct.thread(2).unwrap().waiting_on_lock, Some(10));
+    }
 }

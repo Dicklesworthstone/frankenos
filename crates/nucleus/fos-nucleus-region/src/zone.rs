@@ -1541,31 +1541,33 @@ impl ZoneManager {
             }
             if let Some(pid) = z.parent {
                 let p = self.zone(pid)?;
-                if !p.clearance.dominates(z.clearance) {
-                    return Err(ZoneError::InvariantViolation(
-                        "child clearance exceeds parent ceiling",
-                    ));
-                }
-                if !z.initial_label.dominates(p.initial_label)
-                    || !z.clearance.dominates(z.initial_label)
-                {
-                    return Err(ZoneError::InvariantViolation("child initial_label invalid"));
-                }
-                if z.granted_budget.memory_limit > p.granted_budget.memory_limit
-                    || z.granted_budget.priority_ceiling < p.granted_budget.priority_ceiling
-                    || z.granted_budget.deadline > p.granted_budget.deadline
-                    || z.mediation_level < p.mediation_level
-                    || !z.limits.is_attenuation_of(p.limits)
-                {
-                    return Err(ZoneError::InvariantViolation(
-                        "child budget or mediation exceeds parent bounds",
-                    ));
-                }
-                for c in z.capabilities.as_slice() {
-                    if !p.covers_capability(c) {
+                if z.phase != RegionPhase::Closed {
+                    if !p.clearance.dominates(z.clearance) {
                         return Err(ZoneError::InvariantViolation(
-                            "child capability exceeds parent descriptor",
+                            "child clearance exceeds parent ceiling",
                         ));
+                    }
+                    if !z.initial_label.dominates(p.initial_label)
+                        || !z.clearance.dominates(z.initial_label)
+                    {
+                        return Err(ZoneError::InvariantViolation("child initial_label invalid"));
+                    }
+                    if z.granted_budget.memory_limit > p.granted_budget.memory_limit
+                        || z.granted_budget.priority_ceiling < p.granted_budget.priority_ceiling
+                        || z.granted_budget.deadline > p.granted_budget.deadline
+                        || z.mediation_level < p.mediation_level
+                        || !z.limits.is_attenuation_of(p.limits)
+                    {
+                        return Err(ZoneError::InvariantViolation(
+                            "child budget or mediation exceeds parent bounds",
+                        ));
+                    }
+                    for c in z.capabilities.as_slice() {
+                        if !p.covers_capability(c) {
+                            return Err(ZoneError::InvariantViolation(
+                                "child capability exceeds parent descriptor",
+                            ));
+                        }
                     }
                 }
             }

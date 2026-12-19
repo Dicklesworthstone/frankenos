@@ -213,15 +213,36 @@ impl ModelProviderAdapter {
                 ));
             }
         };
-        let actual = input_tokens.saturating_add(output_tokens).min(reserved);
-        let refund = reserved.saturating_sub(actual);
+        let avail_before = self
+            .scope_available_tokens
+            .get(&scope_id)
+            .copied()
+            .unwrap_or(0);
+        let Some(total) = input_tokens.checked_add(output_tokens) else {
+            return Err(ModelAdapterError::InsufficientTokenBudget {
+                requested: u64::MAX,
+                available: reserved.saturating_add(avail_before),
+            });
+        };
+        let (overrun, refund) = if total > reserved {
+            let excess = total - reserved;
+            if excess > avail_before {
+                return Err(ModelAdapterError::InsufficientTokenBudget {
+                    requested: total,
+                    available: reserved.saturating_add(avail_before),
+                });
+            }
+            (excess, 0)
+        } else {
+            (0, reserved - total)
+        };
         if let Some(res) = self.scope_reserved_tokens.get_mut(&scope_id) {
             *res = res.saturating_sub(reserved);
         }
         let spent = self.scope_spent_tokens.entry(scope_id.clone()).or_insert(0);
-        *spent = spent.saturating_add(actual);
+        *spent = spent.saturating_add(total);
         let avail = self.scope_available_tokens.entry(scope_id.clone()).or_insert(0);
-        *avail = avail.saturating_add(refund);
+        *avail = avail.saturating_sub(overrun).saturating_add(refund);
         self.streams.insert(
             stream_id.to_string(),
             (

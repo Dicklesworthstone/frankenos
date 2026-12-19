@@ -643,7 +643,10 @@ impl AtlasTransactor {
             .find(|c| c.op_id == op_id)
             .copied()
         {
-            if existing.request_digest == request_digest {
+            if existing.request_digest == request_digest
+                && existing.key == key
+                && existing.value == value
+            {
                 return Ok(existing.owner_gen);
             }
             return Err(AtlasError::ConflictingPayload);

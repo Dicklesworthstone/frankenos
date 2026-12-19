@@ -148,6 +148,49 @@ fn fos_jgdi_interrupted_stream_retains_reservation_refuses_unfunded_continuation
         })
     ));
     assert_eq!(adapter.transmitted_continuations, 1);
+
+    // Regression 5: settle_stream overrun MUST NOT silently clamp spent_tokens to reserved!
+    // Unfunded overrun fails closed without mutating balances; funded overrun charges exact excess!
+    let mut ov = ModelProviderAdapter::new(ProviderWireProfile::pinned_default("anthropic"));
+    ov.fund_scope("scope-ov", 500);
+    let ov_req = ModelRequest {
+        stream_id: "s-ov".into(),
+        scope_id: "scope-ov".into(),
+        max_reserve_tokens: 400,
+        fields: valid_fields(),
+        prompt_cache_hint: None,
+    };
+    ov.start_stream(&ov_req).expect("start overrun test stream");
+    // 350 + 250 = 600 > 500 total scope budget (400 reserved + 100 available) -> fail closed!
+    assert_eq!(
+        ov.settle_stream("s-ov", 350, 250),
+        Err(ModelAdapterError::InsufficientTokenBudget {
+            requested: 600,
+            available: 500,
+        })
+    );
+    assert_eq!(ov.available_tokens("scope-ov"), 100);
+    assert_eq!(ov.reserved_tokens("scope-ov"), 400);
+    assert_eq!(ov.spent_tokens("scope-ov"), 0);
+    assert_eq!(
+        ov.stream_status("s-ov"),
+        Some(StreamStatus::InFlight {
+            reserved_tokens: 400
+        })
+    );
+    // Fund 150 more tokens (total funded = 650, available = 250) -> settlement charges 200 excess!
+    ov.fund_scope("scope-ov", 150);
+    assert_eq!(ov.settle_stream("s-ov", 350, 250), Ok(0));
+    assert_eq!(ov.available_tokens("scope-ov"), 50);
+    assert_eq!(ov.reserved_tokens("scope-ov"), 0);
+    assert_eq!(ov.spent_tokens("scope-ov"), 600);
+    assert_eq!(
+        ov.stream_status("s-ov"),
+        Some(StreamStatus::Settled {
+            input_tokens: 350,
+            output_tokens: 250,
+        })
+    );
 }
 
 #[test]
