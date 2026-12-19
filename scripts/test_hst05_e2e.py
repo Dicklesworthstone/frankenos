@@ -80,6 +80,22 @@ class Hst05UnitTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(res["error_code"], "DishonestHostedPosture")
 
+        # Bool-as-int spoofing (budget_delta=False vs 0, redacted_secret_leaked=0 vs False) must fail closed!
+        bool_delta = hst05.build_matched_fixture()
+        bool_delta["hosted"]["results"][1]["budget_delta"] = False
+        rc_b, res_b = hst05.judge_parity(bool_delta)
+        self.assertEqual((rc_b, res_b["error_code"]), (1, "ContractDiscrepancy"))
+
+        int_leak = hst05.build_matched_fixture()
+        int_leak["hosted"]["results"][0]["redacted_secret_leaked"] = 0
+        rc_l, res_l = hst05.judge_parity(int_leak)
+        self.assertEqual((rc_l, res_l["error_code"]), (1, "SecretLeak"))
+
+        bad_row = hst05.build_matched_fixture()
+        bad_row["hosted"]["results"][0] = "not-a-dict"
+        rc_r, res_r = hst05.judge_parity(bad_row)
+        self.assertEqual((rc_r, res_r["error_code"]), (1, "MalformedRow"))
+
 
 def run_cli(input_path: Path, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()

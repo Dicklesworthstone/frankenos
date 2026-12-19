@@ -671,6 +671,11 @@ def cmd_plan_stage(args: argparse.Namespace) -> int:
     esp = args.esp.rstrip("/")
     esp_disk = args.esp_disk
     esp_part = args.esp_part
+    q_host = shlex.quote(args.host)
+    q_esp_efi = shlex.quote(f"{esp}/EFI/FOS/fos-boot.efi")
+    q_esp_cfg = shlex.quote(f"{esp}/EFI/FOS/BOOT.CFG")
+    q_disk = shlex.quote(esp_disk)
+    q_part = shlex.quote(esp_part)
     cfg_b64 = base64.b64encode(cfg_bytes).decode("ascii")
     plan = {
         "dry_run": True,
@@ -691,21 +696,21 @@ def cmd_plan_stage(args: argparse.Namespace) -> int:
             "UEFI NVRAM BootXXXX entry (label: FrankenOS-Test) + BootNext (one-shot only)",
         ],
         "verbatim_commands_requiring_owner_approval": [
-            f"scp {shlex.quote(str(efi_path.resolve()))} {args.host}:/tmp/fos-boot.efi",
+            f"scp {shlex.quote(str(efi_path.resolve()))} {q_host}:/tmp/fos-boot.efi",
             (
-                f"ssh {args.host} "
+                f"ssh {q_host} "
                 + shlex.quote(
-                    f"sudo install -D -m 0644 /tmp/fos-boot.efi {esp}/EFI/FOS/fos-boot.efi"
-                    f" && echo {cfg_b64} | base64 -d | sudo tee {esp}/EFI/FOS/BOOT.CFG >/dev/null"
-                    f" && sha256sum {esp}/EFI/FOS/fos-boot.efi"
+                    f"sudo install -D -m 0644 /tmp/fos-boot.efi {q_esp_efi}"
+                    f" && echo {shlex.quote(cfg_b64)} | base64 -d | sudo tee {q_esp_cfg} >/dev/null"
+                    f" && sha256sum {q_esp_efi}"
                     f" && sync"
                 )
             ),
             (
-                f"ssh {args.host} "
+                f"ssh {q_host} "
                 + shlex.quote(
                     f"if ! efibootmgr | grep -q 'FrankenOS-Test'; then"
-                    f" sudo efibootmgr --create-only --disk {esp_disk} --part {esp_part}"
+                    f" sudo efibootmgr --create-only --disk {q_disk} --part {q_part}"
                     f" --label 'FrankenOS-Test' --loader '\\EFI\\FOS\\fos-boot.efi';"
                     f" fi"
                     f" && BOOTNUM=$(efibootmgr | awk '/FrankenOS-Test/{{sub(/^Boot/,\"\",$1); sub(/\\*$/,\"\",$1); print $1; exit}}')"
@@ -714,7 +719,7 @@ def cmd_plan_stage(args: argparse.Namespace) -> int:
                     f" && efibootmgr -v"
                 )
             ),
-            f"ssh {args.host} 'sudo systemctl reboot'",
+            f"ssh {q_host} 'sudo systemctl reboot'",
         ],
     }
     print(json.dumps(plan, indent=2))
@@ -1237,8 +1242,9 @@ def cmd_build_usb_image(args: argparse.Namespace) -> int:
     """
     efi_path = Path(args.efi)
     out_path = Path(args.out)
-    if str(out_path).startswith("/dev/"):
-        print("error: refusing to write directly to a /dev/* device path", file=sys.stderr)
+    resolved_out = out_path.resolve()
+    if str(out_path).startswith("/dev/") or str(resolved_out).startswith("/dev/") or out_path.is_symlink():
+        print("error: refusing to write directly to a /dev/* or symlink path", file=sys.stderr)
         return 2
     if not efi_path.is_file():
         print(f"error: EFI binary not found: {efi_path}", file=sys.stderr)

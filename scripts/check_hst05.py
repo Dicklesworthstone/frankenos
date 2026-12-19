@@ -193,20 +193,28 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             "qualifies_product_parity": False,
         }
 
+    if not isinstance(bundle, dict):
+        return verdict(1, "failed", "MalformedBundle", "parity bundle root must be a JSON object")
+
     hosted = bundle.get("hosted")
     native = bundle.get("native")
 
     # 1. Distinguish missing backend / zero observations -> exit 2 `did-not-run` (`fos-48hl`)!
-    if not isinstance(hosted, dict) or not hosted.get("results"):
+    if not isinstance(hosted, dict) or not isinstance(hosted.get("results"), list) or not hosted["results"]:
         return verdict(2, "did-not-run", "MissingBackend", "hosted backend observations missing or empty")
-    if not isinstance(native, dict) or not native.get("results"):
+    if not isinstance(native, dict) or not isinstance(native.get("results"), list) or not native["results"]:
         return verdict(2, "did-not-run", "MissingBackend", "native backend observations missing or empty")
 
     # 2. Enforce identical input revision & lock & frozen corpus digest (`fos-hwxk`)!
     for rev_field in ("source_revision", "constellation_lock_sha256", "corpus_digest"):
         h_val = hosted.get(rev_field)
         n_val = native.get(rev_field)
-        if not h_val or not n_val:
+        if (
+            not isinstance(h_val, str)
+            or not h_val.strip()
+            or not isinstance(n_val, str)
+            or not n_val.strip()
+        ):
             return verdict(2, "did-not-run", "MissingRevisionMetadata", f"missing {rev_field}")
         if h_val != n_val:
             return verdict(
@@ -250,11 +258,13 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     n_by_id: dict[str, dict[str, Any]] = {}
     for side_name, rows, dest in (("hosted", hosted["results"], h_by_id), ("native", native["results"], n_by_id)):
         for row in rows:
+            if not isinstance(row, dict):
+                return verdict(1, "failed", "MalformedRow", f"{side_name} emitted non-object result row")
             cid = row.get("case_id")
+            if not isinstance(cid, str) or cid not in expected_ids:
+                return verdict(1, "failed", "ForeignCase", f"{side_name} emitted unexpected case_id {cid}")
             if cid in dest:
                 return verdict(1, "failed", "DuplicateCase", f"{side_name} has duplicate case_id {cid}")
-            if cid not in expected_ids:
-                return verdict(1, "failed", "ForeignCase", f"{side_name} emitted unexpected case_id {cid}")
             dest[cid] = row
 
     missing_h = sorted(expected_ids - set(h_by_id.keys()))
@@ -289,13 +299,13 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                 f"native row {cid} posture mismatch: {nr.get('mediation_posture')!r}/{nr.get('kernel_fencing')!r}",
                 {"case_id": cid, "side": "native"},
             )
-        if hr.get("redacted_secret_leaked") or nr.get("redacted_secret_leaked"):
-            return verdict(1, "failed", "SecretLeak", f"secret leaked in {cid}", {"case_id": cid})
+        if hr.get("redacted_secret_leaked") is not False or nr.get("redacted_secret_leaked") is not False:
+            return verdict(1, "failed", "SecretLeak", f"secret leaked or unattested in {cid}", {"case_id": cid})
         for field in INVARIANT_FIELDS:
             hv = hr.get(field)
             nv = nr.get(field)
             rv = ref[field]
-            if hv != nv:
+            if type(hv) is not type(nv) or hv != nv:
                 code = (
                     "AuthorizationOutcomeDiscrepancy"
                     if field in ("decision", "error_code")
@@ -308,7 +318,7 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                     f"case {cid} field {field} diverged: hosted={hv!r} vs native={nv!r}",
                     {"case_id": cid, "field": field, "hosted": hv, "native": nv, "expected": rv},
                 )
-            if hv != rv:
+            if type(hv) is not type(rv) or hv != rv:
                 return verdict(
                     1,
                     "failed",
@@ -341,7 +351,11 @@ def main() -> int:
     if not p.is_file():
         print(json.dumps({"status": "did-not-run", "error_code": "MissingInputFile", "path": str(p)}))
         return 2
-    bundle = json.loads(p.read_text(encoding="utf-8"))
+    try:
+        bundle = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"status": "failed", "error_code": "MalformedJson", "detail": str(exc)}))
+        return 1
     rc, result = judge_parity(bundle)
     print(json.dumps(result, indent=2, sort_keys=True))
     return rc
