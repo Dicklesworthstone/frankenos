@@ -60,24 +60,40 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
+def _eq_int(v: object, expected: int) -> bool:
+    return type(v) is int and v == expected
+
+
 def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
     if unit == "fos-dy9e":
-        if not (p.get("impersonation_refused") and p.get("broken_chain_flagged")):
+        if not (p.get("impersonation_refused") is True and p.get("broken_chain_flagged") is True):
             return f"missing fos-dy9e invariants: {p}"
     elif unit == "fos-coi0":
-        if not (p.get("withheld_before_prefix") and p.get("withheld_before_slot") and p.get("acked_after_both")):
+        if not (
+            p.get("withheld_before_prefix") is True
+            and p.get("withheld_before_slot") is True
+            and p.get("acked_after_both") is True
+        ):
             return f"missing fos-coi0 invariants: {p}"
     elif unit == "fos-5iim":
-        if not (p.get("repair_evidence_demanded") and p.get("silent_shorten_refused")):
+        if not (p.get("repair_evidence_demanded") is True and p.get("silent_shorten_refused") is True):
             return f"missing fos-5iim invariants: {p}"
     elif unit == "fos-uh8b":
-        if not (p.get("reclaim_blocked_unpinned") and p.get("intent_recovered") and p.get("reclaim_after_ckpt_ok")):
+        if not (
+            p.get("reclaim_blocked_unpinned") is True
+            and p.get("intent_recovered") is True
+            and p.get("reclaim_after_ckpt_ok") is True
+        ):
             return f"missing fos-uh8b invariants: {p}"
     elif unit == "fos-cvnm":
-        if not (p.get("hidden_excluded") and p.get("warm_journal_matched")):
+        if not (p.get("hidden_excluded") is True and p.get("warm_journal_matched") is True):
             return f"missing fos-cvnm invariants: {p}"
     elif unit == "fos-1zpm":
-        if not (p.get("recovered_seq") == 41 and p.get("rolled_forward_once") == 1 and p.get("second_recovery_delta") == 0):
+        if not (
+            _eq_int(p.get("recovered_seq"), 41)
+            and _eq_int(p.get("rolled_forward_once"), 1)
+            and _eq_int(p.get("second_recovery_delta"), 0)
+        ):
             return f"missing fos-1zpm invariants: {p}"
     return None
 
@@ -107,6 +123,8 @@ def main() -> int:
             p2 = json.loads(out2)
             if rc1 != 0 or rc2 != 0:
                 detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
+            elif not isinstance(p1, dict) or not isinstance(p2, dict):
+                detail = f"expected JSON object payload: {p1!r}"
             elif p1 != p2:
                 detail = "non-deterministic replay"
             elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:

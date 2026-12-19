@@ -66,38 +66,54 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
+def _eq_int(v: object, expected: int) -> bool:
+    return type(v) is int and v == expected
+
+
 def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
     if unit == "fos-5uid":
-        if not (p.get("distinct_identity_hash") and p.get("prior_review_invalidated") and p.get("receiver_dispatches") == 0):
+        if not (
+            p.get("distinct_identity_hash") is True
+            and p.get("prior_review_invalidated") is True
+            and _eq_int(p.get("receiver_dispatches"), 0)
+        ):
             return f"missing fos-5uid invariants: {p}"
     elif unit == "fos-1jj0":
         if not (
-            p.get("sibling_session_rejected")
-            and p.get("staging_refused_main")
-            and p.get("control_admin_standing_banned")
-            and p.get("permits_created_on_denied") == 0
+            p.get("sibling_session_rejected") is True
+            and p.get("staging_refused_main") is True
+            and p.get("control_admin_standing_banned") is True
+            and _eq_int(p.get("permits_created_on_denied"), 0)
         ):
             return f"missing fos-1jj0 invariants: {p}"
     elif unit == "fos-vnws":
-        if not (p.get("intent_withheld_refused") and p.get("expired_unspent") and p.get("receiver_dispatches") == 0):
+        if not (
+            p.get("intent_withheld_refused") is True
+            and p.get("expired_unspent") is True
+            and _eq_int(p.get("receiver_dispatches"), 0)
+        ):
             return f"missing fos-vnws invariants: {p}"
     elif unit == "fos-bzti":
         if not (
-            p.get("unknown_preserved")
-            and p.get("conflicting_retry_rejected")
-            and p.get("identical_retry_spent_once")
-            and p.get("receiver_dispatches") == 1
+            p.get("unknown_preserved") is True
+            and p.get("conflicting_retry_rejected") is True
+            and p.get("identical_retry_spent_once") is True
+            and _eq_int(p.get("receiver_dispatches"), 1)
         ):
             return f"missing fos-bzti invariants: {p}"
     elif unit == "fos-vtzj":
-        if not (p.get("bit_identical_replay") and p.get("sampling_unchanged") and p.get("no_dispatch_id_needed")):
+        if not (
+            p.get("bit_identical_replay") is True
+            and p.get("sampling_unchanged") is True
+            and p.get("no_dispatch_id_needed") is True
+        ):
             return f"missing fos-vtzj invariants: {p}"
     elif unit == "fos-pcbw":
         if not (
-            p.get("stopped_failed_closed")
-            and p.get("stopped_receiver_dispatches") == 0
-            and p.get("allowed_control_dispatches") == 1
-            and p.get("posture_is_hosted")
+            p.get("stopped_failed_closed") is True
+            and _eq_int(p.get("stopped_receiver_dispatches"), 0)
+            and _eq_int(p.get("allowed_control_dispatches"), 1)
+            and p.get("posture_is_hosted") is True
         ):
             return f"missing fos-pcbw invariants: {p}"
     return None
@@ -128,6 +144,8 @@ def main() -> int:
             p2 = json.loads(out2)
             if rc1 != 0 or rc2 != 0:
                 detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
+            elif not isinstance(p1, dict) or not isinstance(p2, dict):
+                detail = f"expected JSON object payload: {p1!r}"
             elif p1 != p2:
                 detail = "non-deterministic replay"
             elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:

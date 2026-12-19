@@ -62,27 +62,53 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
+def _eq_int(v: object, expected: int) -> bool:
+    return type(v) is int and v == expected
+
+
 def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
     if unit == "fos-0n0w":
-        if not (p.get("rolled_back_on_cut") and p.get("digest_matches_clean_replay")):
+        if not (p.get("rolled_back_on_cut") is True and p.get("digest_matches_clean_replay") is True):
             return f"missing fos-0n0w invariants: {p}"
     elif unit == "fos-75i1":
-        if not (p.get("lost_reply_reconciled") and p.get("stale_second_rejected") and p.get("old_appender_fenced") and p.get("durable_commits") == 1):
+        if not (
+            p.get("lost_reply_reconciled") is True
+            and p.get("stale_second_rejected") is True
+            and p.get("old_appender_fenced") is True
+            and _eq_int(p.get("durable_commits"), 1)
+        ):
             return f"missing fos-75i1 invariants: {p}"
     elif unit == "fos-8m3d":
-        if not (p.get("prior_seq_preserved") and p.get("zero_partial_rows") and p.get("real_lag") == 3):
+        if not (
+            p.get("prior_seq_preserved") is True
+            and p.get("zero_partial_rows") is True
+            and _eq_int(p.get("real_lag"), 3)
+        ):
             return f"missing fos-8m3d invariants: {p}"
     elif unit == "fos-ac8w":
-        if not (p.get("halted_before_unknown") and p.get("applied_seq_stopped") == 1 and p.get("forged_optional_rejected")):
+        if not (
+            p.get("halted_before_unknown") is True
+            and _eq_int(p.get("applied_seq_stopped"), 1)
+            and p.get("forged_optional_rejected") is True
+        ):
             return f"missing fos-ac8w invariants: {p}"
     elif unit == "fos-gcl9":
-        if not (p.get("replica_digests_equal") and p.get("genesis_digest_equal") and p.get("authorized_queries_equal")):
+        if not (
+            p.get("replica_digests_equal") is True
+            and p.get("genesis_digest_equal") is True
+            and p.get("authorized_queries_equal") is True
+        ):
             return f"missing fos-gcl9 invariants: {p}"
     elif unit == "fos-ho0r":
-        if not (p.get("scoped_join_count") == 1 and p.get("mutant_leaked_count") == 2):
+        if not (_eq_int(p.get("scoped_join_count"), 1) and _eq_int(p.get("mutant_leaked_count"), 2)):
             return f"missing fos-ho0r invariants: {p}"
     elif unit == "fos-nwc7":
-        if not (p.get("costs_identical") and p.get("results_identical") and p.get("poison_hidden_ignored") and p.get("non_select_refused")):
+        if not (
+            p.get("costs_identical") is True
+            and p.get("results_identical") is True
+            and p.get("poison_hidden_ignored") is True
+            and p.get("non_select_refused") is True
+        ):
             return f"missing fos-nwc7 invariants: {p}"
     return None
 
@@ -112,6 +138,8 @@ def main() -> int:
             p2 = json.loads(out2)
             if rc1 != 0 or rc2 != 0:
                 detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
+            elif not isinstance(p1, dict) or not isinstance(p2, dict):
+                detail = f"expected JSON object payload: {p1!r}"
             elif p1 != p2:
                 detail = "non-deterministic replay"
             elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:

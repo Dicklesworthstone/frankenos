@@ -83,19 +83,24 @@ def main() -> int:
             p2 = json.loads(out2)
             if rc1 != 0 or rc2 != 0:
                 detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
+            elif not isinstance(p1, dict) or not isinstance(p2, dict):
+                detail = f"expected JSON object payload: {p1!r}"
             elif p1 != p2:
                 detail = "non-deterministic replay"
             elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
                 detail = f"unexpected payload: {p1}"
             elif unit == "fos-ifso" and not (
-                p1.get("edges_cut", 0) >= 1 and p1.get("forbidden_publish_blocked")
+                type(p1.get("edges_cut")) is int
+                and p1["edges_cut"] >= 1
+                and p1.get("forbidden_publish_blocked") is True
             ):
                 detail = f"missing fos-ifso invariants: {p1}"
             elif unit == "fos-yevt" and not (
-                p1.get("untrusted_denied")
-                and p1.get("mismatch_denied")
-                and p1.get("scoped_endorsement_allowed")
-                and p1.get("sink_outputs") == 1
+                p1.get("untrusted_denied") is True
+                and p1.get("mismatch_denied") is True
+                and p1.get("scoped_endorsement_allowed") is True
+                and type(p1.get("sink_outputs")) is int
+                and p1["sink_outputs"] == 1
             ):
                 detail = f"missing fos-yevt invariants: {p1}"
             else:

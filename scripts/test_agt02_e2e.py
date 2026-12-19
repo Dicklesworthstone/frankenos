@@ -397,21 +397,29 @@ def _start_durable_server(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    if not select.select([proc.stdout], [], [], 10)[0]:
+    try:
+        if not select.select([proc.stdout], [], [], 10)[0]:
+            raise TimeoutError("durable hosted-sample server did not emit readiness line")
+        assert proc.stdout is not None
+        ready = json.loads(proc.stdout.readline().decode("utf-8"))
+        if not isinstance(ready, dict) or ready.get("status") != "ready" or ready.get("embedding") != "Hosted":
+            raise RuntimeError(f"unexpected readiness line: {ready!r}")
+        return proc, str(ready["socket"])
+    except Exception:
         proc.kill()
-        raise TimeoutError("durable hosted-sample server did not emit readiness line")
-    assert proc.stdout is not None
-    ready = json.loads(proc.stdout.readline().decode("utf-8"))
-    if ready.get("status") != "ready" or ready.get("embedding") != "Hosted":
-        proc.kill()
-        raise RuntimeError(f"unexpected readiness line: {ready!r}")
-    return proc, str(ready["socket"])
+        proc.wait()
+        raise
 
 
 def _stop_server(proc: subprocess.Popen[bytes]) -> None:
     if proc.stdin and not proc.stdin.closed:
         proc.stdin.close()
-    proc.wait(timeout=10)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
     if proc.returncode != 0:
         err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
         raise RuntimeError(f"durable hosted server exited {proc.returncode}: {err}")
