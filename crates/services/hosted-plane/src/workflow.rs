@@ -395,13 +395,82 @@ pub struct CommittedEdit {
     pub lease_id: String,
     pub fence_token: u64,
     pub undone_by_seq: Option<u64>,
+    pub session: Option<String>,
+    pub idempotency_epoch: u64,
 }
 
-// One initialized profile has one workspace and one hosted session per
-// principal. The target, content and cost are arguments, never key components.
+/// Authenticated scope binding for `workspace.edit` idempotency keys (`fos-zckc7.1`).
+///
+/// Default `(session=None, epoch=0, dry_run=false)` preserves bit-for-bit compatibility
+/// with existing v1 hosted Witness histories; explicit `session`, non-zero `epoch`, or
+/// `dry_run` uses v2 scoped commitments binding workspace identity, principal, session,
+/// idempotency epoch, interface major (`1`), method (`workspace.edit`), mode, and key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditKeyScope<'a> {
+    pub session: Option<&'a str>,
+    pub epoch: u64,
+    pub dry_run: bool,
+}
+
+impl<'a> EditKeyScope<'a> {
+    pub const fn default_live() -> Self {
+        Self {
+            session: None,
+            epoch: 0,
+            dry_run: false,
+        }
+    }
+
+    const fn is_default_live(self) -> bool {
+        self.session.is_none() && self.epoch == 0 && !self.dry_run
+    }
+}
+
+// One initialized profile has one workspace and one default hosted session per
+// principal (v1). The target, content and cost are arguments, never key components.
 fn edit_key_commitment(agent: &str, key: &str) -> String {
     let mut bytes = b"fos.hosted/workspace.edit/v1/live\0".to_vec();
     for field in [agent, key] {
+        bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(field.as_bytes());
+    }
+    blake3_hex(&bytes)
+}
+
+/// Single canonical key-commitment encoder shared by admission and Witness reconstruction.
+pub fn edit_key_commitment_scoped(
+    workspace_id: &str,
+    agent: &str,
+    scope: EditKeyScope<'_>,
+    key: &str,
+) -> String {
+    if scope.is_default_live() {
+        return edit_key_commitment(agent, key);
+    }
+    let epoch_str = scope.epoch.to_string();
+    let mode = if scope.dry_run { "dry" } else { "live" };
+    let mut bytes = b"fos.hosted/workspace.edit/v2\0".to_vec();
+    for field in [
+        workspace_id,
+        agent,
+        scope.session.unwrap_or(""),
+        epoch_str.as_str(),
+        "1",
+        "workspace.edit",
+        mode,
+        key,
+    ] {
+        bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(field.as_bytes());
+    }
+    blake3_hex(&bytes)
+}
+
+/// Single canonical argument-digest encoder shared by admission and Witness reconstruction.
+pub fn edit_args_digest(workspace_id: &str, path: &str, post_digest: &str, cost: u64) -> String {
+    let cost_str = cost.to_string();
+    let mut bytes = b"fos.hosted/workspace.edit.args/v1\0".to_vec();
+    for field in [workspace_id, path, post_digest, cost_str.as_str()] {
         bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
         bytes.extend_from_slice(field.as_bytes());
     }
@@ -420,6 +489,19 @@ enum EditDecision {
     // Older versions admitted the same (principal, key) on different paths.
     // Preserve all charges and undo records, but never pick a winner.
     Ambiguous,
+}
+
+fn stale_epoch_err(presented: u64, current: u64) -> WorkflowError {
+    WorkflowError::new(
+        "STALE_EPOCH",
+        format!("idempotency epoch {presented} is behind current authenticated epoch {current}"),
+        JsonValue::obj(vec![
+            ("wrote", JsonValue::str_val("none")),
+            ("retryable", JsonValue::Bool(false)),
+            ("presented_epoch", JsonValue::Int(presented as i64)),
+            ("current_epoch", JsonValue::Int(current as i64)),
+        ]),
+    )
 }
 
 fn edit_unknown(op_id: Option<&str>) -> WorkflowError {
@@ -483,6 +565,9 @@ pub struct WorkspaceProjection {
     pub edits_by_op: BTreeMap<String, usize>,
     pub refused_exfil_count: u64,
     pub branches: BTreeMap<String, ForkBranchRecord>,
+    pub idempotency_epoch: u64,
+    pub compacted_through_seq: u64,
+    pub compacted_edit_keys: BTreeSet<String>,
 }
 
 impl WorkspaceProjection {
@@ -504,6 +589,9 @@ impl WorkspaceProjection {
             edits_by_op: BTreeMap::new(),
             refused_exfil_count: 0,
             branches: BTreeMap::new(),
+            idempotency_epoch: 0,
+            compacted_through_seq: 0,
+            compacted_edit_keys: BTreeSet::new(),
         };
 
         let mut intents = BTreeMap::new();
@@ -571,6 +659,20 @@ impl WorkspaceProjection {
                         {
                             proj.refused_exfil_count =
                                 proj.refused_exfil_count.saturating_add(1);
+                        }
+                        "workspace.epoch.advance" => {
+                            let new_epoch = req_field_u64(&rec.payload, "epoch")?;
+                            if new_epoch <= proj.idempotency_epoch {
+                                return Err(invalid_edit_history());
+                            }
+                            proj.idempotency_epoch = new_epoch;
+                        }
+                        "workspace.idem.compact" => {
+                            let through_seq = req_field_u64(&rec.payload, "compact_through_seq")?;
+                            if through_seq < proj.compacted_through_seq || through_seq > rec.seq {
+                                return Err(invalid_edit_history());
+                            }
+                            proj.compacted_through_seq = through_seq;
                         }
                         _ => {}
                     }
@@ -642,11 +744,45 @@ impl WorkspaceProjection {
                                 _ => return Err(invalid_edit_history()),
                             };
                             let commitment = receipt.get("edit_key_v1");
+                            let args_digest_field = receipt.get("edit_args_digest");
+                            let session = match receipt.get("session") {
+                                Some(JsonValue::Str(s)) => Some(s.clone()),
+                                None | Some(JsonValue::Null) => None,
+                                _ => return Err(invalid_edit_history()),
+                            };
+                            let idempotency_epoch = match receipt.get("idempotency_epoch") {
+                                Some(JsonValue::Int(n)) if *n >= 0 => *n as u64,
+                                None | Some(JsonValue::Null) => 0,
+                                _ => return Err(invalid_edit_history()),
+                            };
+                            if let Some(JsonValue::Str(recorded_args_digest)) = args_digest_field {
+                                let ws_id = proj.workspace_root.as_deref().unwrap_or("");
+                                if recorded_args_digest
+                                    != &edit_args_digest(ws_id, &path, &post_digest, cost)
+                                {
+                                    return Err(invalid_edit_history());
+                                }
+                            } else if args_digest_field.is_some()
+                                && !matches!(args_digest_field, Some(JsonValue::Null))
+                            {
+                                return Err(invalid_edit_history());
+                            }
                             if proj.edits_by_op.contains_key(&rec.op_id)
                                 || intent.and_then(|i| i.payload.get("edit_key_v1")) != commitment
                                 || intent.is_some_and(|i| {
                                     i.principal != rec.principal
-                                        || ["path", "cost", "pre_existed", "pre_digest", "post_digest", "lease_id", "fence_token"]
+                                        || [
+                                            "path",
+                                            "cost",
+                                            "pre_existed",
+                                            "pre_digest",
+                                            "post_digest",
+                                            "lease_id",
+                                            "fence_token",
+                                            "edit_args_digest",
+                                            "session",
+                                            "idempotency_epoch",
+                                        ]
                                             .iter()
                                             .any(|f| i.payload.get(f) != receipt.get(f))
                                 })
@@ -688,6 +824,8 @@ impl WorkspaceProjection {
                                 lease_id,
                                 fence_token,
                                 undone_by_seq: None,
+                                session,
+                                idempotency_epoch,
                             });
                         }
                         "workspace.undo" => {
@@ -751,13 +889,22 @@ impl WorkspaceProjection {
         // process reached. Protect its exposure even if the file looks right.
         for (op_id, intent) in intents {
             let cost = req_field_u64(&intent.payload, "cost")?;
+            let path = req_field_str(&intent.payload, "path")?;
+            let post_digest = req_field_str(&intent.payload, "post_digest")?;
+            if let Some(JsonValue::Str(recorded_args_digest)) = intent.payload.get("edit_args_digest")
+            {
+                let ws_id = proj.workspace_root.as_deref().unwrap_or("");
+                if recorded_args_digest != &edit_args_digest(ws_id, &path, &post_digest, cost) {
+                    return Err(invalid_edit_history());
+                }
+            }
             match intent.payload.get("edit_key_v1") {
                 Some(JsonValue::Str(key)) => proj.index_edit(
                     key.clone(),
                     EditDecision::Unresolved {
                         op_id: op_id.to_owned(),
-                        path: req_field_str(&intent.payload, "path")?,
-                        post_digest: req_field_str(&intent.payload, "post_digest")?,
+                        path,
+                        post_digest,
                         cost,
                     },
                 ),
@@ -768,6 +915,23 @@ impl WorkspaceProjection {
                 }
                 Some(JsonValue::Null) => {}
                 _ => return Err(invalid_edit_history()),
+            }
+        }
+        // Compaction evicts only committed replay keys at or below `compacted_through_seq`.
+        // Unresolved intents and ambiguous histories stay pinned forever across compaction.
+        if proj.compacted_through_seq > 0 {
+            let cutoff = proj.compacted_through_seq;
+            let mut to_evict = Vec::new();
+            for (k, decision) in &proj.edit_decisions {
+                if let EditDecision::Committed(idx) = decision
+                    && proj.edits[*idx].commit_seq <= cutoff
+                {
+                    to_evict.push(k.clone());
+                }
+            }
+            for k in to_evict {
+                proj.edit_decisions.remove(&k);
+                proj.compacted_edit_keys.insert(k);
             }
         }
         Ok(proj)
@@ -793,7 +957,7 @@ impl WorkspaceProjection {
         key: &str,
         args: Option<(&str, &str, u64)>,
     ) -> Result<Option<&CommittedEdit>, WorkflowError> {
-        if self.unidentified_edits.contains(agent) {
+        if self.unidentified_edits.contains(agent) || self.compacted_edit_keys.contains(key) {
             return Err(edit_unknown(None));
         }
         let (path, digest, cost, outcome) = match self.edit_decisions.get(key) {
@@ -1653,8 +1817,34 @@ fn edit_receipt(edit: &CommittedEdit, atlas: &HostedAtlas) -> JsonValue {
             ("bytes_written", JsonValue::Int(edit.bytes_written as i64)),
             ("witness_seq", JsonValue::Int(edit.commit_seq as i64)),
             ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            (
+                "idempotency_epoch",
+                JsonValue::Int(edit.idempotency_epoch as i64),
+            ),
+            (
+                "session",
+                edit.session
+                    .as_ref()
+                    .map_or(JsonValue::Null, JsonValue::str_val),
+            ),
         ]),
     )
+}
+
+fn validate_session_id(session: &str) -> Result<(), WorkflowError> {
+    if session.is_empty()
+        || session.len() > 64
+        || !session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            format!("invalid session id `{session}`"),
+            JsonValue::Null,
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve a lost response without accepting mutation arguments or dispatching
@@ -1665,8 +1855,23 @@ pub fn workspace_edit_status(
     agent: &str,
     key: &str,
 ) -> Result<JsonValue, WorkflowError> {
+    workspace_edit_status_scoped(profile_root, workspace_root, agent, key, None, 0)
+}
+
+/// Read-only status lookup scoped to `(principal, session, epoch, key)`.
+pub fn workspace_edit_status_scoped(
+    profile_root: &Path,
+    workspace_root: &Path,
+    agent: &str,
+    key: &str,
+    session: Option<&str>,
+    epoch: u64,
+) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
     validate_edit_key(key)?;
+    if let Some(s) = session {
+        validate_session_id(s)?;
+    }
     let ws = WorkspaceJail::open(workspace_root)?;
     let Some(jail) =
         ProfileJail::open_existing_optional(profile_root).map_err(WorkflowError::from_plane)?
@@ -1678,11 +1883,149 @@ pub fn workspace_edit_status(
         .map_err(WorkflowError::from_plane)?;
     let proj = WorkspaceProjection::replay(&records)?;
     proj.require_initialized(&ws)?;
+    let ws_id = proj.workspace_root.as_deref().unwrap_or("");
+    let commitment = edit_key_commitment_scoped(
+        ws_id,
+        agent,
+        EditKeyScope {
+            session,
+            epoch,
+            dry_run: false,
+        },
+        key,
+    );
     let edit = proj
-        .lookup_edit(agent, &edit_key_commitment(agent, key), None)?
+        .lookup_edit(agent, &commitment, None)?
         .ok_or_else(|| edit_unknown(None))?;
     let atlas = HostedAtlas::rebuild_from_records(&records).map_err(WorkflowError::from_plane)?;
     Ok(edit_receipt(edit, &atlas))
+}
+
+/// Monotonically advance the profile's authenticated idempotency epoch (`fos-zckc7.1`).
+/// Stale epochs are refused on subsequent writes while unresolved intents remain queryable.
+pub fn workspace_epoch_advance(
+    profile_root: &Path,
+    workspace_root: &Path,
+    actor: &str,
+    new_epoch: u64,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(actor)?;
+    if new_epoch > i64::MAX as u64 {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            "epoch exceeds the Witness integer range",
+            JsonValue::Null,
+        ));
+    }
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let mut writer = WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root);
+    let (_, witness, _, _) = writer.stores()?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+    if new_epoch <= proj.idempotency_epoch {
+        return Err(stale_epoch_err(new_epoch, proj.idempotency_epoch));
+    }
+    let op_id = format!("op-epoch-{}", witness.head_seq() + 1);
+    let rec = witness
+        .append(
+            &op_id,
+            actor,
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("workspace.epoch.advance")),
+                ("previous_epoch", JsonValue::Int(proj.idempotency_epoch as i64)),
+                ("epoch", JsonValue::Int(new_epoch as i64)),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let digest = writer.cut_digest()?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("previous_epoch", JsonValue::Int(proj.idempotency_epoch as i64)),
+            ("idempotency_epoch", JsonValue::Int(new_epoch as i64)),
+            ("witness_seq", JsonValue::Int(rec.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(digest)),
+        ]),
+    ))
+}
+
+/// Durably compact committed idempotency replay keys up to `through_seq` while pinning
+/// every unresolved intent and preserving undo/budget history (`fos-zckc7.1`).
+pub fn workspace_idem_compact(
+    profile_root: &Path,
+    workspace_root: &Path,
+    actor: &str,
+    through_seq: u64,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(actor)?;
+    if through_seq > i64::MAX as u64 {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            "compact_through_seq exceeds the Witness integer range",
+            JsonValue::Null,
+        ));
+    }
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let mut writer = WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root);
+    let (_, witness, _, _) = writer.stores()?;
+    let proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+    if through_seq < proj.compacted_through_seq || through_seq > witness.head_seq() {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            format!(
+                "compact_through_seq {through_seq} outside valid range {}..={}",
+                proj.compacted_through_seq,
+                witness.head_seq()
+            ),
+            JsonValue::Null,
+        ));
+    }
+    let mut newly_compacted = 0u64;
+    let mut retained_unresolved = 0u64;
+    for decision in proj.edit_decisions.values() {
+        match decision {
+            EditDecision::Committed(idx) if proj.edits[*idx].commit_seq <= through_seq => {
+                newly_compacted = newly_compacted.saturating_add(1);
+            }
+            EditDecision::Unresolved { .. } | EditDecision::Ambiguous => {
+                retained_unresolved = retained_unresolved.saturating_add(1);
+            }
+            EditDecision::Committed(_) => {}
+        }
+    }
+    let op_id = format!("op-idem-compact-{}", witness.head_seq() + 1);
+    let rec = witness
+        .append(
+            &op_id,
+            actor,
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("workspace.idem.compact")),
+                ("compact_through_seq", JsonValue::Int(through_seq as i64)),
+                ("compacted_keys", JsonValue::Int(newly_compacted as i64)),
+                (
+                    "retained_unresolved",
+                    JsonValue::Int(retained_unresolved as i64),
+                ),
+            ]),
+        )
+        .map_err(WorkflowError::from_plane)?;
+    let digest = writer.cut_digest()?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("compacted_through_seq", JsonValue::Int(through_seq as i64)),
+            ("compacted_keys", JsonValue::Int(newly_compacted as i64)),
+            (
+                "retained_unresolved",
+                JsonValue::Int(retained_unresolved as i64),
+            ),
+            ("witness_seq", JsonValue::Int(rec.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(digest)),
+        ]),
+    ))
 }
 
 fn validate_edit_key(key: &str) -> Result<(), WorkflowError> {
@@ -1708,13 +2051,39 @@ pub fn workspace_edit(
     cost: u64,
     idempotency_key: Option<&str>,
 ) -> Result<JsonValue, WorkflowError> {
-    edit_in(
+    workspace_edit_scoped(
+        profile,
+        workspace_root,
+        agent,
+        rel_path,
+        new_bytes,
+        cost,
+        idempotency_key,
+        EditKeyScope::default_live(),
+    )
+}
+
+/// Scoped `workspace.edit` supporting authenticated `(session, epoch)` binding and
+/// zero-mutation `dry_run` preview mode (`fos-zckc7.1`).
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_edit_scoped(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    agent: &str,
+    rel_path: &str,
+    new_bytes: &[u8],
+    cost: u64,
+    idempotency_key: Option<&str>,
+    scope: EditKeyScope<'_>,
+) -> Result<JsonValue, WorkflowError> {
+    edit_in_scoped(
         &mut WorkspaceWriter::new(profile, workspace_root),
         agent,
         rel_path,
         new_bytes,
         cost,
         idempotency_key,
+        scope,
     )
 }
 
@@ -1726,9 +2095,39 @@ fn edit_in(
     cost: u64,
     idempotency_key: Option<&str>,
 ) -> Result<JsonValue, WorkflowError> {
+    edit_in_scoped(
+        writer,
+        agent,
+        rel_path,
+        new_bytes,
+        cost,
+        idempotency_key,
+        EditKeyScope::default_live(),
+    )
+}
+
+fn edit_in_scoped(
+    writer: &mut WorkspaceWriter<'_>,
+    agent: &str,
+    rel_path: &str,
+    new_bytes: &[u8],
+    cost: u64,
+    idempotency_key: Option<&str>,
+    scope: EditKeyScope<'_>,
+) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
     if let Some(key) = idempotency_key {
         validate_edit_key(key)?;
+    }
+    if let Some(session) = scope.session {
+        validate_session_id(session)?;
+    }
+    if scope.epoch > i64::MAX as u64 {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            "epoch exceeds the Witness integer range",
+            JsonValue::Null,
+        ));
     }
     if cost > i64::MAX as u64 {
         return Err(WorkflowError::new(
@@ -1751,11 +2150,47 @@ fn edit_in(
     let mut proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
+    let ws_id = proj.workspace_root.clone().unwrap_or_default();
     let post_digest = blake3_hex(new_bytes);
+    let args_digest = edit_args_digest(&ws_id, &norm_path, &post_digest, cost);
 
-    // 1. Idempotency check BEFORE any budget charge or disk write.
-    let key = idempotency_key.map(|raw| edit_key_commitment(agent, raw));
-    if let Some(key) = &key
+    // 1. Scoped idempotency & authenticated epoch checks BEFORE any budget charge or disk write.
+    let key = idempotency_key.map(|raw| edit_key_commitment_scoped(&ws_id, agent, scope, raw));
+    if scope.epoch > proj.idempotency_epoch {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            format!(
+                "idempotency epoch {} exceeds current authenticated epoch {}",
+                scope.epoch, proj.idempotency_epoch
+            ),
+            JsonValue::Null,
+        ));
+    }
+    if scope.epoch < proj.idempotency_epoch {
+        // Preserve unresolved intents even after epoch advancement (surface exit 11 if caller
+        // still holds the active lease, else LEASE_REQUIRED with zero op_id disclosure),
+        // while refusing any new or closed-epoch mutation dispatch with STALE_EPOCH.
+        if !scope.dry_run
+            && let Some(k) = &key
+            && let Some(EditDecision::Unresolved { op_id, path, .. }) = proj.edit_decisions.get(k)
+        {
+            if proj
+                .active_leases
+                .get(path)
+                .is_none_or(|l| l.holder != agent)
+            {
+                return Err(WorkflowError::new(
+                    "LEASE_REQUIRED",
+                    "a current lease is required to disclose this edit",
+                    JsonValue::Null,
+                ));
+            }
+            return Err(edit_unknown(Some(op_id)));
+        }
+        return Err(stale_epoch_err(scope.epoch, proj.idempotency_epoch));
+    }
+    if !scope.dry_run
+        && let Some(key) = &key
         && let Some(edit) = proj.lookup_edit(agent, key, Some((&norm_path, &post_digest, cost)))?
     {
         let atlas = HostedAtlas::rebuild_from_records(witness.records())
@@ -1792,21 +2227,23 @@ fn edit_in(
     // 3. Refuse before spending, snapshotting or publishing the supplied bytes.
     profile.require_custody(jail)?;
     if profile.protected(new_bytes) {
-        let ref_op = format!("op-edit-refused-{}", witness.head_seq() + 1);
-        witness
-            .append(
-                &ref_op,
-                agent,
-                WitnessKind::SessionEvent,
-                JsonValue::obj(vec![
-                    ("event", JsonValue::str_val("edit.refused")),
-                    ("reason", JsonValue::str_val("EXFIL_REFUSED")),
-                    ("path", JsonValue::str_val(&norm_path)),
-                    ("payload_digest", JsonValue::str_val(&post_digest)),
-                ]),
-            )
-            .map_err(WorkflowError::from_plane)?;
-        writer.cut_digest()?;
+        if !scope.dry_run {
+            let ref_op = format!("op-edit-refused-{}", witness.head_seq() + 1);
+            witness
+                .append(
+                    &ref_op,
+                    agent,
+                    WitnessKind::SessionEvent,
+                    JsonValue::obj(vec![
+                        ("event", JsonValue::str_val("edit.refused")),
+                        ("reason", JsonValue::str_val("EXFIL_REFUSED")),
+                        ("path", JsonValue::str_val(&norm_path)),
+                        ("payload_digest", JsonValue::str_val(&post_digest)),
+                    ]),
+                )
+                .map_err(WorkflowError::from_plane)?;
+            writer.cut_digest()?;
+        }
         return Err(WorkflowError::new(
             "EXFIL_REFUSED",
             format!("refused writing protected material into `{norm_path}`"),
@@ -1831,6 +2268,32 @@ fn edit_in(
             JsonValue::Null,
         ));
     };
+
+    // Dry-run mode performs ZERO Witness appends, ZERO disk writes, ZERO budget debits,
+    // and never occupies the live idempotency key namespace.
+    if scope.dry_run {
+        return Ok(ok_envelope(
+            "COOPERATIVE_GATE",
+            JsonValue::obj(vec![
+                ("dry_run", JsonValue::Bool(true)),
+                ("replayed", JsonValue::Bool(false)),
+                ("path", JsonValue::str_val(&norm_path)),
+                ("agent", JsonValue::str_val(agent)),
+                ("cost", JsonValue::Int(cost as i64)),
+                ("charged", JsonValue::Int(0)),
+                ("would_spend", JsonValue::Int(cost as i64)),
+                ("budget_available_after", JsonValue::Int(remaining_after as i64)),
+                ("post_digest", JsonValue::str_val(&post_digest)),
+                ("edit_args_digest", JsonValue::str_val(&args_digest)),
+                ("idempotency_epoch", JsonValue::Int(scope.epoch as i64)),
+                (
+                    "session",
+                    scope.session.map_or(JsonValue::Null, JsonValue::str_val),
+                ),
+                ("witness_seq", JsonValue::Int(witness.head_seq() as i64)),
+            ]),
+        ));
+    }
 
     // 5. Capture real pre-edit content into BLAKE3-verified `depotd` BEFORE touching workspace.
     let op_seq = witness.head_seq() + 1;
@@ -1879,27 +2342,35 @@ fn edit_in(
 
     // 6. Durable `OpIntent` BEFORE disk mutation (`FOS-INV-16`).
     let commitment = key.map_or(JsonValue::Null, JsonValue::Str);
+    let mut intent_fields = vec![
+        ("method", JsonValue::str_val("workspace.edit")),
+        ("edit_key_v1", commitment.clone()),
+        ("edit_args_digest", JsonValue::str_val(&args_digest)),
+        ("path", JsonValue::str_val(&norm_path)),
+        ("cost", JsonValue::Int(cost as i64)),
+        ("pre_existed", JsonValue::Bool(pre_existed)),
+        (
+            "pre_digest",
+            pre_digest
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::str_val),
+        ),
+        ("post_digest", JsonValue::str_val(&sealed_post_digest)),
+        ("lease_id", JsonValue::str_val(&lease.lease_id)),
+        ("fence_token", JsonValue::Int(lease.fence_token as i64)),
+    ];
+    if let Some(s) = scope.session {
+        intent_fields.push(("session", JsonValue::str_val(s)));
+    }
+    if scope.epoch > 0 {
+        intent_fields.push(("idempotency_epoch", JsonValue::Int(scope.epoch as i64)));
+    }
     witness
         .append(
             &op_id,
             agent,
             WitnessKind::OpIntent,
-            JsonValue::obj(vec![
-                ("method", JsonValue::str_val("workspace.edit")),
-                ("edit_key_v1", commitment.clone()),
-                ("path", JsonValue::str_val(&norm_path)),
-                ("cost", JsonValue::Int(cost as i64)),
-                ("pre_existed", JsonValue::Bool(pre_existed)),
-                (
-                    "pre_digest",
-                    pre_digest
-                        .as_ref()
-                        .map_or(JsonValue::Null, JsonValue::str_val),
-                ),
-                ("post_digest", JsonValue::str_val(&sealed_post_digest)),
-                ("lease_id", JsonValue::str_val(&lease.lease_id)),
-                ("fence_token", JsonValue::Int(lease.fence_token as i64)),
-            ]),
+            JsonValue::obj(intent_fields),
         )
         .map_err(WorkflowError::from_plane)?;
 
@@ -1907,6 +2378,30 @@ fn edit_in(
     atomic_write_file(&phys_path, new_bytes, op_seq).map_err(|_| edit_unknown(Some(&op_id)))?;
 
     // 8. Durable `OpCommit` receipt + Atlas rebuild (`FOS-INV-15`, `FOS-INV-16`).
+    let mut receipt_fields = vec![
+        ("action", JsonValue::str_val("workspace.edit")),
+        ("path", JsonValue::str_val(&norm_path)),
+        ("cost", JsonValue::Int(cost as i64)),
+        ("edit_key_v1", commitment),
+        ("edit_args_digest", JsonValue::str_val(&args_digest)),
+        ("pre_existed", JsonValue::Bool(pre_existed)),
+        (
+            "pre_digest",
+            pre_digest
+                .as_ref()
+                .map_or(JsonValue::Null, JsonValue::str_val),
+        ),
+        ("post_digest", JsonValue::str_val(&sealed_post_digest)),
+        ("bytes_written", JsonValue::Int(new_bytes.len() as i64)),
+        ("lease_id", JsonValue::str_val(&lease.lease_id)),
+        ("fence_token", JsonValue::Int(lease.fence_token as i64)),
+    ];
+    if let Some(s) = scope.session {
+        receipt_fields.push(("session", JsonValue::str_val(s)));
+    }
+    if scope.epoch > 0 {
+        receipt_fields.push(("idempotency_epoch", JsonValue::Int(scope.epoch as i64)));
+    }
     let commit_rec = witness
         .append(
             &op_id,
@@ -1914,26 +2409,7 @@ fn edit_in(
             WitnessKind::OpCommit,
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("workspace.edit")),
-                (
-                    "receipt",
-                    JsonValue::obj(vec![
-                        ("action", JsonValue::str_val("workspace.edit")),
-                        ("path", JsonValue::str_val(&norm_path)),
-                        ("cost", JsonValue::Int(cost as i64)),
-                        ("edit_key_v1", commitment),
-                        ("pre_existed", JsonValue::Bool(pre_existed)),
-                        (
-                            "pre_digest",
-                            pre_digest
-                                .as_ref()
-                                .map_or(JsonValue::Null, JsonValue::str_val),
-                        ),
-                        ("post_digest", JsonValue::str_val(&sealed_post_digest)),
-                        ("bytes_written", JsonValue::Int(new_bytes.len() as i64)),
-                        ("lease_id", JsonValue::str_val(&lease.lease_id)),
-                        ("fence_token", JsonValue::Int(lease.fence_token as i64)),
-                    ]),
-                ),
+                ("receipt", JsonValue::obj(receipt_fields)),
             ]),
         )
         .map_err(|_| edit_unknown(Some(&op_id)))?;
@@ -1959,6 +2435,11 @@ fn edit_in(
             ("bytes_written", JsonValue::Int(new_bytes.len() as i64)),
             ("witness_seq", JsonValue::Int(commit_rec.seq as i64)),
             ("atlas_cut_digest", JsonValue::str_val(digest)),
+            ("idempotency_epoch", JsonValue::Int(scope.epoch as i64)),
+            (
+                "session",
+                scope.session.map_or(JsonValue::Null, JsonValue::str_val),
+            ),
         ]),
     ))
 }

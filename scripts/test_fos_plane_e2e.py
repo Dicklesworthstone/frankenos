@@ -957,6 +957,164 @@ def check_live_socket_edit_retry(
             "socket fresh key",
         )
 
+        # Authenticated epoch, dry-run zero-mutation, session isolation & compaction over live socket (`fos-zckc7.1`).
+        adv_ep = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-ep1-{op_ref}",
+                "surface": "fos",
+                "principal": "operator",
+                "tool_participating": True,
+                "op_id": f"op-sock-ep1-{op_ref}",
+                "method": "workspace.epoch.advance",
+                "args": {"epoch": 1},
+            },
+        )
+        require(adv_ep.get("ok") is True and adv_ep["data"]["idempotency_epoch"] == 1, "socket epoch advance")
+        cut_ep1 = journal.read_bytes()
+        stale_ep = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-stale-{op_ref}",
+                "surface": "fos",
+                "principal": "alice",
+                "tool_participating": True,
+                "op_id": f"op-sock-stale-{op_ref}",
+                "method": "workspace.edit",
+                "args": {
+                    "path": "src/peer.rs",
+                    "content": "STALE_SHOULD_NOT_WRITE",
+                    "cost": 1,
+                    "idempotency_key": f"k-stale-{op_ref}",
+                    "session": "sess-e2e-a",
+                    "epoch": 0,
+                },
+            },
+        )
+        require(
+            stale_ep.get("ok") is False
+            and stale_ep["error"]["code"] == "STALE_EPOCH"
+            and journal.read_bytes() == cut_ep1
+            and (workspace / "src/peer.rs").read_bytes() == b"Q",
+            "socket stale epoch refusal",
+        )
+        dry_ep = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-dry-{op_ref}",
+                "surface": "fos",
+                "principal": "alice",
+                "tool_participating": True,
+                "op_id": f"op-sock-dry-{op_ref}",
+                "method": "workspace.edit",
+                "args": {
+                    "path": "src/peer.rs",
+                    "content": "DRY_PREVIEW_ONLY",
+                    "cost": 2,
+                    "idempotency_key": f"k-ep1-{op_ref}",
+                    "session": "sess-e2e-a",
+                    "epoch": 1,
+                    "dry_run": True,
+                },
+            },
+        )
+        require(
+            dry_ep.get("ok") is True
+            and dry_ep["data"]["dry_run"] is True
+            and dry_ep["data"]["charged"] == 0
+            and journal.read_bytes() == cut_ep1
+            and (workspace / "src/peer.rs").read_bytes() == b"Q",
+            "socket dry-run zero mutation",
+        )
+        live_ep1 = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-live-ep1-{op_ref}",
+                "surface": "fos",
+                "principal": "alice",
+                "tool_participating": True,
+                "op_id": f"op-sock-live-ep1-{op_ref}",
+                "method": "workspace.edit",
+                "args": {
+                    "path": "src/peer.rs",
+                    "content": "R_EPOCH_1",
+                    "cost": 2,
+                    "idempotency_key": f"k-ep1-{op_ref}",
+                    "session": "sess-e2e-a",
+                    "epoch": 1,
+                },
+            },
+        )
+        require(
+            live_ep1.get("ok") is True
+            and live_ep1["data"]["charged"] == 2
+            and live_ep1["data"]["idempotency_epoch"] == 1
+            and (workspace / "src/peer.rs").read_bytes() == b"R_EPOCH_1",
+            "socket epoch-1 scoped live edit after dry-run",
+        )
+        cross_sess = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-xsess-{op_ref}",
+                "surface": "fos",
+                "principal": "alice",
+                "tool_participating": True,
+                "op_id": f"op-sock-xsess-{op_ref}",
+                "method": "workspace.edit.status",
+                "args": {
+                    "idempotency_key": f"k-ep1-{op_ref}",
+                    "session": "sess-e2e-b",
+                    "epoch": 1,
+                },
+            },
+        )
+        require(
+            cross_sess.get("ok") is False and cross_sess["error"]["code"] == "OUTCOME_UNKNOWN",
+            "socket cross-session status isolation",
+        )
+        compact_ep1 = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-compact-{op_ref}",
+                "surface": "fos",
+                "principal": "operator",
+                "tool_participating": True,
+                "op_id": f"op-sock-compact-{op_ref}",
+                "method": "workspace.idem.compact",
+                "args": {"compact_through_seq": live_ep1["data"]["witness_seq"]},
+            },
+        )
+        require(
+            compact_ep1.get("ok") is True and compact_ep1["data"]["compacted_keys"] >= 3,
+            "socket durable compaction",
+        )
+        cut_post_compact = journal.read_bytes()
+        post_compact_retry = send_nerve_rpc(
+            nerve_sock,
+            {
+                "request_id": f"sock-post-compact-{op_ref}",
+                "surface": "fos",
+                "principal": "alice",
+                "tool_participating": True,
+                "op_id": f"op-sock-post-compact-{op_ref}",
+                "method": "workspace.edit",
+                "args": {
+                    "path": "src/peer.rs",
+                    "content": "R_EPOCH_1",
+                    "cost": 2,
+                    "idempotency_key": f"k-ep1-{op_ref}",
+                    "session": "sess-e2e-a",
+                    "epoch": 1,
+                },
+            },
+        )
+        require(
+            post_compact_retry.get("ok") is False
+            and post_compact_retry["error"]["code"] == "OUTCOME_UNKNOWN"
+            and journal.read_bytes() == cut_post_compact,
+            "socket compacted key refuses silent re-execution",
+        )
+
         # Also exercise MCP on this running workspace-serve profile
         mcp_res = {"status": "passed", **check_mcp(plane, profile, fastmcp, nervec)}
     finally:

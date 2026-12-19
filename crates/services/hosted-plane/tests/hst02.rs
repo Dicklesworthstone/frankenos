@@ -1358,6 +1358,500 @@ fn verify_durable_edit_retries() {
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"C");
     assert_eq!(edit("first", "2", "B", "one").0, 1);
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"C");
+    verify_zckc7_1_epoch_session_dry_run_and_compaction();
+}
+
+fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
+    use depotd::blake3_hex;
+    use hosted_plane::workflow::{
+        EditKeyScope, WorkspaceProfile, WorkspaceProjection, edit_args_digest,
+        edit_key_commitment_scoped, workspace_budget_carve, workspace_edit_scoped,
+        workspace_edit_status_scoped, workspace_epoch_advance, workspace_idem_compact,
+        workspace_init, workspace_lease_acquire, workspace_lease_release,
+    };
+
+    let root = CleanupDir(temp_profile_dir("zckc71-scope"));
+    let profile = root.0.join("profile");
+    let ws = root.0.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("first"), b"A").unwrap();
+    fs::write(ws.join("second"), b"P").unwrap();
+
+    workspace_init(&profile, &ws, 100, 5, 5).unwrap();
+    workspace_budget_carve(&profile, &ws, "alice", 90, 5, 5).unwrap();
+    workspace_lease_acquire(&profile, &ws, "alice", "first", "scope test").unwrap();
+    workspace_lease_acquire(&profile, &ws, "alice", "second", "scope test").unwrap();
+
+    let journal = profile.join("witness.log");
+    let witness_before_dry = fs::read(&journal).unwrap();
+
+    // 1. Dry-run preview performs ZERO Witness writes, ZERO disk writes, ZERO budget charges,
+    //    and does NOT consume the live idempotency key.
+    let dry = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "first",
+        b"DRY_BYTES",
+        2,
+        Some("k-scoped"),
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 0,
+            dry_run: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        dry.get("data").and_then(|d| d.get("dry_run")),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        dry.get("data").and_then(|d| d.get("charged")),
+        Some(&JsonValue::Int(0))
+    );
+    assert_eq!(fs::read(&journal).unwrap(), witness_before_dry);
+    assert_eq!(fs::read(ws.join("first")).unwrap(), b"A");
+
+    // 2. Live write with the same key in `sess-a`, epoch 0 succeeds as a fresh commit.
+    let live_a = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "first",
+        b"B_SESS_A",
+        2,
+        Some("k-scoped"),
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 0,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        live_a.get("data").and_then(|d| d.get("replayed")),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        live_a.get("data").and_then(|d| d.get("charged")),
+        Some(&JsonValue::Int(2))
+    );
+    assert_eq!(
+        live_a.get("data").and_then(|d| d.get("session")),
+        Some(&JsonValue::str_val("sess-a"))
+    );
+    assert_eq!(fs::read(ws.join("first")).unwrap(), b"B_SESS_A");
+
+    // 3. Session isolation: `sess-b` cannot observe `sess-a`'s key and can commit independently.
+    let cross_sess_status = workspace_edit_status_scoped(
+        &profile,
+        &ws,
+        "alice",
+        "k-scoped",
+        Some("sess-b"),
+        0,
+    )
+    .unwrap_err();
+    assert_eq!(cross_sess_status.code, "OUTCOME_UNKNOWN");
+
+    let live_b = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "second",
+        b"B_SESS_B",
+        2,
+        Some("k-scoped"),
+        EditKeyScope {
+            session: Some("sess-b"),
+            epoch: 0,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        live_b.get("data").and_then(|d| d.get("replayed")),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_ne!(
+        live_a.get("data").and_then(|d| d.get("op_id")),
+        live_b.get("data").and_then(|d| d.get("op_id"))
+    );
+    assert_eq!(fs::read(ws.join("second")).unwrap(), b"B_SESS_B");
+
+    // 4. Same-session exact replay returns original op_id with 0 charge; mismatch conflicts.
+    let replay_a = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "first",
+        b"B_SESS_A",
+        2,
+        Some("k-scoped"),
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 0,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        replay_a.get("data").and_then(|d| d.get("replayed")),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        replay_a.get("data").and_then(|d| d.get("charged")),
+        Some(&JsonValue::Int(0))
+    );
+    assert_eq!(
+        replay_a.get("data").and_then(|d| d.get("op_id")),
+        live_a.get("data").and_then(|d| d.get("op_id"))
+    );
+    let conflict_a = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "first",
+        b"B_SESS_A",
+        3,
+        Some("k-scoped"),
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 0,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(conflict_a.code, "IDEMPOTENCY_CONFLICT");
+
+    // 5. Append an unresolved OpIntent in (sess-a, epoch 0, key "k-unres") to model a crash
+    //    between OpIntent and OpCommit (reserving 3 units of budget exposure).
+    let jail = ProfileJail::open(&profile).unwrap();
+    let canonical_ws = fs::canonicalize(&ws).unwrap();
+    let ws_id = canonical_ws.to_string_lossy().into_owned();
+    let unres_post = blake3_hex(b"UNRESOLVED_CRASH_BYTES");
+    let unres_commit = edit_key_commitment_scoped(
+        &ws_id,
+        "alice",
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 0,
+            dry_run: false,
+        },
+        "k-unres",
+    );
+    let unres_args = edit_args_digest(&ws_id, "first", &unres_post, 3);
+    {
+        let mut witness = HostedWitness::open(&jail, "witness.log").unwrap();
+        let proj_now = WorkspaceProjection::replay(witness.records()).unwrap();
+        let lease = proj_now.active_leases.get("first").unwrap().clone();
+        witness
+            .append(
+                "op-edit-unresolved-epoch0",
+                "alice",
+                WitnessKind::OpIntent,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("workspace.edit")),
+                    ("edit_key_v1", JsonValue::str_val(&unres_commit)),
+                    ("edit_args_digest", JsonValue::str_val(&unres_args)),
+                    ("session", JsonValue::str_val("sess-a")),
+                    ("path", JsonValue::str_val("first")),
+                    ("cost", JsonValue::Int(3)),
+                    ("pre_existed", JsonValue::Bool(true)),
+                    ("pre_digest", JsonValue::Null),
+                    ("post_digest", JsonValue::str_val(&unres_post)),
+                    ("lease_id", JsonValue::str_val(&lease.lease_id)),
+                    ("fence_token", JsonValue::Int(lease.fence_token as i64)),
+                ]),
+            )
+            .unwrap();
+    }
+
+    // 6. Advance authenticated idempotency epoch 0 -> 1; non-monotone advance fails closed.
+    let adv = workspace_epoch_advance(&profile, &ws, "operator", 1).unwrap();
+    assert_eq!(
+        adv.get("data").and_then(|d| d.get("idempotency_epoch")),
+        Some(&JsonValue::Int(1))
+    );
+    assert_eq!(
+        workspace_epoch_advance(&profile, &ws, "operator", 1)
+            .unwrap_err()
+            .code,
+        "STALE_EPOCH"
+    );
+
+    // Stale-epoch new write -> STALE_EPOCH (CLI exit 5); future epoch -> INVALID_INPUT.
+    let stale_out = Command::new(env!("CARGO_BIN_EXE_hosted-plane"))
+        .args(["workspace-edit", "--profile"])
+        .arg(&profile)
+        .arg("--workspace")
+        .arg(&ws)
+        .args([
+            "--agent",
+            "alice",
+            "--path",
+            "first",
+            "--content",
+            "STALE",
+            "--cost",
+            "1",
+            "--idempotency-key",
+            "k-stale-new",
+            "--session",
+            "sess-a",
+            "--epoch",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(stale_out.status.code(), Some(5));
+    assert_eq!(
+        parse_json(&String::from_utf8(stale_out.stdout).unwrap())
+            .unwrap()
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("STALE_EPOCH")
+    );
+    assert_eq!(fs::read(ws.join("first")).unwrap(), b"B_SESS_A");
+
+    let future_err = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "first",
+        b"FUTURE",
+        1,
+        Some("k-future"),
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 2,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(future_err.code, "INVALID_INPUT");
+
+    // Stale-epoch retry of the UNRESOLVED intent still surfaces OUTCOME_UNKNOWN with op_id
+    // while alice holds the lease, and withholds op_id (LEASE_REQUIRED) once lease is released!
+    let unres_stale = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "first",
+        b"UNRESOLVED_CRASH_BYTES",
+        3,
+        Some("k-unres"),
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 0,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(unres_stale.code, "OUTCOME_UNKNOWN");
+    assert_eq!(
+        unres_stale.details.get("op_id").and_then(JsonValue::as_str),
+        Some("op-edit-unresolved-epoch0")
+    );
+
+    workspace_lease_release(&profile, &ws, "alice", "first").unwrap();
+    let withheld_unres = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "first",
+        b"UNRESOLVED_CRASH_BYTES",
+        3,
+        Some("k-unres"),
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 0,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(withheld_unres.code, "LEASE_REQUIRED");
+    assert!(!withheld_unres.to_envelope().to_canonical_string().contains("op-edit-unresolved-epoch0"));
+    workspace_lease_acquire(&profile, &ws, "alice", "first", "reacquire").unwrap();
+
+    // 7. Fresh epoch-1 write using same raw key `k-scoped` commits cleanly.
+    let live_e1 = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "first",
+        b"B_EPOCH_1",
+        2,
+        Some("k-scoped"),
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 1,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        live_e1.get("data").and_then(|d| d.get("idempotency_epoch")),
+        Some(&JsonValue::Int(1))
+    );
+    assert_eq!(
+        live_e1.get("data").and_then(|d| d.get("charged")),
+        Some(&JsonValue::Int(2))
+    );
+    let head_before_compact = live_e1
+        .get("data")
+        .and_then(|d| d.get("witness_seq"))
+        .and_then(JsonValue::as_u64)
+        .unwrap();
+
+    // 8. Durable compaction evicts committed keys <= head_before_compact while PINNING the
+    //    unresolved intent across compaction and cold restart!
+    let compacted = workspace_idem_compact(&profile, &ws, "operator", head_before_compact).unwrap();
+    assert_eq!(
+        compacted.get("data").and_then(|d| d.get("compacted_keys")),
+        Some(&JsonValue::Int(3))
+    );
+    assert_eq!(
+        compacted
+            .get("data")
+            .and_then(|d| d.get("retained_unresolved")),
+        Some(&JsonValue::Int(1))
+    );
+
+    // Compacted committed key status -> OUTCOME_UNKNOWN; live retry -> OUTCOME_UNKNOWN (NO double-exec!).
+    assert_eq!(
+        workspace_edit_status_scoped(&profile, &ws, "alice", "k-scoped", Some("sess-a"), 1)
+            .unwrap_err()
+            .code,
+        "OUTCOME_UNKNOWN"
+    );
+    let witness_after_compact = fs::read(&journal).unwrap();
+    assert_eq!(
+        workspace_edit_scoped(
+            WorkspaceProfile::offline(&profile),
+            &ws,
+            "alice",
+            "first",
+            b"B_EPOCH_1",
+            2,
+            Some("k-scoped"),
+            EditKeyScope {
+                session: Some("sess-a"),
+                epoch: 1,
+                dry_run: false,
+            },
+        )
+        .unwrap_err()
+        .code,
+        "OUTCOME_UNKNOWN"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), witness_after_compact);
+
+    // Unresolved intent is STILL pinned after compaction + cold Witness replay, and its 3-unit
+    // reserved exposure is STILL protected (spent=6 + reserved=3 => available=71 of 80 spendable)!
+    let pinned_status = workspace_edit_status_scoped(
+        &profile,
+        &ws,
+        "alice",
+        "k-unres",
+        Some("sess-a"),
+        0,
+    )
+    .unwrap_err();
+    assert_eq!(pinned_status.code, "OUTCOME_UNKNOWN");
+    assert_eq!(
+        pinned_status
+            .details
+            .get("op_id")
+            .and_then(JsonValue::as_str),
+        Some("op-edit-unresolved-epoch0")
+    );
+    let replayed_records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+    let replayed = WorkspaceProjection::replay(&replayed_records).unwrap();
+    assert_eq!(replayed.idempotency_epoch, 1);
+    assert_eq!(replayed.compacted_through_seq, head_before_compact);
+    assert_eq!(replayed.compacted_edit_keys.len(), 3);
+    assert_eq!(replayed.child_budgets["alice"].spent(), 6);
+    assert_eq!(replayed.child_budgets["alice"].available(), 71);
+
+    // 9. Negative control: tampered `edit_args_digest` fails closed with WITNESS_CHAIN_TAMPERED.
+    let mut tampered = replayed_records.clone();
+    for rec in &mut tampered {
+        if rec.kind == WitnessKind::OpCommit
+            && let JsonValue::Object(fields) = &mut rec.payload
+            && let Some(JsonValue::Object(receipt)) = fields.get_mut("receipt")
+            && receipt.contains_key("edit_args_digest")
+        {
+            receipt.insert("edit_args_digest".into(), JsonValue::str_val("0".repeat(64)));
+            break;
+        }
+    }
+    assert_eq!(
+        WorkspaceProjection::replay(&tampered).unwrap_err().code,
+        "WITNESS_CHAIN_TAMPERED"
+    );
+
+    // 10. Real Unix socket checks for dry-run, epoch advance, stale epoch, and compaction.
+    let srv = HostedServer::start_with_workspace(ProfileJail::open(&profile).unwrap(), ws.clone())
+        .unwrap();
+    let mut fos = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+    let sock_adv = fos
+        .call(
+            "operator",
+            true,
+            "op-sock-ep2",
+            "workspace.epoch.advance",
+            JsonValue::obj(vec![("epoch", JsonValue::Int(2))]),
+        )
+        .unwrap();
+    assert_eq!(sock_adv.get("ok"), Some(&JsonValue::Bool(true)));
+    let sock_dry = fos
+        .call(
+            "alice",
+            true,
+            "op-sock-dry",
+            "workspace.edit",
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val("second")),
+                ("content", JsonValue::str_val("DRY_SOCKET")),
+                ("cost", JsonValue::Int(2)),
+                ("idempotency_key", JsonValue::str_val("k-sock-e2")),
+                ("session", JsonValue::str_val("sess-live")),
+                ("epoch", JsonValue::Int(2)),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        sock_dry.get("data").and_then(|d| d.get("dry_run")),
+        Some(&JsonValue::Bool(true))
+    );
+    let sock_stale = fos
+        .call(
+            "alice",
+            true,
+            "op-sock-stale",
+            "workspace.edit",
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val("second")),
+                ("content", JsonValue::str_val("STALE_SOCK")),
+                ("cost", JsonValue::Int(1)),
+                ("idempotency_key", JsonValue::str_val("k-sock-stale")),
+                ("session", JsonValue::str_val("sess-live")),
+                ("epoch", JsonValue::Int(1)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        sock_stale
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("STALE_EPOCH")
+    );
+    assert!(srv.shutdown().unwrap());
 }
 
 #[test]

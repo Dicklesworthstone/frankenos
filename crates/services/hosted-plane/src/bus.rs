@@ -35,9 +35,10 @@ use crate::secrets::{
 };
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use crate::workflow::{
-    WorkflowError, WorkspaceJail, WorkspaceProfile, WorkspaceProjection, live_swarm,
+    EditKeyScope, WorkflowError, WorkspaceJail, WorkspaceProfile, WorkspaceProjection, live_swarm,
     query_workspace_records, swarm_receipt, workspace_budget_carve, workspace_compare,
-    workspace_discard, workspace_edit, workspace_edit_status, workspace_fork, workspace_fork_edit,
+    workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
+    workspace_epoch_advance, workspace_fork, workspace_fork_edit, workspace_idem_compact,
     workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_promote,
     workspace_situation, workspace_undo,
 };
@@ -1229,6 +1230,8 @@ impl HostedState {
             | "workspace.lease.list"
             | "workspace.edit"
             | "workspace.edit.status"
+            | "workspace.epoch.advance"
+            | "workspace.idem.compact"
             | "workspace.undo"
             | "workspace.swarm.run"
             | "workspace.swarm.status"
@@ -1311,7 +1314,7 @@ impl HostedState {
                                 posture,
                                 surface,
                                 "INVALID_ARGUMENT",
-                                "edit requires a path and text, optional nonnegative cost and nonempty key. Status accepts only the saved key",
+                                "edit requires a path and text, optional nonnegative cost, nonempty key, session, epoch, and dry_run. Status accepts only the saved key plus optional session and epoch",
                                 JsonValue::Null,
                             ))
                         };
@@ -1323,11 +1326,28 @@ impl HostedState {
                             Some(JsonValue::Str(k)) if !k.is_empty() => Some(k.as_str()),
                             _ => return invalid(),
                         };
+                        let session = match fields.get("session") {
+                            None | Some(JsonValue::Null) => None,
+                            Some(JsonValue::Str(s)) if !s.is_empty() => Some(s.as_str()),
+                            _ => return invalid(),
+                        };
+                        let epoch = match fields.get("epoch") {
+                            None => 0,
+                            Some(JsonValue::Int(n)) if *n >= 0 => *n as u64,
+                            _ => return invalid(),
+                        };
                         if method == "workspace.edit.status" {
-                            let Some(key) = key.filter(|_| fields.len() == 1) else {
+                            if fields.keys().any(|k| {
+                                !matches!(k.as_str(), "idempotency_key" | "session" | "epoch")
+                            }) {
+                                return invalid();
+                            }
+                            let Some(key) = key else {
                                 return invalid();
                             };
-                            workspace_edit_status(&prof_root, &ws_root, principal, key)
+                            workspace_edit_status_scoped(
+                                &prof_root, &ws_root, principal, key, session, epoch,
+                            )
                         } else {
                             if fields.keys().any(|k| {
                                 !matches!(
@@ -1336,6 +1356,9 @@ impl HostedState {
                                         | "content"
                                         | "cost"
                                         | "idempotency_key"
+                                        | "session"
+                                        | "epoch"
+                                        | "dry_run"
                                         | "claim_posture"
                                 )
                             }) {
@@ -1351,7 +1374,12 @@ impl HostedState {
                                 Some(JsonValue::Int(n)) if *n >= 0 => *n as u64,
                                 _ => return invalid(),
                             };
-                            workspace_edit(
+                            let dry_run = match fields.get("dry_run") {
+                                None => false,
+                                Some(JsonValue::Bool(b)) => *b,
+                                _ => return invalid(),
+                            };
+                            workspace_edit_scoped(
                                 profile,
                                 &ws_root,
                                 principal,
@@ -1359,8 +1387,41 @@ impl HostedState {
                                 content.as_bytes(),
                                 cost,
                                 key,
+                                EditKeyScope {
+                                    session,
+                                    epoch,
+                                    dry_run,
+                                },
                             )
                         }
+                    }
+                    "workspace.epoch.advance" => {
+                        let Some(new_epoch) = args.get("epoch").and_then(JsonValue::as_u64) else {
+                            return DispatchOutcome::Reply(Self::err_envelope(
+                                request_id,
+                                posture,
+                                surface,
+                                "INVALID_ARGUMENT",
+                                "workspace.epoch.advance requires nonnegative integer `epoch`",
+                                JsonValue::Null,
+                            ));
+                        };
+                        workspace_epoch_advance(&prof_root, &ws_root, principal, new_epoch)
+                    }
+                    "workspace.idem.compact" => {
+                        let Some(through_seq) =
+                            args.get("compact_through_seq").and_then(JsonValue::as_u64)
+                        else {
+                            return DispatchOutcome::Reply(Self::err_envelope(
+                                request_id,
+                                posture,
+                                surface,
+                                "INVALID_ARGUMENT",
+                                "workspace.idem.compact requires nonnegative integer `compact_through_seq`",
+                                JsonValue::Null,
+                            ));
+                        };
+                        workspace_idem_compact(&prof_root, &ws_root, principal, through_seq)
                     }
                     "workspace.undo" => {
                         let filter_agent = args.get("agent").and_then(JsonValue::as_str);
@@ -1462,9 +1523,10 @@ impl HostedState {
                         .as_ref()
                         .ok()
                         .and_then(|env| env.get("data"))
-                        .and_then(|d| d.get("replayed"))
-                        .and_then(JsonValue::as_bool)
-                        == Some(true)
+                        .is_some_and(|d| {
+                            d.get("replayed").and_then(JsonValue::as_bool) == Some(true)
+                                || d.get("dry_run").and_then(JsonValue::as_bool) == Some(true)
+                        })
                         || res.is_err());
                 if !matches!(method, "workspace.edit.status" | "workspace.swarm.status")
                     && !matches!(&res, Err(e) if e.code == "WORKSPACE_BUSY")
@@ -7491,6 +7553,8 @@ impl HostedState {
                 "workspace.lease.list",
                 "workspace.edit",
                 "workspace.edit.status",
+                "workspace.epoch.advance",
+                "workspace.idem.compact",
                 "workspace.undo",
                 "workspace.swarm.run",
                 "workspace.swarm.status",

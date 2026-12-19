@@ -18,8 +18,9 @@ use hosted_plane::migration::run_hst04_integrated;
 use hosted_plane::secrets::run_sec05_integrated;
 use hosted_plane::witness::ProfileJail;
 use hosted_plane::workflow::{
-    WorkflowError, WorkspaceProfile, workspace_atlas_query, workspace_budget_carve, workspace_compare,
-    workspace_discard, workspace_edit, workspace_edit_status, workspace_fork, workspace_fork_edit,
+    EditKeyScope, WorkflowError, WorkspaceProfile, workspace_atlas_query, workspace_budget_carve,
+    workspace_compare, workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
+    workspace_epoch_advance, workspace_fork, workspace_fork_edit, workspace_idem_compact,
     workspace_init, workspace_lease_acquire, workspace_lease_list, workspace_lease_release,
     workspace_promote, workspace_situation, workspace_swarm_run, workspace_undo,
 };
@@ -367,18 +368,30 @@ fn main() -> ExitCode {
             let mut content_file: Option<PathBuf> = None;
             let mut cost: u64 = 1;
             let mut idempotency_key: Option<String> = None;
+            let mut session: Option<String> = None;
+            let mut epoch: u64 = 0;
+            let mut dry_run = false;
             let mut seen = std::collections::BTreeSet::new();
             let mut i = 0;
             while i < rest.len() {
                 let flag = rest[i].as_str();
-                let Some(next_val) = rest.get(i + 1) else {
-                    eprintln!("expected each edit option exactly once with a value");
-                    return ExitCode::from(2);
-                };
                 if !seen.insert(flag) {
                     eprintln!("expected each edit option exactly once with a value");
                     return ExitCode::from(2);
                 }
+                if flag == "--dry-run" {
+                    if status_only {
+                        eprintln!("workspace-edit-status accepts no mutation arguments");
+                        return ExitCode::from(2);
+                    }
+                    dry_run = true;
+                    i += 1;
+                    continue;
+                }
+                let Some(next_val) = rest.get(i + 1) else {
+                    eprintln!("expected each edit option exactly once with a value");
+                    return ExitCode::from(2);
+                };
                 if flag != "--content" && next_val.starts_with("--") {
                     eprintln!("option `{flag}` requires a value, not option `{next_val}`");
                     return ExitCode::from(2);
@@ -386,7 +399,12 @@ fn main() -> ExitCode {
                 if status_only
                     && !matches!(
                         flag,
-                        "--profile" | "--workspace" | "--agent" | "--idempotency-key"
+                        "--profile"
+                            | "--workspace"
+                            | "--agent"
+                            | "--idempotency-key"
+                            | "--session"
+                            | "--epoch"
                     )
                 {
                     eprintln!("workspace-edit-status accepts no mutation arguments");
@@ -431,6 +449,20 @@ fn main() -> ExitCode {
                         i += 1;
                         idempotency_key = rest.get(i).cloned();
                     }
+                    "--session" => {
+                        i += 1;
+                        session = rest.get(i).cloned();
+                    }
+                    "--epoch" => {
+                        i += 1;
+                        match parse_u64_arg("--epoch", rest.get(i)) {
+                            Ok(v) => epoch = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
                     other => {
                         eprintln!("unknown workspace-edit flag `{other}`");
                         return ExitCode::from(2);
@@ -440,14 +472,21 @@ fn main() -> ExitCode {
             }
             if status_only {
                 let (Some(p), Some(w), Some(a), Some(key)) = (profile, workspace, agent, idempotency_key) else {
-                    eprintln!("usage: hosted-plane workspace-edit-status --profile <dir> --workspace <dir> --agent <name> --idempotency-key <key>");
+                    eprintln!("usage: hosted-plane workspace-edit-status --profile <dir> --workspace <dir> --agent <name> --idempotency-key <key> [--session <id>] [--epoch <n>]");
                     return ExitCode::from(2);
                 };
-                return emit_workflow_result(workspace_edit_status(&p, &w, &a, &key));
+                return emit_workflow_result(workspace_edit_status_scoped(
+                    &p,
+                    &w,
+                    &a,
+                    &key,
+                    session.as_deref(),
+                    epoch,
+                ));
             }
             let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path) else {
                 eprintln!(
-                    "usage: hosted-plane workspace-edit --profile <dir> --workspace <dir> --agent <name> --path <rel> (--content <str> | --content-file <file>) [--cost <n>] [--idempotency-key <k>]"
+                    "usage: hosted-plane workspace-edit --profile <dir> --workspace <dir> --agent <name> --path <rel> (--content <str> | --content-file <file>) [--cost <n>] [--idempotency-key <k>] [--session <id>] [--epoch <n>] [--dry-run]"
                 );
                 return ExitCode::from(2);
             };
@@ -465,7 +504,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            emit_workflow_result(workspace_edit(
+            emit_workflow_result(workspace_edit_scoped(
                 WorkspaceProfile::offline(&p),
                 &w,
                 &a,
@@ -473,7 +512,75 @@ fn main() -> ExitCode {
                 &bytes,
                 cost,
                 idempotency_key.as_deref(),
+                EditKeyScope {
+                    session: session.as_deref(),
+                    epoch,
+                    dry_run,
+                },
             ))
+        }
+        "workspace-epoch-advance" | "workspace-idem-compact" => {
+            let is_epoch = cmd == "workspace-epoch-advance";
+            let mut profile: Option<PathBuf> = None;
+            let mut workspace: Option<PathBuf> = None;
+            let mut actor = String::from("operator");
+            let mut value: Option<u64> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        workspace = rest.get(i).map(PathBuf::from);
+                    }
+                    "--actor" => {
+                        i += 1;
+                        if let Some(v) = rest.get(i) {
+                            actor = v.clone();
+                        }
+                    }
+                    "--epoch" if is_epoch => {
+                        i += 1;
+                        match parse_u64_arg("--epoch", rest.get(i)) {
+                            Ok(v) => value = Some(v),
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--through-seq" if !is_epoch => {
+                        i += 1;
+                        match parse_u64_arg("--through-seq", rest.get(i)) {
+                            Ok(v) => value = Some(v),
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown {cmd} flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let (Some(p), Some(w), Some(v)) = (profile, workspace, value) else {
+                eprintln!(
+                    "usage: hosted-plane {cmd} --profile <dir> --workspace <dir> [--actor <name>] {}",
+                    if is_epoch { "--epoch <n>" } else { "--through-seq <n>" }
+                );
+                return ExitCode::from(2);
+            };
+            if is_epoch {
+                emit_workflow_result(workspace_epoch_advance(&p, &w, &actor, v))
+            } else {
+                emit_workflow_result(workspace_idem_compact(&p, &w, &actor, v))
+            }
         }
         "workspace-undo" => {
             let mut profile: Option<PathBuf> = None;
@@ -1196,6 +1303,7 @@ fn emit_workflow_result(res: Result<hosted_plane::json::JsonValue, WorkflowError
             println!("{}", err.to_envelope().to_canonical_string());
             ExitCode::from(match err.code {
                 "IDEMPOTENCY_CONFLICT" => 4,
+                "STALE_EPOCH" => 5,
                 "OUTCOME_UNKNOWN" => 11,
                 _ => 1,
             })
