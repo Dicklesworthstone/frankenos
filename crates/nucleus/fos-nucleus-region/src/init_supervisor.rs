@@ -394,8 +394,12 @@ impl InitSupervisor {
         let mut emitted: FallibleVec<bool> =
             FallibleVec::try_with_capacity(n, budget).map_err(|_| InitError::OutOfMemory)?;
         for _ in 0..n {
-            indegree.try_push(0, budget).map_err(|_| InitError::OutOfMemory)?;
-            emitted.try_push(false, budget).map_err(|_| InitError::OutOfMemory)?;
+            indegree
+                .try_push(0, budget)
+                .map_err(|_| InitError::OutOfMemory)?;
+            emitted
+                .try_push(false, budget)
+                .map_err(|_| InitError::OutOfMemory)?;
         }
 
         // Verify all dependencies exist and compute unique indegree per service.
@@ -476,7 +480,8 @@ impl InitSupervisor {
                 *em = true;
             }
             let uid = self.services.as_slice()[u].manifest.service_id;
-            plan.try_push(uid, budget).map_err(|_| InitError::OutOfMemory)?;
+            plan.try_push(uid, budget)
+                .map_err(|_| InitError::OutOfMemory)?;
 
             for v in 0..n {
                 if emitted.as_slice()[v] {
@@ -494,6 +499,35 @@ impl InitSupervisor {
         self.topo_order = plan;
         self.graph_validated = true;
         Ok(n)
+    }
+
+    fn ensure_audit_headroom(
+        &mut self,
+        allow_init_reserve: bool,
+        needed: usize,
+    ) -> Result<(), InitError> {
+        let ord_free = self.ordinary_capacity.saturating_sub(self.ordinary_used);
+        let res_free = if allow_init_reserve {
+            self.init_reserve_capacity
+                .saturating_sub(self.init_reserve_used)
+        } else {
+            0
+        };
+        let ring_free = SERIAL_AUDIT_RING_CAP.saturating_sub(self.audit_ring.len())
+            + self
+                .audit_ring
+                .as_slice()
+                .iter()
+                .filter(|l| l.drained_to_serial)
+                .count();
+        if ord_free.saturating_add(res_free) < needed || ring_free < needed {
+            if allow_init_reserve {
+                self.mode = SupervisorMode::AuditDegradedRecovery;
+                return Err(InitError::AuditReserveExhausted);
+            }
+            return Err(InitError::OrdinaryAuditFull);
+        }
+        Ok(())
     }
 
     fn emit_audit(
@@ -539,6 +573,10 @@ impl InitSupervisor {
                 .iter()
                 .position(|l| l.drained_to_serial)
             else {
+                if allow_init_reserve {
+                    self.mode = SupervisorMode::AuditDegradedRecovery;
+                    return Err(InitError::AuditReserveExhausted);
+                }
                 return Err(InitError::OrdinaryAuditFull);
             };
             let last_idx = self.audit_ring.len() - 1;
@@ -753,11 +791,7 @@ impl InitSupervisor {
     }
 
     /// Deterministic seeded exponential back-off with jitter (`FOS-INV-09`).
-    pub fn compute_backoff_ticks(
-        &self,
-        manifest: &ServiceManifest,
-        attempt: u32,
-    ) -> u64 {
+    pub fn compute_backoff_ticks(&self, manifest: &ServiceManifest, attempt: u32) -> u64 {
         let shift = attempt.min(10);
         let exp = manifest
             .backoff_base_ticks
@@ -987,7 +1021,8 @@ impl InitSupervisor {
             i -= 1;
             let sid = self.topo_order.as_slice()[i];
             if let Some(slot) = self.service_slot(sid)
-                && (slot.state == ServiceLifecycle::Ready || slot.state == ServiceLifecycle::Starting)
+                && (slot.state == ServiceLifecycle::Ready
+                    || slot.state == ServiceLifecycle::Starting)
             {
                 self.stop_service(sid, now_tick, budget)?;
                 stopped += 1;
@@ -1331,9 +1366,13 @@ impl KernelServiceSupervisor {
                 .into());
             }
             for &dep in &slot.manifest.requires[..slot.manifest.requires_len] {
-                if !self.supervisor.services.as_slice().iter().any(|s| {
-                    s.manifest.service_id == dep && s.state == ServiceLifecycle::Ready
-                }) {
+                if !self
+                    .supervisor
+                    .services
+                    .as_slice()
+                    .iter()
+                    .any(|s| s.manifest.service_id == dep && s.state == ServiceLifecycle::Ready)
+                {
                     return Err(InitError::DependenciesNotReady { service_id }.into());
                 }
             }
@@ -1349,16 +1388,24 @@ impl KernelServiceSupervisor {
                 .into());
             }
             for &dep in &slot.manifest.requires[..slot.manifest.requires_len] {
-                if !self.supervisor.services.as_slice().iter().any(|s| {
-                    s.manifest.service_id == dep && s.state == ServiceLifecycle::Ready
-                }) {
+                if !self
+                    .supervisor
+                    .services
+                    .as_slice()
+                    .iter()
+                    .any(|s| s.manifest.service_id == dep && s.state == ServiceLifecycle::Ready)
+                {
                     return Err(InitError::DependenciesNotReady { service_id }.into());
                 }
             }
             for &dep in &slot.manifest.after[..slot.manifest.after_len] {
-                if !self.supervisor.services.as_slice().iter().any(|s| {
-                    s.manifest.service_id == dep && s.state == ServiceLifecycle::Ready
-                }) {
+                if !self
+                    .supervisor
+                    .services
+                    .as_slice()
+                    .iter()
+                    .any(|s| s.manifest.service_id == dep && s.state == ServiceLifecycle::Ready)
+                {
                     return Err(InitError::DependenciesNotReady { service_id }.into());
                 }
             }
@@ -1366,7 +1413,11 @@ impl KernelServiceSupervisor {
         Ok(slot)
     }
 
-    fn rollback_kernel_child(regions: &mut RegionRuntime, child: RegionId, budget: &mut AllocBudget) {
+    fn rollback_kernel_child(
+        regions: &mut RegionRuntime,
+        child: RegionId,
+        budget: &mut AllocBudget,
+    ) {
         for op in [
             RegionOp::Cancel(child),
             RegionOp::Drain(child),
@@ -1447,8 +1498,9 @@ impl KernelServiceSupervisor {
         let staged_pages = staged.staged_pages;
 
         // 2. Carve funded child region & isolated per-process handle table in RegionRuntime.
-        let granted_rights =
-            Rights::from_bits(slot.manifest.capability_rights_mask & self.supervisor.root_rights_mask);
+        let granted_rights = Rights::from_bits(
+            slot.manifest.capability_rights_mask & self.supervisor.root_rights_mask,
+        );
         let (child_region, child_table) = match regions.carve_process(
             ROOT_REGION,
             spec.region_grant,
@@ -1522,9 +1574,12 @@ impl KernelServiceSupervisor {
         ) {
             Ok(h) => h,
             Err(err) => {
-                let _ = regions
-                    .objects
-                    .release(&mut regions.core, regions.table_id, transient_dup, budget);
+                let _ = regions.objects.release(
+                    &mut regions.core,
+                    regions.table_id,
+                    transient_dup,
+                    budget,
+                );
                 if created_root {
                     let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
                 }
@@ -1548,22 +1603,18 @@ impl KernelServiceSupervisor {
 
         // 4. Register the service grant and spawn a real sealed `ProcessRecord` in `ProcessManager`.
         let svc_label = LabelSet::new(0, u16::MAX, 0, 1);
-        let (grant_id, grant_gen) = match processes.register_grant(
-            spec.service_id,
-            granted_rights,
-            svc_label,
-            budget,
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                if created_root {
-                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+        let (grant_id, grant_gen) =
+            match processes.register_grant(spec.service_id, granted_rights, svc_label, budget) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if created_root {
+                        let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
+                    }
+                    Self::rollback_kernel_child(regions, child_region, budget);
+                    release_staged_elf(staged, &mut self.loader_ledger);
+                    return Err(err.into());
                 }
-                Self::rollback_kernel_child(regions, child_region, budget);
-                release_staged_elf(staged, &mut self.loader_ledger);
-                return Err(err.into());
-            }
-        };
+            };
 
         let mut mappings = match FallibleVec::try_with_capacity(staged.segments.len(), budget) {
             Ok(v) => v,
@@ -1691,7 +1742,9 @@ impl KernelServiceSupervisor {
                     )
                     .is_err()
                 {
-                    let _ = self.supervisor.stop_service(spec.service_id, now_tick, budget);
+                    let _ = self
+                        .supervisor
+                        .stop_service(spec.service_id, now_tick, budget);
                     let _ = processes.exit_process(process_id, RegionOutcome::Faulted, -1);
                     let _ = processes.revoke_grant(grant_id);
                     if created_root {
@@ -1743,7 +1796,9 @@ impl KernelServiceSupervisor {
             {
                 rm.generation = rm.generation.saturating_sub(1);
             }
-            let _ = self.supervisor.stop_service(spec.service_id, now_tick, budget);
+            let _ = self
+                .supervisor
+                .stop_service(spec.service_id, now_tick, budget);
             let _ = processes.exit_process(process_id, RegionOutcome::Faulted, -1);
             let _ = processes.revoke_grant(grant_id);
             if created_root {
@@ -1812,7 +1867,9 @@ impl KernelServiceSupervisor {
         let inst = self
             .active_instance(service_id)
             .ok_or(KernelServiceError::ServiceNotLaunched)?;
-        let sup_region_tok = self.supervisor.fault_service(service_id, now_tick, budget)?;
+        let sup_region_tok = self
+            .supervisor
+            .fault_service(service_id, now_tick, budget)?;
         regions.step(RegionOp::Cancel(inst.kernel_region), budget)?;
         regions.step(RegionOp::Drain(inst.kernel_region), budget)?;
         Ok(sup_region_tok)
@@ -1846,6 +1903,10 @@ impl KernelServiceSupervisor {
             .rposition(|b| b.active && b.instance.service_id == service_id)
             .ok_or(KernelServiceError::ServiceNotLaunched)?;
         let inst = self.bindings.as_slice()[pos].instance;
+
+        // Fail closed BEFORE mutating RegionRuntime/ProcessManager if audit cannot record closure!
+        self.supervisor
+            .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
 
         let prev_closed_len = regions.closed_events().len();
         regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
@@ -1916,6 +1977,10 @@ impl KernelServiceSupervisor {
             .rposition(|b| b.active && b.instance.service_id == service_id)
             .ok_or(KernelServiceError::ServiceNotLaunched)?;
         let inst = self.bindings.as_slice()[pos].instance;
+
+        // Fail closed BEFORE mutating RegionRuntime/ProcessManager if audit cannot record shutdown!
+        self.supervisor
+            .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
 
         let prev_closed_len = regions.closed_events().len();
         for op in [
@@ -1996,9 +2061,9 @@ impl KernelServiceSupervisor {
         processes: &ProcessManager,
     ) -> Result<(), KernelServiceError> {
         self.supervisor.verify_invariants()?;
-        regions
-            .verify_invariants()
-            .map_err(|_| KernelServiceError::InvariantViolation("RegionRuntime invariant failed"))?;
+        regions.verify_invariants().map_err(|_| {
+            KernelServiceError::InvariantViolation("RegionRuntime invariant failed")
+        })?;
         processes.verify_invariants()?;
 
         let mut expected_live_images = 0u64;

@@ -120,7 +120,12 @@ impl PeerObserver {
         self.packets.as_slice()
     }
 
-    fn record(&mut self, dst: SocketAddr, bytes: &[u8], budget: &mut AllocBudget) -> Result<(), SocketError> {
+    fn record(
+        &mut self,
+        dst: SocketAddr,
+        bytes: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Result<(), SocketError> {
         let n = bytes.len().min(SOCK_QUEUE_CAP);
         let mut data = [0u8; SOCK_QUEUE_CAP];
         data[..n].copy_from_slice(&bytes[..n]);
@@ -160,8 +165,17 @@ impl SocketRuntime {
         }
     }
 
-    pub fn register_region(&mut self, region_id: u64, budget: &mut AllocBudget) -> Result<(), SocketError> {
-        if self.regions.as_slice().iter().any(|r| r.region_id == region_id) {
+    pub fn register_region(
+        &mut self,
+        region_id: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(), SocketError> {
+        if self
+            .regions
+            .as_slice()
+            .iter()
+            .any(|r| r.region_id == region_id)
+        {
             return Err(SocketError::InvalidRegion);
         }
         self.regions
@@ -219,7 +233,10 @@ impl SocketRuntime {
         if allowed.len() > MAX_ALLOWED_PEERS {
             return Err(SocketError::InvalidSocket);
         }
-        let mut peers = [SocketAddr { ip: [0; 4], port: 0 }; MAX_ALLOWED_PEERS];
+        let mut peers = [SocketAddr {
+            ip: [0; 4],
+            port: 0,
+        }; MAX_ALLOWED_PEERS];
         peers[..allowed.len()].copy_from_slice(allowed);
         let sid = self.next_socket_id;
         let next_sid = sid.checked_add(1).ok_or(SocketError::InvalidSocket)?;
@@ -364,12 +381,23 @@ impl SocketRuntime {
     /// - Otherwise transitions cleanly to `Closed`!
     pub fn close_region(&mut self, region_id: u64) -> Result<RegionNetLifecycle, SocketError> {
         let rpos = self.region_pos(region_id)?;
-        // Close region sockets for new submissions while preserving DMA pins!
+        // Close region sockets for new submissions and cancel any pending reader waiters on them,
+        // while preserving caller-owned DMA pins until trusted retirement!
         for i in 0..self.sockets.len() {
-            if self.sockets.as_slice()[i].owner_region == region_id
-                && let Some(sm) = self.sockets.get_mut(i)
-            {
-                sm.closed = true;
+            if self.sockets.as_slice()[i].owner_region == region_id {
+                let sid = self.sockets.as_slice()[i].socket_id;
+                if let Some(sm) = self.sockets.get_mut(i) {
+                    sm.closed = true;
+                }
+                for wi in 0..self.waiters.len() {
+                    let w = self.waiters.as_slice()[wi];
+                    if w.socket_id == sid
+                        && w.terminal == WaitTerminal::Waiting
+                        && let Some(wm) = self.waiters.get_mut(wi)
+                    {
+                        wm.terminal = WaitTerminal::Cancelled;
+                    }
+                }
             }
         }
         let has_pins = self.regions.as_slice()[rpos].pinned_dma_count > 0;
@@ -596,6 +624,19 @@ impl SocketRuntime {
             if r.lifecycle == RegionNetLifecycle::Closed && actual_pins != 0 {
                 return Err(SocketError::InvariantViolation(
                     "region closed while DMA pin remained unretired (FOS-INV-24)",
+                ));
+            }
+        }
+        for w in self.waiters.as_slice() {
+            if w.terminal == WaitTerminal::Waiting
+                && self
+                    .sockets
+                    .as_slice()
+                    .iter()
+                    .any(|s| s.socket_id == w.socket_id && s.closed)
+            {
+                return Err(SocketError::InvariantViolation(
+                    "pending reader waiter stranded on closed socket",
                 ));
             }
         }

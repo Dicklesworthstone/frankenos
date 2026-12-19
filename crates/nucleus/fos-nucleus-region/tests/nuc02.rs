@@ -1602,6 +1602,289 @@ fn verify_fresh_eyes_hardening_regressions() {
     );
     assert_eq!(gdisp.privileged_dispatches(), 0);
 
+    // 6. VirtqueueGuard: refuse submit/reap/GPU-backing/net-control while reset_in_progress is true!
+    {
+        use fos_nucleus_region::virtqueue_guard::{
+            DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1,
+            VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_MQ, VirtioDeviceClass, VirtqueueGuard,
+        };
+        let msix = MsixWindow {
+            table_pa: 0x10_0000,
+            table_len: 0x1000,
+            pba_pa: 0x10_1000,
+            pba_len: 0x1000,
+        };
+        let mut vg = VirtqueueGuard::negotiate(
+            VirtioDeviceClass::Net,
+            false,
+            VIRTIO_F_VERSION_1 | VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ,
+            true,
+            false,
+            msix,
+            2,
+        )
+        .unwrap();
+        let rw = Rights::READ.union(Rights::WRITE);
+        for (h, pfn) in [(1, 0x100), (2, 0x101), (3, 0x102), (4, 0x200)] {
+            vg.register_buffer(h, pfn, 4096, rw, false, false, &mut alloc)
+                .unwrap();
+        }
+        vg.create_guarded_queue(0, 4, 1, 2, 3, &mut alloc).unwrap();
+        let req = [GuardDescRequest {
+            buf_handle: 4,
+            offset: 0,
+            len: 64,
+            direction: DmaDirection::DeviceWrite,
+        }];
+        let (head, _) = vg.poll_submit_chain(0, &req, &mut alloc).unwrap();
+        let ep = vg.begin_device_reset(false);
+        assert_eq!(
+            vg.poll_submit_chain(0, &req, &mut alloc),
+            Err(GuardError::QueueQuarantined)
+        );
+        assert_eq!(
+            vg.reap_used_element(0, 1, u32::from(head), 64, None, &mut alloc),
+            Err(GuardError::QueueQuarantined)
+        );
+        assert_eq!(
+            vg.gpu_attach_backing(7, 0, 4, 0, 64, 1, false, &mut alloc),
+            Err(GuardError::QueueQuarantined)
+        );
+        assert_eq!(
+            vg.authorize_net_control(&[4, 0, 2, 0], &mut alloc),
+            Err(GuardError::InvalidMqCommand)
+        );
+        vg.complete_verified_reset(ep, true, &mut alloc).unwrap();
+        vg.verify_invariants().unwrap();
+    }
+
+    // 7. IpcRuntime: server trapped in a DetachedCancelled tombstone CANNOT bypass the fence via
+    //    cx_enter_activation or transfer_reply_token!
+    {
+        let mut ipc2 = IpcRuntime::new(1);
+        let c1 = ipc2.spawn_thread(mk(10, 1, None), &mut alloc).unwrap();
+        let srv = ipc2
+            .spawn_thread(mk(11, 2, Some(disp)), &mut alloc)
+            .unwrap();
+        let helper = ipc2
+            .spawn_thread(mk(12, 3, Some(disp)), &mut alloc)
+            .unwrap();
+        let (c_ep, s_ep) = ipc2.create_channel(c1, srv, 8, 256, 4, &mut alloc).unwrap();
+        // Call 1: adopt and suspend so we have a valid Suspended activation on `srv`.
+        let (_cid1, _) = ipc2
+            .channel_call(c_ep, b"first", &[], 1000, &mut alloc)
+            .unwrap();
+        let m1 = ipc2.channel_receive(s_ep, &mut alloc).unwrap().unwrap();
+        let tok1 = m1.reply_token.unwrap();
+        let act1 = ipc2.adopt_received_message(srv, &m1, &mut alloc).unwrap();
+        ipc2.cx_exit_suspend(srv, act1).unwrap();
+        // Call 2: adopt and cancel so `srv` now sits inside a DetachedCancelled tombstone!
+        let (cid2, _) = ipc2
+            .channel_call(c_ep, b"second", &[], 1000, &mut alloc)
+            .unwrap();
+        let m2 = ipc2.channel_receive(s_ep, &mut alloc).unwrap().unwrap();
+        let _act2 = ipc2.adopt_received_message(srv, &m2, &mut alloc).unwrap();
+        ipc2.cancel_call(cid2, CancelKind::User).unwrap();
+        assert_eq!(
+            ipc2.cx_enter_activation(srv, act1, &mut alloc),
+            Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+        );
+        assert_eq!(
+            ipc2.transfer_reply_token(srv, helper, tok1),
+            Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+        );
+        let tomb2 = ipc2.current_activation(srv).unwrap().unwrap();
+        ipc2.cx_exit_finish(srv, tomb2).unwrap();
+        // After cleanly exiting the tombstone, entering act1 and transferring tok1 succeed!
+        ipc2.cx_enter_activation(srv, act1, &mut alloc).unwrap();
+        let _tok1_h = ipc2.transfer_reply_token(srv, helper, tok1).unwrap();
+        ipc2.verify_invariants().unwrap();
+    }
+
+    // 8. DriverFramework: interrupt_arm refuses unmasking on quarantined, topology-fenced, and
+    //    permanently faulted devices; crash_and_quarantine refuses permanently faulted devices!
+    {
+        use fos_nucleus_region::drv_framework::{DriverFramework, DrvError};
+        let mut fw = DriverFramework::new();
+        fw.discover_function(1, 0x0100, 1, 1, true, 1, &mut alloc)
+            .unwrap();
+        let tg = fw.topology_gen();
+        fw.admit_isolation_group(&[1], tg).unwrap();
+        fw.bind_irq(1, 1, &mut alloc).unwrap();
+        fw.interrupt_arm(1, 0).unwrap();
+        assert!(!fw.irq(1).unwrap().masked);
+        // Crash & quarantine -> IRQ must stay masked and interrupt_arm MUST refuse!
+        let _ = fw.crash_and_quarantine(1, &mut alloc).unwrap();
+        assert!(fw.irq(1).unwrap().masked);
+        assert_eq!(fw.interrupt_arm(1, 0), Err(DrvError::RetirementNotProven));
+        assert!(fw.irq(1).unwrap().masked);
+        // Trusted reset -> re-arm succeeds; topology change -> masked & interrupt_arm refuses!
+        fw.trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc)
+            .unwrap();
+        fw.interrupt_arm(1, 0).unwrap();
+        let _ = fw.on_topology_change();
+        assert_eq!(fw.interrupt_arm(1, 0), Err(DrvError::TopologyStale));
+        assert!(fw.irq(1).unwrap().masked);
+        // Re-admit and exceed restart limit -> permanently faulted -> interrupt_arm & crash refuse!
+        let tg2 = fw.topology_gen();
+        fw.admit_isolation_group(&[1], tg2).unwrap();
+        let _ = fw.crash_and_quarantine(1, &mut alloc).unwrap();
+        assert_eq!(
+            fw.trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc),
+            Err(DrvError::RestartLimitExceeded)
+        );
+        assert_eq!(fw.interrupt_arm(1, 0), Err(DrvError::DeviceFaulted));
+        assert_eq!(
+            fw.crash_and_quarantine(1, &mut alloc),
+            Err(DrvError::DeviceFaulted)
+        );
+        fw.verify_invariants().unwrap();
+    }
+
+    // 9. SocketRuntime: close_region cancels pending reader waiters on closed sockets so none strand!
+    {
+        use fos_nucleus_region::socket_obj::{
+            RegionNetLifecycle, SOCK_RIGHT_RECV, SOCK_RIGHT_SEND, SocketAddr, SocketKind,
+            SocketRuntime, WaitTerminal,
+        };
+        let mut srt = SocketRuntime::new();
+        srt.register_region(1, &mut alloc).unwrap();
+        let sid = srt
+            .create_socket(
+                1,
+                SocketKind::StreamNativePeer {
+                    remote: SocketAddr {
+                        ip: [10, 0, 0, 2],
+                        port: 8080,
+                    },
+                },
+                SOCK_RIGHT_SEND | SOCK_RIGHT_RECV,
+                &[],
+                &mut alloc,
+            )
+            .unwrap();
+        let wid = srt.register_recv_waiter(sid, &mut alloc).unwrap();
+        assert_eq!(srt.active_waiter_count(), 1);
+        assert_eq!(srt.close_region(1), Ok(RegionNetLifecycle::Closed));
+        assert_eq!(srt.active_waiter_count(), 0);
+        assert_eq!(srt.waiter_terminal(wid), Ok(WaitTerminal::Cancelled));
+        srt.verify_invariants().unwrap();
+    }
+
+    // 10. InitSupervisor: full audit pool refuses stop_service_clean BEFORE tearing down region/process!
+    {
+        use fos_nucleus_region::bootfs::{
+            BootfsArchive, BootfsInput, MODE_EXEC, MODE_READ, build_bootfs,
+        };
+        use fos_nucleus_region::elf_loader::{
+            DEFAULT_PIE_LOAD_BIAS, ET_DYN, PF_R, PF_X, TargetIsa, build_minimal_elf64_image,
+        };
+        use fos_nucleus_region::init_supervisor::{
+            InitError, KernelServiceError, KernelServiceLaunchSpec, KernelServiceSupervisor,
+            RestartPolicy, ServiceManifest,
+        };
+        use fos_nucleus_region::process::ProcessManager;
+        use fos_nucleus_region::{Budget, ROOT_REGION, RegionRuntime};
+
+        let elf = build_minimal_elf64_image(
+            TargetIsa::X86_64,
+            ET_DYN,
+            0x0,
+            0x1000,
+            b"\x48\xc7\xc0\x3c\x00\x00\x00\x0f\x05",
+            PF_R | PF_X,
+            true,
+            false,
+            None,
+            &mut alloc,
+        )
+        .unwrap();
+        let inputs = [BootfsInput {
+            path: "/bin/svc",
+            mode: MODE_READ | MODE_EXEC,
+            body: elf.as_slice(),
+        }];
+        let built = build_bootfs(&inputs, &mut alloc).unwrap();
+        let mut bootfs =
+            BootfsArchive::mount(built.image.as_slice(), Some(built.root_digest), &mut alloc)
+                .unwrap();
+        let sealed = bootfs.open_sealed("/bin/svc", &mut alloc).unwrap();
+        // Exact ordinary_capacity = 2 (ServiceStart + ServiceReady), init_reserve = 0, pinned = false.
+        let mut ksup = KernelServiceSupervisor::new(Rights::READ.bits(), 1, None, 2, 0);
+        let manifest = ServiceManifest::new(
+            77,
+            b"svc",
+            Rights::READ.bits(),
+            &[],
+            &[],
+            RestartPolicy::Permanent,
+            2,
+            100,
+            5,
+            20,
+            false,
+            false,
+        )
+        .unwrap()
+        .with_artifact_digest(sealed.file_hash);
+        ksup.register_manifest(manifest, &mut alloc).unwrap();
+        ksup.validate_and_plan_boot_order(&mut alloc).unwrap();
+        let root_budget = Budget {
+            cpu: 128,
+            memory_guarantee: 64,
+            memory_limit: 64,
+            priority_ceiling: 7,
+            ..Budget::cost(100)
+        };
+        let mut regions = RegionRuntime::with_budget(root_budget, true, 4096, &mut alloc).unwrap();
+        let mut procs = ProcessManager::try_new(ROOT_REGION, &mut alloc).unwrap();
+        let svc_grant = Budget {
+            cpu: 16,
+            memory_guarantee: 4,
+            memory_limit: 4,
+            priority_ceiling: 4,
+            ..Budget::cost(10)
+        };
+        let launch = KernelServiceLaunchSpec {
+            service_id: 77,
+            bootfs_path: "/bin/svc",
+            isa: TargetIsa::X86_64,
+            pie_load_bias: DEFAULT_PIE_LOAD_BIAS,
+            region_grant: svc_grant,
+            max_handle_slots: 8,
+            argv: &["/bin/svc"],
+            envp: &[],
+            stack_top: 0x0000_7FFF_F000_0000,
+            vdso_base: 0x0000_7FFF_E000_0000,
+            random_bytes: [1u8; 16],
+            service_mailbox_initial: 1,
+        };
+        let _inst = ksup
+            .launch_service(
+                &launch,
+                &mut bootfs,
+                built.image.as_slice(),
+                &mut regions,
+                &mut procs,
+                1,
+                &mut alloc,
+            )
+            .unwrap();
+        ksup.mark_service_ready(77, 2, &mut alloc).unwrap();
+        // Audit pool is now 2/2 full! stop_service_clean MUST fail closed BEFORE closing region/process!
+        assert_eq!(
+            ksup.stop_service_clean(77, &mut regions, &mut procs, 3, &mut alloc),
+            Err(KernelServiceError::Init(InitError::OrdinaryAuditFull))
+        );
+        assert!(ksup.active_instance(77).is_some());
+        ksup.verify_all_invariants(&regions, &procs).unwrap();
+        // After draining audit to serial sink, stop_service_clean succeeds cleanly!
+        ksup.supervisor_mut().drain_to_serial_sink();
+        ksup.stop_service_clean(77, &mut regions, &mut procs, 4, &mut alloc)
+            .unwrap();
+        ksup.verify_all_invariants(&regions, &procs).unwrap();
+    }
+
     // NUC.11 G1 (`fos-fn8tz`) & NUC.20 G1 (`fos-l1jou`) focused unit & negative controls!
     verify_nuc11_and_nuc20_unit_suite();
 }

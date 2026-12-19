@@ -1076,20 +1076,21 @@ impl IpcRuntime {
         Ok(out)
     }
 
-    /// Deny active work when caller thread is currently inside a `DetachedCancelled` tombstone (`fos-hh7k`).
+    /// Deny active work when caller thread has ANY `DetachedCancelled` / `Quarantined` / stale
+    /// tombstone frame on its active stack (`fos-hh7k`).
     fn ensure_not_fenced_tombstone(&self, tid: ThreadId) -> Result<(), ChannelError> {
         let t = self
             .threads
             .as_slice()
             .get(tid.0)
             .ok_or(ChannelError::InvalidThread)?;
-        if let Some(&top) = t.active_stack.as_slice().last() {
+        for &frame in t.active_stack.as_slice().iter().rev() {
             let act = self
                 .activations
                 .as_slice()
-                .get(top.index)
+                .get(frame.index)
                 .ok_or(ChannelError::InvalidActivation)?;
-            if act.generation != top.generation {
+            if act.generation != frame.generation {
                 return Err(ChannelError::ActivationFenced);
             }
             if matches!(
@@ -1720,6 +1721,7 @@ impl IpcRuntime {
         act_id: ActivationId,
         budget: &mut AllocBudget,
     ) -> Result<u64, ChannelError> {
+        self.ensure_not_fenced_tombstone(server)?;
         let (donor_region, donated_prio) = {
             let act = self
                 .activations
@@ -2078,6 +2080,7 @@ impl IpcRuntime {
         to: ThreadId,
         token: ReplyToken,
     ) -> Result<ReplyToken, ChannelError> {
+        self.ensure_not_fenced_tombstone(from)?;
         let _ = self
             .threads
             .as_slice()

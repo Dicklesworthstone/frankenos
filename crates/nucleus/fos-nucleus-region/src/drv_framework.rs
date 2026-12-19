@@ -481,8 +481,12 @@ impl DriverFramework {
             || !host_granule.is_power_of_two()
             || host_granule < 4096
             || !doorbell_off.is_multiple_of(doorbell_width)
-            || protected_off.checked_add(protected_len).is_none_or(|e| e > bar_len)
-            || doorbell_off.checked_add(doorbell_width).is_none_or(|e| e > bar_len)
+            || protected_off
+                .checked_add(protected_len)
+                .is_none_or(|e| e > bar_len)
+            || doorbell_off
+                .checked_add(doorbell_width)
+                .is_none_or(|e| e > bar_len)
             || bar_base.checked_add(bar_len).is_none()
         {
             return Err(DrvError::InvalidConfig);
@@ -587,7 +591,12 @@ impl DriverFramework {
             return Err(DrvError::InvalidAccessWidth);
         }
         // Trap any touch or crossing into protected registers!
-        if overlaps(offset, end, g.protected_off, g.protected_off + g.protected_len) {
+        if overlaps(
+            offset,
+            end,
+            g.protected_off,
+            g.protected_off + g.protected_len,
+        ) {
             return Err(DrvError::ProtectedRegisterTrapped);
         }
         // Only the exact declared doorbell offset and width are admitted!
@@ -820,11 +829,7 @@ impl DriverFramework {
 
     /// Deliver a hardware interrupt edge: masks vector, increments nonwrapping `irq_seq`, retains
     /// unread edges across Port overflow!
-    pub fn deliver_irq_edge(
-        &mut self,
-        irq_id: u32,
-        port_overflow: bool,
-    ) -> Result<u64, DrvError> {
+    pub fn deliver_irq_edge(&mut self, irq_id: u32, port_overflow: bool) -> Result<u64, DrvError> {
         let Some(pos) = self.irqs.as_slice().iter().position(|i| i.irq_id == irq_id) else {
             return Err(DrvError::DeviceNotFound);
         };
@@ -856,6 +861,27 @@ impl DriverFramework {
         let Some(pos) = self.irqs.as_slice().iter().position(|i| i.irq_id == irq_id) else {
             return Err(DrvError::DeviceNotFound);
         };
+        let (func_id, irq_epoch) = {
+            let im = &self.irqs.as_slice()[pos];
+            (im.func_id, im.epoch)
+        };
+        let f = self.function(func_id).ok_or(DrvError::DeviceNotFound)?;
+        if f.faulted_permanently
+            || f.quarantined
+            || f.domain_id.is_none()
+            || irq_epoch != f.active_epoch
+        {
+            if let Some(im) = self.irqs.get_mut(pos) {
+                im.masked = true;
+            }
+            if f.faulted_permanently {
+                return Err(DrvError::DeviceFaulted);
+            }
+            if f.quarantined {
+                return Err(DrvError::RetirementNotProven);
+            }
+            return Err(DrvError::TopologyStale);
+        }
         let im = self.irqs.get_mut(pos).ok_or(DrvError::DeviceNotFound)?;
         if im.irq_seq != expected_seq || im.port_overflow_pending {
             // Keep masked so driver drains the newly arrived edge!
@@ -896,6 +922,9 @@ impl DriverFramework {
         else {
             return Err(DrvError::DeviceNotFound);
         };
+        if self.functions.as_slice()[fpos].faulted_permanently {
+            return Err(DrvError::DeviceFaulted);
+        }
         let old_epoch = self.functions.as_slice()[fpos].active_epoch;
         let next_restarts = self.functions.as_slice()[fpos].restart_count + 1;
 
@@ -929,9 +958,7 @@ impl DriverFramework {
         for i in 0..self.functions.len() {
             let matches_group = self.functions.as_slice()[i].func_id == func_id
                 || (old_dom.is_some() && self.functions.as_slice()[i].domain_id == old_dom);
-            if matches_group
-                && let Some(fm) = self.functions.get_mut(i)
-            {
+            if matches_group && let Some(fm) = self.functions.get_mut(i) {
                 fm.quarantined = true;
                 if fm.func_id == func_id {
                     fm.restart_count = next_restarts;
@@ -1102,9 +1129,7 @@ impl DriverFramework {
             for i in 0..self.functions.len() {
                 let matches_group = self.functions.as_slice()[i].func_id == func_id
                     || (old_dom.is_some() && self.functions.as_slice()[i].domain_id == old_dom);
-                if matches_group
-                    && let Some(fm) = self.functions.get_mut(i)
-                {
+                if matches_group && let Some(fm) = self.functions.get_mut(i) {
                     fm.bus_mastering = false;
                     fm.domain_id = None;
                     fm.quarantined = false;
@@ -1119,9 +1144,7 @@ impl DriverFramework {
         for i in 0..self.functions.len() {
             let matches_group = self.functions.as_slice()[i].func_id == func_id
                 || (old_dom.is_some() && self.functions.as_slice()[i].domain_id == old_dom);
-            if matches_group
-                && let Some(fm) = self.functions.get_mut(i)
-            {
+            if matches_group && let Some(fm) = self.functions.get_mut(i) {
                 fm.quarantined = false;
                 fm.active_epoch = new_epoch;
                 fm.domain_id = Some(new_domain);
@@ -1173,14 +1196,18 @@ impl DriverFramework {
         // 3. No direct MMIO map overlapping a protected register granule!
         for g in self.grants.as_slice() {
             if g.direct_mmio_allowed {
-                let Some((db_s, db_e)) =
-                    page_span(g.bar_base + g.doorbell_off, g.doorbell_width, g.host_granule)
-                else {
+                let Some((db_s, db_e)) = page_span(
+                    g.bar_base + g.doorbell_off,
+                    g.doorbell_width,
+                    g.host_granule,
+                ) else {
                     return Err(DrvError::InvariantViolation("invalid doorbell span"));
                 };
-                let Some((pr_s, pr_e)) =
-                    page_span(g.bar_base + g.protected_off, g.protected_len, g.host_granule)
-                else {
+                let Some((pr_s, pr_e)) = page_span(
+                    g.bar_base + g.protected_off,
+                    g.protected_len,
+                    g.host_granule,
+                ) else {
                     return Err(DrvError::InvariantViolation("invalid protected span"));
                 };
                 if overlaps(db_s, db_e, pr_s, pr_e) {

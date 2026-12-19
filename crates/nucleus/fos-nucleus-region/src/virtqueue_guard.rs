@@ -539,7 +539,7 @@ impl VirtqueueGuard {
             guard.record_refusal(GuardError::InvalidMqCommand, detail, budget);
             Err(GuardError::InvalidMqCommand)
         };
-        if self.net_control.is_some() {
+        if self.reset_in_progress || self.net_control.is_some() {
             return refuse(self, self.reset_epoch, budget);
         }
         let &[class, cmd, lo, hi] = command else {
@@ -869,7 +869,8 @@ impl VirtqueueGuard {
             if b.pinned_by_queue || b.live_desc_pins != 0 || b.live_gpu_pins != 0 {
                 return Err(GuardError::DuplicateOrInteriorPublication);
             }
-            if b.sealed || b.executable || !Rights::READ.union(Rights::WRITE).is_subset_of(b.rights) {
+            if b.sealed || b.executable || !Rights::READ.union(Rights::WRITE).is_subset_of(b.rights)
+            {
                 return Err(GuardError::ReversedDmaDirection);
             }
             if b.len_bytes < need {
@@ -962,7 +963,7 @@ impl VirtqueueGuard {
                 return Err(GuardError::InvalidConfig);
             }
         };
-        if self.queues.as_slice()[qpos].meta.quarantined {
+        if self.reset_in_progress || self.queues.as_slice()[qpos].meta.quarantined {
             self.record_refusal(GuardError::QueueQuarantined, u64::from(queue_id), budget);
             return Err(GuardError::QueueQuarantined);
         }
@@ -1136,7 +1137,7 @@ impl VirtqueueGuard {
             }
         };
         let q_meta = self.queues.as_slice()[qpos].meta;
-        if q_meta.quarantined {
+        if self.reset_in_progress || q_meta.quarantined {
             self.record_refusal(GuardError::QueueQuarantined, u64::from(queue_id), budget);
             return Err(GuardError::QueueQuarantined);
         }
@@ -1363,6 +1364,10 @@ impl VirtqueueGuard {
         is_host_readback: bool,
         budget: &mut AllocBudget,
     ) -> Result<usize, GuardError> {
+        if self.reset_in_progress {
+            self.record_refusal(GuardError::QueueQuarantined, u64::from(queue_id), budget);
+            return Err(GuardError::QueueQuarantined);
+        }
         if discontiguous_pages == 0 || discontiguous_pages > MAX_GPU_SG_PAGES {
             self.record_refusal(
                 GuardError::GpuFragmentationExceeded,
