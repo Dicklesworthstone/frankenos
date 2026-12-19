@@ -1205,6 +1205,9 @@ def check_g1_receipts(receipts: list[dict[str, Any]], root: Path = ROOT) -> dict
     expected_ids = list(G1_MODEL_META.keys())
 
     for rec in receipts:
+        if not isinstance(rec, dict):
+            mismatches.append({"code": "MalformedReceipt", "model_id": "*"})
+            continue
         rid = str(rec.get("id", ""))
         if rid not in G1_MODEL_META:
             mismatches.append({"code": "UnexpectedSubject", "model_id": rid})
@@ -1223,8 +1226,14 @@ def check_g1_receipts(receipts: list[dict[str, Any]], root: Path = ROOT) -> dict
         if rec.get("due_gate") != "G1":
             mismatches.append({"code": "GateMismatch", "model_id": mid})
             continue
+        if rec.get("unit") != meta["unit"]:
+            mismatches.append({"code": "UnitMismatch", "model_id": mid})
+            continue
         if rec.get("owner") != meta["owner"]:
             mismatches.append({"code": "OwnerMismatch", "model_id": mid})
+            continue
+        if rec.get("tool") != meta["tool"]:
+            mismatches.append({"code": "ToolMismatch", "model_id": mid})
             continue
         if rec.get("engine") != ENGINE_ID or rec.get("tool_digest") != checker_digest:
             mismatches.append({"code": "StaleToolDigest", "model_id": mid})

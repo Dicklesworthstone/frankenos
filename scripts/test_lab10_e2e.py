@@ -815,6 +815,7 @@ class Lab10UnitTests(unittest.TestCase):
             ("OwnerMismatch", lambda rs: lab10.build_valid_g0_receipts(m2, m1)),
             ("StaleInputDigest", lambda rs: lab10.build_valid_g0_receipts(dict(m1, model_sha256="0"*64), m2)),
             ("StaleToolDigest", lambda rs: lab10.build_valid_g0_receipts(m1, dict(m2, checker_sha256="0"*64))),
+            ("MalformedReceipt", lambda rs: ["not-a-dict", rs[1]]),
         ):
             res = lab10.check_manifest(lab10.PROOF_MANIFEST_PATH, mutator(base))
             self.assertEqual(res["status"], "failed", expected_code)
@@ -878,6 +879,32 @@ class Lab10UnitTests(unittest.TestCase):
             {"step": 15, "kind": "DuplicateHandle", "src_slot": 0, "dst_slot": 3, "gen": 1, "rights": 1},
         ]
         self.assertEqual(lab10.check_refinement(post_close_dup)["error_code"], "InvalidSourceHandle")
+
+        # Negative/out-of-mask rights, non-positive gen, commit in Finalizing, and transfer into Closed region 1 must fail.
+        neg_rights = [
+            {"step": 1, "kind": "CarveChild", "parent": 0, "child": 1, "cost": 5},
+            {"step": 2, "kind": "CreateHandle", "region": 1, "slot": 0, "gen": 1, "obj": 0, "rights": -1},
+        ]
+        self.assertEqual(lab10.check_refinement(neg_rights)["error_code"], "RightsAmplification")
+        zero_gen = [
+            {"step": 1, "kind": "CarveChild", "parent": 0, "child": 1, "cost": 5},
+            {"step": 2, "kind": "CreateHandle", "region": 1, "slot": 0, "gen": 0, "obj": 0, "rights": 1},
+        ]
+        self.assertEqual(lab10.check_refinement(zero_gen)["error_code"], "ReorderedGeneration")
+        commit_in_finalizing = [
+            {"step": 1, "kind": "CarveChild", "parent": 0, "child": 1, "cost": 5},
+            {"step": 2, "kind": "ReserveObligation", "region": 1, "ticket": 0, "cost": 1},
+            {"step": 3, "kind": "RequestCancel", "region": 1},
+            {"step": 4, "kind": "EnterDrain", "region": 1},
+            {"step": 5, "kind": "EnterFinalize", "region": 1},
+            {"step": 6, "kind": "CommitObligation", "ticket": 0},
+        ]
+        self.assertEqual(lab10.check_refinement(commit_in_finalizing)["error_code"], "InvalidPhase")
+        transfer_into_closed = [
+            *lab10.canonical_valid_history(),
+            {"step": 15, "kind": "TransferHandle", "src_slot": 2, "dst_slot": 3, "target_region": 1, "gen": 1, "rights": 1},
+        ]
+        self.assertEqual(lab10.check_refinement(transfer_into_closed)["error_code"], "InvalidPhase")
 
     def test_fos_gsp_reconciler_rejects_missing_duplicate_and_foreign_rows(self) -> None:
         expected = ["a", "b"]

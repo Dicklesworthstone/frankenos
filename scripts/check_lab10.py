@@ -1008,6 +1008,16 @@ def check_manifest(
                                    expected="pending G0 subject with required links", observed="mismatch"))
 
     for rec in receipts:
+        if not isinstance(rec, dict):
+            mismatches.append(
+                {
+                    "code": "MalformedReceipt",
+                    "model_id": "*",
+                    "expected": "receipt object",
+                    "observed": type(rec).__name__,
+                }
+            )
+            continue
         rid = str(rec.get("id", ""))
         if rid not in due_ids:
             mismatches.append(
@@ -1274,6 +1284,10 @@ def check_refinement(history: list[dict[str, object]], max_consecutive_stutters:
                     return fail(step, "DuplicateReservation", f"ticket {tid} already allocated")
                 tickets[tid] = "Reserved"
             elif kind in ("CommitObligation", "AbortObligation"):
+                if kind == "CommitObligation" and r1_phase not in ("Open", "CancelRequested", "Draining"):
+                    return fail(step, "InvalidPhase", f"CommitObligation from phase {r1_phase}")
+                if kind == "AbortObligation" and r1_phase not in ("Open", "CancelRequested", "Draining", "Finalizing"):
+                    return fail(step, "InvalidPhase", f"AbortObligation from phase {r1_phase}")
                 tid = req_int(ev, "ticket")
                 cur = tickets.get(tid)
                 if cur != "Reserved":
@@ -1307,6 +1321,10 @@ def check_refinement(history: list[dict[str, object]], max_consecutive_stutters:
                 slot = req_int(ev, "slot")
                 gen = req_int(ev, "gen")
                 rights = req_int(ev, "rights")
+                if gen <= 0:
+                    return fail(step, "ReorderedGeneration", f"slot {slot} create gen {gen} must be positive")
+                if rights < 0 or (rights & ~RIGHTS_ALL) != 0:
+                    return fail(step, "RightsAmplification", f"create rights {rights:#x} outside RIGHTS_ALL")
                 if owner == 1 and r1_phase != "Open":
                     return fail(step, "InvalidPhase", f"CreateHandle in region 1 while {r1_phase}")
                 prev = slots.get(slot)
@@ -1318,6 +1336,10 @@ def check_refinement(history: list[dict[str, object]], max_consecutive_stutters:
                 dst = req_int(ev, "dst_slot")
                 gen = req_int(ev, "gen")
                 rights = req_int(ev, "rights")
+                if gen <= 0:
+                    return fail(step, "ReorderedGeneration", f"duplicate dst slot {dst} gen {gen} must be positive")
+                if rights < 0 or (rights & ~RIGHTS_ALL) != 0:
+                    return fail(step, "RightsAmplification", f"duplicate rights {rights:#x} outside RIGHTS_ALL")
                 sp = slots.get(src)
                 if sp is None or not sp[0] or (sp[3] & RIGHT_DUPLICATE) == 0:
                     return fail(step, "InvalidSourceHandle", f"cannot duplicate slot {src}")
@@ -1333,6 +1355,12 @@ def check_refinement(history: list[dict[str, object]], max_consecutive_stutters:
                 target = req_int(ev, "target_region")
                 gen = req_int(ev, "gen")
                 rights = req_int(ev, "rights")
+                if gen <= 0:
+                    return fail(step, "ReorderedGeneration", f"transfer dst slot {dst} gen {gen} must be positive")
+                if rights < 0 or (rights & ~RIGHTS_ALL) != 0:
+                    return fail(step, "RightsAmplification", f"transfer rights {rights:#x} outside RIGHTS_ALL")
+                if target == 1 and r1_phase != "Open":
+                    return fail(step, "InvalidPhase", f"TransferHandle into region 1 while {r1_phase}")
                 sp = slots.get(src)
                 if sp is None or not sp[0] or (sp[3] & RIGHT_TRANSFER) == 0:
                     return fail(step, "InvalidSourceHandle", f"cannot transfer slot {src}")

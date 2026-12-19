@@ -340,6 +340,23 @@ class Lab10G1UnitTests(unittest.TestCase):
         self.assertEqual(bad4["status"], "failed")
         self.assertEqual(bad4["first_mismatch"]["code"], "ReplayMismatch")
 
+        bad_tool = [dict(r) for r in valid]
+        bad_tool[0]["tool"] = "ForgedTool"
+        bad5 = lab10_g1.check_g1_receipts(bad_tool)
+        self.assertEqual(bad5["status"], "failed")
+        self.assertEqual(bad5["first_mismatch"]["code"], "ToolMismatch")
+
+        bad_unit = [dict(r) for r in valid]
+        bad_unit[0]["unit"] = "fos-wrong"
+        bad6 = lab10_g1.check_g1_receipts(bad_unit)
+        self.assertEqual(bad6["status"], "failed")
+        self.assertEqual(bad6["first_mismatch"]["code"], "UnitMismatch")
+
+        bad_non_dict = ["not-a-dict", *valid[1:]]
+        bad7 = lab10_g1.check_g1_receipts(bad_non_dict)
+        self.assertEqual(bad7["status"], "failed")
+        self.assertEqual(bad7["first_mismatch"]["code"], "MalformedReceipt")
+
     def test_reconciler_rejects_missing_duplicate_foreign_and_canary_leak(self) -> None:
         base = [
             {"run": "r1", "case": "c1", "first_divergence": None, "leaked_canary": False},
