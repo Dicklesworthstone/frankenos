@@ -414,6 +414,27 @@ impl PathLeaseFencer {
         out
     }
 
+    fn globs_overlap_with_inodes(&self, a: &str, b: &str) -> bool {
+        if globs_overlap(a, b) {
+            return true;
+        }
+        // Two disjoint path globs still conflict by object authority if any registered
+        // inode has one hard-link alias matched by `a` and another alias matched by `b`
+        // (`FOS-INV-18`).
+        let mut inodes_in_a = BTreeSet::new();
+        for (path, &ino) in &self.path_inodes {
+            if glob_matches_path(a, path) {
+                inodes_in_a.insert(ino);
+            }
+        }
+        if inodes_in_a.is_empty() {
+            return false;
+        }
+        self.path_inodes
+            .iter()
+            .any(|(path, ino)| inodes_in_a.contains(ino) && glob_matches_path(b, path))
+    }
+
     fn unsynced_count(&self, token: LeaseToken) -> usize {
         self.pending_writes
             .iter()
@@ -430,7 +451,9 @@ impl PathLeaseFencer {
         let base = self.canonicalize(raw_prefix)?;
         let glob = format!("{base}/**");
         for lease in self.leases.values() {
-            if lease.state == LeaseState::Draining && globs_overlap(&lease.canonical_glob, &glob) {
+            if lease.state == LeaseState::Draining
+                && self.globs_overlap_with_inodes(&lease.canonical_glob, &glob)
+            {
                 return Err(LeaseError::SuccessorBlockedPendingDrain {
                     prior_token: lease.token,
                     pending_writes: self.unsynced_count(lease.token),
@@ -438,7 +461,7 @@ impl PathLeaseFencer {
             }
             if lease.state == LeaseState::Active
                 && !lease.internal_base_lock
-                && globs_overlap(&lease.canonical_glob, &glob)
+                && self.globs_overlap_with_inodes(&lease.canonical_glob, &glob)
             {
                 return Err(LeaseError::Conflict {
                     fence_token: lease.token,
@@ -535,9 +558,9 @@ impl PathLeaseFencer {
 
         let canonical_glob = self.canonicalize(raw_glob)?;
 
-        // Check every active or draining lease for overlap.
+        // Check every active or draining lease for path or hard-link inode overlap.
         for lease in self.leases.values() {
-            if !globs_overlap(&lease.canonical_glob, &canonical_glob) {
+            if !self.globs_overlap_with_inodes(&lease.canonical_glob, &canonical_glob) {
                 continue;
             }
             if lease.state == LeaseState::Draining {

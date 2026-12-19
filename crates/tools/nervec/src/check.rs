@@ -190,7 +190,7 @@ pub fn check_evolution(old: &InterfaceDef, new: &InterfaceDef) -> Vec<BreakingCh
                     .iter()
                     .map(|f| (f.name.as_str(), f))
                     .collect();
-                for of in &old_err.fields {
+                for (idx, of) in old_err.fields.iter().enumerate() {
                     match new_fields.get(of.name.as_str()) {
                         None => findings.push(BreakingChange {
                             code: "RemovedErrorField",
@@ -198,6 +198,21 @@ pub fn check_evolution(old: &InterfaceDef, new: &InterfaceDef) -> Vec<BreakingCh
                             message: format!("error field `{}.{}` removed", old_err.name, of.name),
                         }),
                         Some(nf) => {
+                            let new_pos = new_err
+                                .fields
+                                .iter()
+                                .position(|f| f.name == of.name)
+                                .unwrap_or(idx);
+                            if new_pos != idx {
+                                findings.push(BreakingChange {
+                                    code: "ReorderedErrorFields",
+                                    subject: format!("{}.{}", old_err.name, of.name),
+                                    message: format!(
+                                        "error field `{}.{}` moved from index {idx} to {new_pos} (Appendix D freezes field order)",
+                                        old_err.name, of.name
+                                    ),
+                                });
+                            }
                             if of.ty.canonical_name() != nf.ty.canonical_name() {
                                 findings.push(BreakingChange {
                                     code: "ChangedErrorFieldType",

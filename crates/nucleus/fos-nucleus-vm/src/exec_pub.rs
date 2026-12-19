@@ -144,6 +144,9 @@ impl Vm {
         let sp = *self.space(space)?;
         let page_size = sp.granule.page_size();
         let page = addr & !(page_size - 1);
+        if page >= crate::USER_END {
+            return Err(VmError::Stale);
+        }
         let Some(owner) = self.owner_at(sp.table, page)? else {
             return Err(VmError::Stale);
         };

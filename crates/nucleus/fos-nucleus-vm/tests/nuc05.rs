@@ -2039,6 +2039,113 @@ fn fos_bjud_separate_execute_publication_from_mapping_permission() {
     assert!(new_gen > required_gen);
     assert_eq!(w.vm.census(), Ok(()));
 
+    // 4b. Non-canonical / out-of-range addresses fail closed (no OOB panic) on both granules.
+    for bad_addr in [fos_nucleus_vm::USER_END, 1u64 << 48, u64::MAX] {
+        assert_eq!(
+            w.vm.sync_icache_for_exec(w.space, bad_addr, 0, &mut alloc()),
+            Err(VmError::Stale)
+        );
+    }
+
+    // 4c. Splitting an RX mapping via vm_unmap invalidates stale exec_pub proofs on the
+    // newly-minted right half (`right_gen != m.generation`) and keeps `census()` clean.
+    let split_base = BASE + 4 * PAGE;
+    w.vm.vm_map(
+        w.root,
+        code,
+        req(split_base, 3, Perm::RX, w.owner),
+        &mut alloc(),
+    )
+    .unwrap();
+    let left_page = split_base;
+    let mid_page = split_base + PAGE;
+    let right_page = split_base + 2 * PAGE;
+    w.vm.sync_icache_for_exec(w.space, left_page, 0, &mut alloc())
+        .unwrap();
+    let pre_split_right_gen = w
+        .vm
+        .sync_icache_for_exec(w.space, right_page, 0, &mut alloc())
+        .unwrap();
+    assert!(matches!(
+        w.vm.fault_on_cpu(0, w.space, right_page, Access::Execute, &mut alloc()),
+        Ok(Resolved::Mapped { .. })
+    ));
+    w.vm.vm_unmap(w.root, mid_page, PAGE, &mut alloc()).unwrap();
+    assert_eq!(w.vm.census(), Ok(()));
+    assert!(w.vm.cpu_synced_exec_gen(0, w.space, left_page).is_some());
+    assert_eq!(w.vm.cpu_synced_exec_gen(0, w.space, right_page), None);
+    let post_split = w
+        .vm
+        .fault_on_cpu(0, w.space, right_page, Access::Execute, &mut alloc())
+        .unwrap();
+    match post_split {
+        Resolved::Event(FaultEvent::ExecNotPublished { required_gen: g }) => {
+            assert!(g > pre_split_right_gen);
+        }
+        other => panic!("expected ExecNotPublished on split right half, got {other:?}"),
+    }
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // 4d. Cross-root split via vm_unmap acquires every root slot up to `m.end` (including
+    // root slot 1 when unmapping inside root slot 0) and refuses non-canonical 16K sync_icache.
+    {
+        use fos_nucleus_vm::{Granule, LockKind, PAGE_16K, slot_span_for};
+        let root_span = slot_span_for(Granule::K16, Granule::K16.levels());
+        let mut xvm = Vm::new();
+        let xhome = xvm.region_open(1 << 24, &mut alloc()).unwrap();
+        let xowner = xvm.region_open(1 << 20, &mut alloc()).unwrap();
+        let (xspace, xroot) = xvm
+            .space_create_with_granule(xhome, PAGE_16K, root_span * 2, Granule::K16, &mut alloc())
+            .unwrap();
+        assert_eq!(
+            xvm.sync_icache_for_exec(xspace, fos_nucleus_vm::USER_END, 0, &mut alloc()),
+            Err(VmError::Stale)
+        );
+        let xanon = xvm
+            .vmo_create_granule(
+                xhome,
+                4,
+                ObjectKind::Anonymous,
+                false,
+                Granule::K16,
+                &mut alloc(),
+            )
+            .unwrap();
+        let xstart = root_span - 2 * PAGE_16K;
+        xvm.vm_map(
+            xroot,
+            xanon,
+            MapRequest {
+                start: xstart,
+                len: 3 * PAGE_16K,
+                offset: 0,
+                perm: Perm::RW,
+                sharing: Sharing::Private,
+                region: xowner,
+            },
+            &mut alloc(),
+        )
+        .unwrap();
+        xvm.vm_unmap(xroot, root_span - PAGE_16K, PAGE_16K, &mut alloc())
+            .unwrap();
+        let (locks, len) = xvm.last_lock_set();
+        assert_eq!(
+            &locks[..len],
+            &[
+                Some(LockKind::RootSlot {
+                    space: xspace,
+                    slot: 0
+                }),
+                Some(LockKind::RootSlot {
+                    space: xspace,
+                    slot: 1
+                }),
+                Some(LockKind::ObjectReverse(xanon.object)),
+            ]
+        );
+        assert_eq!(xvm.census(), Ok(()));
+    }
+
     // 5. Seeded defect: SkipExecSyncCheck permits execution on unsynchronized CPU 2!
     w.vm.seed(Seed::SkipExecSyncCheck);
     assert!(matches!(

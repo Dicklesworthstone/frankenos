@@ -4,7 +4,7 @@ use crate::ast::{
     EffectClass, EnumDef, ErrorDef, FieldDef, InterfaceDef, MethodDef, ParamDef, RecordDef,
     RequiresClause, ServiceDef, Span, TypeExpr,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +60,8 @@ const BUILTIN_ERRORS: &[&str] = &[
     "InvalidArgument",
     "DeadlineExceeded",
 ];
+
+const MAX_TYPE_DEPTH: usize = 64;
 
 const FORBIDDEN_OPAQUE_TYPES: &[&str] = &["Opaque", "Any", "RawBytes", "UntypedChannel", "Blob"];
 
@@ -362,15 +364,27 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, Diagnostic> {
+        self.parse_type_depth(0)
+    }
+
+    fn parse_type_depth(&mut self, depth: usize) -> Result<TypeExpr, Diagnostic> {
         self.skip_docs();
+        if depth > MAX_TYPE_DEPTH {
+            return Err(Diagnostic {
+                code: "TypeNestingLimit",
+                span: self.cur().span,
+                method: None,
+                message: format!("type nesting depth exceeds {MAX_TYPE_DEPTH}"),
+            });
+        }
         if self.eat_sym('[') {
-            let inner = self.parse_type()?;
+            let inner = self.parse_type_depth(depth + 1)?;
             self.expect_sym(']')?;
             return Ok(TypeExpr::List(Box::new(inner)));
         }
         let (name, span) = self.expect_ident("type name")?;
         let mut ty = if self.eat_sym('<') {
-            let inner = self.parse_type()?;
+            let inner = self.parse_type_depth(depth + 1)?;
             self.expect_sym('>')?;
             match name.as_str() {
                 "Option" => TypeExpr::Option(Box::new(inner)),
@@ -960,8 +974,14 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
                 m.effect,
                 Some(EffectClass::R1 | EffectClass::R2 | EffectClass::R3)
             ) {
+                let record_map: BTreeMap<&str, &RecordDef> = iface
+                    .records
+                    .iter()
+                    .map(|r| (r.name.as_str(), r))
+                    .collect();
                 for p in &m.params {
-                    if p.ty.wire_encoding() == "capability-handle"
+                    let mut visited = BTreeSet::new();
+                    if type_contains_capability_handle(&p.ty, &record_map, &mut visited)
                         && !m.requires.iter().any(|r| r.param == p.name)
                     {
                         diags.push(Diagnostic {
@@ -990,4 +1010,31 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
     }
 
     diags
+}
+
+fn type_contains_capability_handle<'a>(
+    ty: &'a TypeExpr,
+    records: &BTreeMap<&'a str, &'a RecordDef>,
+    visited: &mut BTreeSet<&'a str>,
+) -> bool {
+    match ty {
+        TypeExpr::Option(inner)
+        | TypeExpr::Page(inner)
+        | TypeExpr::List(inner)
+        | TypeExpr::Epistemic(inner)
+        | TypeExpr::Untrusted(inner) => type_contains_capability_handle(inner, records, visited),
+        TypeExpr::Named(n) => {
+            if n.ends_with("Handle") {
+                return true;
+            }
+            if !visited.insert(n.as_str()) {
+                return false;
+            }
+            records.get(n.as_str()).is_some_and(|r| {
+                r.fields
+                    .iter()
+                    .any(|f| type_contains_capability_handle(&f.ty, records, visited))
+            })
+        }
+    }
 }

@@ -764,8 +764,16 @@ impl Ext4Volume {
             let blk = &mut self.blocks[blk_num as usize];
             let mut off = 0usize;
             while off < BLOCK_SIZE {
+                if off + 8 > BLOCK_SIZE {
+                    return Err("truncated ext4_dir_entry_2 header".into());
+                }
                 let cur_ino = get_u32(blk, off);
                 let rec_len = usize::from(get_u16(blk, off + 4));
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE {
+                    return Err(format!(
+                        "invalid ext4_dir_entry_2 rec_len={rec_len} at off={off}"
+                    ));
+                }
                 let cur_name_len = usize::from(blk[off + 6]);
                 if cur_ino == 0 && rec_len >= need {
                     let rem = rec_len - need;
@@ -848,8 +856,16 @@ impl Ext4Volume {
             let mut off = 0usize;
             let mut prev_off: Option<usize> = None;
             while off < BLOCK_SIZE {
+                if off + 8 > BLOCK_SIZE {
+                    return Err("truncated ext4_dir_entry_2 header".into());
+                }
                 let cur_ino = get_u32(blk, off);
                 let rec_len = usize::from(get_u16(blk, off + 4));
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE {
+                    return Err(format!(
+                        "invalid ext4_dir_entry_2 rec_len={rec_len} at off={off}"
+                    ));
+                }
                 let name_len = usize::from(blk[off + 6]);
                 let file_type = blk[off + 7];
                 if cur_ino != 0
@@ -1195,17 +1211,21 @@ impl Ext4Volume {
         let (src_parent, src_name) = self.resolve_parent(src)?;
         let (dst_parent, dst_name) = self.resolve_parent(dst)?;
         validate_name(dst_name)?;
-        if src_parent == dst_parent && src_name == dst_name {
-            return Ok(());
-        }
         let Some(src_entry) = self.lookup_in_dir(src_parent, src_name)? else {
             return Err(format!("source not found: {src}"));
         };
+        if src_parent == dst_parent && src_name == dst_name {
+            return Ok(());
+        }
         if src_entry.kind == EntryKind::Directory {
             let mut walk = dst_parent;
+            let mut seen = BTreeSet::new();
             loop {
                 if walk == src_entry.ino {
                     return Err("cannot move directory into its own descendant".into());
+                }
+                if !seen.insert(walk) {
+                    return Err("directory `..` cycle detected during rename".into());
                 }
                 if walk == EXT4_ROOT_INO {
                     break;
@@ -1216,7 +1236,11 @@ impl Ext4Volume {
                 walk = parent_entry.ino;
             }
         }
-        if let Some(existing_dst) = self.lookup_in_dir(dst_parent, dst_name)? {
+        let file_type = match src_entry.kind {
+            EntryKind::Directory => EXT4_FT_DIR,
+            EntryKind::File => EXT4_FT_REG_FILE,
+        };
+        let replaced_dst = if let Some(existing_dst) = self.lookup_in_dir(dst_parent, dst_name)? {
             if existing_dst.kind == EntryKind::Directory {
                 return Err(format!("cannot overwrite existing directory `{dst}`"));
             }
@@ -1227,15 +1251,18 @@ impl Ext4Volume {
             }
             let old_inode = self.read_inode(existing_dst.ino)?;
             let _ = self.remove_dir_entry(dst_parent, dst_name)?;
-            self.free_extents(&old_inode.extents);
-            self.free_inode(existing_dst.ino)?;
-        }
-        let file_type = match src_entry.kind {
-            EntryKind::Directory => EXT4_FT_DIR,
-            EntryKind::File => EXT4_FT_REG_FILE,
+            Some((existing_dst.ino, old_inode))
+        } else {
+            None
         };
-        let _ = self.remove_dir_entry(src_parent, src_name)?;
+        // Insert destination entry BEFORE unlinking source so ENOSPC or extent-limit
+        // failure on growing `dst_parent` never orphans `src_entry.ino`!
         self.insert_dir_entry(dst_parent, dst_name, src_entry.ino, file_type)?;
+        let _ = self.remove_dir_entry(src_parent, src_name)?;
+        if let Some((old_ino, old_inode)) = replaced_dst {
+            self.free_extents(&old_inode.extents);
+            self.free_inode(old_ino)?;
+        }
         if src_entry.kind == EntryKind::Directory && src_parent != dst_parent {
             let moved_inode = self.read_inode(src_entry.ino)?;
             if let Some(&first_blk) = moved_inode.phys_blocks().first() {

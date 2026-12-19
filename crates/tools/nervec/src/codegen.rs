@@ -4,7 +4,7 @@
 use crate::ast::{EffectClass, InterfaceDef, MethodDef, TypeExpr};
 use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::sha256::sha256_hex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -135,17 +135,31 @@ fn type_contains_untrusted(
     ty: &TypeExpr,
     records: &BTreeMap<&str, &crate::ast::RecordDef>,
 ) -> bool {
+    let mut visited = BTreeSet::new();
+    type_contains_untrusted_inner(ty, records, &mut visited)
+}
+
+fn type_contains_untrusted_inner<'a>(
+    ty: &'a TypeExpr,
+    records: &BTreeMap<&'a str, &'a crate::ast::RecordDef>,
+    visited: &mut BTreeSet<&'a str>,
+) -> bool {
     match ty {
         TypeExpr::Untrusted(_) => true,
         TypeExpr::Option(inner)
         | TypeExpr::Page(inner)
         | TypeExpr::List(inner)
-        | TypeExpr::Epistemic(inner) => type_contains_untrusted(inner, records),
-        TypeExpr::Named(n) => records.get(n.as_str()).is_some_and(|r| {
-            r.fields
-                .iter()
-                .any(|f| type_contains_untrusted(&f.ty, records))
-        }),
+        | TypeExpr::Epistemic(inner) => type_contains_untrusted_inner(inner, records, visited),
+        TypeExpr::Named(n) => {
+            if !visited.insert(n.as_str()) {
+                return false;
+            }
+            records.get(n.as_str()).is_some_and(|r| {
+                r.fields
+                    .iter()
+                    .any(|f| type_contains_untrusted_inner(&f.ty, records, visited))
+            })
+        }
     }
 }
 

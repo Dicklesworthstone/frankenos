@@ -306,10 +306,14 @@ pub fn diagnose_profile_readonly(
             Err(_) => {
                 chain_err = Some("witness log contains invalid UTF-8 bytes".into());
             }
+            Ok(text) if !text.is_empty() && !text.ends_with('\n') => {
+                chain_err = Some("unterminated trailing witness record".into());
+            }
             Ok(text) => {
                 for (idx, line) in text.lines().enumerate() {
                     if line.trim().is_empty() {
-                        continue;
+                        chain_err = Some(format!("blank line at witness line {}", idx + 1));
+                        break;
                     }
                     let Ok(doc) = parse_json(line) else {
                         chain_err = Some(format!("malformed json at line {}", idx + 1));
@@ -332,7 +336,11 @@ pub fn diagnose_profile_readonly(
                     }
                     prev_hash = rec.record_hash.clone();
                     verified_records.push(rec);
-                    seq_expected += 1;
+                    let Some(next_seq) = seq_expected.checked_add(1) else {
+                        chain_err = Some("witness sequence overflow".into());
+                        break;
+                    };
+                    seq_expected = next_seq;
                     witness_count += 1;
                 }
             }
@@ -515,7 +523,7 @@ pub fn diagnose_profile_readonly(
                 let actual = blake3_hex(&bytes);
                 let actual_hex = actual.strip_prefix("blake3:").unwrap_or(&actual);
                 verified_obj_count += 1;
-                if actual_hex != fname || !actual_hex.starts_with(&fan) {
+                if fan.len() != 2 || actual_hex != fname || !actual_hex.starts_with(&fan) {
                     corrupt_objects.push(format!("{domain}/{fname}"));
                 }
             }

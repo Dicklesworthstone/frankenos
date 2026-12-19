@@ -429,8 +429,9 @@ impl Ext4Volume {
         let mut uuid = [0u8; 16];
         let hash_hex =
             blake3_hex(format!("frankenos-ext4:{volume_name}:{}", self.block_count).as_bytes());
+        let raw_hex = hash_hex.strip_prefix("blake3:").unwrap_or(&hash_hex);
         for (i, dst) in uuid.iter_mut().enumerate() {
-            let pair = &hash_hex[i * 2..i * 2 + 2];
+            let pair = &raw_hex[i * 2..i * 2 + 2];
             *dst = u8::from_str_radix(pair, 16).unwrap_or(0xA5);
         }
         uuid[6] = (uuid[6] & 0x0F) | 0x40; // UUIDv4
@@ -1307,13 +1308,19 @@ impl Ext4Volume {
         if src_parent == dst_parent && src_name == dst_name {
             return Ok(());
         }
-        // Prevent moving a directory inside its own subtree!
+        // Prevent moving a directory inside its own subtree (cycle-safe on corrupt `..`).
         if src_entry.kind == EntryKind::Directory {
             let mut walk = dst_parent;
+            let mut seen = BTreeSet::new();
             loop {
                 if walk == src_entry.ino {
                     return Err(FfsdError::Io(
                         "cannot move directory into its own descendant".into(),
+                    ));
+                }
+                if !seen.insert(walk) {
+                    return Err(FfsdError::CorruptSuperblock(
+                        "directory `..` cycle detected during rename".into(),
                     ));
                 }
                 if walk == EXT4_ROOT_INO {
@@ -1325,7 +1332,11 @@ impl Ext4Volume {
                 walk = parent_entry.ino;
             }
         }
-        if let Some(existing_dst) = self.lookup_in_dir(dst_parent, dst_name)? {
+        let file_type = match src_entry.kind {
+            EntryKind::Directory => EXT4_FT_DIR,
+            EntryKind::File => EXT4_FT_REG_FILE,
+        };
+        let replaced_dst = if let Some(existing_dst) = self.lookup_in_dir(dst_parent, dst_name)? {
             if existing_dst.kind == EntryKind::Directory {
                 return Err(FfsdError::Io(format!(
                     "cannot overwrite existing directory `{dst}`"
@@ -1338,15 +1349,18 @@ impl Ext4Volume {
             }
             let old_inode = self.read_inode(existing_dst.ino)?;
             let _ = self.remove_dir_entry(dst_parent, dst_name)?;
-            self.free_extents(&old_inode.extents);
-            self.free_inode(existing_dst.ino)?;
-        }
-        let file_type = match src_entry.kind {
-            EntryKind::Directory => EXT4_FT_DIR,
-            EntryKind::File => EXT4_FT_REG_FILE,
+            Some((existing_dst.ino, old_inode))
+        } else {
+            None
         };
-        let _ = self.remove_dir_entry(src_parent, src_name)?;
+        // Insert destination entry BEFORE unlinking source so ENOSPC or extent-limit
+        // failure on growing `dst_parent` never orphans `src_entry.ino`!
         self.insert_dir_entry(dst_parent, dst_name, src_entry.ino, file_type)?;
+        let _ = self.remove_dir_entry(src_parent, src_name)?;
+        if let Some((old_ino, old_inode)) = replaced_dst {
+            self.free_extents(&old_inode.extents);
+            self.free_inode(old_ino)?;
+        }
         if src_entry.kind == EntryKind::Directory && src_parent != dst_parent {
             // Update `..` entry inside moved directory and adjust parent link counts!
             let moved_inode = self.read_inode(src_entry.ino)?;

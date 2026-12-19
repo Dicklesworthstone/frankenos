@@ -1221,7 +1221,12 @@ impl CompletionRing {
         if let Some(next_id) = linked_next {
             if status == CqeStatus::Ok {
                 self.dispatch_op_if_ready(next_id, cpu_id, budget)?;
-            } else {
+            } else if self
+                .ops
+                .as_slice()
+                .get(next_id.0)
+                .is_some_and(|op| !op.terminal_emitted)
+            {
                 // Linked chain broken: cascade Cancelled terminal without dispatching!
                 self.complete_op(next_id, cpu_id, CqeStatus::Cancelled, 0, budget)?;
             }

@@ -52,6 +52,55 @@ fn fos_3yqs_fos_bmkt_zero_write_diagnosis_and_missing_prerequisite_detection() {
     assert!(rep_utf8.findings.iter().any(|f| {
         f.check_id == "witness_chain_integrity" && f.detail.contains("invalid UTF-8")
     }));
+
+    // Unterminated trailing witness record (no final '\n') and injected blank lines MUST fail
+    // witness_chain_integrity in lockstep with HostedWitness::verify_and_read_all()!
+    let healthy_witness =
+        fs::read_to_string(loop_dir.join("witness.log")).expect("read healthy witness");
+    let unterminated_dir = dir.join("unterminated_witness");
+    fs::create_dir_all(&unterminated_dir).expect("create unterminated_witness dir");
+    fs::write(
+        unterminated_dir.join("witness.log"),
+        healthy_witness.trim_end_matches('\n'),
+    )
+    .expect("write unterminated witness");
+    let rep_unterm =
+        diagnose_profile_readonly(&unterminated_dir, false).expect("diagnose unterminated");
+    assert_eq!(rep_unterm.overall_status, CheckStatus::Failed);
+    assert!(rep_unterm.findings.iter().any(|f| {
+        f.check_id == "witness_chain_integrity"
+            && f.status == CheckStatus::Failed
+            && f.detail.contains("unterminated")
+    }));
+
+    let blank_dir = dir.join("blank_line_witness");
+    fs::create_dir_all(&blank_dir).expect("create blank_line_witness dir");
+    fs::write(
+        blank_dir.join("witness.log"),
+        format!("\n{healthy_witness}"),
+    )
+    .expect("write blank-line witness");
+    let rep_blank = diagnose_profile_readonly(&blank_dir, false).expect("diagnose blank line");
+    assert_eq!(rep_blank.overall_status, CheckStatus::Failed);
+    assert!(rep_blank.findings.iter().any(|f| {
+        f.check_id == "witness_chain_integrity"
+            && f.status == CheckStatus::Failed
+            && f.detail.contains("blank line")
+    }));
+
+    // Non-2-char fan-out bucket (e.g. 1-char prefix) MUST be flagged corrupt!
+    let short_fan_dir = dir.join("short_fan");
+    fs::create_dir_all(&short_fan_dir).expect("create short_fan dir");
+    fs::write(short_fan_dir.join("witness.log"), &healthy_witness).expect("copy witness");
+    let short_bucket = &hex[..1];
+    let short_obj_dir = short_fan_dir.join(format!("depot/domains/test/objects/{short_bucket}"));
+    fs::create_dir_all(&short_obj_dir).expect("create 1-char fan dir");
+    fs::write(short_obj_dir.join(hex), body).expect("write short-fan object");
+    let rep_short_fan =
+        diagnose_profile_readonly(&short_fan_dir, false).expect("diagnose short fan");
+    assert!(rep_short_fan.findings.iter().any(|f| {
+        f.check_id == "depot_object_integrity" && f.status == CheckStatus::Failed
+    }));
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -530,6 +530,18 @@ impl VfsRuntime {
         }
     }
 
+    fn invalidate_leases_for_node(&mut self, key: NodeKey) {
+        for i in 0..self.leases.len() {
+            let l = self.leases.as_slice()[i];
+            if l.valid
+                && l.node_key == key
+                && let Some(lm) = self.leases.get_mut(i)
+            {
+                lm.valid = false;
+            }
+        }
+    }
+
     /// Create a file, directory, or symlink inside `parent_key` with explicit `inode_id` (picking
     /// next strictly higher `inode_gen` if `inode_id` was previously recycled on that mount!).
     #[allow(clippy::too_many_arguments)]
@@ -642,6 +654,14 @@ impl VfsRuntime {
     /// Unlink `(parent_key, name)` — marks node unlinked, removes directory binding, invalidates
     /// name cache, and bumps `rename_seq` (`fos-9koh`, `fos-qz49`).
     pub fn unlink(&mut self, parent_key: NodeKey, name: &str) -> Result<NodeKey, VfsError> {
+        let m = self.mount(parent_key.mount_id)?;
+        if !m.server_alive || m.mount_gen != parent_key.mount_gen {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let parent = self.node(parent_key)?;
+        if parent.unlinked || parent.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
         let fname = FixedName::try_from_str(name)?;
         let epos = self
             .entries
@@ -675,6 +695,7 @@ impl VfsRuntime {
             nm.unlinked = true;
         }
         self.invalidate_name_cache_entry(parent_key, fname);
+        self.invalidate_leases_for_node(child_key);
         if let Ok(mp) = self.mount_pos(parent_key.mount_id)
             && let Some(mm) = self.mounts.get_mut(mp)
         {
@@ -697,8 +718,24 @@ impl VfsRuntime {
         {
             return Err(VfsError::StaleMountGeneration);
         }
+        let m = self.mount(src_parent.mount_id)?;
+        if !m.server_alive || m.mount_gen != src_parent.mount_gen {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let src_dir = self.node(src_parent)?;
+        let dst_dir = self.node(dst_parent)?;
+        if src_dir.unlinked
+            || src_dir.kind != NodeKind::Directory
+            || dst_dir.unlinked
+            || dst_dir.kind != NodeKind::Directory
+        {
+            return Err(VfsError::NotDirectory);
+        }
         let sname = FixedName::try_from_str(src_name)?;
         let dname = FixedName::try_from_str(dst_name)?;
+        if dname.as_str().contains('/') || dname.as_str() == "." || dname.as_str() == ".." {
+            return Err(VfsError::InvalidName);
+        }
         let spos = self
             .entries
             .as_slice()
@@ -706,10 +743,9 @@ impl VfsRuntime {
             .position(|e| e.parent == src_parent && e.name == sname)
             .ok_or(VfsError::NotFound)?;
         let moved_key = self.entries.as_slice()[spos].child;
+        let moved_is_dir = self.node(moved_key)?.kind == NodeKind::Directory;
         // Refuse moving a directory into itself or any of its own descendants (prevents parent cycles!).
-        if let Ok(mn) = self.node(moved_key)
-            && mn.kind == NodeKind::Directory
-        {
+        if moved_is_dir {
             let mut walk = Some(dst_parent);
             let mut steps = 0usize;
             while let Some(cur) = walk {
@@ -723,7 +759,7 @@ impl VfsRuntime {
                 walk = self.node(cur).ok().and_then(|n| n.parent);
             }
         }
-        // If destination already exists, unlink overwritten target atomically!
+        // If destination already exists, validate type/emptiness BEFORE mutating, then unlink atomically!
         if let Some(dpos) = self
             .entries
             .as_slice()
@@ -732,11 +768,25 @@ impl VfsRuntime {
         {
             let overwritten = self.entries.as_slice()[dpos].child;
             if overwritten != moved_key {
+                let over_is_dir = self.node(overwritten)?.kind == NodeKind::Directory;
+                if moved_is_dir != over_is_dir {
+                    return Err(VfsError::NotDirectory);
+                }
+                if over_is_dir
+                    && self
+                        .entries
+                        .as_slice()
+                        .iter()
+                        .any(|e| e.parent == overwritten)
+                {
+                    return Err(VfsError::InvalidName);
+                }
                 if let Ok(npos) = self.node_pos(overwritten)
                     && let Some(nm) = self.nodes.get_mut(npos)
                 {
                     nm.unlinked = true;
                 }
+                self.invalidate_leases_for_node(overwritten);
                 if let Some(dm) = self.entries.get_mut(dpos) {
                     dm.child = moved_key;
                 }
@@ -904,10 +954,21 @@ impl VfsRuntime {
         let mut cur = start_dir;
         let mut depth = start_depth;
         for comp in rel_path.split('/') {
-            if comp.is_empty() || comp == "." {
+            if comp.is_empty() {
+                continue;
+            }
+            if comp == "." {
+                let node = self.node(cur)?;
+                if node.unlinked || node.kind != NodeKind::Directory {
+                    return Err(VfsError::NotDirectory);
+                }
                 continue;
             }
             if comp == ".." {
+                let node = self.node(cur)?;
+                if node.unlinked || node.kind != NodeKind::Directory {
+                    return Err(VfsError::NotDirectory);
+                }
                 if depth == 0 || cur == cap_root {
                     return Err(if *hops > 0 {
                         VfsError::SymlinkEscapeRefused
@@ -915,7 +976,6 @@ impl VfsRuntime {
                         VfsError::EscapeAboveCapability
                     });
                 }
-                let node = self.node(cur)?;
                 cur = node.parent.ok_or(VfsError::EscapeAboveCapability)?;
                 depth -= 1;
                 continue;
@@ -971,6 +1031,12 @@ impl VfsRuntime {
                     cur = child_key;
                     depth += 1;
                 }
+            }
+        }
+        if rel_path.ends_with('/') {
+            let end_node = self.node(cur)?;
+            if end_node.unlinked || end_node.kind != NodeKind::Directory {
+                return Err(VfsError::NotDirectory);
             }
         }
         // Final ancestor check guarantees rename-during-traversal NEVER escapes `cap_root`!
@@ -1031,11 +1097,16 @@ impl VfsRuntime {
             return Err(VfsError::InvalidName);
         }
         let npos = self.node_pos(n.key)?;
+        let mut size_changed = false;
         if let Some(nm) = self.nodes.get_mut(npos) {
             nm.data[offset..end].copy_from_slice(src);
             if end > nm.size_bytes {
                 nm.size_bytes = end;
+                size_changed = true;
             }
+        }
+        if size_changed {
+            self.invalidate_leases_for_node(n.key);
         }
         Ok(src.len())
     }
@@ -1085,6 +1156,7 @@ impl VfsRuntime {
             return Err(VfsError::InvalidNode);
         }
         let npos = self.node_pos(n.key)?;
+        let mut size_changed = false;
         if let Some(nm) = self.nodes.get_mut(npos) {
             if new_size < nm.size_bytes {
                 for b in &mut nm.data[new_size..nm.size_bytes] {
@@ -1092,7 +1164,13 @@ impl VfsRuntime {
                 }
                 nm.trunc_epoch += 1;
             }
-            nm.size_bytes = new_size;
+            if new_size != nm.size_bytes {
+                nm.size_bytes = new_size;
+                size_changed = true;
+            }
+        }
+        if size_changed {
+            self.invalidate_leases_for_node(n.key);
         }
         Ok(())
     }

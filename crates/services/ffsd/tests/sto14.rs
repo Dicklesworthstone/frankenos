@@ -45,6 +45,16 @@ fn fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced() {
         fencer.check_write_authorized(None, 20, 200, "other/hardlink_core.rs"),
         Err(LeaseError::NonHolderWriteRefused { fence_token, .. }) if fence_token == g1.token
     ));
+    // 4b. Acquiring a concurrent lease or internal base lock via a hard-link alias to the
+    //     same inode MUST ALSO be refused (`FOS-INV-18` object-authority exclusivity)!
+    assert!(matches!(
+        fencer.acquire_lease("sess-b", "req-hl", 20, 200, "other/hardlink_core.rs", 100),
+        Err(LeaseError::Conflict { fence_token, .. }) if fence_token == g1.token
+    ));
+    assert!(matches!(
+        fencer.acquire_internal_base_lease("other"),
+        Err(LeaseError::Conflict { fence_token, .. }) if fence_token == g1.token
+    ));
 
     // 5. Non-holder thread sharing the SAME address space / region -> REFUSED!
     assert!(matches!(

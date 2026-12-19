@@ -1666,6 +1666,70 @@ fn pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted() {
             .iter()
             .any(|v| v.code == "DuplicateFenceAdvance")
     );
+
+    // 5. Cycle-safe `type_contains_untrusted`, bounded `parse_type` depth, container/record
+    //    `MissingCapabilityRight` enforcement, and `ReorderedErrorFields` evolution check.
+    let recursive_src = r#"
+interface fos.recur@1;
+record Node {
+  next: Option<Node>,
+  note: Untrusted<Text>,
+}
+service Tree {
+  method walk() -> Node { effect R0; }
+}
+"#;
+    let recursive_iface = parse_and_validate(recursive_src).expect("recursive record parses");
+    let recursive_bundle = generate_bundle(&recursive_iface, recursive_src);
+    assert!(
+        recursive_bundle.files["confused_deputy.json"]
+            .contains("foreign-untrusted-text-prompt-injection"),
+        "recursive record with Untrusted<Text> must emit confused_deputy case without stack overflow"
+    );
+
+    let deep_type = format!(
+        "interface fos.deep@1; service S {{ method m(x: {}u32{}) -> bool {{ effect R0; }} }}",
+        "[".repeat(70),
+        "]".repeat(70)
+    );
+    let deep_diags = parse_and_validate(&deep_type).expect_err("deep type nesting must fail");
+    assert!(deep_diags.iter().any(|d| d.code == "TypeNestingLimit"));
+
+    let smuggled_handle_src = r#"
+interface fos.smuggle@1;
+record Batch {
+  dir: DirHandle,
+}
+service S {
+  method wipe_list(dirs: [DirHandle]) -> bool { effect R3; }
+  method wipe_rec(batch: Batch) -> bool { effect R2; }
+}
+"#;
+    let smuggle_diags =
+        parse_and_validate(smuggled_handle_src).expect_err("smuggled capability handles must fail");
+    assert!(
+        smuggle_diags
+            .iter()
+            .any(|d| d.code == "MissingCapabilityRight" && d.method.as_deref() == Some("wipe_list"))
+    );
+    assert!(
+        smuggle_diags
+            .iter()
+            .any(|d| d.code == "MissingCapabilityRight" && d.method.as_deref() == Some("wipe_rec"))
+    );
+
+    let err_reordered_src = LEASE_NERVE.replacen(
+        "  holder: Epistemic<PrincipalRef>,\n  expires: Epistemic<Timestamp>,",
+        "  expires: Epistemic<Timestamp>,\n  holder: Epistemic<PrincipalRef>,",
+        1,
+    );
+    assert_ne!(err_reordered_src, LEASE_NERVE);
+    let err_reordered = parse_and_validate(&err_reordered_src).expect("reordered error parses");
+    assert!(
+        check_evolution(&iface, &err_reordered)
+            .iter()
+            .any(|b| b.code == "ReorderedErrorFields")
+    );
 }
 
 /// fos-6s70x: `nervec fos-workspace-self-test` drives the schema-driven `fos`

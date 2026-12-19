@@ -947,14 +947,21 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
             {
                 return Err("call-only timeout did not fence guest & settle TimedOut".into());
             }
-            // Transferred token late reply & post-timeout charge MUST fail!
+            // Transferred token late reply, fenced channel_receive, & post-timeout charge MUST fail!
             let xfer_late = ipc.channel_reply(helper, xfer_tok, b"late2", &[], &mut alloc);
             let post_charge = ipc.charge_work(server, 1, 10, &mut alloc);
+            let fenced_recv = ipc.channel_receive(s_ep2, &mut alloc);
+            let closed_recv = ipc.channel_receive(s_ep, &mut alloc);
             if xfer_late != Err(ChannelError::StaleToken)
                 || post_charge != Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+                || !matches!(
+                    fenced_recv,
+                    Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+                )
+                || !matches!(closed_recv, Err(ChannelError::PeerClosed))
             {
                 return Err(format!(
-                    "expected StaleToken & fenced post-charge: late={xfer_late:?} charge={post_charge:?}"
+                    "expected StaleToken & fenced post-charge/recv/closed: late={xfer_late:?} charge={post_charge:?} fenced_recv={fenced_recv:?} closed_recv={closed_recv:?}"
                 ));
             }
             // Stale pre-fence `act2` MUST be rejected by `cx_exit_finish`; live tombstone ID finishes cleanly!
@@ -1052,9 +1059,21 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 .channel_receive(s_ep, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?
                 .ok_or("missing queued msg")?;
+            // Cross-thread adoption before server adopts MUST fail with InvalidThread!
+            if ipc.adopt_received_message(client, &msg, &mut alloc)
+                != Err(ChannelError::InvalidThread)
+            {
+                return Err("cross-thread adoption on queued call was not rejected".into());
+            }
             let _act = ipc
                 .adopt_received_message(server_diff_tag, &msg, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
+            // Double adoption of the same queued message MUST fail with ConcurrentActivationEntry!
+            if ipc.adopt_received_message(server_diff_tag, &msg, &mut alloc)
+                != Err(ChannelError::ConcurrentActivationEntry)
+            {
+                return Err("double adoption on queued call was not rejected".into());
+            }
             let payer = ipc
                 .charge_work(server_diff_tag, 12, 120, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -2208,6 +2227,57 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 return Err("timer/commit race violated exact-once terminal".into());
             }
             race_ring
+                .verify_invariants(true)
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Regression: cancelling a waiting middle op in a LINK chain BEFORE head fails/closes
+            // must NOT fail `advance_clock` or `close_and_drain` with `AlreadyCompleted`!
+            let mut link_ring = CompletionRing::try_new(
+                default_ring_layout(4096),
+                8,
+                8,
+                3,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let _ = link_ring
+                .user_publish_sqe(Sqe {
+                    user_data: 10,
+                    flags: SQE_FLAG_LINK,
+                    op: SqeOp::WaitTimed {
+                        key: 10,
+                        deadline_ns: 100,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            let seq_mid = link_ring
+                .user_publish_sqe(Sqe {
+                    user_data: 11,
+                    flags: SQE_FLAG_LINK,
+                    op: SqeOp::Nop,
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = link_ring
+                .user_publish_sqe(Sqe::nop(12, 0))
+                .map_err(|e| format!("{e:?}"))?;
+            link_ring
+                .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            link_ring
+                .cancel_position(1, seq_mid, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let link_expired = link_ring
+                .advance_clock(100, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if link_expired != 1 {
+                return Err("linked chain with pre-cancelled tail failed advance_clock".into());
+            }
+            link_ring
                 .verify_invariants(true)
                 .map_err(|e| format!("{e:?}"))?;
             println!(
@@ -7125,6 +7195,72 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
                 return Err("quarantined frame leaked after failed writeback".into());
             }
             pc2.verify_invariants().map_err(|e| format!("{e:?}"))?;
+
+            // Regression: truncating a dirty PagerBacked page must clear its pending epoch_write
+            // (so fsync on surviving pages does not deadlock forever) AND invalidate pending pager
+            // fills for truncated pages (so a later extend cannot resurrect pre-truncate bytes)!
+            let mut pc3 =
+                PageCacheRuntime::try_new(4, 2, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            pc3.register_zone(1, 4, 4, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mg3 = pc3
+                .register_mount(1, 4, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let v3 = pc3
+                .create_vmo(
+                    VmoKind::PagerBacked {
+                        mount_id: 1,
+                        mount_gen: mg3,
+                        inode_id: 92,
+                    },
+                    92,
+                    3,
+                    1,
+                    1,
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let h3 = pc3
+                .open_handle(v3, true, true, false, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ep_p0 = pc3
+                .write_via_handle(h3, 0, 0, b"KEEP", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let ep_p1 = pc3
+                .write_via_handle(h3, 1, 0, b"DROP", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let FaultAction::IssuePagerIpc(stale_req) = pc3
+                .begin_page_fault(v3, 2, 77, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("expected IssuePagerIpc for missing page 2".into());
+            };
+            // Shrink to 1 page: drops dirty page 1 and invalidates pending pager fill for page 2.
+            let _ = pc3.truncate_via_handle(h3, 1).map_err(|e| format!("{e:?}"))?;
+            // Page 0 is still dirty so fsync MUST still wait on page 0 until page 0 is flushed.
+            if pc3.sync_via_handle(h3, ep_p0) != Err(CacheError::PrefixNotYetDurable) {
+                return Err("truncate erroneously made surviving dirty page 0 durable".into());
+            }
+            let wb3 = pc3
+                .begin_writeback(v3, 0, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = pc3
+                .complete_writeback(wb3, true)
+                .map_err(|e| format!("{e:?}"))?;
+            // Once page 0 is durable, durable_epoch must advance through truncated ep_p1!
+            if pc3.sync_via_handle(h3, ep_p1) != Ok(ep_p1) {
+                return Err("fsync deadlocked on truncated dirty page epoch".into());
+            }
+            // Extend back to 3 pages: pre-truncate pending pager fill for page 2 MUST stay rejected!
+            let _ = pc3.truncate_via_handle(h3, 3).map_err(|e| format!("{e:?}"))?;
+            if pc3
+                .deliver_pager_fill(stale_req, 92, 1, mg3, [0xEE; CACHE_PAGE_BYTES])
+                .is_ok()
+            {
+                return Err("stale pre-truncate pager fill resurrected data after extend".into());
+            }
+            pc3.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-ejlt\",\"case\":\"{case_id}\",\"quarantined\":true,\"scrubbed\":true,\"free_restored\":8}}"
             );
@@ -8001,6 +8137,14 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
             if vfs.resolve_beneath(jail_cap, "sub/goodlink") != Ok(ok_file) {
                 return Err("valid in-subtree symlink failed".into());
             }
+            // Traversing through a non-directory via `..`, `.`, or trailing `/` must fail with NotDirectory!
+            if vfs.resolve_beneath(jail_cap, "ok.txt/..") != Err(VfsError::NotDirectory)
+                || vfs.resolve_beneath(jail_cap, "ok.txt/.") != Err(VfsError::NotDirectory)
+                || vfs.resolve_beneath(jail_cap, "ok.txt/") != Err(VfsError::NotDirectory)
+                || vfs.resolve_beneath(jail_cap, "sub/") != Ok(sub)
+            {
+                return Err("non-directory traversal check failed".into());
+            }
             // Escaping nested symlink AND direct `..` AND absolute `/` MUST refuse with 0 outside lookups!
             if vfs.resolve_beneath(jail_cap, "sub/step1") != Err(VfsError::SymlinkEscapeRefused)
                 || vfs.resolve_beneath(jail_cap, "../secret")
@@ -8070,6 +8214,59 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
             }
             vfs.rename(root, "alpha", root, "beta")
                 .map_err(|e| format!("{e:?}"))?;
+            // Rename must reject invalid destination names, file<->dir overwrite, and non-empty dir overwrite!
+            let d_nonempty = vfs
+                .create_entry(
+                    root,
+                    "d_nonempty",
+                    12,
+                    NodeKind::Directory,
+                    None,
+                    0,
+                    0,
+                    0o755,
+                    0,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = vfs
+                .create_entry(
+                    d_nonempty,
+                    "child",
+                    13,
+                    NodeKind::File,
+                    None,
+                    0,
+                    0,
+                    0o644,
+                    0,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let d_empty = vfs
+                .create_entry(
+                    root,
+                    "d_empty",
+                    14,
+                    NodeKind::Directory,
+                    None,
+                    0,
+                    0,
+                    0o755,
+                    0,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            if vfs.rename(root, "beta", root, "..") != Err(VfsError::InvalidName)
+                || vfs.rename(root, "beta", root, "a/b") != Err(VfsError::InvalidName)
+                || vfs.rename(root, "beta", root, "d_empty") != Err(VfsError::NotDirectory)
+                || vfs.rename(root, "d_empty", root, "beta") != Err(VfsError::NotDirectory)
+                || vfs.rename(root, "d_empty", root, "d_nonempty") != Err(VfsError::InvalidName)
+                || vfs.rename(root, "beta", k_alpha, "x") != Err(VfsError::NotDirectory)
+            {
+                return Err("rename safety invariants violated".into());
+            }
+            let _ = d_empty;
             // After rename: "alpha" is ProvenAbsent, "beta" resolves to k_alpha!
             if vfs.lookup_cached(root, "alpha", false, &mut alloc) != Ok(ProbeState::ProvenAbsent)
                 || vfs.lookup_cached(root, "beta", false, &mut alloc)
@@ -8266,10 +8463,14 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let _ = vfs.read_leased_attr(lease).map_err(|e| format!("{e:?}"))?;
 
-            // Kill server while lease is outstanding -> lease MUST invalidate immediately!
+            // Kill server while lease is outstanding -> lease MUST invalidate immediately,
+            // and unlink/rename on a dead mount MUST fail closed with StaleMountGeneration!
             vfs.kill_fs_server(1).map_err(|e| format!("{e:?}"))?;
-            if vfs.read_leased_attr(lease) != Err(VfsError::LeaseInvalidated) {
-                return Err("attribute lease survived server kill".into());
+            if vfs.read_leased_attr(lease) != Err(VfsError::LeaseInvalidated)
+                || vfs.unlink(root, "state") != Err(VfsError::StaleMountGeneration)
+                || vfs.rename(root, "state", root, "state2") != Err(VfsError::StaleMountGeneration)
+            {
+                return Err("attribute lease or namespace ops survived server kill".into());
             }
             // Remount after restart (mount_gen=2) -> stale-generation reply (mount_gen=1) MUST be rejected!
             let (new_gen, new_root) = vfs
@@ -8296,9 +8497,17 @@ fn cmd_sto03(case_id: &str) -> Result<(), String> {
             {
                 return Err("stale-generation lease reply was not rejected after remount".into());
             }
-            let _ = vfs
+            let live_lease = vfs
                 .grant_attribute_lease(new_file, new_gen, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
+            let h_nf = vfs
+                .open_node(6, 1, new_file, rw, 0, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            vfs.write_file(h_nf, 0, b"grown")
+                .map_err(|e| format!("{e:?}"))?;
+            if vfs.read_leased_attr(live_lease) != Err(VfsError::LeaseInvalidated) {
+                return Err("attribute lease survived file size mutation".into());
+            }
             // Also verify Linux-zone POSIX permission refusal (`0o600` owned by uid 0 denies uid 1000)
             // and reserved `fos.*` xattr namespace denial!
             let priv_f = vfs

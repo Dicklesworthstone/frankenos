@@ -1181,6 +1181,49 @@ fn ext4_corrupt_inode_extent_and_append_fail_closed() {
         v_corrupt.read_file("/hello.txt").is_err(),
         "corrupt inode must remain untouched after refused append_file"
     );
+
+    // 5. Superblock UUID derives from real hex bytes after stripping `blake3:` prefix
+    //    (not the 0xA5 fallback prefix caused by slicing "bl"/"ak"/"e3"/":x").
+    let sb_uuid = &base_bytes[1024 + 0x68..1024 + 0x78];
+    assert_ne!(
+        &sb_uuid[..4],
+        &[0xA5, 0xA5, 0xE3, 0xA5],
+        "ext4 superblock UUID must decode real blake3 hex bytes, not fallback 0xA5"
+    );
+
+    // 6. `rename` into a full directory when no free data blocks remain MUST fail closed
+    //    WITHOUT unlinking or orphaning the source file, keeping `fsck_validate()` clean!
+    let mut full_vol = Ext4Volume::format_memory(32, "full-rename").expect("format 32-block");
+    full_vol.mkdir("/dst").expect("mkdir dst");
+    // Fill `/dst`'s single 4 KiB directory block to capacity with 252-byte filenames
+    // (15 entries * 260 bytes = 3900 bytes + 24 bytes for `.`/`..` -> 172 bytes left, < 260).
+    for idx in 0..15usize {
+        let name = format!("/dst/{:02}_{}", idx, "x".repeat(249));
+        full_vol.write_file(&name, b"").expect("fill dst dir");
+    }
+    let src_name = format!("/{}", "s".repeat(250));
+    full_vol
+        .write_file(&src_name, b"keep-me")
+        .expect("write src");
+    // Exhaust all remaining free data blocks with a filler file.
+    let free_blks = full_vol.fsck_validate().expect("fsck").free_blocks as usize;
+    full_vol
+        .write_file("/filler", &vec![0x77u8; free_blks * BLOCK_SIZE])
+        .expect("fill remaining blocks");
+    assert_eq!(full_vol.fsck_validate().expect("fsck full").free_blocks, 0);
+    let dst_long = format!("/dst/{}", "d".repeat(250));
+    assert!(
+        full_vol.rename(&src_name, &dst_long).is_err(),
+        "rename requiring new dir block on 0-free-block volume must fail"
+    );
+    assert_eq!(
+        full_vol.read_file(&src_name).expect("src must survive"),
+        b"keep-me"
+    );
+    assert!(
+        full_vol.fsck_validate().expect("fsck after failed rename").valid,
+        "volume must stay fsck-clean after failed rename"
+    );
 }
 
 #[test]

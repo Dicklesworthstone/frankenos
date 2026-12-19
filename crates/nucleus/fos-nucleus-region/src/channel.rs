@@ -1218,6 +1218,29 @@ impl IpcRuntime {
             return Err(ChannelError::OneWayCannotAdopt);
         };
         if let Some(existing) = msg.direct_activation {
+            self.ensure_not_fenced_tombstone(server)?;
+            let c = self
+                .calls
+                .as_slice()
+                .get(call_id.0)
+                .ok_or(ChannelError::InvalidCall)?;
+            if c.terminal.is_some() {
+                return Err(ChannelError::StaleToken);
+            }
+            if c.adopted_activation != Some(existing) {
+                return Err(ChannelError::ActivationFenced);
+            }
+            let act = self
+                .activations
+                .as_slice()
+                .get(existing.index)
+                .ok_or(ChannelError::InvalidActivation)?;
+            if act.generation != existing.generation || act.call_id != call_id {
+                return Err(ChannelError::ActivationFenced);
+            }
+            if act.server_thread != server {
+                return Err(ChannelError::InvalidThread);
+            }
             return Ok(existing);
         }
         self.install_adoption(server, call_id, true, budget)
@@ -1444,6 +1467,10 @@ impl IpcRuntime {
     ) -> Result<Option<ReceivedMessage>, ChannelError> {
         let (owner_tid, expected_seq, first_handles_copy) = {
             let st = self.endpoint(receiver_ep)?;
+            if st.phase != EndpointPhase::Open {
+                return Err(ChannelError::PeerClosed);
+            }
+            self.ensure_not_fenced_tombstone(st.owner)?;
             if st.queue.is_empty() {
                 return Ok(None);
             }
@@ -1500,6 +1527,7 @@ impl IpcRuntime {
         enter_immediately: bool,
         budget: &mut AllocBudget,
     ) -> Result<ActivationId, ChannelError> {
+        self.ensure_not_fenced_tombstone(server_thread)?;
         let (donor_thread, donor_region, parent_act, depth, donated_prio) = {
             let c = self
                 .calls
@@ -1508,6 +1536,13 @@ impl IpcRuntime {
                 .ok_or(ChannelError::InvalidCall)?;
             if c.terminal.is_some() {
                 return Err(ChannelError::StaleToken);
+            }
+            if c.adopted_activation.is_some() {
+                return Err(ChannelError::ConcurrentActivationEntry);
+            }
+            let server_ep = self.endpoint(c.server_ep)?;
+            if server_ep.owner != server_thread {
+                return Err(ChannelError::InvalidThread);
             }
             let ct = self
                 .threads

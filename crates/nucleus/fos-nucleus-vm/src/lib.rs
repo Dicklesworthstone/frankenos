@@ -1294,8 +1294,11 @@ impl Vm {
             self.afford(m.region, MAPPING_BYTES)?;
         }
 
+        // A split reassigns page-table slots and invalidates execute-publication
+        // proofs through `m.end`, so lock every root slot up to `m.end` in ascending order.
+        let lock_end = split.map_or(e, |(_, m)| m.end);
         self.locks.begin_op();
-        let slots = self.root_slot_range(sp.granule, s, e);
+        let slots = self.root_slot_range(sp.granule, s, lock_end);
         for slot in slots.0..=slots.1 {
             self.locks.acquire(LockKind::RootSlot { space, slot });
         }
@@ -1344,6 +1347,9 @@ impl Vm {
                 }
                 self.next_mapping_gen = right_gen;
                 self.assign(sp.table, e, m.end, Some(right));
+                // The split right half carries a new `right_gen`; invalidate any
+                // execute-publication proofs stamped with the pre-split `m.generation`.
+                self.invalidate_exec_range(space, e, m.end);
                 self.charge(m.region, MAPPING_BYTES);
                 self.space_mut(m.space)?.mappings += 1;
             }

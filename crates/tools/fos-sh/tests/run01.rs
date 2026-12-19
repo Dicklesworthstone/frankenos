@@ -1344,6 +1344,35 @@ fn fos_sh_ext4_volume_corrupt_inode_extent_and_append_fail_closed() {
     let mut v_corrupt = Ext4Volume::open_bytes(&bad_magic).expect("open bytes");
     assert!(v_corrupt.append_file("/hello.txt", b"-appended").is_err());
     assert!(v_corrupt.read_file("/hello.txt").is_err());
+
+    // 4. `rename` regressions: nonexistent self-rename fails closed; ENOSPC on destination
+    //    directory growth leaves source intact and volume fsck-clean (no orphaned inode/blocks).
+    let mut v_ren = Ext4Volume::format_memory(32, "sh-ren").expect("format 32-blk");
+    assert!(v_ren.rename("/missing.txt", "/missing.txt").is_err());
+    v_ren.mkdir("/full_dst").expect("mkdir full_dst");
+    v_ren.write_file("/src.txt", b"keep-me").expect("write src");
+    // Fill /full_dst's single 4 KiB dir block (16 x 252-byte records = 4032 + 24 = 4056 bytes,
+    // leaving only 40 bytes) and exhaust all remaining free data blocks so growing /full_dst hits ENOSPC.
+    for idx in 0..16 {
+        let long = format!("/full_dst/{:02}_{}", idx, "x".repeat(240));
+        v_ren.write_file(&long, b"").expect("fill dst dir");
+    }
+    let free_blks = v_ren.fsck_validate().expect("fsck pre").free_blocks as usize;
+    if free_blks > 0 {
+        let filler = vec![0x5Au8; free_blks * BLOCK_SIZE];
+        v_ren.write_file("/filler.bin", &filler).expect("consume free blocks");
+    }
+    assert_eq!(v_ren.fsck_validate().expect("fsck full").free_blocks, 0);
+    let long_dst = format!("/full_dst/overflow_{}", "y".repeat(235));
+    assert!(
+        v_ren.rename("/src.txt", &long_dst).is_err(),
+        "rename into full dir with 0 free blocks must fail"
+    );
+    assert_eq!(
+        v_ren.read_file("/src.txt").expect("src must survive ENOSPC rename"),
+        b"keep-me"
+    );
+    assert!(v_ren.fsck_validate().expect("fsck post-ENOSPC rename").valid);
 }
 
 #[test]

@@ -1552,6 +1552,28 @@ impl PageCacheRuntime {
         if let Some(vm) = self.vmos.get_mut(h.vmo_id.0) {
             vm.size_pages = new_size_pages;
         }
+        // Invalidate any pending pager fills targeting truncated pages so a later extend
+        // cannot resurrect pre-truncate backing bytes via an in-flight fill reply.
+        for req_idx in 0..self.pager_reqs.len() {
+            let req = self.pager_reqs.as_slice()[req_idx];
+            if req.state == PagerReqState::Pending
+                && req.vmo_id == h.vmo_id
+                && req.page_index >= new_size_pages
+            {
+                if let Some(rm) = self.pager_reqs.get_mut(req_idx) {
+                    rm.state = PagerReqState::RejectedStale;
+                }
+                let rid = PagerReqId(req_idx);
+                for wi in 0..self.waiters.len() {
+                    if self.waiters.as_slice()[wi].req_id == rid
+                        && self.waiters.as_slice()[wi].state == WaiterState::Waiting
+                        && let Some(wm) = self.waiters.get_mut(wi)
+                    {
+                        wm.state = WaiterState::FailedStale;
+                    }
+                }
+            }
+        }
         let mut quarantined = 0usize;
         for fid in 0..self.total_frames {
             let f = self.frames.as_slice()[fid];
@@ -1570,6 +1592,21 @@ impl PageCacheRuntime {
                     self.release_frame_to_free(fid);
                 }
             }
+        }
+        // Discard writeback obligations for pages removed by truncation so `sync_via_handle`
+        // cannot deadlock forever waiting on discarded dirty pages (`FOS-INV-16`).
+        let mut cleared_truncated_epochs = false;
+        for i in 0..self.epoch_writes.len() {
+            let ew = self.epoch_writes.as_slice()[i];
+            if ew.vmo_id == h.vmo_id && ew.page_index >= new_size_pages && !ew.durable {
+                if let Some(ewm) = self.epoch_writes.get_mut(i) {
+                    ewm.durable = true;
+                }
+                cleared_truncated_epochs = true;
+            }
+        }
+        if cleared_truncated_epochs {
+            self.recompute_durable_prefix(h.vmo_id);
         }
         Ok(quarantined)
     }

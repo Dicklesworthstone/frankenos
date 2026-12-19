@@ -285,7 +285,12 @@ impl Vm {
         loop {
             let t = self.table(table).ok_or(VmError::Stale)?;
             let width = slot_span_for(t.granule, t.level);
-            let slot = t.slots.as_slice()[((addr - t.base) / width) as usize];
+            let Some(offset) = addr.checked_sub(t.base) else {
+                return Ok(None);
+            };
+            let Some(&slot) = t.slots.as_slice().get((offset / width) as usize) else {
+                return Ok(None);
+            };
             match (slot.child, slot.mapping) {
                 (Some(child), _) => table = child,
                 (None, owner) => return Ok(owner),
