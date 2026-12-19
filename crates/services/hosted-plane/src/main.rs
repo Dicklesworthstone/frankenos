@@ -27,7 +27,7 @@ use hosted_plane::workflow::{
 use hosted_plane::{run_hst02_integrated, run_hst02_negative_control};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -471,8 +471,12 @@ fn main() -> ExitCode {
                 i += 1;
             }
             if status_only {
-                let (Some(p), Some(w), Some(a), Some(key)) = (profile, workspace, agent, idempotency_key) else {
-                    eprintln!("usage: hosted-plane workspace-edit-status --profile <dir> --workspace <dir> --agent <name> --idempotency-key <key> [--session <id>] [--epoch <n>]");
+                let (Some(p), Some(w), Some(a), Some(key)) =
+                    (profile, workspace, agent, idempotency_key)
+                else {
+                    eprintln!(
+                        "usage: hosted-plane workspace-edit-status --profile <dir> --workspace <dir> --agent <name> --idempotency-key <key> [--session <id>] [--epoch <n>]"
+                    );
                     return ExitCode::from(2);
                 };
                 return emit_workflow_result(workspace_edit_status_scoped(
@@ -572,7 +576,11 @@ fn main() -> ExitCode {
             let (Some(p), Some(w), Some(v)) = (profile, workspace, value) else {
                 eprintln!(
                     "usage: hosted-plane {cmd} --profile <dir> --workspace <dir> [--actor <name>] {}",
-                    if is_epoch { "--epoch <n>" } else { "--through-seq <n>" }
+                    if is_epoch {
+                        "--epoch <n>"
+                    } else {
+                        "--through-seq <n>"
+                    }
                 );
                 return ExitCode::from(2);
             };
@@ -891,7 +899,13 @@ fn main() -> ExitCode {
                 }
             };
             emit_workflow_result(workspace_fork_edit(
-                WorkspaceProfile::offline(&p), &w, &b, &a, &rel, &bytes, cost,
+                WorkspaceProfile::offline(&p),
+                &w,
+                &b,
+                &a,
+                &rel,
+                &bytes,
+                cost,
             ))
         }
         "workspace-compare" => {
@@ -980,7 +994,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             emit_workflow_result(workspace_promote(
-                WorkspaceProfile::offline(&p), &w, &b, &actor, force,
+                WorkspaceProfile::offline(&p),
+                &w,
+                &b,
+                &actor,
+                force,
             ))
         }
         "workspace-discard" => {
@@ -1227,11 +1245,16 @@ fn main() -> ExitCode {
                 let Ok(mut stream) = incoming else {
                     break;
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                 let mut line = String::new();
-                if let Ok(cloned) = stream.try_clone() {
-                    let _ = BufReader::new(cloned).read_line(&mut line);
+                let Ok(cloned) = stream.try_clone() else {
+                    continue;
+                };
+                let mut limited = BufReader::new(cloned).take((65_536 + 1) as u64);
+                match limited.read_line(&mut line) {
+                    Ok(n) if n > 0 && n <= 65_536 => {}
+                    _ => continue,
                 }
                 let op = parse_json(line.trim())
                     .ok()

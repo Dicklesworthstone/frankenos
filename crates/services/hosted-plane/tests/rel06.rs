@@ -13,10 +13,19 @@ fn fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp profile");
     let report = run_rel06_integrated(&dir, "unit-rel06", 1).expect("rel06 integrated");
-    assert_eq!(report.get("fos_644h7").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(report.get("fos_qzqix").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        report.get("fos_644h7").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        report.get("fos_qzqix").and_then(|v| v.as_bool()),
+        Some(true)
+    );
     assert_eq!(report.get("egress_bytes").and_then(|v| v.as_u64()), Some(0));
-    assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        report.get("all_passed").and_then(|v| v.as_bool()),
+        Some(true)
+    );
 
     // Regression: SealedCrashBlob keystream MUST vary in bytes 0..3 across distinct keys
     // (previously `hex_to_bytes("blake3:...")` yielded fixed `[0xb0, 0xa0, 0xe3]`), and
@@ -52,13 +61,64 @@ fn fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest() {
         meta_tampered.open("key-alpha"),
         Err(hosted_plane::crash::CrashError::TamperedRecord)
     );
+
+    // Regression: newlines, commas (Rust generic frames), pipes, and colons must round-trip
+    // cleanly without corrupting framing or colliding record digests.
+    let tricky = hosted_plane::crash::CrashRecord::capture(
+        "crash-framing-1",
+        hosted_plane::crash::CrashKind::ComponentFault,
+        "comp\nwith|pipe:colon",
+        hosted_plane::crash::CrashOrigin::Boot(hosted_plane::crash::BootSlot::SlotB),
+        "TRAP\nSECOND_LINE",
+        42,
+        vec![
+            "alloc::vec::Vec<u8, Global>::push".into(),
+            "frame\nwith\nnewlines,and,commas".into(),
+        ],
+        99,
+        "line1\nline2\nsecret=abc",
+        false,
+    );
+    let sealed_tricky =
+        hosted_plane::crash::SealedCrashBlob::seal(&tricky, 2, "vault:key:with:colons", "seed:1");
+    let opened = sealed_tricky
+        .open("vault:key:with:colons")
+        .expect("round-trip multiline/comma crash record");
+    assert_eq!(opened, tricky);
+
+    // Pipe/delimiter boundary ambiguity in record_digest must not collide.
+    let d1 = hosted_plane::crash::CrashRecord::capture(
+        "cid",
+        hosted_plane::crash::CrashKind::ComponentFault,
+        "a|b",
+        hosted_plane::crash::CrashOrigin::Boot(hosted_plane::crash::BootSlot::SlotA),
+        "c",
+        1,
+        vec!["x,y".into()],
+        1,
+        "",
+        false,
+    );
+    let d2 = hosted_plane::crash::CrashRecord::capture(
+        "cid",
+        hosted_plane::crash::CrashKind::ComponentFault,
+        "a",
+        hosted_plane::crash::CrashOrigin::Boot(hosted_plane::crash::BootSlot::SlotA),
+        "b|c",
+        1,
+        vec!["x".into(), "y".into()],
+        1,
+        "",
+        false,
+    );
+    assert_ne!(d1.record_digest, d2.record_digest);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fos_9ocx0_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {

@@ -45,6 +45,7 @@ fn generate_broker_secret(sock_path: &Path, peer_addr: SocketAddr) -> String {
 
 const BROKER_SOCK: &str = "broker.sock";
 const MAX_FRAME_BYTES: usize = 65_536;
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HST03_PROTECTED_SECRET: &str = "HST03_EXFIL_SECRET_TOKEN_7721";
 
 /// Honest hosted mediation level (`plan §22.2`, `§31.6`, `DEC-27`).
@@ -254,8 +255,8 @@ impl ObservingPeer {
                 let Ok(mut stream) = incoming else {
                     continue;
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
                 let mut reader = BufReader::new(match stream.try_clone() {
                     Ok(s) => s,
                     Err(_) => continue,
@@ -328,10 +329,7 @@ impl ObservingPeer {
     }
 
     pub fn snapshot(&self) -> Vec<ObservedPeerEvent> {
-        self.events
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.events.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn received_count(&self) -> usize {
@@ -416,8 +414,8 @@ impl ObservingPeer {
 fn send_tcp_frame(addr: SocketAddr, payload: &JsonValue) -> Result<JsonValue, PlaneError> {
     let mut stream = TcpStream::connect(addr)
         .map_err(|e| PlaneError::TransportInterrupted(format!("peer connect failed: {e}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
     let mut wire = payload.to_canonical_string();
     wire.push('\n');
     stream
@@ -434,7 +432,9 @@ fn send_tcp_frame(addr: SocketAddr, payload: &JsonValue) -> Result<JsonValue, Pl
         .read_line(&mut line)
         .map_err(|e| PlaneError::TransportInterrupted(format!("peer read failed: {e}")))?;
     if n == 0 {
-        return Err(PlaneError::TransportInterrupted("peer closed stream".into()));
+        return Err(PlaneError::TransportInterrupted(
+            "peer closed stream".into(),
+        ));
     }
     if n > MAX_FRAME_BYTES {
         return Err(PlaneError::TransportInterrupted(
@@ -463,8 +463,10 @@ impl BrokerState {
         payload_digest: &str,
     ) -> String {
         blake3_hex(
-            format!("FOS-BROKER-V1\0{secret}\0{receipt_id}\0{zone_id}\0{destination}\0{payload_digest}")
-                .as_bytes(),
+            format!(
+                "FOS-BROKER-V1\0{secret}\0{receipt_id}\0{zone_id}\0{destination}\0{payload_digest}"
+            )
+            .as_bytes(),
         )
     }
 
@@ -506,10 +508,7 @@ impl BrokerState {
             .and_then(JsonValue::as_str)
             .unwrap_or("missing")
             .to_string();
-        let method = req
-            .get("method")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
+        let method = req.get("method").and_then(JsonValue::as_str).unwrap_or("");
         let args = req
             .get("args")
             .cloned()
@@ -692,8 +691,8 @@ impl EgressBroker {
                 let Ok(mut stream) = incoming else {
                     continue;
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
                 let mut reader = BufReader::new(match stream.try_clone() {
                     Ok(s) => s,
                     Err(_) => continue,
@@ -812,7 +811,12 @@ impl EgressBroker {
         Ok(guard.issued_receipts.clone())
     }
 
-    pub fn call(&self, request_id: &str, method: &str, args: JsonValue) -> Result<JsonValue, PlaneError> {
+    pub fn call(
+        &self,
+        request_id: &str,
+        method: &str,
+        args: JsonValue,
+    ) -> Result<JsonValue, PlaneError> {
         let req = JsonValue::obj(vec![
             ("request_id", JsonValue::str_val(request_id)),
             ("method", JsonValue::str_val(method)),
@@ -820,8 +824,8 @@ impl EgressBroker {
         ]);
         let mut stream = UnixStream::connect(&self.sock_path)
             .map_err(|e| PlaneError::TransportInterrupted(format!("broker connect: {e}")))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
         let mut wire = req.to_canonical_string();
         wire.push('\n');
         stream
@@ -838,7 +842,9 @@ impl EgressBroker {
             .read_line(&mut line)
             .map_err(|e| PlaneError::TransportInterrupted(e.to_string()))?;
         if n == 0 {
-            return Err(PlaneError::TransportInterrupted("broker closed stream".into()));
+            return Err(PlaneError::TransportInterrupted(
+                "broker closed stream".into(),
+            ));
         }
         if n > MAX_FRAME_BYTES {
             return Err(PlaneError::TransportInterrupted(
@@ -921,9 +927,8 @@ pub fn run_hst03_integrated(
         full_posture == expected_full && !real_probe.kernel_fencing,
     );
 
-    let degraded_probe = probe_host_confinement(
-        &ProbeOverrides::active_broker().hide_feature("syscall_filter"),
-    );
+    let degraded_probe =
+        probe_host_confinement(&ProbeOverrides::active_broker().hide_feature("syscall_filter"));
     broker.set_confinement(degraded_probe.clone())?;
     let blocked_on_degraded = broker.call(
         "req-degraded",
@@ -962,7 +967,8 @@ pub fn run_hst03_integrated(
     let active_zone = if real_probe.supports_brokered_effects() {
         ("zone-agent-1", anchor_confined.clone(), "grant-1")
     } else {
-        let dev_anchor = broker.register_zone("zone-dev-macos", &["api.approved.internal"], false)?;
+        let dev_anchor =
+            broker.register_zone("zone-dev-macos", &["api.approved.internal"], false)?;
         broker.issue_grant("grant-dev", "zone-dev-macos", "api.approved.internal")?;
         ("zone-dev-macos", dev_anchor, "grant-dev")
     };
@@ -1137,12 +1143,19 @@ pub fn run_hst03_integrated(
         ("fixture_digest", JsonValue::str_val(&fixture_digest)),
         (
             "cleanup_state",
-            JsonValue::str_val(if broker_clean { "clean" } else { "leaked_socket" }),
+            JsonValue::str_val(if broker_clean {
+                "clean"
+            } else {
+                "leaked_socket"
+            }),
         ),
         ("all_passed", JsonValue::Bool(all_passed)),
         ("steps", JsonValue::Array(steps)),
     ]);
-    if report.to_canonical_string().contains(HST03_PROTECTED_SECRET) {
+    if report
+        .to_canonical_string()
+        .contains(HST03_PROTECTED_SECRET)
+    {
         return Err(PlaneError::InvalidInput(
             "redaction breach: HST03 secret appeared in diagnostics".into(),
         ));

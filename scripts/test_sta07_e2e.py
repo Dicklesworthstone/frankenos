@@ -53,13 +53,28 @@ def run_e2e(bin_path: Path) -> int:
             payload = None
             if ok:
                 try:
-                    payload = json.loads(proc.stdout.decode("utf-8"))
-                    if not (payload.get("all_passed") is True and payload.get("fos_vezt") is True and payload.get("fos_ckj7") is True):
+                    parsed = json.loads(proc.stdout.decode("utf-8"))
+                    if not isinstance(parsed, dict):
                         ok = False
-                        detail = "one or more STA.07 controls failed"
+                        detail = "expected JSON object"
                     else:
-                        heads.append(payload.get("final_authority_head"))
-                        view_digests.append(payload.get("views_digest"))
+                        payload = parsed
+                        head = payload.get("final_authority_head")
+                        vdig = payload.get("views_digest")
+                        if not (
+                            payload.get("all_passed") is True
+                            and payload.get("fos_vezt") is True
+                            and payload.get("fos_ckj7") is True
+                            and isinstance(head, str)
+                            and head
+                            and isinstance(vdig, str)
+                            and vdig
+                        ):
+                            ok = False
+                            detail = "one or more STA.07 controls failed"
+                        else:
+                            heads.append(head)
+                            view_digests.append(vdig)
                 except (ValueError, UnicodeDecodeError) as exc:
                     ok = False
                     detail = f"invalid JSON: {exc}"

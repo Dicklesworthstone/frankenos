@@ -195,13 +195,17 @@ impl CrashRecord {
         } else {
             private_payload.to_string()
         };
-        let canonical = format!(
-            "{crash_id}|{}|{component}|{}|{trap_or_signal}|{region_id}|{witness_seq}|{}|{nested_fault_metadata_only}",
-            kind.as_str(),
-            origin.binding(kind),
-            frames.join(",")
+        let record_digest = Self::compute_record_digest(
+            crash_id,
+            kind,
+            component,
+            origin,
+            trap_or_signal,
+            region_id,
+            witness_seq,
+            &frames,
+            nested_fault_metadata_only,
         );
-        let record_digest = blake3_hex(canonical.as_bytes());
         Self {
             crash_id: crash_id.to_string(),
             kind,
@@ -215,6 +219,35 @@ impl CrashRecord {
             private_payload: priv_data,
             record_digest,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_record_digest(
+        crash_id: &str,
+        kind: CrashKind,
+        component: &str,
+        origin: CrashOrigin,
+        trap_or_signal: &str,
+        region_id: u64,
+        witness_seq: u64,
+        frames: &[String],
+        nested_fault_metadata_only: bool,
+    ) -> String {
+        let mut buf = Vec::new();
+        push_lp_str(&mut buf, "fos-crash-rec-v2");
+        push_lp_str(&mut buf, crash_id);
+        push_lp_str(&mut buf, kind.as_str());
+        push_lp_str(&mut buf, component);
+        push_lp_str(&mut buf, &origin.binding(kind));
+        push_lp_str(&mut buf, trap_or_signal);
+        push_lp_u64(&mut buf, region_id);
+        push_lp_u64(&mut buf, witness_seq);
+        push_lp_u64(&mut buf, frames.len() as u64);
+        for frame in frames {
+            push_lp_str(&mut buf, frame);
+        }
+        buf.push(u8::from(nested_fault_metadata_only));
+        blake3_hex(&buf)
     }
 
     /// Project this crash record strictly to the fields authorized for `clearance` (`fos-644h7`).
@@ -336,19 +369,68 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = std::hint::black_box(0);
+    }
+    std::hint::black_box(buf);
+}
+
+fn zeroize_string(s: String) {
+    let mut bytes = s.into_bytes();
+    zeroize_bytes(&mut bytes);
+}
+
+fn push_lp_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
+    push_lp_u64(buf, s.len() as u64);
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn take_lp_u64(input: &mut &[u8]) -> Option<u64> {
+    if input.len() < 8 {
+        return None;
+    }
+    let (head, rest) = input.split_at(8);
+    *input = rest;
+    let arr: [u8; 8] = head.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn take_lp_str(input: &mut &[u8]) -> Option<String> {
+    let len = usize::try_from(take_lp_u64(input)?).ok()?;
+    if input.len() < len {
+        return None;
+    }
+    let (head, rest) = input.split_at(len);
+    *input = rest;
+    String::from_utf8(head.to_vec()).ok()
 }
 
 fn xor_keystream(key: &str, nonce: &str, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
+    let mut domain_prefix = Vec::with_capacity(32 + key.len() + nonce.len());
+    push_lp_str(&mut domain_prefix, "fos-crash-ks-v2");
+    push_lp_str(&mut domain_prefix, key);
+    push_lp_str(&mut domain_prefix, nonce);
+    let prefix_len = domain_prefix.len();
     for (block_idx, chunk) in (0_u64..).zip(data.chunks(32)) {
-        let ks = depotd::blake3::hash(format!("fos-crash-ks:{key}:{nonce}:{block_idx}").as_bytes());
+        domain_prefix.truncate(prefix_len);
+        push_lp_u64(&mut domain_prefix, block_idx);
+        let ks = depotd::blake3::hash(&domain_prefix);
         for (i, &b) in chunk.iter().enumerate() {
             out.push(b ^ ks[i]);
         }
     }
+    zeroize_bytes(&mut domain_prefix);
     out
 }
 
@@ -386,32 +468,47 @@ fn from_hex_nibble(b: u8) -> Option<u8> {
 }
 
 impl SealedCrashBlob {
+    fn compute_mac(&self, vault_key: &str) -> String {
+        let mut mac_input = Vec::new();
+        push_lp_str(&mut mac_input, "fos-crash-mac-v2");
+        push_lp_str(&mut mac_input, vault_key);
+        push_lp_str(&mut mac_input, &self.crash_id);
+        push_lp_str(&mut mac_input, &self.origin.binding(self.kind));
+        push_lp_u64(&mut mac_input, u64::from(self.cpu_id));
+        mac_input.push(u8::from(self.nested_fault_metadata_only));
+        push_lp_str(&mut mac_input, &self.nonce_hex);
+        push_lp_str(&mut mac_input, &self.ciphertext_hex);
+        let mac = blake3_hex(&mac_input);
+        zeroize_bytes(&mut mac_input);
+        mac
+    }
+
     pub fn seal(record: &CrashRecord, cpu_id: u32, vault_key: &str, nonce_seed: &str) -> Self {
-        let nonce_hex =
-            blake3_hex(format!("nonce:{nonce_seed}:{cpu_id}:{}", record.crash_id).as_bytes());
-        let plaintext = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            record.crash_id,
-            record.component,
-            record.trap_or_signal,
-            record.region_id,
-            record.witness_seq,
-            record.symbolized_frames.join(","),
-            record.record_digest,
-            record.private_payload,
-        );
-        let ct = xor_keystream(vault_key, &nonce_hex, plaintext.as_bytes());
+        let mut nonce_input = Vec::new();
+        push_lp_str(&mut nonce_input, "fos-crash-nonce-v2");
+        push_lp_str(&mut nonce_input, nonce_seed);
+        push_lp_u64(&mut nonce_input, u64::from(cpu_id));
+        push_lp_str(&mut nonce_input, &record.crash_id);
+        let nonce_hex = blake3_hex(&nonce_input);
+
+        let mut plaintext = Vec::new();
+        push_lp_str(&mut plaintext, "fos-crash-pt-v2");
+        push_lp_str(&mut plaintext, &record.crash_id);
+        push_lp_str(&mut plaintext, &record.component);
+        push_lp_str(&mut plaintext, &record.trap_or_signal);
+        push_lp_u64(&mut plaintext, record.region_id);
+        push_lp_u64(&mut plaintext, record.witness_seq);
+        push_lp_u64(&mut plaintext, record.symbolized_frames.len() as u64);
+        for frame in &record.symbolized_frames {
+            push_lp_str(&mut plaintext, frame);
+        }
+        push_lp_str(&mut plaintext, &record.record_digest);
+        push_lp_str(&mut plaintext, &record.private_payload);
+
+        let ct = xor_keystream(vault_key, &nonce_hex, &plaintext);
+        zeroize_bytes(&mut plaintext);
         let ciphertext_hex = bytes_to_hex(&ct);
-        let mac_hex = blake3_hex(
-            format!(
-                "fos-crash-mac:{vault_key}:{}:{}:{cpu_id}:{}:{nonce_hex}:{ciphertext_hex}",
-                record.crash_id,
-                record.origin.binding(record.kind),
-                record.nested_fault_metadata_only,
-            )
-            .as_bytes(),
-        );
-        Self {
+        let mut blob = Self {
             crash_id: record.crash_id.clone(),
             origin: record.origin,
             kind: record.kind,
@@ -419,57 +516,73 @@ impl SealedCrashBlob {
             nested_fault_metadata_only: record.nested_fault_metadata_only,
             nonce_hex,
             ciphertext_hex,
-            mac_hex,
-        }
+            mac_hex: String::new(),
+        };
+        blob.mac_hex = blob.compute_mac(vault_key);
+        blob
     }
 
     pub fn open(&self, vault_key: &str) -> Result<CrashRecord, CrashError> {
-        let expected_mac = blake3_hex(
-            format!(
-                "fos-crash-mac:{vault_key}:{}:{}:{}:{}:{}:{}",
-                self.crash_id,
-                self.origin.binding(self.kind),
-                self.cpu_id,
-                self.nested_fault_metadata_only,
-                self.nonce_hex,
-                self.ciphertext_hex,
-            )
-            .as_bytes(),
-        );
+        let expected_mac = self.compute_mac(vault_key);
         if !ct_eq_bytes(expected_mac.as_bytes(), self.mac_hex.as_bytes()) {
             return Err(CrashError::TamperedRecord);
         }
         let ct = hex_to_bytes(&self.ciphertext_hex).ok_or(CrashError::TamperedRecord)?;
-        let pt_bytes = xor_keystream(vault_key, &self.nonce_hex, &ct);
-        let pt = String::from_utf8(pt_bytes).map_err(|_| CrashError::TamperedRecord)?;
-        let parts: Vec<&str> = pt.splitn(8, '\n').collect();
-        if parts.len() != 8 {
-            return Err(CrashError::TamperedRecord);
-        }
-        let region_id = parts[3]
-            .parse::<u64>()
-            .map_err(|_| CrashError::TamperedRecord)?;
-        let witness_seq = parts[4]
-            .parse::<u64>()
-            .map_err(|_| CrashError::TamperedRecord)?;
-        let frames: Vec<String> = if parts[5].is_empty() {
-            Vec::new()
-        } else {
-            parts[5].split(',').map(str::to_string).collect()
-        };
-        Ok(CrashRecord {
-            crash_id: parts[0].to_string(),
-            kind: self.kind,
-            component: parts[1].to_string(),
-            origin: self.origin,
-            trap_or_signal: parts[2].to_string(),
-            nested_fault_metadata_only: self.nested_fault_metadata_only,
-            region_id,
-            symbolized_frames: frames,
-            witness_seq,
-            private_payload: parts[7].to_string(),
-            record_digest: parts[6].to_string(),
-        })
+        let mut pt_bytes = xor_keystream(vault_key, &self.nonce_hex, &ct);
+        let parsed = (|| -> Option<CrashRecord> {
+            let mut cur = pt_bytes.as_slice();
+            let magic = take_lp_str(&mut cur)?;
+            if magic != "fos-crash-pt-v2" {
+                return None;
+            }
+            let crash_id = take_lp_str(&mut cur)?;
+            if crash_id != self.crash_id {
+                return None;
+            }
+            let component = take_lp_str(&mut cur)?;
+            let trap_or_signal = take_lp_str(&mut cur)?;
+            let region_id = take_lp_u64(&mut cur)?;
+            let witness_seq = take_lp_u64(&mut cur)?;
+            let frame_count = usize::try_from(take_lp_u64(&mut cur)?).ok()?;
+            let mut frames = Vec::with_capacity(frame_count.min(1024));
+            for _ in 0..frame_count {
+                frames.push(take_lp_str(&mut cur)?);
+            }
+            let record_digest = take_lp_str(&mut cur)?;
+            let private_payload = take_lp_str(&mut cur)?;
+            if !cur.is_empty() {
+                return None;
+            }
+            let expected_digest = CrashRecord::compute_record_digest(
+                &crash_id,
+                self.kind,
+                &component,
+                self.origin,
+                &trap_or_signal,
+                region_id,
+                witness_seq,
+                &frames,
+                self.nested_fault_metadata_only,
+            );
+            if !ct_eq_bytes(expected_digest.as_bytes(), record_digest.as_bytes()) {
+                return None;
+            }
+            Some(CrashRecord {
+                crash_id,
+                kind: self.kind,
+                component,
+                origin: self.origin,
+                trap_or_signal,
+                nested_fault_metadata_only: self.nested_fault_metadata_only,
+                region_id,
+                symbolized_frames: frames,
+                witness_seq,
+                private_payload,
+                record_digest,
+            })
+        })();
+        zeroize_bytes(&mut pt_bytes);
+        parsed.ok_or(CrashError::TamperedRecord)
     }
 }
 
@@ -605,11 +718,15 @@ impl LocalCrashStore {
     }
 
     pub fn unlock_vault(&mut self, key: &str) {
-        self.vault_unlocked_key = Some(key.to_string());
+        if let Some(prev) = self.vault_unlocked_key.replace(key.to_string()) {
+            zeroize_string(prev);
+        }
     }
 
     pub fn lock_vault(&mut self) {
-        self.vault_unlocked_key = None;
+        if let Some(prev) = self.vault_unlocked_key.take() {
+            zeroize_string(prev);
+        }
     }
 
     /// Read a harvested sealed core-fault record. Refuses unauthorized readers or locked vault.
@@ -659,6 +776,12 @@ impl LocalCrashStore {
 
     pub fn vault_is_unlocked(&self) -> bool {
         self.vault_unlocked_key.is_some()
+    }
+}
+
+impl Drop for LocalCrashStore {
+    fn drop(&mut self) {
+        self.lock_vault();
     }
 }
 

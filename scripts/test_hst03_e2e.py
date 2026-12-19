@@ -76,7 +76,15 @@ def main():
                     failed_total += 1
                     first_divergence = first_divergence or f"a{attempt}:rc={proc.returncode}"
                     continue
-                report = json.loads(out)
+                try:
+                    report = json.loads(out)
+                except ValueError:
+                    report = None
+                if not isinstance(report, dict):
+                    all_ok = False
+                    failed_total += 1
+                    first_divergence = first_divergence or f"a{attempt}:invalid_json"
+                    continue
                 achieved_posture = report.get("achieved_posture")
                 if report.get("embedding") != "Hosted" or report.get("kernel_fencing") is not False:
                     all_ok = False
@@ -88,7 +96,18 @@ def main():
                     first_divergence = first_divergence or f"a{attempt}:broker_socket_leak"
 
                 seen = set()
-                for st in report.get("steps", []):
+                steps = report.get("steps")
+                if not isinstance(steps, list):
+                    all_ok = False
+                    failed_total += 1
+                    first_divergence = first_divergence or f"a{attempt}:invalid_steps"
+                    steps = []
+                for st in steps:
+                    if not isinstance(st, dict):
+                        all_ok = False
+                        failed_total += 1
+                        first_divergence = first_divergence or f"a{attempt}:invalid_step_row"
+                        continue
                     cid = st.get("case")
                     if cid not in FROZEN_CASES:
                         all_ok = False
@@ -112,7 +131,13 @@ def main():
                     all_ok = False
                     unrun_total += len(missing)
                     first_divergence = first_divergence or f"a{attempt}:missing={missing}"
-                digests.append(report.get("fixture_digest"))
+                fix_dig = report.get("fixture_digest")
+                if isinstance(fix_dig, str) and fix_dig:
+                    digests.append(fix_dig)
+                else:
+                    all_ok = False
+                    failed_total += 1
+                    first_divergence = first_divergence or f"a{attempt}:missing_digest"
 
             if len(digests) != 2 or digests[0] != digests[1]:
                 all_ok = False

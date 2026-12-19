@@ -43,32 +43,105 @@ pub struct AuditRecord {
     pub kind: AuditEffectKind,
 }
 
+fn push_len_prefixed(buf: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    let _ = write!(buf, "{}:{s};", s.len());
+}
+
+fn push_opt_len_prefixed(buf: &mut String, opt: Option<&str>) {
+    match opt {
+        None => buf.push_str("0;"),
+        Some(s) => {
+            buf.push_str("1:");
+            push_len_prefixed(buf, s);
+        }
+    }
+}
+
+fn escape_audit_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            '\0' => out.push_str("%00"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_opt_audit_field(opt: Option<&str>) -> String {
+    match opt {
+        None => "-".to_string(),
+        Some("-") => "%2D".to_string(),
+        Some(s) => escape_audit_field(s),
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn unescape_audit_field(s: &str) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent escape in audit field".into());
+            }
+            let hi = hex_val(bytes[i + 1])
+                .ok_or_else(|| "invalid percent escape in audit field".to_string())?;
+            let lo = hex_val(bytes[i + 2])
+                .ok_or_else(|| "invalid percent escape in audit field".to_string())?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid utf-8 in audit field".into())
+}
+
+fn unescape_opt_audit_field(s: &str) -> Result<Option<String>, String> {
+    if s == "-" {
+        Ok(None)
+    } else {
+        unescape_audit_field(s).map(Some)
+    }
+}
+
 impl AuditRecord {
     pub fn leaf_digest(&self) -> String {
-        blake3_hex(
-            format!(
-                "audit-leaf:{}|{}|{}|{}|{}|{}|{}",
-                self.seq,
-                self.principal,
-                self.delegated_from.as_deref().unwrap_or("-"),
-                self.handle_id,
-                self.subtree,
-                self.sink.as_deref().unwrap_or("-"),
-                self.kind.as_str(),
-            )
-            .as_bytes(),
-        )
+        let mut preimage = format!("audit-leaf-v2:{};", self.seq);
+        push_len_prefixed(&mut preimage, &self.principal);
+        push_opt_len_prefixed(&mut preimage, self.delegated_from.as_deref());
+        push_len_prefixed(&mut preimage, &self.handle_id);
+        push_len_prefixed(&mut preimage, &self.subtree);
+        push_opt_len_prefixed(&mut preimage, self.sink.as_deref());
+        push_len_prefixed(&mut preimage, self.kind.as_str());
+        blake3_hex(preimage.as_bytes())
     }
 
     pub fn to_line(&self) -> String {
         format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.seq,
-            self.principal,
-            self.delegated_from.as_deref().unwrap_or("-"),
-            self.handle_id,
-            self.subtree,
-            self.sink.as_deref().unwrap_or("-"),
+            escape_audit_field(&self.principal),
+            escape_opt_audit_field(self.delegated_from.as_deref()),
+            escape_audit_field(&self.handle_id),
+            escape_audit_field(&self.subtree),
+            escape_opt_audit_field(self.sink.as_deref()),
             self.kind.as_str(),
         )
     }
@@ -89,19 +162,11 @@ impl AuditRecord {
         };
         Ok(Self {
             seq,
-            principal: parts[1].to_string(),
-            delegated_from: if parts[2] == "-" {
-                None
-            } else {
-                Some(parts[2].to_string())
-            },
-            handle_id: parts[3].to_string(),
-            subtree: parts[4].to_string(),
-            sink: if parts[5] == "-" {
-                None
-            } else {
-                Some(parts[5].to_string())
-            },
+            principal: unescape_audit_field(parts[1])?,
+            delegated_from: unescape_opt_audit_field(parts[2])?,
+            handle_id: unescape_audit_field(parts[3])?,
+            subtree: unescape_audit_field(parts[4])?,
+            sink: unescape_opt_audit_field(parts[5])?,
             kind,
         })
     }
@@ -132,6 +197,34 @@ pub struct AuditCheckpoint {
     pub scope_counts: BTreeMap<String, usize>,
     pub known_retired_handles: BTreeSet<String>,
     pub checkpoint_digest: String,
+}
+
+impl AuditCheckpoint {
+    /// Deterministic length-prefixed commitment over every checkpoint field,
+    /// including all per-principal scope counts and every retired handle ID.
+    pub fn compute_digest(&self) -> String {
+        use std::fmt::Write as _;
+        let mut preimage = format!(
+            "ckpt-v2:{}:{}:{};scopes={};",
+            self.start_seq,
+            self.end_seq,
+            self.merkle_root,
+            self.scope_counts.len()
+        );
+        for (principal, count) in &self.scope_counts {
+            push_len_prefixed(&mut preimage, principal);
+            let _ = write!(&mut preimage, "{count};");
+        }
+        let _ = write!(
+            &mut preimage,
+            "retired={};",
+            self.known_retired_handles.len()
+        );
+        for handle in &self.known_retired_handles {
+            push_len_prefixed(&mut preimage, handle);
+        }
+        blake3_hex(preimage.as_bytes())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +312,13 @@ impl AuditWitness {
                 continue;
             }
             let rec = AuditRecord::from_line(line).map_err(PlaneError::InvalidInput)?;
+            let expected_seq = (w.records.len() as u64) + 1;
+            if rec.seq != expected_seq {
+                return Err(PlaneError::InvalidInput(format!(
+                    "non-contiguous audit sequence: expected {expected_seq}, got {}",
+                    rec.seq
+                )));
+            }
             if rec.kind == AuditEffectKind::RetireHandle {
                 w.retired_handles.insert(rec.handle_id.clone());
             }
@@ -286,19 +386,16 @@ impl AuditWitness {
             scope_counts.insert(root, count);
         }
 
-        let digest_input = format!(
-            "ckpt:{start_seq}:{end_seq}:{merkle_root}:{}:{:?}",
-            self.retired_handles.len(),
-            scope_counts
-        );
-        AuditCheckpoint {
+        let mut ckpt = AuditCheckpoint {
             start_seq,
             end_seq,
             merkle_root,
             scope_counts,
             known_retired_handles: self.retired_handles.clone(),
-            checkpoint_digest: blake3_hex(digest_input.as_bytes()),
-        }
+            checkpoint_digest: String::new(),
+        };
+        ckpt.checkpoint_digest = ckpt.compute_digest();
+        ckpt
     }
 
     pub fn build_use_certificate(
@@ -368,11 +465,8 @@ impl AuditWitness {
 }
 
 pub trait AuditVerifier {
-    fn verify_use(
-        &self,
-        cert: &UseCertificate,
-        checkpoint: &AuditCheckpoint,
-    ) -> CertificateVerdict;
+    fn verify_use(&self, cert: &UseCertificate, checkpoint: &AuditCheckpoint)
+    -> CertificateVerdict;
 
     fn verify_non_use(
         &self,
@@ -408,12 +502,48 @@ fn certified_principal_closure(
     principals
 }
 
+fn normalize_absolute_subtree(path: &str) -> Option<String> {
+    if !path.starts_with('/') || path.contains('\0') || path.contains('\\') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if parts.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", parts.join("/")))
+    }
+}
+
+fn is_subtree_ancestor_or_eq(parent: &str, child: &str) -> bool {
+    parent == "/"
+        || parent == child
+        || child
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn subtrees_overlap(a: &str, b: &str) -> bool {
+    is_subtree_ancestor_or_eq(a, b) || is_subtree_ancestor_or_eq(b, a)
+}
+
 impl AuditVerifier for WitnessAuditVerifier {
     fn verify_use(
         &self,
         cert: &UseCertificate,
         checkpoint: &AuditCheckpoint,
     ) -> CertificateVerdict {
+        if checkpoint.checkpoint_digest != checkpoint.compute_digest() {
+            return CertificateVerdict::Refuted("tampered_checkpoint_digest".into());
+        }
         if cert.merkle_root != checkpoint.merkle_root
             || cert.start_seq != checkpoint.start_seq
             || cert.end_seq != checkpoint.end_seq
@@ -424,9 +554,13 @@ impl AuditVerifier for WitnessAuditVerifier {
         // and membership in `cert.root_principal`'s delegation closure!
         let allowed_principals = certified_principal_closure(&cert.root_principal, &cert.receipts);
         let mut seen_seqs = BTreeSet::new();
+        let mut seen_leaf_indices = BTreeSet::new();
         for r in &cert.receipts {
             if r.record.seq < checkpoint.start_seq || r.record.seq > checkpoint.end_seq {
-                return CertificateVerdict::Refuted(format!("out_of_window_seq:seq={}", r.record.seq));
+                return CertificateVerdict::Refuted(format!(
+                    "out_of_window_seq:seq={}",
+                    r.record.seq
+                ));
             }
             if !allowed_principals.contains(&r.record.principal) {
                 return CertificateVerdict::Refuted(format!(
@@ -435,10 +569,22 @@ impl AuditVerifier for WitnessAuditVerifier {
                 ));
             }
             if !verify_merkle_proof(&r.record.leaf_digest(), &r.proof, &checkpoint.merkle_root) {
-                return CertificateVerdict::Refuted(format!("bad_merkle_proof:seq={}", r.record.seq));
+                return CertificateVerdict::Refuted(format!(
+                    "bad_merkle_proof:seq={}",
+                    r.record.seq
+                ));
             }
             if !seen_seqs.insert(r.record.seq) {
-                return CertificateVerdict::Refuted(format!("duplicate_receipt:seq={}", r.record.seq));
+                return CertificateVerdict::Refuted(format!(
+                    "duplicate_receipt:seq={}",
+                    r.record.seq
+                ));
+            }
+            if !seen_leaf_indices.insert(r.leaf_index) {
+                return CertificateVerdict::Refuted(format!(
+                    "duplicate_leaf_index:{}",
+                    r.leaf_index
+                ));
             }
         }
         // Completeness check: compare provided unique receipts against checkpoint scope commitment!
@@ -470,6 +616,9 @@ impl AuditVerifier for WitnessAuditVerifier {
         cert: &NonUseCertificate,
         checkpoint: &AuditCheckpoint,
     ) -> CertificateVerdict {
+        if checkpoint.checkpoint_digest != checkpoint.compute_digest() {
+            return CertificateVerdict::Refuted("tampered_checkpoint_digest".into());
+        }
         if cert.observed_history_start > checkpoint.start_seq {
             return CertificateVerdict::Withheld(format!(
                 "truncated_history:expected_start={},observed={}",
@@ -482,12 +631,19 @@ impl AuditVerifier for WitnessAuditVerifier {
         {
             return CertificateVerdict::Refuted("scope_or_root_mismatch".into());
         }
+        let Some(protected) = normalize_absolute_subtree(&cert.protected_subtree) else {
+            return CertificateVerdict::Refuted("invalid_protected_subtree_path".into());
+        };
         let allowed_principals =
             certified_principal_closure(&cert.root_principal, &cert.receipts_in_scope);
         let mut seen_seqs = BTreeSet::new();
+        let mut seen_leaf_indices = BTreeSet::new();
         for r in &cert.receipts_in_scope {
             if r.record.seq < checkpoint.start_seq || r.record.seq > checkpoint.end_seq {
-                return CertificateVerdict::Refuted(format!("out_of_window_seq:seq={}", r.record.seq));
+                return CertificateVerdict::Refuted(format!(
+                    "out_of_window_seq:seq={}",
+                    r.record.seq
+                ));
             }
             if !allowed_principals.contains(&r.record.principal) {
                 return CertificateVerdict::Refuted(format!(
@@ -496,10 +652,22 @@ impl AuditVerifier for WitnessAuditVerifier {
                 ));
             }
             if !verify_merkle_proof(&r.record.leaf_digest(), &r.proof, &checkpoint.merkle_root) {
-                return CertificateVerdict::Refuted(format!("bad_merkle_proof:seq={}", r.record.seq));
+                return CertificateVerdict::Refuted(format!(
+                    "bad_merkle_proof:seq={}",
+                    r.record.seq
+                ));
             }
             if !seen_seqs.insert(r.record.seq) {
-                return CertificateVerdict::Refuted(format!("duplicate_receipt:seq={}", r.record.seq));
+                return CertificateVerdict::Refuted(format!(
+                    "duplicate_receipt:seq={}",
+                    r.record.seq
+                ));
+            }
+            if !seen_leaf_indices.insert(r.leaf_index) {
+                return CertificateVerdict::Refuted(format!(
+                    "duplicate_leaf_index:{}",
+                    r.leaf_index
+                ));
             }
         }
         let Some(&expected_count) = checkpoint.scope_counts.get(&cert.root_principal) else {
@@ -513,7 +681,9 @@ impl AuditVerifier for WitnessAuditVerifier {
         }
         // Check that every retired handle belonging to the scope is accounted for!
         for r in &cert.receipts_in_scope {
-            if checkpoint.known_retired_handles.contains(&r.record.handle_id)
+            if checkpoint
+                .known_retired_handles
+                .contains(&r.record.handle_id)
                 && !cert.retired_handles_included.contains(&r.record.handle_id)
             {
                 return CertificateVerdict::Withheld(format!(
@@ -522,22 +692,26 @@ impl AuditVerifier for WitnessAuditVerifier {
                 ));
             }
         }
-        // Any direct OR delegated effect touching the protected subtree refutes non-use!
-        let protected = cert.protected_subtree.trim_end_matches('/');
+        // Any direct OR delegated effect overlapping the protected subtree (descendant,
+        // exact match, normalized traversal, or covering ancestor) refutes non-use!
+        // Un-canonicalizable paths fail closed rather than silently certifying non-use.
         for r in &cert.receipts_in_scope {
-            let touched = r.record.subtree.trim_end_matches('/');
             if matches!(
                 r.record.kind,
                 AuditEffectKind::ReadSubtree | AuditEffectKind::WriteSubtree
-            ) && (touched == protected
-                || touched
-                    .strip_prefix(protected)
-                    .is_some_and(|rest| rest.starts_with('/')))
-            {
-                return CertificateVerdict::Refuted(format!(
-                    "subtree_touched:seq={},principal={},handle={}",
-                    r.record.seq, r.record.principal, r.record.handle_id
-                ));
+            ) {
+                let Some(touched) = normalize_absolute_subtree(&r.record.subtree) else {
+                    return CertificateVerdict::Refuted(format!(
+                        "unnormalized_subtree_path:seq={},principal={},handle={}",
+                        r.record.seq, r.record.principal, r.record.handle_id
+                    ));
+                };
+                if subtrees_overlap(&touched, &protected) {
+                    return CertificateVerdict::Refuted(format!(
+                        "subtree_touched:seq={},principal={},handle={}",
+                        r.record.seq, r.record.principal, r.record.handle_id
+                    ));
+                }
             }
         }
         CertificateVerdict::Verified
@@ -579,13 +753,13 @@ pub fn compute_merkle_root(leaves: &[String]) -> String {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut i = 0;
         while i < level.len() {
-            let left = &level[i];
-            let right = if i + 1 < level.len() {
-                &level[i + 1]
+            if i + 1 < level.len() {
+                next.push(merkle_parent(&level[i], &level[i + 1]));
             } else {
-                left
-            };
-            next.push(merkle_parent(left, right));
+                // Promote lone odd node without duplicating it (prevents CVE-2012-2459
+                // odd-leaf duplication collisions between `[A, B, C]` and `[A, B, C, C]`).
+                next.push(level[i].clone());
+            }
             i += 2;
         }
         level = next;
@@ -601,27 +775,25 @@ pub fn compute_merkle_proof(leaves: &[String], mut index: usize) -> Option<Vec<M
     let mut level = leaves.to_vec();
     while level.len() > 1 {
         let is_right = index % 2 == 1;
-        let sibling_idx = if is_right {
-            index - 1
+        if is_right {
+            proof.push(MerkleStep {
+                sibling_is_left: true,
+                sibling_hash: level[index - 1].clone(),
+            });
         } else if index + 1 < level.len() {
-            index + 1
-        } else {
-            index
-        };
-        proof.push(MerkleStep {
-            sibling_is_left: is_right,
-            sibling_hash: level[sibling_idx].clone(),
-        });
+            proof.push(MerkleStep {
+                sibling_is_left: false,
+                sibling_hash: level[index + 1].clone(),
+            });
+        }
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut i = 0;
         while i < level.len() {
-            let left = &level[i];
-            let right = if i + 1 < level.len() {
-                &level[i + 1]
+            if i + 1 < level.len() {
+                next.push(merkle_parent(&level[i], &level[i + 1]));
             } else {
-                left
-            };
-            next.push(merkle_parent(left, right));
+                next.push(level[i].clone());
+            }
             i += 2;
         }
         level = next;
@@ -716,9 +888,9 @@ pub fn run_sec11_integrated(
     let use_valid = verifier.verify_use(&use_cert, &ckpt) == CertificateVerdict::Verified;
 
     let mut omitted_cert = use_cert.clone();
-    omitted_cert
-        .receipts
-        .retain(|r| !(r.record.principal == "worker-b" && r.record.kind == AuditEffectKind::SendNetwork));
+    omitted_cert.receipts.retain(|r| {
+        !(r.record.principal == "worker-b" && r.record.kind == AuditEffectKind::SendNetwork)
+    });
     let remaining_merkle_ok = omitted_cert
         .receipts
         .iter()

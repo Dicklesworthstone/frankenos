@@ -96,21 +96,42 @@ def main():
                     first_divergence = first_divergence or f"attempt-{attempt}:rc={rc}"
                     failed_total += 1
                     continue
-                report = json.loads(out)
+                try:
+                    report = json.loads(out)
+                except ValueError:
+                    report = None
+                if not isinstance(report, dict):
+                    all_ok = False
+                    failed_total += 1
+                    first_divergence = first_divergence or f"attempt-{attempt}:invalid_json"
+                    continue
                 if report.get("embedding") != "Hosted":
                     all_ok = False
+                    failed_total += 1
                     first_divergence = first_divergence or f"attempt-{attempt}:wrong_embedding"
                 if report.get("cleanup_state") != "clean":
                     all_ok = False
+                    failed_total += 1
                     first_divergence = first_divergence or f"attempt-{attempt}:socket_leak"
                 # Independent teardown check: neither Unix socket may survive!
                 if (prof / "nerve.sock").exists() or (prof / "mcp.sock").exists():
                     all_ok = False
+                    failed_total += 1
                     first_divergence = first_divergence or f"attempt-{attempt}:lingering_socket"
 
                 seen_cases = set()
-                steps = report.get("steps", [])
+                steps = report.get("steps")
+                if not isinstance(steps, list):
+                    all_ok = False
+                    failed_total += 1
+                    first_divergence = first_divergence or f"attempt-{attempt}:invalid_steps"
+                    steps = []
                 for st in steps:
+                    if not isinstance(st, dict):
+                        all_ok = False
+                        failed_total += 1
+                        first_divergence = first_divergence or f"attempt-{attempt}:invalid_step_row"
+                        continue
                     case_id = st.get("case")
                     if case_id not in FROZEN_CASES:
                         all_ok = False
@@ -134,7 +155,14 @@ def main():
                     unrun_total += len(missing)
                     first_divergence = first_divergence or f"a{attempt}:missing_cases={missing}"
 
-                attempt_digests.append((report.get("cut_digest"), report.get("fixture_digest")))
+                cut_dig = report.get("cut_digest")
+                fix_dig = report.get("fixture_digest")
+                if isinstance(cut_dig, str) and cut_dig and isinstance(fix_dig, str) and fix_dig:
+                    attempt_digests.append((cut_dig, fix_dig))
+                else:
+                    all_ok = False
+                    failed_total += 1
+                    first_divergence = first_divergence or f"a{attempt}:missing_digest"
 
             # Clean-fixture repeatability check: attempts 1 and 2 MUST produce identical cut & fixture digests!
             if len(attempt_digests) != 2 or attempt_digests[0] != attempt_digests[1]:
@@ -159,7 +187,15 @@ def main():
                     failed_total += 1
                     first_divergence = first_divergence or f"neg-{fault}:rc={rc}"
                     continue
-                neg = json.loads(out)
+                try:
+                    neg = json.loads(out)
+                except ValueError:
+                    neg = None
+                if not isinstance(neg, dict):
+                    all_ok = False
+                    failed_total += 1
+                    first_divergence = first_divergence or f"neg-{fault}:invalid_json"
+                    continue
                 if neg.get("detected") is True and neg.get("embedding") == "Hosted":
                     passed_total += 1
                 else:

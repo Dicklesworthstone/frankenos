@@ -10,6 +10,7 @@ use crate::json::JsonValue;
 use crate::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,10 +374,28 @@ impl ConfigTransactor {
             }
             match val {
                 ConfigValue::Text(s) => {
-                    if s.is_empty() || s.contains('\n') || s.contains('\0') {
+                    if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
                         return Err(ConfigError::SchemaViolation(format!(
                             "key `{k}` invalid text value"
                         )));
+                    }
+                    match k.as_str() {
+                        "net.dns.nameserver" if s.parse::<IpAddr>().is_err() => {
+                            return Err(ConfigError::SchemaViolation(format!(
+                                "key `{k}` must be a valid IPv4 or IPv6 address"
+                            )));
+                        }
+                        "zone.hostname" if !is_valid_hostname(s) => {
+                            return Err(ConfigError::SchemaViolation(format!(
+                                "key `{k}` must be a valid RFC-1123 hostname"
+                            )));
+                        }
+                        "zone.default_user" if !is_valid_posix_username(s) => {
+                            return Err(ConfigError::SchemaViolation(format!(
+                                "key `{k}` must be a valid POSIX username"
+                            )));
+                        }
+                        _ => {}
                     }
                 }
                 ConfigValue::Uint(n) => {
@@ -659,6 +678,33 @@ impl ConfigTransactor {
             "generated view `{view_name}` is read-only derived output and cannot mutate config"
         )))
     }
+}
+
+fn is_valid_hostname(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    s.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn is_valid_posix_username(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0] == b'_';
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    first_ok && rest_ok
 }
 
 fn render_views(

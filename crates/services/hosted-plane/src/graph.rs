@@ -253,7 +253,10 @@ impl SystemGraph {
                 }
             }
         }
-        (visited.into_iter().collect(), out_edges.into_iter().collect())
+        (
+            visited.into_iter().collect(),
+            out_edges.into_iter().collect(),
+        )
     }
 
     /// Deliberate negative-control charge calculator that leaks total raw edge count.
@@ -264,15 +267,20 @@ impl SystemGraph {
     pub fn save_snapshot(&self, path: &Path) -> Result<(), PlaneError> {
         let mut out = String::new();
         for n in self.raw_nodes.values() {
-            out.push_str(&format!("N\t{}\t{}\t{}\n", n.id, n.scope, n.label));
+            out.push_str(&format!(
+                "N\t{}\t{}\t{}\n",
+                escape_snap_field(&n.id),
+                escape_snap_field(&n.scope),
+                escape_snap_field(&n.label)
+            ));
         }
         for e in &self.raw_edges {
             out.push_str(&format!(
                 "E\t{}\t{}\t{}\t{}\n",
-                e.from,
-                e.to,
+                escape_snap_field(&e.from),
+                escape_snap_field(&e.to),
                 e.kind.as_str(),
-                e.scope
+                escape_snap_field(&e.scope)
             ));
         }
         fs::write(path, out).map_err(|e| PlaneError::Io(e.to_string()))
@@ -287,16 +295,24 @@ impl SystemGraph {
             }
             let p: Vec<&str> = line.split('\t').collect();
             if p.first().copied() == Some("N") && p.len() == 4 {
-                g.add_node(p[1], p[2], p[3]);
+                let id = unescape_snap_field(p[1])?;
+                let scope = unescape_snap_field(p[2])?;
+                let label = unescape_snap_field(p[3])?;
+                g.add_node(&id, &scope, &label);
             } else if p.first().copied() == Some("E") && p.len() == 5 {
+                let from = unescape_snap_field(p[1])?;
+                let to = unescape_snap_field(p[2])?;
                 let kind = match p[3] {
                     "delegates" => EdgeKind::Delegates,
                     "owns_region" => EdgeKind::OwnsRegion,
                     "holds_capability" => EdgeKind::HoldsCapability,
                     "member_of_zone" => EdgeKind::MemberOfZone,
-                    other => return Err(PlaneError::InvalidInput(format!("bad edge kind {other}"))),
+                    other => {
+                        return Err(PlaneError::InvalidInput(format!("bad edge kind {other}")));
+                    }
                 };
-                g.add_edge(p[1], p[2], kind, p[4]);
+                let scope = unescape_snap_field(p[4])?;
+                g.add_edge(&from, &to, kind, &scope);
             } else {
                 return Err(PlaneError::InvalidInput(format!(
                     "malformed graph snapshot line `{line}`"
@@ -305,6 +321,58 @@ impl SystemGraph {
         }
         Ok(g)
     }
+}
+
+fn escape_snap_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            '\0' => out.push_str("%00"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn unescape_snap_field(s: &str) -> Result<String, PlaneError> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(PlaneError::InvalidInput(
+                    "truncated percent escape in graph snapshot".into(),
+                ));
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
+                PlaneError::InvalidInput("invalid percent escape in graph snapshot".into())
+            })?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
+                PlaneError::InvalidInput("invalid percent escape in graph snapshot".into())
+            })?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| PlaneError::InvalidInput("invalid utf-8 in graph snapshot".into()))
 }
 
 /// Integrated `STA.09` runner for `hosted-plane sta09 --profile <dir>`.
@@ -324,8 +392,18 @@ pub fn run_sta09_integrated(
     g.add_node("principal-HiddenMid", "zone-hidden", "secret-broker");
     g.add_node("hidden-leaf-0", "zone-hidden", "secret-store");
 
-    g.add_edge("principal-A", "principal-B", EdgeKind::Delegates, "zone-alpha");
-    g.add_edge("principal-B", "principal-D", EdgeKind::HoldsCapability, "zone-alpha");
+    g.add_edge(
+        "principal-A",
+        "principal-B",
+        EdgeKind::Delegates,
+        "zone-alpha",
+    );
+    g.add_edge(
+        "principal-B",
+        "principal-D",
+        EdgeKind::HoldsCapability,
+        "zone-alpha",
+    );
     // Delegation passing through a hidden middle principal (`fos-f2qz`)
     g.add_edge(
         "principal-A",
@@ -359,9 +437,15 @@ pub fn run_sta09_integrated(
 
     let fos_f2qz = view_before.reachable_nodes == ref_nodes
         && view_before.reachable_edges == ref_edges
-        && !view_before.reachable_nodes.contains(&"principal-HiddenMid".to_string())
-        && !view_before.reachable_nodes.contains(&"principal-C".to_string())
-        && view_before.reachable_nodes.contains(&"principal-D".to_string())
+        && !view_before
+            .reachable_nodes
+            .contains(&"principal-HiddenMid".to_string())
+        && !view_before
+            .reachable_nodes
+            .contains(&"principal-C".to_string())
+        && view_before
+            .reachable_nodes
+            .contains(&"principal-D".to_string())
         && view_rebuilt.digest == view_before.digest;
 
     // 2. fos-pe87: mutate hidden component heavily (add 60 hidden nodes/edges, then remove 25) ->
@@ -409,7 +493,10 @@ pub fn run_sta09_integrated(
         ("fos_f2qz", JsonValue::Bool(fos_f2qz)),
         ("fos_pe87", JsonValue::Bool(fos_pe87)),
         ("visible_digest", JsonValue::str_val(&view_before.digest)),
-        ("fuel_units", JsonValue::Int(view_before.charge.fuel_units as i64)),
+        (
+            "fuel_units",
+            JsonValue::Int(view_before.charge.fuel_units as i64),
+        ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
 }

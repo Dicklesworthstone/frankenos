@@ -29,7 +29,10 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
     let report = run_sec05_integrated(&dir, "unit-86nr", 1).expect("sec05 integrated");
     assert_eq!(report.get("fos_86nr").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("fos_p148").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        report.get("all_passed").and_then(|v| v.as_bool()),
+        Some(true)
+    );
 
     // Regression: re-adding an active secret preserves historical material for crash scrubbing,
     // and neither `add_secret` nor `issue_credential_ref` may resurrect a revoked secret!
@@ -47,11 +50,19 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
         host_config_digest: "cfg1".into(),
         release_signed: true,
     };
-    let op = hosted_plane::secrets::VaultRole::OperatorUnlock { operator_id: "op".into() };
+    let op = hosted_plane::secrets::VaultRole::OperatorUnlock {
+        operator_id: "op".into(),
+    };
     let mut v = hosted_plane::secrets::SecretsVault::open(witness, "pw", policy, boot);
     v.unlock_vault(&op, "pw").unwrap();
-    assert_eq!(v.add_secret(&op, "k1", b"OLD_SECRET_CANARY_991".to_vec()), Ok(1));
-    assert_eq!(v.add_secret(&op, "k1", b"NEW_SECRET_CANARY_992".to_vec()), Ok(2));
+    assert_eq!(
+        v.add_secret(&op, "k1", b"OLD_SECRET_CANARY_991".to_vec()),
+        Ok(1)
+    );
+    assert_eq!(
+        v.add_secret(&op, "k1", b"NEW_SECRET_CANARY_992".to_vec()),
+        Ok(2)
+    );
     let (scrubbed, hits) = v.scrub_text("leak OLD_SECRET_CANARY_991 and NEW_SECRET_CANARY_992");
     assert_eq!(hits, 2);
     assert!(!scrubbed.contains("OLD_SECRET_CANARY_991"));
@@ -69,7 +80,9 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
     v.revoke_secret(&op, "k1").unwrap();
     assert_eq!(
         v.add_secret(&op, "k1", b"RESURRECT".to_vec()),
-        Err(hosted_plane::secrets::SecretError::SecretRevoked("k1".into()))
+        Err(hosted_plane::secrets::SecretError::SecretRevoked(
+            "k1".into()
+        ))
     );
     assert_eq!(
         v.issue_credential_ref(
@@ -85,7 +98,9 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
                 remaining_uses: 1,
             }
         ),
-        Err(hosted_plane::secrets::SecretError::SecretRevoked("k1".into()))
+        Err(hosted_plane::secrets::SecretError::SecretRevoked(
+            "k1".into()
+        ))
     );
     let _ = fs::remove_dir_all(&dir2);
     let _ = fs::remove_dir_all(&dir);
@@ -93,8 +108,8 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
 
 #[test]
 fn fos_dq7u_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -133,7 +148,9 @@ struct Served {
 impl Served {
     fn start(profile: &std::path::Path, ws: &std::path::Path, tag: &'static str) -> Self {
         use std::io::BufRead;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hosted-plane"))
+        let bin = env::var("FOS_TEST_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+        let mut child = Command::new(bin)
             .arg("workspace-serve")
             .arg("--profile")
             .arg(profile)
@@ -433,4 +450,64 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
         }
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn witness_rejects_nul_in_op_id_and_principal_preventing_preimage_ambiguity() {
+    use hosted_plane::json::JsonValue;
+    use hosted_plane::witness::{
+        HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "fos-witness-nul-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let jail = ProfileJail::open(&dir).expect("open jail");
+    let mut w = HostedWitness::open(&jail, "witness.log").expect("open witness");
+
+    // Append must refuse embedded NUL bytes in op_id or principal.
+    assert!(matches!(
+        w.append(
+            "op\0split",
+            "alice",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![])
+        ),
+        Err(PlaneError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        w.append(
+            "op-1",
+            "ali\0ce",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![])
+        ),
+        Err(PlaneError::InvalidInput(_))
+    ));
+    assert_eq!(w.head_seq(), 0);
+
+    // Valid append succeeds cleanly, and WitnessRecord::from_json rejects NUL fields too.
+    let rec = w
+        .append(
+            "op-ok",
+            "alice",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![]),
+        )
+        .expect("valid append");
+    let mut forged_fields = match rec.to_json() {
+        JsonValue::Object(m) => m,
+        _ => panic!("expected object"),
+    };
+    forged_fields.insert("op_id".to_string(), JsonValue::str_val("op\0ok"));
+    assert!(matches!(
+        WitnessRecord::from_json(&JsonValue::Object(forged_fields)),
+        Err(PlaneError::ChainTampered(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
 }

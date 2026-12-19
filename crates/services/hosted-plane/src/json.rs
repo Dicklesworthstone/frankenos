@@ -177,7 +177,9 @@ impl<'a> Parser<'a> {
             return Err("json nesting depth exceeded".into());
         }
         self.skip_ws();
-        let b = self.peek().ok_or_else(|| "unexpected end of json".to_string())?;
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected end of json".to_string())?;
         match b {
             b'n' => self.expect_lit(b"null").map(|()| JsonValue::Null),
             b't' => self.expect_lit(b"true").map(|()| JsonValue::Bool(true)),
@@ -186,7 +188,10 @@ impl<'a> Parser<'a> {
             b'[' => self.parse_array(depth + 1),
             b'{' => self.parse_object(depth + 1),
             b'-' | b'0'..=b'9' => self.parse_int(),
-            other => Err(format!("unexpected json byte 0x{other:02x} at {}", self.pos)),
+            other => Err(format!(
+                "unexpected json byte 0x{other:02x} at {}",
+                self.pos
+            )),
         }
     }
 
@@ -205,22 +210,28 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        let digits_start = self.pos;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() {
+        match self.peek() {
+            Some(b'0') => {
                 self.pos += 1;
-            } else {
-                break;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("leading zero not permitted at {start}"));
+                }
             }
-        }
-        if self.pos == digits_start {
-            return Err(format!("invalid integer at {start}"));
+            Some(b'1'..=b'9') => {
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid integer at {start}")),
         }
         if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
             return Err(format!("floating-point numbers forbidden at {start}"));
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid utf8 in integer".to_string())?;
+        if s == "-0" {
+            return Err(format!("negative zero forbidden at {start}"));
+        }
         let n = s
             .parse::<i64>()
             .map_err(|e| format!("integer overflow at {start}: {e}"))?;
@@ -230,7 +241,9 @@ impl<'a> Parser<'a> {
     fn parse_hex4(&mut self) -> Result<u16, String> {
         let mut val: u16 = 0;
         for _ in 0..4 {
-            let b = self.next().ok_or_else(|| "truncated \\u escape".to_string())?;
+            let b = self
+                .next()
+                .ok_or_else(|| "truncated \\u escape".to_string())?;
             let nib = match b {
                 b'0'..=b'9' => u16::from(b - b'0'),
                 b'a'..=b'f' => u16::from(b - b'a' + 10),
@@ -262,10 +275,31 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let code = self.parse_hex4()?;
-                            let ch = char::from_u32(u32::from(code))
-                                .ok_or_else(|| format!("invalid unicode scalar 0x{code:04x}"))?;
-                            out.push(ch);
+                            let code = u32::from(self.parse_hex4()?);
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err(format!("unpaired high surrogate 0x{code:04x}"));
+                                }
+                                self.pos += 2;
+                                let low = u32::from(self.parse_hex4()?);
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(format!(
+                                        "invalid low surrogate 0x{low:04x} after 0x{code:04x}"
+                                    ));
+                                }
+                                let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                let ch = char::from_u32(combined).ok_or_else(|| {
+                                    format!("invalid unicode scalar 0x{combined:06x}")
+                                })?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(format!("unpaired low surrogate 0x{code:04x}"));
+                            } else {
+                                let ch = char::from_u32(code).ok_or_else(|| {
+                                    format!("invalid unicode scalar 0x{code:04x}")
+                                })?;
+                                out.push(ch);
+                            }
                         }
                         other => return Err(format!("invalid escape 0x{other:02x}")),
                     }
@@ -344,4 +378,25 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
         return Err(format!("trailing json bytes at {}", parser.pos));
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JsonValue, parse_json};
+
+    #[test]
+    fn decodes_utf16_surrogate_pairs_and_rejects_unpaired_and_leading_zeros() {
+        assert_eq!(
+            parse_json(r#""emoji \uD83D\uDE00""#).unwrap(),
+            JsonValue::Str("emoji 😀".into())
+        );
+        assert!(parse_json(r#""\uD83D""#).is_err());
+        assert!(parse_json(r#""\uD83D\u0041""#).is_err());
+        assert!(parse_json(r#""\uDE00""#).is_err());
+        assert!(parse_json("01").is_err());
+        assert!(parse_json("-01").is_err());
+        assert!(parse_json("-0").is_err());
+        assert_eq!(parse_json("0").unwrap(), JsonValue::Int(0));
+        assert_eq!(parse_json("-42").unwrap(), JsonValue::Int(-42));
+    }
 }

@@ -15,23 +15,55 @@ fn fos_apl0_fos_udx2_merkle_completeness_non_use_rebuild_and_gap_withholding() {
     let report = run_sec11_integrated(&dir, "unit-sec11", 1).expect("sec11 integrated");
     assert_eq!(report.get("fos_apl0").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("fos_udx2").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        report.get("all_passed").and_then(|v| v.as_bool()),
+        Some(true)
+    );
 
     // Regression: `verify_non_use` MUST reject duplicate receipts and foreign-principal
     // receipt substitutions attempting to hide a protected-subtree read!
-    use hosted_plane::audit::{AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict, WitnessAuditVerifier};
+    use hosted_plane::audit::{
+        AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict, WitnessAuditVerifier,
+    };
     let mut w = AuditWitness::new();
-    w.append("agent-a", None, "h1", "/work/repo", None, AuditEffectKind::ReadSubtree);
-    w.append("agent-a", None, "h2", "/vault/secrets/k", None, AuditEffectKind::ReadSubtree);
-    w.append("other-z", None, "h9", "/public/ok", None, AuditEffectKind::ReadSubtree);
+    w.append(
+        "agent-a",
+        None,
+        "h1",
+        "/work/repo",
+        None,
+        AuditEffectKind::ReadSubtree,
+    );
+    w.append(
+        "agent-a",
+        None,
+        "h2",
+        "/vault/secrets/k",
+        None,
+        AuditEffectKind::ReadSubtree,
+    );
+    w.append(
+        "other-z",
+        None,
+        "h9",
+        "/public/ok",
+        None,
+        AuditEffectKind::ReadSubtree,
+    );
     let ckpt = w.create_checkpoint();
     let v = WitnessAuditVerifier;
     let base_cert = w.build_non_use_certificate("agent-a", "/vault/secrets");
-    assert!(matches!(v.verify_non_use(&base_cert, &ckpt), CertificateVerdict::Refuted(_)));
+    assert!(matches!(
+        v.verify_non_use(&base_cert, &ckpt),
+        CertificateVerdict::Refuted(_)
+    ));
 
     // Forgery 1: duplicate benign receipt[0] twice to hide receipt[1]!
     let mut dup_forge = base_cert.clone();
-    dup_forge.receipts_in_scope = vec![base_cert.receipts_in_scope[0].clone(), base_cert.receipts_in_scope[0].clone()];
+    dup_forge.receipts_in_scope = vec![
+        base_cert.receipts_in_scope[0].clone(),
+        base_cert.receipts_in_scope[0].clone(),
+    ];
     assert!(matches!(
         v.verify_non_use(&dup_forge, &ckpt),
         CertificateVerdict::Refuted(ref m) if m.starts_with("duplicate_receipt:")
@@ -52,9 +84,212 @@ fn fos_apl0_fos_udx2_merkle_completeness_non_use_rebuild_and_gap_withholding() {
 }
 
 #[test]
+fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree_normalization() {
+    use hosted_plane::audit::{
+        AuditEffectKind, AuditRecord, AuditVerifier, AuditWitness, CertificateVerdict,
+        WitnessAuditVerifier, compute_merkle_proof, compute_merkle_root, verify_merkle_proof,
+    };
+
+    // 1. Length-prefixed leaf_digest prevents delimiter & None/Some("-") collisions.
+    let rec_a = AuditRecord {
+        seq: 1,
+        principal: "agent-a".into(),
+        delegated_from: None,
+        handle_id: "h1|x".into(),
+        subtree: "/public".into(),
+        sink: None,
+        kind: AuditEffectKind::ReadSubtree,
+    };
+    let rec_b = AuditRecord {
+        seq: 1,
+        principal: "agent-a".into(),
+        delegated_from: None,
+        handle_id: "h1".into(),
+        subtree: "x|/public".into(),
+        sink: None,
+        kind: AuditEffectKind::ReadSubtree,
+    };
+    let rec_dash = AuditRecord {
+        seq: 1,
+        principal: "agent-a".into(),
+        delegated_from: Some("-".into()),
+        handle_id: "h1|x".into(),
+        subtree: "/public".into(),
+        sink: Some("-".into()),
+        kind: AuditEffectKind::ReadSubtree,
+    };
+    assert_ne!(rec_a.leaf_digest(), rec_b.leaf_digest());
+    assert_ne!(rec_a.leaf_digest(), rec_dash.leaf_digest());
+
+    // 2. Log serialization escapes `\n`, `\t`, `%`, and `Some("-")` losslessly (no log injection),
+    //    and `rebuild_from_file` refuses non-contiguous sequence numbers.
+    let dir = env::temp_dir().join(format!("fos-sec11-hardening-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let log_path = dir.join("escape.log");
+
+    let mut w_esc = AuditWitness::new();
+    let orig = w_esc.append(
+        "agent\ta-café",
+        Some("-"),
+        "h%25\nid-🔐",
+        "/work/repo-日本語\n2\tforged\t-\th\t/ok\t-\tread_subtree",
+        Some("-"),
+        AuditEffectKind::ReadSubtree,
+    );
+    w_esc.save_to_file(&log_path).expect("save escaped log");
+    let raw_lines: Vec<_> = fs::read_to_string(&log_path)
+        .expect("read log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        raw_lines.len(),
+        1,
+        "embedded newline must not inject a second line"
+    );
+    let rebuilt = AuditWitness::rebuild_from_file(&log_path).expect("rebuild escaped log");
+    assert_eq!(rebuilt.merkle_root(), w_esc.merkle_root());
+    let parsed = AuditRecord::from_line(&orig.to_line()).expect("round-trip line");
+    assert_eq!(parsed, orig);
+
+    let gapped_path = dir.join("gapped.log");
+    fs::write(
+        &gapped_path,
+        "2\tagent-a\t-\th1\t/work/repo\t-\tread_subtree\n",
+    )
+    .expect("write gapped log");
+    assert!(
+        AuditWitness::rebuild_from_file(&gapped_path).is_err(),
+        "rebuild must fail closed on non-contiguous/truncated seq"
+    );
+
+    // 3. Odd-leaf promotion prevents `[A, B, C]` == `[A, B, C, C]` Merkle root collision,
+    //    and every leaf proof verifies across odd & even sizes 1..=7.
+    let leaves: Vec<String> = (1..=7)
+        .map(|i| {
+            AuditRecord {
+                seq: i,
+                principal: "agent-a".into(),
+                delegated_from: None,
+                handle_id: format!("h-{i}"),
+                subtree: "/work/repo".into(),
+                sink: None,
+                kind: AuditEffectKind::ReadSubtree,
+            }
+            .leaf_digest()
+        })
+        .collect();
+    let root3 = compute_merkle_root(&leaves[..3]);
+    let root4_dup = compute_merkle_root(&[
+        leaves[0].clone(),
+        leaves[1].clone(),
+        leaves[2].clone(),
+        leaves[2].clone(),
+    ]);
+    assert_ne!(
+        root3, root4_dup,
+        "odd-leaf tree must not collide with duplicated last leaf"
+    );
+    for n in 1..=leaves.len() {
+        let root = compute_merkle_root(&leaves[..n]);
+        for idx in 0..n {
+            let proof = compute_merkle_proof(&leaves[..n], idx).expect("proof");
+            assert!(
+                verify_merkle_proof(&leaves[idx], &proof, &root),
+                "merkle proof failed for n={n}, idx={idx}"
+            );
+        }
+    }
+
+    // 4. Checkpoint digest commits retired handle IDs (not just count) & verifier checks it!
+    let mut w_ckpt = AuditWitness::new();
+    w_ckpt.append(
+        "agent-a",
+        None,
+        "h-real",
+        "/work/repo",
+        None,
+        AuditEffectKind::RetireHandle,
+    );
+    let ckpt = w_ckpt.create_checkpoint();
+    let mut swapped_ckpt = ckpt.clone();
+    swapped_ckpt.known_retired_handles.remove("h-real");
+    swapped_ckpt.known_retired_handles.insert("h-fake".into());
+    assert_ne!(
+        swapped_ckpt.compute_digest(),
+        ckpt.checkpoint_digest,
+        "swapping retired handle name must change checkpoint digest"
+    );
+    let cert_ckpt = w_ckpt.build_non_use_certificate("agent-a", "/vault/secrets");
+    assert_eq!(
+        WitnessAuditVerifier.verify_non_use(&cert_ckpt, &swapped_ckpt),
+        CertificateVerdict::Refuted("tampered_checkpoint_digest".into())
+    );
+    let use_ckpt = w_ckpt.build_use_certificate("agent-a", std::collections::BTreeSet::new());
+    assert_eq!(
+        WitnessAuditVerifier.verify_use(&use_ckpt, &swapped_ckpt),
+        CertificateVerdict::Refuted("tampered_checkpoint_digest".into())
+    );
+
+    // 5. `verify_non_use` normalizes traversal/redundant slashes, catches ancestor subtree reads,
+    //    fails closed on relative paths, and still verifies disjoint sibling prefixes.
+    let v = WitnessAuditVerifier;
+    for (label, bad_path, expected_prefix) in [
+        (
+            "dotdot-traversal",
+            "/work/../vault/secrets/key.pem",
+            "subtree_touched:",
+        ),
+        ("double-slash-dot", "/vault//secrets/.", "subtree_touched:"),
+        ("covering-ancestor", "/vault", "subtree_touched:"),
+        ("covering-root", "/", "subtree_touched:"),
+        (
+            "relative-path",
+            "vault/secrets/key.pem",
+            "unnormalized_subtree_path:",
+        ),
+    ] {
+        let mut w_bad = AuditWitness::new();
+        w_bad.append(
+            "agent-a",
+            None,
+            "h-bad",
+            bad_path,
+            None,
+            AuditEffectKind::ReadSubtree,
+        );
+        let c = w_bad.create_checkpoint();
+        let nu = w_bad.build_non_use_certificate("agent-a", "/vault/secrets");
+        assert!(
+            matches!(v.verify_non_use(&nu, &c), CertificateVerdict::Refuted(ref m) if m.starts_with(expected_prefix)),
+            "case `{label}` ({bad_path}) must be refuted with `{expected_prefix}`"
+        );
+    }
+
+    let mut w_ok = AuditWitness::new();
+    w_ok.append(
+        "agent-a",
+        None,
+        "h-sib",
+        "/vault/secrets_other/public.txt",
+        None,
+        AuditEffectKind::ReadSubtree,
+    );
+    let c_ok = w_ok.create_checkpoint();
+    let nu_ok = w_ok.build_non_use_certificate("agent-a", "/vault/secrets");
+    assert_eq!(
+        v.verify_non_use(&nu_ok, &c_ok),
+        CertificateVerdict::Verified
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn fos_9rk0_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {

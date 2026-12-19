@@ -58,6 +58,7 @@ def run_attempt(bin_path: Path, run_id: str, attempt: int, canary: str) -> tuple
             or payload.get("all_passed") is not True
             or payload.get("fos_644h7") is not True
             or payload.get("fos_qzqix") is not True
+            or type(payload.get("egress_bytes")) is not int
             or payload.get("egress_bytes") != 0
         ):
             divergence = "rel06 crash clearance, harvest, or zero-egress assertion failed"

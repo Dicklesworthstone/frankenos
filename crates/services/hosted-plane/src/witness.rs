@@ -275,13 +275,13 @@ impl ProfileJail {
             }
         }
         if candidate.is_relative() {
-            let s = candidate.to_str().ok_or_else(|| {
-                PlaneError::LivePathForbidden("non-utf8 relative path".into())
-            })?;
+            let s = candidate
+                .to_str()
+                .ok_or_else(|| PlaneError::LivePathForbidden("non-utf8 relative path".into()))?;
             return self.resolve_rel(s);
         }
-        let is_symlink = fs::symlink_metadata(candidate)
-            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let is_symlink =
+            fs::symlink_metadata(candidate).is_ok_and(|meta| meta.file_type().is_symlink());
         let canonical = if is_symlink || candidate.exists() {
             fs::canonicalize(candidate).map_err(|_| {
                 PlaneError::LivePathForbidden(format!(
@@ -290,9 +290,9 @@ impl ProfileJail {
                 ))
             })?
         } else {
-            let parent = candidate.parent().ok_or_else(|| {
-                PlaneError::LivePathForbidden("candidate has no parent".into())
-            })?;
+            let parent = candidate
+                .parent()
+                .ok_or_else(|| PlaneError::LivePathForbidden("candidate has no parent".into()))?;
             let name = candidate.file_name().ok_or_else(|| {
                 PlaneError::LivePathForbidden("candidate has no file name".into())
             })?;
@@ -421,6 +421,15 @@ impl WitnessRecord {
             .and_then(JsonValue::as_str)
             .ok_or_else(|| PlaneError::ChainTampered("missing principal".into()))?
             .to_string();
+        if op_id.is_empty()
+            || principal.is_empty()
+            || op_id.contains('\0')
+            || principal.contains('\0')
+        {
+            return Err(PlaneError::ChainTampered(
+                "invalid empty or NUL-containing op_id/principal".into(),
+            ));
+        }
         let kind_str = v
             .get("kind")
             .and_then(JsonValue::as_str)
@@ -536,9 +545,13 @@ impl HostedWitness {
         kind: WitnessKind,
         payload: JsonValue,
     ) -> Result<WitnessRecord, PlaneError> {
-        if op_id.is_empty() || principal.is_empty() {
+        if op_id.is_empty()
+            || principal.is_empty()
+            || op_id.contains('\0')
+            || principal.contains('\0')
+        {
             return Err(PlaneError::InvalidInput(
-                "op_id and principal must be non-empty".into(),
+                "op_id and principal must be non-empty and NUL-free".into(),
             ));
         }
         let seq = self

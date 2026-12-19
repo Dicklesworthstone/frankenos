@@ -15,7 +15,10 @@ fn fos_f2qz_fos_pe87_scoped_graph_reference_parity_and_hidden_non_interference()
     let report = run_sta09_integrated(&dir, "unit-sta09", 1).expect("sta09 integrated");
     assert_eq!(report.get("fos_f2qz").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("fos_pe87").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        report.get("all_passed").and_then(|v| v.as_bool()),
+        Some(true)
+    );
 
     // Regression: moving a node to a hidden scope MUST evict it from the old scope index
     // so `query_reachable` stays identical to `reference_authorized_traversal`!
@@ -30,13 +33,45 @@ fn fos_f2qz_fos_pe87_scoped_graph_reference_parity_and_hidden_non_interference()
     assert_eq!(view.reachable_nodes, ref_nodes);
     assert_eq!(view.reachable_edges, ref_edges);
     assert!(!view.reachable_nodes.contains(&"b".to_string()));
+
+    // Regression: snapshot save/rebuild MUST escape `\n`, `\t`, and `%` losslessly
+    // (including multi-byte UTF-8) so untrusted labels cannot inject forged graph
+    // nodes/edges or corrupt UTF-8 across restart!
+    let mut g_inj = hosted_plane::graph::SystemGraph::new();
+    g_inj.add_node(
+        "root",
+        "vis",
+        "ok-café\nN\tforged\tvis\tinjected\nE\troot\tforged\tdelegates\tvis",
+    );
+    g_inj.add_node("leaf\t1%25-日本語🔐", "vis", "plain\rlabel-é");
+    g_inj.add_edge(
+        "root",
+        "leaf\t1%25-日本語🔐",
+        hosted_plane::graph::EdgeKind::Delegates,
+        "vis",
+    );
+    let inj_snap = dir.join("inj.snap");
+    g_inj
+        .save_snapshot(&inj_snap)
+        .expect("save escaped snapshot");
+    let rebuilt_inj =
+        hosted_plane::graph::SystemGraph::rebuild_from_snapshot(&inj_snap).expect("rebuild");
+    let view_before = g_inj.query_reachable(&vis, "root");
+    let view_after = rebuilt_inj.query_reachable(&vis, "root");
+    assert_eq!(view_before.digest, view_after.digest);
+    assert!(!view_after.reachable_nodes.contains(&"forged".to_string()));
+    assert!(
+        view_after
+            .reachable_nodes
+            .contains(&"leaf\t1%25-日本語🔐".to_string())
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fos_07es_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {

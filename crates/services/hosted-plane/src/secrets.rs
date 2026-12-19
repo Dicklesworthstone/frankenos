@@ -36,10 +36,30 @@ struct CustodyKey {
     bound: bool,
 }
 
+fn scrub_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = std::hint::black_box(0);
+    }
+    std::hint::black_box(buf);
+}
+
+impl Drop for CustodyKey {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.key);
+        scrub_bytes(&mut self.salt);
+    }
+}
+
 /// Opaque credential byte wrapper that NEVER exposes plaintext through `Debug`
-/// or `Display` (`FOS-INV-13`, `FOS-INV-23`).
+/// or `Display` (`FOS-INV-13`, `FOS-INV-23`) and scrubs its buffer on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretBytes(Vec<u8>);
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.0);
+    }
+}
 
 impl SecretBytes {
     pub fn new(raw: Vec<u8>) -> Self {
@@ -241,7 +261,12 @@ impl SecretsVault {
         }
     }
 
-    fn record_audit(&mut self, actor: &str, method: &str, summary: &str) -> Result<(), SecretError> {
+    fn record_audit(
+        &mut self,
+        actor: &str,
+        method: &str,
+        summary: &str,
+    ) -> Result<(), SecretError> {
         let safe_summary = self.scrub_text(summary).0;
         let op_id = format!("sec05-{}", self.next_audit_seq);
         self.next_audit_seq = self.next_audit_seq.saturating_add(1);
@@ -289,17 +314,14 @@ impl SecretsVault {
         self.unlocked_by = None;
         self.sealed_available = false;
         self.seal_denial_reason = None;
+        self.custody = None;
     }
 
     /// Operator unlock (`fos-o8t7`, `fos-pio9`): validates operator role and
     /// passphrase, then evaluates the simulated composite seal policy. Even with
     /// a valid operator unlock, an altered release profile or below-floor image
     /// keeps sealed credentials unavailable and reports the exact mismatch!
-    pub fn unlock_vault(
-        &mut self,
-        role: &VaultRole,
-        passphrase: &str,
-    ) -> Result<(), SecretError> {
+    pub fn unlock_vault(&mut self, role: &VaultRole, passphrase: &str) -> Result<(), SecretError> {
         let VaultRole::OperatorUnlock { operator_id } = role else {
             return Err(SecretError::OperatorRoleRequired);
         };
@@ -326,7 +348,11 @@ impl SecretsVault {
                 }
                 self.sealed_available = true;
                 self.seal_denial_reason = None;
-                self.record_audit(operator_id, "secret.unlock", "vault_unlocked_composite_seal_ok")?;
+                self.record_audit(
+                    operator_id,
+                    "secret.unlock",
+                    "vault_unlocked_composite_seal_ok",
+                )?;
                 Ok(())
             }
             Err(err) => {
@@ -387,7 +413,11 @@ impl SecretsVault {
             );
             1
         };
-        self.record_audit(operator_id, "secret.add", &format!("added:{secret_id}:v{new_ver}"))?;
+        self.record_audit(
+            operator_id,
+            "secret.add",
+            &format!("added:{secret_id}:v{new_ver}"),
+        )?;
         self.seal_custody(operator_id)?;
         Ok(new_ver)
     }
@@ -415,7 +445,11 @@ impl SecretsVault {
         entry.material = sb.clone();
         entry.all_historical_materials.push(sb);
         let v = entry.version;
-        self.record_audit(operator_id, "secret.rotate", &format!("rotated:{secret_id}:v{v}"))?;
+        self.record_audit(
+            operator_id,
+            "secret.rotate",
+            &format!("rotated:{secret_id}:v{v}"),
+        )?;
         self.seal_custody(operator_id)?;
         Ok(v)
     }
@@ -431,7 +465,11 @@ impl SecretsVault {
             .get_mut(secret_id)
             .ok_or_else(|| SecretError::UnknownSecret(secret_id.to_string()))?;
         entry.revoked = true;
-        self.record_audit(operator_id, "secret.revoke", &format!("revoked:{secret_id}"))?;
+        self.record_audit(
+            operator_id,
+            "secret.revoke",
+            &format!("revoked:{secret_id}"),
+        )?;
         self.seal_custody(operator_id)?;
         Ok(())
     }
@@ -675,7 +713,9 @@ impl SecretsVault {
         self.record_audit(
             operator_id,
             "secret.r3_declassify",
-            &format!("unbrokered_disclosure:secret={secret_id}:zone={zone_id}:egress_tightened=true"),
+            &format!(
+                "unbrokered_disclosure:secret={secret_id}:zone={zone_id}:egress_tightened=true"
+            ),
         )?;
         Ok(UnbrokeredDisclosureReceipt {
             secret_id: secret_id.to_string(),
@@ -883,7 +923,7 @@ impl SecretsVault {
         aead::open_in_place(&custody.key, &nonce, &[&aad], &mut buf, &tag)
             .map_err(|_| "mismatched")?;
         let restored = decode_custody(&buf);
-        buf.fill(0);
+        scrub_bytes(&mut buf);
         let restored = restored.ok_or("partial")?;
         let agrees = restored.len() == expected.len()
             && restored.values().all(|e| {
@@ -902,24 +942,28 @@ impl SecretsVault {
     /// profile's first seal first commits the salt's digest to the Witness.
     fn seal_custody(&mut self, actor: &str) -> Result<(), SecretError> {
         let fail = |why: &str| SecretError::Witness(format!("custody_seal_failed:{why}"));
-        let Some(&CustodyKey { salt, key, bound }) = self.custody.as_ref() else {
-            return Err(fail("no_custody_key"));
+        let (salt, bound) = match self.custody.as_ref() {
+            Some(c) => (c.salt, c.bound),
+            None => return Err(fail("no_custody_key")),
         };
         if !bound {
             self.record_audit(actor, CUSTODY_BIND, &format!("salt:{}", blake3_hex(&salt)))?;
-            self.custody = Some(CustodyKey {
-                salt,
-                key,
-                bound: true,
-            });
+            if let Some(c) = self.custody.as_mut() {
+                c.bound = true;
+            }
         }
         let nonce: [u8; aead::NONCE_LEN] = os_random().map_err(fail)?;
         let seq = self.witness.head_seq();
         let head = self.witness.head_hash().to_string();
         let aad = self.custody_aad(seq, &head);
         let mut buf = encode_custody(&self.secrets).into_bytes();
-        let Ok(tag) = aead::seal_in_place(&key, &nonce, &[&aad], &mut buf) else {
-            buf.fill(0);
+        let key = &self
+            .custody
+            .as_ref()
+            .ok_or_else(|| fail("no_custody_key"))?
+            .key;
+        let Ok(tag) = aead::seal_in_place(key, &nonce, &[&aad], &mut buf) else {
+            scrub_bytes(&mut buf);
             return Err(fail("aead"));
         };
         let sealed = JsonValue::obj(vec![
@@ -948,7 +992,7 @@ impl CustodyKey {
         material.extend_from_slice(&salt);
         material.extend_from_slice(passphrase.as_bytes());
         let key = kdf::derive_key(CUSTODY_KDF_CONTEXT, &material);
-        material.fill(0);
+        scrub_bytes(&mut material);
         Self { salt, key, bound }
     }
 }
@@ -1304,7 +1348,9 @@ pub fn run_sec05_integrated(
         && crash.redacted_matches >= 3
         && !crash.sanitized_summary.contains(canary_secret)
         && !crash.sanitized_summary.contains(rotated_secret)
-        && !crash.sanitized_summary.contains(&hex_bytes(canary_secret.as_bytes()))
+        && !crash
+            .sanitized_summary
+            .contains(&hex_bytes(canary_secret.as_bytes()))
         && !witness_dump.contains(canary_secret)
         && !witness_dump.contains(rotated_secret);
 
@@ -1318,10 +1364,14 @@ pub fn run_sec05_integrated(
         release_signed: true,
     };
     vault.set_observed_boot_profile(boot_v3);
-    let update_unlock_ok = vault.unlock_vault(&op_role, "operator-unlock-pass-1").is_ok();
+    let update_unlock_ok = vault
+        .unlock_vault(&op_role, "operator-unlock-pass-1")
+        .is_ok();
     // Permitted rollback back to rb=2 (>= floor 2) opens cleanly without re-sealing!
     vault.set_observed_boot_profile(boot_v2);
-    let rollback_unlock_ok = vault.unlock_vault(&op_role, "operator-unlock-pass-1").is_ok();
+    let rollback_unlock_ok = vault
+        .unlock_vault(&op_role, "operator-unlock-pass-1")
+        .is_ok();
     // Altered simulated release profile -> stays LOCKED with ReleaseProfileMismatch!
     vault.set_observed_boot_profile(ObservedBootProfile {
         release_profile: "fos-release-pcr-TAMPERED".into(),
@@ -1368,7 +1418,10 @@ pub fn run_sec05_integrated(
         ("fos_86nr", JsonValue::Bool(fos_86nr_ok)),
         ("fos_p148", JsonValue::Bool(fos_p148_ok)),
         ("fos_pio9", JsonValue::Bool(fos_pio9_ok)),
-        ("redacted_canary_matches", JsonValue::Int(crash.redacted_matches as i64)),
+        (
+            "redacted_canary_matches",
+            JsonValue::Int(crash.redacted_matches as i64),
+        ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
 }

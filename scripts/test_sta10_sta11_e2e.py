@@ -69,18 +69,28 @@ def main() -> int:
             if proc.returncode != 0:
                 detail = f"rc={proc.returncode} err={err[:200]!r}"
             else:
-                payload = json.loads(out)
-                if (
-                    payload.get("all_passed")
-                    and payload.get("fos_kv9h")
-                    and payload.get("fos_ppr6")
-                    and payload.get("fos_2abt")
-                    and payload.get("fos_c42v")
-                ):
-                    ok = not leaked
-                    digests.append(payload.get("export_closure_digest"))
+                try:
+                    parsed = json.loads(out)
+                except ValueError:
+                    parsed = None
+                if not isinstance(parsed, dict):
+                    detail = f"invalid JSON payload: {out[:200]!r}"
                 else:
-                    detail = f"unit failure: {payload}"
+                    payload = parsed
+                    exp_dig = payload.get("export_closure_digest")
+                    if (
+                        payload.get("all_passed") is True
+                        and payload.get("fos_kv9h") is True
+                        and payload.get("fos_ppr6") is True
+                        and payload.get("fos_2abt") is True
+                        and payload.get("fos_c42v") is True
+                        and isinstance(exp_dig, str)
+                        and exp_dig
+                    ):
+                        ok = not leaked
+                        digests.append(exp_dig)
+                    else:
+                        detail = f"unit failure: {payload}"
             if leaked:
                 detail = "canary leaked"
             if not ok:
