@@ -45,9 +45,9 @@ use crate::workflow::{
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -1284,18 +1284,28 @@ impl HostedState {
                             .get("agent")
                             .and_then(JsonValue::as_str)
                             .unwrap_or(principal);
-                        let amount = args.get("amount").and_then(JsonValue::as_u64).unwrap_or(0);
-                        let cleanup = args
-                            .get("cleanup_reserve")
-                            .and_then(JsonValue::as_u64)
-                            .unwrap_or(2);
-                        let final_turn = args
-                            .get("final_turn_reserve")
-                            .and_then(JsonValue::as_u64)
-                            .unwrap_or(1);
-                        workspace_budget_carve(
-                            &prof_root, &ws_root, agent, amount, cleanup, final_turn,
-                        )
+                        let opt_u64 = |key: &str, default: u64| -> Result<u64, WorkflowError> {
+                            match args.get(key) {
+                                None | Some(JsonValue::Null) => Ok(default),
+                                Some(v) => v.as_u64().ok_or_else(|| {
+                                    WorkflowError::new(
+                                        "INVALID_ARGUMENT",
+                                        format!("`{key}` must be a nonnegative integer"),
+                                        JsonValue::Null,
+                                    )
+                                }),
+                            }
+                        };
+                        match (
+                            opt_u64("amount", 0),
+                            opt_u64("cleanup_reserve", 2),
+                            opt_u64("final_turn_reserve", 1),
+                        ) {
+                            (Ok(amount), Ok(cleanup), Ok(final_turn)) => workspace_budget_carve(
+                                &prof_root, &ws_root, agent, amount, cleanup, final_turn,
+                            ),
+                            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+                        }
                     }
                     "workspace.lease.acquire" => {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
@@ -1425,12 +1435,31 @@ impl HostedState {
                     }
                     "workspace.undo" => {
                         let filter_agent = args.get("agent").and_then(JsonValue::as_str);
-                        let to_seq = args.get("to_seq").and_then(JsonValue::as_u64);
+                        let to_seq = match args.get("to_seq") {
+                            None | Some(JsonValue::Null) => Ok(None),
+                            Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+                                WorkflowError::new(
+                                    "INVALID_ARGUMENT",
+                                    "`to_seq` must be a nonnegative integer",
+                                    JsonValue::Null,
+                                )
+                            }),
+                        };
                         let force = args
                             .get("force")
                             .and_then(JsonValue::as_bool)
                             .unwrap_or(false);
-                        workspace_undo(&prof_root, &ws_root, principal, filter_agent, to_seq, force)
+                        match to_seq {
+                            Ok(seq) => workspace_undo(
+                                &prof_root,
+                                &ws_root,
+                                principal,
+                                filter_agent,
+                                seq,
+                                force,
+                            ),
+                            Err(e) => Err(e),
+                        }
                     }
                     "workspace.swarm.run" | "workspace.swarm.status" => live_swarm(
                         profile,
@@ -1450,16 +1479,28 @@ impl HostedState {
                             .get("content")
                             .and_then(JsonValue::as_str)
                             .unwrap_or("");
-                        let cost = args.get("cost").and_then(JsonValue::as_u64).unwrap_or(1);
-                        workspace_fork_edit(
-                            profile,
-                            &ws_root,
-                            branch,
-                            principal,
-                            path,
-                            content.as_bytes(),
-                            cost,
-                        )
+                        let cost = match args.get("cost") {
+                            None | Some(JsonValue::Null) => Ok(1),
+                            Some(v) => v.as_u64().ok_or_else(|| {
+                                WorkflowError::new(
+                                    "INVALID_ARGUMENT",
+                                    "`cost` must be a nonnegative integer",
+                                    JsonValue::Null,
+                                )
+                            }),
+                        };
+                        match cost {
+                            Ok(cost) => workspace_fork_edit(
+                                profile,
+                                &ws_root,
+                                branch,
+                                principal,
+                                path,
+                                content.as_bytes(),
+                                cost,
+                            ),
+                            Err(e) => Err(e),
+                        }
                     }
                     "workspace.compare" => {
                         let branches: Option<Vec<String>> = args
@@ -2031,29 +2072,109 @@ impl HostedState {
                 ));
             }
         };
-        if zone_dir.exists() {
-            let non_empty = fs::read_dir(&zone_dir)
-                .map(|mut rd| rd.next().is_some())
-                .unwrap_or(true);
-            if non_empty && !overwrite {
+        // Pre-validate every entry and symlink ancestor BEFORE removing any existing
+        // zone directory or recording `OpIntent` in Witness so invalid layers never
+        // leave half-materialized state or clobber a prior zone on failure.
+        let mut symlink_paths: BTreeSet<&str> = BTreeSet::new();
+        for (rel, entry) in &image.entries {
+            if rel.is_empty()
+                || rel.starts_with('/')
+                || rel.contains('\\')
+                || rel.contains('\0')
+                || rel.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+            {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
                     surface,
-                    "ZONE_DIR_EXISTS",
-                    &format!("zone directory `{zone_rel}` already exists and is non-empty"),
+                    "INVALID_LAYER",
+                    &format!("unsafe materialized path `{rel}`"),
                     JsonValue::Null,
                 ));
             }
-            if overwrite && let Err(e) = fs::remove_dir_all(&zone_dir) {
+            if let OciContent::Symlink(link_target) = &entry.content {
+                if link_target.starts_with('/')
+                    || link_target.contains('\\')
+                    || link_target.contains('\0')
+                    || link_target
+                        .split('/')
+                        .any(|seg| matches!(seg, "" | "." | ".."))
+                {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_LAYER",
+                        &format!("unsafe symlink target `{link_target}` for `{rel}`"),
+                        JsonValue::Null,
+                    ));
+                }
+                symlink_paths.insert(rel.as_str());
+            }
+        }
+        for rel in image.entries.keys() {
+            let mut cursor = rel.as_str();
+            while let Some((parent, _)) = cursor.rsplit_once('/') {
+                if symlink_paths.contains(parent) {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_LAYER",
+                        &format!("materialized path `{rel}` traverses symlink `{parent}`"),
+                        JsonValue::Null,
+                    ));
+                }
+                cursor = parent;
+            }
+        }
+
+        match fs::symlink_metadata(&zone_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
                     surface,
                     "IO_ERROR",
-                    &format!("clear existing zone dir: {e}"),
+                    &format!("stat existing zone dir: {e}"),
                     JsonValue::Null,
                 ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "WORKSPACE_ESCAPE_REFUSED",
+                    &format!("zone target `{zone_rel}` is not a directory"),
+                    JsonValue::Null,
+                ));
+            }
+            Ok(_) => {
+                let non_empty = fs::read_dir(&zone_dir)
+                    .map(|mut rd| rd.next().is_some())
+                    .unwrap_or(true);
+                if non_empty && !overwrite {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "ZONE_DIR_EXISTS",
+                        &format!("zone directory `{zone_rel}` already exists and is non-empty"),
+                        JsonValue::Null,
+                    ));
+                }
+                if overwrite && let Err(e) = fs::remove_dir_all(&zone_dir) {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "IO_ERROR",
+                        &format!("clear existing zone dir: {e}"),
+                        JsonValue::Null,
+                    ));
+                }
             }
         }
 
@@ -3465,27 +3586,53 @@ impl HostedState {
         (code, err.to_string())
     }
 
-    fn parse_vault_role(args: &JsonValue, principal: &str, default_operator: bool) -> VaultRole {
-        let role = args
-            .get("role")
-            .and_then(JsonValue::as_str)
-            .unwrap_or(if default_operator {
-                "operator"
-            } else {
-                "broker"
-            });
+    fn parse_opt_u64(args: &JsonValue, key: &str) -> Result<Option<u64>, String> {
+        match args.get(key) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("`{key}` must be a nonnegative integer")),
+        }
+    }
+
+    fn parse_opt_bool(args: &JsonValue, key: &str) -> Result<Option<bool>, String> {
+        match args.get(key) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(JsonValue::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(format!("`{key}` must be a boolean")),
+        }
+    }
+
+    fn parse_vault_role(
+        args: &JsonValue,
+        principal: &str,
+        default_operator: bool,
+    ) -> Result<VaultRole, String> {
+        let role = match args.get("role") {
+            None | Some(JsonValue::Null) => {
+                if default_operator {
+                    "operator"
+                } else {
+                    "broker"
+                }
+            }
+            Some(JsonValue::Str(s)) => s.as_str(),
+            Some(_) => return Err("`role` must be `operator` or `broker`".to_string()),
+        };
         match role {
-            "broker" => VaultRole::BrokerClient {
+            "broker" => Ok(VaultRole::BrokerClient {
                 client_id: args
                     .get("client_id")
                     .and_then(JsonValue::as_str)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(principal)
                     .to_string(),
-            },
-            _ => VaultRole::OperatorUnlock {
+            }),
+            "operator" => Ok(VaultRole::OperatorUnlock {
                 operator_id: principal.to_string(),
-            },
+            }),
+            other => Err(format!("invalid `role` `{other}` (operator|broker)")),
         }
     }
 
@@ -3721,10 +3868,19 @@ impl HostedState {
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("init.supervisor");
-        let approved = args
-            .get("approved")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(true);
+        let approved = match Self::parse_opt_bool(args, "approved") {
+            Ok(opt) => opt.unwrap_or(true),
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         let cast_at_ms = args
             .get("cast_at_ms")
             .and_then(JsonValue::as_u64)
@@ -3859,7 +4015,19 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let role = Self::parse_vault_role(args, principal, true);
+        let role = match Self::parse_vault_role(args, principal, true) {
+            Ok(r) => r,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         match self.vault.unlock_vault(&role, passphrase) {
             Ok(()) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
@@ -3921,7 +4089,19 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let role = Self::parse_vault_role(args, principal, true);
+        let role = match Self::parse_vault_role(args, principal, true) {
+            Ok(r) => r,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         match self
             .vault
             .add_secret(&role, secret_id, value.as_bytes().to_vec())
@@ -4083,41 +4263,97 @@ impl HostedState {
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("https");
-        let remaining_uses = args
-            .get("remaining_uses")
-            .and_then(JsonValue::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(8);
+        let remaining_uses = match Self::parse_opt_u64(args, "remaining_uses") {
+            Ok(None) => 8,
+            Ok(Some(n)) => match u32::try_from(n) {
+                Ok(v) => v,
+                Err(_) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "`remaining_uses` exceeds u32 range",
+                        JsonValue::Null,
+                    ));
+                }
+            },
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         let mut allowed_ops = BTreeSet::new();
-        if let Some(ops) = args.get("ops").and_then(JsonValue::as_array) {
-            for op in ops.iter().filter_map(JsonValue::as_str) {
-                match op {
-                    "sign_request" => {
-                        allowed_ops.insert(CustodyOp::SignRequest);
-                    }
-                    "mint_token" => {
-                        allowed_ops.insert(CustodyOp::MintShortLivedToken);
-                    }
-                    "inject_upstream_header" => {
-                        allowed_ops.insert(CustodyOp::InjectUpstreamHeader);
-                    }
-                    other => {
+        match args.get("ops") {
+            None | Some(JsonValue::Null) => {
+                allowed_ops.insert(CustodyOp::SignRequest);
+                allowed_ops.insert(CustodyOp::InjectUpstreamHeader);
+            }
+            Some(JsonValue::Array(ops)) => {
+                for op in ops {
+                    let Some(op) = op.as_str() else {
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
                             surface,
                             "INVALID_ARGUMENT",
-                            &format!("unknown custody op `{other}`"),
+                            "each entry in `ops` must be a string",
                             JsonValue::Null,
                         ));
+                    };
+                    match op {
+                        "sign_request" => {
+                            allowed_ops.insert(CustodyOp::SignRequest);
+                        }
+                        "mint_token" => {
+                            allowed_ops.insert(CustodyOp::MintShortLivedToken);
+                        }
+                        "inject_upstream_header" => {
+                            allowed_ops.insert(CustodyOp::InjectUpstreamHeader);
+                        }
+                        other => {
+                            return DispatchOutcome::Reply(Self::err_envelope(
+                                request_id,
+                                posture,
+                                surface,
+                                "INVALID_ARGUMENT",
+                                &format!("unknown custody op `{other}`"),
+                                JsonValue::Null,
+                            ));
+                        }
                     }
                 }
             }
-        } else {
-            allowed_ops.insert(CustodyOp::SignRequest);
-            allowed_ops.insert(CustodyOp::InjectUpstreamHeader);
+            Some(_) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    "`ops` must be an array of strings",
+                    JsonValue::Null,
+                ));
+            }
         }
-        let role = Self::parse_vault_role(args, principal, true);
+        let role = match Self::parse_vault_role(args, principal, true) {
+            Ok(r) => r,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         let cred = CredentialRef {
             ref_id: ref_id.to_string(),
             client_id: client_id.to_string(),
@@ -4228,7 +4464,19 @@ impl HostedState {
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(principal);
-        let role = Self::parse_vault_role(args, client_id, false);
+        let role = match Self::parse_vault_role(args, client_id, false) {
+            Ok(r) => r,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         let req = BrokerSignRequest {
             ref_id: ref_id.to_string(),
             client_id: client_id.to_string(),
@@ -4300,7 +4548,19 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let role = Self::parse_vault_role(args, principal, true);
+        let role = match Self::parse_vault_role(args, principal, true) {
+            Ok(r) => r,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         match self
             .vault
             .rotate_secret(&role, secret_id, value.as_bytes().to_vec())
@@ -4351,7 +4611,19 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let role = Self::parse_vault_role(args, principal, true);
+        let role = match Self::parse_vault_role(args, principal, true) {
+            Ok(r) => r,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         match self.vault.revoke_secret(&role, secret_id) {
             Ok(()) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
@@ -4389,7 +4661,19 @@ impl HostedState {
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("unknown");
-        let role = Self::parse_vault_role(args, principal, false);
+        let role = match Self::parse_vault_role(args, principal, false) {
+            Ok(r) => r,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         match self.vault.request_raw_bytes(&role, secret_id) {
             Ok(_) => unreachable!("SecretsVault::request_raw_bytes always fails closed"),
             Err(err) => {
@@ -4919,10 +5203,19 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let deadline_tick = args
-            .get("deadline_tick")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(100);
+        let deadline_tick = match Self::parse_opt_u64(args, "deadline_tick") {
+            Ok(opt) => opt.unwrap_or(100),
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         let changes = match self.parse_config_changes(args) {
             Ok(c) => c,
             Err((code, msg)) => {
@@ -5058,12 +5351,63 @@ impl HostedState {
         ))
     }
 
-    fn write_readonly_view_file(dir: &Path, name: &str, contents: &str) -> Result<(), String> {
-        let tmp = dir.join(format!(".{name}.tmp"));
-        let dest = dir.join(name);
-        fs::write(&tmp, contents.as_bytes()).map_err(|e| format!("write {name}: {e}"))?;
+    fn write_readonly_view_file(
+        ws_jail: &WorkspaceJail,
+        etc_rel: &str,
+        name: &str,
+        contents: &str,
+    ) -> Result<(), WorkflowError> {
+        let tmp_rel = format!("{etc_rel}/.{name}.tmp");
+        let dest_rel = format!("{etc_rel}/{name}");
+        let (_, tmp) = ws_jail.resolve_rel(&tmp_rel)?;
+        let (_, dest) = ws_jail.resolve_rel(&dest_rel)?;
+        match fs::symlink_metadata(&tmp) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(WorkflowError::new(
+                    "WORKSPACE_ESCAPE_REFUSED",
+                    format!("refusing to write through symlink `{tmp_rel}`"),
+                    JsonValue::Null,
+                ));
+            }
+            Ok(meta) if meta.is_file() => {
+                let _ = fs::remove_file(&tmp);
+            }
+            Ok(_) => {
+                return Err(WorkflowError::new(
+                    "IO_ERROR",
+                    format!("temp path `{tmp_rel}` is not a regular file"),
+                    JsonValue::Null,
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(WorkflowError::new(
+                    "IO_ERROR",
+                    format!("stat {tmp_rel}: {e}"),
+                    JsonValue::Null,
+                ));
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && !meta.is_file()
+        {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                format!("refusing to overwrite non-regular view path `{dest_rel}`"),
+                JsonValue::Null,
+            ));
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o444)
+            .open(&tmp)
+            .map_err(|e| WorkflowError::new("IO_ERROR", format!("create {name}: {e}"), JsonValue::Null))?;
+        f.write_all(contents.as_bytes())
+            .map_err(|e| WorkflowError::new("IO_ERROR", format!("write {name}: {e}"), JsonValue::Null))?;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444));
-        fs::rename(&tmp, &dest).map_err(|e| format!("rename {name}: {e}"))?;
+        fs::rename(&tmp, &dest)
+            .map_err(|e| WorkflowError::new("IO_ERROR", format!("rename {name}: {e}"), JsonValue::Null))?;
         Ok(())
     }
 
@@ -5105,8 +5449,20 @@ impl HostedState {
                 ));
             };
             let zone_rel = format!("zones/{zone}");
-            let zone_dir = match WorkspaceJail::open(ws_root).and_then(|j| j.resolve_rel(&zone_rel))
-            {
+            let ws_jail = match WorkspaceJail::open(ws_root) {
+                Ok(j) => j,
+                Err(err) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        err.code,
+                        &err.message,
+                        err.details,
+                    ));
+                }
+            };
+            let zone_dir = match ws_jail.resolve_rel(&zone_rel) {
                 Ok((_, p)) => p,
                 Err(err) => {
                     return DispatchOutcome::Reply(Self::err_envelope(
@@ -5129,30 +5485,68 @@ impl HostedState {
                     JsonValue::Null,
                 ));
             }
-            let etc_dir = zone_dir.join("etc");
-            if let Err(e) = fs::create_dir_all(&etc_dir) {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "IO_ERROR",
-                    &format!("create zone etc dir: {e}"),
-                    JsonValue::Null,
-                ));
+            let etc_rel = format!("{zone_rel}/etc");
+            let etc_dir = match ws_jail.resolve_rel(&etc_rel) {
+                Ok((_, p)) => p,
+                Err(err) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        err.code,
+                        &err.message,
+                        err.details,
+                    ));
+                }
+            };
+            match fs::symlink_metadata(&etc_dir) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "WORKSPACE_ESCAPE_REFUSED",
+                        &format!("zone `{etc_rel}` must be a real directory"),
+                        JsonValue::Null,
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Err(e) = fs::create_dir(&etc_dir) {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "IO_ERROR",
+                            &format!("create zone etc dir: {e}"),
+                            JsonValue::Null,
+                        ));
+                    }
+                }
+                Err(e) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "IO_ERROR",
+                        &format!("stat zone etc dir: {e}"),
+                        JsonValue::Null,
+                    ));
+                }
             }
             for (fname, body) in [
                 ("resolv.conf", views.resolv_conf.as_str()),
                 ("hosts", views.hosts.as_str()),
                 ("passwd", views.passwd.as_str()),
             ] {
-                if let Err(e) = Self::write_readonly_view_file(&etc_dir, fname, body) {
+                if let Err(err) = Self::write_readonly_view_file(&ws_jail, &etc_rel, fname, body) {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
                         surface,
-                        "IO_ERROR",
-                        &e,
-                        JsonValue::Null,
+                        err.code,
+                        &err.message,
+                        err.details,
                     ));
                 }
             }
@@ -5753,7 +6147,14 @@ impl HostedState {
                 ));
             }
         };
-        if let Err(e) = fs::write(&part_path, &blob.ciphertext_hex) {
+        if let Err(e) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&part_path)
+            .and_then(|mut f| f.write_all(blob.ciphertext_hex.as_bytes()))
+        {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
@@ -5763,6 +6164,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         }
+        let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(0o600));
         let plaintext_absent = record.private_payload.is_empty()
             || !blob.ciphertext_hex.contains(&record.private_payload);
         let digest = record.record_digest.clone();
@@ -6558,7 +6960,19 @@ impl HostedState {
                 ));
             }
         };
-        let presented_epoch = args.get("epoch").and_then(JsonValue::as_u64);
+        let presented_epoch = match Self::parse_opt_u64(args, "epoch") {
+            Ok(opt) => opt,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         match self.identity.authenticate_key(
             key_id,
             transport,
@@ -6791,10 +7205,19 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let cut_seq = args
-            .get("cut_seq")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or_else(|| self.witness.head_seq());
+        let cut_seq = match Self::parse_opt_u64(args, "cut_seq") {
+            Ok(opt) => opt.unwrap_or_else(|| self.witness.head_seq()),
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         let table = args
             .get("table")
             .and_then(JsonValue::as_str)
@@ -6924,14 +7347,32 @@ impl HostedState {
         surface: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
-        let prefix_seq = args
-            .get("prefix_seq")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or_else(|| self.witness.head_seq());
-        let granted_units = args
-            .get("granted_units")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(500);
+        let prefix_seq = match Self::parse_opt_u64(args, "prefix_seq") {
+            Ok(opt) => opt.unwrap_or_else(|| self.witness.head_seq()),
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let granted_units = match Self::parse_opt_u64(args, "granted_units") {
+            Ok(opt) => opt.unwrap_or(500),
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         let tamper_bundle = args
             .get("tamper_bundle")
             .and_then(JsonValue::as_bool)
@@ -7261,7 +7702,19 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let actual_usage = args.get("actual_usage").and_then(JsonValue::as_u64);
+        let actual_usage = match Self::parse_opt_u64(args, "actual_usage") {
+            Ok(opt) => opt,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         match self
             .exposure_ledger
             .reconcile_exposure(res_id, actual_usage)
@@ -7311,29 +7764,50 @@ impl HostedState {
         surface: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
-        let clearance = match args
-            .get("clearance")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("public")
-        {
-            "public" => Clearance::Public,
-            "internal" => Clearance::Internal,
-            "secret" => Clearance::Secret,
-            other => {
+        let clearance = match args.get("clearance") {
+            None | Some(JsonValue::Null) => Clearance::Public,
+            Some(JsonValue::Str(s)) => match s.as_str() {
+                "public" => Clearance::Public,
+                "internal" => Clearance::Internal,
+                "secret" => Clearance::Secret,
+                other => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        &format!("invalid clearance `{other}` (public|internal|secret)"),
+                        JsonValue::Null,
+                    ));
+                }
+            },
+            Some(other) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
                     surface,
                     "INVALID_ARGUMENT",
-                    &format!("invalid clearance `{other}` (public|internal|secret)"),
+                    &format!(
+                        "invalid clearance `{}` (public|internal|secret)",
+                        other.to_canonical_string()
+                    ),
                     JsonValue::Null,
                 ));
             }
         };
-        let expected_seq = args
-            .get("expected_capture_seq")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(self.live_capture_seq);
+        let expected_seq = match Self::parse_opt_u64(args, "expected_capture_seq") {
+            Ok(opt) => opt.unwrap_or(self.live_capture_seq),
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
         let live = LiveBudgetCapture {
             capture_seq: self.live_capture_seq,
             budget_spent: self.exposure_ledger.spent(),

@@ -1418,6 +1418,112 @@ fn verify_durable_edit_retries() {
             bob_after_acq.get("data").and_then(|d| d.get("status")),
             Some(&JsonValue::str_val("NotFound"))
         );
+
+        // Fail-closed bus regressions: config.views symlink escape, invalid vault role,
+        // non-bool approval vote, negative capsule expected_capture_seq, negative budget carve.
+        #[cfg(unix)]
+        {
+            let outside_etc = CleanupDir(temp_profile_dir("cfg-etc-out"));
+            let escape_zone = ws.join("zones").join("escape");
+            fs::create_dir_all(&escape_zone).unwrap();
+            std::os::unix::fs::symlink(&outside_etc.0, escape_zone.join("etc")).unwrap();
+            let cfg_esc = cli
+                .call(
+                    "operator",
+                    true,
+                    "cfg-views-symlink",
+                    "config.views",
+                    JsonValue::obj(vec![("zone", JsonValue::str_val("escape"))]),
+                )
+                .unwrap();
+            assert_eq!(
+                cfg_esc
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonValue::as_str),
+                Some("WORKSPACE_ESCAPE_REFUSED")
+            );
+            assert!(!outside_etc.0.join("resolv.conf").exists());
+            let _ = fs::remove_dir_all(ws.join("zones"));
+        }
+        let bad_role = cli
+            .call(
+                "operator",
+                true,
+                "sec-bad-role",
+                "secret.add",
+                JsonValue::obj(vec![
+                    ("secret_id", JsonValue::str_val("s1")),
+                    ("value", JsonValue::str_val("v1")),
+                    ("role", JsonValue::str_val("bogus")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            bad_role
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("INVALID_ARGUMENT")
+        );
+        let bad_vote = cli
+            .call(
+                "reviewer",
+                true,
+                "appr-bad-bool",
+                "approval.vote",
+                JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val("op-x")),
+                    ("signed_challenge_digest", JsonValue::str_val("d")),
+                    ("presented_compensation_summary", JsonValue::str_val("c")),
+                    ("presence_nonce", JsonValue::str_val("n")),
+                    ("approved", JsonValue::str_val("false")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            bad_vote
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("INVALID_ARGUMENT")
+        );
+        let bad_cap = cli
+            .call(
+                "alice",
+                true,
+                "cap-neg-seq",
+                "capsule.assemble",
+                JsonValue::obj(vec![("expected_capture_seq", JsonValue::Int(-1))]),
+            )
+            .unwrap();
+        assert_eq!(
+            bad_cap
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("INVALID_ARGUMENT")
+        );
+        let bad_carve = cli
+            .call(
+                "operator",
+                true,
+                "carve-neg",
+                "workspace.budget.carve",
+                JsonValue::obj(vec![
+                    ("agent", JsonValue::str_val("carol")),
+                    ("amount", JsonValue::Int(-5)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            bad_carve
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("INVALID_ARGUMENT")
+        );
+
         assert!(srv.shutdown().unwrap());
     }
     workspace_edit(
@@ -3124,7 +3230,62 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
     );
     assert!(ok, "fork branch-safe failed: {}", f2.to_canonical_string());
 
-    // Negative controls inside fork: escape and secret canary MUST fail closed.
+    // Negative controls inside fork: escape, existing directory target, oversized cost,
+    // and secret canary MUST fail closed before mutating Witness or disk.
+    let (ok, bad_dir) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-fast",
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src",
+            "--content",
+            "not-a-dir",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        bad_dir
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("WORKSPACE_ESCAPE_REFUSED")
+    );
+    let (ok, bad_cost) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-fast",
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "src/lib.rs",
+            "--content",
+            "overflow-cost",
+            "--cost",
+            "9223372036854775808",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        bad_cost
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("INVALID_INPUT")
+    );
     let (ok, bad_esc) = run_cli_json(
         bin,
         &[
@@ -3380,6 +3541,80 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
         orig_lib
     );
     assert!(!workspace.join("src/guard.rs").exists());
+
+    // Promote a file->dir replacement (`README.md` file -> `README.md/index.md`) and verify
+    // `workspace-undo` symmetrically restores the original `README.md` file byte-for-byte.
+    let (ok, f_trans) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-file-to-dir",
+            "--agent",
+            "agent-gamma",
+        ],
+    );
+    assert!(ok, "fork transition branch failed: {}", f_trans.to_canonical_string());
+    let fork_readme = profile.join("forks/branch-file-to-dir/README.md");
+    fs::remove_file(&fork_readme).expect("remove fork README.md");
+    fs::create_dir_all(&fork_readme).expect("create fork README.md dir");
+    let (ok, f_edit) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-file-to-dir",
+            "--agent",
+            "agent-gamma",
+            "--path",
+            "README.md/index.md",
+            "--content",
+            "# Directory Index\n",
+            "--cost",
+            "2",
+        ],
+    );
+    assert!(ok, "fork edit README.md/index.md failed: {}", f_edit.to_canonical_string());
+    let (ok, promo_trans) = run_cli_json(
+        bin,
+        &[
+            "workspace-promote",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-file-to-dir",
+            "--actor",
+            "operator",
+        ],
+    );
+    assert!(ok, "file->dir promote failed: {}", promo_trans.to_canonical_string());
+    assert_eq!(
+        fs::read_to_string(workspace.join("README.md/index.md")).expect("promoted nested index"),
+        "# Directory Index\n"
+    );
+    let (ok, undo_trans) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
+    assert!(ok, "undo file->dir promote failed: {}", undo_trans.to_canonical_string());
+    assert_eq!(
+        undo_trans
+            .get("data")
+            .and_then(|d| d.get("matches_initial_tree"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("README.md")).expect("restored README.md file"),
+        "# Fork Demo\n"
+    );
 }
 
 #[test]

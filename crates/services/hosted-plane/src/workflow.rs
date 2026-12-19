@@ -1157,10 +1157,21 @@ fn ensure_disjoint_roots(jail: &ProfileJail, ws: &WorkspaceJail) -> Result<(), W
     Ok(())
 }
 
+// Explicit unlock on drop ensures a concurrent sibling-thread `fork()` before
+// `exec()` cannot transiently hold the inherited file description's `flock`
+// past the end of this operation and trigger spurious `WORKSPACE_BUSY`.
+struct WorkspaceLock(File);
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 // Clients can be separate processes. Lock the stable directory inode before
 // opening either store, not a file replaced during an atomic update. Contention
 // must return to the caller without waiting or dispatching a second operation.
-fn workspace_guard(jail: &ProfileJail) -> Result<File, WorkflowError> {
+fn workspace_guard(jail: &ProfileJail) -> Result<WorkspaceLock, WorkflowError> {
     let dir = File::open(jail.root())
         .map_err(|e| WorkflowError::new("IO_ERROR", e.to_string(), JsonValue::Null))?;
     dir.try_lock().map_err(|e| match e {
@@ -1173,12 +1184,12 @@ fn workspace_guard(jail: &ProfileJail) -> Result<File, WorkflowError> {
             WorkflowError::new("IO_ERROR", err.to_string(), JsonValue::Null)
         }
     })?;
-    Ok(dir)
+    Ok(WorkspaceLock(dir))
 }
 
 fn open_profile_stores(
     profile_root: &Path,
-) -> Result<(ProfileJail, HostedWitness, Depot, File), WorkflowError> {
+) -> Result<(ProfileJail, HostedWitness, Depot, WorkspaceLock), WorkflowError> {
     let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
     let guard = workspace_guard(&jail)?;
     let witness = HostedWitness::open(&jail, WITNESS_FILE).map_err(WorkflowError::from_plane)?;
@@ -1201,7 +1212,7 @@ fn rebuild_and_persist_atlas(jail: &ProfileJail) -> Result<HostedAtlas, Workflow
 struct WorkspaceWriter<'a> {
     profile: WorkspaceProfile<'a>,
     workspace_root: &'a Path,
-    stores: Option<(ProfileJail, HostedWitness, Depot, File)>,
+    stores: Option<(ProfileJail, HostedWitness, Depot, WorkspaceLock)>,
     batch_atlas: Option<HostedAtlas>,
 }
 
@@ -1215,7 +1226,9 @@ impl<'a> WorkspaceWriter<'a> {
         }
     }
 
-    fn stores(&mut self) -> Result<&mut (ProfileJail, HostedWitness, Depot, File), WorkflowError> {
+    fn stores(
+        &mut self,
+    ) -> Result<&mut (ProfileJail, HostedWitness, Depot, WorkspaceLock), WorkflowError> {
         Ok(match &mut self.stores {
             Some(stores) => stores,
             slot @ None => slot.insert(open_profile_stores(self.profile.root)?),
@@ -1347,6 +1360,17 @@ fn budget_to_json(ledger: &BudgetLedger) -> JsonValue {
     ])
 }
 
+fn check_witness_u64(val: u64, name: &str) -> Result<(), WorkflowError> {
+    if val > i64::MAX as u64 {
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            format!("{name} exceeds the Witness integer range"),
+            JsonValue::Null,
+        ));
+    }
+    Ok(())
+}
+
 /// Initialize an isolated hosted profile bound to a real workspace directory and conserved `BudgetLedger`.
 pub fn workspace_init(
     profile_root: &Path,
@@ -1355,6 +1379,9 @@ pub fn workspace_init(
     cleanup_reserve: u64,
     final_turn_reserve: u64,
 ) -> Result<JsonValue, WorkflowError> {
+    check_witness_u64(total_budget, "total_budget")?;
+    check_witness_u64(cleanup_reserve, "cleanup_reserve")?;
+    check_witness_u64(final_turn_reserve, "final_turn_reserve")?;
     let ws = WorkspaceJail::open(workspace_root)?;
     let ledger = BudgetLedger::new(total_budget, cleanup_reserve, final_turn_reserve)
         .map_err(budget_err)?;
@@ -1453,6 +1480,9 @@ fn carve_in(
     final_turn_reserve: u64,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
+    check_witness_u64(amount, "amount")?;
+    check_witness_u64(cleanup_reserve, "cleanup_reserve")?;
+    check_witness_u64(final_turn_reserve, "final_turn_reserve")?;
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (_, witness, ..) = writer.stores()?;
     let mut proj = WorkspaceProjection::replay(witness.records())?;
@@ -2532,18 +2562,25 @@ fn undo_in(
         let (_norm, phys_path) = ws.resolve_rel(&edit.path)?;
         if !force && checked_paths.insert(edit.path.clone()) {
             if edit.post_digest == "absent" {
-                if phys_path.exists() {
-                    return Err(WorkflowError::new(
-                        "EXTERNAL_MODIFICATION_CONFLICT",
-                        format!(
-                            "file `{}` reappeared on disk after recorded removal",
-                            edit.path
-                        ),
-                        JsonValue::obj(vec![
-                            ("path", JsonValue::str_val(&edit.path)),
-                            ("expected_digest", JsonValue::str_val("absent")),
-                        ]),
-                    ));
+                if let Ok(meta) = fs::symlink_metadata(&phys_path) {
+                    let prefix = format!("{}/", edit.path);
+                    let cleared_by_prior_undo = meta.is_dir()
+                        && plan
+                            .iter()
+                            .any(|p| p.restore_bytes.is_none() && p.edit.path.starts_with(&prefix));
+                    if !cleared_by_prior_undo {
+                        return Err(WorkflowError::new(
+                            "EXTERNAL_MODIFICATION_CONFLICT",
+                            format!(
+                                "file `{}` reappeared on disk after recorded removal",
+                                edit.path
+                            ),
+                            JsonValue::obj(vec![
+                                ("path", JsonValue::str_val(&edit.path)),
+                                ("expected_digest", JsonValue::str_val("absent")),
+                            ]),
+                        ));
+                    }
                 }
             } else {
                 let current_bytes = fs::read(&phys_path).map_err(|_| {
@@ -3780,6 +3817,7 @@ pub fn workspace_fork_edit(
 ) -> Result<JsonValue, WorkflowError> {
     validate_branch_name(branch)?;
     validate_agent_name(agent)?;
+    check_witness_u64(cost, "cost")?;
     if new_bytes.len() > MAX_EDIT_BYTES {
         return Err(WorkflowError::new(
             "EDIT_TOO_LARGE",
@@ -3814,6 +3852,18 @@ pub fn workspace_fork_edit(
     let fork_dir = fork_dir_in_profile(&jail, branch)?;
     let fork_jail = WorkspaceJail::open(&fork_dir)?;
     let (norm_path, phys_path) = fork_jail.resolve_rel(rel_path)?;
+    if phys_path.exists() {
+        let meta = fs::symlink_metadata(&phys_path).map_err(|e| {
+            WorkflowError::new("IO_ERROR", format!("stat target failed: {e}"), JsonValue::Null)
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                format!("target `{norm_path}` is not a regular file"),
+                JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
+            ));
+        }
+    }
     let post_digest = blake3_hex(new_bytes);
 
     profile.require_custody(&jail)?;
@@ -4164,7 +4214,29 @@ pub fn workspace_promote(
     }
 
     profile.require_custody(&jail)?;
+    // Collect removals first so file->dir and dir->file transitions execute cleanly
+    // (removals clear old paths and empty parent dirs before writes create replacements)
+    // and compose symmetrically with reverse-order `workspace_undo`.
     let mut changes: Vec<PromoteChange> = Vec::new();
+    let mut removed_paths: BTreeSet<String> = BTreeSet::new();
+    for rel in primary_map.keys() {
+        if !branch_map.contains_key(rel) {
+            let (_n, p_phys) = ws.resolve_rel(rel)?;
+            let pre_bytes = fs::read(&p_phys).map_err(|e| {
+                WorkflowError::new(
+                    "IO_ERROR",
+                    format!("read primary file {rel} failed: {e}"),
+                    JsonValue::Null,
+                )
+            })?;
+            removed_paths.insert(rel.clone());
+            changes.push(PromoteChange::Remove {
+                rel: rel.clone(),
+                phys_primary: p_phys,
+                pre_bytes,
+            });
+        }
+    }
     for (rel, b_digest) in &branch_map {
         if primary_map.get(rel) == Some(b_digest) {
             continue;
@@ -4184,17 +4256,66 @@ pub fn workspace_promote(
                 ]),
             ));
         }
-        let (pre_existed, pre_bytes) = if p_phys.exists() {
-            let b = fs::read(&p_phys).map_err(|e| {
-                WorkflowError::new(
+        let (pre_existed, pre_bytes) = match fs::symlink_metadata(&p_phys) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                let mut cursor = rel.as_str();
+                let mut ancestor_removed = false;
+                while let Some((parent, _)) = cursor.rsplit_once('/') {
+                    if removed_paths.contains(parent) {
+                        ancestor_removed = true;
+                        break;
+                    }
+                    cursor = parent;
+                }
+                if !ancestor_removed {
+                    return Err(WorkflowError::new(
+                        "WORKSPACE_ESCAPE_REFUSED",
+                        format!("ancestor of `{rel}` is not a directory"),
+                        JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                    ));
+                }
+                (false, None)
+            }
+            Err(e) => {
+                return Err(WorkflowError::new(
                     "IO_ERROR",
-                    format!("read primary file {rel} failed: {e}"),
+                    format!("stat primary file {rel} failed: {e}"),
                     JsonValue::Null,
-                )
-            })?;
-            (true, Some(b))
-        } else {
-            (false, None)
+                ));
+            }
+            Ok(meta) if meta.is_file() => {
+                let b = fs::read(&p_phys).map_err(|e| {
+                    WorkflowError::new(
+                        "IO_ERROR",
+                        format!("read primary file {rel} failed: {e}"),
+                        JsonValue::Null,
+                    )
+                })?;
+                (true, Some(b))
+            }
+            Ok(meta) if meta.is_dir() => {
+                let prefix = format!("{rel}/");
+                let cleared_by_removes = primary_map
+                    .keys()
+                    .any(|p| p.starts_with(&prefix) && removed_paths.contains(p))
+                    && !branch_map.keys().any(|p| p.starts_with(&prefix));
+                if !cleared_by_removes {
+                    return Err(WorkflowError::new(
+                        "WORKSPACE_ESCAPE_REFUSED",
+                        format!("primary target `{rel}` is an existing directory"),
+                        JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                    ));
+                }
+                (false, None)
+            }
+            Ok(_) => {
+                return Err(WorkflowError::new(
+                    "WORKSPACE_ESCAPE_REFUSED",
+                    format!("primary target `{rel}` is not a regular file"),
+                    JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                ));
+            }
         };
         changes.push(PromoteChange::Write {
             rel: rel.clone(),
@@ -4203,23 +4324,6 @@ pub fn workspace_promote(
             pre_bytes,
             new_bytes,
         });
-    }
-    for rel in primary_map.keys() {
-        if !branch_map.contains_key(rel) {
-            let (_n, p_phys) = ws.resolve_rel(rel)?;
-            let pre_bytes = fs::read(&p_phys).map_err(|e| {
-                WorkflowError::new(
-                    "IO_ERROR",
-                    format!("read primary file {rel} failed: {e}"),
-                    JsonValue::Null,
-                )
-            })?;
-            changes.push(PromoteChange::Remove {
-                rel: rel.clone(),
-                phys_primary: p_phys,
-                pre_bytes,
-            });
-        }
     }
 
     let promo_seq = witness.head_seq() + 1;
