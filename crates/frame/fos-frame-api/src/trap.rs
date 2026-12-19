@@ -138,6 +138,9 @@ impl X86UserContext {
         if !is_canonical_addr(self.fs_base, width) {
             return Err(TrapError::NonCanonicalAddress(self.fs_base));
         }
+        if !is_user_canonical(self.fs_base, width) {
+            return Err(TrapError::KernelAddressInUserContext(self.fs_base));
+        }
         if !is_canonical_addr(self.gs_base, width) {
             return Err(TrapError::NonCanonicalAddress(self.gs_base));
         }
@@ -752,6 +755,11 @@ pub enum LoadedStep<'a> {
         va: u64,
         src: &'a [u8],
     },
+    /// Set the stopped Linux program's FS base on x86_64, where ring 3
+    /// cannot (`arch_prctl(ARCH_SET_FS)`). Answers [`LoadedStop::MemoryOk`],
+    /// or [`LoadedStop::MemoryDenied`] for an address outside the canonical
+    /// lower half. EL0 writes TPIDR_EL0 itself, so aarch64 refuses the step.
+    SetThreadPointer(u64),
     /// Unmap every loaded page and scrub the window, after `thread_exit` or
     /// a refused stop.
     Retire,
@@ -812,6 +820,8 @@ pub struct LoadedRecord {
     pub retired: bool,
     /// The pages and yields of a run the supervisor killed before this one.
     pub killed: Option<(usize, u64)>,
+    /// The program ran under [`Personality::Linux`], which both lines say.
+    pub linux: bool,
 }
 
 impl LoadedRecord {
@@ -843,6 +853,7 @@ impl LoadedRecord {
                 | LoadedStop::Refused { .. },
             ) if self.startable() => {
                 self.pages = image.page_count();
+                self.linux = image.is_linux();
             }
             (
                 LoadedStep::AfterYield | LoadedStep::AfterCall(_, _),
@@ -861,6 +872,7 @@ impl LoadedRecord {
             {
                 *self = Self {
                     killed: Some((self.pages, self.yields)),
+                    linux: self.linux,
                     ..Self::default()
                 };
                 return Ok(());
@@ -898,7 +910,12 @@ impl LoadedRecord {
         self.retired && self.status.is_some() && !self.refused
     }
 
-    /// `FOS_PROC:exit arch=<isa> attempt=<id> pages=<n> yields=<n> status=<code> ok`.
+    fn personality(&self) -> &'static str {
+        if self.linux { " personality=linux" } else { "" }
+    }
+
+    /// `FOS_PROC:exit arch=<isa> attempt=<id> pages=<n> yields=<n> status=<code> ok`,
+    /// with `personality=linux` before `ok` for a Linux program.
     pub fn write_line(
         &self,
         out: &mut dyn core::fmt::Write,
@@ -910,8 +927,10 @@ impl LoadedRecord {
         };
         writeln!(
             out,
-            "FOS_PROC:exit arch={arch} attempt={attempt} pages={} yields={} status={status} ok",
-            self.pages, self.yields
+            "FOS_PROC:exit arch={arch} attempt={attempt} pages={} yields={} status={status}{} ok",
+            self.pages,
+            self.yields,
+            self.personality()
         )
         .map_err(|_| "reason=loaded_line")
     }
@@ -927,7 +946,8 @@ impl LoadedRecord {
         let (pages, yields) = self.killed.ok_or("reason=loaded_unkilled")?;
         writeln!(
             out,
-            "FOS_PROC:kill arch={arch} attempt={attempt} pages={pages} yields={yields} ok"
+            "FOS_PROC:kill arch={arch} attempt={attempt} pages={pages} yields={yields}{} ok",
+            self.personality()
         )
         .map_err(|_| "reason=loaded_line")
     }

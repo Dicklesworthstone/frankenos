@@ -123,6 +123,22 @@ fn fos_64e_entropy_refuses_no_source_and_degenerate_inputs_and_scrubs_transfer()
     let d1 = seed.next_u64();
     let d2 = seed.next_u64();
     assert_ne!(d1, d2);
+    // fos-4954o: purpose-separated seed derivation is distinct per purpose, distinct across
+    // calls, distinct from a different input, and deterministic for the same input.
+    let mut s_a = condition_boot_entropy(Some(fw), Some([1, 2, 3, 4]), None).unwrap();
+    let mut s_b = condition_boot_entropy(Some(fw), Some([1, 2, 3, 4]), None).unwrap();
+    let mut s_c = condition_boot_entropy(Some(fw), Some([1, 2, 3, 5]), None).unwrap();
+    let p1 = s_a.derive_purpose_seed(b"frame.nucleus.csprng.v1");
+    let p1_same = s_b.derive_purpose_seed(b"frame.nucleus.csprng.v1");
+    let p1_other_boot = s_c.derive_purpose_seed(b"frame.nucleus.csprng.v1");
+    let p2_same_tag_next = s_a.derive_purpose_seed(b"frame.nucleus.csprng.v1");
+    let p2_other_tag = s_b.derive_purpose_seed(b"frame.other.purpose.v1");
+    assert_eq!(p1, p1_same);
+    assert_ne!(p1, [0u8; 32]);
+    assert_ne!(p1, p1_other_boot);
+    assert_ne!(p1, p2_same_tag_next);
+    assert_ne!(p1, p2_other_tag);
+    assert_ne!(p2_same_tag_next, p2_other_tag);
     seed.zeroize();
 
     scrub_transfer_buffer(&mut fw);
@@ -5920,6 +5936,30 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
     assert_eq!(tables.user_pt.entries[511], 0);
     assert_eq!(tables.retire_loaded(root, frames, &linux_img), Ok(()));
     assert!(snapshot(&tables) == pristine);
+}
+
+/// `fos-lsuqz`: a program starts with the ABI's control words and zero
+/// registers, in the layout `FXRSTOR64` reads, and only a canonical
+/// lower-half address becomes its FS base.
+#[test]
+fn fos_lsuqz_x86_thread_state_starts_clear_and_takes_only_user_fs_bases() {
+    let mut state = user::ThreadState::FRESH;
+    assert_eq!(state, user::ThreadState::default());
+    assert_eq!((state.fx_area() as usize % 16, state.fs_base()), (0, 0));
+    for addr in [0x0000_7FFF_FFFF_FFFF, 0x20_1000, 0] {
+        assert!(state.set_fs_base(addr));
+        assert_eq!(state.fs_base(), addr);
+    }
+    assert!(state.set_fs_base(0x20_1000));
+    for addr in [
+        0x0000_8000_0000_0000,
+        0xFFFF_7FFF_FFFF_FFFF,
+        u64::MAX << 47,
+        u64::MAX,
+    ] {
+        assert!(!state.set_fs_base(addr), "{addr:#x}");
+        assert_eq!(state.fs_base(), 0x20_1000);
+    }
 }
 
 /// `fos-jotdz`: the loaded program enters at its entry with only RDI set,

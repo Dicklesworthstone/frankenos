@@ -488,7 +488,10 @@ fn install_el1(
     // ARMv8 Break-Before-Make: briefly clear SCTLR_EL1.M while running at 1:1 identity PC (zero memory
     // accesses, all operands in registers, DAIF masked) so changing TCR_EL1.T0SZ + TTBR0_EL1 + MAIR_EL1
     // cannot fault against EDK2's old table depth.
-    // SAFETY: The checked root maps text RO+X, the copy RO+NX and the live stack RW+NX.
+    // The same ISB installs CPACR_EL1: FPEN on, and ZEN, SMEN and TTA off, so EL0 has only the
+    // vector state `fos_el0_enter` saves, and an SVE or SME instruction traps (`fos-lsuqz`).
+    // SAFETY: The checked root maps text RO+X, the copy RO+NX and the live stack RW+NX. EL1 is
+    // compiled for NEON, which FPEN keeps on, and uses neither SVE nor SME.
     let vectors_valid = unsafe {
         let mut sctlr: u64;
         asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
@@ -496,6 +499,7 @@ fn install_el1(
         sctlr &= !(1 << 23); // Clear SPAN so PAN is preserved on exception entry.
         let sctlr_mmu_off = sctlr & !1u64;
         asm!(
+            "msr cpacr_el1, {cpacr}",
             "dsb ishst",
             "msr sctlr_el1, {off}",
             "isb",
@@ -507,6 +511,7 @@ fn install_el1(
             "isb",
             "msr sctlr_el1, {on}",
             "isb",
+            cpacr = in(reg) 0b11u64 << 20,
             off = in(reg) sctlr_mmu_off,
             mair = in(reg) MAIR_VALUE,
             tcr = in(reg) TCR_VALUE_4K_39BIT,
@@ -760,7 +765,7 @@ fn record_timer_irq(ctl: u64) {
 
 /// Complete `FRM.03` G0 bare-metal bring-up after UEFI `ExitBootServices`.
 /// Emits strict `LAB.06` ordered `FOS_BOOT:` markers on PL011 and powers off via PSCI.
-pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'_>) -> ! {
+pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'_>) -> ! {
     compiler_fence(Ordering::SeqCst);
 
     // 1. Validate the description before using any address as an MMIO register.
@@ -820,20 +825,20 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     }
 
     // 3. Qualify first-boot entropy sources (§6.8 — zero constant-seed fallback!).
-    let rndr_words = if !cfg.disable_hw_rng && features.rndr {
-        sample_rndr_words()
-    } else {
-        None
-    };
-    let mut seed = match condition_boot_entropy(cfg.firmware_seed, rndr_words) {
+    let mut rndr_words = (!cfg.disable_hw_rng && features.rndr).then(sample_rndr_words).flatten();
+    let mut fw = cfg.firmware_seed.take();
+    let mut seed = match condition_boot_entropy(fw, rndr_words) {
         Ok(s) => s,
         Err(_) => {
+            scrub_raw_entropy(&mut fw, &mut rndr_words);
             emit_marker("handoff", cfg.attempt, "reason=no_entropy_source", false);
             psci_system_off();
         }
     };
+    scrub_raw_entropy(&mut fw, &mut rndr_words);
     let _canary_draw = seed.next_u64();
     let sources = seed.provenance().source_count();
+    let mut boot_seed = Some(seed.derive_purpose_seed(b"frame.nucleus.csprng.v1"));
     seed.zeroize();
 
     if !cfg.loader_scratch.retired(cfg.frames) {
@@ -962,10 +967,10 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     let result = cfg
         .frames
         .check_bootstrap(&mut ready)
-        .and_then(|()| run_workers(&cfg, enter, timer, claimed, nic, console, &mut ready));
+        .and_then(|()| run_workers(&cfg, enter, timer, claimed, nic, console, &mut boot_seed, &mut ready));
     match result {
         Ok(()) => emit_ready(cfg.attempt, ready.as_str(), true),
-        Err(reason) => emit_ready(cfg.attempt, reason, false),
+        Err(reason) => { scrub_opt_seed(&mut boot_seed); emit_ready(cfg.attempt, reason, false); }
     }
     psci_system_off();
 }
@@ -1211,8 +1216,8 @@ pub type BspEntry<'a> = &'a mut dyn FnMut(
     LoadedWindow,
     &BootPages,
     Option<&mut dyn fos_frame_pci::Disk>,
-    Option<&mut dyn fos_frame_pci::Nic>,
-    Option<&mut dyn fos_frame_pci::Console>,
+    Option<&mut dyn fos_frame_pci::Nic>, Option<&mut dyn fos_frame_pci::Console>,
+    &mut Option<[u8; 32]>,
 ) -> Result<(), &'static str>;
 
 /// What `scan_pci` claimed for one kind of function.
@@ -1225,7 +1230,7 @@ fn run_workers(
     timer: BootTimer,
     claimed: Claimed,
     nic: Claimed,
-    console: Claimed,
+    console: Claimed, boot_seed: &mut Option<[u8; 32]>,
     out: &mut MarkerBuf<READY_CAPACITY>,
 ) -> Result<(), &'static str> {
     // The first guard and all protected stores ran in the trap stage.
@@ -1350,10 +1355,10 @@ fn run_workers(
         unsafe { &*HANDOFF.get() },
         lent.as_mut().map(|d| d as &mut dyn fos_frame_pci::Disk),
         lent_nic.as_mut().map(|n| n as &mut dyn fos_frame_pci::Nic),
-        lent_console
-            .as_mut()
-            .map(|c| c as &mut dyn fos_frame_pci::Console),
+        lent_console.as_mut().map(|c| c as &mut dyn fos_frame_pci::Console),
+        boot_seed,
     );
+    let entered = finish_boot_seed(entered, boot_seed);
     let read = match (&claimed, lent.as_mut()) {
         (Err(_), _) => Err("unclaimed"),
         (Ok(None), _) => Ok(None),
@@ -1535,7 +1540,12 @@ fn enter_user(
         }
         let mut regs = [0; 31];
         regs[0] = value;
-        trap = enter_el0(EntryPlan { pc, sp }, regs);
+        // The linked worker uses integer registers only, so it keeps nothing here.
+        trap = enter_el0(
+            EntryPlan { pc, sp },
+            regs,
+            &mut crate::vectors::ThreadState::FRESH.clone(),
+        );
     }
     if !image.accepts(step, trap) {
         return Err(match step {
@@ -1568,10 +1578,16 @@ fn enter_user(
     })
 }
 
-/// Enter EL0 with a checked plan and X0..X30 from `regs`, and return the
-/// trap that ended the entry, with every register EL0 held then.
+/// Enter EL0 with a checked plan, X0..X30 from `regs` and the rest of the
+/// program's state from `thread`, which holds what the program left there
+/// afterwards. Return the trap that ended the entry, with every integer
+/// register EL0 held then.
 #[allow(unsafe_code)]
-fn enter_el0(plan: EntryPlan, regs: [u64; 31]) -> UserTrap {
+fn enter_el0(
+    plan: EntryPlan,
+    regs: [u64; 31],
+    thread: &mut crate::vectors::ThreadState,
+) -> UserTrap {
     let mut regs = regs;
     let mut trap = UserTrap {
         pc: plan.pc,
@@ -1587,15 +1603,18 @@ fn enter_el0(plan: EntryPlan, regs: [u64; 31]) -> UserTrap {
     // loaded entry, a sealed gateway resume, a user stack) reaches ERET.
     // `fos_el0_enter` keeps the buffer's address in its EL1 frame; the lower
     // synchronous vector stores X0..X30 there and returns through that frame,
-    // never an EL0 LR. The buffer outlives the call. The programs use no
-    // platform, vector or TLS registers.
+    // never an EL0 LR. It keeps `thread`'s address the same way and stores
+    // TPIDR_EL0, FPCR, FPSR and Q0..Q31 there. Both outlive the call. The C
+    // ABI's clobbers cover every vector register; EL1's FPCR and TPIDR_EL0
+    // come back from the frame.
     unsafe {
         asm!(
             "bl fos_el0_enter",
             inout("x0") regs.as_mut_ptr() as u64 => trap.value,
             inout("x1") trap.pc,
             inout("x2") trap.sp,
-            out("x3") trap.status, out("x4") trap.syndrome, out("x5") trap.far,
+            inout("x3") core::ptr::from_mut(thread) => trap.status,
+            out("x4") trap.syndrome, out("x5") trap.far,
             out("x8") trap.mask,
             clobber_abi("C"),
         );
@@ -1690,13 +1709,15 @@ fn with_live_tables(
 
 /// Frame's side of one loaded program (`fos-jotdz`): the frames behind it,
 /// whether bytes are staged for the next one, the image it mapped, the trap
-/// and stop of the last entry, and the record behind the `FOS_PROC:` line.
+/// and stop of the last entry, the state it keeps beyond the integer
+/// registers, and the record behind the `FOS_PROC:` line.
 #[derive(Default)]
 struct LoadedRun {
     run: Option<u64>,
     staged: bool,
     image: Option<LoadedImage>,
     last: Option<(UserTrap, LoadedStop)>,
+    thread: crate::vectors::ThreadState,
     record: LoadedRecord,
 }
 
@@ -1761,6 +1782,7 @@ impl LoadedRun {
             }
         };
         self.image = Some(image);
+        self.thread = crate::vectors::ThreadState::FRESH;
         self.enter(&image, plan, regs)
     }
 
@@ -1794,7 +1816,7 @@ impl LoadedRun {
         if !unsafe { (*EARLY_TABLES.get()).maps_loaded(root, frames, image) } {
             return Err("reason=loaded_root");
         }
-        let trap = enter_el0(plan, regs);
+        let trap = enter_el0(plan, regs, &mut self.thread);
         let stop = crate::vectors::loaded_stop(image, &trap, root);
         self.last = Some((trap, stop));
         Ok(stop)
@@ -1828,7 +1850,7 @@ mod user_stubs {
         ".global fos_el0_enter",
         ".global fos_el0_sync",
         "fos_el0_enter:",
-        "sub sp, sp, #128",
+        "sub sp, sp, #144",
         "stp x18, x19, [sp]",
         "stp x20, x21, [sp, #16]",
         "stp x22, x23, [sp, #32]",
@@ -1839,7 +1861,31 @@ mod user_stubs {
         "mrs x6, tpidr_el0",
         "stp x30, x5, [sp, #96]",
         "stp x6, x0, [sp, #112]", // X0 names X0..X30 to load, and to save at the trap
-        "msr tpidr_el0, xzr",
+        // X3 names the `ThreadState` to load, and to save at the trap
+        // (`fos-lsuqz`): TPIDR_EL0, FPCR, FPSR, then Q0..Q31 from byte 32.
+        "mrs x5, fpcr",
+        "stp x5, x3, [sp, #128]",
+        "ldp x5, x6, [x3]",
+        "msr tpidr_el0, x5",
+        "msr fpcr, x6",
+        "ldr x5, [x3, #16]",
+        "msr fpsr, x5",
+        "ldp q0, q1, [x3, #32]",
+        "ldp q2, q3, [x3, #64]",
+        "ldp q4, q5, [x3, #96]",
+        "ldp q6, q7, [x3, #128]",
+        "ldp q8, q9, [x3, #160]",
+        "ldp q10, q11, [x3, #192]",
+        "ldp q12, q13, [x3, #224]",
+        "ldp q14, q15, [x3, #256]",
+        "ldp q16, q17, [x3, #288]",
+        "ldp q18, q19, [x3, #320]",
+        "ldp q20, q21, [x3, #352]",
+        "ldp q22, q23, [x3, #384]",
+        "ldp q24, q25, [x3, #416]",
+        "ldp q26, q27, [x3, #448]",
+        "ldp q28, q29, [x3, #480]",
+        "ldp q30, q31, [x3, #512]",
         "msr sp_el0, x2",
         "msr elr_el1, x1",
         "msr spsr_el1, xzr",
@@ -1889,6 +1935,29 @@ mod user_stubs {
         "mrs x3, spsr_el1",
         "mrs x4, esr_el1",
         "mrs x5, far_el1",
+        "ldp x9, x6, [sp, #128]",
+        "mrs x7, tpidr_el0",
+        "mrs x10, fpcr",
+        "stp x7, x10, [x6]",
+        "mrs x7, fpsr",
+        "str x7, [x6, #16]",
+        "stp q0, q1, [x6, #32]",
+        "stp q2, q3, [x6, #64]",
+        "stp q4, q5, [x6, #96]",
+        "stp q6, q7, [x6, #128]",
+        "stp q8, q9, [x6, #160]",
+        "stp q10, q11, [x6, #192]",
+        "stp q12, q13, [x6, #224]",
+        "stp q14, q15, [x6, #256]",
+        "stp q16, q17, [x6, #288]",
+        "stp q18, q19, [x6, #320]",
+        "stp q20, q21, [x6, #352]",
+        "stp q22, q23, [x6, #384]",
+        "stp q24, q25, [x6, #416]",
+        "stp q26, q27, [x6, #448]",
+        "stp q28, q29, [x6, #480]",
+        "stp q30, q31, [x6, #512]",
+        "msr fpcr, x9",
         "ldp x18, x19, [sp]",
         "ldp x20, x21, [sp, #16]",
         "ldp x22, x23, [sp, #32]",
@@ -1897,7 +1966,7 @@ mod user_stubs {
         "ldp x28, x29, [sp, #80]",
         "ldp x30, x6, [sp, #96]",
         "ldr x7, [sp, #112]",
-        "add sp, sp, #128",
+        "add sp, sp, #144",
         "msr sp_el0, x6",
         "msr tpidr_el0, x7",
         "msr elr_el1, x30",
@@ -2247,6 +2316,7 @@ impl LoadedRun {
         match step {
             LoadedStep::ReadUser { va, dst } => self.read_user(va, dst),
             LoadedStep::WriteUser { va, src } => self.write_user(va, src),
+            LoadedStep::SetThreadPointer(_) => Err(Self::ORDER),
             LoadedStep::Stage { va, src } => self.stage(va, src),
             LoadedStep::Start(image) => {
                 let s = self.start(*image)?;
@@ -2394,4 +2464,40 @@ fn probe_nvme_if_present(
         }
         Ok(None) | Err(_) => {}
     }
+}
+
+/// Scrub raw firmware and hardware RNG inputs immediately after conditioning (`fos-4954o`).
+fn scrub_raw_entropy(fw: &mut Option<[u8; 32]>, rndr: &mut Option<[u64; 4]>) {
+    if let Some(buf) = fw.as_mut() {
+        crate::entropy::scrub_transfer_buffer(buf);
+    }
+    *fw = None;
+    if let Some(words) = rndr.as_mut() {
+        words.fill(0);
+    }
+    *rndr = None;
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Scrub an optional 32-byte handoff seed slot in place.
+fn scrub_opt_seed(slot: &mut Option<[u8; 32]>) {
+    if let Some(buf) = slot.as_mut() {
+        crate::entropy::scrub_transfer_buffer(buf);
+    }
+    *slot = None;
+}
+
+/// Enforce that Nucleus consumed and wiped the secret boot seed handoff (`fos-4954o`),
+/// and defensively scrub any leftover bytes on error paths before shutdown.
+fn finish_boot_seed(
+    entered: Result<(), &'static str>,
+    slot: &mut Option<[u8; 32]>,
+) -> Result<(), &'static str> {
+    let unwiped = slot.is_some();
+    scrub_opt_seed(slot);
+    entered?;
+    if unwiped {
+        return Err("reason=entropy_handoff_not_wiped");
+    }
+    Ok(())
 }

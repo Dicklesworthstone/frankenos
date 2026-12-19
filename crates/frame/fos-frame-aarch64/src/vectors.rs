@@ -43,6 +43,36 @@ pub struct UserTrap {
     pub regs: [u64; 31],
 }
 
+/// What a loaded program keeps across its calls besides the integer registers
+/// (`fos-lsuqz`), at the offsets `fos_el0_enter` and `fos_el0_sync` use: its
+/// thread pointer TPIDR_EL0, FPCR, FPSR and, from byte 32, Q0..Q31.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C, align(16))]
+pub struct ThreadState {
+    tpidr_el0: u64,
+    fpcr: u64,
+    fpsr: u64,
+    reserved: u64,
+    q: [[u64; 2]; 32],
+}
+
+impl ThreadState {
+    /// How every program starts.
+    pub const FRESH: Self = Self {
+        tpidr_el0: 0,
+        fpcr: 0,
+        fpsr: 0,
+        reserved: 0,
+        q: [[0; 2]; 32],
+    };
+}
+
+const _: () = assert!(
+    core::mem::offset_of!(ThreadState, fpsr) == 16
+        && core::mem::offset_of!(ThreadState, q) == 32
+        && size_of::<ThreadState>() == 544
+);
+
 /// One checked `ERET` to EL0t: user PC and `SP_EL0`, with X0..X30 loaded
 /// from the registers handed with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

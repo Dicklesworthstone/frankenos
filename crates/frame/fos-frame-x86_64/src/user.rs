@@ -13,7 +13,8 @@
 use fos_frame_api::trap::{
     AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
     HANDLE_REPLACE_OFFSET, Isa, LoadedImage, LoadedStop, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
-    UserReturnPlan, X86UserContext, linux_exit_status, linux_is_yield, loaded_call_resumes,
+    UserReturnPlan, X86UserContext, is_user_canonical, linux_exit_status, linux_is_yield,
+    loaded_call_resumes,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 
@@ -101,6 +102,52 @@ pub const R8: usize = 8;
 pub const R9: usize = 9;
 pub const R10: usize = 10;
 pub const R11: usize = 11;
+
+/// What a loaded program keeps across its calls besides the integer registers
+/// (`fos-lsuqz`): the x87 and SSE state as `FXSAVE64` stores it, and FS base,
+/// the thread pointer of the System V ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(16))]
+pub struct ThreadState {
+    fx: [u8; 512],
+    fs_base: u64,
+}
+
+impl ThreadState {
+    /// How every program starts: FCW 0x037F and MXCSR 0x1F80, the ABI's
+    /// initial control words, with every register zero.
+    pub const FRESH: Self = {
+        let mut fx = [0; 512];
+        (fx[0], fx[1]) = (0x7F, 0x03);
+        (fx[24], fx[25]) = (0x80, 0x1F);
+        Self { fx, fs_base: 0 }
+    };
+
+    pub fn fx_area(&mut self) -> *mut u8 {
+        self.fx.as_mut_ptr()
+    }
+
+    pub const fn fs_base(&self) -> u64 {
+        self.fs_base
+    }
+
+    /// Take a new FS base, or return false and keep the old one. Only a
+    /// canonical lower-half address is taken: `WRMSR` faults on a
+    /// non-canonical one, and the upper half is the kernel's.
+    pub const fn set_fs_base(&mut self, addr: u64) -> bool {
+        let taken = is_user_canonical(addr, AddrWidth::Bits48);
+        if taken {
+            self.fs_base = addr;
+        }
+        taken
+    }
+}
+
+impl Default for ThreadState {
+    fn default() -> Self {
+        Self::FRESH
+    }
+}
 
 /// One validated entry: the privilege-lowering instruction, user RIP, user
 /// RSP and initial RAX. SYSRET also leaves its checked RIP and flags in RCX and R11.
@@ -424,8 +471,9 @@ pub fn loaded_resume_linux(
 /// System V AMD64 registers (`RAX` nr; `RDI, RSI, RDX, R10, R8, R9` args).
 /// Anything else stops the program.
 pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
-    let valid_syscall =
-        trap.syndrome == SYSCALL_SYNDROME && trap.far == 0 && trap.status & !ARITHMETIC == USER_RFLAGS;
+    let valid_syscall = trap.syndrome == SYSCALL_SYNDROME
+        && trap.far == 0
+        && trap.status & !ARITHMETIC == USER_RFLAGS;
     if image.is_linux() {
         let site = valid_syscall
             .then(|| trap.pc.checked_sub(SYSCALL_LEN))
@@ -468,12 +516,7 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
             instruction,
             argument: trap.value,
             mask: trap.mask,
-            args: [
-                trap.regs[RDI],
-                trap.regs[RSI],
-                trap.regs[R8],
-                trap.regs[R9],
-            ],
+            args: [trap.regs[RDI], trap.regs[RSI], trap.regs[R8], trap.regs[R9]],
         },
         None => LoadedStop::Refused {
             pc: trap.pc,

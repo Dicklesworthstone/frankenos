@@ -153,6 +153,7 @@ impl BootCfg {
                         "wx" => LoadedDefect::WriteExecute,
                         "entry" => LoadedDefect::Entry,
                         "trap" => LoadedDefect::Trap,
+                        "divide" if !is_aarch64 => LoadedDefect::Divide,
                         "status" => LoadedDefect::Status,
                         _ => return Err(BootCfgError::InvalidFlag),
                     });
@@ -432,6 +433,16 @@ mod tests {
                 assert_eq!(parsed.probe_loaded, Some(defect));
             }
         }
+        assert_eq!(
+            BootCfg::parse(b"probe_loaded=divide", false)
+                .unwrap()
+                .probe_loaded,
+            Some(LoadedDefect::Divide)
+        );
+        assert_eq!(
+            BootCfg::parse(b"probe_loaded=divide", true),
+            Err(BootCfgError::InvalidFlag)
+        );
         for input in ["probe_loaded=1", "probe_loaded=", "probe_loaded=WX"] {
             assert_eq!(
                 BootCfg::parse(input.as_bytes(), false),

@@ -49,10 +49,55 @@ impl ConditionedSeed {
         out
     }
 
+    /// Derive a 32-byte secret seed separated by `purpose` from any other draw,
+    /// advancing `self.state` and scrubbing temporary state before returning.
+    pub fn derive_purpose_seed(&mut self, purpose: &[u8]) -> [u8; 32] {
+        let mut child = self.state;
+        mix_word(&mut child, 0, purpose.len() as u64);
+        for (i, chunk) in purpose.chunks(8).enumerate() {
+            let mut word = 0u64;
+            for (j, &b) in chunk.iter().enumerate() {
+                word |= u64::from(b) << (j * 8);
+            }
+            mix_word(&mut child, (i + 1) & 3, word);
+        }
+        for round in 0..4 {
+            let prev = child[(round + 3) & 3];
+            mix_word(&mut child, round, prev);
+        }
+        let mut derived = ConditionedSeed {
+            state: child,
+            provenance: self.provenance,
+        };
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&derived.next_u64().to_le_bytes());
+        }
+        derived.zeroize();
+        child.fill(0);
+        mix_word(
+            &mut self.state,
+            0,
+            (purpose.len() as u64) ^ 0xa5a5_5a5a_f0f0_0f0f,
+        );
+        for round in 0..4 {
+            let prev = self.state[(round + 3) & 3];
+            mix_word(&mut self.state, round, prev);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        out
+    }
+
     /// Explicitly scrub conditioned state bytes in place.
     pub fn zeroize(&mut self) {
         self.state.fill(0);
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for ConditionedSeed {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 

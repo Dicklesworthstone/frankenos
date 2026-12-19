@@ -277,6 +277,26 @@ fn fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps() {
         Ok(UserReturnPlan::CheckedIretqWithFixup)
     );
 
+    // FS base (`fos-lsuqz`): the whole lower half and nothing above it.
+    for (fs_base, plan) in [
+        (0, Ok(UserReturnPlan::Sysret)),
+        (0x0000_7FFF_FFFF_FFFF, Ok(UserReturnPlan::Sysret)),
+        (
+            0x0000_8000_0000_0000,
+            Err(TrapError::NonCanonicalAddress(0x0000_8000_0000_0000)),
+        ),
+        (
+            0xFFFF_8000_0000_0000,
+            Err(TrapError::KernelAddressInUserContext(0xFFFF_8000_0000_0000)),
+        ),
+    ] {
+        let context = X86UserContext {
+            fs_base,
+            ..valid_x86
+        };
+        assert_eq!(context.validate(AddrWidth::Bits48), plan, "{fs_base:#x}");
+    }
+
     // Kernel-half RIP, ring-0 CS, IOPL != 0, IF == 0, AC == 1 all fail closed!
     let mut kern_rip = valid_x86;
     kern_rip.rip = 0xFFFF_8000_0000_1000;
@@ -1862,6 +1882,7 @@ fn fos_jotdz_loaded_record_order_and_line() {
         refused: true,
         retired: true,
         killed: None,
+        linux: false,
     };
     assert!(!record.complete());
     assert_eq!(line(&record), Err("reason=loaded_incomplete"));
@@ -2007,7 +2028,12 @@ fn fos_jotdz_loaded_record_order_and_line() {
     assert!(lrec.complete());
     assert_eq!(
         line(&lrec).unwrap(),
-        "FOS_PROC:exit arch=x86_64 attempt=a-1 pages=4 yields=0 status=0 ok\n"
+        "FOS_PROC:exit arch=x86_64 attempt=a-1 pages=4 yields=0 status=0 personality=linux ok\n"
+    );
+    // fos-lsuqz: both lines say so, across the kill.
+    assert_eq!(
+        kill_line(&lrec).unwrap(),
+        "FOS_PROC:kill arch=x86_64 attempt=a-1 pages=4 yields=1 personality=linux ok\n"
     );
 }
 

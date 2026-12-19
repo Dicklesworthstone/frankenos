@@ -5882,6 +5882,11 @@ pub struct LoadedProgram<'a, I: LoadedIo = NoLoadedIo> {
     /// bootfs, A/B slot info/commit, and scoped `CON`/`NET`/`BLK`/`ext4`
     /// endpoints).
     pub services: Option<&'a mut I>,
+    /// One-shot secret boot entropy handoff slot from Frame (or an explicit
+    /// fixed seed in the simulator and host tests, `fos-4954o`). Nucleus
+    /// consumes and wipes the slot before expanding a per-boot `BootCsprng`;
+    /// `None` means no seed exists and `getrandom(2)` fails closed.
+    pub boot_entropy: Option<&'a mut Option<[u8; 32]>>,
 }
 
 /// A defect the loader puts into its own copy of the loaded program's ELF
@@ -5898,6 +5903,9 @@ pub enum LoadedDefect {
     /// The entry's instruction is undefined, so the program traps off the
     /// gateway (`reason=loaded_refused`).
     Trap,
+    /// The entry divides by zero, which x86_64 raises as a fault of its own
+    /// (`fos-yyv4z`, `reason=loaded_refused`). aarch64 has no such trap.
+    Divide,
     /// The first data byte is inverted, so the program's own check fails and
     /// it exits with that check's number (`reason=loaded_status`).
     Status,
@@ -5974,15 +5982,17 @@ impl LoadedDefect {
                 let (.., vaddr, _) = loads.find(|l| l.1 & PF_X == 0)?;
                 (24, &vaddr.to_le_bytes())
             }
-            Self::Trap => {
+            Self::Trap | Self::Divide => {
                 let (_, _, offset, vaddr, _) =
                     loads.find(|l| l.1 & PF_X != 0 && entry >= l.3 && entry - l.3 < l.4)?;
-                let undefined: &[u8] = match word(18, 2)? {
-                    62 => &[0x0F, 0x0B], // UD2
-                    183 => &[0; 4],      // UDF #0
+                let code: &[u8] = match (self, word(18, 2)?) {
+                    (Self::Trap, 62) => &[0x0F, 0x0B], // UD2
+                    (Self::Trap, 183) => &[0; 4],      // UDF #0
+                    // XOR EDX, EDX; XOR ECX, ECX; DIV ECX
+                    (Self::Divide, 62) => &[0x31, 0xD2, 0x31, 0xC9, 0xF7, 0xF1],
                     _ => return None,
                 };
-                (offset.checked_add(entry - vaddr)?, undefined)
+                (offset.checked_add(entry - vaddr)?, code)
             }
             Self::Status => {
                 let (_, _, offset, ..) = loads.find(|l| l.1 & PF_W != 0 && l.4 != 0)?;
@@ -6078,13 +6088,19 @@ impl ComposedProgram<'_> {
     }
 }
 
+impl Drop for ComposedProgram<'_> {
+    fn drop(&mut self) {
+        fos_kernel_crypto::sha256::wipe_bytes(&mut self.stack);
+    }
+}
+
 /// Validate `elf` for `isa` and lay out its window: each segment's file
 /// pages, zero past its file bytes, and the System V stack (`argc` 1,
-/// `argv[0]` [`LOADED_NAME`], no environment, `AT_RANDOM` naming 16 zero
-/// bytes and `AT_SYSINFO_EHDR` zero: there is no vDSO). The load bias is the
-/// window's base. Under `linux_personality` the pages between the program
-/// and the stack's guard are its anonymous memory, and the native gateway
-/// page and handles are never given to it (`FOS-INV-11`).
+/// `argv[0]` [`LOADED_NAME`], no environment, `AT_RANDOM` naming 16 bytes
+/// copied from `at_random` and `AT_SYSINFO_EHDR` zero: there is no vDSO).
+/// The load bias is the window's base. Under `linux_personality` the pages
+/// between the program and the stack's guard are its anonymous memory, and
+/// the native gateway page and handles are never given to it (`FOS-INV-11`).
 #[inline(never)]
 pub fn compose_loaded<'a>(
     elf: &'a [u8],
@@ -6092,6 +6108,7 @@ pub fn compose_loaded<'a>(
     window: LoadedWindow,
     linux_personality: bool,
     budget: &mut AllocBudget,
+    at_random: [u8; 16],
 ) -> Result<ComposedProgram<'a>, &'static str> {
     const SPAN: &str = "reason=loaded_span";
     const MEMORY: &str = "reason=loaded_memory";
@@ -6152,7 +6169,7 @@ pub fn compose_loaded<'a>(
     };
     let top = window.base + LoadedWindow::BYTES as u64;
     let initial =
-        elf_loader::build_initial_stack(&staged, top, &[LOADED_NAME], &[], 0, [0; 16], budget)
+        elf_loader::build_initial_stack(&staged, top, &[LOADED_NAME], &[], 0, at_random, budget)
             .map_err(|_| STACK)?;
     let len = top
         .checked_sub(initial.initial_sp)
@@ -6176,6 +6193,7 @@ pub fn compose_loaded<'a>(
     for &at in initial.argv_ptrs.as_slice() {
         put(at, LOADED_NAME.as_bytes())?;
     }
+    initial.write_random_bytes(&mut bytes).map_err(|_| STACK)?;
     for (i, word) in initial.words.as_slice().iter().enumerate() {
         put(initial.initial_sp + 8 * i as u64, &word.to_le_bytes())?;
     }
@@ -6481,6 +6499,19 @@ fn idle_until(
 /// one that exits is a fresh load into a fresh region with a fresh grant,
 /// which `init`'s supervisor admits (`fos-u1uu5`). `idle` waits for one
 /// timer interrupt.
+/// Consume and immediately wipe the secret boot entropy handoff slot, then
+/// derive a domain-separated `BootCsprng` for Nucleus user-space randomness (`fos-4954o`).
+fn consume_boot_csprng(
+    boot_entropy: Option<&mut Option<[u8; 32]>>,
+) -> Option<fos_kernel_crypto::csprng::BootCsprng> {
+    let slot = boot_entropy?;
+    let mut raw = fos_kernel_crypto::csprng::take_handoff_seed(slot).ok()?;
+    let derived =
+        fos_kernel_crypto::csprng::derive_boot_csprng_seed(&raw, b"nucleus.user-csprng.v1");
+    fos_kernel_crypto::sha256::wipe_bytes(&mut raw);
+    fos_kernel_crypto::csprng::BootCsprng::from_boot_seed(Some(derived)).ok()
+}
+
 fn run_loaded<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
     evidence: &mut EvidenceRuntime,
@@ -6496,14 +6527,22 @@ fn run_loaded<I: LoadedIo>(
         restart,
         linux_personality,
         mut services,
+        boot_entropy,
     } = program;
+    let mut boot_csprng = consume_boot_csprng(boot_entropy);
     let mut supervisor = match restart {
         Some(sink) => LoadedSupervisor::boxed(elf, sink, budget)?,
         None => Vec::new(),
     };
     let killed = if let Some(supervisor) = supervisor.first_mut() {
         let rights = supervisor.start(sched, idle, budget)?;
-        let composed = compose_loaded(elf, isa, window, linux_personality, budget)?;
+        let mut proc_rng = boot_csprng
+            .as_mut()
+            .map(|b| b.spawn_process_rng(KILLED_THREAD, b"nucleus.proc.v1"));
+        let at_random = proc_rng
+            .as_mut()
+            .map_or([0u8; 16], fos_kernel_crypto::csprng::ProcessCsprng::fill_at_random);
+        let composed = compose_loaded(elf, isa, window, linux_personality, budget, at_random)?;
         let inst = if linux_personality {
             run_linux_instance(
                 sched,
@@ -6515,9 +6554,11 @@ fn run_loaded<I: LoadedIo>(
                 (rights, Some(supervisor)),
                 None,
                 services.as_deref_mut(),
+                proc_rng,
                 budget,
             )?
         } else {
+            drop(proc_rng);
             run_instance(
                 sched,
                 evidence,
@@ -6538,7 +6579,13 @@ fn run_loaded<I: LoadedIo>(
         Some(supervisor) => (supervisor.start(sched, idle, budget)?, Some(supervisor)),
         None => (MAILBOX_RIGHTS, None),
     };
-    let composed = compose_loaded(elf, isa, window, linux_personality, budget)?;
+    let mut proc_rng = boot_csprng
+        .as_mut()
+        .map(|b| b.spawn_process_rng(LOADED_THREAD, b"nucleus.proc.v1"));
+    let at_random = proc_rng
+        .as_mut()
+        .map_or([0u8; 16], fos_kernel_crypto::csprng::ProcessCsprng::fill_at_random);
+    let composed = compose_loaded(elf, isa, window, linux_personality, budget, at_random)?;
     let dead = killed.map(|instance| DeadInstance {
         handles: instance.handles,
         extra_handles: instance.extra_handles,
@@ -6554,9 +6601,11 @@ fn run_loaded<I: LoadedIo>(
             supervised,
             dead,
             services,
+            proc_rng,
             budget,
         )?
     } else {
+        drop(proc_rng);
         run_instance(
             sched,
             evidence,
@@ -10134,7 +10183,7 @@ struct LinuxProcState {
     mmap_used: [u64; LOADED_WINDOW.div_ceil(64)],
     cwd: [u8; 64],
     cwd_len: u8,
-    prng_state: u64,
+    csprng: Option<fos_kernel_crypto::csprng::ProcessCsprng>,
     clock_ticks: u64,
     sigmask: u64,
     fs_base: u64,
@@ -10252,6 +10301,7 @@ fn alloc_linux_proc_state(
     brk_limit: u64,
     (mmap_base, mmap_pages): (u64, u16),
     os_release: Option<&[u8]>,
+    csprng: Option<fos_kernel_crypto::csprng::ProcessCsprng>,
     budget: &mut AllocBudget,
 ) -> Result<Vec<LinuxProcState>, &'static str> {
     let warden = KernelWarden::init(os_release, pid, budget)?;
@@ -10291,7 +10341,7 @@ fn alloc_linux_proc_state(
         mmap_used: [0; LOADED_WINDOW.div_ceil(64)],
         cwd: [0u8; 64],
         cwd_len: 0,
-        prng_state: 0xF05B_007E_0000_0001u64 ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        csprng,
         clock_ticks: 0,
         sigmask: 0,
         fs_base: 0,
@@ -13962,9 +14012,16 @@ fn linux_arch_prctl(
     addr: u64,
 ) -> Result<i64, &'static str> {
     match code {
+        // Frame installs it for every later entry (`fos-lsuqz`).
         linux_abi::x86_64::arch_prctl::ARCH_SET_FS => {
-            proc.fs_base = addr;
-            Ok(0)
+            match enter(LoadedStep::SetThreadPointer(addr))? {
+                LoadedStop::MemoryOk(_) => {
+                    proc.fs_base = addr;
+                    Ok(0)
+                }
+                LoadedStop::MemoryDenied => Ok(-LINUX_EPERM),
+                _ => Err("reason=loaded_memory"),
+            }
         }
         linux_abi::x86_64::arch_prctl::ARCH_GET_FS => {
             let wire = proc.fs_base.to_le_bytes();
@@ -15218,6 +15275,19 @@ fn linux_dispatch_syscall<I: LoadedIo>(
         ),
         LinuxSyscall::Munmap => linux_munmap(enter, proc, args[0], args[1]),
         LinuxSyscall::Getrandom => {
+            // Published `getrandom(2)` flag bits: GRND_NONBLOCK (1), GRND_RANDOM (2), GRND_INSECURE (4).
+            const GRND_NONBLOCK: u64 = 0x0001;
+            const GRND_RANDOM: u64 = 0x0002;
+            const GRND_INSECURE: u64 = 0x0004;
+            let flags = args[2];
+            if (flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) != 0
+                || (flags & (GRND_RANDOM | GRND_INSECURE)) == (GRND_RANDOM | GRND_INSECURE)
+            {
+                return Ok(-LINUX_EINVAL);
+            }
+            if proc.csprng.is_none() {
+                return Ok(-LINUX_EAGAIN);
+            }
             let len = usize::try_from(args[1]).unwrap_or(256).min(256);
             if len == 0 {
                 return Ok(0);
@@ -15225,19 +15295,19 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             let Some(mut tmp) = alloc_zeroed_buf(len, budget) else {
                 return Ok(-LINUX_ENOMEM);
             };
-            for byte in tmp.iter_mut() {
-                // Deterministic xorshift64* stream seeded per zone instance.
-                let mut x = proc.prng_state;
-                x ^= x >> 12;
-                x ^= x << 25;
-                x ^= x >> 27;
-                proc.prng_state = x;
-                *byte = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
-            }
-            match linux_write_user(enter, args[0], &tmp)? {
-                Ok(()) => Ok(len as i64),
-                Err(errno) => Ok(errno),
-            }
+            let res = match fos_kernel_crypto::csprng::getrandom_checked(
+                proc.csprng.as_mut(),
+                &mut tmp,
+            ) {
+                Ok(n) => match linux_write_user(enter, args[0], &tmp[..n])? {
+                    Ok(()) => Ok(n as i64),
+                    Err(errno) => Ok(errno),
+                },
+                Err(fos_kernel_crypto::csprng::CsprngError::NoEntropySeed) => Ok(-LINUX_EAGAIN),
+                Err(fos_kernel_crypto::csprng::CsprngError::RequestTooLarge) => Ok(-LINUX_EINVAL),
+            };
+            fos_kernel_crypto::sha256::wipe_bytes(&mut tmp);
+            res
         }
         LinuxSyscall::Openat => linux_openat(
             enter, proc, services, isa, args[0], args[1], args[2], budget,
@@ -15738,6 +15808,7 @@ fn run_linux_instance<I: LoadedIo>(
     (rights, mut supervisor): (Rights, Option<&mut LoadedSupervisor<'_>>),
     dead: Option<DeadInstance>,
     mut services: Option<&mut I>,
+    csprng: Option<fos_kernel_crypto::csprng::ProcessCsprng>,
     budget: &mut AllocBudget,
 ) -> Result<Instance, &'static str> {
     const REGION: &str = "reason=loaded_region";
@@ -15790,6 +15861,7 @@ fn run_linux_instance<I: LoadedIo>(
         brk_base,
         mmap,
         services.as_deref().and_then(|s| s.os_release()),
+        csprng,
         budget,
     )?;
     sched
@@ -17197,9 +17269,14 @@ mod tests {
     }
 
     /// The image and the window's bytes once every piece is staged.
-    fn composed_window(elf: &[u8], isa: TargetIsa, linux: bool) -> (LoadedImage, Vec<u8>) {
+    fn composed_window(
+        elf: &[u8],
+        isa: TargetIsa,
+        linux: bool,
+        at_random: [u8; 16],
+    ) -> (LoadedImage, Vec<u8>) {
         let budget = &mut AllocBudget::unlimited();
-        let program = compose_loaded(elf, isa, WINDOW, linux, budget).unwrap();
+        let program = compose_loaded(elf, isa, WINDOW, linux, budget, at_random).unwrap();
         let (mut bytes, mut staged) = (Vec::new(), false);
         program
             .stage(&mut |step| match step {
@@ -17214,7 +17291,15 @@ mod tests {
     #[test]
     fn loaded_program_pages_and_stack_are_composed_exactly() {
         let elf = three_segment_elf(62, 6);
-        let (image, bytes) = composed_window(&elf, TargetIsa::X86_64, false);
+        let at_random_a: [u8; 16] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xFF, 0x10,
+        ];
+        let at_random_b: [u8; 16] = [
+            0xF0, 0xE1, 0xD2, 0xC3, 0xB4, 0xA5, 0x96, 0x87, 0x78, 0x69, 0x5A, 0x4B, 0x3C, 0x2D,
+            0x1E, 0x0F,
+        ];
+        let (image, bytes) = composed_window(&elf, TargetIsa::X86_64, false, at_random_a);
         let bytes = bytes.as_slice();
         assert_eq!(bytes.len(), LoadedWindow::BYTES);
         let base = WINDOW.base;
@@ -17232,7 +17317,7 @@ mod tests {
         assert_eq!(spans, segments);
         // The same program under `Linux` also maps every page up to the
         // stack's guard, zero, as its anonymous memory.
-        let (linux, linux_bytes) = composed_window(&elf, TargetIsa::X86_64, true);
+        let (linux, linux_bytes) = composed_window(&elf, TargetIsa::X86_64, true, at_random_b);
         let spans: std::vec::Vec<_> = linux.image_spans().collect();
         let pool = LOADED_WINDOW - LOADED_STACK_PAGES - 1 - 4;
         assert_eq!(spans[..3], segments);
@@ -17277,14 +17362,19 @@ mod tests {
         assert_eq!(auxv[&9], image.entry, "AT_ENTRY");
         assert_eq!(auxv[&33], 0, "AT_SYSINFO_EHDR: no vDSO");
         let random = (auxv[&25] - base) as usize;
-        assert_eq!(bytes[random..random + 16], [0; 16]);
+        assert_eq!(bytes[random..random + 16], at_random_a);
+        assert_eq!(linux_bytes[random..random + 16], at_random_b);
+        assert_ne!(
+            bytes[random..random + 16],
+            linux_bytes[random..random + 16]
+        );
     }
 
     #[test]
     fn loaded_program_refuses_foreign_or_unsafe_images_before_running() {
         let budget = &mut AllocBudget::unlimited();
         let compose = |elf: &[u8], isa, budget: &mut AllocBudget| {
-            compose_loaded(elf, isa, WINDOW, false, budget).map(|program| program.image)
+            compose_loaded(elf, isa, WINDOW, false, budget, [0x5A; 16]).map(|program| program.image)
         };
         let x86 = three_segment_elf(62, 6);
         assert!(compose(&x86, TargetIsa::X86_64, budget).is_ok());
@@ -17319,7 +17409,8 @@ mod tests {
         assert_eq!(image.page_count(), LOADED_WINDOW - 1);
         assert_eq!(image.access(image.stack - 1), None, "the stack's guard");
         // It then has no anonymous memory under `Linux`, and still composes.
-        let linux = compose_loaded(&fits, TargetIsa::X86_64, WINDOW, true, budget).unwrap();
+        let linux =
+            compose_loaded(&fits, TargetIsa::X86_64, WINDOW, true, budget, [0x5A; 16]).unwrap();
         assert_eq!(
             (linux.mmap, linux.image.page_count()),
             ((0, 0), LOADED_WINDOW - 1)
@@ -17371,14 +17462,23 @@ mod tests {
             assert_eq!(bytes[0x2000], !b'd');
             assert_eq!(bytes[0x2001..0x2018], b"data-initial-0123456789!"[1..]);
         }
-        // No copy for a machine without an undefined instruction here, or
-        // for an image whose program headers are cut off.
+        // No copy for a machine without an undefined instruction here, for a
+        // division on one where it does not trap, or for an image whose
+        // program headers are cut off.
         assert_eq!(LoadedDefect::Trap.apply(&three_segment_elf(3, 6)), None);
+        assert_eq!(LoadedDefect::Divide.apply(&three_segment_elf(183, 6)), None);
         let elf = three_segment_elf(62, 6);
+        let divide = LoadedDefect::Divide.apply(&elf).unwrap();
+        assert_eq!(divide[0x1010..0x1016], [0x31, 0xD2, 0x31, 0xC9, 0xF7, 0xF1]);
+        assert_eq!(
+            (&divide[..0x1010], &divide[0x1016..]),
+            (&elf[..0x1010], &elf[0x1016..])
+        );
         for defect in [
             LoadedDefect::WriteExecute,
             LoadedDefect::Entry,
             LoadedDefect::Trap,
+            LoadedDefect::Divide,
             LoadedDefect::Status,
         ] {
             assert_eq!(defect.apply(&elf[..64]), None, "{defect:?}");
@@ -18004,6 +18104,7 @@ mod tests {
                     }
                     return Ok(LoadedStop::MemoryOk(src.len()));
                 }
+                LoadedStep::SetThreadPointer(_) => return Err("reason=loaded_order"),
                 LoadedStep::Stage { va, src } => {
                     assert!(live_image.is_none());
                     return stage_into(ram, &mut staged, va, src);
@@ -18037,6 +18138,7 @@ mod tests {
             next.next().copied().ok_or("reason=script_ended")
         };
         // The heap's pages, as the loader passes them.
+        let mut boot_seed = Some([0xA5u8; 32]);
         let result = run_programs(
             HEAP_PAGES,
             &mut |id| {
@@ -18060,6 +18162,7 @@ mod tests {
                 restart: restart.then_some(&mut audit as &mut SupervisionSink<'_>),
                 linux_personality: false,
                 services,
+                boot_entropy: Some(&mut boot_seed),
             }),
         );
         drop(loaded);
@@ -18523,6 +18626,13 @@ mod tests {
                         }
                         return Ok(LoadedStop::MemoryOk(src.len()));
                     }
+                    LoadedStep::SetThreadPointer(addr) => {
+                        return Ok(if addr >> 47 == 0 {
+                            LoadedStop::MemoryOk(0)
+                        } else {
+                            LoadedStop::MemoryDenied
+                        });
+                    }
                     LoadedStep::Stage { va, src } => {
                         assert!(live_image.is_none());
                         return stage_into(ram, &mut staged, va, src);
@@ -18561,6 +18671,7 @@ mod tests {
                 assert!(line.seq == records && region.is_some(), "{line:?}");
                 Ok(())
             };
+            let mut boot_seed = Some([0x3Cu8; 32]);
             let result = run_programs(
                 HEAP_PAGES,
                 &mut |id| {
@@ -18581,8 +18692,10 @@ mod tests {
                     restart: restart.then_some(&mut audit as &mut SupervisionSink<'_>),
                     linux_personality: true,
                     services,
+                    boot_entropy: Some(&mut boot_seed),
                 }),
             );
+            assert!(result.is_err() || boot_seed.is_none());
             drop(loaded);
             // A complete supervised boot's last record is the stop. A program
             // that exits without yielding was never ready, so it has seven.
@@ -18929,7 +19042,7 @@ mod tests {
         let p_wit = put_str(&mut posix_elf, 0x60, b"/proc/self/witness\0");
         let p_tam = put_str(&mut posix_elf, 0x80, b"/data/tamper\0");
         let p_pipe_msg = put_str(&mut posix_elf, 0xA0, b"PIPE-DUP3-OK");
-        let p_fs_val = 0x1234_5678_9ABC_DEF0u64;
+        let p_fs_val = WINDOW.base + 0x1238;
         // Fill 2000 bytes at offset 0x200 (multi-chunk > 512B MAX_LOADED_IO!) for write+readback.
         for i in 0..2000usize {
             posix_elf[0x2000 + 0x200 + i] = ((i * 13 + 7) & 0xFF) as u8;
@@ -19005,7 +19118,8 @@ mod tests {
             lsys(0, [3, va_pbuf, 32, 0, 0, 0], None, false),
             lsys(0, [3, va_pbuf, 32, 0, 0, 0], None, false),
             lsys(3, [3, 0, 0, 0, 0, 0], None, false),
-            // ioctl(1, 0x5401, 0) -> -ENOTTY; clock_gettime monotonic x2; arch_prctl SET/GET FS
+            // ioctl(1, 0x5401, 0) -> -ENOTTY; clock_gettime monotonic x2; arch_prctl SET FS, a
+            // SET FS Frame refuses (-EPERM, the old value stays), GET FS
             lsys(16, [1, 0x5401, 0, 0, 0, 0], None, false),
             lsys(228, [1, va_ts1, 0, 0, 0, 0], None, false),
             lsys(228, [1, va_ts2, 0, 0, 0, 0], None, false),
@@ -19014,6 +19128,19 @@ mod tests {
                 [
                     linux_abi::x86_64::arch_prctl::ARCH_SET_FS,
                     p_fs_val,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                None,
+                false,
+            ),
+            lsys(
+                158,
+                [
+                    linux_abi::x86_64::arch_prctl::ARCH_SET_FS,
+                    0xFFFF_8000_0000_0000,
                     0,
                     0,
                     0,
@@ -19056,6 +19183,7 @@ mod tests {
         assert_eq!(pres, Ok(()));
         assert!(pseen.contains(&Seen::Linux(2000)));
         assert!(pseen.contains(&Seen::Linux((-LINUX_ENOTTY) as u64)));
+        assert!(pseen.contains(&Seen::Linux((-LINUX_EPERM) as u64)));
         let p_slice = |va: u64, len: usize| {
             let off = (va - WINDOW.base) as usize;
             &p_ram[off..off + len]
@@ -20272,6 +20400,273 @@ mod tests {
             0xCAFE_0002
         );
 
+        // `fos-4954o` (`GFT.03 G1`): boot-conditioned CSPRNG for `AT_RANDOM` and `getrandom(2)`.
+        // Proves: (1) two seeds give different streams, (2) same seed gives identical stream,
+        // (3) two instances in one boot differ (`AT_RANDOM` and `getrandom`), (4) handoff slot
+        // is wiped in place, (5) missing seed is refused with `-EAGAIN` without fallback,
+        // (6) invalid flags return `-EINVAL`, on BOTH x86_64 and aarch64.
+        let run_entropy_probe = |elf_bytes: &[u8],
+                                 isa: TargetIsa,
+                                 restart: bool,
+                                 seed_opt: Option<&mut Option<[u8; 32]>>,
+                                 script: &[LoadedStop]|
+         -> (
+            Result<(), &'static str>,
+            std::vec::Vec<Seen>,
+            std::vec::Vec<[u8; 16]>,
+            std::vec::Vec<[u8; 32]>,
+        ) {
+            let mut seen = std::vec::Vec::new();
+            let mut at_randoms = std::vec::Vec::new();
+            let mut getrandoms = std::vec::Vec::new();
+            let mut marker = std::string::String::new();
+            let mut visits = [0; 2];
+            let mut fixed = fixed_stop;
+            let mut next = script.iter();
+            let mut live_image: Option<LoadedImage> = None;
+            let mut ram = Vec::new();
+            let mut staged = false;
+            let mut loaded = |step: LoadedStep<'_>| {
+                match step {
+                    LoadedStep::ReadUser { va, dst } => {
+                        let img = live_image.ok_or("reason=loaded_order")?;
+                        let Some(off) = img.user_slice_offset(WINDOW, va, dst.len(), false) else {
+                            return Ok(LoadedStop::MemoryDenied);
+                        };
+                        if !dst.is_empty() {
+                            dst.copy_from_slice(&ram[off..off + dst.len()]);
+                        }
+                        return Ok(LoadedStop::MemoryOk(dst.len()));
+                    }
+                    LoadedStep::WriteUser { va, src } => {
+                        let img = live_image.ok_or("reason=loaded_order")?;
+                        let Some(off) = img.user_slice_offset(WINDOW, va, src.len(), true) else {
+                            return Ok(LoadedStop::MemoryDenied);
+                        };
+                        if !src.is_empty() {
+                            ram[off..off + src.len()].copy_from_slice(src);
+                        }
+                        return Ok(LoadedStop::MemoryOk(src.len()));
+                    }
+                    LoadedStep::Stage { va, src } => {
+                        return stage_into(&mut ram, &mut staged, va, src);
+                    }
+                    LoadedStep::Start(image) => {
+                        assert!(core::mem::take(&mut staged));
+                        let sp_off = (image.sp - WINDOW.base) as usize;
+                        let word = |idx: usize| {
+                            u64::from_le_bytes(
+                                ram[sp_off + 8 * idx..sp_off + 8 * idx + 8]
+                                    .try_into()
+                                    .unwrap(),
+                            )
+                        };
+                        let mut i = 4;
+                        let mut at_rand = None;
+                        while word(i) != 0 {
+                            if word(i) == 25 {
+                                let at = (word(i + 1) - WINDOW.base) as usize;
+                                at_rand = Some(ram[at..at + 16].try_into().unwrap());
+                            }
+                            i += 2;
+                        }
+                        at_randoms.push(at_rand.expect("AT_RANDOM must be present"));
+                        let rand_off = (b_rand - WINDOW.base) as usize;
+                        ram[rand_off..rand_off + 32].fill(0xCC);
+                        live_image = Some(*image);
+                        seen.push(Seen::Start);
+                    }
+                    LoadedStep::AfterLinuxSyscall(ret) => seen.push(Seen::Linux(ret)),
+                    LoadedStep::Kill => {
+                        let rand_off = (b_rand - WINDOW.base) as usize;
+                        getrandoms.push(ram[rand_off..rand_off + 32].try_into().unwrap());
+                        live_image = None;
+                        seen.push(Seen::Kill);
+                        return Ok(LoadedStop::Retired);
+                    }
+                    LoadedStep::Retire => {
+                        let rand_off = (b_rand - WINDOW.base) as usize;
+                        getrandoms.push(ram[rand_off..rand_off + 32].try_into().unwrap());
+                        live_image = None;
+                        seen.push(Seen::Retire);
+                        return Ok(LoadedStop::Retired);
+                    }
+                    _ => return Err("reason=loaded_order"),
+                }
+                next.next().copied().ok_or("reason=script_ended")
+            };
+            let mut audit = |_: &SerialAuditLine, _: Option<RegionId>| Ok(());
+            let res = run_programs::<NoLoadedIo>(
+                HEAP_PAGES,
+                &mut |id| {
+                    visits[id] += 1;
+                    Ok(visits[id])
+                },
+                &mut marker,
+                None,
+                Some(UserProgram {
+                    enter: &mut fixed,
+                    handoff: None,
+                }),
+                Some(LoadedProgram {
+                    enter: &mut loaded,
+                    window: WINDOW,
+                    elf: elf_bytes,
+                    isa,
+                    restart: restart.then_some(&mut audit as &mut SupervisionSink<'_>),
+                    linux_personality: true,
+                    services: None,
+                    boot_entropy: seed_opt,
+                }),
+            );
+            (res, seen, at_randoms, getrandoms)
+        };
+        let x86_rand_restart_script = [
+            // Instance 1: getrandom(b_rand, 32, 0) -> 32, invalid flags -> -EINVAL, yield -> kill.
+            lsys(318, [b_rand, 32, 0, 0, 0, 0], None, false),
+            lsys(318, [b_rand, 32, 0x80, 0, 0, 0], None, false),
+            lsys(318, [b_rand, 32, 0x06, 0, 0, 0], None, false),
+            lsys(24, [0; 6], None, true),
+            // Instance 2: getrandom(b_rand, 32, 0) -> 32, exit_group(0).
+            lsys(318, [b_rand, 32, 0, 0, 0, 0], None, false),
+            lsys(231, [0; 6], Some(0), false),
+        ];
+        let mut seed_a1 = Some([0x11u8; 32]);
+        let (r_a1, s_a1, at_a1, gr_a1) = run_entropy_probe(
+            &linux_elf,
+            TargetIsa::X86_64,
+            true,
+            Some(&mut seed_a1),
+            &x86_rand_restart_script,
+        );
+        assert_eq!(r_a1, Ok(()));
+        assert_eq!(seed_a1, None, "boot entropy handoff slot must be wiped");
+        assert_eq!(
+            s_a1,
+            [
+                Seen::Start,
+                Seen::Linux(32),
+                Seen::Linux((-LINUX_EINVAL) as u64),
+                Seen::Linux((-LINUX_EINVAL) as u64),
+                Seen::Kill,
+                Seen::Start,
+                Seen::Linux(32),
+                Seen::Retire,
+            ]
+        );
+        assert_eq!(at_a1.len(), 2);
+        assert_eq!(gr_a1.len(), 2);
+        assert_ne!(at_a1[0], [0u8; 16]);
+        assert_ne!(at_a1[1], [0u8; 16]);
+        assert_ne!(at_a1[0], at_a1[1], "two instances in one boot must differ (AT_RANDOM)");
+        assert_ne!(gr_a1[0], [0u8; 32]);
+        assert_ne!(gr_a1[1], [0u8; 32]);
+        assert_ne!(gr_a1[0], gr_a1[1], "two instances in one boot must differ (getrandom)");
+        assert_ne!(&gr_a1[0][..16], &at_a1[0][..], "AT_RANDOM and getrandom must be independent");
+
+        // Same boot seed -> deterministic identical AT_RANDOM and getrandom streams.
+        let mut seed_a2 = Some([0x11u8; 32]);
+        let (r_a2, _, at_a2, gr_a2) = run_entropy_probe(
+            &linux_elf,
+            TargetIsa::X86_64,
+            true,
+            Some(&mut seed_a2),
+            &x86_rand_restart_script,
+        );
+        assert_eq!(r_a2, Ok(()));
+        assert_eq!(seed_a2, None);
+        assert_eq!(at_a2, at_a1);
+        assert_eq!(gr_a2, gr_a1);
+
+        // Different boot seed -> different AT_RANDOM and getrandom streams for both instances.
+        let mut seed_b = Some([0x22u8; 32]);
+        let (r_b, _, at_b, gr_b) = run_entropy_probe(
+            &linux_elf,
+            TargetIsa::X86_64,
+            true,
+            Some(&mut seed_b),
+            &x86_rand_restart_script,
+        );
+        assert_eq!(r_b, Ok(()));
+        assert_eq!(seed_b, None);
+        assert_ne!(at_b[0], at_a1[0]);
+        assert_ne!(at_b[1], at_a1[1]);
+        assert_ne!(gr_b[0], gr_a1[0]);
+        assert_ne!(gr_b[1], gr_a1[1]);
+
+        // Missing seed (`None` and `Some(&mut None)`) -> getrandom MUST fail closed with -EAGAIN!
+        let missing_seed_script = [
+            lsys(318, [b_rand, 32, 0, 0, 0, 0], None, false),
+            lsys(318, [b_rand, 0, 0, 0, 0, 0], None, false),
+            lsys(318, [b_rand, 32, 0x04, 0, 0, 0], None, false), // GRND_INSECURE still fails closed
+            lsys(231, [0; 6], Some(0), false),
+        ];
+        for use_some_none in [false, true] {
+            let mut empty_slot: Option<[u8; 32]> = None;
+            let (r_m, s_m, at_m, gr_m) = run_entropy_probe(
+                &linux_elf,
+                TargetIsa::X86_64,
+                false,
+                use_some_none.then_some(&mut empty_slot),
+                &missing_seed_script,
+            );
+            assert_eq!(r_m, Ok(()));
+            assert_eq!(
+                s_m,
+                [
+                    Seen::Start,
+                    Seen::Linux((-LINUX_EAGAIN) as u64),
+                    Seen::Linux((-LINUX_EAGAIN) as u64),
+                    Seen::Linux((-LINUX_EAGAIN) as u64),
+                    Seen::Retire,
+                ]
+            );
+            assert_eq!(at_m, [[0u8; 16]]);
+            assert_eq!(gr_m, [[0xCCu8; 32]], "refused getrandom must not overwrite user buffer");
+        }
+
+        // AArch64 getrandom (nr=278): seeded determinism, distinctness, and missing-seed refusal.
+        let arm_rand_script = [
+            lsys(278, [b_rand, 32, 0, 0, 0, 0], None, false),
+            lsys(94, [0; 6], Some(0), false),
+        ];
+        let mut arm_seed_1 = Some([0x33u8; 32]);
+        let mut arm_seed_2 = Some([0x44u8; 32]);
+        let (ra1, sa1, ata1, gra1) = run_entropy_probe(
+            &arm_elf,
+            TargetIsa::Aarch64,
+            false,
+            Some(&mut arm_seed_1),
+            &arm_rand_script,
+        );
+        let (ra2, _, ata2, gra2) = run_entropy_probe(
+            &arm_elf,
+            TargetIsa::Aarch64,
+            false,
+            Some(&mut arm_seed_2),
+            &arm_rand_script,
+        );
+        let (ram_res, sam_seen, _, gram_buf) = run_entropy_probe(
+            &arm_elf,
+            TargetIsa::Aarch64,
+            false,
+            None,
+            &arm_rand_script,
+        );
+        assert_eq!(ra1, Ok(()));
+        assert_eq!(ra2, Ok(()));
+        assert_eq!(ram_res, Ok(()));
+        assert_eq!(arm_seed_1, None);
+        assert_eq!(arm_seed_2, None);
+        assert_eq!(sa1, [Seen::Start, Seen::Linux(32), Seen::Retire]);
+        assert_ne!(ata1[0], ata2[0]);
+        assert_ne!(gra1[0], gra2[0]);
+        assert_eq!(
+            sam_seen,
+            [Seen::Start, Seen::Linux((-LINUX_EAGAIN) as u64), Seen::Retire]
+        );
+        assert_eq!(gram_buf, [[0xCCu8; 32]]);
+
         // `fos-edx4x` (`NUC.12` / `FOS-INV-33`): native audit-degraded wiring to dispatcher & Warden.
         // 1. End-to-end Enforce mode succeeds and emits exact drops + refusal + gap-clear + recovery markers.
         let mut enforce_marker = std::string::String::new();
@@ -20760,11 +21155,11 @@ mod tests {
         let elf = three_segment_elf(62, 6);
         // Every allocation of composition is charged, the stack's once.
         let counted = &mut AllocBudget::unlimited();
-        compose_loaded(&elf, TargetIsa::X86_64, WINDOW, false, counted).unwrap();
+        compose_loaded(&elf, TargetIsa::X86_64, WINDOW, false, counted, [0x5A; 16]).unwrap();
         let reasons: std::vec::Vec<_> = (1..=counted.allocations)
             .map(|nth| {
                 let short = &mut AllocBudget::fail_on(nth);
-                compose_loaded(&elf, TargetIsa::X86_64, WINDOW, false, short)
+                compose_loaded(&elf, TargetIsa::X86_64, WINDOW, false, short, [0x5A; 16])
                     .map(|_| ())
                     .unwrap_err()
             })

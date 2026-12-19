@@ -1081,6 +1081,25 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     );
     let mut seed = condition_boot_entropy(None, Some([11, 22, 33, 44])).unwrap();
     assert_ne!(seed.next_u64(), seed.next_u64());
+    // fos-4954o: purpose-separated seed derivation is distinct per purpose, across calls,
+    // and across different boot inputs, and deterministic for identical inputs.
+    let mut s_a = condition_boot_entropy(None, Some([11, 22, 33, 44])).unwrap();
+    let mut s_b = condition_boot_entropy(None, Some([11, 22, 33, 44])).unwrap();
+    let mut s_c = condition_boot_entropy(None, Some([11, 22, 33, 45])).unwrap();
+    let p1 = s_a.derive_purpose_seed(b"frame.nucleus.csprng.v1");
+    let p1_same = s_b.derive_purpose_seed(b"frame.nucleus.csprng.v1");
+    let p1_other_boot = s_c.derive_purpose_seed(b"frame.nucleus.csprng.v1");
+    let p2_same_tag_next = s_a.derive_purpose_seed(b"frame.nucleus.csprng.v1");
+    let p2_other_tag = s_b.derive_purpose_seed(b"frame.other.purpose.v1");
+    assert_eq!(p1, p1_same);
+    assert_ne!(p1, [0u8; 32]);
+    assert_ne!(p1, p1_other_boot);
+    assert_ne!(p1, p2_same_tag_next);
+    assert_ne!(p1, p2_other_tag);
+    assert_ne!(p2_same_tag_next, p2_other_tag);
+    let mut scratch = p1;
+    fos_frame_aarch64::entropy::scrub_transfer_buffer(&mut scratch);
+    assert_eq!(scratch, [0u8; 32]);
     seed.zeroize();
 
     let line = format_marker("ready", "frm03-acpi-1", "granule=4096", true).unwrap();

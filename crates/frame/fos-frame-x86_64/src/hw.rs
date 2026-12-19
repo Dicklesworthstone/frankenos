@@ -38,6 +38,8 @@ const MSR_IA32_EFER: u32 = 0xC000_0080;
 const MSR_IA32_STAR: u32 = 0xC000_0081;
 const MSR_IA32_LSTAR: u32 = 0xC000_0082;
 const MSR_IA32_FMASK: u32 = 0xC000_0084;
+const MSR_IA32_FS_BASE: u32 = 0xC000_0100;
+const MSR_IA32_GS_BASE: u32 = 0xC000_0101;
 const MSR_X2APIC_EOI: u32 = 0x80B;
 const MSR_X2APIC_SVR: u32 = 0x80F;
 // Intel SDM vol. 4, IA32_X2APIC_IRR0..7. Each MSR exposes 32 vector bits.
@@ -200,12 +202,13 @@ fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
     true
 }
 
-/// `#UD` and `#GP` from ring 3 end the program with a typed trap that no step
-/// accepts. In the kernel they are fatal: emit a fail marker and power off.
+/// `#UD`, `#GP` and the other faults ring 3 can raise end the program with a
+/// typed trap that no step accepts. In the kernel they are fatal: emit a fail
+/// marker and power off.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "sysv64" fn fos_x86_fault_handler(frame: *mut PfFrame, vector: u64) {
-    // SAFETY: Both fault stubs pass the live exception frame on the kernel stack.
+    // SAFETY: Every fault stub passes the live exception frame on the kernel stack.
     let f = unsafe { &mut *frame };
     if !retire_user(f, vector as u8, 0) {
         com1_write_str(
@@ -365,6 +368,27 @@ mod asm_stubs {
         "fos_x86_spurious_stub:",
         "iretq",
 
+        // Every other fault ring 3 can raise (`fos-yyv4z`): #DE, #DB, #NM,
+        // #MF and #XM push no error code; #NP, #SS and #AC do.
+        ".irp v,0,1,7,16,19",
+        ".global fos_x86_fault\\v",
+        "fos_x86_fault\\v:",
+        "cld",
+        "clac",
+        "push 0",
+        "push rax",
+        "mov eax, \\v",
+        "jmp 2f",
+        ".endr",
+        ".irp v,11,12,17",
+        ".global fos_x86_fault\\v",
+        "fos_x86_fault\\v:",
+        "cld",
+        "clac",
+        "push rax",
+        "mov eax, \\v",
+        "jmp 2f",
+        ".endr",
         // #UD has no error code. Push a zero so both faults share the #PF
         // frame. The vector travels in RAX after the interrupted RAX is saved.
         ".global fos_x86_ud_stub",
@@ -805,6 +829,14 @@ unsafe extern "C" {
     fn fos_x86_spurious_stub();
     fn fos_x86_ud_stub();
     fn fos_x86_gp_stub();
+    fn fos_x86_fault0();
+    fn fos_x86_fault1();
+    fn fos_x86_fault7();
+    fn fos_x86_fault11();
+    fn fos_x86_fault12();
+    fn fos_x86_fault16();
+    fn fos_x86_fault17();
+    fn fos_x86_fault19();
 }
 
 #[allow(unsafe_code)]
@@ -1143,17 +1175,22 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     wrmsr(MSR_IA32_EFER, efer | (1 << 11));
 
     // 3. Enable CR0.WP (bit 16), CR4.SMEP (bit 20), CR4.SMAP (bit 21) and clear RFLAGS.AC.
+    // Ring 3 may use x87 and SSE, which `enter_ring3` saves with FXSAVE (`fos-lsuqz`): CR0.MP
+    // and NE (bits 1 and 5) on, EM and TS (bits 2 and 3) off, CR4.OSFXSR and OSXMMEXCPT (bits 9
+    // and 10) on. State FXSAVE does not hold stays out of its reach: CR4.OSXSAVE (bit 18, AVX),
+    // PKE (bit 22) and FSGSBASE (bit 16) off.
     // SAFETY: `X86Features::check_required` has already verified NX, SMEP, and SMAP via CPUID.
     unsafe {
         let mut cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
-        cr0 |= 1 << 16;
+        cr0 = (cr0 | (1 << 16) | (1 << 5) | (1 << 1)) & !((1 << 2) | (1 << 3));
         asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
 
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
         // Drop global firmware translations before relying on the new permissions.
-        cr4 = (cr4 | (1 << 20) | (1 << 21)) & !(1 << 7);
+        cr4 = (cr4 | (1 << 21) | (1 << 20) | (1 << 10) | (1 << 9))
+            & !((1 << 22) | (1 << 18) | (1 << 16) | (1 << 7));
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
         asm!("clac", options(nomem, nostack));
     }
@@ -1307,6 +1344,18 @@ fn install_idt() -> Result<(), &'static str> {
             cs,
             0,
         )?;
+        for (vector, stub) in [
+            (0, fos_x86_fault0 as *const ()),
+            (1, fos_x86_fault1 as *const ()),
+            (7, fos_x86_fault7 as *const ()),
+            (11, fos_x86_fault11 as *const ()),
+            (12, fos_x86_fault12 as *const ()),
+            (16, fos_x86_fault16 as *const ()),
+            (17, fos_x86_fault17 as *const ()),
+            (19, fos_x86_fault19 as *const ()),
+        ] {
+            idt.set_gate(vector, stub as usize as u64, cs, 0)?;
+        }
         let ptr = idt.pointer();
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
     }
@@ -1436,7 +1485,7 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
 
 /// Complete `FRM.02` G0 bare-metal bring-up after UEFI `ExitBootServices`.
 /// Emits strict `LAB.06` ordered `FOS_BOOT:` markers on COM1 and powers off QEMU cleanly.
-pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'_>) -> ! {
+pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'_>) -> ! {
     com1_init();
     compiler_fence(Ordering::SeqCst);
 
@@ -1451,27 +1500,27 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     }
 
     // 2. Qualify first-boot entropy sources (§6.8 — zero constant-seed fallback!).
-    let rdrand_words = if !cfg.disable_hw_rng && features.rdrand {
-        sample_rdrand_words()
-    } else {
-        None
-    };
-    let rdseed_words = if !cfg.disable_hw_rng && features.rdseed {
-        sample_rdseed_words()
-    } else {
-        None
-    };
-    let mut seed = match condition_boot_entropy(cfg.firmware_seed, rdrand_words, rdseed_words) {
+    let mut rdrand_words = (!cfg.disable_hw_rng && features.rdrand).then(sample_rdrand_words).flatten();
+    let mut rdseed_words = (!cfg.disable_hw_rng && features.rdseed).then(sample_rdseed_words).flatten();
+    let mut fw = cfg.firmware_seed.take();
+    let mut seed = match condition_boot_entropy(fw, rdrand_words, rdseed_words) {
         Ok(s) => s,
         Err(_) => {
+            scrub_raw_entropy(&mut fw, &mut rdrand_words, &mut rdseed_words);
             emit_marker("handoff", cfg.attempt, "reason=no_entropy_source", false);
             poweroff_qemu();
         }
     };
-    // Exercise one draw (never printed!) and scrub seed before exiting early bring-up test.
+    scrub_raw_entropy(&mut fw, &mut rdrand_words, &mut rdseed_words);
+    // Exercise one draw (never printed!), derive one purpose-separated Nucleus seed,
+    // and scrub Frame's conditioned state immediately (`fos-4954o`).
+    // Nucleus must consume and wipe `boot_seed` before returning; Frame verifies it.
     let _canary_draw = seed.next_u64();
     let sources = seed.provenance().source_count();
+    let mut boot_seed = Some(seed.derive_purpose_seed(b"frame.nucleus.csprng.v1"));
     seed.zeroize();
+    // Raw firmware/hardware inputs and Frame's conditioned state are now all zeroed.
+    // Only the single-use `boot_seed` slot survives until Nucleus wipes it.
 
     if !cfg.loader_scratch.retired(cfg.frames) {
         emit_marker("handoff", cfg.attempt, "reason=loader_scratch", false);
@@ -1589,10 +1638,10 @@ pub fn early_bringup(cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEntry<'
     let result = cfg
         .frames
         .check_bootstrap(&mut ready)
-        .and_then(|()| run_workers(&cfg, enter, claimed, nic, console, &mut ready));
+        .and_then(|()| run_workers(&cfg, enter, claimed, nic, console, &mut boot_seed, &mut ready));
     match result {
         Ok(()) => emit_ready(cfg.attempt, ready.as_str(), true),
-        Err(reason) => emit_ready(cfg.attempt, reason, false),
+        Err(reason) => { scrub_opt_seed(&mut boot_seed); emit_ready(cfg.attempt, reason, false); }
     }
     poweroff_qemu();
 }
@@ -1727,8 +1776,8 @@ pub type BspEntry<'a> = &'a mut dyn FnMut(
     LoadedWindow,
     &BootPages,
     Option<&mut dyn fos_frame_pci::Disk>,
-    Option<&mut dyn fos_frame_pci::Nic>,
-    Option<&mut dyn fos_frame_pci::Console>,
+    Option<&mut dyn fos_frame_pci::Nic>, Option<&mut dyn fos_frame_pci::Console>,
+    &mut Option<[u8; 32]>,
 ) -> Result<(), &'static str>;
 
 /// What `scan_pci` claimed for one kind of function.
@@ -1844,7 +1893,7 @@ fn run_workers(
     enter: BspEntry<'_>,
     claimed: Claimed,
     nic: Claimed,
-    console: Claimed,
+    console: Claimed, boot_seed: &mut Option<[u8; 32]>,
     out: &mut MarkerBuf<READY_CAPACITY>,
 ) -> Result<(), &'static str> {
     // The first guard and all protected stores ran in the trap stage.
@@ -1971,10 +2020,10 @@ fn run_workers(
         unsafe { &*HANDOFF.get() },
         lent.as_mut().map(|d| d as &mut dyn fos_frame_pci::Disk),
         lent_nic.as_mut().map(|n| n as &mut dyn fos_frame_pci::Nic),
-        lent_console
-            .as_mut()
-            .map(|c| c as &mut dyn fos_frame_pci::Console),
+        lent_console.as_mut().map(|c| c as &mut dyn fos_frame_pci::Console),
+        boot_seed,
     );
+    let entered = finish_boot_seed(entered, boot_seed);
     let read = match (&claimed, lent.as_mut()) {
         (Err(_), _) => Err("unclaimed"),
         (Ok(None), _) => Ok(None),
@@ -2085,7 +2134,8 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
     }
     let mut regs = [0; 16];
     regs[user::RAX] = plan.value;
-    let trap = enter_ring3(plan, &regs);
+    // The linked worker uses integer registers only, so it keeps nothing here.
+    let trap = enter_ring3(plan, &regs, &mut user::ThreadState::FRESH.clone());
     image.stop(step, trap, root).ok_or(match step {
         UserStep::Isolation => "reason=ring3_isolation",
         UserStep::BootFile => "reason=ring3_file",
@@ -2100,21 +2150,44 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
     })
 }
 
-/// Enter ring 3 with a checked plan and every integer register from `regs`,
-/// in encoding order, and return the trap that ended the entry.
+/// Enter ring 3 with a checked plan, every integer register from `regs`, in
+/// encoding order, and the rest of the program's state from `thread`, which
+/// holds what the program left there afterwards. Return the trap that ended
+/// the entry. DS, ES, FS and GS hold null selectors at every return to it.
 #[allow(unsafe_code)]
-fn enter_ring3(plan: user::EntryPlan, regs: &[u64; 16]) -> UserTrap {
+fn enter_ring3(
+    plan: user::EntryPlan,
+    regs: &[u64; 16],
+    thread: &mut user::ThreadState,
+) -> UserTrap {
+    // `ThreadState::set_fs_base` took only lower-half canonical addresses.
+    wrmsr(MSR_IA32_FS_BASE, thread.fs_base());
+    wrmsr(MSR_IA32_GS_BASE, 0);
     // SAFETY: The BSP owns USER_TRAP and no reference survives the entry. Only
     // a plan `X86UserContext::validate` checked (a linked or loaded entry, a
     // sealed gateway resume, a user stack) reaches `fos_x86_user_enter`, which
     // reads `regs` before the transfer. It comes back only through
     // `fos_x86_user_resume`, with callee-saved registers restored and IRQs
-    // masked. The programs use integer registers only.
+    // masked. The kernel is built without x87 and SSE, so those registers hold
+    // only ring 3's values: FXRSTOR loads them from the 16-byte aligned area
+    // in `thread`, which R12 names across the call, and FXSAVE stores them
+    // back. The area holds `FRESH` or what FXSAVE wrote, so its MXCSR has no
+    // reserved bit. FNINIT first clears the x87 pointers some processors leave
+    // out of both. Null data selectors have no effect in 64-bit kernel mode.
     let trap = unsafe {
         *USER_TRAP.get() = UserTrap::default();
         asm!(
+            "fninit",
+            "fxrstor64 [r12]",
             "call {enter}",
+            "fxsave64 [r12]",
+            "xor eax, eax",
+            "mov ds, eax",
+            "mov es, eax",
+            "mov fs, eax",
+            "mov gs, eax",
             enter = sym fos_x86_user_enter,
+            in("r12") thread.fx_area(),
             in("rdi") regs.as_ptr(),
             in("rsi") plan.pc,
             in("rdx") plan.sp,
@@ -2172,13 +2245,15 @@ fn with_live_tables(
 
 /// Frame's side of one loaded program (`fos-jotdz`): the frames behind it,
 /// whether bytes are staged for the next one, the image it mapped, the trap
-/// and stop of the last entry, and the record behind the `FOS_PROC:` line.
+/// and stop of the last entry, the state it keeps beyond the integer
+/// registers, and the record behind the `FOS_PROC:` line.
 #[derive(Default)]
 struct LoadedRun {
     run: Option<u64>,
     staged: bool,
     image: Option<LoadedImage>,
     last: Option<(UserTrap, LoadedStop)>,
+    thread: user::ThreadState,
     record: LoadedRecord,
 }
 
@@ -2242,6 +2317,7 @@ impl LoadedRun {
             }
         };
         self.image = Some(image);
+        self.thread = user::ThreadState::FRESH;
         self.enter(&image, plan, &regs)
     }
 
@@ -2275,7 +2351,7 @@ impl LoadedRun {
         if !mapped || KERNEL_RSP.load(Ordering::Acquire) != 0 {
             return Err("reason=loaded_root");
         }
-        let trap = enter_ring3(plan, regs);
+        let trap = enter_ring3(plan, regs, &mut self.thread);
         let stop = user::loaded_stop(image, &trap, root);
         self.last = Some((trap, stop));
         Ok(stop)
@@ -2559,6 +2635,7 @@ impl LoadedRun {
         match step {
             LoadedStep::ReadUser { va, dst } => self.read_user(va, dst),
             LoadedStep::WriteUser { va, src } => self.write_user(va, src),
+            LoadedStep::SetThreadPointer(addr) => self.set_thread_pointer(addr),
             LoadedStep::Stage { va, src } => self.stage(va, src),
             LoadedStep::Start(image) => {
                 let s = self.start(*image)?;
@@ -2581,6 +2658,18 @@ impl LoadedRun {
                 self.finish(step, s)
             }
         }
+    }
+
+    /// The next entry loads FS base from `thread`.
+    fn set_thread_pointer(&mut self, addr: u64) -> Result<LoadedStop, &'static str> {
+        let Some((_, LoadedStop::LinuxSyscall { .. })) = self.last else {
+            return Err(Self::ORDER);
+        };
+        Ok(if self.thread.set_fs_base(addr) {
+            LoadedStop::MemoryOk(0)
+        } else {
+            LoadedStop::MemoryDenied
+        })
     }
 
     fn resume_linux(&mut self, ret: u64) -> Result<LoadedStop, &'static str> {
@@ -3002,4 +3091,48 @@ fn probe_nvme_if_present(
         }
         Ok(None) | Err(_) => {}
     }
+}
+
+/// Scrub raw firmware and hardware RNG inputs immediately after conditioning (`fos-4954o`).
+fn scrub_raw_entropy(
+    fw: &mut Option<[u8; 32]>,
+    rdrand: &mut Option<[u64; 4]>,
+    rdseed: &mut Option<[u64; 4]>,
+) {
+    if let Some(buf) = fw.as_mut() {
+        crate::entropy::scrub_transfer_buffer(buf);
+    }
+    *fw = None;
+    if let Some(words) = rdrand.as_mut() {
+        words.fill(0);
+    }
+    *rdrand = None;
+    if let Some(words) = rdseed.as_mut() {
+        words.fill(0);
+    }
+    *rdseed = None;
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Scrub an optional 32-byte handoff seed slot in place.
+fn scrub_opt_seed(slot: &mut Option<[u8; 32]>) {
+    if let Some(buf) = slot.as_mut() {
+        crate::entropy::scrub_transfer_buffer(buf);
+    }
+    *slot = None;
+}
+
+/// Enforce that Nucleus consumed and wiped the secret boot seed handoff (`fos-4954o`),
+/// and defensively scrub any leftover bytes on error paths before shutdown.
+fn finish_boot_seed(
+    entered: Result<(), &'static str>,
+    slot: &mut Option<[u8; 32]>,
+) -> Result<(), &'static str> {
+    let unwiped = slot.is_some();
+    scrub_opt_seed(slot);
+    entered?;
+    if unwiped {
+        return Err("reason=entropy_handoff_not_wiped");
+    }
+    Ok(())
 }
