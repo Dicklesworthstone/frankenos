@@ -405,11 +405,13 @@ fn wait_rdy<P: Port>(
 }
 
 fn shutdown_and_disable<P: Port>(loan: &mut LentNvme<P>, bar0: u64, poll_limit: u32) {
-    // Only request normal shutdown if the controller is not already in fatal status.
-    let fatal = loan
+    // Only request normal shutdown if the controller is ready and not in fatal status;
+    // avoid spinning the full poll budget waiting for SHST on a controller that never
+    // became ready (CSTS.RDY == 0).
+    let ready_for_shutdown = loan
         .read(bar0 + REG_CSTS, 4)
-        .is_none_or(|csts| (csts & CSTS_CFS) != 0);
-    if !fatal
+        .is_some_and(|csts| (csts & CSTS_RDY) != 0 && (csts & CSTS_CFS) == 0);
+    if ready_for_shutdown
         && loan
             .write(bar0 + REG_CC, 4, CC_BASE_CONFIG | CC_SHN_NORMAL | CC_EN)
             .is_some()
@@ -1171,6 +1173,9 @@ fn fat_parse_bpb<P: Port>(
     }
     let count_of_clusters = (tot_sec - first_data_sec) / spc;
     let fat_bits = if count_of_clusters < 4085 {
+        if count_of_clusters == 0 || root_ent_cnt == 0 || fat_sz_16 == 0 {
+            return Ok(None);
+        }
         12
     } else if count_of_clusters < 65_525 {
         if root_ent_cnt == 0 || fat_sz_16 == 0 {
@@ -1506,7 +1511,9 @@ struct Ext4Inode {
     ino: u32,
     mode: u16,
     size: u64,
+    blocks_lo: u32,
     flags: u32,
+    file_acl: u32,
     i_block: [u8; 60],
 }
 
@@ -1552,7 +1559,7 @@ fn ext4_parse_super<P: Port>(
     if inodes_count == 0 || blocks_per_group == 0 || inodes_per_group == 0 {
         return Ok(None);
     }
-    if log_bs > 2 || inodes_count < EXT4_ROOT_INO {
+    if log_bs > 6 || inodes_count < EXT4_ROOT_INO {
         return Err("ext4_super");
     }
     let block_size = 1024u32 << log_bs;
@@ -1572,7 +1579,10 @@ fn ext4_parse_super<P: Port>(
         let mut ds = [0u8; 2];
         reader.read_bytes(part_first, part_blocks, 1024 + 0xFE, &mut ds, "ext4_bounds")?;
         let raw_ds = u16::from_le_bytes(ds);
-        if (64..=1024).contains(&raw_ds) && raw_ds.is_power_of_two() {
+        if raw_ds != 0 {
+            if !(64..=1024).contains(&raw_ds) || !raw_ds.is_power_of_two() {
+                return Err("ext4_super");
+            }
             desc_size = raw_ds;
         }
         let mut bhi = [0u8; 4];
@@ -1591,6 +1601,7 @@ fn ext4_parse_super<P: Port>(
         .checked_mul(u64::from(reader.lba_bytes))
         .ok_or("ext4_bounds")?;
     if total_blocks == 0
+        || u64::from(first_data_block) >= total_blocks
         || total_blocks
             .checked_mul(u64::from(block_size))
             .is_none_or(|b| b > part_bytes)
@@ -1674,14 +1685,18 @@ fn ext4_read_inode<P: Port>(
     } else {
         0
     };
+    let blocks_lo = u32::from_le_bytes([raw[0x1C], raw[0x1D], raw[0x1E], raw[0x1F]]);
     let flags = u32::from_le_bytes([raw[0x20], raw[0x21], raw[0x22], raw[0x23]]);
+    let file_acl = u32::from_le_bytes([raw[0x68], raw[0x69], raw[0x6A], raw[0x6B]]);
     let mut i_block = [0u8; 60];
     i_block.copy_from_slice(&raw[0x28..0x64]);
     Ok(Ext4Inode {
         ino,
         mode,
         size: u64::from(size_lo) | (u64::from(size_hi) << 32),
+        blocks_lo,
         flags,
+        file_acl,
         i_block,
     })
 }
@@ -1806,11 +1821,13 @@ fn ext4_map_logical_block<P: Port>(
                 {
                     return Err("ext4_bounds");
                 }
-                if lblock >= ee_block && lblock < ee_block.saturating_add(u32::from(ee_len)) {
+                if let Some(rel_blk) = lblock.checked_sub(ee_block)
+                    && rel_blk < u32::from(ee_len)
+                {
                     return if unwritten {
                         Ok(None)
                     } else {
-                        Ok(Some(pstart + u64::from(lblock - ee_block)))
+                        Ok(Some(pstart + u64::from(rel_blk)))
                     };
                 }
             }
@@ -1888,12 +1905,17 @@ fn ext4_lookup_dir<P: Port>(
                 "ext4_bounds",
             )?;
             let ino = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-            let rec_len = u16::from_le_bytes([hdr[4], hdr[5]]);
+            let raw_rec_len = u16::from_le_bytes([hdr[4], hdr[5]]);
+            let rec_len = if bs == 65_536 && raw_rec_len == u16::MAX {
+                65_536u64
+            } else {
+                u64::from(raw_rec_len)
+            };
             let name_len = usize::from(hdr[6]);
-            if rec_len < 8 || (rec_len & 3) != 0 || off + u64::from(rec_len) > bs {
+            if rec_len < 8 || (rec_len & 3) != 0 || off + rec_len > bs {
                 return Err("ext4_dir");
             }
-            if ino != 0 && name_len == want.len() && 8 + name_len <= usize::from(rec_len) {
+            if ino != 0 && name_len == want.len() && 8 + (name_len as u64) <= rec_len {
                 reader.read_bytes(
                     fs.part_first,
                     fs.part_blocks,
@@ -1905,22 +1927,27 @@ fn ext4_lookup_dir<P: Port>(
                     return Ok(Some(ino));
                 }
             }
-            off += u64::from(rec_len);
+            off += rec_len;
         }
     }
     Ok(None)
 }
 
-fn normalize_posix_path(base_dir: &[u8], target: &[u8], out: &mut [u8; 128]) -> Option<usize> {
+fn normalize_posix_path(
+    base_dir: &[u8],
+    target: &[u8],
+    suffix: &[u8],
+    out: &mut [u8; 128],
+) -> Option<usize> {
     let mut spans: [(usize, usize); 12] = [(0, 0); 12];
     let mut depth = 0usize;
     let mut buf = [0u8; 128];
     let mut used = 0usize;
 
-    let sources: [&[u8]; 2] = if target.first() == Some(&b'/') {
-        [b"", target]
+    let sources: [&[u8]; 3] = if target.first() == Some(&b'/') {
+        [b"", target, suffix]
     } else {
-        [base_dir, target]
+        [base_dir, target, suffix]
     };
 
     for src in sources {
@@ -1966,11 +1993,12 @@ fn ext4_resolve_path<P: Port>(
     let mut path_len = initial_path.len();
     path_buf[..path_len].copy_from_slice(initial_path);
 
-    for hops in 0..=MAX_EXT4_SYMLINK_HOPS {
+    let mut hops = 0usize;
+    loop {
         let mut cur = ext4_read_inode(reader, fs, EXT4_ROOT_INO)?;
-        let mut parent_end = 0usize;
         let mut pos = 0usize;
         let mut missing = false;
+        let mut followed_symlink = false;
         while pos < path_len {
             while pos < path_len && path_buf[pos] == b'/' {
                 pos += 1;
@@ -1982,59 +2010,70 @@ fn ext4_resolve_path<P: Port>(
             while pos < path_len && path_buf[pos] != b'/' {
                 pos += 1;
             }
-            parent_end = start;
             let comp = &path_buf[start..pos];
             let Some(next_ino) = ext4_lookup_dir(reader, fs, &cur, comp)? else {
                 missing = true;
                 break;
             };
             cur = ext4_read_inode(reader, fs, next_ino)?;
+            if (cur.mode & EXT4_S_IFMT) == EXT4_S_IFLNK {
+                if hops == MAX_EXT4_SYMLINK_HOPS {
+                    return Err("ext4_symlink_loop");
+                }
+                hops += 1;
+                let link_len = usize::try_from(cur.size).unwrap_or(usize::MAX);
+                if link_len == 0 || link_len > 120 {
+                    return Ok(None);
+                }
+                let mut link_buf = [0u8; 120];
+                let ea_sectors = if cur.file_acl != 0 {
+                    fs.block_size / 512
+                } else {
+                    0
+                };
+                if link_len <= 60
+                    && (cur.flags & EXT4_EXTENTS_FL) == 0
+                    && cur.blocks_lo <= ea_sectors
+                {
+                    link_buf[..link_len].copy_from_slice(&cur.i_block[..link_len]);
+                } else {
+                    let Some(pb) = ext4_map_logical_block(reader, fs, &cur, 0)? else {
+                        return Ok(None);
+                    };
+                    reader.read_bytes(
+                        fs.part_first,
+                        fs.part_blocks,
+                        pb * u64::from(fs.block_size),
+                        &mut link_buf[..link_len],
+                        "ext4_bounds",
+                    )?;
+                }
+                let mut next_path = [0u8; 128];
+                let Some(next_len) = normalize_posix_path(
+                    &path_buf[..start],
+                    &link_buf[..link_len],
+                    &path_buf[pos..path_len],
+                    &mut next_path,
+                ) else {
+                    return Ok(None);
+                };
+                path_buf = next_path;
+                path_len = next_len;
+                followed_symlink = true;
+                break;
+            }
+        }
+        if followed_symlink {
+            continue;
         }
         if missing {
             return Ok(None);
         }
-        let kind = cur.mode & EXT4_S_IFMT;
-        if kind == EXT4_S_IFREG {
+        if (cur.mode & EXT4_S_IFMT) == EXT4_S_IFREG {
             return Ok(Some(cur));
-        }
-        if kind == EXT4_S_IFLNK {
-            if hops == MAX_EXT4_SYMLINK_HOPS {
-                return Err("ext4_symlink_loop");
-            }
-            let link_len = usize::try_from(cur.size).unwrap_or(usize::MAX);
-            if link_len == 0 || link_len > 120 {
-                return Ok(None);
-            }
-            let mut link_buf = [0u8; 120];
-            if link_len <= 60 && (cur.flags & EXT4_EXTENTS_FL) == 0 {
-                link_buf[..link_len].copy_from_slice(&cur.i_block[..link_len]);
-            } else {
-                let Some(pb) = ext4_map_logical_block(reader, fs, &cur, 0)? else {
-                    return Ok(None);
-                };
-                reader.read_bytes(
-                    fs.part_first,
-                    fs.part_blocks,
-                    pb * u64::from(fs.block_size),
-                    &mut link_buf[..link_len],
-                    "ext4_bounds",
-                )?;
-            }
-            let mut next_path = [0u8; 128];
-            let Some(next_len) = normalize_posix_path(
-                &path_buf[..parent_end],
-                &link_buf[..link_len],
-                &mut next_path,
-            ) else {
-                return Ok(None);
-            };
-            path_buf = next_path;
-            path_len = next_len;
-            continue;
         }
         return Ok(None);
     }
-    Err("ext4_symlink_loop")
 }
 
 /// Streaming single-pass parser extracting the first `ID=<value>` token from

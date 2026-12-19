@@ -2131,6 +2131,9 @@ fn probe(cfg: &mut impl ConfigSpace, f: Function, offset: u16) -> (u32, u32) {
 /// BAR at 0 is unassigned; an I/O BAR may sit at bus address 0, where a host
 /// bridge translates I/O space (Arm `virt` under EDK2 puts one there).
 pub fn size_bars(cfg: &mut impl ConfigSpace, f: Function) -> Result<[Option<Bar>; 6], PciError> {
+    if cfg.read32(f, 0) & 0xFFFF == 0xFFFF {
+        return Err(PciError::Absent(f));
+    }
     if (cfg.read32(f, 0x0C) >> 16) as u8 & 0x7F != 0 {
         return Err(PciError::NotType0(f));
     }

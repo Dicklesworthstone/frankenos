@@ -636,6 +636,10 @@ fn frm10_hostile_bars_are_refused_and_restored() {
         size_bars(&mut bridge, RNG).err(),
         Some(PciError::NotType0(RNG))
     );
+    // An absent function reports Absent rather than NotType0.
+    let mut empty = Bus::default();
+    assert_eq!(size_bars(&mut empty, RNG), Err(PciError::Absent(RNG)));
+    assert_eq!(empty.writes, 0);
 }
 
 #[test]
@@ -5001,5 +5005,96 @@ fn verify_nvme_simulator_and_fault_controls() {
         assert_eq!(loan.close(), Ok(probe));
         let fs = probe.fs.expect("FS summary present");
         assert_eq!(fs.error, Some(expected_err), "case {label}");
+    }
+
+    // 6d. Intermediate directory symlink (`/etc` -> `usr/lib`, resolving `/etc/os-release`
+    //     to `/usr/lib/os-release`) and ext2 slow block-backed symlink (`<= 60` bytes with
+    //     `i_blocks > 0`) plus strict 64-bit `s_desc_size` rejection.
+    {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        let mut disk = build_full_fs_disk(512);
+        let lx_first = 2048 + 6144;
+        // Turn inode 12 (`/etc`) into a fast symlink pointing to `usr/lib`!
+        let mut etc_sym = [0u8; 60];
+        let etc_target = b"usr/lib";
+        etc_sym[..etc_target.len()].copy_from_slice(etc_target);
+        let etc_raw = make_ext4_inode(0xA1FF, etc_target.len() as u32, 0, &etc_sym);
+        write_part_bytes(&mut disk, 512, lx_first, 4 * 4096 + 11 * 256, &etc_raw);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            disk[&0].clone(),
+        );
+        sim.sectors = 2048 + 6144 + 1024 + 64;
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("intermediate symlink FS summary");
+        assert_eq!(fs.ext4_ino, Some(35));
+        assert_eq!(fs.os_id_str(), "omarchy");
+        assert_eq!(fs.error, None);
+    }
+    {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        let mut disk = build_full_fs_disk(512);
+        let lx_first = 2048 + 6144;
+        // Make inode 13 (`/etc/os-release`) a non-extent slow symlink (<= 60 B, `i_blocks = 8`,
+        // target stored in data block 14 rather than inline in `i_block`).
+        let target = b"../usr/lib/os-release";
+        let mut direct_blk = [0u8; 60];
+        direct_blk[0..4].copy_from_slice(&14u32.to_le_bytes());
+        let mut slow_raw = make_ext4_inode(0xA1FF, target.len() as u32, 0, &direct_blk);
+        slow_raw[0x1C..0x20].copy_from_slice(&8u32.to_le_bytes()); // i_blocks_lo = 8 (1 * 4 KiB)
+        write_part_bytes(&mut disk, 512, lx_first, 4 * 4096 + 12 * 256, &slow_raw);
+        write_part_bytes(&mut disk, 512, lx_first, 14 * 4096, target);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            disk[&0].clone(),
+        );
+        sim.sectors = 2048 + 6144 + 1024 + 64;
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("slow <=60B symlink FS summary");
+        assert_eq!(fs.ext4_ino, Some(35));
+        assert_eq!(fs.os_id_str(), "omarchy");
+        assert_eq!(fs.error, None);
+    }
+    {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        let mut disk = build_full_fs_disk(512);
+        let lx_first = 2048 + 6144;
+        // Corrupt 64-bit ext4 `s_desc_size` to non-power-of-two 48: must fail closed (`ext4_super`).
+        write_part_bytes(&mut disk, 512, lx_first, 1024 + 0xFE, &48u16.to_le_bytes());
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            disk[&0].clone(),
+        );
+        sim.sectors = 2048 + 6144 + 1024 + 64;
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("bad desc_size summary");
+        assert_eq!(fs.error, Some("ext4_super"));
     }
 }
