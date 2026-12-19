@@ -210,7 +210,9 @@ fn run01_pipeline_admission_failure_retires_stages_pipes_and_reservations() {
 
 #[test]
 fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
-    let nerve_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nerve");
+    let nerve_dir = std::env::var("FOS_REPO_ROOT")
+        .map(|r| PathBuf::from(r).join("nerve"))
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nerve"));
     let specs = load_nerve_dir(&nerve_dir).expect("nerve/ schemas must load");
     assert!(
         specs
@@ -317,7 +319,9 @@ fn run01_interrupt_blocked_reader_drains_job_region_with_sigint_status() {
         Err(JobError::NotQuiescent { .. })
     ));
 
-    let nerve_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nerve");
+    let nerve_dir = std::env::var("FOS_REPO_ROOT")
+        .map(|r| PathBuf::from(r).join("nerve"))
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../nerve"));
     let self_test = run_run01_self_test(Some(&nerve_dir), "CANARY_SELF_TEST_46TM");
     assert!(self_test.contains("\"all_passed\":true"));
     assert!(!self_test.contains("CANARY_SELF_TEST_46TM"));
@@ -363,24 +367,29 @@ fn fos_x1v6_python_e2e_harness_passes() {
     // confined zone jail enforcement, reboot persistence, and `e2fsck -fn`!
     let ffsd_manifest = repo_root.join("crates/services/ffsd/Cargo.toml");
     if ffsd_manifest.is_file() {
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| repo_root.join("crates/services/ffsd/target"));
-        let ffsd_bin = target_dir.join("debug/ffsd");
-        let build = std::process::Command::new("cargo")
-            .args(["build", "--manifest-path"])
-            .arg(&ffsd_manifest)
-            .args(["--locked", "--offline", "-j", "1"])
-            .env("CARGO_TARGET_DIR", &target_dir)
-            .current_dir(&repo_root)
-            .output()
-            .expect("build ffsd for --ffsd-self-test");
-        assert!(
-            build.status.success(),
-            "cargo build ffsd failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&build.stdout),
-            String::from_utf8_lossy(&build.stderr)
-        );
+        let ffsd_bin = if let Some(explicit) = std::env::var_os("FOS_FFSD_BIN") {
+            PathBuf::from(explicit)
+        } else {
+            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| repo_root.join("crates/services/ffsd/target"));
+            let ffsd_bin = target_dir.join("debug/ffsd");
+            let build = std::process::Command::new("cargo")
+                .args(["build", "--manifest-path"])
+                .arg(&ffsd_manifest)
+                .args(["--locked", "--offline", "-j", "1"])
+                .env("CARGO_TARGET_DIR", &target_dir)
+                .current_dir(&repo_root)
+                .output()
+                .expect("build ffsd for --ffsd-self-test");
+            assert!(
+                build.status.success(),
+                "cargo build ffsd failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&build.stdout),
+                String::from_utf8_lossy(&build.stderr)
+            );
+            ffsd_bin
+        };
         let ffsd_out = std::process::Command::new(&bin)
             .args(["--ffsd-self-test", "--ffsd"])
             .arg(&ffsd_bin)
@@ -1356,10 +1365,19 @@ fn plane_client_json_parser_linear_on_large_strings_and_strict_surrogates() {
         "512 KiB json string parse took {elapsed:?} (quadratic regression?)"
     );
 
-    // 2. Valid UTF-16 surrogate pair decodes cleanly; unpaired surrogates and raw control bytes fail closed.
+    // 2. Valid UTF-16 surrogate pair decodes cleanly; unpaired surrogates, raw control bytes,
+    //    and non-RFC-8259 numbers (leading zeros, trailing dots, empty exponents) fail closed.
     let emoji = parse_json(r#""hi \uD83D\uDE00""#).expect("decode surrogate pair");
     assert_eq!(emoji.as_str(), Some("hi 😀"));
     assert!(parse_json(r#""\uD83D""#).is_err());
     assert!(parse_json(r#""\uDE00""#).is_err());
     assert!(parse_json("\"raw\nnewline\"").is_err());
+    assert!(parse_json("01").is_err());
+    assert!(parse_json("-01").is_err());
+    assert!(parse_json("1.").is_err());
+    assert!(parse_json("1e").is_err());
+    assert!(parse_json("1e+").is_err());
+    assert_eq!(parse_json("0"), Ok(JsonVal::Int(0)));
+    assert_eq!(parse_json("-0"), Ok(JsonVal::Int(0)));
+    assert_eq!(parse_json("1.5e-2"), Ok(JsonVal::Str("1.5e-2".into())));
 }

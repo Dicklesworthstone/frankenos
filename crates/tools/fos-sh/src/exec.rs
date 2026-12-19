@@ -1105,7 +1105,7 @@ impl ShellState {
                 if self.eval_cond_expr(slice) { 0 } else { 1 }
             }
             "pwd" => {
-                if self.has_ext4_root() {
+                if self.has_ext4_root() || self.zone_host_root.is_some() {
                     stdout.push_str(&self.cwd);
                     stdout.push('\n');
                     0
@@ -1327,6 +1327,20 @@ impl ShellState {
                         },
                         Err(_) => false,
                     }
+                } else if self.zone_host_root.is_some() {
+                    let Ok(resolved) = self.resolve_host_zone_path(p) else {
+                        return false;
+                    };
+                    match fs::metadata(&resolved) {
+                        Ok(m) => match op.as_str() {
+                            "-e" => true,
+                            "-f" => m.is_file(),
+                            "-d" => m.is_dir(),
+                            "-s" => m.len() > 0,
+                            _ => false,
+                        },
+                        Err(_) => false,
+                    }
                 } else {
                     match fs::metadata(p) {
                         Ok(m) => match op.as_str() {
@@ -1516,7 +1530,27 @@ impl ShellState {
                                 .filter_map(Result::ok)
                                 .map(|e| {
                                     let name = e.file_name().to_string_lossy().to_string();
-                                    let meta = e.metadata().ok();
+                                    let meta = if self.zone_host_root.is_some() {
+                                        let sym = fs::symlink_metadata(e.path()).ok();
+                                        if sym.as_ref().is_some_and(|m| m.file_type().is_symlink())
+                                        {
+                                            let child_rel = if p == "." || p.is_empty() {
+                                                name.clone()
+                                            } else if p == "/" {
+                                                format!("/{name}")
+                                            } else {
+                                                format!("{}/{name}", p.trim_end_matches('/'))
+                                            };
+                                            self.resolve_host_zone_path(&child_rel)
+                                                .ok()
+                                                .and_then(|hp| fs::metadata(hp).ok())
+                                                .or(sym)
+                                        } else {
+                                            sym
+                                        }
+                                    } else {
+                                        e.metadata().ok()
+                                    };
                                     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
                                     let len = meta.as_ref().map_or(0, |m| m.len());
                                     (name, is_dir, len)
@@ -1606,17 +1640,31 @@ impl ShellState {
             return 1;
         }
         for f in files {
-            let res = self.check_zone_writable().and_then(|()| {
-                if self.has_ext4_root() {
-                    let resolved = self.resolve_ext4_path_checked(f)?;
-                    self.open_ext4().and_then(|mut vol| vol.unlink(&resolved))
-                } else if self.zone_host_root.is_some() {
-                    let hp = self.resolve_host_zone_path(f)?;
-                    fs::remove_file(&hp).map_err(|e| e.to_string())
-                } else {
-                    fs::remove_file(f).map_err(|e| e.to_string())
-                }
-            });
+            if let Err(e) = self.check_zone_writable() {
+                stderr.push_str(&format!("rm: {f}: {e}\n"));
+                return 1;
+            }
+            let res = if self.has_ext4_root() {
+                let resolved = match self.resolve_ext4_path_checked(f) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        stderr.push_str(&format!("rm: {f}: {e}\n"));
+                        return 1;
+                    }
+                };
+                self.open_ext4().and_then(|mut vol| vol.unlink(&resolved))
+            } else if self.zone_host_root.is_some() {
+                let hp = match self.resolve_host_zone_path(f) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        stderr.push_str(&format!("rm: {f}: {e}\n"));
+                        return 1;
+                    }
+                };
+                fs::remove_file(&hp).map_err(|e| e.to_string())
+            } else {
+                fs::remove_file(f).map_err(|e| e.to_string())
+            };
             if let Err(e) = res
                 && !force
             {
@@ -1658,6 +1706,10 @@ impl ShellState {
             return 1;
         }
         for f in args {
+            if let Err(e) = self.check_zone_writable() {
+                stderr.push_str(&format!("touch: {f}: {e}\n"));
+                return 1;
+            }
             if self.fs_read_bytes(f).is_err()
                 && let Err(e) = self.fs_write_bytes(f, b"")
             {
@@ -1773,8 +1825,20 @@ impl ShellState {
                     vol.rename(&src, &dst).map_err(|e| e.to_string())
                 })
             } else if self.zone_host_root.is_some() {
+                let (src_log, _) = self.resolve_logical_and_physical(&args[0])?;
+                let (dst_log, _) = self.resolve_logical_and_physical(&args[1])?;
                 let src = self.resolve_host_zone_path(&args[0])?;
-                let dst = self.resolve_host_zone_path(&args[1])?;
+                let mut dst = self.resolve_host_zone_path(&args[1])?;
+                if dst.is_dir()
+                    && let Some(base) = src_log.rsplit('/').next().filter(|s| !s.is_empty())
+                {
+                    let nested = if dst_log == "/" {
+                        format!("/{base}")
+                    } else {
+                        format!("{dst_log}/{base}")
+                    };
+                    dst = self.resolve_host_zone_path(&nested)?;
+                }
                 fs::rename(&src, &dst).map_err(|e| e.to_string())
             } else {
                 fs::rename(&args[0], &args[1]).map_err(|e| e.to_string())
@@ -7800,6 +7864,19 @@ impl ShellState {
                         stderr.push_str(&format!("fos zone install-elf: ext4 write failed: {e}\n"));
                         return 1;
                     }
+                } else if rec.host_root.is_some() {
+                    let res = child.resolve_host_zone_path(zone_dst).and_then(|hp| {
+                        if let Some(parent) = hp.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        fs::write(&hp, &bytes).map_err(|e| e.to_string())
+                    });
+                    if let Err(e) = res {
+                        stderr.push_str(&format!(
+                            "fos zone install-elf: host zone write failed: {e}\n"
+                        ));
+                        return 1;
+                    }
                 }
                 stdout.push_str(&format!(
                     "installed_elf={name} path={zone_dst} bytes={}\n",
@@ -9075,6 +9152,67 @@ mod zone_confinement_tests {
 
         // 6. Relative `..` escape attempts fail closed.
         assert!(sh.resolve_host_zone_path("../outside").is_err());
+
+        // 6b. `test`/`[`/`[[` file predicates, `pwd`, `mv` into directory, `rm -f`, and `touch`
+        //     all stay strictly confined to `zone_host_root` and enforce read-only refusals.
+        let outside_secret = outside_dir.join("host_secret.txt");
+        fs::write(&outside_secret, b"secret").expect("write outside secret");
+        let cond_host = sh
+            .eval_script(&format!(
+                "test -f '{}'",
+                outside_secret.display()
+            ))
+            .expect("eval cond host path");
+        assert_ne!(
+            cond_host.exit_code, 0,
+            "test -f must not probe raw host paths outside zone_host_root"
+        );
+        #[cfg(unix)]
+        {
+            let cond_link = sh
+                .eval_script("test -e /dir_link/host_secret.txt")
+                .expect("eval cond link escape");
+            assert_ne!(cond_link.exit_code, 0);
+            let rm_esc = sh
+                .eval_script("rm -f /dir_link/host_secret.txt")
+                .expect("eval rm -f link escape");
+            assert_ne!(rm_esc.exit_code, 0);
+            assert!(rm_esc.stderr.contains("PERMISSION_DENIED"));
+            assert!(outside_secret.exists());
+        }
+        let cond_in = sh
+            .eval_script("test -f /src.txt && test -d /sub && ! test -e /no-such-file")
+            .expect("eval cond in zone");
+        assert_eq!(cond_in.exit_code, 0);
+        let pwd_in = sh.eval_script("cd /sub && pwd").expect("eval cd && pwd");
+        assert_eq!(pwd_in.exit_code, 0);
+        assert_eq!(pwd_in.stdout, "/sub\n");
+        let _ = sh.eval_script("cd /").expect("cd back to /");
+
+        let mv_dir = sh.eval_script("mv /src.txt /sub").expect("eval mv into dir");
+        assert_eq!(mv_dir.exit_code, 0, "stderr={}", mv_dir.stderr);
+        assert!(!zone_dir.join("src.txt").exists());
+        assert_eq!(
+            fs::read(sub_dir.join("src.txt")).expect("read moved file"),
+            b"hello-zone"
+        );
+        let rm_missing = sh.eval_script("rm -f /no-such-file").expect("rm -f missing");
+        assert_eq!(rm_missing.exit_code, 0);
+
+        // Read-only zone refuses `touch` on existing file AND `rm -f` on existing file!
+        sh.zone_read_only = true;
+        let ro_touch = sh
+            .eval_script("touch /sub/src.txt")
+            .expect("ro touch existing");
+        assert_ne!(ro_touch.exit_code, 0);
+        assert!(ro_touch.stderr.contains("EACCES"));
+        let ro_rmf = sh
+            .eval_script("rm -f /sub/src.txt")
+            .expect("ro rm -f existing");
+        assert_ne!(ro_rmf.exit_code, 0);
+        assert!(ro_rmf.stderr.contains("EACCES"));
+        assert!(sub_dir.join("src.txt").exists());
+        sh.zone_read_only = false;
 
         // 7. `fos zone create` rejects control chars / TSV injection in `--image`, and
         //    `ZoneRegistryState::encode` fails closed if any record contains control bytes.

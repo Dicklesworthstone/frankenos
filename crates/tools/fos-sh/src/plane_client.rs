@@ -194,8 +194,19 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let digits_start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err("leading zero in json number".into());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid json number".into()),
         }
         if self.pos == digits_start {
             return Err("invalid json number".into());
@@ -204,8 +215,12 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
+            let frac_start = self.pos;
             while let Some(b'0'..=b'9') = self.peek() {
                 self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err("trailing decimal point in json number".into());
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -214,8 +229,12 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while let Some(b'0'..=b'9') = self.peek() {
                 self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err("missing exponent digits in json number".into());
             }
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
@@ -626,14 +645,14 @@ impl PlaneClient {
             .take((MAX_REPLY_FRAME_BYTES + 1) as u64)
             .read_line(&mut line)
             .map_err(|e| PlaneError::Transport(format!("read failed: {e}")))?;
-        if n == 0 {
-            return Err(PlaneError::Transport(
-                "peer closed nerve.sock before sending reply".into(),
-            ));
-        }
         if n > MAX_REPLY_FRAME_BYTES {
             return Err(PlaneError::Transport(
                 "nerve.sock reply exceeded MAX_REPLY_FRAME_BYTES".into(),
+            ));
+        }
+        if n == 0 || !line.ends_with('\n') {
+            return Err(PlaneError::Transport(
+                "peer closed nerve.sock before sending complete reply".into(),
             ));
         }
         let trimmed = line.trim().to_string();
@@ -758,7 +777,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let srv = thread::spawn(move || {
-            for idx in 0..7 {
+            for idx in 0..8 {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(conn.try_clone().unwrap())
@@ -790,8 +809,12 @@ mod tests {
                         "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"alice\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":3,\"charged\":3,\"budget_available_after\":87,\"replayed\":false}}}}\n"
                     ),
                     // Matching normalized path + full metadata succeeds.
-                    _ => format!(
+                    6 => format!(
                         "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"alice\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":2,\"charged\":2,\"budget_available_after\":88,\"replayed\":false}}}}\n"
+                    ),
+                    // Truncated reply missing trailing newline MUST fail closed as Transport error!
+                    _ => format!(
+                        "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"data\":{{\"witness_head_seq\":7}}}}"
                     ),
                 };
                 conn.write_all(resp.as_bytes()).unwrap();
@@ -848,6 +871,10 @@ mod tests {
             edit_ok.data.get("op_id").and_then(JsonVal::as_str),
             Some("op-1")
         );
+        let trunc = client
+            .call("operator", "workspace.situation", JsonVal::obj(vec![]))
+            .unwrap_err();
+        assert!(matches!(trunc, PlaneError::Transport(_)));
 
         srv.join().unwrap();
     }
