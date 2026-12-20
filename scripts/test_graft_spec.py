@@ -393,6 +393,37 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
     ):
         if needle not in nucleus_text:
             found.append(f"missing {needle}")
+    # fos-o8r8d: every Landlock FS right must come from generated landlock_access_fs::{...}
+    # and no locally renamed handwritten const may feed linux_landlock_check_path.
+    ll_import_match = re.search(r"landlock_access_fs::\{([^}]*)\}", nucleus_text, re.S)
+    ll_import_body = ll_import_match.group(1) if ll_import_match else ""
+    for ll_name in constant_probe.LANDLOCK_ACCESS_FS:
+        if not re.search(rf"\b{ll_name}\b", ll_import_body):
+            found.append(f"missing landlock_access_fs::{ll_name}")
+    allowed_ll_ident = re.compile(r"^(?:0|ll_access|LINUX_LANDLOCK_ACCESS_FS_[A-Z_]+|if|else|remove_dir)$")
+    for m in re.finditer(r"linux_landlock_check_path\s*\(([^;]+?)\)\s*(?:\?|\{|$)", nucleus_text, re.S):
+        body = m.group(1)
+        if "proc:" in body or "needed:" in body:
+            continue
+        # Extract the 4th comma-separated argument (outside nested parens/braces).
+        depth = 0
+        parts = []
+        start = 0
+        for idx, ch in enumerate(body):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                parts.append(body[start:idx].strip())
+                start = idx + 1
+        parts.append(body[start:].strip())
+        if len(parts) >= 4:
+            needed_expr = parts[3]
+            line_no = nucleus_text[:m.start()].count("\n") + 1
+            for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b|\b(?:0x[0-9a-fA-F]+|[1-9][0-9]*)\b", needed_expr):
+                if not allowed_ll_ident.fullmatch(tok):
+                    found.append(f"nucleus.rs:{line_no}: non-generated landlock right {tok}")
     return found
 
 
@@ -1088,6 +1119,39 @@ class GraftSpec(unittest.TestCase):
                 gen.validate_and_extract(wrong_group, isa)
         with self.assertRaisesRegex(ValueError, "wrong constant landlock_access_fs.LANDLOCK_ACCESS_FS_READ_FILE"):
             check_registry(wrong_group)
+        # fos-o8r8d: for each ISA, (1) hold observation fixed while substituting another right or wrong bit width
+        # in the registry, then (2) reverse — hold registry fixed while moving observation to another valid bit!
+        import tempfile
+        for isa, other in (("x86_64", "aarch64"), ("aarch64", "x86_64")):
+            # Substitute READ_FILE with WRITE_FILE's value (2) on `isa` only.
+            sub_rows = copy.deepcopy(self.rows)
+            sub_rows["flags"][ll_idx][f"{isa}_value"] = observed[isa]["landlock_access_fs"]["LANDLOCK_ACCESS_FS_WRITE_FILE"]
+            with self.assertRaisesRegex(gen.ValidationError, "flags.landlock_access_fs.LANDLOCK_ACCESS_FS_READ_FILE .*UntraceableConstant"):
+                gen.validate_and_extract(sub_rows, isa)
+            with self.assertRaisesRegex(ValueError, "wrong constant landlock_access_fs.LANDLOCK_ACCESS_FS_READ_FILE"):
+                check_registry(sub_rows)
+            gen.validate_and_extract(sub_rows, other)
+            # Wrong bit width (> u64 and negative) in registry fails InvalidFlagValue on `isa`, leaves `other` intact.
+            for bad_width in (1 << 64, -1):
+                bw_rows = copy.deepcopy(self.rows)
+                bw_rows["flags"][ll_idx][f"{isa}_value"] = bad_width
+                with self.assertRaisesRegex(gen.ValidationError, "flags.landlock_access_fs.LANDLOCK_ACCESS_FS_READ_FILE .*InvalidFlagValue"):
+                    gen.validate_and_extract(bw_rows, isa)
+                gen.validate_and_extract(bw_rows, other)
+            # Reverse direction: hold registry fixed, move observation's TRUNCATE to another valid single bit (1 << 20).
+            rev_obs = copy.deepcopy(observed)
+            rev_obs[isa]["landlock_access_fs"]["LANDLOCK_ACCESS_FS_TRUNCATE"] = 1 << 20
+            with tempfile.TemporaryDirectory() as tmp:
+                obs_path = Path(tmp) / "constants_rev.json"
+                obs_path.write_text(json.dumps(rev_obs))
+                saved_obs = gen.CONSTANT_OBSERVATIONS
+                gen.CONSTANT_OBSERVATIONS = obs_path
+                try:
+                    with self.assertRaisesRegex(gen.ValidationError, "flags.landlock_access_fs.LANDLOCK_ACCESS_FS_TRUNCATE .*UntraceableConstant"):
+                        gen.validate_and_extract(self.rows, isa)
+                    gen.validate_and_extract(self.rows, other)
+                finally:
+                    gen.CONSTANT_OBSERVATIONS = saved_obs
 
     def test_constant_observation_rechecks_its_own_derivation(self):
         import tempfile
@@ -1145,6 +1209,21 @@ class GraftSpec(unittest.TestCase):
         self.assertNotEqual(edited, module)
         with self.assertRaisesRegex(ValueError, "common flags differ"):
             check_consumer(edited, self.rows)
+        # fos-o8r8d: wrong bit width or substituted right on LANDLOCK_ACCESS_FS_* in consumer module fails.
+        ll_width = module.replace(
+            "pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 4;",
+            "pub const LANDLOCK_ACCESS_FS_READ_FILE: u32 = 4;",
+        )
+        self.assertNotEqual(ll_width, module)
+        with self.assertRaisesRegex(ValueError, "common flags differ"):
+            check_consumer(ll_width, self.rows)
+        ll_sub = module.replace(
+            "pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 4;",
+            "pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 2;",
+        )
+        self.assertNotEqual(ll_sub, module)
+        with self.assertRaisesRegex(ValueError, "common flags differ"):
+            check_consumer(ll_sub, self.rows)
         # A flag that diverges between ISAs leaves common, so a consumer of common stops compiling.
         self.assertNotIn("O_DIRECTORY", module.split("pub mod common {", 1)[1])
         self.assertIn("pub const O_DIRECTORY: u64 = 65536;", module.split("pub mod x86_64 {", 1)[1].split("\n}\n", 1)[0])
@@ -1335,6 +1414,29 @@ class GraftSpec(unittest.TestCase):
         ):
             hits = boot_consumer_bypasses(nucleus_override=text.replace(removed, "0"))
             self.assertIn(f"missing {removed}", hits)
+        # fos-o8r8d: a handwritten Landlock constant returning under a DIFFERENT local name
+        # (both replacing a generated import AND feeding linux_landlock_check_path directly) is caught!
+        renamed_override = (
+            text.replace("LANDLOCK_ACCESS_FS_MAKE_DIR as LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR,\n", "")
+            .replace("LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR", "MY_LOCAL_MK_RIGHT")
+            + "\nconst MY_LOCAL_MK_RIGHT: u64 = 1 << 7;\n"
+        )
+        renamed_hits = boot_consumer_bypasses(nucleus_override=renamed_override)
+        self.assertIn("missing landlock_access_fs::LANDLOCK_ACCESS_FS_MAKE_DIR", renamed_hits)
+        self.assertTrue(
+            any("non-generated landlock right MY_LOCAL_MK_RIGHT" in h for h in renamed_hits),
+            renamed_hits,
+        )
+        # Replace call-site usage only (keeping the import intact!) to prove call-site enforcement too.
+        call_only_override = text.replace(
+            "linux_landlock_check_path(\n        proc,\n        Some(&mut *services),\n        norm,\n        LINUX_LANDLOCK_ACCESS_FS_EXECUTE,\n    )",
+            "linux_landlock_check_path(\n        proc,\n        Some(&mut *services),\n        norm,\n        SNEAKY_EXEC_BIT,\n    )",
+        ) + "\nconst SNEAKY_EXEC_BIT: u64 = 1;\n"
+        call_hits = boot_consumer_bypasses(nucleus_override=call_only_override)
+        self.assertTrue(
+            any("non-generated landlock right SNEAKY_EXEC_BIT" in h for h in call_hits),
+            call_hits,
+        )
 
     def test_constants_probe_parses_only_a_complete_trace(self):
         lines = [
