@@ -33,7 +33,8 @@ use fos_image::gpt::{
 };
 use fos_image::installer::{compare_image_files, validate_disposable_target};
 use fos_image::journal::{
-    ColdUpdateJournal, DebitOutcome, JOURNAL_SEGMENT_BYTES, JournalError, JournalState, SlotId,
+    ColdUpdateJournal, DebitOutcome, JOURNAL_SEG1_OFFSET, JOURNAL_SEGMENT_BYTES, JournalError,
+    JournalState, SlotId,
 };
 use fos_image::update::{
     BootResult, FormatTable, SignedChannelIndex, UpdateEngine, WarmHealthDeclaration,
@@ -747,6 +748,7 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
     let mut trial_id: u64 = 42;
     let mut required_boots: u8 = 1;
     let mut remaining_attempts: u8 = 3;
+    let mut remaining_attempts_set = false;
     let mut version = "0.2.0-trial".to_string();
     let mut init_path: Option<PathBuf> = None;
     let mut seed_path: Option<PathBuf> = None;
@@ -779,6 +781,7 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
                 remaining_attempts = args[i + 1]
                     .parse::<u8>()
                     .map_err(|_| "invalid --remaining-attempts".to_string())?;
+                remaining_attempts_set = true;
                 i += 2;
             }
             "--version" if i + 1 < args.len() => {
@@ -809,6 +812,9 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
     }
     if commit_slot_b && corrupt_candidate {
         return Err("cannot combine --commit and --corrupt-candidate".into());
+    }
+    if commit_slot_b && remaining_attempts_set {
+        return Err("cannot combine --commit and --remaining-attempts".into());
     }
     let path = img_path.ok_or("missing --image")?;
     validate_disposable_target(&path).map_err(|e| e.to_string())?;
@@ -846,8 +852,14 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
     next_spec.format_table_sha256 = slot_a.sidecar.format_table_sha256;
     next_spec.version = version.clone();
     next_spec.build_id = format!("rel01-{}-ab-trial", arch.as_str());
-    next_spec.slot_generation = slot_a.slot_generation + 1;
-    next_spec.rollback_counter = slot_a.rollback_counter + 1;
+    next_spec.slot_generation = slot_a
+        .slot_generation
+        .checked_add(1)
+        .ok_or("slot_generation overflow")?;
+    next_spec.rollback_counter = slot_a
+        .rollback_counter
+        .checked_add(1)
+        .ok_or("rollback_counter overflow")?;
     next_spec.init_elf = init_path
         .as_deref()
         .map(|p| read_artifact(p, "--init", MAX_INIT_BYTES))
@@ -1052,9 +1064,16 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
     let gpt = validate_gpt_image(&disk).map_err(|e| e.to_string())?;
     let cold = gpt.partition("COLD-JOURNAL").ok_or("missing COLD-JOURNAL")?;
     let part = &disk[cold.byte_offset()..cold.byte_offset() + cold.byte_len()];
+    let min_journal_bytes = JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES;
+    if part.len() < min_journal_bytes {
+        return Err(format!(
+            "COLD-JOURNAL partition too small: {} < {min_journal_bytes}",
+            part.len()
+        ));
+    }
     let seg0 = ColdUpdateJournal::decode_segment(&part[..JOURNAL_SEGMENT_BYTES], &DEFAULT_JOURNAL_KEY).ok();
     let seg1 = ColdUpdateJournal::decode_segment(
-        &part[8192..8192 + JOURNAL_SEGMENT_BYTES],
+        &part[JOURNAL_SEG1_OFFSET..JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES],
         &DEFAULT_JOURNAL_KEY,
     )
     .ok();
@@ -1118,7 +1137,11 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
             active.excluded_trial_id
         ));
     }
-    let raw_off = if active_seg == 0 { 0 } else { 8192 };
+    let raw_off = if active_seg == 0 {
+        0
+    } else {
+        JOURNAL_SEG1_OFFSET
+    };
     let sector_digest = sha256(&part[raw_off..raw_off + JOURNAL_SEGMENT_BYTES]);
     let partition_map = partition_map_digest(&disk)?;
     let opt_u64 = |j: Option<&ColdUpdateJournal>| match j {

@@ -235,6 +235,58 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
         "unexpected split-brain stderr: {}",
         String::from_utf8_lossy(&split_out.stderr)
     );
+
+    // 3. `inspect-journal` must fail closed cleanly (without slice-bounds panic) when a
+    //    CRC-valid GPT image has a COLD-JOURNAL partition shorter than both segments.
+    let mut short_disk = split_disk.clone();
+    let mut short_parts = split_gpt.partitions.clone();
+    let cold_part = short_parts
+        .iter_mut()
+        .find(|p| p.name == "COLD-JOURNAL")
+        .expect("COLD-JOURNAL partition");
+    cold_part.last_lba = cold_part.first_lba; // 1 sector (512 B) < 8192 + 512 B
+    fos_image::gpt::write_gpt_tables(&mut short_disk, split_gpt.disk_guid, &short_parts)
+        .expect("rewrite valid GPT with short COLD-JOURNAL");
+    let short_img = reg_root.join("short-journal.img");
+    fs::write(&short_img, &short_disk).expect("write short-journal.img");
+    let short_out = Command::new(&bin)
+        .args(["inspect-journal", "--image", &short_img.display().to_string()])
+        .output()
+        .expect("run fos-image inspect-journal on short COLD-JOURNAL");
+    assert_eq!(
+        short_out.status.code(),
+        Some(1),
+        "inspect-journal on short COLD-JOURNAL must return clean error exit 1: stderr={}",
+        String::from_utf8_lossy(&short_out.stderr)
+    );
+    let short_stderr = String::from_utf8_lossy(&short_out.stderr);
+    assert!(
+        short_stderr.contains("COLD-JOURNAL partition too small")
+            && !short_stderr.contains("panicked"),
+        "unexpected short-journal stderr: {short_stderr}"
+    );
+
+    // 4. `stage-trial` must fail closed when combining `--commit` and `--remaining-attempts`.
+    let conflict_out = Command::new(&bin)
+        .args([
+            "stage-trial",
+            "--image",
+            &cli_img.display().to_string(),
+            "--arch",
+            "x86_64",
+            "--commit",
+            "--remaining-attempts",
+            "2",
+        ])
+        .output()
+        .expect("run fos-image stage-trial conflicting flags");
+    assert_eq!(conflict_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&conflict_out.stderr)
+            .contains("cannot combine --commit and --remaining-attempts"),
+        "unexpected conflict stderr: {}",
+        String::from_utf8_lossy(&conflict_out.stderr)
+    );
     let _ = fs::remove_dir_all(&reg_root);
 }
 
