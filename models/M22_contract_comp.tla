@@ -22,57 +22,64 @@ EXTENDS Integers
 Outcomes == {"Pending", "Success", "Cancelled", "Timeout", "Recovered"}
 
 VARIABLES
-    scope,            \* 0..1 active region scope
     payerPresent,     \* BOOLEAN: funded cleanup payer preserved across outcome
+    authorityLive,    \* BOOLEAN: active execution authority (retired on terminal outcome)
     memEpoch,         \* 1..2 memory compartment epoch
-    execGen,          \* 1..2 execution manifest generation
     effectUnitSpent,  \* 0..2 stream units spent (never > 2, never rewound)
+    maxUnitSpent,     \* 0..2 monotone high-water mark of spent stream units
     crashed,          \* BOOLEAN: one crash injected
     outcome           \* Outcomes
 
-vars == <<scope, payerPresent, memEpoch, execGen, effectUnitSpent, crashed, outcome>>
+vars == <<payerPresent, authorityLive, memEpoch, effectUnitSpent, maxUnitSpent, crashed, outcome>>
 
 Init ==
-    /\ scope = 1
     /\ payerPresent = TRUE
+    /\ authorityLive = TRUE
     /\ memEpoch = 1
-    /\ execGen = 1
     /\ effectUnitSpent = 0
+    /\ maxUnitSpent = 0
     /\ crashed = FALSE
     /\ outcome = "Pending"
 
 SpendUnit ==
-    /\ outcome = "Pending" /\ effectUnitSpent < 2 /\ payerPresent
+    /\ outcome = "Pending" /\ authorityLive /\ effectUnitSpent < 2 /\ payerPresent
     /\ effectUnitSpent' = effectUnitSpent + 1
-    /\ UNCHANGED <<scope, payerPresent, memEpoch, execGen, crashed, outcome>>
+    /\ maxUnitSpent' = IF effectUnitSpent + 1 > maxUnitSpent THEN effectUnitSpent + 1 ELSE maxUnitSpent
+    /\ UNCHANGED <<payerPresent, authorityLive, memEpoch, crashed, outcome>>
 
 InjectCrashAndRecover ==
-    /\ outcome = "Pending" /\ ~crashed /\ payerPresent
+    /\ outcome = "Pending" /\ authorityLive /\ ~crashed /\ payerPresent
     /\ crashed' = TRUE
     /\ memEpoch' = 2
     /\ outcome' = "Recovered"
-    /\ UNCHANGED <<scope, payerPresent, execGen, effectUnitSpent>>
+    /\ UNCHANGED <<payerPresent, authorityLive, effectUnitSpent, maxUnitSpent>>
 
 FinishSuccess ==
-    /\ outcome \in {"Pending", "Recovered"} /\ payerPresent
+    /\ outcome \in {"Pending", "Recovered"} /\ authorityLive /\ payerPresent
+    /\ authorityLive' = FALSE
     /\ outcome' = "Success"
-    /\ UNCHANGED <<scope, payerPresent, memEpoch, execGen, effectUnitSpent, crashed>>
+    /\ UNCHANGED <<payerPresent, memEpoch, effectUnitSpent, maxUnitSpent, crashed>>
 
 FinishCancelled ==
-    /\ outcome = "Pending" /\ payerPresent
+    /\ outcome = "Pending" /\ authorityLive /\ payerPresent
+    /\ authorityLive' = FALSE
     /\ outcome' = "Cancelled"
-    /\ UNCHANGED <<scope, payerPresent, memEpoch, execGen, effectUnitSpent, crashed>>
+    /\ UNCHANGED <<payerPresent, memEpoch, effectUnitSpent, maxUnitSpent, crashed>>
 
 FinishTimeout ==
-    /\ outcome = "Pending" /\ payerPresent
+    /\ outcome = "Pending" /\ authorityLive /\ payerPresent
+    /\ authorityLive' = FALSE
     /\ outcome' = "Timeout"
-    /\ UNCHANGED <<scope, payerPresent, memEpoch, execGen, effectUnitSpent, crashed>>
+    /\ UNCHANGED <<payerPresent, memEpoch, effectUnitSpent, maxUnitSpent, crashed>>
 
-Next == SpendUnit \/ InjectCrashAndRecover \/ FinishSuccess \/ FinishCancelled \/ FinishTimeout
+Protocol == SpendUnit \/ InjectCrashAndRecover \/ FinishSuccess \/ FinishCancelled \/ FinishTimeout
+Terminal == outcome \in {"Success", "Cancelled", "Timeout"}
+Idle == Terminal /\ ~ENABLED Protocol /\ UNCHANGED vars
+Next == Protocol \/ Idle
 
 InvCleanupPayerPreserved == payerPresent
-InvMonotoneSpend == effectUnitSpent \in 0..2
-InvNoAuthorityResurrection == (outcome \in {"Success", "Cancelled", "Timeout"}) => payerPresent
+InvMonotoneSpend == effectUnitSpent \in 0..2 /\ effectUnitSpent >= maxUnitSpent
+InvNoAuthorityResurrection == (outcome \in {"Success", "Cancelled", "Timeout"}) => ~authorityLive
 
 Spec == Init /\ [][Next]_vars
 =============================================================================

@@ -15,7 +15,6 @@
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
-    Slots,            \* Finite ring slot indices, e.g. 0..1
     MaxCredit         \* Bounded ring credit depth
 
 VARIABLES
@@ -25,10 +24,9 @@ VARIABLES
     wakePending,      \* BOOLEAN: kick / wake notification pending
     published,        \* Nat: monotonically published completions
     consumed,         \* Nat: monotonically consumed completions
-    replyConsumed,    \* Nat: terminal consumptions of active reply token
-    lostWake          \* BOOLEAN: parked with unread published completion & no wake
+    replyConsumed     \* Nat: terminal consumptions of active reply token
 
-vars == <<closed, parked, armedFence, wakePending, published, consumed, replyConsumed, lostWake>>
+vars == <<closed, parked, armedFence, wakePending, published, consumed, replyConsumed>>
 
 Init ==
     /\ closed = FALSE
@@ -38,28 +36,27 @@ Init ==
     /\ published = 0
     /\ consumed = 0
     /\ replyConsumed = 0
-    /\ lostWake = FALSE
 
 ArmFence ==
     /\ ~closed /\ ~parked /\ ~armedFence
     /\ armedFence' = TRUE
-    /\ UNCHANGED <<closed, parked, wakePending, published, consumed, replyConsumed, lostWake>>
+    /\ UNCHANGED <<closed, parked, wakePending, published, consumed, replyConsumed>>
 
 PublishCompletion ==
     /\ ~closed /\ published < MaxCredit
     /\ published' = published + 1
     /\ wakePending' = IF armedFence \/ parked THEN TRUE ELSE wakePending
-    /\ UNCHANGED <<closed, parked, armedFence, consumed, replyConsumed, lostWake>>
+    /\ UNCHANGED <<closed, parked, armedFence, consumed, replyConsumed>>
 
 ParkAfterFence ==
     /\ ~closed /\ armedFence /\ ~parked
     /\ IF published > consumed \/ wakePending
        THEN /\ armedFence' = FALSE
             /\ wakePending' = FALSE
-            /\ UNCHANGED <<parked, lostWake>>
+            /\ UNCHANGED parked
        ELSE /\ parked' = TRUE
             /\ armedFence' = FALSE
-            /\ UNCHANGED <<wakePending, lostWake>>
+            /\ UNCHANGED wakePending
     /\ UNCHANGED <<closed, published, consumed, replyConsumed>>
 
 WakeAndConsume ==
@@ -69,19 +66,22 @@ WakeAndConsume ==
     /\ replyConsumed' = replyConsumed + 1
     /\ parked' = FALSE
     /\ wakePending' = FALSE
-    /\ UNCHANGED <<closed, armedFence, published, lostWake>>
+    /\ UNCHANGED <<closed, armedFence, published>>
 
 CloseRing ==
-    /\ ~closed /\ published = consumed
+    /\ ~closed /\ published > 0 /\ published = consumed
     /\ closed' = TRUE
     /\ parked' = FALSE
     /\ armedFence' = FALSE
-    /\ UNCHANGED <<wakePending, published, consumed, replyConsumed, lostWake>>
+    /\ UNCHANGED <<wakePending, published, consumed, replyConsumed>>
 
-Next == ArmFence \/ PublishCompletion \/ ParkAfterFence \/ WakeAndConsume \/ CloseRing
+Protocol == ArmFence \/ PublishCompletion \/ ParkAfterFence \/ WakeAndConsume \/ CloseRing
+Terminal == closed /\ published = consumed
+Idle == Terminal /\ ~ENABLED Protocol /\ UNCHANGED vars
+Next == Protocol \/ Idle
 
-InvNoLostWake == ~lostWake /\ ~(parked /\ published > consumed /\ ~wakePending)
-InvSingleTerminalReply == replyConsumed = consumed /\ consumed <= published
+InvNoLostWake == ~(parked /\ published > consumed /\ ~wakePending)
+InvSingleTerminalReply == replyConsumed <= published /\ consumed <= published /\ replyConsumed = consumed
 InvNoCompletionAfterClose == closed => (published = consumed)
 
 Spec == Init /\ [][Next]_vars

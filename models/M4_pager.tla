@@ -17,60 +17,69 @@
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
-    MaxEpoch          \* Bounded write epoch horizon, e.g. 2
+    MaxWrites,        \* Bounded write count per epoch, e.g. 2
+    MaxEpoch          \* Bounded pager generation ceiling, e.g. 2
 
 VARIABLES
-    epoch,            \* Current pager generation epoch
-    writeDone,        \* [1..MaxEpoch -> BOOLEAN]: individual write completions
-    syncedPrefix,     \* Nat in 0..MaxEpoch: highest contiguous durable prefix
+    epoch,            \* Current pager generation epoch (1..MaxEpoch)
+    writeEpoch,       \* [1..MaxWrites -> 0..MaxEpoch]: epoch recorded on completion
+    writeDone,        \* [1..MaxWrites -> BOOLEAN]: individual write completions
+    syncedPrefix,     \* Nat in 0..MaxWrites: highest contiguous durable prefix
     stickyError,      \* BOOLEAN: unrecovered write-back failure
-    dirty,            \* BOOLEAN: uncommitted dirty pages exist
-    falseClean        \* BOOLEAN: invalid clean/sync claim observed
+    dirty             \* BOOLEAN: uncommitted dirty pages exist
 
-vars == <<epoch, writeDone, syncedPrefix, stickyError, dirty, falseClean>>
+vars == <<epoch, writeEpoch, writeDone, syncedPrefix, stickyError, dirty>>
 
 Init ==
     /\ epoch = 1
-    /\ writeDone = [i \in 1..MaxEpoch |-> FALSE]
+    /\ writeEpoch = [i \in 1..MaxWrites |-> 0]
+    /\ writeDone = [i \in 1..MaxWrites |-> FALSE]
     /\ syncedPrefix = 0
     /\ stickyError = FALSE
     /\ dirty = TRUE
-    /\ falseClean = FALSE
 
-CompleteWrite(i) ==
-    /\ i \in 1..MaxEpoch
+CompleteWrite(i, replyEpoch) ==
+    /\ i \in 1..MaxWrites
+    /\ replyEpoch \in 1..MaxEpoch
+    /\ replyEpoch = epoch
     /\ ~writeDone[i]
     /\ ~stickyError
     /\ writeDone' = [writeDone EXCEPT ![i] = TRUE]
-    /\ UNCHANGED <<epoch, syncedPrefix, stickyError, dirty, falseClean>>
+    /\ writeEpoch' = [writeEpoch EXCEPT ![i] = replyEpoch]
+    /\ UNCHANGED <<epoch, syncedPrefix, stickyError, dirty>>
 
 SyncPrefix(cutoff) ==
-    /\ cutoff \in 1..MaxEpoch
+    /\ cutoff \in 1..MaxWrites
     /\ ~stickyError
     /\ \A k \in 1..cutoff : writeDone[k]
     /\ syncedPrefix' = IF cutoff > syncedPrefix THEN cutoff ELSE syncedPrefix
-    /\ dirty' = IF cutoff = MaxEpoch THEN FALSE ELSE dirty
-    /\ UNCHANGED <<epoch, writeDone, stickyError, falseClean>>
+    /\ dirty' = IF cutoff = MaxWrites THEN FALSE ELSE dirty
+    /\ UNCHANGED <<epoch, writeEpoch, writeDone, stickyError>>
 
 InjectStickyError ==
     /\ ~stickyError
     /\ stickyError' = TRUE
     /\ dirty' = TRUE
-    /\ UNCHANGED <<epoch, writeDone, syncedPrefix, falseClean>>
+    /\ UNCHANGED <<epoch, writeEpoch, writeDone, syncedPrefix>>
 
 RestartNewEpoch ==
-    /\ epoch < 3
+    /\ epoch < MaxEpoch
     /\ epoch' = epoch + 1
-    /\ UNCHANGED <<writeDone, syncedPrefix, stickyError, dirty, falseClean>>
+    /\ UNCHANGED <<writeEpoch, writeDone, syncedPrefix, stickyError, dirty>>
 
-Next ==
-    \/ \E i \in 1..MaxEpoch : CompleteWrite(i)
-    \/ \E c \in 1..MaxEpoch : SyncPrefix(c)
+Protocol ==
+    \/ \E i \in 1..MaxWrites, e \in 1..MaxEpoch : CompleteWrite(i, e)
+    \/ \E c \in 1..MaxWrites : SyncPrefix(c)
     \/ InjectStickyError
     \/ RestartNewEpoch
 
+Terminal == epoch = MaxEpoch /\ (stickyError \/ (~dirty /\ syncedPrefix = MaxWrites))
+Idle == Terminal /\ ~ENABLED Protocol /\ UNCHANGED vars
+Next == Protocol \/ Idle
+
 InvCompletePrefix == \A k \in 1..syncedPrefix : writeDone[k]
-InvNoFalseClean == ~falseClean /\ ((~dirty) => (syncedPrefix = MaxEpoch /\ ~stickyError))
+InvWriteEpochBound == \A k \in 1..MaxWrites : writeDone[k] => (writeEpoch[k] >= 1 /\ writeEpoch[k] <= epoch)
+InvNoFalseClean == (~dirty) => (syncedPrefix = MaxWrites /\ ~stickyError)
 
 Spec == Init /\ [][Next]_vars
 =============================================================================

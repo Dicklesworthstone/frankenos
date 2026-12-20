@@ -52,6 +52,14 @@ CommitTx0 ==
     /\ tx0Reply' = "Ok"
     /\ UNCHANGED <<tx1Decision, tx1Visible, tx1Journal, tx1Reply, pin0Held, pin1Held, reconciled>>
 
+CancelTx0AtBoundary ==
+    /\ tx0Decision = "Staged"
+    /\ tx0Decision' = "Aborted"
+    /\ tx0Journal' = FALSE
+    /\ tx0Visible' = FALSE
+    /\ tx0Reply' = "Cancelled"
+    /\ UNCHANGED <<tx1Decision, tx1Visible, tx1Journal, tx1Reply, pin0Held, pin1Held, reconciled>>
+
 CancelTx1AtBoundary ==
     /\ tx1Decision = "Staged"
     /\ tx1Decision' = "Aborted"
@@ -75,7 +83,10 @@ ReconcilePins ==
     /\ reconciled' = TRUE
     /\ UNCHANGED <<tx0Decision, tx1Decision, tx0Visible, tx1Visible, tx0Journal, tx1Journal, tx0Reply, tx1Reply>>
 
-Next == CommitTx0 \/ CancelTx1AtBoundary \/ CommitTx1 \/ ReconcilePins
+Protocol == CommitTx0 \/ CancelTx0AtBoundary \/ CancelTx1AtBoundary \/ CommitTx1 \/ ReconcilePins
+Terminal == reconciled
+Idle == Terminal /\ ~ENABLED Protocol /\ UNCHANGED vars
+Next == Protocol \/ Idle
 
 InvTx0Agreement ==
     /\ (tx0Visible <=> (tx0Decision = "Committed"))
@@ -88,6 +99,8 @@ InvTx1Agreement ==
     /\ (tx1Journal <=> (tx1Decision = "Committed"))
     /\ (tx1Reply = "Ok" => tx1Decision = "Committed")
     /\ (tx1Reply = "Cancelled" => tx1Decision = "Aborted")
+
+InvContiguousJournalPrefix == tx1Journal => tx0Decision # "Staged"
 
 InvNoAbandonedPin == reconciled => (~pin0Held /\ ~pin1Held)
 

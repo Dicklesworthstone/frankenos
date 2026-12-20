@@ -20,17 +20,19 @@ VARIABLES
     intentDurable,    \* BOOLEAN: Witness intent persisted
     execGen,          \* Nat: current execution generation (1..2)
     permitGen,        \* Nat: permit's bound generation
+    spentGen,         \* Nat: execGen observed when permit was spent (0 if unspent)
     permitSpent,      \* BOOLEAN: single-use spend recorded
     dispatchCount,    \* Nat: total external dispatches executed
     outcome,          \* {"None", "Dispatched", "Unknown", "Confirmed"}
     callerClosed      \* BOOLEAN: caller region closed while Unknown
 
-vars == <<intentDurable, execGen, permitGen, permitSpent, dispatchCount, outcome, callerClosed>>
+vars == <<intentDurable, execGen, permitGen, spentGen, permitSpent, dispatchCount, outcome, callerClosed>>
 
 Init ==
     /\ intentDurable = FALSE
     /\ execGen = 1
     /\ permitGen = 1
+    /\ spentGen = 0
     /\ permitSpent = FALSE
     /\ dispatchCount = 0
     /\ outcome = "None"
@@ -39,10 +41,11 @@ Init ==
 RecordIntent ==
     /\ ~intentDurable
     /\ intentDurable' = TRUE
-    /\ UNCHANGED <<execGen, permitGen, permitSpent, dispatchCount, outcome, callerClosed>>
+    /\ UNCHANGED <<execGen, permitGen, spentGen, permitSpent, dispatchCount, outcome, callerClosed>>
 
 SpendAndDispatch ==
     /\ intentDurable /\ ~permitSpent /\ permitGen = execGen
+    /\ spentGen' = execGen
     /\ permitSpent' = TRUE
     /\ dispatchCount' = dispatchCount + 1
     /\ outcome' = "Dispatched"
@@ -51,24 +54,24 @@ SpendAndDispatch ==
 LoseReply ==
     /\ outcome = "Dispatched"
     /\ outcome' = "Unknown"
-    /\ UNCHANGED <<intentDurable, execGen, permitGen, permitSpent, dispatchCount, callerClosed>>
+    /\ UNCHANGED <<intentDurable, execGen, permitGen, spentGen, permitSpent, dispatchCount, callerClosed>>
 
 CloseCallerWhileUnknown ==
     /\ outcome = "Unknown" /\ ~callerClosed
     /\ callerClosed' = TRUE
-    /\ UNCHANGED <<intentDurable, execGen, permitGen, permitSpent, dispatchCount, outcome>>
+    /\ UNCHANGED <<intentDurable, execGen, permitGen, spentGen, permitSpent, dispatchCount, outcome>>
 
 ReconcileReceipt ==
     /\ outcome \in {"Dispatched", "Unknown"}
     /\ outcome' = "Confirmed"
-    /\ UNCHANGED <<intentDurable, execGen, permitGen, permitSpent, dispatchCount, callerClosed>>
+    /\ UNCHANGED <<intentDurable, execGen, permitGen, spentGen, permitSpent, dispatchCount, callerClosed>>
 
 RotateExecGen ==
     /\ execGen = 1 /\ ~permitSpent
     /\ execGen' = 2
-    /\ UNCHANGED <<intentDurable, permitGen, permitSpent, dispatchCount, outcome, callerClosed>>
+    /\ UNCHANGED <<intentDurable, permitGen, spentGen, permitSpent, dispatchCount, outcome, callerClosed>>
 
-Next ==
+Protocol ==
     \/ RecordIntent
     \/ SpendAndDispatch
     \/ LoseReply
@@ -76,10 +79,17 @@ Next ==
     \/ ReconcileReceipt
     \/ RotateExecGen
 
+Terminal ==
+    \/ outcome = "Confirmed"
+    \/ (execGen = 2 /\ intentDurable /\ ~permitSpent)
+
+Idle == Terminal /\ ~ENABLED Protocol /\ UNCHANGED vars
+Next == Protocol \/ Idle
+
 InvIntentBeforeDispatch == (dispatchCount > 0) => intentDurable
 InvOneUsePerPermit == dispatchCount <= 1
 InvUnknownBlocksSecondDispatch == (outcome = "Unknown") => (permitSpent /\ dispatchCount = 1)
-InvCurrentGenSpend == permitSpent => (permitGen = execGen \/ dispatchCount = 1)
+InvCurrentGenSpend == permitSpent => (spentGen = permitGen)
 
 Spec == Init /\ [][Next]_vars
 =============================================================================

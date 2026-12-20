@@ -50,7 +50,7 @@ UnmapExecRoot0 ==
     /\ UNCHANGED <<frameGen, root1Perm, staleExecTlb, pinnedAlias, retired>>
 
 ShootdownExecTlb ==
-    /\ root0Perm # "RX" /\ staleExecTlb
+    /\ root0Perm # "RX" /\ root1Perm # "RX" /\ staleExecTlb
     /\ staleExecTlb' = FALSE
     /\ UNCHANGED <<frameGen, root0Perm, root1Perm, pinnedAlias, retired>>
 
@@ -65,20 +65,30 @@ FlipRoot1ToReadExec ==
     /\ staleExecTlb' = TRUE
     /\ UNCHANGED <<frameGen, root0Perm, pinnedAlias, retired>>
 
+UnmapExecRoot1 ==
+    /\ root1Perm = "RX" /\ ~pinnedAlias
+    /\ root1Perm' = "None"
+    /\ UNCHANGED <<frameGen, root0Perm, staleExecTlb, pinnedAlias, retired>>
+
 RetireFrame ==
     /\ root0Perm = "None" /\ root1Perm = "None" /\ ~staleExecTlb /\ ~pinnedAlias /\ ~retired
     /\ retired' = TRUE
     /\ frameGen' = frameGen + 1
     /\ UNCHANGED <<root0Perm, root1Perm, staleExecTlb, pinnedAlias>>
 
-Next ==
+Protocol ==
     \/ PinAlias
     \/ UnpinAlias
     \/ UnmapExecRoot0
     \/ ShootdownExecTlb
     \/ MapWritableAliasRoot1
     \/ FlipRoot1ToReadExec
+    \/ UnmapExecRoot1
     \/ RetireFrame
+
+Terminal == retired
+Idle == Terminal /\ ~ENABLED Protocol /\ UNCHANGED vars
+Next == Protocol \/ Idle
 
 WritableNow == (root0Perm = "RW") \/ (root1Perm = "RW")
 ExecutableNow == (root0Perm = "RX") \/ (root1Perm = "RX") \/ staleExecTlb

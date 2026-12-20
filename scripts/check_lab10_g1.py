@@ -138,9 +138,15 @@ def sha256_file(path: Path) -> str:
 
 
 _M7_REQUIRED_THEOREMS = (
+    "FosLabelAlgebra.flowsTo_refl",
+    "FosLabelAlgebra.flowsTo_antisymm",
+    "FosLabelAlgebra.flowsTo_trans",
     "FosLabelAlgebra.join_comm",
     "FosLabelAlgebra.join_idem",
     "FosLabelAlgebra.join_assoc",
+    "FosLabelAlgebra.join_upper_left",
+    "FosLabelAlgebra.join_upper_right",
+    "FosLabelAlgebra.join_least_upper_bound",
     "FosLabelAlgebra.incomparable_lub_symmetric",
     "FosLabelAlgebra.downward_flow_requires_declassify",
 )
@@ -1080,6 +1086,11 @@ def check_m20(mutant: str = "none", max_depth: int = 7) -> dict[str, Any]:
                     f"M20:InvTx{idx}Agreement",
                     f"tx{idx} reply={rep} contradicts dec={dec}",
                 )
+        if st.tx1_jrn and st.tx0_dec == "Staged":
+            return (
+                "M20:InvContiguousJournalPrefix",
+                f"tx1 journalled while tx0 is still {st.tx0_dec}",
+            )
         if st.reconciled and (st.pin0 or st.pin1):
             return ("M20:InvNoAbandonedPin", f"provisional pin abandoned after reconciliation (pin0={st.pin0}, pin1={st.pin1})")
         return None

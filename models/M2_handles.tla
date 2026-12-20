@@ -4,8 +4,8 @@
 (* Subject: Handle rights, duplication, cross-region transfer, and the two *)
 (*          revocation tiers (local entry release vs whole-object revoke)  *)
 (*          with monotone slot-generation reuse (NUC.01).                  *)
-(* Invariants: FOS-INV-02 (rights never grow / monotone attenuation),      *)
-(*             FOS-INV-03 (revoked or stale-generation handle never acts). *)
+(* Invariants: FOS-INV-02 (revoked or stale-generation handle never acts), *)
+(*             FOS-INV-03 (rights never grow / monotone attenuation).      *)
 (*                                                                         *)
 (* NON-CLAIMS (explicit boundary, plan §29.7):                             *)
 (*   - Does NOT cover physical handle-table memory layout or lock-free     *)
@@ -83,7 +83,7 @@ Duplicate(src, dst, mask) ==
           /\ slotOwner'  = [slotOwner EXCEPT ![dst] = slotOwner[src]]
           /\ slotObj'    = [slotObj EXCEPT ![dst] = o]
           /\ slotRights' = [slotRights EXCEPT ![dst] = mask]
-          /\ maxGranted' = [maxGranted EXCEPT ![dst] = mask]
+          /\ maxGranted' = [maxGranted EXCEPT ![dst] = slotRights[src]]
           /\ issuedLog'  = issuedLog \union {<<dst, g>>}
           /\ UNCHANGED <<objLive, objRevoked, objHome, badAccess>>
 
@@ -100,7 +100,7 @@ Transfer(src, dst, target) ==
           /\ slotOwner'  = [slotOwner EXCEPT ![dst] = target]
           /\ slotObj'    = [slotObj EXCEPT ![dst] = o]
           /\ slotRights' = [slotRights EXCEPT ![dst] = rts]
-          /\ maxGranted' = [maxGranted EXCEPT ![dst] = rts]
+          /\ maxGranted' = [maxGranted EXCEPT ![dst] = slotRights[src]]
           /\ issuedLog'  = issuedLog \union {<<dst, g>>}
           /\ UNCHANGED <<objLive, objRevoked, objHome, badAccess>>
 
@@ -128,7 +128,10 @@ Access(h, reqRight) ==
        IN /\ slotLive[s] /\ slotGen[s] = g
           /\ ~objRevoked[slotObj[s]]
           /\ reqRight \in slotRights[s]
-          /\ UNCHANGED vars
+          /\ badAccess' = (badAccess \/ ~slotLive[s] \/ slotGen[s] # g
+                           \/ objRevoked[slotObj[s]] \/ reqRight \notin slotRights[s])
+          /\ UNCHANGED <<objLive, objRevoked, objHome, slotLive, slotGen,
+                         slotOwner, slotObj, slotRights, maxGranted, issuedLog>>
 
 Protocol ==
     \/ \E r \in Regions, o \in Objects, s \in Slots : Create(r, o, s)

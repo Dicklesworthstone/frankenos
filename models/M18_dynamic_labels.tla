@@ -18,19 +18,17 @@
 EXTENDS Integers
 
 VARIABLES
-    baseLabel,        \* 0=Public, 1=Private
     activeLabel,      \* 0=Public, 1=Private (current label)
     retainedFloor,    \* 0=Public, 1=Private (monotone floor across context pop)
     inChildCtx,       \* BOOLEAN: inside child read context
     peerLabel,        \* 0=Public, 1=Private (read-only peer via async copier)
     copierAck,        \* BOOLEAN: join/cut acknowledged before release
-    releasedPrivateUnacked, \* BOOLEAN: private-tainted bytes released without declass receipt
+    releasedPrivateUnacked, \* BOOLEAN: private-tainted bytes released without declass receipt & copier ack
     declassReceipt    \* BOOLEAN: explicit declassification receipt present
 
-vars == <<baseLabel, activeLabel, retainedFloor, inChildCtx, peerLabel, copierAck, releasedPrivateUnacked, declassReceipt>>
+vars == <<activeLabel, retainedFloor, inChildCtx, peerLabel, copierAck, releasedPrivateUnacked, declassReceipt>>
 
 Init ==
-    /\ baseLabel = 0
     /\ activeLabel = 0
     /\ retainedFloor = 0
     /\ inChildCtx = FALSE
@@ -42,36 +40,42 @@ Init ==
 EnterChildCtx ==
     /\ ~inChildCtx
     /\ inChildCtx' = TRUE
-    /\ UNCHANGED <<baseLabel, activeLabel, retainedFloor, peerLabel, copierAck, releasedPrivateUnacked, declassReceipt>>
+    /\ UNCHANGED <<activeLabel, retainedFloor, peerLabel, copierAck, releasedPrivateUnacked, declassReceipt>>
 
 ReadPrivateInChild ==
     /\ inChildCtx /\ activeLabel = 0
     /\ activeLabel' = 1
     /\ retainedFloor' = 1
-    /\ UNCHANGED <<baseLabel, inChildCtx, peerLabel, copierAck, releasedPrivateUnacked, declassReceipt>>
+    /\ UNCHANGED <<inChildCtx, peerLabel, copierAck, releasedPrivateUnacked, declassReceipt>>
 
 PopChildCtx ==
     /\ inChildCtx
     /\ inChildCtx' = FALSE
     /\ activeLabel' = IF activeLabel >= retainedFloor THEN activeLabel ELSE retainedFloor
-    /\ UNCHANGED <<baseLabel, retainedFloor, peerLabel, copierAck, releasedPrivateUnacked, declassReceipt>>
+    /\ UNCHANGED <<retainedFloor, peerLabel, copierAck, releasedPrivateUnacked, declassReceipt>>
 
 PropagateToPeerAndAck ==
     /\ activeLabel = 1 /\ ~copierAck
     /\ peerLabel' = 1
     /\ copierAck' = TRUE
-    /\ UNCHANGED <<baseLabel, activeLabel, retainedFloor, inChildCtx, releasedPrivateUnacked, declassReceipt>>
+    /\ UNCHANGED <<activeLabel, retainedFloor, inChildCtx, releasedPrivateUnacked, declassReceipt>>
+
+IssueDeclassReceipt ==
+    /\ ~inChildCtx /\ activeLabel = 1 /\ copierAck /\ ~declassReceipt
+    /\ declassReceipt' = TRUE
+    /\ UNCHANGED <<activeLabel, retainedFloor, inChildCtx, peerLabel, copierAck, releasedPrivateUnacked>>
 
 ReleaseToPublic ==
     /\ (activeLabel = 0 \/ (declassReceipt /\ copierAck))
-    /\ releasedPrivateUnacked' = (releasedPrivateUnacked \/ (retainedFloor > 0 /\ ~declassReceipt))
-    /\ UNCHANGED <<baseLabel, activeLabel, retainedFloor, inChildCtx, peerLabel, copierAck, declassReceipt>>
+    /\ releasedPrivateUnacked' = (releasedPrivateUnacked \/ (retainedFloor > 0 /\ (~declassReceipt \/ ~copierAck)))
+    /\ UNCHANGED <<activeLabel, retainedFloor, inChildCtx, peerLabel, copierAck, declassReceipt>>
 
 Next ==
     \/ EnterChildCtx
     \/ ReadPrivateInChild
     \/ PopChildCtx
     \/ PropagateToPeerAndAck
+    \/ IssueDeclassReceipt
     \/ ReleaseToPublic
 
 InvRetainedFloorMonotone == activeLabel >= retainedFloor
