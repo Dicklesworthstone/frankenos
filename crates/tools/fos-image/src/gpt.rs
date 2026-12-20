@@ -260,6 +260,28 @@ pub(crate) fn qemu_loader<'a>(esp: &'a [u8], name: &[u8; 11]) -> Option<&'a [u8]
     if fat[..4] != [0xf8, 0xff, 0xff, 0xff] || fat != &esp[25 * SECTOR_SIZE..ROOT] {
         return None;
     }
+    let check_dir = |directory: &[u8], allowed: &[&[u8; 11]]| -> Option<()> {
+        let (records, []) = directory.as_chunks::<32>() else {
+            return None;
+        };
+        let mut ended = false;
+        for entry in records {
+            if entry[0] == 0 {
+                ended = true;
+                continue;
+            }
+            // Reject entries after the end-of-directory marker, deleted entries, LFN entries,
+            // and any unexpected extra directory entries that could shadow a loader under UEFI.
+            if ended
+                || entry[0] == 0xe5
+                || (entry[11] & 0x0f) == 0x0f
+                || !allowed.iter().any(|ok| &entry[..11] == *ok)
+            {
+                return None;
+            }
+        }
+        Some(())
+    };
     let mut used = [false; (QEMU_ESP_BYTES - DATA) / SECTOR_SIZE];
     let mut lookup = |directory: &[u8], path: &[u8; 11], is_dir: bool| {
         let (records, []) = directory.as_chunks::<32>() else {
@@ -301,9 +323,28 @@ pub(crate) fn qemu_loader<'a>(esp: &'a [u8], name: &[u8; 11]) -> Option<&'a [u8]
         let offset = DATA + start * SECTOR_SIZE;
         esp.get(offset..offset + bytes)
     };
+    check_dir(&esp[ROOT..DATA], &[b"EFI        "])?;
     let efi = lookup(&esp[ROOT..DATA], b"EFI        ", true)?;
+    check_dir(
+        efi,
+        &[b".          ", b"..         ", b"BOOT       ", b"FOS        "],
+    )?;
     let boot = lookup(efi, b"BOOT       ", true)?;
+    check_dir(boot, &[b".          ", b"..         ", name])?;
     let fos = lookup(efi, b"FOS        ", true)?;
+    check_dir(
+        fos,
+        &[
+            b".          ",
+            b"..         ",
+            b"BOOT    CFG",
+            b"BOOTINFOBIN",
+            b"BOOTFS  BIN",
+            b"KERNEL  ELF",
+            b"BOOT    SIG",
+            b"COLD    BIN",
+        ],
+    )?;
     for file in [
         b"BOOT    CFG",
         b"BOOTINFOBIN",
@@ -334,8 +375,13 @@ pub fn format_minimal_esp(esp_slice: &mut [u8], label: &str) {
     esp_slice[13] = 1;
     esp_slice[14..16].copy_from_slice(&1u16.to_le_bytes());
     esp_slice[16] = 2;
-    let total_sectors = (esp_slice.len() / SECTOR_SIZE) as u16;
-    esp_slice[19..21].copy_from_slice(&total_sectors.to_le_bytes());
+    let total_sectors = esp_slice.len() / SECTOR_SIZE;
+    if let Ok(tot16) = u16::try_from(total_sectors) {
+        esp_slice[19..21].copy_from_slice(&tot16.to_le_bytes());
+    } else {
+        let tot32 = u32::try_from(total_sectors).unwrap_or(u32::MAX);
+        esp_slice[32..36].copy_from_slice(&tot32.to_le_bytes());
+    }
     esp_slice[21] = 0xf8;
     // Volume label (11 bytes padded with spaces) and FAT16 FS type tag.
     let mut vol = [b' '; 11];
@@ -492,6 +538,10 @@ fn parse_gpt_header(sector: &[u8], backup: bool) -> Result<ParsedHeader, LayoutE
     if crc32(&tmp) != stored_crc {
         return Err(LayoutError::BadHeaderCrc { backup });
     }
+    // UEFI GPT spec: reserved field at bytes 20..24 and trailing sector bytes 92..512 MUST be zero.
+    if sector[20..24] != [0; 4] || sector[92..SECTOR_SIZE].iter().any(|&b| b != 0) {
+        return Err(LayoutError::BadHeaderGeometry { backup });
+    }
     let mut disk_guid = [0u8; 16];
     disk_guid.copy_from_slice(&sector[56..72]);
     Ok(ParsedHeader {
@@ -542,8 +592,18 @@ pub fn validate_gpt_image(image: &[u8]) -> Result<ValidatedGpt, LayoutError> {
         return Err(LayoutError::ImageTooSmall(image.len()));
     }
 
-    // 1. Protective MBR check.
-    if image[510] != 0x55 || image[511] != 0xaa || image[446 + 4] != 0xee {
+    // 1. Protective MBR check (strict UEFI protective MBR; reject hybrid MBR entries 2..4).
+    let mbr_start = u32::from_le_bytes([image[454], image[455], image[456], image[457]]);
+    let mbr_size = u32::from_le_bytes([image[458], image[459], image[460], image[461]]);
+    let expected_mbr_size = (total_sectors - 1).min(u32::MAX as u64) as u32;
+    if image[510] != 0x55
+        || image[511] != 0xaa
+        || image[446] != 0x00
+        || image[446 + 4] != 0xee
+        || mbr_start != 1
+        || mbr_size != expected_mbr_size
+        || image[462..510].iter().any(|&b| b != 0)
+    {
         return Err(LayoutError::InvalidProtectiveMbr);
     }
 
@@ -663,11 +723,34 @@ pub fn validate_gpt_image(image: &[u8]) -> Result<ValidatedGpt, LayoutError> {
         }
     }
 
-    // 5. All ten §21.3 raw areas must be present, and ESP-A/ESP-B must carry valid FAT signatures.
-    for req in REQUIRED_PARTITIONS {
-        if !partitions.iter().any(|p| p.name == req) {
+    // 5. All ten §21.3 raw areas must be present with their normative type GUIDs, no non-ESP
+    //    partition may carry the EFI System Partition GUID, and ESP-A/ESP-B must carry valid FAT signatures.
+    let expected_type_guids: [(&str, [u8; 16]); 10] = [
+        ("ESP-A", TYPE_GUID_ESP),
+        ("ESP-B", TYPE_GUID_ESP),
+        ("SLOT-A", TYPE_GUID_SLOT),
+        ("SLOT-B", TYPE_GUID_SLOT),
+        ("COLD-JOURNAL", TYPE_GUID_COLD_JOURNAL),
+        ("WARM-JOURNAL", TYPE_GUID_WARM_JOURNAL),
+        ("WITNESS", TYPE_GUID_WITNESS),
+        ("PRE-ROOT-VAULT", TYPE_GUID_VAULT),
+        ("RECOVERY-LOG", TYPE_GUID_RECOVERY),
+        ("DATA", TYPE_GUID_DATA),
+    ];
+    for (req, expected_guid) in expected_type_guids {
+        let part = partitions
+            .iter()
+            .find(|p| p.name == req)
+            .ok_or(LayoutError::MissingRequiredPartition(req))?;
+        if part.type_guid != expected_guid {
             return Err(LayoutError::MissingRequiredPartition(req));
         }
+    }
+    if partitions
+        .iter()
+        .any(|p| p.type_guid == TYPE_GUID_ESP && p.name != "ESP-A" && p.name != "ESP-B")
+    {
+        return Err(LayoutError::BadHeaderGeometry { backup: false });
     }
     for esp in ["ESP-A", "ESP-B"] {
         let p = partitions

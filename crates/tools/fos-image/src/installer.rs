@@ -421,6 +421,12 @@ pub fn compare_independent_builds(
         Some("signing_seed".to_string())
     } else if spec_a.journal_key != spec_b.journal_key {
         Some("journal_key".to_string())
+    } else if spec_a.slot_generation != spec_b.slot_generation {
+        Some("slot_generation".to_string())
+    } else if spec_a.rollback_counter != spec_b.rollback_counter {
+        Some("rollback_counter".to_string())
+    } else if spec_a.security_release != spec_b.security_release {
+        Some("security_release".to_string())
     } else {
         Some("unknown_nondeterministic_input".to_string())
     };

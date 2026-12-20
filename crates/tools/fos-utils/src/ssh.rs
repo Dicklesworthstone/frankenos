@@ -101,6 +101,17 @@ impl SshClientSession {
         if principal.is_empty() {
             return Err(SshError::InvalidRequest("empty principal"));
         }
+        if principal
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ':')
+        {
+            return Err(SshError::InvalidRequest("invalid principal characters"));
+        }
+        if capabilities.is_empty() {
+            return Err(SshError::InvalidRequest(
+                "at least one SSH capability is required",
+            ));
+        }
         if let Some(generation) = key_revoked_gen {
             return Err(SshError::KeyRevoked { generation });
         }
@@ -117,7 +128,13 @@ impl SshClientSession {
             }
         };
         let banner = server_kind.banner().to_string();
-        let session_id = sha256_hex(format!("ssh-kex-x25519:{banner}:{principal}:{fp}").as_bytes());
+        let mut preimage = Vec::new();
+        preimage.extend_from_slice(b"ssh-kex-x25519\0");
+        for field in [banner.as_bytes(), principal.as_bytes(), fp.as_bytes()] {
+            preimage.extend_from_slice(&(field.len() as u64).to_le_bytes());
+            preimage.extend_from_slice(field);
+        }
+        let session_id = sha256_hex(&preimage);
         Ok(Self {
             server_kind,
             server_banner: banner,

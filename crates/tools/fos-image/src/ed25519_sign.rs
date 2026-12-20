@@ -149,6 +149,18 @@ impl Fe {
     }
 
     #[inline]
+    fn ct_select(a: Self, b: Self, choice: u64) -> Self {
+        let mask = 0u64.wrapping_sub(choice & 1);
+        Self([
+            a.0[0] ^ (mask & (a.0[0] ^ b.0[0])),
+            a.0[1] ^ (mask & (a.0[1] ^ b.0[1])),
+            a.0[2] ^ (mask & (a.0[2] ^ b.0[2])),
+            a.0[3] ^ (mask & (a.0[3] ^ b.0[3])),
+            a.0[4] ^ (mask & (a.0[4] ^ b.0[4])),
+        ])
+    }
+
+    #[inline]
     fn square(self) -> Self {
         self.mul(self)
     }
@@ -213,9 +225,7 @@ impl Fe {
         let mut bit_pos = 0usize;
         for limb in h {
             for b in 0..51usize {
-                if ((limb >> b) & 1) != 0 {
-                    out[bit_pos / 8] |= 1u8 << (bit_pos % 8);
-                }
+                out[bit_pos / 8] |= (((limb >> b) & 1) as u8) << (bit_pos % 8);
                 bit_pos += 1;
             }
         }
@@ -267,14 +277,24 @@ impl ExtPoint {
         }
     }
 
+    #[inline]
+    fn ct_select(self, other: Self, choice: u64) -> Self {
+        Self {
+            x: Fe::ct_select(self.x, other.x, choice),
+            y: Fe::ct_select(self.y, other.y, choice),
+            z: Fe::ct_select(self.z, other.z, choice),
+            t: Fe::ct_select(self.t, other.t, choice),
+        }
+    }
+
     fn scalar_mul(self, scalar_le: &[u8; 32]) -> Self {
         let mut acc = Self::identity();
         let mut base = self;
         for byte in scalar_le {
             for bit in 0..8u8 {
-                if ((byte >> bit) & 1) != 0 {
-                    acc = acc.add(base);
-                }
+                let choice = ((byte >> bit) & 1) as u64;
+                let added = acc.add(base);
+                acc = acc.ct_select(added, choice);
                 base = base.add(base);
             }
         }
@@ -302,31 +322,20 @@ fn reduce_mod_l(hash: &[u8; 64]) -> [u8; 32] {
                 *limb = (*limb << 1) | carry;
                 carry = next_carry;
             }
-            let ge = if rem[4] > 0 {
-                true
-            } else {
-                let mut is_ge = true;
-                for i in (0..4).rev() {
-                    if rem[i] > L_U64[i] {
-                        is_ge = true;
-                        break;
-                    }
-                    if rem[i] < L_U64[i] {
-                        is_ge = false;
-                        break;
-                    }
-                }
-                is_ge
-            };
-            if ge {
-                let mut borrow = 0u64;
-                for i in 0..4 {
-                    let (d1, b1) = rem[i].overflowing_sub(L_U64[i]);
-                    let (d2, b2) = d1.overflowing_sub(borrow);
-                    rem[i] = d2;
-                    borrow = (b1 as u64) + (b2 as u64);
-                }
-                rem[4] = rem[4].wrapping_sub(borrow);
+            // Constant-time trial subtraction `diff = rem - L`: `b4 == false` iff `rem >= L`.
+            let mut diff = [0u64; 5];
+            let mut borrow = 0u64;
+            for i in 0..4 {
+                let (d1, b1) = rem[i].overflowing_sub(L_U64[i]);
+                let (d2, b2) = d1.overflowing_sub(borrow);
+                diff[i] = d2;
+                borrow = (b1 as u64) + (b2 as u64);
+            }
+            let (d4, b4) = rem[4].overflowing_sub(borrow);
+            diff[4] = d4;
+            let sub_mask = (b4 as u64).wrapping_sub(1);
+            for i in 0..5 {
+                rem[i] = (rem[i] & !sub_mask) | (diff[i] & sub_mask);
             }
         }
     }

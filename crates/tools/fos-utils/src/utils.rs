@@ -370,9 +370,9 @@ fn cmd_cat(args: &[String], stdin_override: Option<&str>, json: bool, limit: Opt
             .collect();
         return format_rows("cat", json, false, limit, rows);
     }
-    if json {
+    if json || limit.is_some() {
         let rows: Vec<String> = content.lines().map(str::to_string).collect();
-        return format_rows("cat", true, false, limit, rows);
+        return format_rows("cat", json, false, limit, rows);
     }
     CmdOutput::ok_text(content)
 }
@@ -381,7 +381,7 @@ fn cmd_cat(args: &[String], stdin_override: Option<&str>, json: bool, limit: Opt
 /// matching POSIX/GNU `cp -RP` symlink tree identity (`fos-bzo5`).
 fn cmd_cp(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
     let mut recursive = false;
-    let mut dereference = false;
+    let mut explicit_deref: Option<bool> = None;
     let mut end_of_opts = false;
     let mut paths = Vec::new();
     for a in args {
@@ -394,12 +394,12 @@ fn cmd_cp(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
                 match ch {
                     'R' | 'r' => recursive = true,
                     'P' | 'a' | 'd' => {
-                        dereference = false;
+                        explicit_deref = Some(false);
                         if ch == 'a' {
                             recursive = true;
                         }
                     }
-                    'L' => dereference = true,
+                    'L' => explicit_deref = Some(true),
                     other => {
                         return CmdOutput::err(
                             "cp",
@@ -415,6 +415,7 @@ fn cmd_cp(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
             paths.push(PathBuf::from(a));
         }
     }
+    let dereference = explicit_deref.unwrap_or(!recursive);
     if paths.len() != 2 {
         return CmdOutput::err("cp", json, 2, "USAGE_ERROR", "cp requires <src> <dst>");
     }
@@ -521,6 +522,21 @@ fn is_unsafe_rm_target(path: &Path) -> bool {
     )
 }
 
+/// Return true when `path` ends with `/` and its trimmed path is a symlink.
+/// Under POSIX `lstat`, a trailing `/` forces symlink dereferencing, which would
+/// cause `rm`/`mv` to operate on the symlink's target directory instead of the link.
+fn is_trailing_slash_symlink(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if !raw.ends_with('/') {
+        return false;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    fs::symlink_metadata(trimmed).is_ok_and(|m| m.file_type().is_symlink())
+}
+
 fn copy_tree(
     src: &Path,
     dst: &Path,
@@ -545,6 +561,36 @@ fn copy_tree(
 
     let ft = meta.file_type();
     if ft.is_symlink() {
+        let same_link = matches!(
+            (link_preserving_canonical(src), link_preserving_canonical(dst)),
+            (Some(canon_src), Some(canon_dst)) if canon_src == canon_dst
+        );
+        let same_inode = fs::symlink_metadata(dst)
+            .is_ok_and(|dm| dm.dev() == meta.dev() && dm.ino() == meta.ino());
+        if same_link || same_inode {
+            return Err(format!(
+                "cannot copy `{}` onto itself (`{}`)",
+                src.display(),
+                dst.display()
+            ));
+        }
+        if depth == 0
+            && let Some(parent) = dst.parent()
+            && !parent.as_os_str().is_empty()
+            && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
+        {
+            return Err(format!(
+                "destination parent `{}` does not exist or is not a directory",
+                parent.display()
+            ));
+        }
+        if dst.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(format!(
+                "cannot overwrite directory `{}` with symlink `{}`",
+                dst.display(),
+                src.display()
+            ));
+        }
         let target = fs::read_link(src).map_err(|e| format!("read_link {}: {e}", src.display()))?;
         ops.push(format!("symlink {} -> {}", dst.display(), target.display()));
         if !dry_run {
@@ -558,6 +604,16 @@ fn copy_tree(
     if ft.is_dir() {
         if !recursive {
             return Err(format!("omitting directory `{}` (use -R)", src.display()));
+        }
+        if let Ok(dm) = dst.symlink_metadata()
+            && !(dm.is_dir()
+                || (dm.file_type().is_symlink() && fs::metadata(dst).is_ok_and(|m| m.is_dir())))
+        {
+            return Err(format!(
+                "cannot overwrite non-directory `{}` with directory `{}`",
+                dst.display(),
+                src.display()
+            ));
         }
         // Prevent copying a directory into itself (or a deeply nested nonexistent descendant).
         if let Ok(canon_src) = fs::canonicalize(src)
@@ -585,6 +641,23 @@ fn copy_tree(
             copy_tree(&child_src, &child_dst, true, dereference, dry_run, depth + 1, ops)?;
         }
         return Ok(());
+    }
+    if depth == 0
+        && let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+        && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
+    {
+        return Err(format!(
+            "destination parent `{}` does not exist or is not a directory",
+            parent.display()
+        ));
+    }
+    if fs::metadata(dst).is_ok_and(|m| m.is_dir()) {
+        return Err(format!(
+            "cannot overwrite directory `{}` with non-directory `{}`",
+            dst.display(),
+            src.display()
+        ));
     }
     ops.push(format!("copy {} -> {}", src.display(), dst.display()));
     let same_path = matches!(
@@ -625,7 +698,7 @@ fn cmd_mv(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
     }
     let src = &paths[0];
     let dst = &paths[1];
-    if is_unsafe_rm_target(src) {
+    if is_unsafe_rm_target(src) || is_trailing_slash_symlink(src) {
         return CmdOutput::err(
             "mv",
             json,
@@ -853,7 +926,7 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
     let mut reserved_qdsts = BTreeSet::new();
     let mut planned_targets: Vec<(PathBuf, bool)> = Vec::new();
     for t in &targets {
-        if is_unsafe_rm_target(t) {
+        if is_unsafe_rm_target(t) || is_trailing_slash_symlink(t) {
             return CmdOutput::err(
                 "rm",
                 json,
@@ -864,7 +937,7 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
         }
         let meta = match fs::symlink_metadata(t) {
             Ok(m) => m,
-            Err(_) if force => continue,
+            Err(e) if force && e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return CmdOutput::err("rm", json, 1, "IO_ERROR", &format!("{}: {e}", t.display())),
         };
         if meta.is_dir() && !recursive {
@@ -875,6 +948,15 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
         } else {
             link_preserving_canonical(t)
         };
+        if canon_target.as_deref() == Some(Path::new("/")) {
+            return CmdOutput::err(
+                "rm",
+                json,
+                2,
+                "USAGE_ERROR",
+                &format!("refusing to remove filesystem root `{}`", t.display()),
+            );
+        }
         if let Some(ref ct) = canon_target {
             if planned_targets
                 .iter()
@@ -1404,7 +1486,11 @@ fn cmd_sort(args: &[String], stdin_override: Option<&str>, json: bool, limit: Op
         lines.reverse();
     }
     if unique {
-        lines.dedup();
+        if numeric {
+            lines.dedup_by(|a, b| parse_leading_i128(a) == parse_leading_i128(b));
+        } else {
+            lines.dedup();
+        }
     }
     format_rows("sort", json, false, limit, lines)
 }
@@ -1606,11 +1692,11 @@ fn cmd_tr(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
             sets.push(a.clone());
         }
     }
-    let content = match read_input(&[], stdin_override) {
-        Ok(s) => s,
-        Err(e) => return CmdOutput::err("tr", json, 1, "IO_ERROR", &e),
-    };
-    let out = if delete {
+    enum TrPlan {
+        Delete(Vec<char>),
+        Translate(Vec<char>, Vec<char>),
+    }
+    let plan = if delete {
         let Some(s1) = sets.first() else {
             return CmdOutput::err("tr", json, 2, "USAGE_ERROR", "tr -d requires SET1");
         };
@@ -1621,7 +1707,7 @@ fn cmd_tr(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
             Ok(v) => v,
             Err(e) => return CmdOutput::err("tr", json, 2, "USAGE_ERROR", &e),
         };
-        content.chars().filter(|c| !del.contains(c)).collect()
+        TrPlan::Delete(del)
     } else if sets.len() == 2 {
         let s1 = match expand_tr_set(&sets[0]) {
             Ok(v) => v,
@@ -1634,7 +1720,17 @@ fn cmd_tr(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
         if s2.is_empty() {
             return CmdOutput::err("tr", json, 2, "USAGE_ERROR", "tr SET2 cannot be empty");
         }
-        content
+        TrPlan::Translate(s1, s2)
+    } else {
+        return CmdOutput::err("tr", json, 2, "USAGE_ERROR", "tr requires SET1 SET2 or -d SET1");
+    };
+    let content = match read_input(&[], stdin_override) {
+        Ok(s) => s,
+        Err(e) => return CmdOutput::err("tr", json, 1, "IO_ERROR", &e),
+    };
+    let out = match plan {
+        TrPlan::Delete(del) => content.chars().filter(|c| !del.contains(c)).collect(),
+        TrPlan::Translate(s1, s2) => content
             .chars()
             .map(|c| {
                 // POSIX/GNU tr: when a character appears multiple times in SET1,
@@ -1645,9 +1741,7 @@ fn cmd_tr(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
                     c
                 }
             })
-            .collect()
-    } else {
-        return CmdOutput::err("tr", json, 2, "USAGE_ERROR", "tr requires SET1 SET2 or -d SET1");
+            .collect(),
     };
     if json {
         format_rows("tr", true, false, None, vec![out])
