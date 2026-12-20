@@ -200,6 +200,44 @@ fn fos_3dj_layers_mask_only_inherited_paths_and_reject_bad_archives() -> Result<
         d.open_oci("dom-a", "img"),
         Err(DepotError::DigestMismatch { .. })
     ));
+    // Batch N33 (D2): failed `open_oci` on a tampered child layer MUST quarantine the parent OciImage!
+    assert!(
+        !d.has_object("dom-a", &new.digest),
+        "parent OciImage must be quarantined after child tamper"
+    );
+
+    // Batch N33 (D1/D4): oversized OciImage index rejected before reading, and whiteouts
+    // with illegal octal mode/uid/gid/mtime headers MUST be rejected!
+    let mut bad_wh = tar(&[(".wh.gone", b'0', "")]);
+    bad_wh[100..108].copy_from_slice(b"0010000\0"); // mode > 0o7777
+    bad_wh[148..156].fill(b' ');
+    let bad_wh_sum: usize = bad_wh[..512].iter().map(|&c| usize::from(c)).sum();
+    bad_wh[148..156].copy_from_slice(format!("{bad_wh_sum:06o}\0 ").as_bytes());
+    assert!(matches!(
+        d.import_oci_layers("dom-a", &[layer(&lower), layer(&bad_wh)], "bad-wh", "user"),
+        Err(DepotError::InvalidLayer("invalid mode"))
+    ));
+    let mut d_idx = Depot::new_simulated();
+    let child_blob = d_idx.put("dom-a", ObjectKind::Blob, &lower, &[], "tx-b", "user")?;
+    let bogus_idx = d_idx.put(
+        "dom-a",
+        ObjectKind::OciImage,
+        &vec![0xAAu8; 4096],
+        std::slice::from_ref(&child_blob.digest),
+        "tx-idx",
+        "user",
+    )?;
+    d_idx.publish_root(
+        "bad-oci-idx",
+        &bogus_idx.pub_id,
+        &bogus_idx.digest,
+        bogus_idx.generation,
+        false,
+    )?;
+    assert!(matches!(
+        d_idx.open_oci("dom-a", "bad-oci-idx"),
+        Err(DepotError::InvalidManifest)
+    ));
 
     // Regression: mid-import failure must release all prior layer holds and return primary error.
     let mut clean = Depot::new_simulated();
@@ -442,6 +480,44 @@ fn fos_fxx_tampered_payload_fails_seal_and_leaves_manifest_unreachable() {
         recovered
             .reopen_depot_pins(cg, &[])
             .expect("healthy holds only");
+
+        // Batch N33 (D2): even when the child blob is quarantined FIRST (e.g. via direct seal
+        // or restart), sealing a parent manifest MUST also quarantine the parent manifest!
+        let b2 = recovered
+            .put(
+                "dom-a",
+                ObjectKind::Blob,
+                b"child-first",
+                &[],
+                "tx-q",
+                "alice",
+            )
+            .expect("put b2");
+        let m2 = recovered
+            .put(
+                "dom-a",
+                ObjectKind::Manifest,
+                b"parent-of-q",
+                std::slice::from_ref(&b2.digest),
+                "tx-q",
+                "alice",
+            )
+            .expect("put m2");
+        recovered
+            .inject_payload_tamper("dom-a", &b2.digest, 0, 0xFF)
+            .expect("tamper b2");
+        assert!(matches!(
+            recovered.seal("dom-a", &b2.digest),
+            Err(DepotError::DigestMismatch { .. })
+        ));
+        assert!(matches!(
+            recovered.seal("dom-a", &m2.digest),
+            Err(DepotError::ManifestUnreachable(_))
+        ));
+        assert!(
+            !recovered.has_object("dom-a", &m2.digest),
+            "parent manifest must be quarantined when child was already quarantined"
+        );
     }
 }
 
@@ -951,6 +1027,7 @@ fn check_log_recovery() -> Result<(), std::io::Error> {
     let offer = d
         .put("dom-a", ObjectKind::Blob, b"offered", &[], "tx", "alice")
         .expect("offer");
+    let sealed_before = d.seal("dom-a", &offer.digest).expect("seal before");
     let mark = d.begin_mark().expect("mark");
     std::fs::create_dir(dir.join("roots.log"))?;
     assert!(matches!(
@@ -973,10 +1050,33 @@ fn check_log_recovery() -> Result<(), std::io::Error> {
         d.open_oci("dom-a", "root"),
         Err(DepotError::IoError(_))
     ));
+    // Batch N33 (D3): `seal` and `read_sealed` MUST also fail closed under `ReplayRequired`!
+    assert!(matches!(
+        d.seal("dom-a", &offer.digest),
+        Err(DepotError::IoError(_))
+    ));
+    assert!(matches!(
+        d.read_sealed(&sealed_before),
+        Err(DepotError::IoError(_))
+    ));
     assert!(matches!(
         d.register_kernel_pin("map-x", "dom-a", &offer.digest),
         Err(DepotError::IoError(_))
     ));
+    // Batch N33 (D3): CRLF (`\r\n`) tampering in `pin_wal.log` MUST fail closed on `open_hosted`!
+    let cr_dir = hosted_dir("crlf-wal");
+    {
+        let mut cr_d = Depot::open_hosted(&cr_dir).expect("open cr depot");
+        cr_d.put("dom-a", ObjectKind::Blob, b"cr-test", &[], "tx", "alice")
+            .expect("put cr");
+    }
+    let wal_path = cr_dir.join("pin_wal.log");
+    let orig_wal = std::fs::read_to_string(&wal_path)?;
+    std::fs::write(&wal_path, orig_wal.replace('\n', "\r\n"))?;
+    assert!(
+        Depot::open_hosted(&cr_dir).is_err(),
+        "CRLF carriage return in pin_wal.log must be rejected"
+    );
     assert!(matches!(
         d.finish_sweep(&mark),
         Err(DepotError::SweepFenced(_))
@@ -992,7 +1092,8 @@ fn check_log_recovery() -> Result<(), std::io::Error> {
     let digest = blake3_hex(b"live");
     let wrong_owner = format!("ADD_ROOT\tdom-a\tother\t{digest}\t1\tbob\t{digest}");
     let wrong_closure = format!("ADD_ROOT\tdom-a\tother\t{digest}\t1\talice\t{digest},{digest}");
-    let self_cycle_put = format!("PUT\tpub_2\ttx2\talice\tdom-a\t{digest}\tManifest\t2\t3\t{digest}");
+    let self_cycle_put =
+        format!("PUT\tpub_2\ttx2\talice\tdom-a\t{digest}\tManifest\t2\t3\t{digest}");
     let conflicting_kind_put = format!("PUT\tpub_2\ttx2\talice\tdom-a\t{digest}\tManifest\t2\t3\t");
     for (file, body, terminator) in [
         ("pin_wal.log", "TRANSFER\tpub_1", "\n"),

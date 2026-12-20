@@ -145,6 +145,13 @@ impl Changes {
             if !link.is_empty() && kind != b'2' {
                 return Err(InvalidLayer("unexpected link target"));
             }
+            let mode = octal(&header[100..108])?;
+            if mode > 0o7777 {
+                return Err(InvalidLayer("invalid mode"));
+            }
+            let uid = u32::try_from(octal(&header[108..116])?).map_err(|_| InvalidLayer("uid"))?;
+            let gid = u32::try_from(octal(&header[116..124])?).map_err(|_| InvalidLayer("gid"))?;
+            let mtime = octal(&header[136..148])?;
             let basename = path.rsplit('/').next().ok_or(InvalidLayer("empty name"))?;
             if let Some(target) = basename.strip_prefix(".wh.") {
                 if !matches!(kind, 0 | b'0') || len != 0 {
@@ -174,19 +181,13 @@ impl Changes {
                 }
                 _ => return Err(InvalidLayer("unsupported member")),
             };
-            let mode = octal(&header[100..108])?;
-            if mode > 0o7777 {
-                return Err(InvalidLayer("invalid mode"));
-            }
             changes.entries.insert(
                 path.to_owned(),
                 Entry {
                     mode: mode as u32,
-                    uid: u32::try_from(octal(&header[108..116])?)
-                        .map_err(|_| InvalidLayer("uid"))?,
-                    gid: u32::try_from(octal(&header[116..124])?)
-                        .map_err(|_| InvalidLayer("gid"))?,
-                    mtime: octal(&header[136..148])?,
+                    uid,
+                    gid,
+                    mtime,
                     content,
                 },
             );
@@ -308,6 +309,13 @@ impl Depot {
             .filter(|m| m.kind == ObjectKind::OciImage)
             .ok_or(DepotError::InvalidManifest)?;
         let mut import = Import::new(meta.children.len())?;
+        let expected_index_len = INDEX
+            .len()
+            .checked_add(meta.children.len().saturating_mul(32))
+            .ok_or(DepotError::InvalidManifest)?;
+        if meta.byte_len != expected_index_len {
+            return Err(DepotError::InvalidManifest);
+        }
         let children = meta.children.clone();
         let (_, index) = self.verify_one(domain, &id)?;
         let hashes = index
@@ -323,7 +331,15 @@ impl Depot {
             if meta.byte_len > import.bytes {
                 return Err(InvalidLayer("archive limit"));
             }
-            let (_, bytes) = self.verify_one(domain, &child)?;
+            let (_, bytes) = match self.verify_one(domain, &child) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(parent_meta) = self.objects.get_mut(&(domain.to_string(), id)) {
+                        parent_meta.quarantined = true;
+                    }
+                    return Err(err);
+                }
+            };
             import.layer(&bytes, expected)?;
             import.image.aliases.insert(*expected, child);
         }

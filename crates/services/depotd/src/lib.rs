@@ -9,8 +9,13 @@ pub mod oci;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DEPOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const PAGE_SIZE: usize = 4096;
 
@@ -348,21 +353,49 @@ impl Backing {
             }
             Self::Hosted { root_dir } => {
                 let final_path = Self::hosted_object_path(root_dir, domain, digest);
+                if fs::symlink_metadata(&final_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(DepotError::IoError(
+                        "refusing to overwrite symlink depot object".into(),
+                    ));
+                }
                 let parent = final_path
                     .parent()
                     .ok_or_else(|| DepotError::IoError("missing parent".into()))?;
                 fs::create_dir_all(parent).map_err(|e| DepotError::IoError(e.to_string()))?;
-                let tmp_path = final_path.with_extension("tmp");
-                {
-                    let mut f =
-                        File::create(&tmp_path).map_err(|e| DepotError::IoError(e.to_string()))?;
+                let seq = NEXT_DEPOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!(
+                    "{}.tmp.{}.{seq}",
+                    final_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("obj"),
+                    std::process::id()
+                );
+                let tmp_path = parent.join(tmp_name);
+                let write_res = (|| -> Result<(), DepotError> {
+                    let mut opts = OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    opts.mode(0o600);
+                    let mut f = opts
+                        .open(&tmp_path)
+                        .map_err(|e| DepotError::IoError(e.to_string()))?;
                     f.write_all(bytes)
                         .map_err(|e| DepotError::IoError(e.to_string()))?;
                     f.sync_all()
                         .map_err(|e| DepotError::IoError(e.to_string()))?;
+                    Ok(())
+                })();
+                if let Err(e) = write_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
                 }
-                fs::rename(&tmp_path, &final_path)
-                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                #[cfg(unix)]
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+                if let Err(e) = fs::rename(&tmp_path, &final_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(DepotError::IoError(e.to_string()));
+                }
                 Self::sync_directory(parent)
             }
         }
@@ -380,6 +413,36 @@ impl Backing {
                     std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
                     _ => DepotError::IoError(e.to_string()),
                 })
+            }
+        }
+    }
+
+    fn read_object_bounded(
+        &self,
+        domain: &str,
+        digest: &str,
+        max_len: usize,
+    ) -> Result<Vec<u8>, DepotError> {
+        let cap = (max_len as u64).saturating_add(1);
+        match self {
+            Self::Simulated { blobs, .. } => {
+                let data = blobs
+                    .get(&(domain.to_string(), digest.to_string()))
+                    .ok_or_else(|| DepotError::NotFound(digest.to_string()))?;
+                let take = data.len().min(usize::try_from(cap).unwrap_or(usize::MAX));
+                Ok(data[..take].to_vec())
+            }
+            Self::Hosted { root_dir } => {
+                let path = Self::hosted_object_path(root_dir, domain, digest);
+                let file = File::open(&path).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
+                    _ => DepotError::IoError(e.to_string()),
+                })?;
+                let mut out = Vec::new();
+                file.take(cap)
+                    .read_to_end(&mut out)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                Ok(out)
             }
         }
     }
@@ -479,12 +542,24 @@ impl Backing {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(DepotError::IoError(e.to_string())),
         };
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
         // Even a complete checksum and body need the record delimiter.
         // Otherwise the next append would be absorbed into this record.
-        if !text.is_empty() && !text.ends_with('\n') {
+        if !text.ends_with('\n') {
             return Err(DepotError::IoError("incomplete Depot log frame".into()));
         }
-        Ok(text.lines().map(String::from).collect())
+        let mut lines = Vec::new();
+        for line in text[..text.len() - 1].split('\n') {
+            if line.contains('\r') {
+                return Err(DepotError::IoError(
+                    "non-canonical CR in Depot log frame".into(),
+                ));
+            }
+            lines.push(line.to_string());
+        }
+        Ok(lines)
     }
 
     fn verify_frames(raw: Vec<String>) -> Result<Vec<String>, DepotError> {
@@ -1129,9 +1204,20 @@ impl Depot {
             return Err(DepotError::InvalidManifest);
         };
         let digest = child.clone();
+        let expected_env_len = "FOS-DEPOT-V1\0"
+            .len()
+            .saturating_add(scope.domain.len())
+            .saturating_add(1)
+            .saturating_add(scope.kind.as_str().len())
+            .saturating_add(1)
+            .saturating_add(digest.len())
+            .saturating_add(64);
+        if manifest.byte_len != expected_env_len {
+            return Err(DepotError::InvalidManifest);
+        }
         if !self
             .objects
-            .get(&(domain, digest.clone()))
+            .get(&(domain.clone(), digest.clone()))
             .is_some_and(|m| m.kind == scope.kind && m.children.is_empty())
         {
             return Err(DepotError::InvalidManifest);
@@ -1144,7 +1230,15 @@ impl Depot {
         if !fos_kernel_crypto::sha256::ct_eq(&canonical, &envelope) {
             return Err(DepotError::InvalidManifest);
         }
-        let (handle, bytes) = self.verify_one(scope.domain, &digest)?;
+        let (handle, bytes) = match self.verify_one(scope.domain, &digest) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(m) = self.objects.get_mut(&(domain, root_digest)) {
+                    m.quarantined = true;
+                }
+                return Err(err);
+            }
+        };
         Ok(SignedSource {
             handle,
             kind: scope.kind,
@@ -1180,6 +1274,7 @@ impl Depot {
         domain: &str,
         digest: &str,
     ) -> Result<(SealedHandle, Vec<u8>), DepotError> {
+        self.require_consistent_logs()?;
         validate_domain(domain)?;
         validate_digest(digest)?;
         // Postorder keeps stack use bounded even for deep manifests. A shared
@@ -1211,11 +1306,20 @@ impl Depot {
                 if !visiting.insert(id.clone()) {
                     return Err(DepotError::InvalidManifest);
                 }
-                let meta = self
-                    .objects
-                    .get(&key)
-                    .ok_or_else(|| DepotError::NotFound(id.clone()))?;
+                let Some(meta) = self.objects.get(&key) else {
+                    for ancestor in visiting {
+                        if let Some(m) = self.objects.get_mut(&(domain.to_string(), ancestor)) {
+                            m.quarantined = true;
+                        }
+                    }
+                    return Err(DepotError::NotFound(id));
+                };
                 if meta.quarantined {
+                    for ancestor in visiting {
+                        if let Some(m) = self.objects.get_mut(&(domain.to_string(), ancestor)) {
+                            m.quarantined = true;
+                        }
+                    }
                     return Err(DepotError::ManifestUnreachable(id));
                 }
                 stack.push((id, true));
@@ -1242,7 +1346,10 @@ impl Depot {
         if meta.quarantined {
             return Err(DepotError::ManifestUnreachable(digest.to_string()));
         }
-        let raw = self.backing.read_object(domain, digest)?;
+        let expected_len = meta.byte_len;
+        let raw = self
+            .backing
+            .read_object_bounded(domain, digest, expected_len)?;
         let observed = blake3_hex(&raw);
         if !fos_kernel_crypto::sha256::ct_eq(observed.as_bytes(), meta.digest.as_bytes())
             || raw.len() != meta.byte_len
