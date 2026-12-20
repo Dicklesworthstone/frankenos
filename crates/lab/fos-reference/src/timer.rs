@@ -777,7 +777,15 @@ pub fn check_once_per_expiry(
             });
         }
         if !pkt.periodic {
-            *observed.entry(pkt.key).or_insert(0) += pkt.edge_count;
+            if pkt.edge_count != 1 {
+                return Err(TimerOracleFault::DuplicateOrDroppedOneShotSignal {
+                    key: pkt.key,
+                    expected_count: 1,
+                    observed_count: pkt.edge_count,
+                });
+            }
+            let count = observed.entry(pkt.key).or_insert(0);
+            *count = count.saturating_add(1);
         }
     }
     for (&k, &exp) in &expected {

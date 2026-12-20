@@ -281,6 +281,12 @@ impl KernelProfile {
         self.require_core_healthy()?;
         if let Op::Finalize(region) = op
             && self
+                .model
+                .state()
+                .accounts
+                .get(region)
+                .is_some_and(|a| a.phase == Phase::Draining && a.cleanup != crate::Cleanup::Expired)
+            && self
                 .donations
                 .iter()
                 .any(|d| d.active && d.server == region)
@@ -288,6 +294,12 @@ impl KernelProfile {
             return Err(Refusal::Busy);
         }
         if let Op::Close(region) = op
+            && self
+                .model
+                .state()
+                .accounts
+                .get(region)
+                .is_some_and(|a| a.phase == Phase::Finalizing && a.parent.is_some())
             && self
                 .finalizers
                 .iter()

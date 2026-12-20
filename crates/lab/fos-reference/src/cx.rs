@@ -808,6 +808,14 @@ impl RefCxModel {
         }
         let root_principal = *rec.chain.first().ok_or(RefCxErr::InvalidPrincipal)?;
         let chain_leaf = *rec.chain.last().ok_or(RefCxErr::InvalidPrincipal)?;
+        let new_total_cost = self
+            .total_cost_consumed
+            .checked_add(cost)
+            .ok_or(RefCxErr::BudgetExhausted)?;
+        let new_total_cpu = self
+            .total_cpu_consumed
+            .checked_add(cpu)
+            .ok_or(RefCxErr::BudgetExhausted)?;
         self.attributions.push(RefAttribution {
             root_principal,
             chain_leaf,
@@ -822,8 +830,8 @@ impl RefCxModel {
             active.budget_cost = active.budget_cost.saturating_sub(cost);
             active.budget_cpu = active.budget_cpu.saturating_sub(cpu);
         }
-        self.total_cost_consumed += cost;
-        self.total_cpu_consumed += cpu;
+        self.total_cost_consumed = new_total_cost;
+        self.total_cpu_consumed = new_total_cpu;
         Ok(())
     }
 
@@ -845,20 +853,22 @@ impl RefCxModel {
     }
 
     pub fn verify_attribution_completeness(&self) -> Result<(u64, u64), RefCxErr> {
-        let (mut cost, mut cpu) = (0u64, 0u64);
+        let (mut cost, mut cpu) = (0u128, 0u128);
         for row in &self.attributions {
-            cost = cost.saturating_add(row.cost);
-            cpu = cpu.saturating_add(row.cpu);
+            cost += u128::from(row.cost);
+            cpu += u128::from(row.cpu);
         }
-        if cost != self.total_cost_consumed || cpu != self.total_cpu_consumed {
+        if cost != u128::from(self.total_cost_consumed)
+            || cpu != u128::from(self.total_cpu_consumed)
+        {
             return Err(RefCxErr::AttributionMismatch {
-                attributed_cost: cost,
+                attributed_cost: u64::try_from(cost).unwrap_or(u64::MAX),
                 total_cost: self.total_cost_consumed,
-                attributed_cpu: cpu,
+                attributed_cpu: u64::try_from(cpu).unwrap_or(u64::MAX),
                 total_cpu: self.total_cpu_consumed,
             });
         }
-        Ok((cost, cpu))
+        Ok((self.total_cost_consumed, self.total_cpu_consumed))
     }
 
     pub fn verify_zero_active_guests(&self) -> Result<(), RefCxErr> {

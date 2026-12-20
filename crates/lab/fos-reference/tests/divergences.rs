@@ -676,6 +676,37 @@ fn div_asy_08_bounded_sync_kernel_finalizers_and_draining_cleanup() {
     assert_eq!(kp.register_kernel_finalizer(1, 1), Ok(1));
     assert_eq!(kp.state().accounts[1].cpu_protected, Some(4)); // 1 fixed close + 3 finalizer units
 
+    // REF-3: Pre-Finalizing Close with uncompleted finalizers must report WrongPhase (not Busy),
+    // and pre-Draining / Cleanup::Expired Finalize with an active donation must not mask
+    // WrongPhase or ForcedFinalizationRequired behind Busy.
+    assert_eq!(kp.step(Op::Close(1)), Err(Refusal::WrongPhase));
+    let mut kp_don = KernelProfile::with_funded_close(root).unwrap();
+    assert_eq!(
+        kp_don.step(Op::CarveWithGrace(ROOT, child, 2)),
+        Ok(Reply::Child(1))
+    );
+    assert_eq!(
+        kp_don.step(Op::CarveBudget(
+            ROOT,
+            Budget {
+                cost: 2,
+                cpu: 4,
+                ..Budget::cost(2)
+            }
+        )),
+        Ok(Reply::Child(2))
+    );
+    let _call = kp_don.donate_priority(2, 1).expect("donate priority");
+    assert_eq!(kp_don.step(Op::Finalize(1)), Err(Refusal::WrongPhase));
+    assert_eq!(kp_don.step(Op::Cancel(1)), Ok(Reply::Done));
+    assert_eq!(kp_don.step(Op::DrainUntil(1, 10)), Ok(Reply::Done));
+    assert_eq!(kp_don.step(Op::Finalize(1)), Err(Refusal::Busy));
+    assert_eq!(kp_don.step(Op::AdvanceTo(10)), Ok(Reply::Done));
+    assert_eq!(
+        kp_don.step(Op::Finalize(1)),
+        Err(Refusal::ForcedFinalizationRequired)
+    );
+
     let h = unwrap_handle(kp.step(Op::Create(1, 88)));
     assert_eq!(kp.step(Op::Reserve(1, 2)), Ok(Reply::Permit(0)));
 

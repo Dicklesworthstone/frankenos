@@ -1272,5 +1272,68 @@ mod tests {
         assert_eq!(m.step(Op::Create(ROOT, 7)), Ok(Reply::Handle(other)));
         assert_eq!(m.step(Op::Read(last)), Err(Refusal::Stale));
         assert_eq!(m.step(Op::Read(other)), Ok(Reply::Value(7)));
+
+        // REF-1: RefCxModel::charge_current must reject total_cost/cpu overflow atomically
+        // without mutating attributions or context limits.
+        let mut cxm = crate::cx::RefCxModel::new(1);
+        let p = cxm
+            .create_principal(crate::cx::RefPrincipalKind::System, 1, 0xA1, None)
+            .expect("principal");
+        let lim = crate::cx::RefCxLimits {
+            effects: crate::cx::RefEffects(0xFF),
+            deadline: crate::cx::DEADLINE_NEVER,
+            priority: 10,
+            budget_cost: u64::MAX,
+            budget_cpu: u64::MAX,
+            labels: crate::cx::RefLabelSet::new(0, 0, 0, 1),
+            mode: crate::cx::RefMode::Strict,
+        };
+        let cx1 = cxm.create_root_cx(p, 100, 1, 0, lim).expect("cx1");
+        let cx2 = cxm.create_root_cx(p, 101, 1, 0, lim).expect("cx2");
+        cxm.cx_enter(0, cx1).expect("enter cx1");
+        cxm.charge_current(0, u64::MAX, 5).expect("charge u64::MAX");
+        assert_eq!(cxm.cx_exit(0), Ok(cx1));
+        cxm.cx_enter(0, cx2).expect("enter cx2");
+        assert_eq!(
+            cxm.charge_current(0, 1, 0),
+            Err(crate::cx::RefCxErr::BudgetExhausted)
+        );
+        assert_eq!(cxm.remaining_budget(cx2), Ok((u64::MAX, u64::MAX)));
+        assert_eq!(cxm.attributions().len(), 1);
+        assert_eq!(cxm.verify_attribution_completeness(), Ok((u64::MAX, 5)));
+        assert_eq!(cxm.cx_exit(0), Ok(cx2));
+
+        // REF-2: check_once_per_expiry must reject one-shot packets with edge_count != 1.
+        let zero_edge_pkt = crate::timer::RefPortPacket {
+            key: 7,
+            observed_bits: crate::timer::REF_SIGNAL_SIGNALLED,
+            seq: 1,
+            edge_count: 0,
+            periodic: false,
+        };
+        let one_edge_pkt = crate::timer::RefPortPacket {
+            edge_count: 1,
+            ..zero_edge_pkt
+        };
+        let coalesced_pkt = crate::timer::RefPortPacket {
+            edge_count: 2,
+            ..zero_edge_pkt
+        };
+        assert_eq!(
+            crate::timer::check_once_per_expiry(&[7], &[one_edge_pkt, zero_edge_pkt]),
+            Err(crate::timer::TimerOracleFault::DuplicateOrDroppedOneShotSignal {
+                key: 7,
+                expected_count: 1,
+                observed_count: 0,
+            })
+        );
+        assert_eq!(
+            crate::timer::check_once_per_expiry(&[7, 7], &[coalesced_pkt]),
+            Err(crate::timer::TimerOracleFault::DuplicateOrDroppedOneShotSignal {
+                key: 7,
+                expected_count: 1,
+                observed_count: 2,
+            })
+        );
     }
 }
