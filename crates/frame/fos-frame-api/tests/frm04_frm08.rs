@@ -2205,33 +2205,66 @@ fn fos_jotdz_loaded_record_order_and_line() {
     assert_eq!(first.yields, 1);
 }
 
-/// `fos-jotdz`: Frame maps a staged window only for an image that fits it,
-/// with every page the image does not name still zero.
+/// `fos-jotdz`, `fos-1njuo`: Frame maps a staged window only for an image
+/// that fits it, with every page the image does not name still zero, block
+/// by block; a copy goes to each block in its own piece.
 #[test]
 fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
     use fos_frame_api::trap::{
-        LOADED_SPANS, LOADED_WINDOW, LoadedError, LoadedImage, LoadedSpan, LoadedWindow,
-        PageAccess, all_zero,
+        BLOCK_PAGES, BlockPiece, LOADED_BLOCKS, LOADED_SPANS, LOADED_WINDOW, LoadedError,
+        LoadedFrames, LoadedImage, LoadedSpan, LoadedWindow, PageAccess, all_zero,
     };
+    const BLOCK: usize = LoadedWindow::BLOCK_BYTES;
     let window = LoadedWindow {
         base: 0x20_0000,
         gateway: 0x18_0000,
     };
-    assert_eq!(window.range(), 0x20_0000..0x3F_F000);
+    assert_eq!((LOADED_BLOCKS, BLOCK_PAGES, BLOCK), (8, 512, 0x20_0000));
+    assert_eq!(window.range(), 0x20_0000..0x11F_F000);
     assert_eq!(LoadedWindow::BYTES, LOADED_WINDOW * 4096);
+    assert_eq!(LOADED_WINDOW, LOADED_BLOCKS * BLOCK_PAGES - 1);
     assert_eq!(window.offset(0x20_0000, 0), Some(0));
     assert_eq!(window.offset(0x20_8001, 2), Some(0x8001));
-    assert_eq!(window.offset(0x3F_EFFF, 1), Some(0x1F_EFFF));
-    assert_eq!(window.offset(0x20_0000, 0x1F_F000), Some(0));
+    assert_eq!(window.offset(0x11F_EFFF, 1), Some(0xFF_EFFF));
+    assert_eq!(window.offset(0x20_0000, 0xFF_F000), Some(0));
     for (va, len) in [
         (0x1F_FFFF, 1),
-        (0x3F_EFFF, 2),
-        (0x20_0000, 0x1F_F001),
+        (0x11F_EFFF, 2),
+        (0x20_0000, 0xFF_F001),
         (0x20_0001, usize::MAX),
         (u64::MAX, 1),
     ] {
         assert_eq!(window.offset(va, len), None, "{va:#x} {len:#x}");
     }
+    // Each piece lies in one block, in order, and together they are the bytes.
+    let piece = |block, within, from, len| BlockPiece {
+        block,
+        within,
+        from,
+        len,
+    };
+    let pieces = |offset, len| LoadedWindow::pieces(offset, len).collect::<Vec<_>>();
+    assert_eq!(pieces(0x8001, 2), [piece(0, 0x8001, 0, 2)]);
+    assert_eq!(
+        pieces(BLOCK - 2, 5),
+        [piece(0, BLOCK - 2, 0, 2), piece(1, 0, 2, 3)]
+    );
+    assert_eq!(
+        pieces(BLOCK - 1, 2 * BLOCK),
+        [
+            piece(0, BLOCK - 1, 0, 1),
+            piece(1, 0, 1, BLOCK),
+            piece(2, 0, BLOCK + 1, BLOCK - 1)
+        ]
+    );
+    // Nothing past the window, and nothing of nothing.
+    assert_eq!(
+        pieces(LoadedWindow::BYTES - 1, 9),
+        [piece(7, BLOCK - 0x1001, 0, 1)]
+    );
+    assert!(pieces(LoadedWindow::BYTES, 1).is_empty() && pieces(0x10, 0).is_empty());
+    assert!(pieces(usize::MAX, usize::MAX).is_empty());
+    assert!(pieces(LoadedWindow::BYTES + 5, 3).is_empty());
     // The zero check sees every byte, also past the last whole word.
     let mut odd = [0u8; 19];
     assert!(all_zero(&odd) && all_zero(&[]));
@@ -2240,71 +2273,143 @@ fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
         assert!(!all_zero(&odd), "{at}");
         odd[at] = 0;
     }
+    // Code in the first block, data across the third and fourth, and the
+    // stack in the last.
     let mut spans = [None; LOADED_SPANS];
     spans[1] = Some(LoadedSpan {
         base: 0x20_1000,
         pages: 1,
         access: PageAccess::ReadExecute,
     });
+    spans[4] = Some(LoadedSpan {
+        base: 0x20_0000 + 3 * BLOCK as u64 - 0x1000,
+        pages: 2,
+        access: PageAccess::ReadWrite,
+    });
     let image = LoadedImage {
         spans,
-        stack: 0x20_8000,
-        stack_pages: 1,
+        stack: 0x11F_D000,
+        stack_pages: 2,
         gateway: window.gateway,
         entry: 0x20_1000,
-        sp: 0x20_8FF0,
+        sp: 0x11F_EFF0,
         personality: Personality::Native,
         initial_handle: 0,
         service_handle: 0,
     };
-    let mut bytes = vec![0u8; LoadedWindow::BYTES];
-    bytes[0x1000] = 0xC3;
-    bytes[0x8FF0] = 1;
-    assert_eq!(window.accepts(&image, &bytes), Ok(()));
+    assert_eq!(image.blocks(window), 0b1000_1101);
+    assert_eq!(image.linked_blocks(window), 0b1000_1101);
+    let linux = LoadedImage {
+        stack: 0x20_8000,
+        sp: 0x20_8FF0,
+        gateway: 0,
+        personality: Personality::Linux,
+        ..image
+    };
+    assert_eq!(linux.blocks(window), 0b1101);
+    // Only the native gateway's leaf is in the last block.
+    assert_eq!(linux.linked_blocks(window), 0b1101);
     assert_eq!(
-        window.accepts(&image, &bytes[..LoadedWindow::BYTES - 1]),
-        Err(LoadedError::Staged(LoadedWindow::BYTES as u64 - 1))
+        LoadedImage {
+            gateway: 0x18_0000,
+            ..linux
+        }
+        .linked_blocks(window),
+        0b1000_1101
     );
-    let mut longer = bytes.clone();
+    let mut frames = LoadedFrames::one(0x4000_0000, 0x18_0000);
+    assert_eq!(frames.each().collect::<Vec<_>>(), [(0, 0x4000_0000)]);
+    assert!(frames.backs(1) && !frames.backs(0b1101) && frames.backs(0));
+    frames.runs[2] = Some(0x4020_0000);
+    frames.runs[3] = Some(0x4060_0000);
+    assert!(frames.backs(0b1101) && !frames.backs(image.blocks(window)));
+    let mut first = vec![0u8; BLOCK];
+    first[0x1000] = 0xC3;
+    let mut last = vec![0u8; BLOCK];
+    last[BLOCK - 0x1010] = 1;
+    let zero = vec![0u8; BLOCK];
+    for (block, bytes) in [(0, &first), (2, &zero), (3, &zero), (5, &zero), (7, &last)] {
+        assert_eq!(
+            window.accepts_block(&image, block, bytes),
+            Ok(()),
+            "{block}"
+        );
+    }
+    let short = &first[..BLOCK - 1];
+    assert_eq!(
+        window.accepts_block(&image, 0, short),
+        Err(LoadedError::Staged(BLOCK as u64 - 1))
+    );
+    let mut longer = first.clone();
     longer.push(0);
     assert_eq!(
-        window.accepts(&image, &longer),
-        Err(LoadedError::Staged(LoadedWindow::BYTES as u64 + 1))
+        window.accepts_block(&image, 0, &longer),
+        Err(LoadedError::Staged(BLOCK as u64 + 1))
     );
-    // A byte on a page the image does not name, first or last.
-    for (offset, page) in [
-        (0, 0x20_0000),
-        (0x7FFF, 0x20_7000),
-        (0x2000, 0x20_2000),
-        (0x9000, 0x20_9000),
-        (0x1F_EFFF, 0x3F_E000),
+    assert_eq!(
+        window.accepts_block(&image, LOADED_BLOCKS, &zero),
+        Err(LoadedError::Staged(BLOCK as u64))
+    );
+    // A byte on a page the image does not name, first or last of a block,
+    // or the gateway's, which no image names.
+    for (block, offset, page) in [
+        (0, 0, 0x20_0000),
+        (0, 0x2000, 0x20_2000),
+        (0, BLOCK - 1, 0x3F_F000),
+        (2, 0, 0x60_0000),
+        (3, 0x1000, 0x80_1000),
+        (5, 0x8000, 0xC0_8000),
+        (7, 0, 0x100_0000),
+        (7, BLOCK - 1, 0x11F_F000),
     ] {
-        let mut hidden = bytes.clone();
+        let mut hidden = if block == 7 {
+            last.clone()
+        } else {
+            zero.clone()
+        };
+        if block == 0 {
+            hidden.copy_from_slice(&first);
+        }
         hidden[offset] = 1;
         assert_eq!(
-            window.accepts(&image, &hidden),
+            window.accepts_block(&image, block, &hidden),
             Err(LoadedError::Staged(page)),
-            "{offset:#x}"
+            "{block} {offset:#x}"
         );
+        // The whole window, as a model of Frame holds it, block by block.
+        let mut whole = vec![0u8; LOADED_BLOCKS * BLOCK];
+        whole[..BLOCK].copy_from_slice(&first);
+        whole[7 * BLOCK..].copy_from_slice(&last);
+        assert_eq!(window.accepts(&image, &whole), Ok(()));
+        whole[block * BLOCK..][..BLOCK].copy_from_slice(&hidden);
+        assert_eq!(
+            window.accepts(&image, &whole),
+            Err(LoadedError::Staged(page))
+        );
+        let short = &whole[..whole.len() - 1];
+        let len = short.len() as u64;
+        assert_eq!(window.accepts(&image, short), Err(LoadedError::Staged(len)));
     }
     // The image itself is checked against the window and gateway first.
     assert_eq!(
-        window.accepts(
+        window.accepts_block(
             &LoadedImage {
-                stack: 0x40_0000,
+                stack: 0x120_0000,
                 ..image
             },
-            &bytes
+            0,
+            &first
         ),
-        Err(LoadedError::Outside(0x40_0000))
+        Err(LoadedError::Outside(0x120_0000))
     );
     assert_eq!(
-        window.accepts(
+        window.accepts_block(
             &LoadedImage {
                 gateway: 0x18_1000,
                 ..image
             },
-            &bytes
+            0,
+            &first
         ),
         Err(LoadedError::Gateway(0x18_1000))
     );
@@ -2395,4 +2500,91 @@ fn fos_mgrdz_wrapping_clock_keeps_time_across_wraps() {
         WrappingClock::start(none, 24, || (0, 0)).err(),
         Some(TimeError::NoTrustedClockSource)
     );
+}
+
+/// `fos-3k4gv`: a tick stops a Linux program at no place of its choosing. It is
+/// no refusal, the program goes on in either way, and neither line of the
+/// record says how often, for that depends on the machine's speed.
+#[test]
+fn fos_3k4gv_loaded_record_takes_ticks_of_linux_programs_only() {
+    use fos_frame_api::trap::{
+        LOADED_SPANS, LoadedContext, LoadedImage, LoadedRecord, LoadedSpan, LoadedStep, LoadedStop,
+        PageAccess, Personality,
+    };
+    let mut spans = [None; LOADED_SPANS];
+    spans[0] = Some(LoadedSpan {
+        base: 0x10_0000,
+        pages: 2,
+        access: PageAccess::ReadExecute,
+    });
+    let linux = LoadedImage {
+        spans,
+        stack: 0x20_0000,
+        stack_pages: 1,
+        gateway: 0,
+        entry: 0x10_0000,
+        sp: 0x20_1000,
+        personality: Personality::Linux,
+        initial_handle: 0,
+        service_handle: 0,
+    };
+    let native = LoadedImage {
+        personality: Personality::Native,
+        ..linux
+    };
+    let call = |exit_status| LoadedStop::LinuxSyscall {
+        root: 0x1000,
+        instruction: 0x10_0010,
+        nr: 0,
+        args: [0; 6],
+        exit_status,
+        is_yield: false,
+    };
+    let line = |record: &LoadedRecord| {
+        let mut out = String::new();
+        record.write_line(&mut out, "x86_64", "a-1").map(|()| out)
+    };
+    let run = |ticks: usize| {
+        let mut record = LoadedRecord::default();
+        let mut step = LoadedStep::Start(&linux);
+        for _ in 0..ticks {
+            record.apply(step, LoadedStop::Tick).unwrap();
+            assert!(!record.refused);
+            step = LoadedStep::AfterTick;
+        }
+        record.apply(step, call(None)).unwrap();
+        let after = LoadedStep::AfterLinuxSyscall(0);
+        record.apply(after, LoadedStop::Tick).unwrap();
+        let at = LoadedStep::ResumeAt(&LoadedContext::ZERO);
+        record.apply(at, LoadedStop::Tick).unwrap();
+        record.apply(LoadedStep::AfterTick, call(Some(0))).unwrap();
+        record
+            .apply(LoadedStep::Retire, LoadedStop::Retired)
+            .unwrap();
+        assert!(record.complete());
+        line(&record).unwrap()
+    };
+    assert_eq!(run(0), run(7));
+
+    let order = Err("reason=loaded_order");
+    let start = || LoadedStep::Start(&native);
+    assert_eq!(
+        LoadedRecord::default().apply(start(), LoadedStop::Tick),
+        order
+    );
+    let mut record = LoadedRecord::default();
+    let yielded = LoadedStop::Call {
+        root: 0x1000,
+        id: fos_frame_api::trap::THREAD_YIELD_ID,
+        instruction: 0x10_0010,
+        argument: 0,
+        mask: 0,
+        args: [0; 4],
+    };
+    record.apply(start(), yielded).unwrap();
+    assert_eq!(
+        record.apply(LoadedStep::AfterYield, LoadedStop::Tick),
+        order
+    );
+    assert_eq!(record.apply(LoadedStep::AfterTick, yielded), order);
 }

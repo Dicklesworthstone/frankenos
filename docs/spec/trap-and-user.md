@@ -100,18 +100,23 @@ never read from the boot archive. The public fixture key authorizes no
 execution, so an archive's `/sbin/init` stays unexecuted until production
 trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
 
-* Frame gives the program one 2 MiB address range of its own
-  (`LoadedWindow`, `fos-xm6wm`): a whole leaf table, whose last page is the
-  sealed `RX` call gateway and whose other `LOADED_WINDOW` (511) pages are
-  the window. Its frames are one aligned 2 MiB run that `carve_user` takes
-  out of the frame pool for good before anything else allocates: the run at
-  0x400000 if it is all free, else the highest one. A boot without such a run
+* Frame gives the program an address range of its own (`LoadedWindow`,
+  `fos-xm6wm`): `LOADED_BLOCKS` (8) blocks of 2 MiB, each mapped by a leaf
+  table of its own (`fos-1njuo`). The last page is the sealed `RX` call
+  gateway and the other `LOADED_WINDOW` (4095) pages are the window. A block
+  in which the image names a page has an aligned 2 MiB run of its own, and
+  any other block has none. Frame takes the run from its pool when the program
+  is staged, or when `Remap` first names a page in the block, never on a
+  fault, and gives it back, scrubbed, only when the program ends. The pool is
+  the `USER_SPARES` + 1 (32) runs that `carve_user` and `carve_spares` take
+  out of the frame pool for good before anything else allocates, the highest
+  first, leaving at least half of the frame pool. A boot without one run
   fails (`reason=user_run_missing`).
 * Nucleus validates the ELF with `load_static_elf64` for the boot ISA and
   4 KiB pages, with no interpreter and no executable stack, and the load
   bias at the window's base. The window's top `LOADED_STACK_PAGES` (32) are
   the stack and the page below it is left unmapped as its guard, so a
-  program has at most 478 image pages. Nucleus borrows the file and hands
+  program has at most 4062 image pages. Nucleus borrows the file and hands
   Frame each segment's bytes, then the System V initial stack
   (`LoadedStep::Stage`). It keeps no copy of the window, so a program's size
   is not limited by Nucleus's heap. It never holds an address that user code
@@ -121,12 +126,15 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   distinct and inside the window, and Frame's call gateway. Refuse an entry
   outside an executable span, or an initial SP outside the stack or not
   16-byte aligned, before any mapping (`LoadedError`).
-  `LoadedWindow::accepts` also refuses staged bytes of the wrong length, or
-  nonzero bytes in a page the image does not name.
+  `LoadedWindow::accepts_block` also refuses, a block at a time, staged
+  bytes of the wrong length, or nonzero bytes in a page the image does not
+  name.
 * Under the Linux personality, every page between the program and the
-  stack's guard is one more `RW` span: the program's anonymous memory, given
-  out by `mmap` and taken back by `munmap`. `brk` reports the pool's base
-  and never grows, so a program allocates through `mmap`.
+  stack's guard is the program's anonymous memory, given out by `mmap` and
+  taken back by `munmap`. None of it is mapped until `mmap` gives it out
+  (`fos-1njuo`), so a block that holds only such pages has no run until then.
+  `brk` reports the pool's base and never grows, so a program allocates
+  through `mmap`.
 * `mprotect` gives pages of that memory any access but that to execute, or
   none at all (`fos-m9w0`). The program's own pages keep some access, and the
   stack the one it has. Nucleus composes the new spans and Frame maps them
@@ -134,8 +142,9 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   nothing but its spans and has no executable page that was not one before
   (`LoadedImage::becomes`). The bytes stay. Asking for an executable page is
   refused with `EACCES` and recorded in the Witness, and a program in more
-  than `LOADED_SPANS` pieces with `ENOMEM`. `munmap` gives a page back
-  writable and zero.
+  than `LOADED_SPANS` pieces with `ENOMEM`. `munmap` zeroes a page and then
+  maps it nowhere, so a page that `mmap` gives out is all zero: a run comes
+  zero from the pool, and nothing else writes a page that is not mapped.
 * An open ext4 file of up to 32 KiB is in the heap, whole, and a sync writes
   all of it to new blocks. A larger one stays on the volume (`fos-tm82l`). A
   `read` copies it block by block, from where its blocks are by then. What a
@@ -199,23 +208,40 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   `clone` flags that make a process (`SIGCHLD` alone, or with `CLONE_VFORK`
   or both `CLONE_VM` and `CLONE_VFORK`). Other flags are `ENOSYS`: there are
   no threads. All processes of the instance share its window, its thread and
-  its grant, and one runs at a time. The rest wait, each in a run of its own,
-  which `carve_spares` takes from the pool after the window's. There are at
-  most `LOADED_SPARES` (6), and at least half of the pool stays in it. One
-  stays free for `execve`, so an instance has at most six processes, and the
-  next `fork` is `EAGAIN`.
+  its grant, and one runs at a time. The rest wait, each with the runs of its
+  own blocks. At most `LOADED_SPARES` (6) wait. One slot stays free for
+  `execve`, so an instance has at most six processes, and the next `fork` is
+  `EAGAIN`. A `fork` for which the pool has too few runs is `ENOMEM`.
 * Frame moves a whole program, its memory and registers, between the window
-  and a spare (`LoadedStep::Swap`), or copies it (`Fork`). It first takes the
-  program's mapping away, so no frame is ever mapped for two of them. What a
-  program leaves is scrubbed. A `vfork` child runs first, in a copy, while its
-  parent waits. When the child starts a program or ends, Frame writes its
-  memory over the parent's (`Share`), so the parent finds what it would have
-  if they had shared it.
+  and a spare (`LoadedStep::Swap`), or copies it (`Fork`). A move copies no
+  memory: each program keeps its runs, and only the window's tables change
+  (`fos-1njuo`). A copy takes runs from the pool for the blocks that have
+  them. Frame first takes the program's mapping away, so no frame is ever
+  mapped for two of them. What a program leaves is scrubbed and goes back to
+  the pool, and every run is scrubbed at boot, so a run without a program is
+  all zero. A `vfork` child runs first,
+  in a copy, while its parent waits. When the child starts a program or ends,
+  Frame writes its memory over the parent's (`Share`), so the parent finds
+  what it would have if they had shared it.
 * A process runs until a call has to wait: a read of an empty pipe, a write to
   a full one, `poll` or `epoll_wait` with nothing ready, `wait4`, a sleep. Then
   the one that has waited longest, of those that can go on, takes its turn. So
-  it does after 256 calls and at `sched_yield`. A process that makes no calls
-  is not interrupted, not even for one whose sleep is over.
+  it does after 256 calls, at `sched_yield`, and when the process has computed
+  for 10 ms without a call (`fos-3k4gv`).
+* That last stop is a tick. Frame arms a one-shot timer just before it enters a
+  Linux program and turns it off at every stop, so time in the kernel does not
+  count, and a native program gets no tick. The program goes on at the very
+  instruction (`LoadedStep::AfterTick`), with every register, the
+  floating-point state and the flags that its own instructions compute with:
+  CF, PF, AF, ZF, SF, OF and DF on x86_64, NZCV on aarch64. Its stack pointer
+  may hold anything, as only the program uses it. Each tick costs the instance
+  one call of its budget.
+  * On x86_64 the x2APIC timer raises a vector of its own, so the boot's exact
+    count of its other timer interrupts stays exact. Frame measures that timer
+    against the PM timer first. A tick that comes late finds another stop and
+    is only acknowledged, or ends a later turn early.
+  * On aarch64 it is the EL1 physical timer. Its line is a level, so turning
+    the timer off takes the interrupt back, and nothing can come late.
 * A pipe holds 8192 bytes, and so does each direction of a socket pair. As
   `pipe(7)` says, a write of at most 4096 bytes, in one part or several, goes
   in whole: it waits until all of it fits, or fails with `EAGAIN` if it may not
@@ -274,9 +300,10 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
 * A `socketpair` of type `SOCK_DGRAM` or `SOCK_SEQPACKET` keeps messages
   apart: a `read` takes one and loses what does not fit. One message is at
   most 2,046 bytes, else `EMSGSIZE`.
-* A signal acts on a process when that goes on after a call (`fos-m9w0`,
-  `nucleus/signal.rs`). So a program that makes no calls gets none, and no
-  handler finds it anywhere but after a call. `kill`, `tkill` and `tgkill`
+* A signal acts on a process when that goes on after a call or a tick
+  (`fos-m9w0`, `nucleus/signal.rs`). So a handler may find a program between
+  any two of its instructions, and a program that makes no calls gets its
+  signals too, within a tick. `kill`, `tkill` and `tgkill`
   send one to any process of the instance, a child's end and a write without a
   reader send `SIGCHLD` and `SIGPIPE`, and `alarm` and `setitimer` with
   `ITIMER_REAL` send `SIGALRM` by Frame's clock.
@@ -291,7 +318,7 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   `siginfo_t`, every register, the floating-point state and the mask, below
   the red zone on x86_64, or on the stack of `sigaltstack`. `rt_sigreturn`
   takes them all back from there. Frame enters the program with them through
-  `LoadedStep::ResumeAt`, which keeps its own flags, drops control bits of the
+  `LoadedStep::ResumeAt`, which takes the flags a tick keeps, drops control bits of the
   floating-point unit that would fault or that programs may not set, and
   refuses an address that no program can have. Such a frame ends the process
   with `SIGSEGV`.
@@ -426,20 +453,27 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
 
 Distributions link static programs such as BusyBox at 0x400000. Such a file
 (`ET_EXEC`) can run nowhere else, so under the Linux personality it gets the
-window at 0x400000 to 0x5FFFFF (`LoadedWindow::FIXED`, `fos-2kcsk`). A file
+window of 16 MiB at 0x400000 (`LoadedWindow::FIXED`, `fos-2kcsk`). A file
 whose segments do not all fit there, below the stack and its guard, is
 refused (`reason=loaded_span`). So is a fixed file without that personality.
 Everything else about the window, and every check on it, is the same.
 
-* On x86_64, Frame's identity map covers those addresses. The program's
-  table takes the place of that one 2 MiB block, and its frames are the same
-  ones, so no other identity mapping changes. This needs the run at 0x400000;
-  if firmware left no free run there, Frame refuses the program before it
-  writes any entry. The two links above carry the user bit, and no other leaf
-  below them does.
+* On x86_64, Frame's identity map covers those addresses. Each of the
+  program's tables takes the place of the identity block at its own 2 MiB.
+  Its frames are those of whichever run its block has, and Frame's block over
+  that run goes too, so no other identity mapping changes (`fos-1njuo`). The
+  16 MiB at 0x400000 are the pool's hole: before it lends a frame, the pool
+  sets every free frame there aside for no one, so nothing Frame keeps is
+  there while a program's tables cover them. The loader makes the hole only
+  if the firmware's memory map describes all of it as memory no code reaches
+  once the firmware has exited (free, reserved, unusable, boot services or
+  sleep state, none of it for runtime), and none of it holds the loader's
+  stack or a range Frame keeps. Without the hole, Frame refuses every fixed
+  program when it is staged, before it writes any entry. The two links above
+  carry the user bit, and no other leaf below them does.
 * On aarch64, the low gigabyte holds device registers. Frame maps it with
-  2 MiB blocks and leaves the one at 0x400000 invalid, where QEMU `virt` has
-  only flash. The program's table is linked there, over any run.
+  2 MiB blocks and leaves the eight at 0x400000 invalid, where QEMU `virt`
+  has only flash. The program's tables are linked there, each over any run.
 
 ## Invariants
 
@@ -475,7 +509,7 @@ Everything else about the window, and every check on it, is the same.
 2. **Noncanonical return and privilege-transition rejection (`fos-10ij`):** Attempt `SYSRET` and `IRETQ` (`x86_64`, 48-bit & 57-bit) and `ERET` (`aarch64`) with canonical valid contexts (pass), noncanonical `rip`/`rcx`/`rsp`, ring-0 selectors, `IOPL != 0`, `IF == 0`, modified contexts forced onto checked `IRETQ`, and off-gateway native traps (all fail closed before transition).
 3. **SMAP `AC=1`, hostile `GS`, and nested NMI across both sides of `SWAPGS` (`fos-n1sn`):** Inject interrupts and nested NMIs during `UserCopy` (`AC=1`) at user mode, pre-`SWAPGS` entry, post-`SWAPGS` kernel body, and pre-`SWAPGS` exit with hostile kernel-shaped user `GS` values; verify `CLAC` on every entry, exact `GS` restoration, selective `AC` restoration only to the matching `UserCopy` window, coalesced nested NMIs without landing-frame clobber, and oracle detection of a seeded `AC` leak or `GS` swap mismatch.
 4. **Interrupted key transition (`fos-vggb`):** Inject an interrupt at every phase of key rotation/context switch; verify the resumed thread retains exclusively its own active keys and zero foreign key bytes survive.
-5. **Loaded program on both guests (`fos-jotdz`):** Host tests refuse each malformed `LoadedImage` before mapping, accept only exact call-gateway sites, and install, recheck and retire the exact leaves on both ISAs. Both QEMU suites require one `FOS_PROC:exit arch=<isa> attempt=<attempt> pages=335 yields=2 status=0 ok` line on every passing boot and none on a refused one. The program checks its stack, auxiliary vector and data. It writes each of its 300 zero pages and the stack's lowest page with that page's own address and reads them all back, so a missing page, or one frame behind two pages, makes it exit 7 (`fos-xm6wm`). It then checks every register it must keep across each `thread_yield`, so a register clobber or a wrong resume site makes it exit with a nonzero status. Its vector registers, their control words and, on aarch64, the thread pointer must be clear when it starts (exit 11) and keep a pattern across each yield (exit 12, or 13 for the thread pointer, `fos-lsuqz`). Four native controls per guest (`fos-bx7y4`) set `probe_loaded` in BOOT.CFG, so the loader runs a defective copy of the program, each passing every stage before `ready` and failing there with its own reason. A writable code segment (`wx`) and an entry outside the code (`entry`) give `reason=loaded_elf` and no `FOS_PROC` line. An undefined first instruction (`trap`) gives `reason=loaded_refused` and no line. An inverted first data byte (`status`) gives `reason=loaded_status` after exactly `FOS_PROC:exit arch=<isa> attempt=<attempt> pages=335 yields=0 status=6 ok`. On x86_64 a fifth control, `divide`, divides by zero at the entry and gives the same result as `trap` (`fos-yyv4z`). **Killing and restarting it (`fos-lbmwn`):** Each loaded instance runs in its own process region, which holds one read-only copy of a fresh root handle. Under `supervise=restart` the supervisor kills the first instance when it makes its first `thread_yield`. The instance is never resumed. Frame unmaps and scrubs its pages, Nucleus cancels its region and ends its thread where it trapped, and the region drains, finalizes and closes. The tombstone must say the region was cancelled, charge exactly the call it made plus its teardown, and record no leak. The instance's handle must no longer read or authorize, while the root's own handle to the same object still reads. Nucleus then loads the image again into a fresh region with a fresh grant. Before that instance starts, the killed instance's handle must still be dead, and in a different table. The restart runs to the usual exit. Any failed check fails the boot at `ready`. Frame prints `FOS_PROC:kill arch=<isa> attempt=<attempt> pages=335 yields=1 ok` before the exit line. Frame's record accepts one kill, only of a live program that has yielded, and only then a fresh start. Each QEMU suite runs one supervised boot and requires both lines in that order and the usual ready record. It runs a second one with `personality=linux` (`fos-lsuqz`): the program has no gateway, so it makes its calls as `sched_yield` and `exit`, and on x86_64 it also has FS base set, sees an upper-half address refused with `EPERM` and reads through FS after each yield. The first instance is killed with a pattern in every vector register, which the second must find clear. Both lines then read `pages=510`, because the `mmap` pool is mapped too, and end in `personality=linux ok`. Every other passing boot must report no kill line. A native seed whose grant the kill does not reach fails that boot at `ready` with `reason=loaded_kill`, after the kill line and with no restart.
+5. **Loaded program on both guests (`fos-jotdz`):** Host tests refuse each malformed `LoadedImage` before mapping, accept only exact call-gateway sites, and install, recheck and retire the exact leaves on both ISAs. Both QEMU suites require one `FOS_PROC:exit arch=<isa> attempt=<attempt> pages=335 yields=2 status=0 ok` line on every passing boot and none on a refused one. The program checks its stack, auxiliary vector and data. It writes each of its 300 zero pages and the stack's lowest page with that page's own address and reads them all back, so a missing page, or one frame behind two pages, makes it exit 7 (`fos-xm6wm`). It then checks every register it must keep across each `thread_yield`, so a register clobber or a wrong resume site makes it exit with a nonzero status. Its vector registers, their control words and, on aarch64, the thread pointer must be clear when it starts (exit 11) and keep a pattern across each yield (exit 12, or 13 for the thread pointer, `fos-lsuqz`). Four native controls per guest (`fos-bx7y4`) set `probe_loaded` in BOOT.CFG, so the loader runs a defective copy of the program, each passing every stage before `ready` and failing there with its own reason. A writable code segment (`wx`) and an entry outside the code (`entry`) give `reason=loaded_elf` and no `FOS_PROC` line. An undefined first instruction (`trap`) gives `reason=loaded_refused` and no line. An inverted first data byte (`status`) gives `reason=loaded_status` after exactly `FOS_PROC:exit arch=<isa> attempt=<attempt> pages=335 yields=0 status=6 ok`. On x86_64 a fifth control, `divide`, divides by zero at the entry and gives the same result as `trap` (`fos-yyv4z`). **Killing and restarting it (`fos-lbmwn`):** Each loaded instance runs in its own process region, which holds one read-only copy of a fresh root handle. Under `supervise=restart` the supervisor kills the first instance when it makes its first `thread_yield`. The instance is never resumed. Frame unmaps and scrubs its pages, Nucleus cancels its region and ends its thread where it trapped, and the region drains, finalizes and closes. The tombstone must say the region was cancelled, charge exactly the call it made plus its teardown, and record no leak. The instance's handle must no longer read or authorize, while the root's own handle to the same object still reads. Nucleus then loads the image again into a fresh region with a fresh grant. Before that instance starts, the killed instance's handle must still be dead, and in a different table. The restart runs to the usual exit. Any failed check fails the boot at `ready`. Frame prints `FOS_PROC:kill arch=<isa> attempt=<attempt> pages=335 yields=1 ok` before the exit line. Frame's record accepts one kill, only of a live program that has yielded, and only then a fresh start. Each QEMU suite runs one supervised boot and requires both lines in that order and the usual ready record. It runs a second one with `personality=linux` (`fos-lsuqz`): the program has no gateway, so it makes its calls as `sched_yield` and `exit`, and on x86_64 it also has FS base set, sees an upper-half address refused with `EPERM` and reads through FS after each yield. The first instance is killed with a pattern in every vector register, which the second must find clear. Both lines then read `pages=335` on x86_64 and `pages=336` on aarch64, whose one more page holds the signal trampoline, because no page of the `mmap` pool is mapped until `mmap` gives it out (`fos-1njuo`), and end in `personality=linux ok`. Every other passing boot must report no kill line. A native seed whose grant the kill does not reach fails that boot at `ready` with `reason=loaded_kill`, after the kill line and with no restart.
 6. **Second watchdog after abandonment (`fos-yr6x`):** Trigger a watchdog NMI that abandons a hung component/context through the architectural `IRETQ` retirement trampoline, switch to a fresh context, and trigger a second watchdog; verify the abandoned stack is never resumed and the second watchdog fires cleanly.
 
 ## Open questions
