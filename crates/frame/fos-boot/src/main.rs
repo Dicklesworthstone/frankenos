@@ -795,6 +795,7 @@ mod uefi_entry {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn arm_resources(
+        st: &EfiSystemTable,
         bs: &EfiBootServices,
         rsdp: u64,
         dtb: u64,
@@ -802,7 +803,7 @@ mod uefi_entry {
         attempt: &str,
     ) -> Option<ArmTables> {
         // Borrowed in place, so no moved copy sits beside discovery's.
-        let found = arm_discover(bs, rsdp, dtb, probe);
+        let found = arm_discover(st, bs, rsdp, dtb, probe);
         let (tables, topology) = found.as_ref()?;
         let [acpi, tree] = tables;
         let lines = arm_topology([acpi.as_ref(), tree.as_ref()], *topology, attempt);
@@ -819,7 +820,7 @@ mod uefi_entry {
     /// `FRM.07` reads, each range checked against the live memory map.
     #[cfg(target_arch = "aarch64")]
     #[inline(never)]
-    fn arm_discover(bs: &EfiBootServices, rsdp: u64, dtb: u64, probe: bool) -> Option<ArmFound> {
+    fn arm_discover(st: &EfiSystemTable, bs: &EfiBootServices, rsdp: u64, dtb: u64, probe: bool) -> Option<ArmFound> {
         use fos_frame_aarch64::discovery::{
             DiscoverySource, discover_acpi, discover_dtb, read_dtb, table_memory_type,
         };
@@ -829,13 +830,12 @@ mod uefi_entry {
             if probe {
                 use core::fmt::Write as _;
                 let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
-                let _ = writeln!(
-                    line,
-                    "FOS_OQ60:table_memory rsdp={:?} dtb={:?}",
-                    table_memory_type(map, stride, rsdp, 36),
-                    table_memory_type(map, stride, dtb, 40)
-                );
-                fos_frame_aarch64::hw::pl011_write_str(line.as_str());
+                let _ = writeln!(line, "FOS_OQ60:table_memory rsdp={:?} dtb={:?}",
+                    table_memory_type(map, stride, rsdp, 36), table_memory_type(map, stride, dtb, 40));
+                con_out_write_ascii(st, line.as_str());
+                // Printed via UEFI ConOut (not hardcoded QEMU PL011) before ExitBootServices.
+                //
+                //
             }
             let read = |source, addr: u64, len: usize| {
                 if source == DiscoverySource::DeviceTree && addr != dtb {
@@ -1046,7 +1046,7 @@ mod uefi_entry {
         let dtb_ptr = firmware_tables.1;
         #[cfg(target_arch = "aarch64")]
         let Some(([acpi, dtb], topology_lines)) = arm_resources(
-            bs,
+            st, bs,
             acpi_rsdp,
             dtb_ptr,
             boot_cfg.probe_firmware,
@@ -2576,10 +2576,10 @@ fn enter_nucleus(
         .available()
         .checked_sub(remaining)
         .ok_or("reason=heap_restore")?;
-    if !slab || reclaimed != HEAP_PAGES {
-        return Err("reason=heap_accounting");
-    }
+    if reclaimed != HEAP_PAGES { return Err("reason=heap_accounting"); }
     result?;
+    if !slab { return Err("reason=heap_accounting"); }
+    // Check heap frame reclamation first, then propagate result before slab check.
     write!(marker, " heap={HEAP_PAGES} slab=1 reclaimed={reclaimed}")
         .map_err(|_| "reason=heap_marker")
 }

@@ -315,6 +315,17 @@ impl LinuxProcState {
         (1..=SIGNALS).any(|signal| open & bit(signal) != 0 && !self.ignores(task.pid, signal))
     }
 
+    /// Discard any pending, unmasked signals whose current disposition ignores them.
+    fn drain_ignored(&mut self) {
+        let pid = self.task.pid;
+        let open = self.task.signals.pending & !self.task.signals.mask;
+        for signal in 1..=SIGNALS {
+            if open & bit(signal) != 0 && self.ignores(pid, signal) {
+                self.task.signals.take(signal);
+            }
+        }
+    }
+
     /// The next signal that does something to the process in the window.
     fn next_signal(&mut self) -> Option<(u64, Info)> {
         loop {
@@ -471,7 +482,7 @@ pub(super) fn linux_signal_call(
             rt_sigprocmask(enter, proc, args[0], (args[1], args[2], args[3]))?
         }
         LinuxSyscall::RtSigpending => {
-            if args[1] > 8 {
+            if args[1] != 8 {
                 -LINUX_EINVAL
             } else {
                 let signals = proc.task.signals;
@@ -567,6 +578,7 @@ fn rt_sigprocmask(
     }
     if let Some(mask) = next_mask {
         proc.task.signals.mask = mask;
+        proc.drain_ignored();
     }
     Ok(0)
 }
@@ -649,6 +661,9 @@ fn itimer(
         } else {
             -LINUX_EINVAL
         });
+    }
+    if new_va.is_none() && old_va == 0 {
+        return Ok(-LINUX_EFAULT);
     }
     // Each is a time between and then a time until, in seconds and
     // microseconds. No new one turns it off.
@@ -862,6 +877,9 @@ fn handle(
     while let Some((signal, info)) = proc.next_signal() {
         let action = proc.actions.get(pid, signal);
         if action.handler == SIG_DFL {
+            if STOPS & bit(signal) != 0 {
+                continue;
+            }
             return Ok(proc.ends_by(signal, context.pc));
         }
         // What it returns to is settled by the first.
@@ -931,6 +949,7 @@ pub(super) fn linux_sigreturn(
         return Ok(proc.ends_by(SIGSEGV, context.pc));
     };
     proc.task.signals.mask = mask & !ALWAYS;
+    proc.drain_ignored();
     if let Ok(stack) = OtherStack::from_wire(&stack, least_stack(proc.isa)) {
         proc.task.signals.stack = stack;
     }

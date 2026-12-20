@@ -4191,6 +4191,9 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
     let start_search = sb.gd_inode_table + sb.inode_table_blocks();
     let data_blk_nr = ext4_alloc_contiguous(&mut bbmp, start_search, sb.blocks_count, need_blocks)
         .ok_or("ext4_nospc")?;
+    // Prepare the parent directory entry in RAM before persisting any bitmap, data, inode, or SB
+    // update, so a full parent directory block (`ext4_nospc`) never leaks on-disk allocations.
+    ext4_append_dir_entry_typed(&mut dir_blk, new_ino, EXT4_FT_REG_FILE, leaf.as_bytes())?;
     ext4_write_block_fua(backend, first, sectors, sb.gd_block_bitmap, &bbmp, budget)?;
     drop(bbmp);
     sb.free_blocks = sb.free_blocks.saturating_sub(need_blocks);
@@ -4228,7 +4231,6 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
     )?;
 
     // 4. Publish directory entry last (crash-safe ordering).
-    ext4_append_dir_entry_typed(&mut dir_blk, new_ino, EXT4_FT_REG_FILE, leaf.as_bytes())?;
     ext4_write_block_fua(backend, first, sectors, dir_blk_nr, &dir_blk, budget)?;
     Ok(())
 }
@@ -4298,6 +4300,9 @@ fn ext4_mkdir_backend<B: BlockBackend<SECTOR>>(
     )?;
     let start_search = sb.gd_inode_table + sb.inode_table_blocks();
     let new_blk = ext4_alloc_bit(&mut bbmp, start_search, sb.blocks_count).ok_or("ext4_nospc")?;
+    // Prepare the parent directory entry in RAM before persisting any bitmap, dir, inode, or SB
+    // update, so a full parent directory block (`ext4_nospc`) never leaks on-disk allocations.
+    ext4_append_dir_entry_typed(&mut pdir_blk, new_ino, EXT4_FT_DIR, leaf.as_bytes())?;
     ext4_write_block_fua(backend, first, sectors, sb.gd_block_bitmap, &bbmp, budget)?;
     drop(bbmp);
 
@@ -4369,7 +4374,6 @@ fn ext4_mkdir_backend<B: BlockBackend<SECTOR>>(
     )?;
 
     // 4. Publish directory entry in parent last.
-    ext4_append_dir_entry_typed(&mut pdir_blk, new_ino, EXT4_FT_DIR, leaf.as_bytes())?;
     ext4_write_block_fua(
         backend,
         first,
@@ -4537,6 +4541,17 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
         &mut new_dir,
         budget,
     )?;
+    // Refuse moving a directory into itself or any of its descendants (POSIX EINVAL):
+    // otherwise the directory becomes an unreachable on-disk cycle.
+    if src_is_dir
+        && (new_parent_ino == src_ino
+            || new_parent_rel
+                .as_bytes()
+                .strip_prefix(old_rel.as_bytes())
+                .is_some_and(|rest| matches!(rest, [] | [b'/', ..])))
+    {
+        return Err("bad_arg");
+    }
     let same_parent = old_parent_ino == new_parent_ino;
     if !same_parent {
         ext4_read_block(
@@ -16181,6 +16196,8 @@ fn linux_follow_name(files: &mut [Option<OpenFile>], old: &str, new: Option<&str
                     name.copy_within(old.len()..old.len() + rest, new.len());
                     name[..new.len()].copy_from_slice(new.as_bytes());
                     *name_len = len as u8;
+                } else {
+                    *name_len = 0;
                 }
             }
             (Some(_), None) => *name_len = 0,
@@ -23743,6 +23760,10 @@ mod tests {
         );
         assert_eq!(f_io.ext4_unlink("sub/deep", true), Err("enotempty"));
         assert_eq!(f_io.ext4_unlink("sub/deep", false), Err("eisdir"));
+        // Moving a directory into itself or its own descendant must fail closed (`bad_arg` -> EINVAL).
+        assert_eq!(f_io.ext4_rename("sub", "sub/cycle"), Err("bad_arg"));
+        assert_eq!(f_io.ext4_rename("sub", "sub/deep/cycle"), Err("bad_arg"));
+        assert!(f_io.ext4_stat("sub/deep/moved.txt").is_ok());
         assert_eq!(f_io.ext4_unlink("sub/deep/moved.txt", true), Err("enotdir"));
         assert_eq!(f_io.ext4_unlink("sub/deep/moved.txt", false), Ok(()));
         assert_eq!(f_io.ext4_unlink("sub/deep", true), Ok(()));
@@ -23752,6 +23773,80 @@ mod tests {
             read_sb_counts(&mut f_io),
             init_counts,
             "zero leaked ext4 blocks/inodes/dirs"
+        );
+        // Full parent directory block (`ext4_nospc`) must leave bitmaps, superblock, and GD0
+        // completely untouched for both `ext4_mkdir` and `ext4_write_sync_file`.
+        assert_eq!(f_io.ext4_mkdir("full"), Ok(()));
+        {
+            let mut alloc = AllocBudget::unlimited();
+            let (first, secs, vblks) =
+                ext4_slice_extent(f_io.ext4_first_lba, f_io.ext4_data_blocks).unwrap();
+            let mut sb_b = alloc_zeroed_buf(EXT4_BLOCK_BYTES, &mut alloc).unwrap();
+            let mut gd_b = alloc_zeroed_buf(EXT4_BLOCK_BYTES, &mut alloc).unwrap();
+            ext4_read_block(&mut f_io.ext4_disk, first, secs, 0, &mut sb_b, &mut alloc).unwrap();
+            ext4_read_block(&mut f_io.ext4_disk, first, secs, 1, &mut gd_b, &mut alloc).unwrap();
+            let sb = Ext4Super::parse(&sb_b, &gd_b, vblks).unwrap();
+            let mut dblk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, &mut alloc).unwrap();
+            let (_, full_blk_nr) = ext4_resolve_dir(
+                &mut f_io.ext4_disk,
+                first,
+                secs,
+                sb,
+                "full",
+                &mut dblk,
+                &mut alloc,
+            )
+            .unwrap();
+            ext4_read_block(
+                &mut f_io.ext4_disk,
+                first,
+                secs,
+                full_blk_nr,
+                &mut dblk,
+                &mut alloc,
+            )
+            .unwrap();
+            let orig_dblk = dblk.clone();
+            let mut pad_name = [b'p'; 64];
+            for idx in 0u8..56 {
+                pad_name[0] = b'a' + (idx / 26);
+                pad_name[1] = b'a' + (idx % 26);
+                ext4_append_dir_entry_typed(&mut dblk, 12, EXT4_FT_REG_FILE, &pad_name).unwrap();
+            }
+            ext4_write_block_fua(
+                &mut f_io.ext4_disk,
+                first,
+                secs,
+                full_blk_nr,
+                &dblk,
+                &mut alloc,
+            )
+            .unwrap();
+            let pre_nospc = read_sb_counts(&mut f_io);
+            let long_dir = "full/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let long_file = "full/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            assert_eq!(f_io.ext4_mkdir(long_dir), Err("ext4_nospc"));
+            assert_eq!(read_sb_counts(&mut f_io), pre_nospc);
+            assert_eq!(
+                f_io.ext4_write_sync_file(long_file, b"no-leak"),
+                Err("ext4_nospc")
+            );
+            assert_eq!(read_sb_counts(&mut f_io), pre_nospc);
+            ext4_write_block_fua(
+                &mut f_io.ext4_disk,
+                first,
+                secs,
+                full_blk_nr,
+                &orig_dblk,
+                &mut alloc,
+            )
+            .unwrap();
+        }
+        assert_eq!(f_io.ext4_unlink("full", true), Ok(()));
+        assert_eq!(
+            read_sb_counts(&mut f_io),
+            init_counts,
+            "zero leaked ext4 blocks/inodes/dirs after full-dir nospc"
         );
 
         // 2. Full Tier-1 Linux POSIX syscalls + SHA-256 Witness audit log + tamper control

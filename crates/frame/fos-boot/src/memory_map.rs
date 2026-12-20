@@ -112,12 +112,15 @@ pub fn free_frames(
     if live.iter().any(|range| range.is_empty()) {
         return Err("invalid_live_range");
     }
+    let here = 0u8;
+    let stack = core::ptr::from_ref(&here).addr() as u64;
     for (i, row) in map.chunks_exact(stride).enumerate() {
         let span = descriptor(row).ok_or("invalid_map_descriptor")?;
         if span.usable
-            && live
-                .iter()
-                .any(|range| span.start < range.end && range.start < span.end)
+            && ((span.start..span.end).contains(&stack)
+                || live
+                    .iter()
+                    .any(|range| span.start < range.end && range.start < span.end))
         {
             return Err("live_boot_memory");
         }
@@ -144,10 +147,12 @@ pub fn free_frames(
     // pool is made in the caller's place, never copied on Frame's stack.
     let fixed = LoadedWindow::FIXED.base;
     let hole = fixed..fixed + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
-    let here = 0u8;
-    let stack = core::ptr::from_ref(&here).addr() as u64;
     let carve = matches!(ram, BootRam::X86) && hole_unused(map, stride, hole, live, stack);
-    BootFrames::with_hole(base, usable, carve.then_some((fixed, LOADED_BLOCKS)))
+    let pool = BootFrames::with_hole(base, usable, carve.then_some((fixed, LOADED_BLOCKS)))?;
+    if pool.available() == 0 {
+        return Err("empty_boot_memory_map");
+    }
+    Ok(pool)
 }
 
 /// Pre-`ExitBootServices` UEFI memory-map summary for OQ-60 bare-metal readiness probes.
@@ -185,10 +190,12 @@ pub fn summarize_map(map: &[u8], stride: usize, rsdp: u64) -> Option<MemMapSumma
         let start = u64::from_le_bytes(row.get(8..16)?.try_into().ok()?);
         let pages = u64::from_le_bytes(row.get(24..32)?.try_into().ok()?);
         let attr = u64::from_le_bytes(row.get(32..40)?.try_into().ok()?);
-        let end = pages
+        let Some(end) = pages
             .checked_mul(PAGE)
             .and_then(|bytes| start.checked_add(bytes))
-            .unwrap_or(u64::MAX);
+        else {
+            continue;
+        };
         if rsdp != 0 && start <= rsdp && rsdp < end {
             out.rsdp_type = Some(kind);
         }

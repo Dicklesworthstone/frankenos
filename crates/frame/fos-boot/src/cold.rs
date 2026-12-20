@@ -67,47 +67,10 @@ fn sector_at(partition: &[u8], offset: usize) -> Option<&[u8; SEGMENT_BYTES]> {
         .and_then(|s| s.try_into().ok())
 }
 
-/// Recover the externally selected 512-byte `FOSJRNL1` sector from `partition`.
-///
-/// Even generations live at offset `0`; odd generations live at offset `8192`.
-/// Validates framing, domain-separated HMAC-SHA256, exact 512-byte sector
-/// SHA-256 digest, generation match, anti-rollback floor, trial-state bounds,
-/// and absence of a conflicting authenticated same-generation spare sector.
-pub fn recover<'a>(
-    partition: &'a [u8],
-    journal_key: &[u8; 32],
-    generation: u64,
-    expected_digest: [u8; 32],
+fn validate_sector(
+    selected: &[u8; SEGMENT_BYTES],
     known_min_floor: u64,
-) -> Result<&'a [u8; SEGMENT_BYTES], &'static str> {
-    if generation == 0 {
-        return Err("reason=journal_generation");
-    }
-    if partition.len() < PARTITION_MIN_BYTES {
-        return Err("reason=journal_framing");
-    }
-
-    let selected_off = if generation.is_multiple_of(2) {
-        SEG0_OFFSET
-    } else {
-        SEG1_OFFSET
-    };
-    let spare_off = SEG1_OFFSET - selected_off;
-
-    let selected = sector_at(partition, selected_off).ok_or("reason=journal_framing")?;
-    let spare = sector_at(partition, spare_off).ok_or("reason=journal_framing")?;
-
-    if !verify_mac(selected, journal_key) {
-        return Err("reason=journal_mac");
-    }
-    if !ct_eq(&sha256(selected), &expected_digest) {
-        return Err("reason=journal_selector");
-    }
-
-    let rec_generation = read_u64(selected, 8);
-    if rec_generation != generation {
-        return Err("reason=journal_generation");
-    }
+) -> Result<(), &'static str> {
     let anti_rollback_floor = read_u64(selected, 16);
     if anti_rollback_floor < known_min_floor {
         return Err("reason=journal_floor");
@@ -168,6 +131,51 @@ pub fn recover<'a>(
     {
         return Err("reason=journal_state");
     }
+    Ok(())
+}
+
+/// Recover the externally selected 512-byte `FOSJRNL1` sector from `partition`.
+///
+/// Even generations live at offset `0`; odd generations live at offset `8192`.
+/// Validates framing, domain-separated HMAC-SHA256, exact 512-byte sector
+/// SHA-256 digest, generation match, anti-rollback floor, trial-state bounds,
+/// and absence of a conflicting authenticated same-generation spare sector.
+pub fn recover<'a>(
+    partition: &'a [u8],
+    journal_key: &[u8; 32],
+    generation: u64,
+    expected_digest: [u8; 32],
+    known_min_floor: u64,
+) -> Result<&'a [u8; SEGMENT_BYTES], &'static str> {
+    if generation == 0 {
+        return Err("reason=journal_generation");
+    }
+    if partition.len() < PARTITION_MIN_BYTES {
+        return Err("reason=journal_framing");
+    }
+
+    let selected_off = if generation.is_multiple_of(2) {
+        SEG0_OFFSET
+    } else {
+        SEG1_OFFSET
+    };
+    let spare_off = SEG1_OFFSET - selected_off;
+
+    let selected = sector_at(partition, selected_off).ok_or("reason=journal_framing")?;
+    let spare = sector_at(partition, spare_off).ok_or("reason=journal_framing")?;
+
+    if !verify_mac(selected, journal_key) {
+        return Err("reason=journal_mac");
+    }
+    if !ct_eq(&sha256(selected), &expected_digest) {
+        return Err("reason=journal_selector");
+    }
+
+    let rec_generation = read_u64(selected, 8);
+    if rec_generation != generation {
+        return Err("reason=journal_generation");
+    }
+    validate_sector(selected, known_min_floor)?;
 
     // A different authenticated body at the same generation in the spare is a conflict.
     if verify_mac(spare, journal_key) && read_u64(spare, 8) == generation && !ct_eq(spare, selected)
@@ -535,7 +543,11 @@ impl QemuSelection {
         if !verify_mac(sector, &QEMU_JOURNAL) || sector[25] != 2 || sector[31] != 1 {
             return Err("not_trial");
         }
+        validate_sector(sector, self.committed.min_floor).map_err(|_| "not_trial")?;
         let debit_gen = read_u64(sector, 8);
+        if Some(debit_gen) != self.committed.generation.checked_add(1) {
+            return Err("journal_generation");
+        }
         let next_gen = debit_gen.checked_add(1).ok_or("journal_generation")?;
         let candidate_slot = sector[26];
         let required_boots = sector[28];

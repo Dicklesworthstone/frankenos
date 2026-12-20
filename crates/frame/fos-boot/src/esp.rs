@@ -197,6 +197,9 @@ impl Fat16 {
         {
             return Err(EspError::Missing);
         }
+        if out.is_empty() {
+            return Ok(());
+        }
         let first = u64::from(offset) / SECTOR as u64;
         let mut cluster = self.data_cluster(file.first_cluster)?;
         let mut index = 0;
