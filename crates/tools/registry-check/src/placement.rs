@@ -1438,10 +1438,19 @@ struct ScopeEntry {
     is_mod_scope: bool,
 }
 
+#[derive(Clone, Debug)]
+struct PendingCfg {
+    expr: String,
+    brace_depth: usize,
+    paren_depth: usize,
+    bracket_depth: usize,
+    in_item_header: bool,
+}
+
 fn active_cfg(
     file_scope: &ScopeEntry,
     scopes: &[ScopeEntry],
-    pending_cfg: &Option<String>,
+    pending_cfgs: &[PendingCfg],
 ) -> (Option<String>, bool) {
     let mut parts = Vec::new();
     let mut in_test = file_scope.in_cfg_test;
@@ -1456,11 +1465,11 @@ fn active_cfg(
             parts.push(c.as_str());
         }
     }
-    if let Some(p) = pending_cfg {
-        if is_cfg_test_expr(p) {
+    for p in pending_cfgs {
+        if is_cfg_test_expr(&p.expr) {
             in_test = true;
         } else {
-            parts.push(p.as_str());
+            parts.push(p.expr.as_str());
         }
     }
     let gate = if parts.is_empty() {
@@ -1554,9 +1563,23 @@ fn extract_tokens_facts(
         is_mod_scope: false,
     };
     let mut scopes: Vec<ScopeEntry> = Vec::new();
-    let mut pending_cfg: Option<String> = None;
+    let mut pending_cfgs: Vec<PendingCfg> = Vec::new();
     let mut pending_paths: Vec<String> = Vec::new();
     let mut pending_pub = false;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    let pop_local_cfg =
+        |pending_cfgs: &mut Vec<PendingCfg>, b: usize, p: usize, k: usize| -> Option<String> {
+            if pending_cfgs
+                .last()
+                .is_some_and(|c| c.brace_depth == b && c.paren_depth == p && c.bracket_depth == k)
+            {
+                pending_cfgs.pop().map(|c| c.expr)
+            } else {
+                None
+            }
+        };
 
     let mut i = 0usize;
     let n = tokens.len();
@@ -1603,7 +1626,24 @@ fn extract_tokens_facts(
                                 target_scope.cfg_gate = Some(combine_cfg_expr(prev, expr));
                             }
                         } else {
-                            pending_cfg = Some(combine_cfg_expr(pending_cfg.take(), expr));
+                            let cur_brace = scopes.len();
+                            if let Some(last) = pending_cfgs.last_mut().filter(|c| {
+                                !c.in_item_header
+                                    && c.brace_depth == cur_brace
+                                    && c.paren_depth == paren_depth
+                                    && c.bracket_depth == bracket_depth
+                            }) {
+                                let prev = std::mem::take(&mut last.expr);
+                                last.expr = combine_cfg_expr(Some(prev), expr);
+                            } else {
+                                pending_cfgs.push(PendingCfg {
+                                    expr,
+                                    brace_depth: cur_brace,
+                                    paren_depth,
+                                    bracket_depth,
+                                    in_item_header: false,
+                                });
+                            }
                         }
                     } else if !is_inner
                         && is_ident(inner.first(), "path")
@@ -1629,10 +1669,12 @@ fn extract_tokens_facts(
             }
         }
 
-        // Track brace scopes so `#[cfg(...)] mod x { ... }` / `#[cfg(test)] { ... }` propagate.
+        // Track brace, paren, and bracket scopes so parameter/field `#[cfg(...)]`
+        // attributes cannot leak across `,`, `)`, `]`, or `}` into subsequent code.
         if matches!(tokens[i].kind, TokKind::LBrace) {
-            let is_test = pending_cfg.as_deref().is_some_and(is_cfg_test_expr);
-            let gate = pending_cfg.take().filter(|c| !is_cfg_test_expr(c));
+            let consumed = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
+            let gate = consumed.filter(|c| !is_cfg_test_expr(c));
             scopes.push(ScopeEntry {
                 cfg_gate: gate,
                 in_cfg_test: is_test,
@@ -1644,10 +1686,76 @@ fn extract_tokens_facts(
             continue;
         }
         if matches!(tokens[i].kind, TokKind::RBrace) {
+            let popped_depth = scopes.len();
             let _ = scopes.pop();
-            pending_cfg = None;
+            while pending_cfgs.last().is_some_and(|c| {
+                c.brace_depth >= popped_depth
+                    || (c.brace_depth == scopes.len()
+                        && c.paren_depth == paren_depth
+                        && c.bracket_depth == bracket_depth)
+            }) {
+                let _ = pending_cfgs.pop();
+            }
             pending_paths.clear();
             pending_pub = false;
+            i += 1;
+            continue;
+        }
+        if matches!(tokens[i].kind, TokKind::LParen) {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if matches!(tokens[i].kind, TokKind::RParen) {
+            paren_depth = paren_depth.saturating_sub(1);
+            let mut cleared = false;
+            while pending_cfgs
+                .last()
+                .is_some_and(|c| c.paren_depth > paren_depth)
+            {
+                let _ = pending_cfgs.pop();
+                cleared = true;
+            }
+            if cleared {
+                pending_paths.clear();
+                pending_pub = false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(tokens[i].kind, TokKind::LBracket) {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        if matches!(tokens[i].kind, TokKind::RBracket) {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            let mut cleared = false;
+            while pending_cfgs
+                .last()
+                .is_some_and(|c| c.bracket_depth > bracket_depth)
+            {
+                let _ = pending_cfgs.pop();
+                cleared = true;
+            }
+            if cleared {
+                pending_paths.clear();
+                pending_pub = false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(tokens[i].kind, TokKind::Comma) {
+            if pending_cfgs.last().is_some_and(|c| {
+                !c.in_item_header
+                    && c.brace_depth == scopes.len()
+                    && c.paren_depth == paren_depth
+                    && c.bracket_depth == bracket_depth
+            }) {
+                let _ = pending_cfgs.pop();
+                pending_paths.clear();
+                pending_pub = false;
+            }
             i += 1;
             continue;
         }
@@ -1690,7 +1798,7 @@ fn extract_tokens_facts(
         {
             let mname = mname.clone();
             let line = *line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
             let mut end_idx = i + 3;
             let mut idents = Vec::new();
             if matches!(
@@ -1701,9 +1809,44 @@ fn extract_tokens_facts(
                 })
             ) && let Some(close) = find_matching_delim(tokens, i + 3)
             {
-                for tok in &tokens[i + 4..close] {
+                let body = &tokens[i + 4..close];
+                for (bi, tok) in body.iter().enumerate() {
                     if let TokKind::Ident(id) = &tok.kind {
                         idents.push(id.clone());
+                        if id == "include"
+                            && matches!(
+                                body.get(bi + 1),
+                                Some(Token {
+                                    kind: TokKind::Bang,
+                                    ..
+                                })
+                            )
+                        {
+                            let inc_path = body
+                                .get(bi + 2)
+                                .filter(|t| {
+                                    matches!(
+                                        t.kind,
+                                        TokKind::LParen | TokKind::LBrace | TokKind::LBracket
+                                    )
+                                })
+                                .and_then(|_| find_matching_delim(body, bi + 2))
+                                .and_then(|c| {
+                                    body[bi + 3..c].iter().find_map(|t| match &t.kind {
+                                        TokKind::StrLit(s) => Some(s.clone()),
+                                        _ => None,
+                                    })
+                                });
+                            facts.macros.push(ParsedMacroFact {
+                                kind: "include".to_owned(),
+                                name: "include".to_owned(),
+                                referenced_idents: Vec::new(),
+                                included_path: inc_path,
+                                cfg_gate: cfg_gate.clone(),
+                                in_cfg_test,
+                                line: tok.line,
+                            });
+                        }
                     }
                 }
                 end_idx = close + 1;
@@ -1717,7 +1860,7 @@ fn extract_tokens_facts(
                 in_cfg_test,
                 line,
             });
-            pending_cfg = None;
+            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
             pending_pub = false;
             i = end_idx;
@@ -1733,7 +1876,7 @@ fn extract_tokens_facts(
         {
             let mname = mname.clone();
             let line = *line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
             let is_inline = matches!(
                 tokens.get(i + 2),
                 Some(Token {
@@ -1761,9 +1904,10 @@ fn extract_tokens_facts(
                 enclosing_mod_depth,
             });
             pending_pub = false;
+            let consumed = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             if is_inline {
-                let is_test = pending_cfg.as_deref().is_some_and(is_cfg_test_expr);
-                let gate = pending_cfg.take().filter(|c| !is_cfg_test_expr(c));
+                let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
+                let gate = consumed.filter(|c| !is_cfg_test_expr(c));
                 scopes.push(ScopeEntry {
                     cfg_gate: gate,
                     in_cfg_test: is_test,
@@ -1771,7 +1915,6 @@ fn extract_tokens_facts(
                 });
                 i += 3;
             } else {
-                pending_cfg = None;
                 i += 2;
                 if matches!(
                     tokens.get(i),
@@ -1796,7 +1939,7 @@ fn extract_tokens_facts(
         {
             let cname = cname.clone();
             let line = *line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
             let mut next = i + 3;
             let mut alias = None;
             if is_ident(tokens.get(next), "as") {
@@ -1818,7 +1961,7 @@ fn extract_tokens_facts(
                 in_cfg_test,
                 line,
             });
-            pending_cfg = None;
+            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
             pending_pub = false;
             if matches!(
@@ -1837,7 +1980,7 @@ fn extract_tokens_facts(
         // `use ...;`
         if is_ident(tokens.get(i), "use") {
             let line = tokens[i].line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
             let next = parse_use_tree(
                 tokens,
                 i + 1,
@@ -1849,7 +1992,7 @@ fn extract_tokens_facts(
                 line,
                 &mut facts.uses,
             );
-            pending_cfg = None;
+            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
             pending_pub = false;
             i = if matches!(
@@ -1886,7 +2029,7 @@ fn extract_tokens_facts(
         {
             let mname = mname.clone();
             let line = tokens[i].line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
             let inner = &tokens[i + 3..close];
             let cur_mod_depth = base_mod_depth + scopes.iter().filter(|s| s.is_mod_scope).count();
             record_macro_invocation(
@@ -1899,7 +2042,7 @@ fn extract_tokens_facts(
                 line,
                 facts,
             );
-            pending_cfg = None;
+            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
             pending_pub = false;
             i = close + 1;
@@ -1929,7 +2072,7 @@ fn extract_tokens_facts(
             )
         {
             let line = *line;
-            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfg);
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
             let mut segs = vec![first_seg.clone()];
             let mut k = first_ident_idx + 1;
             while matches!(
@@ -1990,7 +2133,7 @@ fn extract_tokens_facts(
                     line,
                     facts,
                 );
-                pending_cfg = None;
+                let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
                 pending_paths.clear();
                 pending_pub = false;
                 i = close + 1;
@@ -2002,11 +2145,25 @@ fn extract_tokens_facts(
 
         // Reset item-level pending modifiers on non-prefix boundaries.
         if matches!(tokens[i].kind, TokKind::Semi) {
-            pending_cfg = None;
+            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
             pending_pub = false;
-        } else if matches!(tokens[i].kind, TokKind::Ident(ref s) if matches!(s.as_str(), "fn" | "struct" | "enum" | "trait" | "impl" | "const" | "static" | "type"))
+        } else if matches!(tokens[i].kind, TokKind::Ident(ref s) if matches!(s.as_str(), "fn" | "struct" | "enum" | "union" | "trait" | "impl" | "const" | "static" | "type"))
+            && !matches!(
+                tokens.get(i + 1),
+                Some(Token {
+                    kind: TokKind::Other(':'),
+                    ..
+                })
+            )
         {
+            if let Some(last) = pending_cfgs.last_mut().filter(|c| {
+                c.brace_depth == scopes.len()
+                    && c.paren_depth == paren_depth
+                    && c.bracket_depth == bracket_depth
+            }) {
+                last.in_item_header = true;
+            }
             pending_pub = false;
             pending_paths.clear();
         }
@@ -3221,6 +3378,97 @@ pub fn check_workspace_placement(
                 let effective_segs = resolved_via_alias.as_ref().unwrap_or(&u.segments);
                 let eff_root = effective_segs[0].as_str();
                 if is_relative_root(eff_root) || eff_root == own_ident {
+                    let crate_form = if eff_root == own_ident {
+                        let mut v = vec!["crate".to_owned()];
+                        v.extend_from_slice(&effective_segs[1..]);
+                        Some(v)
+                    } else {
+                        normalize_relative_to_crate(&file.module_path, effective_segs)
+                    };
+                    let lookup = crate_form.as_deref().unwrap_or(effective_segs);
+                    if is_production_kernel
+                        && is_relative_root(eff_root)
+                        && let Some(submod) = relative_kernel_misplaced_candidate(
+                            manifest,
+                            &target.package,
+                            &file.module_path,
+                            lookup,
+                        )
+                    {
+                        let (class, owner) =
+                            manifest.classify_kernel_module(&target.package, submod);
+                        let violation = match class {
+                            ModuleClass::KernelMechanism => None,
+                            ModuleClass::ServicePolicyOrProtocol => Some(if u.cfg_gate.is_some() {
+                                PlacementReason::TargetOnlyHelperBypass
+                            } else {
+                                PlacementReason::SameCratePolicyBypass
+                            }),
+                            ModuleClass::ConfinedGraft => Some(PlacementReason::GraftInKernelCrate),
+                            ModuleClass::LabHarness => Some(PlacementReason::LabHelperInProduction),
+                            ModuleClass::Unauthorized => Some(if u.cfg_gate.is_some() {
+                                PlacementReason::TargetOnlyHelperBypass
+                            } else {
+                                PlacementReason::UnauthorizedKernelModule
+                            }),
+                        };
+                        if violation.is_some() {
+                            push_record(
+                                file,
+                                u.line,
+                                if u.is_pub {
+                                    "pub_use_local"
+                                } else {
+                                    "use_local"
+                                },
+                                format!("{}->{}", target.package, effective_segs.join("::")),
+                                u.alias.clone(),
+                                u.is_pub,
+                                u.cfg_gate.clone(),
+                                u.in_cfg_test,
+                                owner,
+                                violation,
+                            );
+                            continue;
+                        }
+                    }
+                    let resolved = resolve_transitive_path(lookup, &target_exports)
+                        .or_else(|| resolve_transitive_path(effective_segs, &target_exports));
+                    if let Some(resolved) = resolved
+                        && let Some(r_root) = resolved.first()
+                        && !is_relative_root(r_root)
+                        && r_root != &own_ident
+                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                            &target.package,
+                            layer,
+                            r_root,
+                            manifest,
+                            is_test_target,
+                        )
+                    {
+                        let effective_reason = match reason {
+                            PlacementReason::GraftPrivateKernelImport
+                            | PlacementReason::GraftAmbientAllocation => reason,
+                            _ => PlacementReason::TransitiveForbiddenImport,
+                        };
+                        push_record(
+                            file,
+                            u.line,
+                            "use_transitive",
+                            format!(
+                                "{}->{} (via {})",
+                                target.package,
+                                resolved.join("::"),
+                                full_path
+                            ),
+                            u.alias.clone(),
+                            u.is_pub,
+                            u.cfg_gate.clone(),
+                            u.in_cfg_test,
+                            expected_owner,
+                            Some(effective_reason),
+                        );
+                    }
                     continue;
                 }
 
@@ -3556,10 +3804,18 @@ pub fn check_workspace_placement(
                 };
                 let eff = resolved_segs.as_ref().unwrap_or(&qp.segments);
                 let eff_root = eff[0].as_str();
-                if is_relative_root(eff_root) {
-                    let normalized = normalize_relative_to_crate(&file.module_path, eff);
-                    let lookup = normalized.as_deref().unwrap_or(eff);
-                    if let Some(resolved) = resolve_transitive_path(lookup, &target_exports)
+                if is_relative_root(eff_root) || eff_root == own_ident {
+                    let crate_form = if eff_root == own_ident {
+                        let mut v = vec!["crate".to_owned()];
+                        v.extend_from_slice(&eff[1..]);
+                        Some(v)
+                    } else {
+                        normalize_relative_to_crate(&file.module_path, eff)
+                    };
+                    let lookup = crate_form.as_deref().unwrap_or(eff);
+                    let resolved = resolve_transitive_path(lookup, &target_exports)
+                        .or_else(|| resolve_transitive_path(eff, &target_exports));
+                    if let Some(resolved) = resolved
                         && let Some(r_root) = resolved.first()
                         && !is_relative_root(r_root)
                         && r_root != &own_ident
@@ -3594,9 +3850,6 @@ pub fn check_workspace_placement(
                             Some(effective_reason),
                         );
                     }
-                    continue;
-                }
-                if eff_root == own_ident {
                     continue;
                 }
 
