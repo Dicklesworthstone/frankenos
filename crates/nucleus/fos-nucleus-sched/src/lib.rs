@@ -363,6 +363,7 @@ pub struct ThreadRecord {
     // While pending, this position cannot be reused by the bounded ring.
     pending_wake: Option<(CpuId, usize)>,
     pub in_cancel_cohort: bool,
+    streak_break: bool,
     pub on_queue_cpu: Option<CpuId>,
 }
 
@@ -775,11 +776,12 @@ pub struct TickOutcome {
     pub charged_ns: u64,
 }
 
-/// Only the owner may project the incumbent's return and reuse its slot.
+/// Only the owner may project the incumbent's return; work-stealing still
+/// forwards any slot the thief CPU is about to release locally.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueueTurn {
     Local { returning: Option<ThreadId> },
-    Steal,
+    Steal { local_slot: Option<GroupId> },
 }
 
 /// Selection can be superseded by a finalizer or refused at lock
@@ -902,6 +904,13 @@ impl<'r> Scheduler<'r> {
             .groups
             .as_slice()
             .iter()
+            .filter(|&&(other_gid, ref g)| {
+                !g.throttled
+                    && self.threads.as_slice().iter().any(|(_, rec)| {
+                        rec.group == other_gid
+                            && matches!(rec.state, ThreadState::Ready | ThreadState::Running { .. })
+                    })
+            })
             .map(|(_, g)| g.vruntime_ns)
             .min()
             .unwrap_or(0);
@@ -1010,8 +1019,10 @@ impl<'r> Scheduler<'r> {
             wake_gen: 1,
             pending_wake: None,
             in_cancel_cohort: false,
+            streak_break: false,
             on_queue_cpu: Some(spec.initial_cpu),
         };
+        let eff_prio = rec.effective_priority();
         if let Err(err) = self.threads.try_insert(spec.id, rec, budget) {
             // Roll back run-queue entry on OOM so no dangling thread ID remains.
             if let Some(rq) = self.cpus.get_mut(spec.initial_cpu) {
@@ -1019,6 +1030,7 @@ impl<'r> Scheduler<'r> {
             }
             return Err(err.into());
         }
+        self.clamp_group_vruntime(spec.group, spec.id, eff_prio);
         Ok(())
     }
 
@@ -1091,6 +1103,7 @@ impl<'r> Scheduler<'r> {
                 _ => return Err(SchedError::WrongState),
             };
             t.state = ThreadState::Blocked;
+            t.streak_break = false;
             t.on_queue_cpu = None;
             if t.slice_remaining_ns == 0 {
                 t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
@@ -1158,6 +1171,7 @@ impl<'r> Scheduler<'r> {
                 _ => return Err(SchedError::WrongState),
             };
             t.state = ThreadState::Exited;
+            t.streak_break = false;
             t.on_queue_cpu = None;
             (t.group, held)
         };
@@ -1278,33 +1292,7 @@ impl<'r> Scheduler<'r> {
         };
         // Prevent a long-sleeping group from hoarding unlimited virtual-runtime credit on wake.
         if woke_from_blocked {
-            let other_active_in_group =
-                self.threads.as_slice().iter().any(|&(other_id, ref rec)| {
-                    other_id != tid
-                        && rec.group == gid
-                        && matches!(rec.state, ThreadState::Ready | ThreadState::Running { .. })
-                });
-            if !other_active_in_group
-                && let Some(min_active) = self
-                    .groups
-                    .as_slice()
-                    .iter()
-                    .filter(|&&(other_gid, _)| {
-                        other_gid != gid
-                            && self.threads.as_slice().iter().any(|(_, rec)| {
-                                rec.group == other_gid
-                                    && matches!(
-                                        rec.state,
-                                        ThreadState::Ready | ThreadState::Running { .. }
-                                    )
-                            })
-                    })
-                    .map(|(_, g)| g.vruntime_ns)
-                    .min()
-                && let Some(grp) = self.groups.get_mut(&gid)
-            {
-                grp.vruntime_ns = grp.vruntime_ns.max(min_active);
-            }
+            self.clamp_group_vruntime(gid, tid, t_prio);
         }
         let rq = self.cpus.get(target).ok_or(SchedError::InvalidCpu)?;
         let needs_ipi = rq.idle
@@ -1888,13 +1876,13 @@ impl<'r> Scheduler<'r> {
             });
         }
 
-        // An exhausted caller has no local successor. Drop its slot before
-        // trying a remote queue, never while holding the victim's lock.
-        if prev_cur.is_some() {
-            self.preempt_current_to_queue(cpu, budget, hook)?;
-        }
+        // Try work-stealing before retiring `prev_cur` so an OOM refusal inside
+        // stealing leaves `prev_cur` intact rather than stranding `current == None && !idle`.
         if let Some(action) = self.try_steal_for_cpu(cpu, prev_cur, budget, hook)? {
             return Ok(action);
+        }
+        if prev_cur.is_some() {
+            self.preempt_current_to_queue(cpu, budget, hook)?;
         }
 
         // No eligible work -> idle (recheck inbox was already drained above).
@@ -1984,6 +1972,7 @@ impl<'r> Scheduler<'r> {
         }
         rq.current = None;
         rq.slice_deadline_ns = None;
+        t.streak_break = false;
         if let Some(state) = stop {
             t.state = state;
             t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
@@ -2088,6 +2077,39 @@ impl<'r> Scheduler<'r> {
         Ok(None)
     }
 
+    fn clamp_group_vruntime(&mut self, gid: GroupId, exclude_tid: ThreadId, prio: u8) {
+        let other_active_in_group =
+            self.threads.as_slice().iter().any(|&(other_id, ref rec)| {
+                other_id != exclude_tid
+                    && rec.group == gid
+                    && rec.effective_priority() == prio
+                    && matches!(rec.state, ThreadState::Ready | ThreadState::Running { .. })
+            });
+        if !other_active_in_group
+            && let Some(min_active) = self
+                .groups
+                .as_slice()
+                .iter()
+                .filter(|&&(other_gid, ref g)| {
+                    other_gid != gid
+                        && !g.throttled
+                        && self.threads.as_slice().iter().any(|(_, rec)| {
+                            rec.group == other_gid
+                                && rec.effective_priority() == prio
+                                && matches!(
+                                    rec.state,
+                                    ThreadState::Ready | ThreadState::Running { .. }
+                                )
+                        })
+                })
+                .map(|(_, g)| g.vruntime_ns)
+                .min()
+            && let Some(grp) = self.groups.get_mut(&gid)
+        {
+            grp.vruntime_ns = grp.vruntime_ns.max(min_active);
+        }
+    }
+
     /// Project the caller's return without touching its slot, slice, queue
     /// or cohort. Requeue assigns the same FIFO sequence at commit.
     fn pick_from_queue(
@@ -2096,9 +2118,10 @@ impl<'r> Scheduler<'r> {
         turn: QueueTurn,
     ) -> Result<Option<QueueChoice>, SchedError> {
         let rq = self.cpu(cpu)?;
+        let is_steal = matches!(turn, QueueTurn::Steal { .. });
         let (returning, local_slot) = match turn {
             QueueTurn::Local { returning } => (returning, self.local_slot_group(cpu)?),
-            QueueTurn::Steal => (None, None),
+            QueueTurn::Steal { local_slot } => (None, local_slot),
         };
         let runnable = || {
             rq.local_threads
@@ -2113,7 +2136,7 @@ impl<'r> Scheduler<'r> {
         // In a one-slot group, moving a sibling also prevents the owner
         // from dispatching its winner. Choose first, then check mobility.
         let competes = |t: &ThreadRecord, g: &SchedulingGroup| {
-            turn != QueueTurn::Steal || g.slots.cap == Some(1) || t.is_stealable()
+            !is_steal || g.slots.cap == Some(1) || t.is_stealable()
         };
         let candidates = runnable()
             .filter_map(|t| Some((t, self.groups.get(&t.group)?)))
@@ -2127,7 +2150,7 @@ impl<'r> Scheduler<'r> {
             });
             self.pick_lane(eligible, group, returning)
         };
-        if turn != QueueTurn::Steal {
+        if !is_steal {
             let selected = candidates.min_by_key(|(t, g)| {
                 (
                     Reverse(t.effective_priority()),
@@ -2276,7 +2299,10 @@ impl<'r> Scheduler<'r> {
             if cand.is_boosted() != cur.is_boosted() {
                 return cand.is_boosted();
             }
-            if cand.lane.kind() == LaneKind::Cancel && cur.lane.kind() == LaneKind::Ready {
+            if cand.lane.kind() == LaneKind::Cancel
+                && cur.lane.kind() == LaneKind::Ready
+                && !cur.streak_break
+            {
                 return true;
             }
         }
@@ -2364,6 +2390,8 @@ impl<'r> Scheduler<'r> {
                 Some((id, generation)) => Some(grp.slots.acquire_specific(id, generation, tid)?),
                 None => grp.slots.acquire_any(tid)?,
             };
+            let broke_cancel_streak =
+                lane_kind != LaneKind::Cancel && grp.cancel_streak >= CANCEL_STREAK_LIMIT;
             if lane_kind == LaneKind::Cancel {
                 grp.cancel_streak = grp.cancel_streak.saturating_add(1);
             } else {
@@ -2382,6 +2410,7 @@ impl<'r> Scheduler<'r> {
             t.on_queue_cpu = None;
             t.pending_wake = None;
             t.in_cancel_cohort = false;
+            t.streak_break = broke_cancel_streak;
             Ok::<(), SchedError>(())
         })();
         self.cpu_mut(cpu)?.lock_state.release(lock, hook)?;
@@ -2410,6 +2439,7 @@ impl<'r> Scheduler<'r> {
         if thief_topo.leased_to.is_some() {
             return Ok(None);
         }
+        let local_slot = self.local_slot_group(thief_cpu)?;
         let cpu_count = self.cpus.len();
         // Three topology tiers: 0 = same cache domain, 1 = same NUMA node, 2 = remote node.
         for tier in 0..3u8 {
@@ -2437,7 +2467,9 @@ impl<'r> Scheduler<'r> {
                     continue;
                 }
 
-                let Some(choice) = self.pick_from_queue(victim, QueueTurn::Steal)? else {
+                let Some(choice) =
+                    self.pick_from_queue(victim, QueueTurn::Steal { local_slot })?
+                else {
                     continue;
                 };
 

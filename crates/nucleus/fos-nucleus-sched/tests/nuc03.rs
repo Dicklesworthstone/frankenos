@@ -525,6 +525,46 @@ fn check_full_inbox() {
     assert_eq!(sched.cpu(0).unwrap().local_threads.as_slice(), &[1, 2]);
     SchedulerOracle::verify(&sched).unwrap();
 
+    // SCHED-3 regressions:
+    // (a) Low-priority background group at vruntime 0 must NOT pin higher-priority wake clamp.
+    // (b) Spawning into a previously idle group clamps vruntime to active same-priority peers.
+    // (c) add_group ignores idle groups at vruntime 0 when computing min_vruntime.
+    {
+        let mut s3 = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).unwrap();
+        s3.add_group(1, 100, None, &mut budget).unwrap();
+        s3.add_group(2, 100, None, &mut budget).unwrap();
+        s3.add_group(3, 100, None, &mut budget).unwrap();
+        s3.add_group(4, 100, None, &mut budget).unwrap();
+        s3.add_group(6, 100, None, &mut budget).unwrap(); // stays idle at vruntime 0
+        s3.spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut budget, &NoopYield)
+            .unwrap();
+        s3.spawn_thread(spec(2, 2, 4, LaneKind::Ready, 0, None), &mut budget, &NoopYield)
+            .unwrap();
+        s3.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+        s3.block_current(0, false, &mut budget, &NoopYield).unwrap();
+        s3.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
+        s3.block_current(0, false, &mut budget, &NoopYield).unwrap();
+        s3.group_mut(1).unwrap().vruntime_ns = 1000;
+        // Background group 3 at lower priority (1) stays at vruntime 0.
+        s3.spawn_thread(spec(3, 3, 1, LaneKind::Ready, 0, None), &mut budget, &NoopYield)
+            .unwrap();
+        assert_eq!(s3.group(3).unwrap().vruntime_ns, 0);
+        // Wake group 1 (active at prio 4, vruntime 1000), then wake group 2 at prio 4.
+        s3.wake_remote(1, &NoopYield).unwrap();
+        s3.drain_inbox(0, &mut budget, &NoopYield).unwrap();
+        s3.wake_remote(2, &NoopYield).unwrap();
+        assert_eq!(s3.group(2).unwrap().vruntime_ns, 1000);
+        // Spawning a prio-4 thread into idle group 4 must clamp to 1000.
+        s3.spawn_thread(spec(4, 4, 4, LaneKind::Ready, 0, None), &mut budget, &NoopYield)
+            .unwrap();
+        assert_eq!(s3.group(4).unwrap().vruntime_ns, 1000);
+        // add_group with only prio-4 active groups (remove bg prio-1 from consideration via throttle).
+        s3.group_mut(3).unwrap().throttled = true;
+        s3.add_group(5, 100, None, &mut budget).unwrap();
+        assert_eq!(s3.group(5).unwrap().vruntime_ns, 1000);
+        SchedulerOracle::verify(&s3).unwrap();
+    }
+
     // A failed consumer cannot rotate the head behind a later wake.
     for id in [1, 2] {
         sched.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
@@ -1950,6 +1990,36 @@ fn check_remote_streak() {
     s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
     assert_eq!(s.cpu(1).unwrap().current, Some(99));
     assert_eq!(s.group(1).unwrap().cancel_streak, 0);
+    // SCHED-1 regression: an equal-priority Cancel arriving mid-slice MUST NOT
+    // immediately preempt the streak-breaking Ready thread before its slice expires!
+    s.spawn_thread(
+        spec(100, 1, 4, LaneKind::Cancel, 1, None),
+        &mut b,
+        &NoopYield,
+    )
+    .unwrap();
+    assert!(matches!(
+        s.dispatch_cpu(1, &mut b, &NoopYield),
+        Ok(DispatchAction::Continue { thread: 99, .. })
+    ));
+    let mid_tick = s.on_timer_tick(1, 1, &mut b, &NoopYield).unwrap();
+    assert!(matches!(
+        mid_tick.action,
+        DispatchAction::Continue { thread: 99, .. }
+    ));
+    // Once thread 99's timeslice expires, Cancel resumes cleanly.
+    let end_tick = s
+        .on_timer_tick(1, DEFAULT_TIMESLICE_NS, &mut b, &NoopYield)
+        .unwrap();
+    assert!(matches!(
+        end_tick.action,
+        DispatchAction::Switch {
+            from: Some(99),
+            to: 100,
+            lane: LaneKind::Cancel,
+            ..
+        }
+    ));
     SchedulerOracle::verify(&s).unwrap();
 }
 
@@ -2080,6 +2150,47 @@ fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
         })
     ));
     SchedulerOracle::verify(&sched).unwrap();
+
+    // SCHED-2 regression: OOM inside work-stealing after current exhausts its budget
+    // must NOT prematurely clear `current` leaving `current == None && !idle` or losing `from`.
+    {
+        let mut s2 = Scheduler::try_new(&topo, 4, &mut budget).unwrap();
+        s2.add_group(1, 100, Some(1), &mut budget).unwrap();
+        let mut t1 = spec(1, 1, 4, LaneKind::Ready, 0, None);
+        t1.budget = BudgetMode::Own {
+            remaining_ns: 10,
+            exhaustion: ExhaustionPolicy::Fail,
+        };
+        s2.spawn_thread(t1, &mut budget, &hook).unwrap();
+        s2.spawn_thread(spec(2, 1, 4, LaneKind::Ready, 1, None), &mut budget, &hook)
+            .unwrap();
+        s2.dispatch_cpu(0, &mut budget, &hook).unwrap();
+        // Exhaust t1's budget at t=10 with OOM on steal lock acquisition (`fail_on(1)`).
+        assert_eq!(
+            s2.on_timer_tick(0, 10, &mut AllocBudget::fail_on(1), &hook),
+            Err(SchedError::OutOfMemory)
+        );
+        // CPU 0 MUST still hold t1 as current (never stranded with current=None && idle=false).
+        assert_eq!(s2.cpu(0).unwrap().current, Some(1));
+        assert!(!s2.cpu(0).unwrap().idle);
+        SchedulerOracle::verify(&s2).unwrap();
+        // Retrying the tick with budget delivers the pending exhaustion event,
+        // transfers the single group slot atomically, and preserves `from: Some(1)`.
+        let retry = s2.on_timer_tick(0, 10, &mut budget, &hook).unwrap();
+        assert_eq!(
+            retry.budget_event,
+            BudgetEvent::ThreadBudgetExhausted { thread: 1 }
+        );
+        assert!(matches!(
+            retry.action,
+            DispatchAction::Switch {
+                from: Some(1),
+                to: 2,
+                ..
+            }
+        ));
+        SchedulerOracle::verify(&s2).unwrap();
+    }
 
     // `NUC.10 G1` (`fos-2d5ua`): Per-CPU hierarchical 256-slot timer wheel, near-deadline heap,
     // overflow heap, O(1) generation-stamped cancel, slack coalescing, and tickless idle synthesis!
