@@ -92,6 +92,17 @@ FROZEN_WITNESS_EVENTS: tuple[dict[str, Any], ...] = (
 )
 
 
+REQUIRED_STA02_UCRS: tuple[str, ...] = ("UCR-06", "UCR-07", "UCR-31", "UCR-42")
+ALLOWED_UCR_STATES: frozenset[str] = frozenset({"open", "verified", "closed-with-consumer-evidence"})
+ALLOWED_CHECK_VERDICTS: frozenset[str] = frozenset(
+    {"passed", "failed", "did_not_run", "blocked_upstream_ucr"}
+)
+
+
+class UnknownCaseError(ValueError):
+    """Raised when CLI --case names an unrecognized STA.02 case ID."""
+
+
 def load_frankensqlite_pin(lock_path: Path = CONSTELLATION_LOCK) -> dict[str, Any]:
     """Read the pinned `frankensqlite` entry and open UCRs directly from `constellation.lock` (`fos-q8ii`)."""
     if not lock_path.is_file():
@@ -99,7 +110,7 @@ def load_frankensqlite_pin(lock_path: Path = CONSTELLATION_LOCK) -> dict[str, An
     data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     proj = None
     for p in data.get("project", []):
-        if p.get("id") == "frankensqlite":
+        if isinstance(p, dict) and p.get("id") == "frankensqlite":
             proj = p
             break
     if proj is None:
@@ -107,14 +118,25 @@ def load_frankensqlite_pin(lock_path: Path = CONSTELLATION_LOCK) -> dict[str, An
     ucr_states: dict[str, str] = {}
     ucr_details: dict[str, dict[str, str]] = {}
     for u in data.get("ucr", []):
-        if u.get("id") in ("UCR-06", "UCR-07", "UCR-31", "UCR-42"):
-            ucr_states[u["id"]] = u.get("state", "unknown")
-            ucr_details[u["id"]] = {
-                "state": u.get("state", "unknown"),
+        if not isinstance(u, dict):
+            raise ValueError("malformed [[ucr]] entry in constellation.lock")
+        uid = u.get("id")
+        if uid in REQUIRED_STA02_UCRS:
+            if uid in ucr_states:
+                raise ValueError(f"duplicate {uid} entry in constellation.lock")
+            state = u.get("state")
+            if not isinstance(state, str) or state not in ALLOWED_UCR_STATES:
+                raise ValueError(f"invalid state {state!r} for {uid} in constellation.lock")
+            ucr_states[uid] = state
+            ucr_details[uid] = {
+                "state": state,
                 "producer_commit": u.get("producer_commit", ""),
                 "producer_lock_sha256": u.get("producer_lock_sha256", ""),
                 "producer_evidence": u.get("producer_evidence", ""),
             }
+    missing_ucrs = [uid for uid in REQUIRED_STA02_UCRS if uid not in ucr_states]
+    if missing_ucrs:
+        raise ValueError(f"missing required frankensqlite UCR rows in constellation.lock: {missing_ucrs}")
     return {
         "id": proj["id"],
         "observed_commit": proj.get("observed_commit", ""),
@@ -144,6 +166,8 @@ def durable_ucr_check_verdict(ucr_state: str, consumer_linked_passed: bool = Fal
 def apply_and_readback_pragmas(conn: sqlite3.Connection, requested: list[tuple[str, str]]) -> tuple[bool, str | None, dict[str, str]]:
     """Apply ONLY allow-listed PRAGMAs and verify every setting by read-back (`fos-q8ii`, `UCR-31`)."""
     readbacks: dict[str, str] = {}
+    if not requested:
+        return False, "EMPTY_PRAGMA_LIST", readbacks
     for name, value in requested:
         if name not in ALLOWED_PRAGMAS:
             return False, f"UNALLOWLISTED_PRAGMA:{name}", readbacks
@@ -287,7 +311,7 @@ def select_storage_profile(verdicts: dict[str, str], memory_profile_passed: bool
         "check_5_rebuild_digest_equality",
         "check_6_pl_atlas_thresholds",
     )
-    if not isinstance(verdicts, dict):
+    if not isinstance(verdicts, dict) or type(memory_profile_passed) is not bool:
         return {
             "selected_profile": "unqualified_refused",
             "durable_file_admitted": False,
@@ -300,22 +324,44 @@ def select_storage_profile(verdicts: dict[str, str], memory_profile_passed: bool
             "durable_file_admitted": False,
             "reason": f"MISSING_VERDICT:{missing[0]}",
         }
+    extra = [k for k in verdicts if k not in required_checks]
+    if extra:
+        return {
+            "selected_profile": "unqualified_refused",
+            "durable_file_admitted": False,
+            "reason": f"UNEXPECTED_VERDICT:{extra[0]}",
+        }
+    for k in required_checks:
+        val = verdicts[k]
+        if not isinstance(val, str) or val not in ALLOWED_CHECK_VERDICTS:
+            return {
+                "selected_profile": "unqualified_refused",
+                "durable_file_admitted": False,
+                "reason": f"INVALID_VERDICT:{k}",
+            }
+    failed = [k for k in required_checks if verdicts[k] == "failed"]
+    if failed:
+        return {
+            "selected_profile": "unqualified_refused",
+            "durable_file_admitted": False,
+            "reason": f"DURABLE_CHECK_FAILED:{failed[0]}",
+        }
+    if not memory_profile_passed:
+        return {
+            "selected_profile": "unqualified_refused",
+            "durable_file_admitted": False,
+            "reason": "MEMORY_PROFILE_FAILED",
+        }
     if all(verdicts[k] == "passed" for k in required_checks):
         return {
             "selected_profile": "durable_frankensqlite_file",
             "durable_file_admitted": True,
             "reason": "ALL_SIX_DURABLE_CHECKS_PASSED",
         }
-    if memory_profile_passed is True:
-        return {
-            "selected_profile": "memory_fallback_checkpoint_replay",
-            "durable_file_admitted": False,
-            "reason": "DURABLE_UCRS_OPEN_USING_TESTED_MEMORY_PROFILE",
-        }
     return {
-        "selected_profile": "unqualified_refused",
+        "selected_profile": "memory_fallback_checkpoint_replay",
         "durable_file_admitted": False,
-        "reason": "MEMORY_PROFILE_FAILED",
+        "reason": "DURABLE_UCRS_OPEN_USING_TESTED_MEMORY_PROFILE",
     }
 
 
@@ -549,7 +595,7 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
             "missing_verdict_refused": missing_verdict_refused,
         }
 
-    raise ValueError(f"unknown STA.02 frozen case `{case_id}`")
+    raise UnknownCaseError(f"unknown STA.02 frozen case `{case_id}`")
 
 
 def main() -> int:
@@ -558,9 +604,12 @@ def main() -> int:
     args = parser.parse_args()
     try:
         out = run_frozen_case(args.case)
-    except (ValueError, FileNotFoundError) as exc:
+    except (UnknownCaseError, FileNotFoundError) as exc:
         print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}))
         return 2
+    except (ValueError, tomllib.TOMLDecodeError) as exc:
+        print(json.dumps({"verdict": "failed", "reason": str(exc)}))
+        return 1
     print(json.dumps(out, sort_keys=True))
     return 0 if out["matched"] else 1
 

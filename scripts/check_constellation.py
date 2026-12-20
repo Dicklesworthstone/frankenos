@@ -346,6 +346,13 @@ def validate_lock_and_plan(
                     f"Expected convergence.unpublished_repository_count = {EXPECTED_UNPUBLISHED_COUNT}, got {conv.get('unpublished_repository_count')!r}",
                 )
             )
+        if type(conv.get("ucr19_open")) is not bool:
+            errors.append(
+                make_error(
+                    "MalformedConvergence",
+                    f"Expected boolean convergence.ucr19_open, got {conv.get('ucr19_open')!r}",
+                )
+            )
 
     raw_linked = conv.get("workspace_linked_suite_crates", [])
     if not isinstance(raw_linked, list) or not all(isinstance(x, str) for x in raw_linked):
@@ -763,6 +770,17 @@ def validate_lock_and_plan(
         if isinstance(urls, list):
             total_ucr_urls += len(urls)
 
+    if "UCR-19" in ucrs_by_id and type(conv.get("ucr19_open")) is bool:
+        expected_ucr19_open = ucrs_by_id["UCR-19"].get("state") != "closed-with-consumer-evidence"
+        if conv["ucr19_open"] is not expected_ucr19_open:
+            errors.append(
+                make_error(
+                    "Ucr19OpenMismatch",
+                    f"convergence.ucr19_open={conv['ucr19_open']!r} disagrees with UCR-19 state {ucrs_by_id['UCR-19'].get('state')!r}",
+                    ucr="UCR-19",
+                )
+            )
+
     for uid, exp_u in sorted(expected_ucrs.items()):
         got_u = ucrs_by_id.get(uid)
         if got_u is None:
@@ -964,6 +982,22 @@ def _iter_manifest_dep_tables(parsed: dict[str, Any]) -> list[tuple[str, dict[st
     return tables
 
 
+def _norm_crate_name(name: str) -> str:
+    return name.strip().lower().replace("-", "_")
+
+
+def _extract_replace_crate_name(dep_key: str) -> str:
+    tail = dep_key.rsplit("#", 1)[-1]
+    return tail.split(":", 1)[0].strip()
+
+
+def _workspace_member_prefix(member: str) -> str:
+    for idx, ch in enumerate(member):
+        if ch in "*?[":
+            return member[:idx].rstrip("/") or "."
+    return member
+
+
 def scan_workspace_manifests(
     workspace_root: Path,
     lock_data: dict[str, Any],
@@ -977,27 +1011,36 @@ def scan_workspace_manifests(
     for proj in lock_data.get("project", []):
         if not isinstance(proj, dict):
             continue
+        is_admitted = bool(proj.get("admitted_commit"))
         pid = proj.get("id")
         if isinstance(pid, str) and pid and not pid.startswith("unpublished_group_"):
-            known_suite_names.add(pid)
-            known_suite_names.add(pid.replace("_", "-"))
-            if proj.get("admitted_commit"):
-                admitted_ids.add(pid)
-                admitted_ids.add(pid.replace("_", "-"))
+            norm = _norm_crate_name(pid)
+            known_suite_names.add(norm)
+            if is_admitted:
+                admitted_ids.add(norm)
         for n in proj.get("nested_crates", []):
-            if isinstance(n, dict) and isinstance(n.get("crate"), str):
-                cname = n["crate"]
-                known_suite_names.add(cname)
-                known_suite_names.add(cname.replace("_", "-"))
-                if proj.get("admitted_commit"):
-                    admitted_ids.add(cname)
-                    admitted_ids.add(cname.replace("_", "-"))
+            if isinstance(n, dict) and isinstance(n.get("crate"), str) and n["crate"].strip():
+                norm = _norm_crate_name(n["crate"])
+                known_suite_names.add(norm)
+                if is_admitted:
+                    admitted_ids.add(norm)
+        for a in proj.get("aliases", []):
+            if not isinstance(a, dict):
+                continue
+            for field in ("alias", "target_crate"):
+                val = a.get(field)
+                if isinstance(val, str) and val.strip():
+                    norm = _norm_crate_name(val)
+                    known_suite_names.add(norm)
+                    if is_admitted:
+                        admitted_ids.add(norm)
 
     conv_tbl = lock_data.get("convergence")
     raw_declared = conv_tbl.get("workspace_linked_suite_crates", []) if isinstance(conv_tbl, dict) else []
     declared_linked = (
         {x for x in raw_declared if isinstance(x, str)} if isinstance(raw_declared, list) else set()
     )
+    declared_linked_norm = {_norm_crate_name(x) for x in declared_linked}
 
     manifests: list[Path] = []
     skip_dirs = {".git", "target", ".beads", ".venv", "node_modules"}
@@ -1008,7 +1051,16 @@ def scan_workspace_manifests(
         if candidate.is_file():
             manifests.append(candidate)
 
+    if not manifests:
+        errors.append(
+            make_error(
+                "NoWorkspaceManifests",
+                f"No Cargo.toml manifests found under workspace root {workspace_root}",
+            )
+        )
+
     observed_suite_links: set[str] = set()
+    observed_suite_links_norm: set[str] = set()
     sibling_path_escapes = 0
     for manifest in manifests:
         rel_manifest = str(manifest.relative_to(workspace_root))
@@ -1024,9 +1076,37 @@ def scan_workspace_manifests(
             )
             continue
 
+        ws_tbl = parsed.get("workspace")
+        if isinstance(ws_tbl, dict):
+            for field in ("members", "default-members"):
+                raw_members = ws_tbl.get(field)
+                if isinstance(raw_members, list):
+                    for member in raw_members:
+                        if not isinstance(member, str) or not member.strip():
+                            continue
+                        prefix = _workspace_member_prefix(member)
+                        resolved_member = (manifest.parent / prefix).resolve()
+                        try:
+                            resolved_member.relative_to(resolved_root)
+                        except ValueError:
+                            sibling_path_escapes += 1
+                            errors.append(
+                                make_error(
+                                    "SiblingPathEscape",
+                                    f"{rel_manifest} [workspace.{field}] entry {member!r} points outside workspace",
+                                    manifest=rel_manifest,
+                                    section=f"workspace.{field}",
+                                    path=member,
+                                )
+                            )
+
         for section, dep_tbl in _iter_manifest_dep_tables(parsed):
             for dep_key, spec in sorted(dep_tbl.items()):
-                pkg_name = dep_key
+                pkg_name = (
+                    _extract_replace_crate_name(dep_key)
+                    if section == "replace"
+                    else dep_key
+                )
                 dep_path: str | None = None
                 if isinstance(spec, dict):
                     if isinstance(spec.get("package"), str):
@@ -1051,9 +1131,11 @@ def scan_workspace_manifests(
                             )
                         )
 
-                if pkg_name in known_suite_names:
+                norm_pkg = _norm_crate_name(pkg_name)
+                if norm_pkg in known_suite_names:
                     observed_suite_links.add(pkg_name)
-                    if pkg_name not in declared_linked or pkg_name not in admitted_ids:
+                    observed_suite_links_norm.add(norm_pkg)
+                    if norm_pkg not in declared_linked_norm or norm_pkg not in admitted_ids:
                         errors.append(
                             make_error(
                                 "UnadmittedSuiteDependency",
@@ -1065,7 +1147,7 @@ def scan_workspace_manifests(
                         )
 
     for declared in sorted(declared_linked):
-        if declared not in observed_suite_links and declared.replace("_", "-") not in observed_suite_links:
+        if _norm_crate_name(declared) not in observed_suite_links_norm:
             errors.append(
                 make_error(
                     "MissingDeclaredSuiteLink",
@@ -1219,6 +1301,13 @@ def check_candidate_inventory(
                 "candidate inventory JSON must contain a 'projects' list",
             )
         ]
+    if not cand_list:
+        return [
+            make_error(
+                "EmptyCandidateInventory",
+                "candidate inventory 'projects' list is empty (cannot pass vacuously)",
+            )
+        ]
 
     for idx, entry in enumerate(cand_list):
         if not isinstance(entry, dict):
@@ -1345,6 +1434,14 @@ def check_nested_probe(
             )
         ]
 
+    if not entries and not errors:
+        return [
+            make_error(
+                "EmptyNestedProbe",
+                "nested probe 'projects' collection is empty (cannot pass vacuously)",
+            )
+        ]
+
     for pid, observed_list in entries:
         locked = projects_by_id.get(pid)
         if locked is None:
@@ -1425,6 +1522,13 @@ def check_alias_probe(
                 "alias probe JSON must contain an 'aliases' list",
             )
         ]
+    if not alias_items:
+        return [
+            make_error(
+                "EmptyAliasProbe",
+                "alias probe 'aliases' list is empty (cannot pass vacuously)",
+            )
+        ]
 
     for idx, item in enumerate(alias_items):
         if not isinstance(item, dict):
@@ -1481,9 +1585,30 @@ def check_alias_probe(
             )
             continue
 
-        obs_target = str(item.get("target_crate", pin["target_crate"]))
-        obs_source = str(item.get("observed_source", ""))
-        obs_version = str(item.get("observed_version", pin["pinned_version"]))
+        raw_target = item.get("target_crate")
+        raw_source = item.get("observed_source")
+        raw_version = item.get("observed_version")
+        if (
+            not isinstance(raw_target, str)
+            or not raw_target.strip()
+            or not isinstance(raw_source, str)
+            or not raw_source.strip()
+            or not isinstance(raw_version, str)
+            or not raw_version.strip()
+        ):
+            errors.append(
+                make_error(
+                    "MalformedAliasProbeEntry",
+                    f"alias_probe.aliases[{idx}] requires non-empty 'target_crate', 'observed_source', and 'observed_version'",
+                    attribution="alias_source",
+                    project=pid,
+                    alias=alias_name,
+                )
+            )
+            continue
+        obs_target = raw_target
+        obs_source = raw_source
+        obs_version = raw_version
 
         mismatched_fields: list[str] = []
         if obs_target != pin["target_crate"]:
@@ -1572,9 +1697,26 @@ def check_image_convergence(
                 )
             )
             continue
-        ver = str(entry.get("version", ""))
-        src = str(entry.get("source", ""))
-        consumer = str(entry.get("consumer", "unknown"))
+        ver = entry.get("version")
+        src = entry.get("source")
+        consumer = entry.get("consumer")
+        if (
+            not isinstance(ver, str)
+            or not ver.strip()
+            or not isinstance(src, str)
+            or not src.strip()
+            or not isinstance(consumer, str)
+            or not consumer.strip()
+        ):
+            errors.append(
+                make_error(
+                    "MalformedImageProfile",
+                    f"image_profile.asupersync_entries[{idx}] requires non-empty 'version', 'source', and 'consumer'",
+                    attribution="asupersync_runtime",
+                    image=image_name,
+                )
+            )
+            continue
         asup_identities.setdefault((ver, src), []).append(consumer)
 
     if len(asup_identities) > 1:
@@ -1627,9 +1769,26 @@ def check_image_convergence(
                 )
             )
             continue
-        crate = str(entry.get("crate", ""))
-        src = str(entry.get("source", ""))
-        consumer = str(entry.get("consumer", "unknown"))
+        crate = entry.get("crate")
+        src = entry.get("source")
+        consumer = entry.get("consumer")
+        if (
+            not isinstance(crate, str)
+            or not crate.strip()
+            or not isinstance(src, str)
+            or not src.strip()
+            or not isinstance(consumer, str)
+            or not consumer.strip()
+        ):
+            errors.append(
+                make_error(
+                    "MalformedImageProfile",
+                    f"image_profile.raptorq_entries[{idx}] requires non-empty 'crate', 'source', and 'consumer'",
+                    attribution="raptorq_codec",
+                    image=image_name,
+                )
+            )
+            continue
         rq_identities.setdefault((crate, src), []).append(consumer)
 
     if len(rq_identities) > 1:
@@ -1689,7 +1848,22 @@ def check_c_census_probe(
                 "c_census probe JSON must contain an 'instances' list",
             )
         ]
+    if not instances:
+        return [
+            make_error(
+                "EmptyCCensusProbe",
+                "c_census probe 'instances' list is empty (cannot pass vacuously)",
+            )
+        ]
 
+    allowed_surfaces = {
+        "trusted-native",
+        "confined-zone",
+        "hosted",
+        "out-of-scope",
+        "dev-tool",
+        "build-host",
+    }
     for idx, item in enumerate(instances):
         if not isinstance(item, dict):
             errors.append(
@@ -1701,7 +1875,18 @@ def check_c_census_probe(
             continue
         cid = item.get("id")
         inst_name = str(item.get("instance", ""))
-        surface = str(item.get("surface", ""))
+        surface = item.get("surface")
+        if not isinstance(surface, str) or surface not in allowed_surfaces:
+            errors.append(
+                make_error(
+                    "InvalidCCensusSurface",
+                    f"c_census_probe.instances[{idx}] has invalid surface {surface!r} (allowed: {sorted(allowed_surfaces)})",
+                    attribution="c_census",
+                    instance=inst_name,
+                    surface=surface,
+                )
+            )
+            continue
 
         row = None
         if isinstance(cid, str) and cid in census_by_id:
@@ -2015,11 +2200,28 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     try:
         lock_sha256 = sha256_file(args.lock)
-        lock_data = tomllib.loads(args.lock.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        lock_text = args.lock.read_text(encoding="utf-8")
+    except OSError as exc:
         payload = {
             "schema": 1,
             "status": "did-not-run",
+            "errors": [
+                make_error(
+                    "UnreadableLockFile",
+                    f"Failed to read {args.lock}: {exc}",
+                    path=str(args.lock),
+                )
+            ],
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 2
+
+    try:
+        lock_data = tomllib.loads(lock_text)
+    except tomllib.TOMLDecodeError as exc:
+        payload = {
+            "schema": 1,
+            "status": "fail",
             "errors": [
                 make_error(
                     "InvalidLockToml",
@@ -2029,7 +2231,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             ],
         }
         print(json.dumps(payload, indent=2, sort_keys=True))
-        return 2
+        return 1
 
     try:
         plan_text = args.plan.read_text(encoding="utf-8")
@@ -2056,12 +2258,30 @@ def run_cli(argv: list[str] | None = None) -> int:
     baseline_data: dict[str, Any] | None = None
     if args.baseline_lock is not None:
         try:
-            baseline_data = tomllib.loads(args.baseline_lock.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+            baseline_text = args.baseline_lock.read_text(encoding="utf-8")
+        except OSError as exc:
+            prior_errors = lock_errors + manifest_errors
+            base_err = make_error(
+                "UnreadableBaselineLock",
+                f"Failed to read {args.baseline_lock}: {exc}",
+                path=str(args.baseline_lock),
+            )
             payload = {
                 "schema": 1,
-                "status": "did-not-run",
-                "errors": [
+                "status": "fail" if prior_errors else "did-not-run",
+                "errors": prior_errors + [base_err],
+            }
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 1 if prior_errors else 2
+        try:
+            baseline_data = tomllib.loads(baseline_text)
+        except tomllib.TOMLDecodeError as exc:
+            prior_errors = lock_errors + manifest_errors
+            payload = {
+                "schema": 1,
+                "status": "fail",
+                "errors": prior_errors
+                + [
                     make_error(
                         "InvalidBaselineLockToml",
                         f"Failed to parse {args.baseline_lock}: {exc}",
@@ -2070,7 +2290,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 ],
             }
             print(json.dumps(payload, indent=2, sort_keys=True))
-            return 2
+            return 1
 
     all_errors: list[dict[str, Any]] = []
     all_errors.extend(lock_errors)

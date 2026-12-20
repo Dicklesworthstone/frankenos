@@ -216,11 +216,15 @@ def init_elf_from_efi(efi: bytes, arch: str) -> bytes:
     found = []
     at = efi.find(b"\x7fELF\x02\x01\x01")
     while at >= 0:
-        if efi[at + 16:at + 20] == struct.pack("<HH", 3, machine):
+        if at + 64 <= len(efi) and efi[at + 16:at + 20] == struct.pack("<HH", 3, machine):
             phoff, = struct.unpack_from("<Q", efi, at + 32)
             phentsize, phnum = struct.unpack_from("<HH", efi, at + 54)
+            if phentsize < 56 or phoff < 64 or at + phoff + phnum * phentsize > len(efi):
+                raise ValueError(f"malformed or truncated {arch} init ELF program headers in loader image")
             loads = [struct.unpack_from("<IIQQQQQQ", efi, at + phoff + i * phentsize) for i in range(phnum)]
             end = max((offset + filesz for kind, _, offset, _, _, filesz, _, _ in loads if kind == 1), default=0)
+            if end < 64 or at + end > len(efi):
+                raise ValueError(f"truncated {arch} init ELF PT_LOAD payload in loader image")
             found.append(efi[at:at + end])
         at = efi.find(b"\x7fELF\x02\x01\x01", at + 1)
     if len(found) != 1 or not found[0]:
@@ -745,7 +749,7 @@ def verify_signed_fixture(fixture: dict[str, object], expected_arch: str) -> dic
         raise ValidationError("BootfsDigestBindingMismatch", "BootInfo bootfs_sha256 disagrees with verified bootfs")
 
     # Verify ELF64 little-endian PIE (`ET_DYN`) header + `e_machine` matches target ISA.
-    if len(kernel) < 20 or kernel[:4] != b"\x7fELF" or kernel[4] != 2 or kernel[5] != 1 or kernel[6] != 1:
+    if len(kernel) < 64 or kernel[:4] != b"\x7fELF" or kernel[4] != 2 or kernel[5] != 1 or kernel[6] != 1:
         raise ValidationError("InvalidElfHeader", "kernel payload is not a valid little-endian ELF64 image")
     e_type, e_machine = struct.unpack("<HH", kernel[16:20])
     if e_type != 3:

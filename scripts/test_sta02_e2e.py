@@ -94,6 +94,23 @@ class Sta02UnitTests(unittest.TestCase):
         self.assertFalse(sel["durable_file_admitted"])
         self.assertEqual(sel["selected_profile"], "memory_fallback_checkpoint_replay")
 
+        # Hard check failures, invalid verdicts, or failed memory profile must refuse fail-closed.
+        failed_v = dict(v, check_2_sql_differential="failed")
+        self.assertEqual(
+            sta02.select_storage_profile(failed_v, memory_profile_passed=True)["selected_profile"],
+            "unqualified_refused",
+        )
+        bogus_v = dict(v, check_6_pl_atlas_thresholds="bogus")
+        self.assertEqual(
+            sta02.select_storage_profile(bogus_v, memory_profile_passed=True)["selected_profile"],
+            "unqualified_refused",
+        )
+        all_passed = {k: "passed" for k in v}
+        self.assertEqual(
+            sta02.select_storage_profile(all_passed, memory_profile_passed=False)["selected_profile"],
+            "unqualified_refused",
+        )
+
 
 def run_case_subprocess(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()

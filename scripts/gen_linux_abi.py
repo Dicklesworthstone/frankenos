@@ -254,14 +254,44 @@ GRAFT_POLICY = dict(unknown_after_filter="absent:ENOSYS", missing_path="absent:E
 FORBIDDEN_SOURCE_FRAGMENTS = (
     "linux/",
     "include/uapi",
+    "uapi/",
+    "asm-generic",
     "torvalds/linux",
-    "kernel.org/",
+    "torvalds",
+    "kernel.org",
     "arch/x86",
     "arch/arm64",
     "/usr/include/",
     "glibc/",
+    "%2f",
     "..",
 )
+RUST_KEYWORDS = frozenset({
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
+    "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop",
+    "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self",
+    "static", "struct", "super", "trait", "true", "type", "unsafe", "use",
+    "where", "while", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "try", "typeof", "unsized", "virtual", "yield", "gen",
+})
+ALLOWED_FLAG_FIELDS = frozenset({
+    "group", "name", "source",
+    "x86_64_value", "aarch64_value", "x86_64_source", "aarch64_source",
+})
+ALLOWED_LAYOUT_FIELDS = frozenset({
+    "name", "field", "source",
+    "x86_64_offset", "x86_64_stride", "x86_64_align", "x86_64_source",
+    "aarch64_offset", "aarch64_stride", "aarch64_align", "aarch64_source",
+})
+CONSUMER_TYPE_BOUNDS = {
+    "u8": (0, 2**8),
+    "u16": (0, 2**16),
+    "u32": (0, 2**32),
+    "u64": (0, 2**64),
+    "usize": (0, 2**64),
+    "i32": (-(2**31), 2**31),
+    "i64": (0, 2**63),
+}
 PERMITTED_SOURCE_PREFIXES = (
     "https://man7.org/linux/man-pages/",
     "man:",
@@ -303,7 +333,11 @@ def is_permitted_source(source: object, *, is_layout: bool = False) -> bool:
     for prefix in PERMITTED_SOURCE_PREFIXES:
         if source.startswith(prefix):
             suffix = source[len(prefix):].lower()
-            return bool(suffix.strip()) and not any(bad in suffix for bad in FORBIDDEN_SOURCE_FRAGMENTS)
+            if not suffix.strip() or any(bad in suffix for bad in FORBIDDEN_SOURCE_FRAGMENTS):
+                return False
+            if prefix in ("man:", "probe:") and re.search(r"\.h(?:$|[#/?])", suffix):
+                return False
+            return True
     return False
 
 
@@ -665,13 +699,17 @@ def validate_and_extract(data: dict, target: str) -> dict:
                 raise ValidationError(target, f"syscalls.{name}", "WrongSyscallNumber")
         elif src.startswith("probe:graft-v1-"):
             raise ValidationError(target, f"syscalls.{name}", "WrongObservation")
-        if observed_constants is not None and src.startswith("probe:constants-") and (
-                src != constant_source or observed_constants.get(("syscalls", name)) != nr):
+        if src.startswith("probe:constants-") and (
+                observed_constants is None
+                or src != constant_source
+                or observed_constants.get(("syscalls", name)) != nr):
             raise ValidationError(target, f"syscalls.{name}", "UntraceableConstant")
+        if src.startswith("probe:census-") and (
+                observed_census is None
+                or src != census_source
+                or observed_census.get(name) != nr):
+            raise ValidationError(target, f"syscalls.{name}", "UntraceableCensus")
         if observed_census is not None:
-            if src.startswith("probe:census-") and (
-                    src != census_source or observed_census.get(name) != nr):
-                raise ValidationError(target, f"syscalls.{name}", "UntraceableCensus")
             if name in observed_census:
                 if nr is None:
                     raise ValidationError(target, f"syscalls.{name}", "MissingSyscallNumber")
@@ -714,9 +752,20 @@ def validate_and_extract(data: dict, target: str) -> dict:
     for idx, row in enumerate(data.get("flags", []), 1):
         if not isinstance(row, dict):
             raise ValidationError(target, f"flags[{idx}]", "InvalidRow")
+        unknown_flag_fields = set(row) - ALLOWED_FLAG_FIELDS
+        if unknown_flag_fields:
+            raise ValidationError(target, f"flags[{idx}]", "UnknownField")
         group = row.get("group")
         name = row.get("name")
-        if not (isinstance(group, str) and IDENT_RE.fullmatch(group) and isinstance(name, str) and IDENT_RE.fullmatch(name)):
+        if not (
+            isinstance(group, str)
+            and IDENT_RE.fullmatch(group)
+            and group != "layout"
+            and group not in RUST_KEYWORDS
+            and isinstance(name, str)
+            and IDENT_RE.fullmatch(name)
+            and name not in RUST_KEYWORDS
+        ):
             raise ValidationError(target, f"flags[{idx}]", "InvalidName")
         key = (group, name)
         if key in seen_flags:
@@ -734,10 +783,15 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if group in SIGNED_FLAG_GROUPS:
             if type(val) is not int or not -(2**31) <= val < 2**31:
                 raise ValidationError(target, f"flags.{group}.{name}", "InvalidFlagValue")
-        elif type(val) is not int or not 0 <= val < 2**64:
-            raise ValidationError(target, f"flags.{group}.{name}", "InvalidFlagValue")
-        if observed_constants is not None and src.startswith("probe:constants-") and (
-                src != constant_source or observed_constants.get(key) != val):
+        else:
+            ctype = CONSUMER_TYPES.get(group, "u64")
+            lo, hi = CONSUMER_TYPE_BOUNDS[ctype]
+            if type(val) is not int or not lo <= val < hi:
+                raise ValidationError(target, f"flags.{group}.{name}", "InvalidFlagValue")
+        if src.startswith("probe:constants-") and (
+                observed_constants is None
+                or src != constant_source
+                or observed_constants.get(key) != val):
             raise ValidationError(target, f"flags.{group}.{name}", "UntraceableConstant")
         flag_rows.append((group, name, val, src.strip()))
 
@@ -750,9 +804,19 @@ def validate_and_extract(data: dict, target: str) -> dict:
     for idx, row in enumerate(data.get("layouts", []), 1):
         if not isinstance(row, dict):
             raise ValidationError(target, f"layouts[{idx}]", "InvalidRow")
+        unknown_layout_fields = set(row) - ALLOWED_LAYOUT_FIELDS
+        if unknown_layout_fields:
+            raise ValidationError(target, f"layouts[{idx}]", "UnknownField")
         name = row.get("name")
         field = row.get("field")
-        if not (isinstance(name, str) and IDENT_RE.fullmatch(name) and isinstance(field, str) and IDENT_RE.fullmatch(field)):
+        if not (
+            isinstance(name, str)
+            and IDENT_RE.fullmatch(name)
+            and name not in RUST_KEYWORDS
+            and isinstance(field, str)
+            and IDENT_RE.fullmatch(field)
+            and field not in RUST_KEYWORDS
+        ):
             raise ValidationError(target, f"layouts[{idx}]", "InvalidName")
         key = (name, field)
         if key in seen_layouts:
@@ -775,8 +839,10 @@ def validate_and_extract(data: dict, target: str) -> dict:
             or records.setdefault(name, (stride, align)) != (stride, align)
         ):
             raise ValidationError(target, f"layouts.{name}.{field}", "InvalidLayoutMetrics")
-        if observed_layouts is not None and (src != f"probe:sentinel-v1-{target}"
-                                             or observed_layouts.get(key) != (offset, stride, align)):
+        if observed_layouts is not None:
+            if src != f"probe:sentinel-v1-{target}" or observed_layouts.get(key) != (offset, stride, align):
+                raise ValidationError(target, f"layouts.{name}.{field}", "UntraceableLayout")
+        elif src.startswith("probe:sentinel-v1-"):
             raise ValidationError(target, f"layouts.{name}.{field}", "UntraceableLayout")
         layout_rows.append((name, field, offset, stride, align, src.strip()))
 
@@ -791,7 +857,10 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if (group, name) not in traced:
             raise ValidationError(target, f"{group}.{name}", "MissingConstant")
 
-    # Distinct case-sensitive keys may collapse to the same Rust constant.
+    # Distinct case-sensitive keys or underscore variants may collapse to the same Rust symbol/enum.
+    syscall_variants = [variant(row[0]) for row in syscall_rows]
+    if len(syscall_variants) != len(set(syscall_variants)):
+        raise ValidationError(target, "syscalls", "DuplicateSymbol")
     symbols = [f"SYS_{row[0].upper()}" for row in syscall_rows if row[3] is not None]
     symbols += [f"FLAG_{group.upper()}_{name.upper()}" for group, name, _, _ in flag_rows]
     symbols += [f"LAYOUT_{name.upper()}_{field.upper()}" for name, field, *_ in layout_rows]

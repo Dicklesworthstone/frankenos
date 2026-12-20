@@ -169,10 +169,21 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
     floor = _strict_int(fixture.get("anti_rollback_floor"))
     if now_epoch is None or floor is None or now_epoch < 0 or floor < 0:
         return _refuse("MalformedFixture", "now_epoch and anti_rollback_floor must be non-negative integers")
-    raw_revoked = fixture.get("revoked_key_ids", [])
+    if "revoked_key_ids" not in fixture:
+        return _refuse("MalformedFixture", "revoked_key_ids must be explicitly present")
+    raw_revoked = fixture["revoked_key_ids"]
     if not isinstance(raw_revoked, list) or not all(isinstance(x, str) for x in raw_revoked):
         return _refuse("MalformedFixture", "revoked_key_ids must be a list of strings")
     revoked = set(raw_revoked)
+    if "debug_authority_granted" in fixture:
+        debug_auth = fixture["debug_authority_granted"]
+        if type(debug_auth) is not bool:
+            return _refuse("MalformedFixture", "debug_authority_granted must be a boolean")
+        if debug_auth:
+            return _refuse(
+                "DebugAuthorityRefused",
+                "FOS-INV-11 forbids unapproved debug code-modification authority on sealed executable admission",
+            )
 
     cert = fixture["channel_cert"]
     cert_body = cert.get("body") if isinstance(cert, dict) else None
@@ -249,7 +260,9 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
     token_mac = sign_mac(admission_key, "FOS-ADMISSION-TOKEN-V1", token_body)
 
     # Phase 2: bind candidate RX mapping to exact sealed generation & W^X (`fos-uvkq`).
-    raw_perms = fixture.get("requested_mapping_perms", "RX")
+    if "requested_mapping_perms" not in fixture:
+        return _refuse("InvalidMappingPerms", "requested_mapping_perms must be explicitly present")
+    raw_perms = fixture["requested_mapping_perms"]
     if not isinstance(raw_perms, str):
         return _refuse("InvalidMappingPerms", "mapping perms must be a string")
     perms_upper = raw_perms.upper()

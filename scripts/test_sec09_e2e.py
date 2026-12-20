@@ -104,6 +104,19 @@ class Sec09UnitTests(unittest.TestCase):
         uni_sig["channel_cert"]["root_sig"] = "mac256:é"
         self.assertEqual(sec09.evaluate_admission_fixture(uni_sig)["code"], "InvalidChannelCertSignature")
 
+        # Omitted revoked_key_ids / requested_mapping_perms and debug_authority_granted=True fail closed.
+        no_rev = sec09.build_clean_fixture()
+        del no_rev["revoked_key_ids"]
+        self.assertEqual(sec09.evaluate_admission_fixture(no_rev)["code"], "MalformedFixture")
+
+        no_perms = sec09.build_clean_fixture()
+        del no_perms["requested_mapping_perms"]
+        self.assertEqual(sec09.evaluate_admission_fixture(no_perms)["code"], "InvalidMappingPerms")
+
+        dbg = sec09.build_clean_fixture()
+        dbg["debug_authority_granted"] = True
+        self.assertEqual(sec09.evaluate_admission_fixture(dbg)["code"], "DebugAuthorityRefused")
+
 
 def run_e2e() -> int:
     run_id = f"sec09-{uuid.uuid4().hex[:10]}"
