@@ -599,8 +599,20 @@ pub fn run_fos_7lj5_derive_differential(seeds: u64) -> Result<DeriveDiffStats, N
                             observed: format!("widened={} id={nid:?}", ref_out.widened),
                         });
                     }
-                    let nlim = to_ref_wire(&nm.project_wire(nid).unwrap()).limits;
-                    check_monotonic(&parent_limits, &nlim).map_err(|m| Nuc13Divergence {
+                    let nwire = nm.project_wire(nid).unwrap();
+                    let rwire = rm.project_wire(rid).unwrap();
+                    let nproj = to_ref_wire(&nwire);
+                    if nproj != rwire || nproj.limits != ref_out.limits {
+                        return Err(Nuc13Divergence {
+                            case: CASE,
+                            seed,
+                            step: depth_step,
+                            op: "derive_strict".to_string(),
+                            expected: format!("{rwire:?}"),
+                            observed: format!("{nproj:?}"),
+                        });
+                    }
+                    check_monotonic(&parent_limits, &nproj.limits).map_err(|m| Nuc13Divergence {
                         case: CASE,
                         seed,
                         step: depth_step,

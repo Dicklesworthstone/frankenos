@@ -17,6 +17,40 @@ const TEST_SEEDS: u64 = OBJECTS_V1_SEEDS;
 #[test]
 fn nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04() {
     run_hand_worked_and_seeded_faults().unwrap();
+
+    // RFN-1: fatal Nucleus errors must never alias to Refusal::Exhausted.
+    assert_eq!(
+        fos_refine::to_ref_result(Err(fos_nucleus_region::RegionError::OutOfMemory)),
+        Err(fos_nucleus_region::RegionError::OutOfMemory)
+    );
+    assert_eq!(
+        fos_refine::to_ref_result(Err(fos_nucleus_region::RegionError::InvalidPageSize)),
+        Err(fos_nucleus_region::RegionError::InvalidPageSize)
+    );
+    assert_eq!(
+        fos_refine::to_ref_result(Err(fos_nucleus_region::RegionError::LockOrderViolation)),
+        Err(fos_nucleus_region::RegionError::LockOrderViolation)
+    );
+
+    // RFN-2: unmodeled NucRights bits must fail closed in try_project_state.
+    let mut pair = fos_refine::DifferentialPair::new_cost(12, 4096).expect("pair");
+    let mut unlim = fos_frame_sync::AllocBudget::unlimited();
+    let mut ledger =
+        fos_nucleus_object::SimpleRegionLedger::new_root(100, 0, 100, false, &mut unlim)
+            .expect("ledger");
+    let opts = fos_nucleus_object::CreateOptions {
+        initial_rights: fos_nucleus_object::Rights::READ.union(fos_nucleus_object::Rights::MANAGE),
+        ..fos_nucleus_object::CreateOptions::value_cell(1)
+    };
+    let _ = pair
+        .nucleus
+        .objects
+        .create_object(&mut ledger, pair.nucleus.table_id, 0, opts, None, &mut unlim)
+        .expect("create with extra right");
+    assert!(
+        fos_refine::try_project_state(&pair.nucleus).is_err(),
+        "unmodeled NucRights bit must be rejected by try_project_state"
+    );
 }
 
 #[test]

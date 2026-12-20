@@ -229,7 +229,12 @@ fn empty_ref_rights() -> RefRights {
     })
 }
 
-fn to_ref_rights(r: NucRights) -> RefRights {
+fn try_to_ref_rights(r: NucRights) -> Result<RefRights, String> {
+    let allowed = NucRights::MODEL_ALL.union(NucRights::REHOME).bits();
+    let extra = r.bits() & !allowed;
+    if extra != 0 {
+        return Err(format!("unmodeled NucRights bits {extra:#x}"));
+    }
     let bits = r.bits();
     let mut built: Option<RefRights> = None;
     for (nuc_flag, ref_flag) in [
@@ -247,7 +252,7 @@ fn to_ref_rights(r: NucRights) -> RefRights {
             });
         }
     }
-    built.unwrap_or_else(empty_ref_rights)
+    Ok(built.unwrap_or_else(empty_ref_rights))
 }
 
 fn to_nuc_handle(h: RefHandle) -> HandleValue {
@@ -314,44 +319,57 @@ pub fn to_nuc_op(op: RefOp) -> RegionOp {
     }
 }
 
-pub fn to_ref_result(res: Result<RegionReply, RegionError>) -> Result<RefReply, Refusal> {
+pub fn to_ref_result(
+    res: Result<RegionReply, RegionError>,
+) -> Result<Result<RefReply, Refusal>, RegionError> {
     match res {
-        Ok(RegionReply::Done) => Ok(RefReply::Done),
-        Ok(RegionReply::Exited { leaked }) => Ok(RefReply::Exited { leaked }),
-        Ok(RegionReply::Child(id)) => Ok(RefReply::Child(id)),
-        Ok(RegionReply::Permit(t)) => Ok(RefReply::Permit(t)),
-        Ok(RegionReply::Queued(t)) => Ok(RefReply::Queued(t)),
-        Ok(RegionReply::Entered(g)) => Ok(RefReply::Entered(RefGuestId(g.0))),
-        Ok(RegionReply::Handle(h)) => Ok(RefReply::Handle(to_ref_handle(h))),
-        Ok(RegionReply::Value(v)) => Ok(RefReply::Value(v)),
-        Err(RegionError::Exhausted) => Err(Refusal::Exhausted),
-        Err(RegionError::DeadlineElapsed) => Err(Refusal::DeadlineElapsed),
-        Err(RegionError::ClockRegression) => Err(Refusal::ClockRegression),
-        Err(RegionError::Closing) => Err(Refusal::Closing),
-        Err(RegionError::Busy) => Err(Refusal::Busy),
-        Err(RegionError::ForcedFinalizationRequired) => Err(Refusal::ForcedFinalizationRequired),
-        Err(RegionError::WrongPhase) => Err(Refusal::WrongPhase),
-        Err(RegionError::NoRegion) => Err(Refusal::NoRegion),
-        Err(RegionError::NoTicket) => Err(Refusal::NoTicket),
-        Err(RegionError::Settled) => Err(Refusal::Settled),
-        Err(RegionError::Stale) => Err(Refusal::Stale),
-        Err(RegionError::Revoked) => Err(Refusal::Revoked),
-        Err(RegionError::Denied) => Err(Refusal::Denied),
+        Ok(RegionReply::Done) => Ok(Ok(RefReply::Done)),
+        Ok(RegionReply::Exited { leaked }) => Ok(Ok(RefReply::Exited { leaked })),
+        Ok(RegionReply::Child(id)) => Ok(Ok(RefReply::Child(id))),
+        Ok(RegionReply::Permit(t)) => Ok(Ok(RefReply::Permit(t))),
+        Ok(RegionReply::Queued(t)) => Ok(Ok(RefReply::Queued(t))),
+        Ok(RegionReply::Entered(g)) => Ok(Ok(RefReply::Entered(RefGuestId(g.0)))),
+        Ok(RegionReply::Handle(h)) => Ok(Ok(RefReply::Handle(to_ref_handle(h)))),
+        Ok(RegionReply::Value(v)) => Ok(Ok(RefReply::Value(v))),
+        Err(RegionError::Exhausted) => Ok(Err(Refusal::Exhausted)),
+        Err(RegionError::DeadlineElapsed) => Ok(Err(Refusal::DeadlineElapsed)),
+        Err(RegionError::ClockRegression) => Ok(Err(Refusal::ClockRegression)),
+        Err(RegionError::Closing) => Ok(Err(Refusal::Closing)),
+        Err(RegionError::Busy) => Ok(Err(Refusal::Busy)),
+        Err(RegionError::ForcedFinalizationRequired) => {
+            Ok(Err(Refusal::ForcedFinalizationRequired))
+        }
+        Err(RegionError::WrongPhase) => Ok(Err(Refusal::WrongPhase)),
+        Err(RegionError::NoRegion) => Ok(Err(Refusal::NoRegion)),
+        Err(RegionError::NoTicket) => Ok(Err(Refusal::NoTicket)),
+        Err(RegionError::Settled) => Ok(Err(Refusal::Settled)),
+        Err(RegionError::Stale) => Ok(Err(Refusal::Stale)),
+        Err(RegionError::Revoked) => Ok(Err(Refusal::Revoked)),
+        Err(RegionError::Denied) => Ok(Err(Refusal::Denied)),
         Err(
-            RegionError::OutOfMemory
+            fatal @ (RegionError::OutOfMemory
             | RegionError::InvalidPageSize
-            | RegionError::LockOrderViolation,
-        ) => Err(Refusal::Exhausted),
+            | RegionError::LockOrderViolation),
+        ) => Err(fatal),
     }
 }
 
-/// Project live Nucleus (`fos-nucleus-object` + `fos-nucleus-region`) state into an
-/// exact `fos_reference::State` observation for step-level equality and `fos_lab::oracle::check`.
-pub fn project_state(rt: &RegionRuntime) -> RefState {
-    let accounts = rt
-        .accounts()
-        .iter()
-        .map(|a| RefAccount {
+/// Fallibly project live Nucleus (`fos-nucleus-object` + `fos-nucleus-region`) state into an
+/// exact `fos_reference::State` observation, refusing to alias unmodeled rights, cancellation
+/// causes, or obligation kinds.
+pub fn try_project_state(rt: &RegionRuntime) -> Result<RefState, String> {
+    let mut accounts = Vec::with_capacity(rt.accounts().len());
+    for (idx, a) in rt.accounts().iter().enumerate() {
+        let first_cancel = match a.first_cancel {
+            None => None,
+            Some(NucCancel::User) => Some(RefCancel::User),
+            Some(NucCancel::ParentCancelled) => Some(RefCancel::ParentCancelled),
+            Some(NucCancel::Deadline) => Some(RefCancel::Deadline),
+            Some(NucCancel::CostBudget) => {
+                return Err(format!("unmodeled NucCancel::CostBudget on region {idx}"));
+            }
+        };
+        accounts.push(RefAccount {
             parent: a.parent,
             phase: match a.phase {
                 RegionPhase::Open => RefPhase::Open,
@@ -360,11 +378,7 @@ pub fn project_state(rt: &RegionRuntime) -> RefState {
                 RegionPhase::Finalizing => RefPhase::Finalizing,
                 RegionPhase::Closed => RefPhase::Closed,
             },
-            first_cancel: a.first_cancel.map(|c| match c {
-                NucCancel::User => RefCancel::User,
-                NucCancel::ParentCancelled => RefCancel::ParentCancelled,
-                NucCancel::Deadline | NucCancel::CostBudget => RefCancel::Deadline,
-            }),
+            first_cancel,
             cleanup: match a.cleanup {
                 NucCleanup::Untimed => RefCleanup::Untimed,
                 NucCleanup::PendingUntil(d) => RefCleanup::PendingUntil(d),
@@ -384,22 +398,27 @@ pub fn project_state(rt: &RegionRuntime) -> RefState {
             cpu_spent: a.cpu_spent,
             traffic_free: to_ref_traffic(a.traffic_free),
             traffic_spent: to_ref_traffic(a.traffic_spent),
-        })
-        .collect();
+        });
+    }
 
-    let tickets = rt
-        .obligations()
-        .iter()
-        .map(|t| RefReservation {
+    let mut tickets = Vec::with_capacity(rt.obligations().len());
+    for (idx, t) in rt.obligations().iter().enumerate() {
+        let kind = match t.kind {
+            NucObKind::ServiceTurn => RefObKind::ServiceTurn,
+            NucObKind::SemaphorePermit => RefObKind::SemaphorePermit,
+            other => {
+                return Err(format!(
+                    "unmodeled NucObKind::{other:?} on obligation {idx}"
+                ));
+            }
+        };
+        tickets.push(RefReservation {
             owner: t.owner,
             holder: match t.holder {
                 NucHolder::SoleMember(r) => RefHolder::SoleMember(r),
                 NucHolder::Scheduler(p) => RefHolder::Scheduler(to_ref_payer(p)),
             },
-            kind: match t.kind {
-                NucObKind::ServiceTurn => RefObKind::ServiceTurn,
-                _ => RefObKind::SemaphorePermit,
-            },
+            kind,
             amount: t.amount,
             decision: match t.decision {
                 NucDecision::Reserved => RefDecision::Reserved,
@@ -408,8 +427,8 @@ pub fn project_state(rt: &RegionRuntime) -> RefState {
                 NucDecision::Retired => RefDecision::Retired,
                 NucDecision::Leaked => RefDecision::Leaked,
             },
-        })
-        .collect();
+        });
+    }
 
     let guests = rt
         .guests()
@@ -424,7 +443,7 @@ pub fn project_state(rt: &RegionRuntime) -> RefState {
     let table = rt
         .objects
         .table(rt.table_id)
-        .expect("runtime handle table exists");
+        .map_err(|e| format!("runtime handle table missing: {e:?}"))?;
     let mut entries = BTreeMap::new();
     let mut generations = Vec::with_capacity(table.slots().len());
     for (idx, slot) in table.slots().iter().enumerate() {
@@ -436,7 +455,8 @@ pub fn project_state(rt: &RegionRuntime) -> RefState {
                     owner: e.owner,
                     object: e.object_id,
                     generation: e.slot_generation.0,
-                    rights: to_ref_rights(e.rights),
+                    rights: try_to_ref_rights(e.rights)
+                        .map_err(|msg| format!("slot {idx}: {msg}"))?,
                 },
             );
         }
@@ -453,7 +473,7 @@ pub fn project_state(rt: &RegionRuntime) -> RefState {
         })
         .collect();
 
-    RefState {
+    Ok(RefState {
         now: rt.now(),
         accounts,
         tickets,
@@ -461,7 +481,13 @@ pub fn project_state(rt: &RegionRuntime) -> RefState {
         entries,
         generations,
         objects,
-    }
+    })
+}
+
+/// Project live Nucleus (`fos-nucleus-object` + `fos-nucleus-region`) state into an
+/// exact `fos_reference::State` observation for step-level equality and `fos_lab::oracle::check`.
+pub fn project_state(rt: &RegionRuntime) -> RefState {
+    try_project_state(rt).expect("unmodeled nucleus state in project_state")
 }
 
 /// First divergence or oracle fault recorded during differential refinement.
@@ -528,10 +554,32 @@ impl DifferentialPair {
         op: RefOp,
         allow_obligation_leaked: bool,
     ) -> Result<Result<RefReply, Refusal>, Box<Divergence>> {
-        let before_nuc = project_state(&self.nucleus);
+        let before_nuc = try_project_state(&self.nucleus).map_err(|detail| {
+            Box::new(Divergence {
+                seed,
+                step,
+                op,
+                detail: format!("pre-step projection failed: {detail}"),
+            })
+        })?;
         let ref_reply = self.reference.step(op);
-        let nuc_reply = to_ref_result(self.nucleus.step(to_nuc_op(op), &mut self.budget));
-        let after_nuc = project_state(&self.nucleus);
+        let nuc_reply = to_ref_result(self.nucleus.step(to_nuc_op(op), &mut self.budget))
+            .map_err(|fatal| {
+                Box::new(Divergence {
+                    seed,
+                    step,
+                    op,
+                    detail: format!("unrepresentable nucleus error: {fatal:?} (ref={ref_reply:?})"),
+                })
+            })?;
+        let after_nuc = try_project_state(&self.nucleus).map_err(|detail| {
+            Box::new(Divergence {
+                seed,
+                step,
+                op,
+                detail: format!("post-step projection failed: {detail}"),
+            })
+        })?;
 
         if nuc_reply != ref_reply {
             return Err(Box::new(Divergence {
@@ -1034,7 +1082,7 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                         ..RefBudget::cost(4)
                     },
                 ),
-                true,
+                false,
             )
             .map_err(|d| format!("{d:?}"))?;
         let _ = rehome
@@ -1051,7 +1099,7 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                         ..RefBudget::cost(4)
                     },
                 ),
-                true,
+                false,
             )
             .map_err(|d| format!("{d:?}"))?;
         let _ = rehome
@@ -1068,11 +1116,11 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                         ..RefBudget::cost(2)
                     },
                 ),
-                true,
+                false,
             )
             .map_err(|d| format!("{d:?}"))?;
         let Ok(RefReply::Handle(orig)) = rehome
-            .step_checked(2, 4, RefOp::Create(1, 55), true)
+            .step_checked(2, 4, RefOp::Create(1, 55), false)
             .map_err(|d| format!("{d:?}"))?
         else {
             return Err("expected Handle from rehome Create".into());
@@ -1082,7 +1130,7 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                 2,
                 5,
                 RefOp::Duplicate(orig, RefRights::READ.with(RefRights::TRANSFER)),
-                true,
+                false,
             )
             .map_err(|d| format!("{d:?}"))?
         else {
@@ -1098,41 +1146,41 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                         .with(RefRights::TRANSFER)
                         .with(RefRights::REHOME),
                 ),
-                true,
+                false,
             )
             .map_err(|d| format!("{d:?}"))?
         else {
             return Err("expected Handle from rehome-capable Duplicate".into());
         };
         let Ok(RefReply::Handle(moved_ok)) = rehome
-            .step_checked(2, 7, RefOp::Transfer(rehome_h, 2), true)
+            .step_checked(2, 7, RefOp::Transfer(rehome_h, 2), false)
             .map_err(|d| format!("{d:?}"))?
         else {
             return Err("expected Handle from Transfer to region 2".into());
         };
         let Ok(RefReply::Handle(moved_no_right)) = rehome
-            .step_checked(2, 8, RefOp::Transfer(ro_h, 3), true)
+            .step_checked(2, 8, RefOp::Transfer(ro_h, 3), false)
             .map_err(|d| format!("{d:?}"))?
         else {
             return Err("expected Handle from Transfer to region 3".into());
         };
         // Missing REHOME right -> Denied.
         let r_denied = rehome
-            .step_checked(2, 9, RefOp::Rehome(moved_no_right), true)
+            .step_checked(2, 9, RefOp::Rehome(moved_no_right), false)
             .map_err(|d| format!("{d:?}"))?;
         if r_denied != Err(Refusal::Denied) {
             return Err(format!("expected Denied without REHOME, got {r_denied:?}"));
         }
         // Valid rehome to region 2 -> Done; home moves 1 -> 2 with unchanged holder & rights.
         let r_ok = rehome
-            .step_checked(2, 10, RefOp::Rehome(moved_ok), true)
+            .step_checked(2, 10, RefOp::Rehome(moved_ok), false)
             .map_err(|d| format!("{d:?}"))?;
         if r_ok != Ok(RefReply::Done) || rehome.reference.state().objects[0].home != 2 {
             return Err(format!("expected valid rehome to region 2, got {r_ok:?}"));
         }
         // Same-home rehome -> no-op Done.
         let r_noop = rehome
-            .step_checked(2, 11, RefOp::Rehome(moved_ok), true)
+            .step_checked(2, 11, RefOp::Rehome(moved_ok), false)
             .map_err(|d| format!("{d:?}"))?;
         if r_noop != Ok(RefReply::Done) {
             return Err(format!(
@@ -1141,16 +1189,16 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
         }
         // Transfer to unfunded region 3 (memory_limit=1 already full after transfer) -> Exhausted.
         let _ = rehome
-            .step_checked(2, 12, RefOp::Release(moved_no_right), true)
+            .step_checked(2, 12, RefOp::Release(moved_no_right), false)
             .map_err(|d| format!("{d:?}"))?;
         let Ok(RefReply::Handle(in_poor)) = rehome
-            .step_checked(2, 13, RefOp::Transfer(moved_ok, 3), true)
+            .step_checked(2, 13, RefOp::Transfer(moved_ok, 3), false)
             .map_err(|d| format!("{d:?}"))?
         else {
             return Err("expected Handle from Transfer to region 3".into());
         };
         let r_exh = rehome
-            .step_checked(2, 14, RefOp::Rehome(in_poor), true)
+            .step_checked(2, 14, RefOp::Rehome(in_poor), false)
             .map_err(|d| format!("{d:?}"))?;
         if r_exh != Err(Refusal::Exhausted) {
             return Err(format!(
@@ -1159,10 +1207,10 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
         }
         // Closing target -> Closing.
         let _ = rehome
-            .step_checked(2, 15, RefOp::Cancel(3), true)
+            .step_checked(2, 15, RefOp::Cancel(3), false)
             .map_err(|d| format!("{d:?}"))?;
         let r_cls = rehome
-            .step_checked(2, 16, RefOp::Rehome(in_poor), true)
+            .step_checked(2, 16, RefOp::Rehome(in_poor), false)
             .map_err(|d| format!("{d:?}"))?;
         if r_cls != Err(Refusal::Closing) {
             return Err(format!(
