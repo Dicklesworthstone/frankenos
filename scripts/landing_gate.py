@@ -1910,18 +1910,27 @@ def gov02_vectors(log, base, overlay, interrupted=False):
         return MISSING
     # A timeout or missing case cannot erase an already observed rejection
     # failure. Identify each result by step, independently of gaps in the log.
-    summary = None
-    if lines[-1].startswith("row=gov02-summary "):
-        summary = decode(lines.pop().partition(" ")[2])
-    if not lines or not lines[0].startswith("row=gov02 "):
-        return MISSING
-    first = decode(lines[0].partition(" ")[2])
-    anchor = summary if summary is not None else first
-    source = anchor["tree"]
-    if not re.fullmatch(re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else ""), source):
-        return MISSING
-    run = str(uuid.UUID(anchor["run"]))
-    attempt = anchor["attempt"]
+    try:
+        summary = None
+        if lines[-1].startswith("row=gov02-summary "):
+            summary = decode(lines.pop().partition(" ")[2])
+            if not isinstance(summary, dict):
+                return FAIL
+        if not lines or not lines[0].startswith("row=gov02 "):
+            return MISSING
+        first = decode(lines[0].partition(" ")[2])
+        if not isinstance(first, dict):
+            return FAIL
+        anchor = summary if summary is not None else first
+        source = anchor["tree"]
+        if not isinstance(source, str):
+            return FAIL
+        if not re.fullmatch(re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else ""), source):
+            return MISSING
+        run = str(uuid.UUID(anchor["run"]))
+        attempt = anchor["attempt"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return FAIL
     replay = gov02.REPLAY
     if summary is not None and summary != dict(
             run=run, attempt=attempt, tree=source, embedding="Static", expected=count,
@@ -1929,32 +1938,55 @@ def gov02_vectors(log, base, overlay, interrupted=False):
             events="events.jsonl", replay_cmd=replay):
         return FAIL
     complete = summary is not None and len(lines) == count
+    seen_steps = set()
     for position, line in enumerate(lines, 1):
         if not line.startswith("row=gov02 "):
-            complete = False
-            continue
-        event = first if position == 1 else decode(line.partition(" ")[2])
-        step = event["step"]
-        if type(step) is not int or not 1 <= step <= count:
-            complete = False
-            continue
-        case, code, fields = GOV02_CASES[step - 1]
-        want_compiled = case in gov02.COMPILED_CASES
-        if (not isinstance(attempt, str) or not attempt or event["attempt"] != attempt
-                or event["run"] != run or event["tree"] != source
-                or event["target"] != "registry-check" or event["embedding"] != "Static"
-                or event["case"] != case
-                or event["replay_cmd"] != replay or not re.fullmatch("[a-f0-9]{64}", event["fixture"])
-                or type(event["elapsed_ms"]) is not int or event["elapsed_ms"] < 0):
+            return FAIL
+        try:
+            event = first if position == 1 else decode(line.partition(" ")[2])
+            if not isinstance(event, dict):
+                return FAIL
+            if event.get("leaked_canary") is not False:
+                return FAIL
+            step = event["step"]
+            if type(step) is not int or not 1 <= step <= count or step in seen_steps:
+                complete = False
+                continue
+            seen_steps.add(step)
+            case, code, fields = GOV02_CASES[step - 1]
+            want_compiled = case in gov02.COMPILED_CASES
+            fixture = event["fixture"]
+            elapsed_ms = event["elapsed_ms"]
+            expected = event["expected"]
+            observed = event["observed"]
+            compiled = event["compiled"]
+            diagnostic = event["diagnostic"]
+            matched = event["matched"]
+            first_divergence = event["first_divergence"]
+            ev_attempt = event["attempt"]
+            ev_run = event["run"]
+            ev_tree = event["tree"]
+            ev_target = event["target"]
+            ev_embedding = event["embedding"]
+            ev_case = event["case"]
+            ev_replay = event["replay_cmd"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return FAIL
+        if (not isinstance(attempt, str) or not attempt or ev_attempt != attempt
+                or ev_run != run or ev_tree != source
+                or ev_target != "registry-check" or ev_embedding != "Static"
+                or ev_case != case
+                or ev_replay != replay or not isinstance(fixture, str)
+                or not re.fullmatch("[a-f0-9]{64}", fixture)
+                or type(elapsed_ms) is not int or elapsed_ms < 0):
             complete = False
             continue
         complete &= position == step
-        if (type(event["expected"]) is not int or type(event["observed"]) is not int
-                or type(event["compiled"]) is not bool or event["compiled"] is not want_compiled
-                or event["expected"] != code or event["observed"] != code
-                or event["diagnostic"] != gov02_diagnostic(code, fields)
-                or event["matched"] is not True or event["leaked_canary"] is not False
-                or event["first_divergence"] is not None):
+        if (type(expected) is not int or type(observed) is not int
+                or type(compiled) is not bool or compiled is not want_compiled
+                or expected != code or observed != code
+                or diagnostic != gov02_diagnostic(code, fields)
+                or matched is not True or first_divergence is not None):
             return FAIL
     return PASS if complete else MISSING
 
@@ -1968,7 +2000,8 @@ def tests(log, rc, fixtures, harnesses, base=None, overlay=False, *, service_os=
     blocks = []
     current = None
     malformed = False
-    failed = rc == 101
+    interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
+    failed = rc != 0 and not interrupted
     for raw in log.splitlines():
         line = raw.strip()
         if service_os == "macos" and re.fullmatch(
@@ -2029,6 +2062,10 @@ def tests(log, rc, fixtures, harnesses, base=None, overlay=False, *, service_os=
         elif (complete and counted_ok and names and all(s == "ok" for _, s in cases)
               and Counter(names) == Counter(fixtures[name]["cases"])):
             results[name] = PASS
+    if malformed:
+        for name, verdict in list(results.items()):
+            if verdict == PASS:
+                results[name] = MISSING
     if results.get("graft") == PASS and not linux_probes(log, fixtures["graft"]["cases"]):
         results["graft"] = MISSING
     # A completed counterexample survives a later interruption. Individual
@@ -2687,12 +2724,14 @@ def frame_row(line, manifest, arch, step):
 
 
 def frame_verdict(log, rc, manifest, arch, efi):
-    if rc is None or rc in (2, 102, 103, 120, 124) or rc < 0:
-        return MISSING
-    if rc != 0:
+    interrupted = rc is None or rc in (2, 102, 103, 120, 124) or rc < 0
+    if not interrupted and rc != 0:
         return FAIL
     images = set()
-    for step, line in enumerate(log.splitlines(), 1):
+    lines = log.splitlines()
+    if interrupted:
+        lines = [line for line in lines if line.startswith("row=frame ")]
+    for step, line in enumerate(lines, 1):
         try:
             row = frame_row(line, manifest, arch, step)
         except ValueError:
@@ -2700,6 +2739,8 @@ def frame_verdict(log, rc, manifest, arch, efi):
         if (efi and row["efi_sha256"] != efi) or row["image_sha256"] in images:
             return FAIL
         images.add(row["image_sha256"])
+    if interrupted:
+        return MISSING
     return PASS if efi and images and len(images) == len(frame.CASES[arch]) else MISSING
 
 
@@ -2713,7 +2754,10 @@ def invariant_executions(expected, results):
             for case in row["cases"]:
                 listed.setdefault(case, []).append((fixture, "crates/" + TARGETS[fixture][0]))
     for crate, row in expected.get("isolated", {}).items():
-        sources = {fixture: banner.split(" ", 1)[0] for banner, fixture in row["harnesses"].items() if fixture}
+        sources = {
+            fixture: banner.removeprefix("unittests ").split(" ", 1)[0]
+            for banner, fixture in row["harnesses"].items() if fixture
+        }
         for fixture, frozen in row["fixtures"].items():
             for case in frozen["cases"]:
                 listed.setdefault(case, []).append((fixture, f"/{crate}/{sources.get(fixture)}"))
@@ -2765,21 +2809,25 @@ def rel_verdict(log, rc, manifest, arch, efi, builder, frame_result, program=Non
     """Every planned disk in order, from this run's verified EFI, fos-image and Linux program. A disk
     boot does not stand in for the loader's own positive and refusal sets: the FRM lane on that EFI
     must pass too."""
-    if rc is None or rc in (2, 102, 103, 120, 124) or rc < 0:
-        return MISSING
-    if rc != 0:
+    interrupted = rc is None or rc in (2, 102, 103, 120, 124) or rc < 0
+    if not interrupted and rc != 0:
         return FAIL
     rows = []
-    for line in log.splitlines():
+    lines = log.splitlines()
+    if interrupted:
+        lines = [line for line in lines if line.startswith("row=rel01 ")]
+    for line in lines:
         try:
             rows.append(rel_row(line, manifest, arch, len(rows) + 1))
         except ValueError:
             return FAIL
-    if not efi or not builder or (not program and any(row["program_sha256"] for row in rows)):
+    if any((efi and row["efi_sha256"] != efi)
+           or (builder and row["builder_sha256"] != builder)
+           or (program and row["program_sha256"] not in (None, program)) for row in rows):
+        return FAIL
+    if interrupted or not efi or not builder or (not program and any(row["program_sha256"] for row in rows)):
         return MISSING
-    if len(rows) != len(frame.rel_cases(ROOT)) or any(
-            row["efi_sha256"] != efi or row["builder_sha256"] != builder
-            or row["program_sha256"] not in (None, program) for row in rows):
+    if len(rows) != len(frame.rel_cases(ROOT)):
         return FAIL
     return frame_result if frame_result in (PASS, FAIL) else MISSING
 
@@ -2797,18 +2845,22 @@ def nic_row(line, manifest, arch):
 
 def nic_verdict(log, rc, manifest, arch, efi):
     """One closing row from the verified EFI. Without that EFI or the row, the lane did not run."""
-    if rc is None or rc in (2, 102, 103, 120, 124) or rc < 0:
-        return MISSING
-    if rc != 0:
+    interrupted = rc is None or rc in (2, 102, 103, 120, 124) or rc < 0
+    if not interrupted and rc != 0:
         return FAIL
     rows = []
-    for line in log.splitlines():
+    lines = log.splitlines()
+    if interrupted:
+        lines = [line for line in lines if line.startswith("row=nic ")]
+    for line in lines:
         try:
             rows.append(nic_row(line, manifest, arch))
         except ValueError:
             return FAIL
     if len(rows) > 1 or (efi and rows and rows[0]["efi_sha256"] != efi):
         return FAIL
+    if interrupted:
+        return MISSING
     return PASS if efi and rows else MISSING
 
 
