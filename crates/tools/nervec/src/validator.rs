@@ -136,88 +136,94 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
         }
 
         // Cross-event D.2 disposition checks for unknown outcome (11) and misclassified budget (6).
-        if let Some(exit_code) = map.get("exit_code").and_then(JsonValue::as_i64) {
-            let class = map
-                .get("class")
-                .and_then(JsonValue::as_str)
-                .or_else(|| {
-                    map.get("error")
-                        .and_then(|e| e.get("class"))
-                        .and_then(JsonValue::as_str)
-                })
-                .unwrap_or("");
-            let wrote = map
-                .get("wrote")
-                .and_then(JsonValue::as_str)
-                .or_else(|| {
-                    map.get("error")
-                        .and_then(|e| e.get("wrote"))
-                        .and_then(JsonValue::as_str)
-                })
-                .unwrap_or("");
-            let retryable = map
-                .get("retryable")
-                .and_then(JsonValue::as_bool)
-                .or_else(|| {
-                    map.get("error")
-                        .and_then(|e| e.get("retryable"))
-                        .and_then(JsonValue::as_bool)
-                });
-            if exit_code == 11 || class == "unknown_outcome" {
-                let fix_text = map
-                    .get("fix")
-                    .or_else(|| map.get("advice"))
-                    .or_else(|| map.get("error").and_then(|e| e.get("fix")))
-                    .map(JsonValue::to_canonical_string)
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let advises_resend = (fix_text.contains("lease acquire")
-                    || fix_text.contains("lease revoke")
-                    || fix_text.contains("fos_lease_acquire")
-                    || fix_text.contains("fos_lease_revoke")
-                    || fix_text.contains("resend"))
-                    && !fix_text.contains("status");
-                if exit_code != 11
-                    || wrote != "unknown"
-                    || retryable == Some(true)
-                    || advises_resend
-                {
-                    violations.push(BindingViolation {
-                        code: "ResendAfterUnknownOutcome",
-                        step: idx,
-                        invariant: "FOS-INV-21",
-                        message: "unknown dispatch outcome must exit 11 with wrote=unknown, retryable=false, and status/probe advice only".to_string(),
-                    });
-                }
+        let exit_code = map.get("exit_code").and_then(JsonValue::as_i64);
+        let class = map
+            .get("class")
+            .and_then(JsonValue::as_str)
+            .or_else(|| {
+                map.get("error")
+                    .and_then(|e| e.get("class"))
+                    .and_then(JsonValue::as_str)
+            })
+            .unwrap_or("");
+        let wrote = map
+            .get("wrote")
+            .and_then(JsonValue::as_str)
+            .or_else(|| {
+                map.get("error")
+                    .and_then(|e| e.get("wrote"))
+                    .and_then(JsonValue::as_str)
+            })
+            .unwrap_or("");
+        let retryable = map
+            .get("retryable")
+            .and_then(JsonValue::as_bool)
+            .or_else(|| {
+                map.get("error")
+                    .and_then(|e| e.get("retryable"))
+                    .and_then(JsonValue::as_bool)
+            });
+        if exit_code == Some(11) || class == "unknown_outcome" {
+            let mut advice_text = String::new();
+            for val in [
+                map.get("fix"),
+                map.get("advice"),
+                map.get("commands"),
+                map.get("suggested_command"),
+                map.get("error").and_then(|e| e.get("fix")),
+                map.get("error").and_then(|e| e.get("safe_alternative")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                advice_text.push(' ');
+                advice_text.push_str(&val.to_canonical_string().to_ascii_lowercase());
             }
-            if exit_code == 6 {
-                let cause = map
-                    .get("cause")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let err_code = map
-                    .get("error")
-                    .and_then(|e| e.get("code"))
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
-                if wrote == "unknown"
-                    || (!class.is_empty() && class != "budget")
-                    || matches!(
-                        cause.as_str(),
-                        "lost_reply" | "unknown_outcome" | "denied" | "challenge"
-                    )
-                    || err_code.contains("LOST")
-                    || err_code.contains("UNKNOWN")
-                {
-                    violations.push(BindingViolation {
-                        code: "MisclassifiedBudgetExit",
-                        step: idx,
-                        invariant: "FOS-INV-21",
-                        message: "budget exit 6 misclassified a lost/unknown, denied, or challenge outcome".to_string(),
-                    });
-                }
+            let advises_resend = advice_text.contains("lease acquire")
+                || advice_text.contains("lease revoke")
+                || advice_text.contains("fos_lease_acquire")
+                || advice_text.contains("fos_lease_revoke")
+                || advice_text.contains("resend");
+            if exit_code != Some(11)
+                || wrote != "unknown"
+                || retryable == Some(true)
+                || advises_resend
+            {
+                violations.push(BindingViolation {
+                    code: "ResendAfterUnknownOutcome",
+                    step: idx,
+                    invariant: "FOS-INV-21",
+                    message: "unknown dispatch outcome must exit 11 with wrote=unknown, retryable=false, and status/probe advice only".to_string(),
+                });
+            }
+        }
+        if exit_code == Some(6) {
+            let cause = map
+                .get("cause")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let err_code = map
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if wrote == "unknown"
+                || (!class.is_empty() && class != "budget")
+                || matches!(
+                    cause.as_str(),
+                    "lost_reply" | "unknown_outcome" | "denied" | "challenge"
+                )
+                || err_code.contains("LOST")
+                || err_code.contains("UNKNOWN")
+            {
+                violations.push(BindingViolation {
+                    code: "MisclassifiedBudgetExit",
+                    step: idx,
+                    invariant: "FOS-INV-21",
+                    message: "budget exit 6 misclassified a lost/unknown, denied, or challenge outcome".to_string(),
+                });
             }
         }
 
@@ -361,21 +367,19 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                                 .get(ikey)
                                 .is_some_and(|(fl, fa)| fl == lease_id && *fa == adv)
                         });
-                    let prev_floor = fenced_tokens.entry(lease_id.to_string()).or_insert(0);
-                    if adv < *prev_floor || (*prev_floor > 0 && adv == *prev_floor && !is_same_replay)
-                    {
+                    let prior = fenced_tokens.get(lease_id).copied();
+                    if !is_same_replay && let Some(floor) = prior && adv <= floor {
                         violations.push(BindingViolation {
                             code: "FenceDidNotAdvance",
                             step: idx,
                             invariant: "FOS-INV-57",
                             message: format!(
-                                "revoke receipt on lease `{lease_id}` did not strictly advance past prior fence {} (observed {adv})",
-                                *prev_floor
+                                "revoke receipt on lease `{lease_id}` did not strictly advance past prior fence {floor} (observed {adv})"
                             ),
                         });
                     }
-                    if adv > *prev_floor {
-                        *prev_floor = adv;
+                    if prior.is_none_or(|floor| adv > floor) {
+                        fenced_tokens.insert(lease_id.to_string(), adv);
                     }
                     if let Some(ikey) = map.get("idempotency_key").and_then(JsonValue::as_str) {
                         if let Some((first_lease, first_adv)) = revoke_keys.get(ikey) {
@@ -401,21 +405,58 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
             "operation" | "status_lookup" | "approval_continue" => {
                 let is_read_only = kind == "status_lookup"
                     || map.get("dry_run").and_then(JsonValue::as_bool) == Some(true);
-                let total_dispatches = map
-                    .get("effect_dispatches")
-                    .and_then(JsonValue::as_i64)
-                    .and_then(|v| u64::try_from(v).ok());
-                let explicit_delta = map
-                    .get("dispatch_delta")
-                    .and_then(JsonValue::as_i64)
-                    .and_then(|v| u64::try_from(v).ok());
-                let delta = explicit_delta.unwrap_or_else(|| {
-                    match (total_dispatches, last_total_dispatches) {
-                        (Some(cur), Some(prev)) => cur.saturating_sub(prev),
-                        (Some(cur), None) => cur,
-                        _ => 0,
-                    }
-                });
+                let total_dispatches = match map.get("effect_dispatches") {
+                    None => None,
+                    Some(v) => match v.as_i64().and_then(|n| u64::try_from(n).ok()) {
+                        Some(n) => Some(n),
+                        None => {
+                            violations.push(BindingViolation {
+                                code: "DispatchCounterRegressed",
+                                step: idx,
+                                invariant: "FOS-INV-57",
+                                message: "effect_dispatches must be a non-negative integer"
+                                    .to_string(),
+                            });
+                            None
+                        }
+                    },
+                };
+                let explicit_delta = match map.get("dispatch_delta") {
+                    None => None,
+                    Some(v) => match v.as_i64().and_then(|n| u64::try_from(n).ok()) {
+                        Some(n) => Some(n),
+                        None => {
+                            violations.push(BindingViolation {
+                                code: "DispatchCounterRegressed",
+                                step: idx,
+                                invariant: "FOS-INV-57",
+                                message: "dispatch_delta must be a non-negative integer"
+                                    .to_string(),
+                            });
+                            None
+                        }
+                    },
+                };
+                let observed_delta = match (total_dispatches, last_total_dispatches) {
+                    (Some(cur), Some(prev)) => Some(cur.saturating_sub(prev)),
+                    (Some(cur), None) => Some(cur),
+                    _ => None,
+                };
+                if let (Some(exp), Some(obs)) = (explicit_delta, observed_delta)
+                    && exp != obs
+                {
+                    violations.push(BindingViolation {
+                        code: "DispatchCounterRegressed",
+                        step: idx,
+                        invariant: "FOS-INV-57",
+                        message: format!(
+                            "dispatch_delta ({exp}) disagrees with observed effect_dispatches delta ({obs})"
+                        ),
+                    });
+                }
+                let delta = explicit_delta
+                    .unwrap_or(0)
+                    .max(observed_delta.unwrap_or(0));
                 if let Some(cur) = total_dispatches {
                     if let Some(prev) = last_total_dispatches
                         && cur < prev

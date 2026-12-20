@@ -121,6 +121,15 @@ pub fn check_evolution(old: &InterfaceDef, new: &InterfaceDef) -> Vec<BreakingCh
                             old_e.name
                         ),
                     });
+                } else if !old_e.is_open && new_e.is_open {
+                    findings.push(BreakingChange {
+                        code: "ClosedToOpenEnum",
+                        subject: old_e.name.clone(),
+                        message: format!(
+                            "closed enum `{}` cannot become open within same major version",
+                            old_e.name
+                        ),
+                    });
                 }
                 if old_e.is_open
                     && new_e.is_open
@@ -135,13 +144,22 @@ pub fn check_evolution(old: &InterfaceDef, new: &InterfaceDef) -> Vec<BreakingCh
                         ),
                     });
                 }
-                for v in &old_e.variants {
-                    if !new_e.variants.contains(v) {
-                        findings.push(BreakingChange {
+                for (idx, v) in old_e.variants.iter().enumerate() {
+                    match new_e.variants.iter().position(|nv| nv == v) {
+                        None => findings.push(BreakingChange {
                             code: "RemovedEnumVariant",
                             subject: format!("{}::{}", old_e.name, v),
                             message: format!("enum variant `{}::{v}` removed", old_e.name),
-                        });
+                        }),
+                        Some(new_pos) if new_pos != idx => findings.push(BreakingChange {
+                            code: "ReorderedEnumVariants",
+                            subject: format!("{}::{}", old_e.name, v),
+                            message: format!(
+                                "enum variant `{}::{v}` moved from position {idx} to {new_pos} within same major version",
+                                old_e.name
+                            ),
+                        }),
+                        Some(_) => {}
                     }
                 }
                 for v in &new_e.variants {
@@ -418,8 +436,26 @@ fn check_method(svc: &str, om: &MethodDef, nm: &MethodDef, findings: &mut Vec<Br
     if om.dry_run && !nm.dry_run {
         findings.push(BreakingChange {
             code: "RemovedDryRun",
-            subject: mpath,
+            subject: mpath.clone(),
             message: "method dropped dry_run support".to_string(),
         });
+    }
+    for oe in &om.errors {
+        if !nm.errors.contains(oe) {
+            findings.push(BreakingChange {
+                code: "RemovedMethodError",
+                subject: format!("{mpath}:{oe}"),
+                message: format!("method `{mpath}` removed declared error `{oe}` within same major version"),
+            });
+        }
+    }
+    for ne in &nm.errors {
+        if !om.errors.contains(ne) {
+            findings.push(BreakingChange {
+                code: "AddedMethodError",
+                subject: format!("{mpath}:{ne}"),
+                message: format!("method `{mpath}` added new declared error `{ne}` within same major version"),
+            });
+        }
     }
 }
