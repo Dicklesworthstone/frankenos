@@ -139,6 +139,15 @@ impl FfsdClient {
             ));
         }
         let reply = send_frame(&sock_path, &JsonVal::obj(fields))?;
+        let got_op = reply
+            .get("op")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "ffsd ping reply missing `op` field".to_string())?;
+        if got_op != "ping" {
+            return Err(format!(
+                "PROTOCOL_MISMATCH: expected ffsd op `ping`, got `{got_op}`"
+            ));
+        }
         let mount_gen = json_u64(&reply, "mount_gen")?;
         if let Some(exp) = expected_mount_gen
             && mount_gen != exp

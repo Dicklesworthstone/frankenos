@@ -114,6 +114,29 @@ fn run01_nested_substitutions_and_quoted_delimiters_match_posix() {
     assert!(parse_script("for 123bad in a b; do echo a; done").is_err());
     let deep_subst = format!("echo {}x{}", "$(".repeat(70), ")".repeat(70));
     assert!(parse_script(&deep_subst).is_err());
+
+    // 10. `2>>` appends stderr across commands; malformed `2>&1foo` fails parse instead of spawning `&`.
+    let err_append = sh2
+        .eval_script(
+            "cat /no-such-a 2>>/tmp/err_append.log; cat /no-such-b 2>>/tmp/err_append.log; cat /tmp/err_append.log",
+        )
+        .expect("2>> stderr append");
+    assert_eq!(err_append.exit_code, 0);
+    assert!(
+        err_append.stdout.contains("/no-such-a") && err_append.stdout.contains("/no-such-b"),
+        "2>> must preserve both stderr lines: {:?}",
+        err_append.stdout
+    );
+    assert!(parse_script("echo hi 2>&1foo").is_err());
+
+    // 11. Braced special parameters `${?}`, `${#}`, `${1}`, `${@}` expand like `$?`, `$#`, `$1`, `$@`,
+    // while empty `${}` and invalid `${bad name}` fail closed at parse time.
+    let braced = sh2
+        .eval_script("f() { false; echo \"${?}:${#}:${1}:${@}\"; }; f alpha beta")
+        .expect("braced special params");
+    assert_eq!(braced.stdout, "1:2:alpha:alpha beta\n");
+    assert!(parse_script("echo ${}").is_err());
+    assert!(parse_script("echo ${bad name}").is_err());
 }
 
 #[test]
@@ -1206,6 +1229,32 @@ fn verify_ffsd_unix_socket_backend() {
     let stale_err = ShellState::with_ffsd_root(sock2.clone(), "stale".into(), Some(1))
         .expect_err("stale mount_gen=1 must fail closed");
     assert!(stale_err.contains("STALE_MOUNT_GEN"));
+
+    // Protocol-confused server replying with wrong `op` on connect() must fail closed.
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let bad_sock = dir.join("bad_op.sock");
+        let listener = UnixListener::bind(&bad_sock).expect("bind bad_op.sock");
+        let h_bad = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut line = String::new();
+                if let Ok(cloned) = conn.try_clone() {
+                    let _ = BufReader::new(cloned).read_line(&mut line);
+                }
+                let _ = conn.write_all(
+                    b"{\"ok\":true,\"op\":\"stat\",\"mount_gen\":2,\"durable_seq\":0,\"blocks\":64}\n",
+                );
+            }
+        });
+        let wrong_op = FfsdClient::connect(bad_sock, "probe".into(), Some(2))
+            .expect_err("wrong op on connect must fail closed");
+        h_bad.join().expect("join bad_op thread");
+        assert!(
+            wrong_op.contains("PROTOCOL_MISMATCH"),
+            "expected PROTOCOL_MISMATCH on wrong connect op, got {wrong_op}"
+        );
+    }
 
     let mut sh2 = ShellState::with_ffsd_root(sock2.clone(), "agent-reboot".into(), Some(2))
         .expect("connect gen 2");

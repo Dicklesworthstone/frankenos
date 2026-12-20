@@ -973,7 +973,7 @@ impl ShellState {
                                     self.fs_write_bytes(&target, b"")
                                 }
                             }
-                            RedirectKind::StdoutAppend => {
+                            RedirectKind::StdoutAppend | RedirectKind::StderrAppend => {
                                 if target == "/dev/null" {
                                     Ok(())
                                 } else {
@@ -1003,7 +1003,7 @@ impl ShellState {
                 let mut local_err = String::new();
                 let mut redir_out_target: Option<(String, bool)> = None;
                 let mut redir_err_to_out = false;
-                let mut redir_err_target: Option<String> = None;
+                let mut redir_err_target: Option<(String, bool)> = None;
 
                 for r in redirects {
                     let target = self.expand_word_single(&r.target, stderr);
@@ -1019,7 +1019,8 @@ impl ShellState {
                         RedirectKind::StdoutTrunc => redir_out_target = Some((target, false)),
                         RedirectKind::StdoutAppend => redir_out_target = Some((target, true)),
                         RedirectKind::StderrToStdout => redir_err_to_out = true,
-                        RedirectKind::StderrTrunc => redir_err_target = Some(target),
+                        RedirectKind::StderrTrunc => redir_err_target = Some((target, false)),
+                        RedirectKind::StderrAppend => redir_err_target = Some((target, true)),
                     }
                 }
 
@@ -1038,12 +1039,17 @@ impl ShellState {
                 if redir_err_to_out {
                     local_out.push_str(&local_err);
                     local_err.clear();
-                } else if let Some(path) = redir_err_target {
-                    if path != "/dev/null"
-                        && let Err(e) = self.fs_write_bytes(&path, local_err.as_bytes())
-                    {
-                        stderr.push_str(&format!("fos-sh: {path}: {e}\n"));
-                        return 1;
+                } else if let Some((path, append)) = redir_err_target {
+                    if path != "/dev/null" {
+                        let res = if append {
+                            self.fs_append_bytes(&path, local_err.as_bytes())
+                        } else {
+                            self.fs_write_bytes(&path, local_err.as_bytes())
+                        };
+                        if let Err(e) = res {
+                            stderr.push_str(&format!("fos-sh: {path}: {e}\n"));
+                            return 1;
+                        }
                     }
                     local_err.clear();
                 }

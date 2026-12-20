@@ -731,7 +731,10 @@ impl PlaneClient {
             });
         }
 
-        let data = parsed.get("data").cloned().unwrap_or(JsonVal::Null);
+        let data = parsed
+            .get("data")
+            .cloned()
+            .ok_or_else(|| PlaneError::MalformedReply("missing data payload".into()))?;
         if swarm && !valid_swarm_receipt(&data, &req, principal, method == "workspace.swarm.status")
         {
             return Err(PlaneError::MalformedReply(
@@ -777,7 +780,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let srv = thread::spawn(move || {
-            for idx in 0..8 {
+            for idx in 0..9 {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(conn.try_clone().unwrap())
@@ -811,6 +814,10 @@ mod tests {
                     // Matching normalized path + full metadata succeeds.
                     6 => format!(
                         "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"alice\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":2,\"charged\":2,\"budget_available_after\":88,\"replayed\":false}}}}\n"
+                    ),
+                    // Missing `data` payload on ok=true MUST fail closed as MalformedReply!
+                    7 => format!(
+                        "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}}}}\n"
                     ),
                     // Truncated reply missing trailing newline MUST fail closed as Transport error!
                     _ => format!(
@@ -871,6 +878,10 @@ mod tests {
             edit_ok.data.get("op_id").and_then(JsonVal::as_str),
             Some("op-1")
         );
+        let missing_data = client
+            .call("operator", "workspace.situation", JsonVal::obj(vec![]))
+            .unwrap_err();
+        assert!(matches!(missing_data, PlaneError::MalformedReply(_)));
         let trunc = client
             .call("operator", "workspace.situation", JsonVal::obj(vec![]))
             .unwrap_err();

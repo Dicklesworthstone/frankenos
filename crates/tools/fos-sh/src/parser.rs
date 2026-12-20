@@ -84,6 +84,7 @@ pub enum RedirectKind {
     StdinRead,
     StderrToStdout,
     StderrTrunc,
+    StderrAppend,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,15 +234,25 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                 _ => {}
             }
         }
-        // 2>&1 / 2>
+        // 2>&1 / 2>> / 2>
         if b == b'2' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-            if i + 3 < bytes.len()
-                && bytes[i + 2] == b'&'
-                && bytes[i + 3] == b'1'
-                && (i + 4 == bytes.len() || is_word_delimiter(bytes[i + 4]))
-            {
-                tokens.push(Token::Redir(RedirectKind::StderrToStdout));
-                i += 4;
+            if i + 2 < bytes.len() && bytes[i + 2] == b'&' {
+                if i + 3 < bytes.len()
+                    && bytes[i + 3] == b'1'
+                    && (i + 4 == bytes.len() || is_word_delimiter(bytes[i + 4]))
+                {
+                    tokens.push(Token::Redir(RedirectKind::StderrToStdout));
+                    i += 4;
+                    continue;
+                }
+                return Err(ParseError::UnexpectedToken {
+                    expected: "'2>&1'".into(),
+                    found: input[i..bytes.len().min(i + 8)].to_string(),
+                });
+            }
+            if i + 2 < bytes.len() && bytes[i + 2] == b'>' {
+                tokens.push(Token::Redir(RedirectKind::StderrAppend));
+                i += 3;
                 continue;
             }
             tokens.push(Token::Redir(RedirectKind::StderrTrunc));
@@ -455,8 +466,26 @@ fn lex_dollar(input: &str, start: usize) -> Result<(WordPart, usize), ParseError
             if i >= bytes.len() {
                 return Err(ParseError::UnterminatedBraceVar { pos: start });
             }
-            let name = input[start + 2..i].to_string();
-            Ok((WordPart::Var(name), i + 1))
+            let name = &input[start + 2..i];
+            if name.is_empty() {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "parameter name".into(),
+                    found: "${}".into(),
+                });
+            }
+            if name.len() == 1 {
+                let ch = name.as_bytes()[0];
+                if matches!(ch, b'?' | b'#' | b'$' | b'@' | b'*' | b'0'..=b'9') {
+                    return Ok((WordPart::SpecialVar(ch as char), i + 1));
+                }
+            }
+            if !is_valid_ident(name) {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "valid parameter name".into(),
+                    found: format!("${{{name}}}"),
+                });
+            }
+            Ok((WordPart::Var(name.to_string()), i + 1))
         }
         b'?' | b'#' | b'$' | b'@' | b'*' | b'0'..=b'9' => {
             Ok((WordPart::SpecialVar(bytes[start + 1] as char), start + 2))
