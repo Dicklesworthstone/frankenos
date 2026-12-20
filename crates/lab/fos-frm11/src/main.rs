@@ -182,10 +182,13 @@ fn cmd_kani_pin_check(args: &[String]) -> ExitCode {
     if stale_pin {
         observed.kani_version = "0.58.0-stale".to_string();
     }
-    let props = match (live, checks) {
-        (true, Some(n)) => n as usize,
-        _ if vacuous => 0,
-        _ => 2,
+    let props = if vacuous {
+        0
+    } else {
+        match (live, checks) {
+            (true, Some(n)) => n as usize,
+            _ => 2,
+        }
     };
     let res = verify_kani_pin(&expected, &observed, props);
     println!(

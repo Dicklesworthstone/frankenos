@@ -51,13 +51,24 @@ fn fos_tdm_bounded_models_pass_clean_and_catch_weakened_guard_plus_pin_checks() 
         weakened.counterexample
     );
 
-    // 3. Kani tool-pin verification rejects stale pin and vacuous 0-property receipts.
+    // 3. Kani tool-pin verification rejects stale pin, weakened unwind bound, and vacuous receipts.
     let exp = expected_g0_kani_pin("deadbeef");
+    assert_eq!(exp.unwind_bound, 6);
     assert!(verify_kani_pin(&exp, &exp, 2).valid);
     assert_eq!(verify_kani_pin(&exp, &exp, 0).code, "VacuousProof");
+    let mut weak_unwind = exp.clone();
+    weak_unwind.unwind_bound = exp.unwind_bound - 1;
+    assert_eq!(
+        verify_kani_pin(&exp, &weak_unwind, 2).code,
+        "InsufficientUnwindBound"
+    );
     let mut stale = exp.clone();
     stale.cbmc_solver = "cbmc-5.0-stale".to_string();
     assert_eq!(verify_kani_pin(&exp, &stale, 2).code, "StaleToolPin");
+    // Vacuous depth=0 bounded check must fail closed even with weaken_guard=true.
+    let zero_depth = run_bounded_exhaustive_check(0, true);
+    assert_eq!(zero_depth.status, "failed");
+    assert!(zero_depth.counterexample.is_some());
 
     // 4. Page-table and ring boundary sanity.
     assert_eq!(page_table_index(0x0000_0000_0020_1000, 4096, 0), Ok(1));

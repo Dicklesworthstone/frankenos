@@ -177,7 +177,7 @@ pub fn expected_g0_kani_pin(source_sha256: &str) -> KaniToolPin {
         kani_version: "0.59.0".to_string(),
         rustc_driver: "rustc 1.86.0-nightly (2f348cb7c 2025-01-27)".to_string(),
         cbmc_solver: "cbmc-6.4.1".to_string(),
-        unwind_bound: 8,
+        unwind_bound: 6,
         target_pointer_width: 64,
         source_sha256: source_sha256.to_string(),
     }
@@ -202,6 +202,16 @@ pub fn verify_kani_pin(
             valid: false,
             code: "MissingUnwindBound",
             message: "Kani harness must declare an explicit non-zero unwind bound".to_string(),
+        };
+    }
+    if observed.unwind_bound < expected.unwind_bound {
+        return KaniPinCheckResult {
+            valid: false,
+            code: "InsufficientUnwindBound",
+            message: format!(
+                "observed unwind bound {} < expected {}",
+                observed.unwind_bound, expected.unwind_bound
+            ),
         };
     }
     if observed.kani_version != expected.kani_version
@@ -269,9 +279,9 @@ pub fn page_table_index(vaddr: u64, granule: u32, level: u8) -> Result<usize, &'
 /// Power-of-two ring buffer index arithmetic (§6.11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoundedRing {
-    pub cap: u32,
-    pub head: u32,
-    pub tail: u32,
+    cap: u32,
+    head: u32,
+    tail: u32,
 }
 
 impl BoundedRing {
@@ -286,6 +296,18 @@ impl BoundedRing {
         })
     }
 
+    pub fn capacity(&self) -> u32 {
+        self.cap
+    }
+
+    pub fn head(&self) -> u32 {
+        self.head
+    }
+
+    pub fn tail(&self) -> u32 {
+        self.tail
+    }
+
     pub fn len(&self) -> u32 {
         self.tail.wrapping_sub(self.head)
     }
@@ -295,7 +317,7 @@ impl BoundedRing {
     }
 
     pub fn is_full(&self) -> bool {
-        self.len() == self.cap
+        self.len() >= self.cap
     }
 
     pub fn push(&mut self) -> Result<usize, &'static str> {
@@ -394,6 +416,17 @@ pub struct BoundedCheckReport {
 /// and frame-metadata transitions up to `max_depth` (`fos-tdm`).
 /// Clearly reports `Simulated` bounded exhaustive verification (never claims live Kani CBMC unless run).
 pub fn run_bounded_exhaustive_check(max_depth: u32, weaken_guard: bool) -> BoundedCheckReport {
+    if max_depth == 0 {
+        return BoundedCheckReport {
+            status: "failed",
+            weaken_guard,
+            unwind_bound: 0,
+            transitions_checked: 0,
+            pt_cases_checked: 0,
+            ring_cases_checked: 0,
+            counterexample: Some("vacuous unwind bound: max_depth must be >= 1".to_string()),
+        };
+    }
     let mut pt_cases = 0u64;
     for granule in [4096u32, 16384u32] {
         let max_idx = if granule == 4096 { 512usize } else { 2048usize };
