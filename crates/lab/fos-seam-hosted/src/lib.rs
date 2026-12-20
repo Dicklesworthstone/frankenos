@@ -163,6 +163,7 @@ pub struct Stream(TcpStream);
 
 impl Stream {
     pub fn new(socket: TcpStream, timeout: Duration) -> io::Result<Self> {
+        socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(timeout))?;
         socket.set_write_timeout(Some(timeout))?;
         Ok(Self(socket))

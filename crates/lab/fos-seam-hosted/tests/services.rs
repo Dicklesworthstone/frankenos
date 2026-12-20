@@ -485,10 +485,35 @@ fn hosted_six_families_and_file_reopen() {
     let a = TcpStream::connect_timeout(&listener.local_addr().unwrap(), WAIT).unwrap();
     let (other, addr) = listener.accept().unwrap();
     assert_eq!(addr, a.local_addr().unwrap());
+    // Regression: Stream::new must clear O_NONBLOCK so SO_RCVTIMEO/SO_SNDTIMEO actually wait.
+    a.set_nonblocking(true).unwrap();
+    other.set_nonblocking(true).unwrap();
     let pair = (
         host::Stream::new(a, WAIT).unwrap(),
         host::Stream::new(other, WAIT).unwrap(),
     );
+    // Verify a previously-nonblocking socket waits for a delayed peer write instead of immediately
+    // failing with EAGAIN/WouldBlock -> Failure::Unavailable.
+    {
+        let delayed_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client_sock =
+            TcpStream::connect_timeout(&delayed_listener.local_addr().unwrap(), WAIT).unwrap();
+        let (mut server_sock, _) = delayed_listener.accept().unwrap();
+        client_sock.set_nonblocking(true).unwrap();
+        let stream = host::Stream::new(client_sock, WAIT).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                std::io::Write::write_all(&mut server_sock, b"ok").unwrap();
+            });
+            let mut buf = [0u8; 2];
+            assert_eq!(
+                b.receive(&Request::new(2), &stream, &mut buf).value(),
+                &Ok(2)
+            );
+            assert_eq!(&buf, b"ok");
+        });
+    }
     let (endpoint, peer) = socket_pair();
     let spawn = CHILD_SPAWN.write().unwrap();
     let child = RefCell::new(
