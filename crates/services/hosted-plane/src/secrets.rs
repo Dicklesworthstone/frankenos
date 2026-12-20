@@ -466,18 +466,15 @@ impl SecretsVault {
         } else {
             1
         };
-        self.record_audit_raw(
-            operator_id,
-            "secret.add",
-            &format!("added:{secret_id}:v{new_ver}"),
-        )?;
+        self.ensure_custody_bound(operator_id)?;
+        let mut next_secrets = self.secrets.clone();
         let sb = SecretBytes::new(raw_bytes);
-        if let Some(existing) = self.secrets.get_mut(secret_id) {
+        if let Some(existing) = next_secrets.get_mut(secret_id) {
             existing.version = new_ver;
             existing.material = sb.clone();
             existing.all_historical_materials.push(sb);
         } else {
-            self.secrets.insert(
+            next_secrets.insert(
                 secret_id.to_string(),
                 SecretEntry {
                     secret_id: secret_id.to_string(),
@@ -488,7 +485,17 @@ impl SecretsVault {
                 },
             );
         }
-        self.seal_custody(operator_id)?;
+        self.record_audit_raw(
+            operator_id,
+            "secret.add",
+            &format!("added:{secret_id}:v{new_ver}"),
+        )?;
+        if let Err(err) = self.seal_custody_snapshot(&next_secrets, &self.tightened_egress_zones) {
+            self.sealed_available = false;
+            self.custody = None;
+            return Err(err);
+        }
+        self.secrets = next_secrets;
         Ok(new_ver)
     }
 
@@ -517,18 +524,25 @@ impl SecretsVault {
                 .checked_add(1)
                 .ok_or_else(|| SecretError::Witness("version_overflow".into()))?
         };
-        self.record_audit_raw(
-            operator_id,
-            "secret.rotate",
-            &format!("rotated:{secret_id}:v{next_ver}"),
-        )?;
-        if let Some(entry) = self.secrets.get_mut(secret_id) {
+        self.ensure_custody_bound(operator_id)?;
+        let mut next_secrets = self.secrets.clone();
+        if let Some(entry) = next_secrets.get_mut(secret_id) {
             entry.version = next_ver;
             let sb = SecretBytes::new(new_raw_bytes);
             entry.material = sb.clone();
             entry.all_historical_materials.push(sb);
         }
-        self.seal_custody(operator_id)?;
+        self.record_audit_raw(
+            operator_id,
+            "secret.rotate",
+            &format!("rotated:{secret_id}:v{next_ver}"),
+        )?;
+        if let Err(err) = self.seal_custody_snapshot(&next_secrets, &self.tightened_egress_zones) {
+            self.sealed_available = false;
+            self.custody = None;
+            return Err(err);
+        }
+        self.secrets = next_secrets;
         Ok(next_ver)
     }
 
@@ -542,15 +556,22 @@ impl SecretsVault {
         if !self.secrets.contains_key(secret_id) {
             return Err(SecretError::UnknownSecret(secret_id.to_string()));
         }
+        self.ensure_custody_bound(operator_id)?;
+        let mut next_secrets = self.secrets.clone();
+        if let Some(entry) = next_secrets.get_mut(secret_id) {
+            entry.revoked = true;
+        }
         self.record_audit_raw(
             operator_id,
             "secret.revoke",
             &format!("revoked:{secret_id}"),
         )?;
-        if let Some(entry) = self.secrets.get_mut(secret_id) {
-            entry.revoked = true;
+        if let Err(err) = self.seal_custody_snapshot(&next_secrets, &self.tightened_egress_zones) {
+            self.sealed_available = false;
+            self.custody = None;
+            return Err(err);
         }
-        self.seal_custody(operator_id)?;
+        self.secrets = next_secrets;
         Ok(())
     }
 
@@ -811,6 +832,9 @@ impl SecretsVault {
             }
             entry.material.len()
         };
+        self.ensure_custody_bound(operator_id)?;
+        let mut next_zones = self.tightened_egress_zones.clone();
+        next_zones.insert(zone_id.to_string());
         self.record_audit_raw(
             operator_id,
             "secret.r3_declassify",
@@ -818,8 +842,12 @@ impl SecretsVault {
                 "unbrokered_disclosure:secret={secret_id}:zone={zone_id}:egress_tightened=true"
             ),
         )?;
-        self.tightened_egress_zones.insert(zone_id.to_string());
-        self.seal_custody(operator_id)?;
+        if let Err(err) = self.seal_custody_snapshot(&self.secrets, &next_zones) {
+            self.sealed_available = false;
+            self.custody = None;
+            return Err(err);
+        }
+        self.tightened_egress_zones = next_zones;
         Ok(UnbrokeredDisclosureReceipt {
             secret_id: secret_id.to_string(),
             zone_id: zone_id.to_string(),
@@ -866,8 +894,10 @@ impl SecretsVault {
         if !has_history {
             return Ok(vault.secrets.is_empty() && vault.tightened_egress_zones.is_empty());
         }
-        Ok(vault.sealed_available
-            && vault.custody.is_some()
+        Ok(custody_exists
+            && salt_digest.is_some()
+            && vault.sealed_available
+            && vault.custody.as_ref().is_some_and(|c| c.bound)
             && vault.secrets.len() == expected.len()
             && vault.secrets.values().all(|entry| {
                 expected.get(&entry.secret_id)
@@ -928,11 +958,8 @@ impl SecretsVault {
         needles.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 
         let bytes = input.as_bytes();
-        let mut out = String::with_capacity(input.len());
-        let mut matches = 0usize;
-        let mut idx = 0usize;
-        while idx < bytes.len() {
-            let mut matched: Option<(usize, &'static str)> = None;
+        let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
+        for (idx, _) in input.char_indices() {
             for (needle, case_insensitive, replacement) in &needles {
                 let end = idx + needle.len();
                 if end > bytes.len() || !input.is_char_boundary(end) {
@@ -945,22 +972,38 @@ impl SecretsVault {
                     slice == needle.as_slice()
                 };
                 if hit {
-                    matched = Some((needle.len(), *replacement));
+                    spans.push((idx, end, *replacement));
                     break;
                 }
             }
-            if let Some((len, replacement)) = matched {
-                out.push_str(replacement);
-                matches += 1;
-                idx += len;
-            } else if let Some(ch) = input[idx..].chars().next() {
-                out.push(ch);
-                idx += ch.len_utf8();
+        }
+        let mut merged: Vec<(usize, usize, &'static str)> = Vec::with_capacity(spans.len());
+        for (start, end, replacement) in spans {
+            if let Some(last) = merged.last_mut()
+                && start < last.1
+            {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                if replacement == "<REDACTED_NO_DUMP>" {
+                    last.2 = replacement;
+                }
             } else {
-                break;
+                merged.push((start, end, replacement));
             }
         }
-        (out, matches)
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        for &(start, end, replacement) in &merged {
+            out.push_str(&input[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+        }
+        out.push_str(&input[cursor..]);
+        for (needle, _, _) in &mut needles {
+            scrub_bytes(needle);
+        }
+        (out, merged.len())
     }
 
     /// Simulate a service crash while handling a secret (`fos-p148`) and produce
@@ -1114,9 +1157,9 @@ impl SecretsVault {
         Ok(Some((restored_secrets, restored_zones, custody)))
     }
 
-    /// Seal the credential state after a change the Witness has recorded. The
-    /// profile's first seal first commits the salt's digest to the Witness.
-    fn seal_custody(&mut self, actor: &str) -> Result<(), SecretError> {
+    /// Commit the custody salt digest to the Witness before the profile's first
+    /// durable custody change so no Witness entry can outrun `CUSTODY_BIND`.
+    fn ensure_custody_bound(&mut self, actor: &str) -> Result<(), SecretError> {
         let fail = |why: &str| SecretError::Witness(format!("custody_seal_failed:{why}"));
         let (salt, bound) = match self.custody.as_ref() {
             Some(c) => (c.salt, c.bound),
@@ -1128,23 +1171,30 @@ impl SecretsVault {
                 c.bound = true;
             }
         }
+        Ok(())
+    }
+
+    /// Seal a candidate credential snapshot after the Witness has recorded its
+    /// change, without mutating `self` until durable storage succeeds.
+    fn seal_custody_snapshot(
+        &self,
+        secrets: &BTreeMap<String, SecretEntry>,
+        tightened_egress_zones: &BTreeSet<String>,
+    ) -> Result<(), SecretError> {
+        let fail = |why: &str| SecretError::Witness(format!("custody_seal_failed:{why}"));
+        let custody = self.custody.as_ref().ok_or_else(|| fail("no_custody_key"))?;
         let nonce: [u8; aead::NONCE_LEN] = os_random().map_err(fail)?;
         let seq = self.witness.head_seq();
         let head = self.witness.head_hash().to_string();
         let aad = self.custody_aad(seq, &head);
-        let mut buf = encode_custody(&self.secrets, &self.tightened_egress_zones).into_bytes();
-        let key = &self
-            .custody
-            .as_ref()
-            .ok_or_else(|| fail("no_custody_key"))?
-            .key;
-        let Ok(tag) = aead::seal_in_place(key, &nonce, &[&aad], &mut buf) else {
+        let mut buf = encode_custody(secrets, tightened_egress_zones).into_bytes();
+        let Ok(tag) = aead::seal_in_place(&custody.key, &nonce, &[&aad], &mut buf) else {
             scrub_bytes(&mut buf);
             return Err(fail("aead"));
         };
         let sealed = JsonValue::obj(vec![
             ("schema", JsonValue::Int(1)),
-            ("salt", JsonValue::str_val(hex_bytes(&salt))),
+            ("salt", JsonValue::str_val(hex_bytes(&custody.salt))),
             ("nonce", JsonValue::str_val(hex_bytes(&nonce))),
             (
                 "witness_seq",

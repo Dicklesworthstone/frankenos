@@ -453,11 +453,13 @@ pub fn run_sec06_integrated(
     )
     .map_err(|e| PlaneError::Io(e.to_string()))?;
 
+    let attempt_i64 = i64::try_from(attempt)
+        .map_err(|_| PlaneError::InvalidInput("attempt exceeds i64::MAX".into()))?;
     let fos_x5o8 = puppet_refused && stale_refused && valid_admitted && replay_refused;
     let all_passed = fos_2hpa && fos_x5o8;
     Ok(JsonValue::obj(vec![
         ("run", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        ("attempt", JsonValue::Int(attempt_i64)),
         ("embedding", JsonValue::str_val("Hosted")),
         ("fos_2hpa", JsonValue::Bool(fos_2hpa)),
         ("fos_x5o8", JsonValue::Bool(fos_x5o8)),

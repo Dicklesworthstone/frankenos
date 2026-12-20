@@ -3541,7 +3541,11 @@ impl HostedState {
                 format!("approval operation `{approval_op_id}` was already consumed"),
             ));
         }
-        if self.approvals.admitted_count(approval_op_id) == 0 {
+        if self
+            .approvals
+            .admitted_count_at(approval_op_id, Self::now_epoch_ms())
+            == 0
+        {
             return Err((
                 "APPROVAL_REQUIRED",
                 format!(
@@ -3977,7 +3981,9 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let admitted_count = self.approvals.admitted_count(operation_id);
+        let admitted_count = self
+            .approvals
+            .admitted_count_at(operation_id, Self::now_epoch_ms());
         let consumed = self.consumed_approvals.contains(operation_id);
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,

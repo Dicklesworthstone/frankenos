@@ -683,12 +683,13 @@ pub fn run_agt08_agt09_integrated(
         && verify_capsule_receipt(&cap1)
         && verify_capsule_receipt(&cap2);
 
+    let attempt_i64 = u64_to_json_i64(attempt, "attempt")?;
     let all_passed = ocvk_ok && dbon_ok && gy2p_ok && iqra_ok;
     Ok(JsonValue::obj(vec![
         ("target", JsonValue::str_val("hosted-plane/agt08-agt09")),
         ("embedding", JsonValue::str_val("Hosted")),
         ("run_id", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        ("attempt", JsonValue::Int(attempt_i64)),
         ("fos_ocvk", JsonValue::Bool(ocvk_ok)),
         ("fos_dbon", JsonValue::Bool(dbon_ok)),
         ("fos_gy2p", JsonValue::Bool(gy2p_ok)),

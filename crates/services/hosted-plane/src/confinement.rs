@@ -122,7 +122,8 @@ impl ConfinementReport {
                 && self.network
                 && self.process_thread
                 && self.clock_monotonic
-                && self.broker_active)
+                && self.broker_active
+                && self.hidden_features.is_empty())
         {
             return Err(PlaneError::UnsupportedPostureClaim(
                 "BROKERED_EFFECTS requires linux host with all five confinement families and active broker".into(),

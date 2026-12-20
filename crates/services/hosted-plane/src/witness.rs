@@ -96,6 +96,9 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
             out.push(comp.as_os_str());
         }
     }
+    if out.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        out.push(".");
+    }
     out
 }
 

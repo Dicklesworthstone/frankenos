@@ -331,6 +331,8 @@ impl AllowanceLedger {
                 ("allowance_units", JsonValue::Int(units_i64)),
             ]),
         )?;
+        self.pending_intents
+            .insert(op_id.to_string(), (principal.to_string(), units));
         witness.append(
             op_id,
             principal,
@@ -341,6 +343,7 @@ impl AllowanceLedger {
                 ("effect_result", JsonValue::str_val("allowance_spent")),
             ]),
         )?;
+        self.pending_intents.remove(op_id);
         self.spent_units = next_spent;
         self.settled_ops.insert(op_id.to_string());
         self.settled_details
@@ -805,12 +808,13 @@ pub fn run_sta10_sta11_integrated(
         && restored.allowance.remaining() == 0
         && second_spend_blocked;
 
+    let attempt_i64 = u64_to_json_i64(attempt, "attempt")?;
     let all_passed = kv9h_ok && ppr6_ok && abt2_ok && c42v_ok;
     Ok(JsonValue::obj(vec![
         ("target", JsonValue::str_val("hosted-plane/sta10-sta11")),
         ("embedding", JsonValue::str_val("Hosted")),
         ("run_id", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        ("attempt", JsonValue::Int(attempt_i64)),
         ("fos_kv9h", JsonValue::Bool(kv9h_ok)),
         ("fos_ppr6", JsonValue::Bool(ppr6_ok)),
         ("fos_2abt", JsonValue::Bool(abt2_ok)),
