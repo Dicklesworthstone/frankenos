@@ -60,6 +60,7 @@ def run_attempt(bin_path: Path, run_id: str, attempt: str, canary: str) -> tuple
                 or payload.get("fos_926s") is not True
                 or payload.get("fos_du26") is not True
                 or payload.get("fos_jzeq") is not True
+                or type(payload.get("pl_build_overflows")) is not int
                 or payload.get("pl_build_overflows") != 0
             ):
                 divergence = "sto07 invariant assertion failed"

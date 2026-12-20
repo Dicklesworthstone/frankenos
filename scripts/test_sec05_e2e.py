@@ -48,7 +48,9 @@ def run_attempt(bin_path: Path, run_id: str, attempt: int, canary: str) -> tuple
             canary in raw_out
             or canary in raw_err
             or "SEC05_CREDENTIAL_CANARY_7741" in raw_out
+            or "SEC05_CREDENTIAL_CANARY_7741" in raw_err
             or "SEC05_ROTATED_CANARY_8852" in raw_out
+            or "SEC05_ROTATED_CANARY_8852" in raw_err
         )
         payload: dict[str, Any] | None = None
         try:

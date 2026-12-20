@@ -181,6 +181,23 @@ def run_cross_host_checks(
         shutil.copyfile(peer_x86, mutated_img)
         raw = bytearray(mutated_img.read_bytes())
         flip_offset = 512 + 16
+        if len(raw) <= flip_offset:
+            events.append({
+                "run": run_id,
+                "attempt": attempt,
+                "step": step,
+                "case": "fos-1ga3-cross-host-seeded-byte-flip-control",
+                "evidence_class": "Hosted",
+                "qualifies_g3_cross_host_dsr": True,
+                "expected": {"min_image_bytes": flip_offset + 1},
+                "observed": {"image_bytes": len(raw)},
+                "first_divergence": f"peer x86_64 image too small ({len(raw)} bytes) for PRIMARY-GPT flip",
+                "leaked_canary": False,
+                "elapsed_ms": 0,
+                "replay_cmd": "fos-image compare-images --a host-a-x86_64.img --b peer-x86_64-mutated.img",
+            })
+            digests.append("fos-1ga3-cross-host-seeded-byte-flip-control:truncated")
+            return events, digests, summary
         raw[flip_offset] ^= 0x5A
         mutated_img.write_bytes(bytes(raw))
 
@@ -271,7 +288,11 @@ def run_attempt(
             divergence = f"exit expected {exp_rc}, observed {proc.returncode}"
         elif exp_rc == 0 and (payload is None or payload.get("status") != "passed"):
             divergence = "rel01-g3 payload failed"
-        elif case_id == "fos-dv1w" and (payload is None or payload.get("cuts_verified", 0) < 5):
+        elif case_id == "fos-dv1w" and (
+            payload is None
+            or type(payload.get("cuts_verified")) is not int
+            or payload["cuts_verified"] < 5
+        ):
             divergence = f"expected >=5 cuts_verified, got {payload}"
 
         dig = hashlib.sha256(

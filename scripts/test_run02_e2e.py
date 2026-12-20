@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError:
                 bad_utils.append(f"{u}:unparseable-stdout")
                 continue
-            if pf.returncode != 2 or env_obj.get("ok") is not False or not err_s.strip():
+            if not isinstance(env_obj, dict) or pf.returncode != 2 or env_obj.get("ok") is not False or not err_s.strip():
                 bad_utils.append(f"{u}:bad-contract")
         events.append({
             "run": run_id,
@@ -201,9 +201,15 @@ def main(argv: list[str] | None = None) -> int:
                 ok_env, deny_env = None, None
                 div = "unparseable ssh json"
             if div is None:
-                if p_ok.returncode != 0 or ok_env.get("ok") is not True:
+                deny_err = deny_env.get("error") if isinstance(deny_env, dict) else None
+                if not isinstance(ok_env, dict) or p_ok.returncode != 0 or ok_env.get("ok") is not True:
                     div = f"ssh login failed on {srv}"
-                elif p_deny.returncode != 3 or deny_env.get("error", {}).get("code") != "FORWARDING_CAPABILITY_REQUIRED":
+                elif (
+                    not isinstance(deny_env, dict)
+                    or not isinstance(deny_err, dict)
+                    or p_deny.returncode != 3
+                    or deny_err.get("code") != "FORWARDING_CAPABILITY_REQUIRED"
+                ):
                     div = f"ssh ungranted forward not refused on {srv}"
             events.append({
                 "run": run_id,
