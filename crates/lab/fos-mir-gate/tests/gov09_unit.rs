@@ -685,6 +685,70 @@ line = 42
         .is_err()
     );
 
+    // 7. Regressions (MIR-3, MIR-4, MIR-5):
+    //    - FFI call taking a const `&str` argument must NOT lose its `extern "C"` const_ty.
+    //    - `FnOnce::call_once` with a known external `FnItem` (`std::fs::read_to_string`) must
+    //      still trigger `HostedApiEscape`.
+    //    - A decoy instantiation `helper(|| {})` must NOT suppress `UnresolvedOpaqueEdge` for
+    //      `helper(cb)`, and `two(|| {}, cb)` must NOT smear `F`'s closure onto `G`.
+    let mir345_src = write_file(
+        &dir,
+        "mir345.rs",
+        r#"#![feature(fn_traits)]
+unsafe extern "C" {
+    fn c_log(s: &str);
+}
+pub fn ffi_with_const_arg() {
+    unsafe { c_log("hi"); }
+}
+pub fn fn_once_hosted_escape() {
+    let f = std::fs::read_to_string;
+    let _ = core::ops::FnOnce::call_once(f, ("/etc/passwd",));
+}
+fn helper<F: FnOnce()>(f: F) { f(); }
+pub fn decoy_instantiation() { helper(|| {}); }
+pub fn opaque_via_decoy_helper(cb: fn()) { helper(cb); }
+fn two<F: FnOnce(), G: FnOnce()>(f: F, g: G) { f(); g(); }
+pub fn mixed_two_callbacks(cb: fn()) { two(|| {}, cb); }
+"#,
+    );
+    let mir345_rep = verify_source(&GateConfig {
+        source_path: mir345_src,
+        package: "fos-service-portable".into(),
+        ..GateConfig::default()
+    })
+    .expect("MIR-3/4/5 regression check must run");
+    assert!(
+        mir345_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::UnresolvedOpaqueEdge && f.detail.contains("c_log")),
+        "FFI call with const arg must emit UnresolvedOpaqueEdge: {:?}",
+        mir345_rep.findings
+    );
+    assert!(
+        mir345_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::HostedApiEscape && f.owner.contains("fn_once_hosted_escape")),
+        "FnOnce::call_once(std::fs::read_to_string, ...) must emit HostedApiEscape: {:?}",
+        mir345_rep.findings
+    );
+    assert!(
+        mir345_rep.findings.iter().any(|f| {
+            f.rule == Rule::UnresolvedOpaqueEdge && f.owner.contains("opaque_via_decoy_helper")
+        }),
+        "decoy generic instantiation must not suppress opaque helper(cb): {:?}",
+        mir345_rep.findings
+    );
+    assert!(
+        mir345_rep.findings.iter().any(|f| {
+            f.rule == Rule::UnresolvedOpaqueEdge && f.owner.contains("mixed_two_callbacks")
+        }),
+        "two(|| {{}}, cb) must not smear F's closure onto G: {:?}",
+        mir345_rep.findings
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -824,6 +888,225 @@ pub fn leaks_guard(a: &LockA) {
             .any(|f| f.rule == Rule::LockNotReleased && f.detail.contains("lock=LockA")),
         "expected LockNotReleased finding: {:?}",
         leak_report.findings
+    );
+
+    // 3b. Leaked guard via `MaybeUninit::new` or `Box::leak(Box::new(g))` must also fail
+    //     with `LockNotReleased`, while dropping a `Box::new(g)` normally stays clean.
+    let maybe_uninit_src = write_file(
+        &dir,
+        "leak_maybe_uninit.rs",
+        r#"
+pub struct LockA;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn leaks_via_maybe_uninit(a: &LockA) {
+    let g = a.lock();
+    let _ = core::mem::MaybeUninit::new(g);
+}
+"#,
+    );
+    let mu_report = verify_source(&GateConfig {
+        source_path: maybe_uninit_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("MaybeUninit lock leak check must run");
+    assert!(
+        mu_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockNotReleased && f.detail.contains("lock=LockA")),
+        "expected LockNotReleased via MaybeUninit::new: {:?}",
+        mu_report.findings
+    );
+
+    let box_leak_src = write_file(
+        &dir,
+        "leak_box.rs",
+        r#"
+pub struct LockA;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn leaks_via_box(a: &'static LockA) {
+    let b = Box::new(a.lock());
+    let _ = Box::leak(b);
+}
+"#,
+    );
+    let box_leak_report = verify_source(&GateConfig {
+        source_path: box_leak_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("Box::leak lock check must run");
+    assert!(
+        box_leak_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockNotReleased && f.detail.contains("lock=LockA")),
+        "expected LockNotReleased via Box::leak(Box::new(g)): {:?}",
+        box_leak_report.findings
+    );
+
+    let box_drop_src = write_file(
+        &dir,
+        "box_drop_clean.rs",
+        r#"
+pub struct LockA;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn clean_box_drop(a: &LockA) {
+    let b = Box::new(a.lock());
+    drop(b);
+}
+"#,
+    );
+    let box_drop_report = verify_source(&GateConfig {
+        source_path: box_drop_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("Box::new + drop clean check must run");
+    assert!(
+        !box_drop_report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockNotReleased),
+        "unexpected LockNotReleased on dropped Box<Guard>: {:?}",
+        box_drop_report.findings
+    );
+
+    // 3c. Regressions (MIR-1, MIR-2, MIR-6, MIR-8, MIR-9):
+    //     - `while` loop (`falseUnwind`) must not truncate CFG and hide LockOrderInversion/leak.
+    //     - `let _f: fn() -> u8 = noop;` must not misparse as Call terminator and skip the BB.
+    //     - `Box::into_raw`, `MaybeUninit::write`, and `Box::pin` leaks must emit LockNotReleased.
+    //     - Recursive self-deadlock / recursive inversion must emit LockOrderInversion.
+    //     - `Option::Some(a.lock())` clean drop passes while forgotten returned Option<Guard> leaks.
+    let mir_locks_src = write_file(
+        &dir,
+        "mir_lock_regressions.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+fn noop() -> u8 { 0 }
+
+pub fn loop_leak(a: &LockA, n: u32) {
+    let ga = a.lock();
+    let mut i = 0;
+    while i < n { i += 1; }
+    core::mem::forget(ga);
+}
+
+pub fn fn_arrow_stmt_leak(a: &LockA) {
+    let g = a.lock();
+    let _f: fn() -> u8 = noop;
+    let _ = std::fs::File::open("/etc/passwd");
+    core::mem::forget(g);
+}
+
+pub fn box_into_raw_leak(a: &'static LockA) {
+    let b = Box::new(a.lock());
+    let _ = Box::into_raw(b);
+}
+
+pub fn maybe_uninit_write_leak(a: &LockA) {
+    let mut m = core::mem::MaybeUninit::uninit();
+    m.write(a.lock());
+}
+
+pub fn box_pin_leak(a: &'static LockA) {
+    let p = Box::pin(a.lock());
+    core::mem::forget(p);
+}
+
+pub fn self_deadlock(a: &LockA, d: usize) {
+    let _g = a.lock();
+    if d > 0 {
+        self_deadlock(a, d - 1);
+    }
+}
+
+pub fn try_lock_opt<'a>(a: &'a LockA) -> Option<Guard<'a, LockA>> {
+    Some(a.lock())
+}
+
+pub fn clean_opt_guard(a: &LockA) {
+    let _g = try_lock_opt(a);
+}
+
+pub fn leaked_opt_guard(a: &LockA) {
+    let g = try_lock_opt(a);
+    core::mem::forget(g);
+}
+"#,
+    );
+    let mir_locks_rep = verify_source(&GateConfig {
+        source_path: mir_locks_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("MIR lock regression check must run");
+    for owner in [
+        "loop_leak",
+        "fn_arrow_stmt_leak",
+        "box_into_raw_leak",
+        "maybe_uninit_write_leak",
+        "box_pin_leak",
+        "leaked_opt_guard",
+    ] {
+        assert!(
+            mir_locks_rep
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::LockNotReleased && f.owner == owner),
+            "expected LockNotReleased in `{owner}`: {:?}",
+            mir_locks_rep.findings
+        );
+    }
+    assert!(
+        mir_locks_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::HostedApiEscape && f.owner == "fn_arrow_stmt_leak"),
+        "expected HostedApiEscape after `fn() -> u8` stmt: {:?}",
+        mir_locks_rep.findings
+    );
+    assert!(
+        mir_locks_rep.findings.iter().any(|f| {
+            f.rule == Rule::LockOrderInversion
+                && f.owner == "self_deadlock"
+                && f.detail.contains("LockA@")
+                && f.detail.contains(">LockA@")
+        }),
+        "expected recursive self-deadlock LockOrderInversion: {:?}",
+        mir_locks_rep.findings
+    );
+    assert!(
+        !mir_locks_rep.findings.iter().any(|f| {
+            f.rule == Rule::LockNotReleased
+                && (f.owner == "try_lock_opt" || f.owner == "clean_opt_guard")
+        }),
+        "clean Option<Guard> return/drop must not false-positive: {:?}",
+        mir_locks_rep.findings
     );
 
     // 4. Opaque indirect call summary declaring `lock:LockA` while holding `LockB`
@@ -1299,6 +1582,91 @@ line = 2
     assert_eq!(
         fos_mir_gate::json::parse(r#""café \uD83D\uDE00""#).expect("utf8 + surrogate"),
         fos_mir_gate::json::Value::Str("café 😀".into())
+    );
+
+    // 5. Regressions (MIR-2 diverging call unwind + MIR-10 forbid(unsafe_code) on ledgered site):
+    //    - A direct diverging call (`fail() -> !`) must still follow `unwind: bbN` and report
+    //      `LockNotReleased (path=unwind)` on a non-Drop guard.
+    //    - `#![forbid(unsafe_code)]` aborting compilation on an admitted + ledgered site must
+    //      return `Err(CompilationFailed)`, NEVER `passed` with 0 functions.
+    let div_unwind_src = write_file(
+        &dir,
+        "diverging_unwind.rs",
+        r#"
+pub struct RawLock;
+pub struct RawGuard;
+impl RawLock {
+    pub fn lock(&self) -> RawGuard { RawGuard }
+    pub fn unlock(&self, _g: RawGuard) {}
+}
+#[inline(never)]
+fn fail_now() -> ! { panic!("boom") }
+pub fn leaks_on_diverging_call(l: &RawLock, flag: bool) {
+    let g = l.lock();
+    if flag {
+        fail_now();
+    }
+    l.unlock(g);
+}
+"#,
+    );
+    let div_rep = verify_source(&GateConfig {
+        source_path: div_unwind_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("diverging unwind check must run");
+    assert!(
+        div_rep.findings.iter().any(|f| {
+            f.rule == Rule::LockNotReleased
+                && f.owner == "leaks_on_diverging_call"
+                && f.detail.contains("path=unwind")
+        }),
+        "expected unwind LockNotReleased across diverging call: {:?}",
+        div_rep.findings
+    );
+
+    let forbid_ledgered_src = write_file(
+        &dir,
+        "forbid_ledgered.rs",
+        r#"#![forbid(unsafe_code)]
+pub fn ok(p: *const u8) -> u8 {
+    let _: u32 = "type_error_aborts_before_mir";
+    unsafe { core::ptr::read_volatile(p) }
+}
+"#,
+    );
+    let forbid_ledger = write_file(
+        &dir,
+        "forbid_ledger.toml",
+        r#"
+schema = 1
+[[sites]]
+id = "SITE-FORBID-001"
+package = "fos-frame-mm"
+target_kind = "lib"
+target_name = "subject"
+path = "forbid_ledgered.rs"
+line = 4
+"#,
+    );
+    let allow2 = write_file(
+        &dir,
+        "unsafe_crates2.toml",
+        "schema = 1\n[[crates]]\npackage = \"fos-frame-mm\"\ntarget_kind = \"lib\"\ntarget_name = \"subject\"\n",
+    );
+    let forbid_res = verify_source(&GateConfig {
+        source_path: forbid_ledgered_src,
+        package: "fos-frame-mm".into(),
+        target_kind: "lib".into(),
+        target_name: "subject".into(),
+        unsafe_crates_path: Some(allow2),
+        unsafe_ledger_path: Some(forbid_ledger),
+        ..GateConfig::default()
+    });
+    assert!(
+        matches!(forbid_res, Err(ref u) if u.reason == "CompilationFailed"),
+        "aborted #![forbid(unsafe_code)] compile on ledgered site must return CompilationFailed, got: {forbid_res:?}"
     );
     assert!(fos_mir_gate::json::parse("\"raw\nctl\"").is_err());
     assert!(fos_mir_gate::json::parse("01").is_err());

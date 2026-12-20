@@ -103,6 +103,11 @@ pub enum MirStmt {
         src: usize,
         span: Span,
     },
+    AssignAggregate {
+        dst: usize,
+        moved_srcs: Vec<usize>,
+        span: Span,
+    },
     AssignOther {
         dst: usize,
         span: Option<Span>,
@@ -418,7 +423,8 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
                     || next_trim.starts_with("// + span:")
                     || next_trim.starts_with("// + const_:")
                 {
-                    if let Some(rest) = next_trim.strip_prefix("// + const_: Const { ty: ")
+                    if const_ty.is_none()
+                        && let Some(rest) = next_trim.strip_prefix("// + const_: Const { ty: ")
                         && let Some((ty_part, _)) = rest.split_once(", val:")
                     {
                         const_ty = Some(normalize_mir_paths(ty_part.trim(), strip_prefix));
@@ -836,6 +842,14 @@ fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
                 span: span.clone(),
             };
         }
+        let moved_srcs = extract_moved_locals(rhs);
+        if !moved_srcs.is_empty() {
+            return MirStmt::AssignAggregate {
+                dst,
+                moved_srcs,
+                span: span.clone(),
+            };
+        }
         return MirStmt::AssignOther {
             dst,
             span: (span.line > 0).then(|| span.clone()),
@@ -867,26 +881,28 @@ fn parse_terminator(
     {
         return Some(MirTerminator::Goto { target: bb });
     }
+    if let Some(rest) = clean
+        .strip_prefix("falseUnwind -> ")
+        .or_else(|| clean.strip_prefix("falseEdge -> "))
+        && let Some((Some(real_bb), _)) = parse_arrow_targets(rest)
+    {
+        return Some(MirTerminator::Goto { target: real_bb });
+    }
     if clean.starts_with("switchInt(") {
         let targets = extract_all_bb_refs(clean);
         return Some(MirTerminator::SwitchInt { targets });
     }
     if clean.starts_with("assert(")
         && let Some((_, arrow_part)) = clean.rsplit_once(" -> ")
+        && let Some((Some(target), unwind_bb)) = parse_arrow_targets(arrow_part)
     {
-        let (ret, unw) = parse_arrow_targets(arrow_part);
-        if let Some(target) = ret {
-            return Some(MirTerminator::Assert {
-                target,
-                unwind_bb: unw,
-            });
-        }
+        return Some(MirTerminator::Assert { target, unwind_bb });
     }
     if let Some(rest) = clean.strip_prefix("drop(")
         && let Some((local_part, arrow_part)) = rest.split_once(") -> ")
         && let Some(local) = parse_local_id(local_part.trim())
+        && let Some((return_bb, unwind_bb)) = parse_arrow_targets(arrow_part)
     {
-        let (return_bb, unwind_bb) = parse_arrow_targets(arrow_part);
         return Some(MirTerminator::Drop {
             local,
             return_bb,
@@ -896,8 +912,8 @@ fn parse_terminator(
     }
     if clean.starts_with("asm!(")
         && let Some((asm_part, arrow_part)) = clean.rsplit_once(" -> ")
+        && let Some((return_bb, unwind_bb)) = parse_arrow_targets(arrow_part)
     {
-        let (return_bb, unwind_bb) = parse_arrow_targets(arrow_part);
         let template = extract_asm_template(asm_part);
         return Some(MirTerminator::InlineAsm {
             template,
@@ -907,8 +923,9 @@ fn parse_terminator(
         });
     }
     // Function call terminator: `[dst = ] callee(args) -> ...`
-    if let Some((call_lhs, arrow_part)) = clean.rsplit_once(" -> ") {
-        let (return_bb, unwind_bb) = parse_arrow_targets(arrow_part);
+    if let Some((call_lhs, arrow_part)) = clean.rsplit_once(" -> ")
+        && let Some((return_bb, unwind_bb)) = parse_arrow_targets(arrow_part)
+    {
         let (dst, call_expr) = if let Some((lhs, rhs)) = call_lhs.split_once(" = ")
             && let Some(id) = parse_local_id(lhs.trim())
         {
@@ -917,10 +934,13 @@ fn parse_terminator(
             (None, call_lhs.trim())
         };
         if let Some((callee_raw, args_str)) = split_call_callee_args(call_expr) {
-            let args = parse_call_args(args_str);
+            let mut args = parse_call_args(args_str);
             let callee_norm =
                 strip_leading_path_dirs_in_spans(&normalize_mir_paths(callee_raw, strip_prefix));
-            let target = classify_call_target(&callee_norm, &args, const_ty);
+            let (target, strip_receiver) = classify_call_target(&callee_norm, &args, const_ty);
+            if strip_receiver && !args.is_empty() {
+                args.remove(0);
+            }
             return Some(MirTerminator::Call {
                 dst,
                 target,
@@ -938,23 +958,29 @@ fn classify_call_target(
     callee_norm: &str,
     args: &[CallArg],
     const_ty: Option<String>,
-) -> CallTarget {
+) -> (CallTarget, bool) {
     // 1. Indirect call through a local variable (`move _3()`, `copy _3()`, `_3()`).
     if let Some(rest) = callee_norm
         .strip_prefix("move ")
         .or_else(|| callee_norm.strip_prefix("copy "))
     {
         if let Some(local) = parse_local_id(rest.trim()) {
-            return CallTarget::Indirect {
-                local: Some(local),
-                raw: callee_norm.to_owned(),
-            };
+            return (
+                CallTarget::Indirect {
+                    local: Some(local),
+                    raw: callee_norm.to_owned(),
+                },
+                false,
+            );
         }
     } else if let Some(local) = parse_local_id(callee_norm) {
-        return CallTarget::Indirect {
-            local: Some(local),
-            raw: callee_norm.to_owned(),
-        };
+        return (
+            CallTarget::Indirect {
+                local: Some(local),
+                raw: callee_norm.to_owned(),
+            },
+            false,
+        );
     }
 
     // 2. Generic / impl FnOnce / FnMut / Fn trait dispatch (`<F as FnOnce<...>>::call_once`).
@@ -969,14 +995,44 @@ fn classify_call_target(
             || callee_norm.ends_with("::call_mut")
             || callee_norm.ends_with("::call"))
     {
+        // When rustc lowers `FnOnce::call_once(std::fs::read_to_string, ...)` directly,
+        // the Self type in `<Self as FnOnce<...>>::call_once` is already a concrete fn-item
+        // (`fn(...) -> ... {path::to::fn}`), while arg 0 is a ZST `const` rather than a local.
+        // Unwrap concrete fn-items directly into `Direct` / `Ffi` and drop the ZST receiver arg.
+        if let Some(self_ty) = extract_trait_call_self_ty(callee_norm)
+            && !self_ty.contains("dyn ")
+            && let Some(fn_name) = extract_fn_item_from_ty(self_ty)
+        {
+            if is_foreign_extern_abi(self_ty) {
+                return (
+                    CallTarget::Ffi {
+                        symbol: strip_generics(&fn_name),
+                        const_ty: self_ty.to_owned(),
+                    },
+                    true,
+                );
+            }
+            let generic_args = extract_generic_args(&fn_name);
+            return (
+                CallTarget::Direct {
+                    callee: fn_name,
+                    generic_args,
+                    const_ty: Some(self_ty.to_owned()),
+                },
+                true,
+            );
+        }
         let receiver_local = match args.first() {
             Some(CallArg::MoveLocal(id) | CallArg::CopyLocal(id)) => Some(*id),
             _ => None,
         };
-        return CallTarget::GenericFnTrait {
-            trait_call: callee_norm.to_owned(),
-            receiver_local,
-        };
+        return (
+            CallTarget::GenericFnTrait {
+                trait_call: callee_norm.to_owned(),
+                receiver_local,
+            },
+            false,
+        );
     }
 
     // 3. External FFI symbol (`extern "C" fn(...)` / `unsafe extern "C" fn(...)`).
@@ -984,19 +1040,67 @@ fn classify_call_target(
     if let Some(ref ty) = const_ty
         && is_foreign_extern_abi(ty)
     {
-        return CallTarget::Ffi {
-            symbol: strip_generics(callee_norm),
-            const_ty: ty.clone(),
-        };
+        return (
+            CallTarget::Ffi {
+                symbol: strip_generics(callee_norm),
+                const_ty: ty.clone(),
+            },
+            false,
+        );
     }
 
     // 4. Direct or monomorphized generic call.
     let generic_args = extract_generic_args(callee_norm);
-    CallTarget::Direct {
-        callee: callee_norm.to_owned(),
-        generic_args,
-        const_ty,
+    (
+        CallTarget::Direct {
+            callee: callee_norm.to_owned(),
+            generic_args,
+            const_ty,
+        },
+        false,
+    )
+}
+
+pub fn extract_trait_call_self_ty(callee: &str) -> Option<&str> {
+    let bytes = callee.as_bytes();
+    if bytes.first().copied() != Some(b'<') {
+        return None;
     }
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(callee, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(callee, i) {
+            i = next;
+            continue;
+        }
+        if angle == 0 && paren == 0 && brace == 0 && bytes[i..].starts_with(b" as ") {
+            let self_ty = callee[1..i].trim();
+            return (!self_ty.is_empty()).then_some(self_ty);
+        }
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' if !is_arrow_gt(bytes, i) => {
+                if angle == 0 {
+                    return None;
+                }
+                angle -= 1;
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        let ch = callee[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
 }
 
 fn is_foreign_extern_abi(ty: &str) -> bool {
@@ -1126,17 +1230,35 @@ pub fn extract_closure_key(text: &str) -> Option<String> {
 }
 
 fn extract_fn_item_from_ty(ty: &str) -> Option<String> {
-    // Matches `fn(...) -> ... {path::to::func}` or `unsafe fn(...) {func}`
-    if !ty.contains("fn(") {
+    // Matches `fn(...) -> ... {path::to::func}` or `unsafe fn(...) {func}`,
+    // balancing nested `{...}` (e.g. `fn() {helper::<{closure@...}>}`).
+    let trimmed = ty.trim();
+    if !trimmed.contains("fn(") || !trimmed.ends_with('}') {
         return None;
     }
-    let open = ty.rfind('{')?;
-    let close = ty.rfind('}')?;
+    let bytes = trimmed.as_bytes();
+    let close = bytes.len() - 1;
+    let mut depth = 0usize;
+    let mut open = None;
+    for i in (0..=close).rev() {
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open = open?;
     if close <= open + 1 {
         return None;
     }
-    let inner = ty[open + 1..close].trim();
-    if inner.is_empty() || inner.starts_with("closure@") {
+    let inner = trimmed[open + 1..close].trim();
+    if inner.is_empty() || inner.starts_with("closure@") || inner.contains(';') {
         return None;
     }
     Some(inner.to_owned())
@@ -1241,6 +1363,10 @@ fn parse_call_args(args_str: &str) -> Vec<CallArg> {
             out.push(CallArg::CopyLocal(id));
         } else if let Some(ord) = extract_atomic_ordering(t) {
             out.push(CallArg::Ordering(ord));
+        } else if let Some(fn_name) =
+            extract_fn_item_from_ty(t).or_else(|| extract_fn_item_from_const(t))
+        {
+            out.push(CallArg::FnItem(fn_name));
         } else if !t.starts_with("const ")
             && !t.contains(' ')
             && t.chars()
@@ -1295,27 +1421,105 @@ fn extract_ref_root_local(rhs: &str) -> Option<usize> {
     None
 }
 
-fn parse_arrow_targets(arrow: &str) -> (Option<usize>, Option<usize>) {
-    let trimmed = arrow.trim();
-    if let Some(bb) = parse_bb_ref(trimmed) {
-        return (Some(bb), None);
-    }
-    let mut ret = None;
-    let mut unw = None;
-    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        for part in inner.split(',') {
-            let p = part.trim();
-            if let Some(r) = p
-                .strip_prefix("return: ")
-                .or_else(|| p.strip_prefix("success: "))
-            {
-                ret = parse_bb_ref(r.trim());
-            } else if let Some(u) = p.strip_prefix("unwind: ") {
-                unw = parse_bb_ref(u.trim());
+fn extract_moved_locals(rhs: &str) -> Vec<usize> {
+    // Extract direct local moves (`move _N`) inside aggregate/tuple/enum/struct rvalues
+    // while ignoring string/char literals and field/deref projections (`move (*_N)`, `move _N.0`).
+    let bytes = rhs.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(rhs, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(rhs, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i..].starts_with(b"move _")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            let start = i + 6;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                let next_byte = bytes.get(end).copied();
+                let is_whole_local = !matches!(next_byte, Some(b'.' | b'[' | b'_'))
+                    && !next_byte.is_some_and(|b| b.is_ascii_alphanumeric());
+                if is_whole_local
+                    && let Ok(id) = rhs[start..end].parse::<usize>()
+                    && !out.contains(&id)
+                {
+                    out.push(id);
+                }
+                i = end;
+                continue;
             }
         }
+        let ch = rhs[i..].chars().next().unwrap();
+        i += ch.len_utf8();
     }
-    (ret, unw)
+    out
+}
+
+fn is_valid_unwind_action(s: &str) -> bool {
+    parse_bb_ref(s).is_some()
+        || matches!(s, "continue" | "unreachable" | "cleanup")
+        || s.starts_with("terminate(")
+}
+
+fn parse_arrow_targets(arrow: &str) -> Option<(Option<usize>, Option<usize>)> {
+    let trimmed = arrow.trim();
+    if let Some(bb) = parse_bb_ref(trimmed) {
+        return Some((Some(bb), None));
+    }
+    if let Some(u) = trimmed.strip_prefix("unwind: ") {
+        let u = u.trim();
+        if is_valid_unwind_action(u) {
+            return Some((None, parse_bb_ref(u)));
+        }
+        return None;
+    }
+    if let Some(u) = trimmed.strip_prefix("unwind ") {
+        let u = u.trim();
+        if is_valid_unwind_action(u) {
+            return Some((None, parse_bb_ref(u)));
+        }
+        return None;
+    }
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let mut ret = None;
+    let mut unw = None;
+    let mut saw_any = false;
+    for part in split_top_level(inner, ',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        if let Some(r) = p
+            .strip_prefix("return: ")
+            .or_else(|| p.strip_prefix("success: "))
+            .or_else(|| p.strip_prefix("real: "))
+        {
+            ret = Some(parse_bb_ref(r.trim())?);
+        } else if let Some(u) = p
+            .strip_prefix("unwind: ")
+            .or_else(|| p.strip_prefix("unwind "))
+        {
+            let u = u.trim();
+            if !is_valid_unwind_action(u) {
+                return None;
+            }
+            unw = parse_bb_ref(u);
+        } else {
+            let im = p.strip_prefix("imaginary: ")?;
+            let _ = parse_bb_ref(im.trim())?;
+        }
+    }
+    saw_any.then_some((ret, unw))
 }
 
 fn parse_bb_ref(s: &str) -> Option<usize> {

@@ -238,12 +238,23 @@ pub fn verify_source(config: &GateConfig) -> Result<AnalysisReport, GateUnavaila
         expected_receipt: config.expected_receipt.clone(),
     };
 
-    Ok(run_analysis(
+    let report = run_analysis(
         &analysis_input,
         &policy,
         &unsafe_diags,
         &functions,
-    ))
+    );
+
+    // A non-zero rustc exit (e.g. `#![forbid(unsafe_code)]` aborting before MIR dump
+    // on an admitted/ledgered site, or another compile error alongside an unsafe error)
+    // must NEVER return `passed` with unanalyzed MIR.
+    if !output.status.success() && report.passed() {
+        return Err(GateUnavailable {
+            reason: "CompilationFailed".to_owned(),
+        });
+    }
+
+    Ok(report)
 }
 
 fn collect_mir_functions(
