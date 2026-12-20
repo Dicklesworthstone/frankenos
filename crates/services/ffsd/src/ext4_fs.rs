@@ -194,7 +194,18 @@ impl InodeDisk {
         let flags = get_u32(buf, 0x20);
 
         let mut extents = Vec::new();
-        if (flags & EXT4_EXTENTS_FL) != 0 {
+        if (flags & EXT4_EXTENTS_FL) == 0 {
+            return Err(FfsdError::CorruptSuperblock(format!(
+                "unsupported non-extent ext4 inode (flags=0x{flags:08x})"
+            )));
+        }
+        let is_reg = (mode & 0xF000) == EXT4_S_IFREG;
+        if is_reg && get_u32(buf, 0x6C) != 0 {
+            return Err(FfsdError::CorruptSuperblock(
+                "unsupported 64-bit ext4 file size (i_size_high != 0)".into(),
+            ));
+        }
+        {
             let eb = 0x28;
             let magic = get_u16(buf, eb);
             if magic != EXT4_EXTENT_MAGIC {
@@ -377,7 +388,7 @@ impl Ext4Volume {
             || blocks_per_group != EXT4_BLOCKS_PER_GROUP
             || inodes_per_group != EXT4_INODES_PER_GROUP
             || inode_size != EXT4_INODE_SIZE
-            || (feature_incompat & !supported_incompat) != 0
+            || feature_incompat != supported_incompat
         {
             return Err(FfsdError::CorruptSuperblock(format!(
                 "unsupported ext4 geometry blocks={sb_blocks}/{block_count} inodes={sb_inodes} log_bs={log_block_size} isize={inode_size} incompat={feature_incompat:#x}"
@@ -985,11 +996,38 @@ impl Ext4Volume {
         }
 
         // Grow directory by 1 new 4 KiB block!
+        if !dir_inode.size.is_multiple_of(BLOCK_SIZE as u32) {
+            return Err(FfsdError::CorruptSuperblock(
+                "corrupt directory inode size not aligned to block size".into(),
+            ));
+        }
+        let new_size = dir_inode
+            .size
+            .checked_add(BLOCK_SIZE as u32)
+            .ok_or_else(|| FfsdError::Io("directory inode size overflow".into()))?;
+        let new_blocks_512 = dir_inode
+            .blocks_512
+            .checked_add((BLOCK_SIZE / 512) as u32)
+            .ok_or_else(|| FfsdError::Io("directory inode blocks_512 overflow".into()))?;
+        let next_logical = dir_inode.size / (BLOCK_SIZE as u32);
+        if let Some(last) = dir_inode.extents.last() {
+            let last_end = last
+                .logical_block
+                .checked_add(u32::from(last.len))
+                .ok_or_else(|| {
+                    FfsdError::CorruptSuperblock("directory extent logical range overflow".into())
+                })?;
+            if next_logical < last_end {
+                return Err(FfsdError::CorruptSuperblock(
+                    "corrupt directory extents exceed inode size".into(),
+                ));
+            }
+        }
         let new_extents = self.alloc_blocks(1)?;
         let new_blk = new_extents[0].phys_start;
-        let next_logical = dir_inode.size / (BLOCK_SIZE as u32);
         if let Some(last) = dir_inode.extents.last_mut()
-            && last.phys_start + u32::from(last.len) == new_blk
+            && last.logical_block.checked_add(u32::from(last.len)) == Some(next_logical)
+            && last.phys_start.checked_add(u32::from(last.len)) == Some(new_blk)
             && last.len < EXT4_MAX_INIT_EXTENT_LEN
         {
             last.len += 1;
@@ -1006,8 +1044,8 @@ impl Ext4Volume {
                 phys_start: new_blk,
             });
         }
-        dir_inode.size += BLOCK_SIZE as u32;
-        dir_inode.blocks_512 += (BLOCK_SIZE / 512) as u32;
+        dir_inode.size = new_size;
+        dir_inode.blocks_512 = new_blocks_512;
         dir_inode.mtime = self.clock;
         dir_inode.ctime = self.clock;
 
@@ -1182,7 +1220,19 @@ impl Ext4Volume {
             if existing.kind != EntryKind::File {
                 return Err(FfsdError::Io(format!("`{path}` is a directory")));
             }
+            if existing.ino < EXT4_GOOD_OLD_FIRST_INO {
+                return Err(FfsdError::CorruptSuperblock(format!(
+                    "refusing to overwrite reserved inode {} at `{path}`",
+                    existing.ino
+                )));
+            }
             let mut inode = self.read_inode(existing.ino)?;
+            if !inode.is_reg() {
+                return Err(FfsdError::CorruptSuperblock(format!(
+                    "`{path}` inode {} is not a regular file",
+                    existing.ino
+                )));
+            }
             let old_extents = std::mem::take(&mut inode.extents);
             let old_blocks_count: usize = old_extents.iter().map(|e| usize::from(e.len)).sum();
             let new_extents = match self.alloc_blocks(blocks_needed) {
@@ -1339,8 +1389,7 @@ impl Ext4Volume {
                 }
                 let take = (total - byte_start).min(BLOCK_SIZE);
                 let phys_blk = (ext.phys_start + off) as usize;
-                out[byte_start..byte_start + take]
-                    .copy_from_slice(&self.blocks[phys_blk][..take]);
+                out[byte_start..byte_start + take].copy_from_slice(&self.blocks[phys_blk][..take]);
             }
         }
         Ok(out)
@@ -1387,7 +1436,19 @@ impl Ext4Volume {
         if entry.kind == EntryKind::Directory {
             return Err(FfsdError::Io(format!("`{path}` is a directory; use rmdir")));
         }
+        if entry.ino < EXT4_GOOD_OLD_FIRST_INO {
+            return Err(FfsdError::CorruptSuperblock(format!(
+                "refusing to unlink reserved inode {} at `{path}`",
+                entry.ino
+            )));
+        }
         let inode = self.read_inode(entry.ino)?;
+        if !inode.is_reg() {
+            return Err(FfsdError::CorruptSuperblock(format!(
+                "`{path}` inode {} is not a regular file",
+                entry.ino
+            )));
+        }
         let _ = self.remove_dir_entry(parent_ino, name)?;
         self.free_extents(&inode.extents);
         self.free_inode(entry.ino)?;
@@ -1405,11 +1466,23 @@ impl Ext4Volume {
         if entry.kind != EntryKind::Directory {
             return Err(FfsdError::Io(format!("`{path}` is not a directory")));
         }
+        if entry.ino < EXT4_GOOD_OLD_FIRST_INO {
+            return Err(FfsdError::CorruptSuperblock(format!(
+                "refusing to rmdir reserved inode {} at `{path}`",
+                entry.ino
+            )));
+        }
+        let inode = self.read_inode(entry.ino)?;
+        if !inode.is_dir() {
+            return Err(FfsdError::CorruptSuperblock(format!(
+                "`{path}` inode {} is not a directory",
+                entry.ino
+            )));
+        }
         let children = self.read_dir_entries_from_inode(entry.ino)?;
         if children.iter().any(|e| e.name != "." && e.name != "..") {
             return Err(FfsdError::Io(format!("directory not empty: {path}")));
         }
-        let inode = self.read_inode(entry.ino)?;
         let _ = self.remove_dir_entry(parent_ino, name)?;
         self.free_extents(&inode.extents);
         self.free_inode(entry.ino)?;
@@ -1429,6 +1502,21 @@ impl Ext4Volume {
         let Some(src_entry) = self.lookup_in_dir(src_parent, src_name)? else {
             return Err(FfsdError::Io(format!("source not found: {src}")));
         };
+        if src_entry.ino < EXT4_GOOD_OLD_FIRST_INO {
+            return Err(FfsdError::CorruptSuperblock(format!(
+                "refusing to rename reserved inode {} at `{src}`",
+                src_entry.ino
+            )));
+        }
+        let src_inode = self.read_inode(src_entry.ino)?;
+        if (src_entry.kind == EntryKind::Directory && !src_inode.is_dir())
+            || (src_entry.kind == EntryKind::File && !src_inode.is_reg())
+        {
+            return Err(FfsdError::CorruptSuperblock(format!(
+                "source `{src}` inode {} mode mismatches directory entry type",
+                src_entry.ino
+            )));
+        }
         if src_parent == dst_parent && src_name == dst_name {
             return Ok(());
         }
@@ -1485,7 +1573,19 @@ impl Ext4Volume {
                     "cannot replace regular file `{dst}` with directory"
                 )));
             }
+            if existing_dst.ino < EXT4_GOOD_OLD_FIRST_INO {
+                return Err(FfsdError::CorruptSuperblock(format!(
+                    "refusing to overwrite reserved inode {} at `{dst}`",
+                    existing_dst.ino
+                )));
+            }
             let old_inode = self.read_inode(existing_dst.ino)?;
+            if !old_inode.is_reg() {
+                return Err(FfsdError::CorruptSuperblock(format!(
+                    "destination `{dst}` inode {} is not a regular file",
+                    existing_dst.ino
+                )));
+            }
             let (dst_blk, dst_off) = self
                 .find_dir_entry_offset(dst_parent, dst_name)?
                 .ok_or_else(|| {
@@ -1579,6 +1679,22 @@ impl Ext4Volume {
                 )));
             }
             let dir_pblocks = inode.phys_blocks();
+            let mut expected_dir_logical = 0u32;
+            for ext in &inode.extents {
+                if ext.logical_block != expected_dir_logical {
+                    return Err(FfsdError::OracleViolation(format!(
+                        "directory inode {dir_ino} has non-contiguous logical extent {} (expected {expected_dir_logical})",
+                        ext.logical_block
+                    )));
+                }
+                expected_dir_logical = expected_dir_logical
+                    .checked_add(u32::from(ext.len))
+                    .ok_or_else(|| {
+                        FfsdError::OracleViolation(format!(
+                            "directory inode {dir_ino} logical extent overflow"
+                        ))
+                    })?;
+            }
             if u32::try_from(dir_pblocks.len() * (BLOCK_SIZE / 512)).unwrap_or(u32::MAX)
                 != inode.blocks_512
             {
@@ -1643,6 +1759,13 @@ impl Ext4Volume {
                                 return Err(FfsdError::OracleViolation(format!(
                                     "file entry points to non-regular inode {}",
                                     e.ino
+                                )));
+                            }
+                            let max_file_bytes = u64::from(self.block_count) * (BLOCK_SIZE as u64);
+                            if u64::from(finode.size) > max_file_bytes {
+                                return Err(FfsdError::OracleViolation(format!(
+                                    "file inode {} size {} exceeds volume capacity {}",
+                                    e.ino, finode.size, max_file_bytes
                                 )));
                             }
                             let pblocks = finode.phys_blocks();

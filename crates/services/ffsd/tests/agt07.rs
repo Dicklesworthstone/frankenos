@@ -28,7 +28,8 @@ fn default_checks() -> BTreeSet<String> {
 
 #[test]
 fn fos_nyqv_sibling_fork_index_isolation_and_auto_checkpoint_policy() {
-    let mut reg = WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
+    let mut reg =
+        WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
     reg.fork_workspace("ws-1", 10, 101, 65_536).unwrap();
     reg.fork_workspace("ws-2", 20, 202, 65_536).unwrap();
 
@@ -43,26 +44,37 @@ fn fos_nyqv_sibling_fork_index_isolation_and_auto_checkpoint_policy() {
         .write_at(".git/index", 0, b"GIT-INDEX-WS1")
         .unwrap();
     assert_eq!(
-        reg.workspace("ws-2").unwrap().branch.read_file(".git/index").unwrap(),
+        reg.workspace("ws-2")
+            .unwrap()
+            .branch
+            .read_file(".git/index")
+            .unwrap(),
         b"GIT-INDEX-V0"
     );
     assert_eq!(
-        reg.target_files().get(".git/index").map(|(_, d)| d.as_slice()),
+        reg.target_files()
+            .get(".git/index")
+            .map(|(_, d)| d.as_slice()),
         Some(b"GIT-INDEX-V0".as_slice())
     );
 
     // Regression: bulk_delete with a missing path fails atomically without deleting earlier paths
     // or creating a spurious checkpoint.
     let cp_count_before = reg.workspace("ws-2").unwrap().checkpoints.len();
-    assert!(reg
-        .bulk_delete("ws-2", &["tmp/a.txt", "tmp/does_not_exist.txt"])
-        .is_err());
+    assert!(
+        reg.bulk_delete("ws-2", &["tmp/a.txt", "tmp/does_not_exist.txt"])
+            .is_err()
+    );
     assert_eq!(
         reg.workspace("ws-2").unwrap().checkpoints.len(),
         cp_count_before
     );
     assert_eq!(
-        reg.workspace("ws-2").unwrap().branch.read_file("tmp/a.txt").unwrap(),
+        reg.workspace("ws-2")
+            .unwrap()
+            .branch
+            .read_file("tmp/a.txt")
+            .unwrap(),
         b"a"
     );
 
@@ -73,12 +85,19 @@ fn fos_nyqv_sibling_fork_index_isolation_and_auto_checkpoint_policy() {
         .expect("bulk delete must take auto-checkpoint");
     assert_eq!(cp.trigger, "bulk_delete");
     assert!(cp.files.contains_key("tmp/a.txt"));
-    assert!(reg.workspace("ws-2").unwrap().branch.read_file("tmp/a.txt").is_err());
+    assert!(
+        reg.workspace("ws-2")
+            .unwrap()
+            .branch
+            .read_file("tmp/a.txt")
+            .is_err()
+    );
 }
 
 #[test]
 fn fos_pth3_revoked_shared_target_lease_blocks_promotion_and_undo_discard() {
-    let mut reg = WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
+    let mut reg =
+        WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
     reg.fork_workspace("ws-1", 10, 101, 65_536).unwrap();
     let lease = reg
         .fencer_mut()
@@ -93,7 +112,9 @@ fn fos_pth3_revoked_shared_target_lease_blocks_promotion_and_undo_discard() {
     reg.propose_merge("p-1", "ws-1").unwrap();
     reg.run_checks("p-1", default_checks(), false).unwrap();
     assert_eq!(reg.workspace("ws-1").unwrap().checkpoints.len(), 1);
-    let cp_id = reg.workspace("ws-1").unwrap().checkpoints[0].checkpoint_id.clone();
+    let cp_id = reg.workspace("ws-1").unwrap().checkpoints[0]
+        .checkpoint_id
+        .clone();
 
     // Revoke shared-target lease BEFORE promotion!
     reg.fencer_mut().revoke_lease(lease.token).unwrap();
@@ -103,7 +124,11 @@ fn fos_pth3_revoked_shared_target_lease_blocks_promotion_and_undo_discard() {
         reg.promote_proposal("p-1", lease.token, 10, 101, None),
         Err(WorkspaceError::LeaseFenceRefused(_))
     ));
-    assert_eq!(reg.target_head_digest(), head_before, "target must not move under stale lease");
+    assert_eq!(
+        reg.target_head_digest(),
+        head_before,
+        "target must not move under stale lease"
+    );
 
     assert!(matches!(
         reg.discard_undo_checkpoint("ws-1", &cp_id, lease.token, 10, 101),
@@ -131,11 +156,44 @@ fn fos_pth3_revoked_shared_target_lease_blocks_promotion_and_undo_discard() {
     ));
     assert_eq!(reg.target_head_digest(), head_before);
     assert_eq!(reg.workspace("ws-1").unwrap().checkpoints.len(), 1);
+
+    // Batch N31 (F1/F2):
+    // (a) Cross-workspace caller holding a valid lease on `repo/main/**` MUST NOT discard
+    //     another workspace's undo checkpoint (`ws-1` is owned by region 10 / thread 101).
+    let other_ws_lease = reg
+        .fencer_mut()
+        .acquire_lease("s-other", "k-other", 20, 202, "repo/main/**", 100)
+        .unwrap();
+    assert!(matches!(
+        reg.discard_undo_checkpoint("ws-1", &cp_id, other_ws_lease.token, 20, 202),
+        Err(WorkspaceError::LeaseFenceRefused(_))
+    ));
+    assert_eq!(reg.workspace("ws-1").unwrap().checkpoints.len(), 1);
+    reg.fencer_mut()
+        .release_lease(other_ws_lease.token)
+        .unwrap();
+
+    // (b) `promote_proposal` MUST authorize every modified target path, not just `HEAD`:
+    //     a lease covering only `repo/main/HEAD` cannot bypass a foreign lease on `repo/main/src/**`!
+    let head_only_lease = reg
+        .fencer_mut()
+        .acquire_lease("s-head", "k-head", 10, 101, "repo/main/HEAD", 100)
+        .unwrap();
+    let _src_lease = reg
+        .fencer_mut()
+        .acquire_lease("s-src", "k-src", 30, 303, "repo/main/src/**", 100)
+        .unwrap();
+    assert!(matches!(
+        reg.promote_proposal("p-1", head_only_lease.token, 10, 101, None),
+        Err(WorkspaceError::LeaseFenceRefused(_))
+    ));
+    assert_eq!(reg.target_head_digest(), head_before);
 }
 
 #[test]
 fn fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cuts() {
-    let mut reg = WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
+    let mut reg =
+        WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
     reg.register_merge_driver("audit.log", MergeDriverKind::AppendOnly);
     reg.register_merge_driver("flags.bin", MergeDriverKind::RangeOverlay);
 
@@ -179,14 +237,26 @@ fn fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cut
     // Power cut BEFORE root switch leaves target completely unchanged!
     let head0 = reg.target_head_digest().to_string();
     let pre = reg
-        .promote_proposal("p-1", l1.token, 10, 101, Some(SwitchPowerCut::BeforeRootSwitch))
+        .promote_proposal(
+            "p-1",
+            l1.token,
+            10,
+            101,
+            Some(SwitchPowerCut::BeforeRootSwitch),
+        )
         .unwrap();
     assert!(pre.rolled_back_before_switch);
     assert_eq!(reg.target_head_digest(), head0);
 
     // Power cut AFTER root switch commits atomically AND blocks duplicate promotion!
     let post = reg
-        .promote_proposal("p-1", l1.token, 10, 101, Some(SwitchPowerCut::AfterRootSwitch))
+        .promote_proposal(
+            "p-1",
+            l1.token,
+            10,
+            101,
+            Some(SwitchPowerCut::AfterRootSwitch),
+        )
         .unwrap();
     assert!(!post.rolled_back_before_switch);
     assert_ne!(reg.target_head_digest(), head0);
@@ -223,13 +293,17 @@ fn fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cut
     let prop2 = reg.propose_merge("p-2", "ws-2").unwrap();
     assert_eq!(prop2.drivers_used.len(), 2);
     assert_eq!(prop2.merged_files["audit.log"].1, b"seed\none\ntwo\n");
-    assert_eq!(prop2.merged_files["flags.bin"].1, vec![0, 0xAA, 0, 0, 0, 0xBB, 0, 0]);
+    assert_eq!(
+        prop2.merged_files["flags.bin"].1,
+        vec![0, 0xAA, 0, 0, 0, 0xBB, 0, 0]
+    );
     reg.run_checks("p-2", default_checks(), false).unwrap();
 
     // Owner replaces check manifest AFTER scratch merge -> forces revalidation & zero ref movement!
     let mut v2_checks = default_checks();
     v2_checks.insert("integration".to_string());
-    reg.update_check_manifest("owner:main", v2_checks.clone()).unwrap();
+    reg.update_check_manifest("owner:main", v2_checks.clone())
+        .unwrap();
     let head1 = reg.target_head_digest().to_string();
     assert!(matches!(
         reg.promote_proposal("p-2", l2.token, 20, 202, None),
@@ -241,8 +315,10 @@ fn fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cut
     reg.propose_merge("p-2-reval", "ws-2").unwrap();
     // Regression: once `run_checks` observes a mutated check working copy, a later
     // `run_checks(..., false)` cannot silently clear the tamper latch!
-    reg.run_checks("p-2-reval", v2_checks.clone(), true).unwrap();
-    reg.run_checks("p-2-reval", v2_checks.clone(), false).unwrap();
+    reg.run_checks("p-2-reval", v2_checks.clone(), true)
+        .unwrap();
+    reg.run_checks("p-2-reval", v2_checks.clone(), false)
+        .unwrap();
     assert!(matches!(
         reg.promote_proposal("p-2-reval", l2.token, 20, 202, None),
         Err(WorkspaceError::CheckWorkingCopyMutated)
@@ -258,7 +334,8 @@ fn fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cut
 
 #[test]
 fn fos_fytb_stalled_seal_custody_survival_and_e2e_harness() {
-    let mut reg = WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
+    let mut reg =
+        WorkspaceRegistry::new("repo/main", sample_base(), "owner:main", default_checks());
     reg.fork_workspace("ws-seal", 30, 303, 65_536).unwrap();
     reg.workspace_mut("ws-seal")
         .unwrap()
@@ -271,15 +348,19 @@ fn fos_fytb_stalled_seal_custody_survival_and_e2e_harness() {
         .unwrap();
     assert_eq!(stalled.phase, SealPhase::FrozenPendingDurability);
     assert!(stalled.funded_custody_alive);
-    assert!(!stalled.durable_claimed, "closure MUST NOT grant premature durability claim");
+    assert!(
+        !stalled.durable_claimed,
+        "closure MUST NOT grant premature durability claim"
+    );
     assert_eq!(stalled.writer_region_live_work, 0);
     // Regression: branch itself MUST be frozen upon stalled-seal closure so direct writes fail closed!
-    assert!(reg
-        .workspace_mut("ws-seal")
-        .unwrap()
-        .branch
-        .create_file("late.rs", 0o644, b"NO")
-        .is_err());
+    assert!(
+        reg.workspace_mut("ws-seal")
+            .unwrap()
+            .branch
+            .create_file("late.rs", 0o644, b"NO")
+            .is_err()
+    );
     // Fresh-eyes regression: re-closing an already-closed workspace must refuse instead of
     // overwriting the active stalled seal, and discarding undo checkpoints on a closed
     // workspace must fail closed even with a live lease token.

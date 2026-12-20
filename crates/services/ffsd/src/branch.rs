@@ -85,6 +85,8 @@ impl BaseLayer {
         let mut buf = String::new();
         for (p, &ino) in &self.links {
             if let Some(node) = self.inodes.get(&ino) {
+                buf.push_str(&p.len().to_string());
+                buf.push(':');
                 buf.push_str(p);
                 buf.push('|');
                 buf.push_str(&node.mode.to_string());
@@ -202,6 +204,9 @@ pub struct PersistedBranchImage {
     pub upper_links: BTreeMap<String, u64>,
     pub whiteouts: BTreeSet<String>,
     pub snapshots: Vec<SnapshotRecord>,
+    pub frozen: bool,
+    pub writer_region_closed: bool,
+    pub seals: BTreeMap<String, SealRecord>,
     pub witness_selected_digest: String,
 }
 
@@ -282,10 +287,10 @@ impl BranchStack {
             used_upper_bytes: used,
             next_handle_id: 1,
             open_handles: BTreeMap::new(),
-            frozen: false,
-            writer_region_closed: false,
+            frozen: img.frozen,
+            writer_region_closed: img.writer_region_closed,
             writer_region_live_work: 0,
-            seals: BTreeMap::new(),
+            seals: img.seals.clone(),
             snapshots: img.snapshots.clone(),
             stack_generation: img.stack_generation,
             witness_selected_stack: Some(img),
@@ -308,6 +313,9 @@ impl BranchStack {
             upper_links: self.upper_links.clone(),
             whiteouts: self.whiteouts.clone(),
             snapshots: self.snapshots.clone(),
+            frozen: self.frozen,
+            writer_region_closed: self.writer_region_closed,
+            seals: self.seals.clone(),
             witness_selected_digest: self.namespace_digest(),
         }
     }
@@ -407,6 +415,8 @@ impl BranchStack {
         let vis = self.visible_namespace();
         let mut buf = String::new();
         for (path, (_v, mode, data)) in vis {
+            buf.push_str(&path.len().to_string());
+            buf.push(':');
             buf.push_str(&path);
             buf.push('|');
             buf.push_str(&mode.to_string());
@@ -842,6 +852,8 @@ impl BranchStack {
         for snap in &self.snapshots {
             let mut buf = String::new();
             for (path, (mode, data)) in &snap.files {
+                buf.push_str(&path.len().to_string());
+                buf.push(':');
                 buf.push_str(path);
                 buf.push('|');
                 buf.push_str(&mode.to_string());
@@ -990,16 +1002,14 @@ impl BranchStack {
         self.staged_compaction_layers = 1;
 
         if interrupt_before_witness_commit {
-            // Crash BEFORE Witness switches stack root -> discard staged layers and recover Witness stack!
+            // Crash BEFORE Witness switches stack root -> discard staged compaction layers
+            // ONLY while preserving live committed upper state, frozen/seal state, and open
+            // handles intact (`fos-ispp`).
             self.staged_compaction_layers = 0;
-            let witness_stack = self
-                .witness_selected_stack
-                .clone()
-                .unwrap_or_else(|| self.export_persisted());
-            let restored = Self::remount_from_persisted(witness_stack.clone(), self.quota_bytes);
-            restored.verify_all_snapshots()?;
-            *self = restored;
-            return Ok(witness_stack);
+            self.verify_all_snapshots()?;
+            let recovered = self.export_persisted();
+            self.witness_selected_stack = Some(recovered.clone());
+            return Ok(recovered);
         }
 
         // Atomic Witness commit of compacted stack!

@@ -119,6 +119,76 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
         srv_col.fsync_root(),
         Err(FfsdError::UncoveredWriteError { lba, .. }) if lba == lba_b
     ));
+
+    // Batch N31 (F10): non-injected real I/O errors (`FfsdError::Io`) during writeback
+    // and zero-alloc drain MUST also be latched into `uncovered_errors` so `fsync_root()` fails closed!
+    struct FailHomeIoDev {
+        inner: SimByteDevice,
+        fail_home: bool,
+    }
+    impl ffsd::device::ByteDevice for FailHomeIoDev {
+        fn device_id(&self) -> &str {
+            self.inner.device_id()
+        }
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+        fn read_block(
+            &self,
+            lba: u64,
+            out: &mut [u8; ffsd::device::BLOCK_SIZE],
+        ) -> Result<(), FfsdError> {
+            self.inner.read_block(lba, out)
+        }
+        fn write_block(
+            &mut self,
+            lba: u64,
+            region: ffsd::device::BlockRegion,
+            data: &[u8; ffsd::device::BLOCK_SIZE],
+        ) -> Result<(), FfsdError> {
+            if self.fail_home && region == ffsd::device::BlockRegion::HomeSector {
+                return Err(FfsdError::Io("simulated EIO".into()));
+            }
+            self.inner.write_block(lba, region, data)
+        }
+        fn sync(&mut self) -> Result<(), FfsdError> {
+            self.inner.sync()
+        }
+        fn snapshot_durable_bytes(&self) -> Result<Vec<u8>, FfsdError> {
+            self.inner.snapshot_durable_bytes()
+        }
+    }
+    let dev_io = FailHomeIoDev {
+        inner: SimByteDevice::new("sim-eio"),
+        fail_home: true,
+    };
+    let mut srv_eio = FfsdServer::format_and_mount(dev_io, 1, 4).expect("mount eio");
+    srv_eio.dirty_page("io.bin", 0, b"DATA");
+    let io_lba = srv_eio.page("io.bin", 0).expect("io page").lba;
+    assert!(matches!(
+        srv_eio.submit_page_writeback("io.bin", 0),
+        Err(FfsdError::Io(_))
+    ));
+    assert!(matches!(
+        srv_eio.fsync_root(),
+        Err(FfsdError::UncoveredWriteError { lba, .. }) if lba == io_lba
+    ));
+
+    let dev_drain_eio = FailHomeIoDev {
+        inner: SimByteDevice::new("sim-drain-eio"),
+        fail_home: true,
+    };
+    let mut srv_deio = FfsdServer::format_and_mount(dev_drain_eio, 1, 4).expect("mount deio");
+    srv_deio.dirty_page("drain.bin", 0, b"DRAIN");
+    let drain_lba = srv_deio.page("drain.bin", 0).expect("drain page").lba;
+    assert!(matches!(
+        srv_deio.drain_dirty_zero_alloc(),
+        Err(FfsdError::Io(_))
+    ));
+    assert!(matches!(
+        srv_deio.fsync_root(),
+        Err(FfsdError::UncoveredWriteError { lba, .. }) if lba == drain_lba
+    ));
 }
 
 #[test]
@@ -298,6 +368,43 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
         recover_ext4_image(&dup_img),
         Err(FfsdError::CorruptJournal(_))
     ));
+
+    // Batch N31 (F8/F9):
+    // (a) Remounting preserves `committed_ops` so reusing an already-committed `op_id`
+    //     within the same `mount_gen` fails closed with `TxAlreadyPublished` (`FOS-INV-50`).
+    let mut remounted = FfsdServer::remount_from_device(srv.device().clone(), 4).expect("remount");
+    remounted.open_activation("c1");
+    assert!(matches!(
+        remounted.prepare_private(
+            "c1",
+            3,
+            "op1",
+            JournalOp::CreateWrite {
+                name: "dup".into(),
+                content: b"DUP".to_vec(),
+                synced: true,
+            },
+        ),
+        Err(FfsdError::TxAlreadyPublished(_))
+    ));
+
+    // (b) Reformatting a previously populated device scrubs old journal slots AND binds
+    //     journal records to `mount_gen` so pre-format commits NEVER resurrect on recovery!
+    let mut reused_dev = srv.device().clone();
+    ffsd::ext4::format_ext4_root(&mut reused_dev, 9).expect("reformat gen 9");
+    let fresh_img = reused_dev.snapshot_durable_bytes().expect("snap gen 9");
+    let rec_fresh = recover_ext4_image(&fresh_img).expect("recover gen 9");
+    assert_eq!(rec_fresh.mount_gen, 9);
+    assert_eq!(rec_fresh.watermark_lsn, 0);
+    assert!(rec_fresh.files.is_empty());
+
+    // Even if a raw stale journal block from gen 3 is copied back onto gen 9, MAC binding rejects it!
+    let mut grafted = fresh_img.clone();
+    let old_img = srv.device().snapshot_durable_bytes().expect("snap gen 3");
+    grafted[src_off..src_off + blk_sz].copy_from_slice(&old_img[src_off..src_off + blk_sz]);
+    let rec_grafted = recover_ext4_image(&grafted).expect("recover grafted");
+    assert_eq!(rec_grafted.watermark_lsn, 0);
+    assert!(rec_grafted.files.is_empty());
 }
 
 #[test]
@@ -1135,7 +1242,9 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         );
         let (ok_ll, out_ll, _) = run_cli(&["--client", "cli-holder", "lease-list"]);
         assert!(
-            ok_ll && out_ll.contains("\"holder\":\"cli-holder\"") && out_ll.contains("\"reason\":\"live-lock\""),
+            ok_ll
+                && out_ll.contains("\"holder\":\"cli-holder\"")
+                && out_ll.contains("\"reason\":\"live-lock\""),
             "lease-list: {out_ll}"
         );
         // Regression: live Unix socket is owner-only (`0o600`) and foreign `lease-list`
@@ -1184,6 +1293,108 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         let status = guard.child.wait().expect("wait ffsd serve");
         assert!(status.success(), "ffsd serve exited with {status:?}");
         drop(guard);
+    }
+
+    // Batch N31 (F11/F12/F14):
+    // (a) Cancelling a parent scope cancels existing child scopes (retiring their watches
+    //     and leases) AND blocks newly arriving child scopes (`FOS-INV-04`, `FOS-INV-50`).
+    {
+        let mut srv_scope = Ext4SocketServer::open(&img.0, 11).expect("open scope srv");
+        let w_reg = srv_scope.handle_line(
+            r#"{"op":"watch_register","client_id":"host:zone:z1:w1","mount_gen":11,"path":"/","recursive":true}"#,
+        );
+        assert!(
+            w_reg.contains("\"ok\":true"),
+            "child watch_register: {w_reg}"
+        );
+        let l_acq = srv_scope.handle_line(
+            r#"{"op":"lease_acquire","client_id":"host:zone:z1:w1","mount_gen":11,"op_id":"lz1","path":"/home","reason":"child-lock"}"#,
+        );
+        assert!(
+            l_acq.contains("\"ok\":true"),
+            "child lease_acquire: {l_acq}"
+        );
+        let cancel = srv_scope.handle_line(
+            r#"{"op":"cancel_client","client_id":"host","mount_gen":11,"target_client":"host:zone:z1"}"#,
+        );
+        assert!(
+            cancel.contains("\"ok\":true")
+                && cancel.contains("\"watches_retired\":1")
+                && cancel.contains("\"leases_released\":1"),
+            "parent cancel must cascade to child scopes: {cancel}"
+        );
+        let child_existing =
+            srv_scope.handle_line(r#"{"op":"ping","client_id":"host:zone:z1:w1","mount_gen":11}"#);
+        assert!(
+            child_existing.contains("ACTIVATION_CANCELLED"),
+            "existing child: {child_existing}"
+        );
+        let child_new =
+            srv_scope.handle_line(r#"{"op":"ping","client_id":"host:zone:z1:w2","mount_gen":11}"#);
+        assert!(
+            child_new.contains("ACTIVATION_CANCELLED"),
+            "new child: {child_new}"
+        );
+
+        // (b) Partial `mkdir -p` ENOSPC failure emits `Created` watch events and advances
+        //     `durable_seq` for prefix dirs durably created before the volume filled up!
+        let tight_img = CleanupFile(temp_img("mkdir-partial-enospc"));
+        {
+            let mut tight_vol =
+                Ext4Volume::create_file(&tight_img.0, 32, "tight").expect("create 32-blk");
+            // Leave exactly 1 free data block so `/partial_a` succeeds and `/partial_a/partial_b`
+            // fails with ENOSPC!
+            let free_now = tight_vol.fsck_validate().expect("fsck").free_blocks as usize;
+            assert!(free_now >= 2);
+            let filler = vec![0x55u8; (free_now - 1) * ffsd::device::BLOCK_SIZE];
+            tight_vol.write_file("/filler.bin", &filler).expect("fill");
+        }
+        let mut srv_tight = Ext4SocketServer::open(&tight_img.0, 12).expect("open tight");
+        let wr = srv_tight.handle_line(
+            r#"{"op":"watch_register","client_id":"host","mount_gen":12,"path":"/","recursive":true}"#,
+        );
+        assert!(wr.contains("\"ok\":true"), "wr: {wr}");
+        let seq_before = srv_tight.durable_seq();
+        let part_res = srv_tight.handle_line(
+            r#"{"op":"mkdir","client_id":"host","mount_gen":12,"op_id":"mk-part","path":"/partial_a/partial_b","parents":true}"#,
+        );
+        assert!(
+            part_res.contains("\"ok\":false"),
+            "partial mkdir ENOSPC must error: {part_res}"
+        );
+        assert!(
+            srv_tight.durable_seq() > seq_before,
+            "partial mkdir must advance durable_seq when prefix dir was durably created"
+        );
+        let polled = srv_tight.handle_line(
+            r#"{"op":"watch_poll","client_id":"host","mount_gen":12,"watch_id":1,"max_events":16}"#,
+        );
+        assert!(
+            polled.contains("/partial_a") && !polled.contains("/partial_a/partial_b"),
+            "partial mkdir must emit Created event ONLY for durably created `/partial_a`: {polled}"
+        );
+    }
+
+    // (c) `cat` on a file whose hex-encoded reply would exceed `MAX_FRAME_BYTES` fails closed
+    //     with `FRAME_TOO_LARGE` before reading/charging!
+    {
+        let big_img = CleanupFile(temp_img("cat-frame-cap"));
+        let mut big_vol = Ext4Volume::format_memory(2500, "big-cat").expect("format 2500");
+        let b_ino = big_vol.write_file("/huge.bin", b"A").expect("write huge");
+        let mut raw_big = big_vol.to_bytes();
+        let ioff = (ffsd::ext4_fs::INODE_TABLE_START_BLOCK as usize) * ffsd::device::BLOCK_SIZE
+            + ((b_ino as usize) - 1) * ffsd::ext4_fs::EXT4_INODE_SIZE;
+        // Set i_size = 9_000_000 (<= 2500 * 4096 = 10_240_000, so fsck passes,
+        // but 2 * 9_000_000 = 18 MB > 16 MiB MAX_FRAME_BYTES!).
+        raw_big[ioff + 0x04..ioff + 0x08].copy_from_slice(&9_000_000u32.to_le_bytes());
+        std::fs::write(&big_img.0, &raw_big).expect("write big img");
+        let mut srv_big = Ext4SocketServer::open(&big_img.0, 1).expect("open big");
+        let cat_rep = srv_big
+            .handle_line(r#"{"op":"cat","client_id":"c1","mount_gen":1,"path":"/huge.bin"}"#);
+        assert!(
+            cat_rep.contains("FRAME_TOO_LARGE"),
+            "oversized cat must fail closed with FRAME_TOO_LARGE: {cat_rep}"
+        );
     }
 
     // Corrupt superblock magic fails closed on open.
@@ -1477,9 +1688,59 @@ fn ext4_corrupt_inode_extent_and_append_fail_closed() {
     let alpha_ino = u32::from_le_bytes(same_ino_bytes[r_off + 24..r_off + 28].try_into().unwrap());
     same_ino_bytes[r_off + 40..r_off + 44].copy_from_slice(&alpha_ino.to_le_bytes());
     let mut v_same = Ext4Volume::open_bytes(&same_ino_bytes).expect("open same ino");
-    v_same.rename("/alpha", "/beta").expect("same-inode rename is no-op");
-    assert_eq!(v_same.read_file("/alpha").expect("alpha still readable"), b"1");
-    assert_eq!(v_same.read_file("/beta").expect("beta still readable"), b"1");
+    v_same
+        .rename("/alpha", "/beta")
+        .expect("same-inode rename is no-op");
+    assert_eq!(
+        v_same.read_file("/alpha").expect("alpha still readable"),
+        b"1"
+    );
+    assert_eq!(
+        v_same.read_file("/beta").expect("beta still readable"),
+        b"1"
+    );
+
+    // (f) Batch N31 (F5/F6/F7): missing `EXTENTS` incompat flag, cleared `EXT4_EXTENTS_FL`,
+    //     non-zero `i_size_high`, oversized regular-file `i_size`, non-contiguous dir extents,
+    //     and spoofed dir-entry `file_type` pointing at root inode 2 MUST all fail closed!
+    let mut no_ext_sb = dup_vol.to_bytes();
+    no_ext_sb[1024 + 0x60..1024 + 0x64].copy_from_slice(&0x0002u32.to_le_bytes());
+    assert!(Ext4Volume::open_bytes(&no_ext_sb).is_err());
+
+    let mut no_ext_fl = sparse_vol.to_bytes();
+    no_ext_fl[s_ioff + 0x20..s_ioff + 0x24].copy_from_slice(&0u32.to_le_bytes());
+    let v_no_ext = Ext4Volume::open_bytes(&no_ext_fl).expect("open no_ext_fl");
+    assert!(v_no_ext.read_file("/sparse.bin").is_err());
+
+    let mut hi_size = sparse_vol.to_bytes();
+    hi_size[s_ioff + 0x6C..s_ioff + 0x70].copy_from_slice(&1u32.to_le_bytes());
+    let v_hi = Ext4Volume::open_bytes(&hi_size).expect("open hi_size");
+    assert!(v_hi.read_file("/sparse.bin").is_err());
+
+    let mut huge_size = sparse_vol.to_bytes();
+    huge_size[s_ioff + 0x04..s_ioff + 0x08].copy_from_slice(&u32::MAX.to_le_bytes());
+    let v_huge = Ext4Volume::open_bytes(&huge_size).expect("open huge");
+    assert!(
+        v_huge.fsck_validate().is_err(),
+        "fsck_validate must reject regular-file i_size exceeding volume capacity"
+    );
+
+    let mut gap_dir = dup_vol.to_bytes();
+    let root_ioff = (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + EXT4_INODE_SIZE;
+    gap_dir[root_ioff + 0x34..root_ioff + 0x38].copy_from_slice(&5u32.to_le_bytes());
+    let v_gap_dir = Ext4Volume::open_bytes(&gap_dir).expect("open gap_dir");
+    assert!(
+        v_gap_dir.fsck_validate().is_err(),
+        "fsck_validate must reject non-contiguous directory logical extents"
+    );
+
+    let mut spoof_root = dup_vol.to_bytes();
+    spoof_root[r_off + 24..r_off + 28].copy_from_slice(&2u32.to_le_bytes());
+    spoof_root[r_off + 24 + 7] = 1; // EXT4_FT_REG_FILE
+    let mut v_spoof = Ext4Volume::open_bytes(&spoof_root).expect("open spoof_root");
+    assert!(v_spoof.write_file("/alpha", b"clobber").is_err());
+    assert!(v_spoof.unlink("/alpha").is_err());
+    assert!(v_spoof.rename("/alpha", "/gamma").is_err());
 }
 
 #[test]

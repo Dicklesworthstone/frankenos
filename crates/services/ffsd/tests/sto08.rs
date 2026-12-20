@@ -30,11 +30,21 @@ fn fos_o63d_fos_0ro0_stable_virtual_inodes_origin_index_and_metadata_only_copyup
     assert_eq!(s.stat("shared/a.txt").unwrap().nlink, 2);
     s.unlink("shared/b.txt").unwrap();
     let st = s.chmod("shared/a.txt", 0o600).unwrap();
-    assert_eq!(st.nlink, 1, "hidden origin-index link MUST be excluded from visible nlink");
+    assert_eq!(
+        st.nlink, 1,
+        "hidden origin-index link MUST be excluded from visible nlink"
+    );
     assert_eq!(st.mode, 0o600);
     assert!(st.metadata_only_upper);
-    assert_eq!(s.used_upper_bytes(), 0, "metadata-only copy-up must not duplicate payload bytes");
-    assert_eq!(s.read_file("shared/a.txt").unwrap(), b"LOWER-HARDLINK-PAYLOAD");
+    assert_eq!(
+        s.used_upper_bytes(),
+        0,
+        "metadata-only copy-up must not duplicate payload bytes"
+    );
+    assert_eq!(
+        s.read_file("shared/a.txt").unwrap(),
+        b"LOWER-HARDLINK-PAYLOAD"
+    );
 
     // `fos-o63d`: compact a copied-up hard-linked file, remount & allocate another inode!
     let mut s2 = BranchStack::from_frozen_base(sample_base(), 16384);
@@ -42,16 +52,31 @@ fn fos_o63d_fos_0ro0_stable_virtual_inodes_origin_index_and_metadata_only_copyup
     let ino_b_0 = s2.stat("shared/b.txt").unwrap().v_ino;
     assert_eq!(ino_a_0, ino_b_0);
     s2.write_at("shared/a.txt", 0, b"UPDATED").unwrap();
-    assert!(s2.read_file("shared/b.txt").unwrap().starts_with(b"UPDATED"));
+    assert!(
+        s2.read_file("shared/b.txt")
+            .unwrap()
+            .starts_with(b"UPDATED")
+    );
 
     let persisted = s2.compact(false).unwrap();
     let mut remounted = BranchStack::remount_from_persisted(persisted, 16384);
     let ino_a_1 = remounted.stat("shared/a.txt").unwrap().v_ino;
     let ino_b_1 = remounted.stat("shared/b.txt").unwrap().v_ino;
-    assert_eq!(ino_a_1, ino_a_0, "alias A must retain identical virtual inode across compact+remount");
-    assert_eq!(ino_b_1, ino_b_0, "alias B must retain identical virtual inode across compact+remount");
-    let allocated = remounted.create_file("brand/new.txt", 0o644, b"FRESH").unwrap();
-    assert!(allocated > ino_a_1, "new inode must never reuse persisted virtual inode numbers");
+    assert_eq!(
+        ino_a_1, ino_a_0,
+        "alias A must retain identical virtual inode across compact+remount"
+    );
+    assert_eq!(
+        ino_b_1, ino_b_0,
+        "alias B must retain identical virtual inode across compact+remount"
+    );
+    let allocated = remounted
+        .create_file("brand/new.txt", 0o644, b"FRESH")
+        .unwrap();
+    assert!(
+        allocated > ino_a_1,
+        "new inode must never reuse persisted virtual inode numbers"
+    );
 }
 
 #[test]
@@ -66,7 +91,11 @@ fn fos_l0zx_fos_6lnc_quota_copyup_refusal_and_open_unlinked_snapshot_handle() {
             available: 1024,
         })
     );
-    assert_eq!(s.used_upper_bytes(), 0, "quota refusal must stage zero upper bytes");
+    assert_eq!(
+        s.used_upper_bytes(),
+        0,
+        "quota refusal must stage zero upper bytes"
+    );
     assert_eq!(
         s.mapping_generation(v_ino),
         map_gen_before,
@@ -88,11 +117,19 @@ fn fos_l0zx_fos_6lnc_quota_copyup_refusal_and_open_unlinked_snapshot_handle() {
     s_open.unlink("open/file.txt").unwrap();
     let snap = s_open.snapshot("post-unlink-snap");
     assert!(!snap.files.contains_key("open/file.txt"));
-    s_open.create_file("open/file.txt", 0o644, b"COMPLETELY-NEW-FILE").unwrap();
+    s_open
+        .create_file("open/file.txt", 0o644, b"COMPLETELY-NEW-FILE")
+        .unwrap();
     assert_eq!(s_open.read_handle(h, 32).unwrap(), b"ANONYMOUS-SUFFIX");
-    assert_eq!(s_open.read_file("open/file.txt").unwrap(), b"COMPLETELY-NEW-FILE");
+    assert_eq!(
+        s_open.read_file("open/file.txt").unwrap(),
+        b"COMPLETELY-NEW-FILE"
+    );
     s_open.close_handle(h).unwrap();
-    assert_eq!(s_open.read_handle(h, 1), Err(BranchError::HandleNotFound(h)));
+    assert_eq!(
+        s_open.read_handle(h, 1),
+        Err(BranchError::HandleNotFound(h))
+    );
 }
 
 #[test]
@@ -104,9 +141,15 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
     ] {
         let mut s = BranchStack::from_frozen_base(sample_base(), 8192);
         let orig_ino = s.stat("rename/orig.txt").unwrap().v_ino;
-        assert!(!s.rename_with_whiteout_journaled("rename/orig.txt", "rename/moved.txt", Some(stage)).unwrap());
+        assert!(
+            !s.rename_with_whiteout_journaled("rename/orig.txt", "rename/moved.txt", Some(stage))
+                .unwrap()
+        );
         assert_eq!(s.stat("rename/orig.txt").unwrap().v_ino, orig_ino);
-        assert_eq!(s.read_file("rename/orig.txt").unwrap(), b"MOVE-ME-ATOMICALLY");
+        assert_eq!(
+            s.read_file("rename/orig.txt").unwrap(),
+            b"MOVE-ME-ATOMICALLY"
+        );
         assert!(s.read_file("rename/moved.txt").is_err());
     }
     // Crash AfterJournalCommit -> recovers complete new binding + hidden whiteout source with same v_ino!
@@ -114,16 +157,26 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
     let orig_ino = s_post.stat("rename/orig.txt").unwrap().v_ino;
     assert!(
         s_post
-            .rename_with_whiteout_journaled("rename/orig.txt", "rename/moved.txt", Some(RenameCrashStage::AfterJournalCommit))
+            .rename_with_whiteout_journaled(
+                "rename/orig.txt",
+                "rename/moved.txt",
+                Some(RenameCrashStage::AfterJournalCommit)
+            )
             .unwrap()
     );
     assert!(s_post.read_file("rename/orig.txt").is_err());
     assert_eq!(s_post.stat("rename/moved.txt").unwrap().v_ino, orig_ino);
-    assert_eq!(s_post.read_file("rename/moved.txt").unwrap(), b"MOVE-ME-ATOMICALLY");
+    assert_eq!(
+        s_post.read_file("rename/moved.txt").unwrap(),
+        b"MOVE-ME-ATOMICALLY"
+    );
     // Regression: post-rename mapping_gen in memory MUST match persisted/remounted value!
     let post_gen = s_post.stat("rename/moved.txt").unwrap().mapping_gen;
     let remount_post = BranchStack::remount_from_persisted(s_post.export_persisted(), 8192);
-    assert_eq!(remount_post.stat("rename/moved.txt").unwrap().mapping_gen, post_gen);
+    assert_eq!(
+        remount_post.stat("rename/moved.txt").unwrap().mapping_gen,
+        post_gen
+    );
 
     // Regression: chmod on one hard link MUST surface sibling link in incremental_diff / three_way_merge!
     let mut left_hl = BranchStack::from_frozen_base(sample_base(), 8192);
@@ -143,7 +196,10 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
     );
     assert_eq!(same_hl.stat("shared/a.txt").unwrap().nlink, 2);
     assert_eq!(same_hl.stat("shared/b.txt").unwrap().nlink, 2);
-    assert_eq!(same_hl.read_file("shared/a.txt").unwrap(), b"LOWER-HARDLINK-PAYLOAD");
+    assert_eq!(
+        same_hl.read_file("shared/a.txt").unwrap(),
+        b"LOWER-HARDLINK-PAYLOAD"
+    );
     assert_eq!(same_hl.used_upper_bytes(), 0);
 
     // Regression: renaming a metadata-only copied-up file over another base file MUST report Modified, not MetadataOnly!
@@ -154,7 +210,10 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
             .rename_with_whiteout_journaled("shared/a.txt", "rename/orig.txt", None)
             .unwrap()
     );
-    assert_eq!(meta_over.read_file("rename/orig.txt").unwrap(), b"LOWER-HARDLINK-PAYLOAD");
+    assert_eq!(
+        meta_over.read_file("rename/orig.txt").unwrap(),
+        b"LOWER-HARDLINK-PAYLOAD"
+    );
     let diff_over = meta_over.incremental_diff();
     assert_eq!(
         diff_over
@@ -175,10 +234,16 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
     let base = sample_base();
     let mut left = BranchStack::from_frozen_base(base.clone(), 8192);
     let mut right = BranchStack::from_frozen_base(base.clone(), 8192);
-    left.create_file("sub_a/file1.txt", 0o644, b"LEFT-1").unwrap();
-    left.write_at("tree/common.txt", 0, b"LEFT-CONFLICT").unwrap();
-    right.create_file("sub_b/file2.txt", 0o644, b"RIGHT-2").unwrap();
-    right.write_at("tree/common.txt", 0, b"RIGHT-CONFLICT").unwrap();
+    left.create_file("sub_a/file1.txt", 0o644, b"LEFT-1")
+        .unwrap();
+    left.write_at("tree/common.txt", 0, b"LEFT-CONFLICT")
+        .unwrap();
+    right
+        .create_file("sub_b/file2.txt", 0o644, b"RIGHT-2")
+        .unwrap();
+    right
+        .write_at("tree/common.txt", 0, b"RIGHT-CONFLICT")
+        .unwrap();
 
     let res = three_way_merge(&left, &right);
     assert_eq!(res.clean_left_paths, vec!["sub_a/file1.txt"]);
@@ -220,7 +285,8 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
 fn fos_awys_fos_ispp_funded_seal_handoff_compaction_crash_and_e2e_harness() {
     // `fos-awys`: close writer region & drop seal reply -> recover exact root by seal_id, 0 duplicate pub, 0 writer work!
     let mut s = BranchStack::from_frozen_base(sample_base(), 8192);
-    s.create_file("deliver/artifact.bin", 0o644, b"READY").unwrap();
+    s.create_file("deliver/artifact.bin", 0o644, b"READY")
+        .unwrap();
     assert!(matches!(
         s.freeze_and_seal("seal-underfunded", 4, false),
         Err(BranchError::InsufficientSealBudget { .. })
@@ -234,7 +300,10 @@ fn fos_awys_fos_ispp_funded_seal_handoff_compaction_crash_and_e2e_harness() {
         Err(BranchError::BranchFrozen(_))
     ));
     let recovered = s.recover_seal_by_id("seal-funded-9").unwrap();
-    let retried = s.freeze_and_seal("seal-funded-9", 64, false).unwrap().unwrap();
+    let retried = s
+        .freeze_and_seal("seal-funded-9", 64, false)
+        .unwrap()
+        .unwrap();
     assert_eq!(recovered.phase, SealPhase::DurableSnapshot);
     assert_eq!(recovered.root_digest, retried.root_digest);
     assert_eq!(retried.publication_count, 1);
@@ -250,6 +319,41 @@ fn fos_awys_fos_ispp_funded_seal_handoff_compaction_crash_and_e2e_harness() {
     assert_eq!(s_cmp.verify_all_snapshots().unwrap(), 2);
     assert_eq!(rec_stack.snapshots[0].root_digest, sn1.root_digest);
     assert_eq!(rec_stack.snapshots[1].root_digest, sn2.root_digest);
+
+    // Batch N31 (F3/F4):
+    // (a) Interrupted compaction MUST preserve uncommitted-to-snapshot upper mutations,
+    //     frozen/sealed state, and seal records (never unfreezing or wiping live state).
+    s_cmp
+        .create_file("s/post_snap.txt", 0o644, b"POST")
+        .unwrap();
+    let _ = s_cmp.compact(true).unwrap();
+    assert_eq!(s_cmp.read_file("s/post_snap.txt").unwrap(), b"POST");
+    let _ = s.compact(true).unwrap();
+    assert!(
+        s.is_frozen(),
+        "compact(true) must never unfreeze a frozen branch"
+    );
+    assert_eq!(
+        s.recover_seal_by_id("seal-funded-9").unwrap().root_digest,
+        recovered.root_digest
+    );
+    assert!(matches!(
+        s.create_file("deliver/after_compact.bin", 0o644, b"NO"),
+        Err(BranchError::BranchFrozen(_))
+    ));
+
+    // (b) Length-prefixed namespace digests prevent delimiter-injection second preimages.
+    let mut b1 = BaseLayer::new();
+    b1.add_file("a", 1, 0o644, b"1");
+    b1.add_file("b", 2, 0o644, b"2");
+    let fake_path = format!("a|420|{}\nb", depotd::blake3_hex(b"1"));
+    let mut b2 = BaseLayer::new();
+    b2.add_file(&fake_path, 1, 0o644, b"2");
+    assert_ne!(
+        b1.digest(),
+        b2.digest(),
+        "length-prefixed BaseLayer::digest must resist delimiter-injection collisions"
+    );
 
     // Execute two-attempt Python E2E harness over real compiled `ffsd` binary!
     let bin = env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ffsd").to_string());

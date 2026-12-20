@@ -157,6 +157,8 @@ pub struct Workspace {
 fn files_digest(files: &BTreeMap<String, (u32, Vec<u8>)>) -> String {
     let mut buf = String::new();
     for (p, (mode, data)) in files {
+        buf.push_str(&p.len().to_string());
+        buf.push(':');
         buf.push_str(p);
         buf.push('|');
         buf.push_str(&mode.to_string());
@@ -401,7 +403,9 @@ impl WorkspaceRegistry {
             let mut seen = BTreeSet::new();
             for &p in paths {
                 if !seen.insert(p) {
-                    return Err(WorkspaceError::Branch(format!("duplicate bulk_delete path: {p}")));
+                    return Err(WorkspaceError::Branch(format!(
+                        "duplicate bulk_delete path: {p}"
+                    )));
                 }
                 ws.branch
                     .stat(p)
@@ -447,6 +451,15 @@ impl WorkspaceRegistry {
         let ws = self.workspace_mut(ws_id)?;
         if ws.closed {
             return Err(WorkspaceError::WorkspaceClosed(ws_id.to_string()));
+        }
+        if ws.region_id != caller_region_id || ws.thread_id != caller_thread_id {
+            return Err(WorkspaceError::LeaseFenceRefused(
+                LeaseError::NonHolderWriteRefused {
+                    canonical_path: format!("{}/workspace/{ws_id}", self.target_path_prefix),
+                    fence_token: presented_token,
+                    reason: "caller region/thread does not own workspace",
+                },
+            ));
         }
         ws.checkpoints.retain(|c| c.checkpoint_id != checkpoint_id);
         Ok(())
@@ -623,6 +636,32 @@ impl WorkspaceRegistry {
             .get(proposal_id)
             .ok_or_else(|| WorkspaceError::ProposalNotFound(proposal_id.to_string()))?
             .clone();
+
+        // Authorize every modified/added/deleted target path against active subtree leases
+        // and frozen bases (`FOS-INV-18`), not just `HEAD`.
+        let target_prefix = self.target_path_prefix.trim_end_matches('/');
+        let mut modified_paths: BTreeSet<&str> = BTreeSet::new();
+        for k in self.target_files.keys() {
+            if self.target_files.get(k) != prop.merged_files.get(k) {
+                modified_paths.insert(k.as_str());
+            }
+        }
+        for k in prop.merged_files.keys() {
+            if self.target_files.get(k) != prop.merged_files.get(k) {
+                modified_paths.insert(k.as_str());
+            }
+        }
+        for rel in modified_paths {
+            let full = format!("{target_prefix}/{}", rel.trim_start_matches('/'));
+            self.fencer
+                .check_write_authorized(
+                    Some(presented_lease_token),
+                    caller_region_id,
+                    caller_thread_id,
+                    &full,
+                )
+                .map_err(WorkspaceError::LeaseFenceRefused)?;
+        }
 
         if prop.state == ProposalState::Promoted {
             return Err(WorkspaceError::DuplicatePromotionRefused(

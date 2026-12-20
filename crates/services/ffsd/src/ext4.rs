@@ -161,6 +161,8 @@ impl RecoveredState {
     pub fn compute_namespace_digest(files: &BTreeMap<String, Vec<u8>>) -> String {
         let mut buf = String::new();
         for (name, bytes) in files {
+            buf.push_str(&name.len().to_string());
+            buf.push(':');
             buf.push_str(name);
             buf.push('=');
             buf.push_str(&blake3_hex(bytes));
@@ -171,8 +173,16 @@ impl RecoveredState {
 }
 
 /// Format block 0 with a real 4 KiB ext4 superblock magic (`0xEF53` at byte `1024+56`)
-/// and mount generation header, synced durably to `dev`.
+/// and mount generation header, scrubbing all journal slots and syncing durably to `dev`.
 pub fn format_ext4_root<D: ByteDevice>(dev: &mut D, mount_gen: u64) -> Result<(), FfsdError> {
+    let zero_slot = [0u8; BLOCK_SIZE];
+    for slot in 0..JOURNAL_SLOTS {
+        dev.write_block(
+            JOURNAL_START_LBA + (slot as u64),
+            BlockRegion::JournalData,
+            &zero_slot,
+        )?;
+    }
     let mut sb = [0u8; BLOCK_SIZE];
     sb[0..8].copy_from_slice(b"FRNKEXT4");
     sb[8..16].copy_from_slice(&mount_gen.to_le_bytes());
@@ -218,6 +228,7 @@ fn validate_journal_op(op: &JournalOp) -> Result<(), FfsdError> {
 }
 
 fn encode_journal_block(
+    mount_gen: u64,
     lsn: u64,
     op_id: &str,
     op: &JournalOp,
@@ -226,10 +237,10 @@ fn encode_journal_block(
     validate_record_token("op_id", op_id)?;
     validate_journal_op(op)?;
     let mut blk = [0u8; BLOCK_SIZE];
-    let body = format!("JREC\t{lsn}\t{op_id}\t{}", op.encode());
+    let body = format!("JREC\t{mount_gen}\t{lsn}\t{op_id}\t{}", op.encode());
     let body_hash = blake3_hex(body.as_bytes());
     let commit_tag = if committed {
-        blake3_hex(format!("COMMIT\t{lsn}\t{body_hash}").as_bytes())
+        blake3_hex(format!("COMMIT\t{mount_gen}\t{lsn}\t{body_hash}").as_bytes())
     } else {
         "PENDING".to_string()
     };
@@ -252,7 +263,10 @@ fn encode_journal_block(
     Ok(blk)
 }
 
-fn decode_journal_block(blk: &[u8; BLOCK_SIZE]) -> Option<(u64, String, JournalOp, bool)> {
+fn decode_journal_block(
+    blk: &[u8; BLOCK_SIZE],
+    expected_mount_gen: u64,
+) -> Option<(u64, String, JournalOp, bool)> {
     let len = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]) as usize;
     if len == 0 || len > COMMIT_TRAILER_OFFSET - 4 {
         return None;
@@ -265,11 +279,17 @@ fn decode_journal_block(blk: &[u8; BLOCK_SIZE]) -> Option<(u64, String, JournalO
         return None;
     }
     let rest = body.strip_prefix("JREC\t")?;
-    let (lsn_s, rest2) = rest.split_once('\t')?;
+    let (mg_s, rest1) = rest.split_once('\t')?;
+    let rec_mount_gen = mg_s.parse::<u64>().ok()?;
+    if rec_mount_gen != expected_mount_gen {
+        return None;
+    }
+    let (lsn_s, rest2) = rest1.split_once('\t')?;
     let (op_id, op_enc) = rest2.split_once('\t')?;
     let lsn = lsn_s.parse::<u64>().ok()?;
     let op = JournalOp::decode(op_enc).ok()?;
-    let expected_commit = blake3_hex(format!("COMMIT\t{lsn}\t{body_hash}").as_bytes());
+    let expected_commit =
+        blake3_hex(format!("COMMIT\t{rec_mount_gen}\t{lsn}\t{body_hash}").as_bytes());
     let tlen = expected_commit.len();
     let trailer =
         std::str::from_utf8(&blk[COMMIT_TRAILER_OFFSET..COMMIT_TRAILER_OFFSET + tlen]).ok()?;
@@ -316,7 +336,7 @@ pub fn recover_ext4_image(image_bytes: &[u8]) -> Result<RecoveredState, FfsdErro
         let start = lba * BLOCK_SIZE;
         let mut blk = [0u8; BLOCK_SIZE];
         blk.copy_from_slice(&image_bytes[start..start + BLOCK_SIZE]);
-        if let Some((lsn, op_id, op, committed)) = decode_journal_block(&blk)
+        if let Some((lsn, op_id, op, committed)) = decode_journal_block(&blk, mount_gen)
             && committed
         {
             if lsn == 0 {
@@ -450,6 +470,20 @@ impl<D: ByteDevice> FfsdServer<D> {
     pub fn remount_from_device(dev: D, drain_slots: usize) -> Result<Self, FfsdError> {
         let image = dev.snapshot_durable_bytes()?;
         let recovered = recover_ext4_image(&image)?;
+        let mut staged = BTreeMap::new();
+        for (_lsn, op_id, op) in recovered.committed_ops {
+            staged.insert(
+                op_id.clone(),
+                PrivateStagingTx {
+                    op_id,
+                    client_id: String::new(),
+                    mount_gen: recovered.mount_gen,
+                    op,
+                    reserved_slots: 0,
+                    decision: DecisionSlot::Published,
+                },
+            );
+        }
         Ok(Self {
             dev,
             mount_gen: recovered.mount_gen,
@@ -457,7 +491,7 @@ impl<D: ByteDevice> FfsdServer<D> {
             durable_lsn: recovered.watermark_lsn,
             files: recovered.files,
             activations: BTreeMap::new(),
-            staged: BTreeMap::new(),
+            staged,
             staged_reservations: 0,
             pages: BTreeMap::new(),
             next_data_lba: HOME_DATA_START_LBA,
@@ -612,8 +646,8 @@ impl<D: ByteDevice> FfsdServer<D> {
 
         // Pre-validate and encode both journal frames before touching the device so an
         // oversized payload fails closed cleanly without leaving partial writes behind.
-        let pending_blk = encode_journal_block(lsn, &tx.op_id, &tx.op, false)?;
-        let commit_blk = encode_journal_block(lsn, &tx.op_id, &tx.op, true)?;
+        let pending_blk = encode_journal_block(self.mount_gen, lsn, &tx.op_id, &tx.op, false)?;
+        let commit_blk = encode_journal_block(self.mount_gen, lsn, &tx.op_id, &tx.op, true)?;
 
         // Step 1: Write uncommitted journal data block (full-data mode).
         self.dev
@@ -722,7 +756,12 @@ impl<D: ByteDevice> FfsdServer<D> {
                     page_version: ver,
                 })
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // Latch ALL real or injected pre-cutoff write errors for `fsync_root` (`FOS-INV-16`).
+                page.failed_pre_cutoff_version = Some(ver);
+                self.uncovered_errors.push((lba, ver));
+                Err(e)
+            }
         }
     }
 
@@ -799,6 +838,8 @@ impl<D: ByteDevice> FfsdServer<D> {
                     break;
                 }
                 Err(e) => {
+                    page.failed_pre_cutoff_version = Some(page.version);
+                    self.uncovered_errors.push((page.lba, page.version));
                     outcome = Err(e);
                     break;
                 }

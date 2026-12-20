@@ -16,10 +16,13 @@ use depotd::blake3_hex;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static NEXT_SOCKET_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Hard upper bound on any single request or response JSON frame (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -412,10 +415,17 @@ impl Ext4SocketServer {
             );
         }
 
-        // Check caller activation cancellation (`FOS-INV-50`): cancelled clients cannot execute any op.
-        if let Some(act) = self.activations.get(&req.client_id)
-            && act.cancelled
-        {
+        // Check caller activation cancellation (`FOS-INV-50`): cancelled clients — AND any
+        // child scope derived from a cancelled parent scope — cannot execute any op.
+        let is_cancelled = self
+            .activations
+            .get(&req.client_id)
+            .is_some_and(|a| a.cancelled)
+            || self
+                .activations
+                .iter()
+                .any(|(cid, a)| a.cancelled && is_child_scope(cid, &req.client_id));
+        if is_cancelled {
             return error_json(
                 "ACTIVATION_CANCELLED",
                 &format!("client activation `{}` is cancelled", req.client_id),
@@ -520,6 +530,23 @@ impl Ext4SocketServer {
                         )
                     }
                     Err(e) => {
+                        if req.parents {
+                            let mut created_before_err: Vec<(String, u64)> = Vec::new();
+                            for created_path in missing_dirs {
+                                if let Ok(st) = self.vol.stat(&created_path) {
+                                    created_before_err.push((created_path, u64::from(st.ino)));
+                                }
+                            }
+                            if !created_before_err.is_empty() {
+                                self.durable_seq += 1;
+                                for (created_path, dir_ino) in created_before_err {
+                                    self.publish_change(
+                                        dir_ino,
+                                        ChangeKind::Created { path: created_path },
+                                    );
+                                }
+                            }
+                        }
                         error_json("FS_ERROR", &e.to_string(), self.mount_gen, self.durable_seq)
                     }
                 }
@@ -603,6 +630,20 @@ impl Ext4SocketServer {
                         self.durable_seq,
                     );
                 };
+                const MAX_CAT_RAW_BYTES: u64 = ((MAX_FRAME_BYTES - 256) / 2) as u64;
+                if let Ok(st) = self.vol.stat(path)
+                    && st.size > MAX_CAT_RAW_BYTES
+                {
+                    return error_json(
+                        "FRAME_TOO_LARGE",
+                        &format!(
+                            "file `{path}` ({} bytes) exceeds 16 MiB hex response frame limit",
+                            st.size
+                        ),
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                }
                 match self.vol.read_file(path) {
                     Ok(bytes) => {
                         if let Some(a) = self.activations.get_mut(&req.client_id) {
@@ -1172,11 +1213,18 @@ impl Ext4SocketServer {
                         ..ClientActivation::default()
                     });
                 entry.cancelled = true;
+                for (cid, act) in &mut self.activations {
+                    if is_child_scope(target, cid) {
+                        act.cancelled = true;
+                    }
+                }
                 let before_watches = self.watches.len();
-                self.watches.retain(|_, w| w.client_id != target);
+                self.watches
+                    .retain(|_, w| w.client_id != target && !is_child_scope(target, &w.client_id));
                 let retired_watches = before_watches - self.watches.len();
                 let before_leases = self.leases.len();
-                self.leases.retain(|_, l| l.client_id != target);
+                self.leases
+                    .retain(|_, l| l.client_id != target && !is_child_scope(target, &l.client_id));
                 let released_leases = before_leases - self.leases.len();
                 format!(
                     "{{\"ok\":true,\"op\":\"cancel_client\",\"mount_gen\":{},\"durable_seq\":{},\"cancelled_client\":\"{}\",\"watches_retired\":{},\"leases_released\":{}}}",
@@ -1309,11 +1357,41 @@ pub fn serve_unix_socket(
     }
     let mut server = Ext4SocketServer::open(image_path, mount_gen)?;
     let check = server.volume().fsck_validate()?;
-    let listener = UnixListener::bind(sock_path).map_err(|e| FfsdError::Io(e.to_string()))?;
-    if let Err(e) = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(sock_path);
+    // Bind inside a private `0o700` staging directory, set `0o600`, then atomically
+    // publish via `hard_link` (fails closed with EEXIST on race; zero open-mode window).
+    let parent = sock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = NEXT_SOCKET_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(".f{:x}_{:x}", std::process::id(), seq));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage_dir)
+        .map_err(|e| FfsdError::Io(e.to_string()))?;
+    let staged_sock = stage_dir.join("s");
+    let listener = match UnixListener::bind(&staged_sock) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = fs::remove_dir(&stage_dir);
+            return Err(FfsdError::Io(e.to_string()));
+        }
+    };
+    if let Err(e) = fs::set_permissions(&staged_sock, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&staged_sock);
+        let _ = fs::remove_dir(&stage_dir);
         return Err(FfsdError::Io(e.to_string()));
     }
+    if let Err(e) = fs::hard_link(&staged_sock, sock_path) {
+        let _ = fs::remove_file(&staged_sock);
+        let _ = fs::remove_dir(&stage_dir);
+        return Err(FfsdError::Io(format!(
+            "refusing to clobber existing socket path `{}`: {e}",
+            sock_path.display()
+        )));
+    }
+    let _ = fs::remove_file(&staged_sock);
+    let _ = fs::remove_dir(&stage_dir);
 
     // Emit one deterministic readiness line on stdout and flush immediately.
     println!(
@@ -1398,7 +1476,15 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
             return;
         }
     }
-    let resp = server.handle_line(line.trim());
+    let mut resp = server.handle_line(line.trim());
+    if resp.len() + 1 > MAX_FRAME_BYTES {
+        resp = error_json(
+            "FRAME_TOO_LARGE",
+            "response exceeds 16 MiB frame limit",
+            server.mount_gen(),
+            server.durable_seq(),
+        );
+    }
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.write_all(b"\n");
     let _ = stream.flush();
