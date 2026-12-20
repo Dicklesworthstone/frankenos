@@ -33,6 +33,22 @@ fn fos_f2qz_fos_pe87_scoped_graph_reference_parity_and_hidden_non_interference()
     assert_eq!(view.reachable_nodes, ref_nodes);
     assert_eq!(view.reachable_edges, ref_edges);
     assert!(!view.reachable_nodes.contains(&"b".to_string()));
+    // Regression: hidden-scope mutations must NOT advance visible caller's `cut_generation`!
+    let cut_before_hidden = view.cut_generation;
+    g.add_node("h_extra", "hidden", "secret");
+    g.add_edge("b", "h_extra", hosted_plane::graph::EdgeKind::OwnsRegion, "hidden");
+    assert!(g.remove_edge("b", "h_extra", hosted_plane::graph::EdgeKind::OwnsRegion, "hidden"));
+    let view_after_hidden = g.query_reachable(&vis, "a");
+    assert_eq!(
+        view_after_hidden.cut_generation, cut_before_hidden,
+        "hidden-scope writes must not leak via TraversalView::cut_generation"
+    );
+    g.add_node("c_vis", "vis", "visible");
+    let view_after_vis = g.query_reachable(&vis, "a");
+    assert!(
+        view_after_vis.cut_generation > cut_before_hidden,
+        "visible-scope writes must advance visible cut_generation"
+    );
 
     // Regression: snapshot save/rebuild MUST escape `\n`, `\t`, and `%` losslessly
     // (including multi-byte UTF-8) so untrusted labels cannot inject forged graph

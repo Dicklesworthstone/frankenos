@@ -298,11 +298,17 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
         v.verify_non_use(&bad_idx_nu, &c_ok),
         CertificateVerdict::Refuted(ref m) if m.starts_with("bad_leaf_index:")
     ));
-    let mut missing_handle_nu = nu_ok;
+    let mut missing_handle_nu = nu_ok.clone();
     missing_handle_nu.accounted_handles.remove("h-sib");
     assert!(matches!(
         v.verify_non_use(&missing_handle_nu, &c_ok),
         CertificateVerdict::Withheld(ref m) if m == "unaccounted_handle:h-sib"
+    ));
+    let mut zero_start_nu = nu_ok;
+    zero_start_nu.observed_history_start = 0;
+    assert!(matches!(
+        v.verify_non_use(&zero_start_nu, &c_ok),
+        CertificateVerdict::Withheld(ref m) if m.starts_with("truncated_history:")
     ));
     let unterminated_path = dir.join("unterminated.log");
     fs::write(

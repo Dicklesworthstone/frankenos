@@ -55,6 +55,27 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
     };
     let mut v = hosted_plane::secrets::SecretsVault::open(witness, "pw", policy, boot);
     v.unlock_vault(&op, "pw").unwrap();
+    // Regression: empty or delimiter-containing `secret_id` must fail closed before writing
+    // Witness so custody recovery can never be bricked, and storing a secret value like `"v1"`
+    // that overlaps `"added:<id>:v1"` must not corrupt Witness custody replay across reboot!
+    for bad_id in ["", "bad:id", "bad id", "bad\nid"] {
+        assert!(
+            matches!(
+                v.add_secret(&op, bad_id, b"NONEMPTY_VAL".to_vec()),
+                Err(hosted_plane::secrets::SecretError::Witness(ref m)) if m == "invalid_secret_id"
+            ),
+            "malformed secret_id `{bad_id:?}` must fail closed"
+        );
+    }
+    assert_eq!(v.add_secret(&op, "short_val", b"v1".to_vec()), Ok(1));
+    v.set_observed_boot_profile(hosted_plane::secrets::ObservedBootProfile {
+        release_profile: "p1".into(),
+        rollback_counter: 1,
+        host_config_digest: "cfg1".into(),
+        release_signed: true,
+    });
+    v.unlock_vault(&op, "pw")
+        .expect("reboot unlock must cleanly restore custody even when secret value overlaps :v1");
     assert_eq!(
         v.add_secret(&op, "k1", b"OLD_SECRET_CANARY_991".to_vec()),
         Ok(1)

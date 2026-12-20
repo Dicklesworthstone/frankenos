@@ -304,18 +304,32 @@ impl AuditWitness {
             content.push_str(&rec.to_line());
             content.push('\n');
         }
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audit.log"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
         OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(path)
+            .open(&tmp_path)
             .and_then(|mut f| {
                 f.write_all(content.as_bytes())?;
                 f.sync_all()
             })
             .map_err(|e| PlaneError::Io(e.to_string()))?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        fs::rename(&tmp_path, path).map_err(|e| PlaneError::Io(e.to_string()))?;
+        if let Some(dir) = path.parent()
+            && let Ok(d) = fs::File::open(dir)
+        {
+            let _ = d.sync_all();
+        }
         Ok(())
     }
 
@@ -675,7 +689,7 @@ impl AuditVerifier for WitnessAuditVerifier {
         ) {
             return CertificateVerdict::Refuted("tampered_checkpoint_digest".into());
         }
-        if cert.observed_history_start > checkpoint.start_seq {
+        if cert.observed_history_start != checkpoint.start_seq {
             return CertificateVerdict::Withheld(format!(
                 "truncated_history:expected_start={},observed={}",
                 checkpoint.start_seq, cert.observed_history_start

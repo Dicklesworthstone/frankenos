@@ -76,11 +76,21 @@ pub struct SystemGraph {
     // Scope-partitioned adjacency index so queries incur zero work/charge on hidden components!
     scoped_nodes: BTreeMap<String, BTreeSet<String>>,
     scoped_adj: BTreeMap<String, BTreeMap<String, Vec<(String, EdgeKind)>>>,
+    // Per-scope mutation counters so `TraversalView::cut_generation` never leaks hidden writes!
+    scoped_generations: BTreeMap<String, u64>,
 }
 
 impl SystemGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn bump_scope(&mut self, scope: &str) {
+        let ctr = self
+            .scoped_generations
+            .entry(scope.to_string())
+            .or_insert(0);
+        *ctr = ctr.saturating_add(1);
     }
 
     pub fn add_node(&mut self, id: &str, scope: &str, label: &str) {
@@ -92,14 +102,17 @@ impl SystemGraph {
         };
         if let Some(prev) = self.raw_nodes.insert(id.to_string(), node)
             && prev.scope != scope
-            && let Some(old_set) = self.scoped_nodes.get_mut(&prev.scope)
         {
-            old_set.remove(id);
+            if let Some(old_set) = self.scoped_nodes.get_mut(&prev.scope) {
+                old_set.remove(id);
+            }
+            self.bump_scope(&prev.scope);
         }
         self.scoped_nodes
             .entry(scope.to_string())
             .or_default()
             .insert(id.to_string());
+        self.bump_scope(scope);
     }
 
     pub fn add_edge(&mut self, from: &str, to: &str, kind: EdgeKind, scope: &str) {
@@ -120,6 +133,7 @@ impl SystemGraph {
             list.push((to.to_string(), kind));
             list.sort();
             list.dedup();
+            self.bump_scope(scope);
         }
     }
 
@@ -132,6 +146,7 @@ impl SystemGraph {
         };
         if self.raw_edges.remove(&edge) {
             self.cut_generation += 1;
+            self.bump_scope(scope);
             if let Some(by_from) = self.scoped_adj.get_mut(scope)
                 && let Some(list) = by_from.get_mut(from)
             {
@@ -207,8 +222,12 @@ impl SystemGraph {
             )
             .as_bytes(),
         );
+        let scoped_cut_generation = authorized_scopes
+            .iter()
+            .filter_map(|sc| self.scoped_generations.get(sc).copied())
+            .fold(0u64, u64::saturating_add);
         TraversalView {
-            cut_generation: self.cut_generation,
+            cut_generation: scoped_cut_generation,
             reachable_nodes,
             reachable_edges,
             charge,
@@ -285,18 +304,32 @@ impl SystemGraph {
                 escape_snap_field(&e.scope)
             ));
         }
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("graph.snap"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
         OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(path)
+            .open(&tmp_path)
             .and_then(|mut f| {
                 f.write_all(out.as_bytes())?;
                 f.sync_all()
             })
             .map_err(|e| PlaneError::Io(e.to_string()))?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        fs::rename(&tmp_path, path).map_err(|e| PlaneError::Io(e.to_string()))?;
+        if let Some(dir) = path.parent()
+            && let Ok(d) = fs::File::open(dir)
+        {
+            let _ = d.sync_all();
+        }
         Ok(())
     }
 
@@ -497,10 +530,12 @@ pub fn run_sta09_integrated(
     }
     let view_after_removes = g.query_reachable(&alpha_scope, "principal-A");
 
-    let fos_pe87 = view_after_adds.reachable_nodes == view_before.reachable_nodes
+    let fos_pe87 = view_after_adds.cut_generation == view_before.cut_generation
+        && view_after_adds.reachable_nodes == view_before.reachable_nodes
         && view_after_adds.reachable_edges == view_before.reachable_edges
         && view_after_adds.charge == view_before.charge
         && view_after_adds.digest == view_before.digest
+        && view_after_removes.cut_generation == view_before.cut_generation
         && view_after_removes.reachable_nodes == view_before.reachable_nodes
         && view_after_removes.reachable_edges == view_before.reachable_edges
         && view_after_removes.charge == view_before.charge

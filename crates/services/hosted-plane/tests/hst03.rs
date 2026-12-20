@@ -180,6 +180,47 @@ fn fos_jin4_withdrawn_grant_and_prompt_injection_deliver_zero_effects_to_peer() 
 
     // 3b. Regression: non-boolean `untrusted_taint` (e.g. string `"true"` or int `1`) MUST fail
     //     closed with `INVALID_ARGUMENT` instead of silently defaulting to `false`!
+    //     Also verify zone trust anchor is secret-bound (not publicly derivable from `zone_id`),
+    //     non-string `payload` fails closed with `INVALID_ARGUMENT`, and oversized client calls
+    //     fail closed locally before hitting the wire.
+    assert_ne!(
+        anchor,
+        depotd::blake3_hex(b"zone-anchor:zone-1"),
+        "zone trust anchor must be bound to broker secret, not publicly forgeable"
+    );
+    let bad_payload = broker
+        .call(
+            "req-3b-payload",
+            "egress.dispatch",
+            JsonValue::obj(vec![
+                ("zone_id", JsonValue::str_val("zone-1")),
+                ("zone_anchor", JsonValue::str_val(&anchor)),
+                ("grant_id", JsonValue::str_val("g-live")),
+                ("destination", JsonValue::str_val("api.approved.internal")),
+                ("untrusted_taint", JsonValue::Bool(false)),
+                ("payload", JsonValue::Int(42)),
+            ]),
+        )
+        .expect("bad payload reply");
+    assert_eq!(
+        bad_payload
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("INVALID_ARGUMENT"),
+        "non-string payload must fail closed"
+    );
+    assert_eq!(peer.received_count(), 1);
+    assert!(
+        broker
+            .call(
+                "req-3b-giant",
+                "egress.dispatch",
+                JsonValue::obj(vec![("payload", JsonValue::str_val("x".repeat(70_000)))]),
+            )
+            .is_err(),
+        "client-side oversized request must fail closed"
+    );
     for (req_id, bad_taint) in [
         ("req-3b-str", JsonValue::str_val("true")),
         ("req-3b-int", JsonValue::Int(1)),

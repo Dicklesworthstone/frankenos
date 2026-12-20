@@ -564,10 +564,17 @@ impl BrokerState {
                         "egress parameters must not contain NUL bytes",
                     );
                 }
-                let payload = args
-                    .get("payload")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
+                let payload = match args.get("payload") {
+                    None | Some(JsonValue::Null) => "",
+                    Some(JsonValue::Str(s)) => s.as_str(),
+                    Some(_) => {
+                        return self.err(
+                            &req_id,
+                            "INVALID_ARGUMENT",
+                            "`payload` must be a string",
+                        );
+                    }
+                };
                 // Never echo raw payload in diagnostics; digest immediately!
                 let payload_digest = blake3_hex(payload.as_bytes());
 
@@ -684,7 +691,7 @@ impl EgressBroker {
         peer_addr: SocketAddr,
     ) -> Result<Self, PlaneError> {
         let sock_path = jail.resolve_rel(BROKER_SOCK)?;
-        if sock_path.exists() {
+        if sock_path.symlink_metadata().is_ok() {
             let _ = fs::remove_file(&sock_path);
         }
         let listener = UnixListener::bind(&sock_path)
@@ -772,7 +779,6 @@ impl EgressBroker {
                 "zone_id and allowed_destinations must be non-empty without NUL bytes".into(),
             ));
         }
-        let anchor_digest = blake3_hex(format!("zone-anchor:{zone_id}").as_bytes());
         let mut allowed = BTreeSet::new();
         for d in allowed_destinations {
             allowed.insert((*d).to_string());
@@ -781,6 +787,11 @@ impl EgressBroker {
             .state
             .lock()
             .map_err(|_| PlaneError::Io("broker lock poisoned".into()))?;
+        // Bind per-zone trust anchor to the live broker secret so callers cannot
+        // forge an anchor offline from `zone_id` alone.
+        let anchor_digest = blake3_hex(
+            format!("FOS-ZONE-ANCHOR-V1\0{}\0{zone_id}", guard.broker_secret).as_bytes(),
+        );
         guard.anchors.insert(
             zone_id.to_string(),
             ZoneTrustAnchor {
@@ -866,12 +877,17 @@ impl EgressBroker {
             ("method", JsonValue::str_val(method)),
             ("args", args),
         ]);
+        let mut wire = req.to_canonical_string();
+        wire.push('\n');
+        if wire.len() > MAX_FRAME_BYTES {
+            return Err(PlaneError::TransportInterrupted(
+                "broker request exceeded MAX_FRAME_BYTES".into(),
+            ));
+        }
         let mut stream = UnixStream::connect(&self.sock_path)
             .map_err(|e| PlaneError::TransportInterrupted(format!("broker connect: {e}")))?;
         let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-        let mut wire = req.to_canonical_string();
-        wire.push('\n');
         stream
             .write_all(wire.as_bytes())
             .map_err(|e| PlaneError::TransportInterrupted(e.to_string()))?;
@@ -895,7 +911,18 @@ impl EgressBroker {
                 "broker closed stream without complete frame".into(),
             ));
         }
-        parse_json(line.trim()).map_err(PlaneError::TransportInterrupted)
+        let reply = parse_json(line.trim()).map_err(PlaneError::TransportInterrupted)?;
+        if reply
+            .get("meta")
+            .and_then(|m| m.get("request_id"))
+            .and_then(JsonValue::as_str)
+            != Some(request_id)
+        {
+            return Err(PlaneError::TransportInterrupted(
+                "broker reply request_id mismatch".into(),
+            ));
+        }
+        Ok(reply)
     }
 
     pub fn shutdown(mut self) -> Result<bool, PlaneError> {
@@ -904,10 +931,10 @@ impl EgressBroker {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
-        if self.sock_path.exists() {
+        if self.sock_path.symlink_metadata().is_ok() {
             fs::remove_file(&self.sock_path).map_err(|e| PlaneError::Io(e.to_string()))?;
         }
-        Ok(!self.sock_path.exists())
+        Ok(self.sock_path.symlink_metadata().is_err())
     }
 }
 

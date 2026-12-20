@@ -15,7 +15,7 @@
 use crate::json::{JsonValue, parse_json};
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
-use fos_kernel_crypto::sha256::wipe_bytes;
+use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
 use fos_kernel_crypto::{blake3 as kdf, chacha20poly1305 as aead};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -261,6 +261,25 @@ impl SecretsVault {
         }
     }
 
+    fn record_audit_raw(
+        &mut self,
+        actor: &str,
+        method: &str,
+        summary: &str,
+    ) -> Result<(), SecretError> {
+        let op_id = format!("sec05-{}", self.next_audit_seq);
+        self.next_audit_seq = self.next_audit_seq.saturating_add(1);
+        let payload = JsonValue::obj(vec![
+            ("actor", JsonValue::str_val(actor)),
+            ("method", JsonValue::str_val(method)),
+            ("summary", JsonValue::str_val(summary)),
+        ]);
+        self.witness
+            .append(&op_id, actor, WitnessKind::OpCommit, payload)
+            .map_err(|e| SecretError::Witness(e.to_string()))?;
+        Ok(())
+    }
+
     fn record_audit(
         &mut self,
         actor: &str,
@@ -268,16 +287,17 @@ impl SecretsVault {
         summary: &str,
     ) -> Result<(), SecretError> {
         let safe_summary = self.scrub_text(summary).0;
-        let op_id = format!("sec05-{}", self.next_audit_seq);
-        self.next_audit_seq = self.next_audit_seq.saturating_add(1);
-        let payload = JsonValue::obj(vec![
-            ("actor", JsonValue::str_val(actor)),
-            ("method", JsonValue::str_val(method)),
-            ("summary", JsonValue::str_val(&safe_summary)),
-        ]);
-        self.witness
-            .append(&op_id, actor, WitnessKind::OpCommit, payload)
-            .map_err(|e| SecretError::Witness(e.to_string()))?;
+        self.record_audit_raw(actor, method, &safe_summary)
+    }
+
+    fn validate_secret_id(secret_id: &str) -> Result<(), SecretError> {
+        if secret_id.is_empty()
+            || secret_id
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == ':')
+        {
+            return Err(SecretError::Witness("invalid_secret_id".into()));
+        }
         Ok(())
     }
 
@@ -315,6 +335,9 @@ impl SecretsVault {
         self.sealed_available = false;
         self.seal_denial_reason = None;
         self.custody = None;
+        // Drop and zeroize in-memory secret material and ephemeral credential refs across reboot.
+        self.secrets.clear();
+        self.refs.clear();
     }
 
     /// Operator unlock (`fos-o8t7`, `fos-pio9`): validates operator role and
@@ -391,6 +414,7 @@ impl SecretsVault {
             return Err(SecretError::OperatorRoleRequired);
         };
         self.require_unlocked_and_unsealed()?;
+        Self::validate_secret_id(secret_id)?;
         let sb = SecretBytes::new(raw_bytes);
         let new_ver = if let Some(existing) = self.secrets.get_mut(secret_id) {
             if existing.revoked {
@@ -413,7 +437,7 @@ impl SecretsVault {
             );
             1
         };
-        self.record_audit(
+        self.record_audit_raw(
             operator_id,
             "secret.add",
             &format!("added:{secret_id}:v{new_ver}"),
@@ -445,7 +469,7 @@ impl SecretsVault {
         entry.material = sb.clone();
         entry.all_historical_materials.push(sb);
         let v = entry.version;
-        self.record_audit(
+        self.record_audit_raw(
             operator_id,
             "secret.rotate",
             &format!("rotated:{secret_id}:v{v}"),
@@ -465,7 +489,7 @@ impl SecretsVault {
             .get_mut(secret_id)
             .ok_or_else(|| SecretError::UnknownSecret(secret_id.to_string()))?;
         entry.revoked = true;
-        self.record_audit(
+        self.record_audit_raw(
             operator_id,
             "secret.revoke",
             &format!("revoked:{secret_id}"),
@@ -962,7 +986,7 @@ impl SecretsVault {
             None => return Err(fail("no_custody_key")),
         };
         if !bound {
-            self.record_audit(actor, CUSTODY_BIND, &format!("salt:{}", blake3_hex(&salt)))?;
+            self.record_audit_raw(actor, CUSTODY_BIND, &format!("salt:{}", blake3_hex(&salt)))?;
             if let Some(c) = self.custody.as_mut() {
                 c.bound = true;
             }
@@ -1171,16 +1195,7 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
 }
 
 fn ct_eq_str(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    ct_eq(a.as_bytes(), b.as_bytes())
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
