@@ -83,18 +83,35 @@ pub fn import_archive_read_only(
     let text = std::str::from_utf8(&raw_before)
         .map_err(|_| PlaneError::InvalidInput("archive fixture is not valid utf-8".into()))?;
 
-    let mut witness = HostedWitness::open(jail, "witness.log")?;
-    let mut atlas = HostedAtlas::rebuild_from_witness(jail, "witness.log", "atlas.view")?;
+    enum ParsedArchiveEntry {
+        Mail {
+            stable_id: String,
+            sender: String,
+            recipient: String,
+            subject: String,
+            body_digest: String,
+        },
+        Session {
+            stable_id: String,
+            zone_id: String,
+            principal: String,
+            alias: String,
+        },
+    }
 
-    let existing_mail_ids: BTreeSet<String> = atlas.mail.keys().cloned().collect();
-    let existing_session_ids: BTreeSet<String> = atlas.sessions.keys().cloned().collect();
-    let mut seen_mail = existing_mail_ids;
-    let mut seen_sessions = existing_session_ids;
+    let validate_field = |name: &str, val: &str, line_no: usize| -> Result<(), PlaneError> {
+        if val.is_empty() || val.contains('\0') {
+            return Err(PlaneError::InvalidInput(format!(
+                "invalid empty or NUL-containing `{name}` at line {}",
+                line_no + 1
+            )));
+        }
+        Ok(())
+    };
 
-    let mut imported_new = 0usize;
-    let mut deduplicated = 0usize;
-    let mut stable_ids = Vec::new();
-
+    // Phase 1: parse & validate EVERY line before appending any record to Witness
+    // so a malformed archive never produces a partial Witness/Atlas import.
+    let mut parsed_entries = Vec::new();
     for (line_no, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -126,30 +143,22 @@ pub fn import_archive_read_only(
                     .and_then(JsonValue::as_str)
                     .unwrap_or("imported");
                 let body = rec.get("body").and_then(JsonValue::as_str).unwrap_or("");
+                validate_field("sender", sender, line_no)?;
+                validate_field("recipient", recipient, line_no)?;
+                validate_field("legacy_id", legacy_id, line_no)?;
                 let body_digest = blake3_hex(body.as_bytes());
                 let stable_hash = blake3_hex(
                     format!("FOS-IMP-MAIL-V1\0{legacy_id}\0{sender}\0{recipient}\0{body_digest}")
                         .as_bytes(),
                 );
                 let stable_id = format!("imp_mail_{}", &stable_hash[7..23]);
-                stable_ids.push(stable_id.clone());
-
-                if seen_mail.contains(&stable_id) {
-                    deduplicated += 1;
-                    continue;
-                }
-                let op_id = format!("op-{stable_id}");
-                let payload = JsonValue::obj(vec![
-                    ("message_id", JsonValue::str_val(&stable_id)),
-                    ("recipient", JsonValue::str_val(recipient)),
-                    ("idempotency_key", JsonValue::str_val(&stable_id)),
-                    ("subject", JsonValue::str_val(subject)),
-                    ("body_digest", JsonValue::str_val(&body_digest)),
-                ]);
-                let wrec = witness.append(&op_id, sender, WitnessKind::MailDeliver, payload)?;
-                atlas.apply(&wrec)?;
-                seen_mail.insert(stable_id);
-                imported_new += 1;
+                parsed_entries.push(ParsedArchiveEntry::Mail {
+                    stable_id,
+                    sender: sender.to_string(),
+                    recipient: recipient.to_string(),
+                    subject: subject.to_string(),
+                    body_digest,
+                });
             }
             "session" => {
                 let principal = rec
@@ -168,6 +177,9 @@ pub fn import_archive_read_only(
                     .get("legacy_tool")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("macro_start_session");
+                validate_field("principal", principal, line_no)?;
+                validate_field("alias", alias, line_no)?;
+                validate_field("legacy_session_id", legacy_session, line_no)?;
                 if resolve_compat_alias(legacy_tool).is_none() {
                     return Err(PlaneError::InvalidInput(format!(
                         "unknown §23.7 compatibility alias `{legacy_tool}`"
@@ -178,8 +190,66 @@ pub fn import_archive_read_only(
                 );
                 let stable_id = format!("imp_sess_{}", &stable_hash[7..23]);
                 let zone_id = format!("imp_zone_{}", &stable_hash[7..15]);
-                stable_ids.push(stable_id.clone());
+                parsed_entries.push(ParsedArchiveEntry::Session {
+                    stable_id,
+                    zone_id,
+                    principal: principal.to_string(),
+                    alias: alias.to_string(),
+                });
+            }
+            other => {
+                return Err(PlaneError::InvalidInput(format!(
+                    "unsupported archive record kind `{other}`"
+                )));
+            }
+        }
+    }
 
+    // Phase 2: apply validated entries idempotently to Witness + Atlas.
+    let mut witness = HostedWitness::open(jail, "witness.log")?;
+    let mut atlas = HostedAtlas::rebuild_from_witness(jail, "witness.log", "atlas.view")?;
+
+    let mut seen_mail: BTreeSet<String> = atlas.mail.keys().cloned().collect();
+    let mut seen_sessions: BTreeSet<String> = atlas.sessions.keys().cloned().collect();
+
+    let mut imported_new = 0usize;
+    let mut deduplicated = 0usize;
+    let mut stable_ids = Vec::with_capacity(parsed_entries.len());
+
+    for entry in parsed_entries {
+        match entry {
+            ParsedArchiveEntry::Mail {
+                stable_id,
+                sender,
+                recipient,
+                subject,
+                body_digest,
+            } => {
+                stable_ids.push(stable_id.clone());
+                if seen_mail.contains(&stable_id) {
+                    deduplicated += 1;
+                    continue;
+                }
+                let op_id = format!("op-{stable_id}");
+                let payload = JsonValue::obj(vec![
+                    ("message_id", JsonValue::str_val(&stable_id)),
+                    ("recipient", JsonValue::str_val(&recipient)),
+                    ("idempotency_key", JsonValue::str_val(&stable_id)),
+                    ("subject", JsonValue::str_val(&subject)),
+                    ("body_digest", JsonValue::str_val(&body_digest)),
+                ]);
+                let wrec = witness.append(&op_id, &sender, WitnessKind::MailDeliver, payload)?;
+                atlas.apply(&wrec)?;
+                seen_mail.insert(stable_id);
+                imported_new += 1;
+            }
+            ParsedArchiveEntry::Session {
+                stable_id,
+                zone_id,
+                principal,
+                alias,
+            } => {
+                stable_ids.push(stable_id.clone());
                 if seen_sessions.contains(&stable_id) {
                     deduplicated += 1;
                     continue;
@@ -187,20 +257,15 @@ pub fn import_archive_read_only(
                 let op_id = format!("op-{stable_id}");
                 let payload = JsonValue::obj(vec![
                     ("session_id", JsonValue::str_val(&stable_id)),
-                    ("alias", JsonValue::str_val(alias)),
+                    ("alias", JsonValue::str_val(&alias)),
                     ("zone_id", JsonValue::str_val(&zone_id)),
                     ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
                 ]);
                 let wrec =
-                    witness.append(&op_id, principal, WitnessKind::SessionRegister, payload)?;
+                    witness.append(&op_id, &principal, WitnessKind::SessionRegister, payload)?;
                 atlas.apply(&wrec)?;
                 seen_sessions.insert(stable_id);
                 imported_new += 1;
-            }
-            other => {
-                return Err(PlaneError::InvalidInput(format!(
-                    "unsupported archive record kind `{other}`"
-                )));
             }
         }
     }

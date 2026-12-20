@@ -101,6 +101,24 @@ fn fos_3yqs_fos_bmkt_zero_write_diagnosis_and_missing_prerequisite_detection() {
     assert!(rep_short_fan.findings.iter().any(|f| {
         f.check_id == "depot_object_integrity" && f.status == CheckStatus::Failed
     }));
+
+    // Regression: a symlink planted inside depot/objects MUST fail depot_object_integrity
+    // (never silently skipped!) while performing zero writes and leaving the tree unchanged.
+    let sym_depot_dir = dir.join("sym_depot");
+    fs::create_dir_all(sym_depot_dir.join("depot/objects")).expect("create sym depot dir");
+    fs::write(sym_depot_dir.join("witness.log"), &healthy_witness).expect("copy witness");
+    std::os::unix::fs::symlink(
+        "/etc/hosts",
+        sym_depot_dir.join("depot/objects/blake3:deadbeef"),
+    )
+    .expect("plant depot symlink");
+    let rep_sym_depot =
+        diagnose_profile_readonly(&sym_depot_dir, false).expect("diagnose sym depot");
+    assert_eq!(rep_sym_depot.observed_writes, 0);
+    assert!(rep_sym_depot.tree_unchanged);
+    assert!(rep_sym_depot.findings.iter().any(|f| {
+        f.check_id == "depot_object_integrity" && f.status == CheckStatus::Failed
+    }));
     let _ = fs::remove_dir_all(&dir);
 }
 

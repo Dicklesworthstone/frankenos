@@ -1136,7 +1136,9 @@ impl HostedState {
                 self.handle_secret_unlock(request_id, posture, surface, principal, args)
             }
             "secret.add" => self.handle_secret_add(request_id, posture, surface, principal, args),
-            "secret.list" => self.handle_secret_list(request_id, posture, surface, principal),
+            "secret.list" => {
+                self.handle_secret_list(request_id, posture, surface, principal, args)
+            }
             "secret.issue-ref" => {
                 self.handle_secret_issue_ref(request_id, posture, surface, principal, args)
             }
@@ -4136,9 +4138,20 @@ impl HostedState {
         posture: MediationPosture,
         surface: &str,
         principal: &str,
+        args: &JsonValue,
     ) -> DispatchOutcome {
-        let role = VaultRole::OperatorUnlock {
-            operator_id: principal.to_string(),
+        let role = match Self::parse_vault_role(args, principal, true) {
+            Ok(r) => r,
+            Err(msg) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
         };
         match self.vault.list_metadata(&role) {
             Ok(items) => {
@@ -8330,13 +8343,15 @@ fn spawn_listener(
                 };
                 guard.handle_fos_frame(trimmed)
             };
+            // Increment before writing the reply so any client observing the reply (or EOF on
+            // DropConnection) is guaranteed to see the updated `handled_requests()` count.
+            handled.fetch_add(1, Ordering::SeqCst);
             if let DispatchOutcome::Reply(reply) = outcome {
                 let mut wire = reply.to_canonical_string();
                 wire.push('\n');
                 let _ = stream.write_all(wire.as_bytes());
                 let _ = stream.flush();
             }
-            handled.fetch_add(1, Ordering::SeqCst);
             // DropConnection simply closes `stream` without writing a reply!
         }
     })

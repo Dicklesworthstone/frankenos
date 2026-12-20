@@ -101,6 +101,11 @@ pub fn query_as_of(
     cut_seq: u64,
     table: &str,
 ) -> Result<AsOfOutcome, PlaneError> {
+    if table.is_empty() || table.contains('\0') {
+        return Err(PlaneError::InvalidInput(
+            "table name must be non-empty and NUL-free".into(),
+        ));
+    }
     if table.starts_with("live_") {
         return Ok(AsOfOutcome::Unknown {
             reason: UnknownReason::UncapturedLiveTable {
@@ -178,6 +183,15 @@ pub fn verify_anchor(
     retention_floor_seq: u64,
     anchor: &EvidenceAnchor,
 ) -> Result<AsOfOutcome, PlaneError> {
+    if anchor.table.is_empty()
+        || anchor.table.contains('\0')
+        || anchor.cut_hash.contains('\0')
+        || anchor.result_hash.contains('\0')
+    {
+        return Err(PlaneError::ChainTampered(
+            "invalid empty or NUL-containing anchor fields".into(),
+        ));
+    }
     let expected_anchor = blake3_hex(
         format!(
             "FOS-ANCHOR-V1\0{}\0{}\0{}\0{}",

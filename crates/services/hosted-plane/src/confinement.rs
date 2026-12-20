@@ -8,6 +8,7 @@ use crate::bus::host_os_name;
 use crate::json::{JsonValue, parse_json};
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
+use fos_kernel_crypto::sha256::ct_eq;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -359,7 +360,11 @@ impl ObservingPeer {
                     reason: format!("SEAM_BYPASS_DETECTED: unknown receipt `{rid}`"),
                 });
             };
-            if ev.broker_tag.as_deref() != Some(receipt.broker_tag.as_str())
+            let tag_ok = ev
+                .broker_tag
+                .as_deref()
+                .is_some_and(|tag| ct_eq(tag.as_bytes(), receipt.broker_tag.as_bytes()));
+            if !tag_ok
                 || ev.zone_id != receipt.zone_id
                 || ev.destination != receipt.destination
                 || ev.payload_digest != receipt.payload_digest
@@ -537,10 +542,28 @@ impl BrokerState {
                     .get("destination")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
-                let untrusted_taint = args
-                    .get("untrusted_taint")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
+                let untrusted_taint = match args.get("untrusted_taint") {
+                    None | Some(JsonValue::Null) => false,
+                    Some(JsonValue::Bool(b)) => *b,
+                    Some(_) => {
+                        return self.err(
+                            &req_id,
+                            "INVALID_ARGUMENT",
+                            "`untrusted_taint` must be a boolean",
+                        );
+                    }
+                };
+                if zone_id.contains('\0')
+                    || destination.contains('\0')
+                    || grant_id.contains('\0')
+                    || anchor_digest.contains('\0')
+                {
+                    return self.err(
+                        &req_id,
+                        "INVALID_ARGUMENT",
+                        "egress parameters must not contain NUL bytes",
+                    );
+                }
                 let payload = args
                     .get("payload")
                     .and_then(JsonValue::as_str)
@@ -551,7 +574,7 @@ impl BrokerState {
                 let Some(anchor) = self.anchors.get(zone_id).cloned() else {
                     return self.err(&req_id, "UNKNOWN_ZONE", "unregistered hosted zone");
                 };
-                if anchor.anchor_digest != anchor_digest {
+                if !ct_eq(anchor.anchor_digest.as_bytes(), anchor_digest.as_bytes()) {
                     return self.err(
                         &req_id,
                         "INVALID_TRUST_ANCHOR",
@@ -739,6 +762,16 @@ impl EgressBroker {
         allowed_destinations: &[&str],
         require_brokered: bool,
     ) -> Result<String, PlaneError> {
+        if zone_id.is_empty()
+            || zone_id.contains('\0')
+            || allowed_destinations
+                .iter()
+                .any(|d| d.is_empty() || d.contains('\0'))
+        {
+            return Err(PlaneError::InvalidInput(
+                "zone_id and allowed_destinations must be non-empty without NUL bytes".into(),
+            ));
+        }
         let anchor_digest = blake3_hex(format!("zone-anchor:{zone_id}").as_bytes());
         let mut allowed = BTreeSet::new();
         for d in allowed_destinations {
@@ -766,6 +799,17 @@ impl EgressBroker {
         zone_id: &str,
         destination: &str,
     ) -> Result<(), PlaneError> {
+        if grant_id.is_empty()
+            || zone_id.is_empty()
+            || destination.is_empty()
+            || grant_id.contains('\0')
+            || zone_id.contains('\0')
+            || destination.contains('\0')
+        {
+            return Err(PlaneError::InvalidInput(
+                "grant_id, zone_id, and destination must be non-empty without NUL bytes".into(),
+            ));
+        }
         let mut guard = self
             .state
             .lock()

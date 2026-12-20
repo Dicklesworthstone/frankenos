@@ -72,6 +72,35 @@ fn fos_u8ad_replay_readonly_archive_twice_preserves_bytes_and_avoids_duplicates(
     assert_eq!(resolve_compat_alias("force_release_file_reservation"), Some("lease.revoke"));
     assert_eq!(resolve_compat_alias("acquire_build_slot"), Some("slot.acquire"));
     assert_eq!(resolve_compat_alias("unknown_legacy_tool"), None);
+
+    // Regression: malformed trailing line or empty/NUL identity field MUST fail atomically
+    // before appending ANY record to witness.log (zero partial imports).
+    let atomic_dir = CleanupDir(temp_dir("u8ad-atomic"));
+    let atomic_jail = ProfileJail::open(&atomic_dir.0).expect("atomic jail");
+    let bad_archive = atomic_jail.resolve_rel("bad_archive.jsonl").expect("bad path");
+    fs::write(
+        &bad_archive,
+        concat!(
+            "{\"kind\":\"mail\",\"legacy_id\":\"m-ok\",\"sender\":\"p1\",\"recipient\":\"p2\",\"subject\":\"ok\",\"body\":\"ok\"}\n",
+            "{\"kind\":\"session\",\"legacy_session_id\":\"s-bad\",\"legacy_tool\":\"unknown_tool\",\"principal\":\"p1\",\"alias\":\"a\"}\n"
+        ),
+    )
+    .expect("write bad archive");
+    assert!(import_archive_read_only(&atomic_jail, &bad_archive).is_err());
+    assert!(
+        hosted_plane::witness::HostedWitness::verify_and_read_all(&atomic_jail, "witness.log")
+            .expect("verify witness")
+            .is_empty(),
+        "malformed line 2 must not leave line 1 committed in witness.log"
+    );
+
+    let nul_archive = atomic_jail.resolve_rel("nul_archive.jsonl").expect("nul path");
+    fs::write(
+        &nul_archive,
+        "{\"kind\":\"mail\",\"legacy_id\":\"m-nul\",\"sender\":\"p1\\u0000x\",\"recipient\":\"p2\",\"subject\":\"s\",\"body\":\"b\"}\n",
+    )
+    .expect("write nul archive");
+    assert!(import_archive_read_only(&atomic_jail, &nul_archive).is_err());
 }
 
 #[test]

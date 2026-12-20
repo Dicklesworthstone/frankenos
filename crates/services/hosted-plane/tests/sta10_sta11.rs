@@ -128,6 +128,22 @@ fn fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons() {
         }
     );
 
+    // Regression: empty or NUL-containing table names MUST be refused to protect NUL-delimited BLAKE3 preimages!
+    assert!(matches!(
+        query_as_of(&witness, 1, 2, ""),
+        Err(PlaneError::InvalidInput(ref m)) if m.contains("NUL-free")
+    ));
+    assert!(matches!(
+        capture_anchor(&witness, 1, 2, "atlas\0evil"),
+        Err(PlaneError::InvalidInput(ref m)) if m.contains("NUL-free")
+    ));
+    let mut nul_anchor = anchor.clone();
+    nul_anchor.table = "atlas\0evil".into();
+    assert!(matches!(
+        verify_anchor(&witness, 1, &nul_anchor),
+        Err(PlaneError::ChainTampered(ref m)) if m.contains("NUL-containing")
+    ));
+
     // Regression: HostedAtlas::apply MUST reject hash-chain prev_hash discontinuities!
     let mut bad_records = witness.records().to_vec();
     bad_records[1].prev_hash = "blake3:0000000000000000000000000000000000000000000000000000000000000000".into();

@@ -481,6 +481,12 @@ impl IdentityAuthority {
                     );
                 }
                 "identity.register_delegated_key" => {
+                    if !self.enrolled {
+                        return Err(IdentityError::AuthorityUnavailable(
+                            "corrupt Witness replay: delegated key before first-authority enrollment"
+                                .into(),
+                        ));
+                    }
                     let req = |k: &str| -> Result<String, IdentityError> {
                         rec.payload
                             .get(k)
@@ -497,6 +503,21 @@ impl IdentityAuthority {
                     let principal_id = req("principal_id")?;
                     let pubkey_fp = req("pubkey_fp")?;
                     let delegator_key_id = req("delegator_key_id")?;
+                    let delegator = self.keys.get(&delegator_key_id).cloned().ok_or_else(|| {
+                        IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness replay: unknown delegator key `{delegator_key_id}`"
+                        ))
+                    })?;
+                    if delegator.revoked || self.key_or_ancestor_revoked(&delegator_key_id) {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness replay: delegated key under revoked delegator `{delegator_key_id}`"
+                        )));
+                    }
+                    if delegator.role == KeyRole::ConsoleRecovery {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness replay: console recovery key `{delegator_key_id}` cannot delegate"
+                        )));
+                    }
                     if self.keys.contains_key(&key_id)
                         || self.keys.values().any(|k| k.pubkey_fingerprint == pubkey_fp)
                     {
@@ -513,6 +534,13 @@ impl IdentityAuthority {
                                 "corrupt Witness delegate record missing `delegator_chain`".into(),
                             )
                         })?;
+                    let mut expected_chain = delegator.delegator_chain;
+                    expected_chain.push(principal_id.clone());
+                    if chain != expected_chain {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness replay: forged delegator_chain for `{key_id}`"
+                        )));
+                    }
                     let ep = rec
                         .payload
                         .get("epoch")
@@ -544,6 +572,16 @@ impl IdentityAuthority {
                                 "corrupt Witness revoke record missing `key_id`".into(),
                             )
                         })?;
+                    let existing = self.keys.get(key_id).ok_or_else(|| {
+                        IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness revoke record for unknown key `{key_id}`"
+                        ))
+                    })?;
+                    if existing.revoked {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness revoke record: key `{key_id}` already revoked"
+                        )));
+                    }
                     if let Some(k) = self.keys.get_mut(key_id) {
                         k.revoked = true;
                     }
@@ -596,25 +634,47 @@ impl IdentityAuthority {
                                     .into(),
                             )
                         })?;
+                    let key = self.keys.get(&key_id).ok_or_else(|| {
+                        IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness authenticate record for unknown key `{key_id}`"
+                        ))
+                    })?;
+                    if key.revoked || self.key_or_ancestor_revoked(&key_id) {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness authenticate record for revoked key `{key_id}`"
+                        )));
+                    }
+                    if !matches!(key.role, KeyRole::HumanLogin | KeyRole::ConsoleRecovery) {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness authenticate record with forbidden key role for `{key_id}`"
+                        )));
+                    }
+                    if principal_id != key.principal_id
+                        || kind != key.kind
+                        || chain != key.delegator_chain
+                    {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness authenticate record metadata mismatch for `{key_id}`"
+                        )));
+                    }
                     let ep = rec
                         .payload
                         .get("epoch")
                         .and_then(JsonValue::as_u64)
                         .unwrap_or(self.auth_epoch);
-                    self.sessions.insert(
-                        session_id.clone(),
-                        AttributionRecord {
-                            session_id,
-                            principal_id,
-                            kind,
-                            delegator_chain: chain,
-                            key_id,
-                            auth_epoch: ep,
-                            witness_anchor: rec.record_hash.clone(),
-                            execution_manifest_digest: None,
-                            model_identity: None,
-                        },
-                    );
+                    let attr = AttributionRecord {
+                        session_id: session_id.clone(),
+                        principal_id,
+                        kind,
+                        delegator_chain: chain,
+                        key_id,
+                        auth_epoch: ep,
+                        witness_anchor: rec.record_hash.clone(),
+                        execution_manifest_digest: None,
+                        model_identity: None,
+                    };
+                    check_attribution_completeness(&attr)?;
+                    self.sessions.insert(session_id, attr);
                 }
                 "identity.bind_delegated_session" => {
                     let req = |k: &str| -> Result<String, IdentityError> {
@@ -643,6 +703,26 @@ impl IdentityAuthority {
                                 "corrupt Witness bind record missing `delegator_chain`".into(),
                             )
                         })?;
+                    let key = self.keys.get(&key_id).ok_or_else(|| {
+                        IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness bind record for unknown key `{key_id}`"
+                        ))
+                    })?;
+                    if key.revoked || self.key_or_ancestor_revoked(&key_id) {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness bind record for revoked key `{key_id}`"
+                        )));
+                    }
+                    if key.role != KeyRole::DelegatedAgent {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness bind record with non-delegated key `{key_id}`"
+                        )));
+                    }
+                    if principal_id != key.principal_id || chain != key.delegator_chain {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness bind record metadata mismatch for `{key_id}`"
+                        )));
+                    }
                     let ep = rec
                         .payload
                         .get("epoch")
@@ -658,24 +738,23 @@ impl IdentityAuthority {
                         .get("local_verified_artifact_digest")
                         .and_then(JsonValue::as_str)
                         .map(str::to_string);
-                    self.sessions.insert(
-                        session_id.clone(),
-                        AttributionRecord {
-                            session_id,
-                            principal_id,
-                            kind: PrincipalKind::Agent,
-                            delegator_chain: chain,
-                            key_id,
-                            auth_epoch: ep,
-                            witness_anchor: rec.record_hash.clone(),
-                            execution_manifest_digest: Some(manifest_digest),
-                            model_identity: Some(ModelIdentity {
-                                declared_model,
-                                requested_at_broker: req_broker,
-                                local_verified_artifact_digest: local_sha,
-                            }),
-                        },
-                    );
+                    let attr = AttributionRecord {
+                        session_id: session_id.clone(),
+                        principal_id,
+                        kind: PrincipalKind::Agent,
+                        delegator_chain: chain,
+                        key_id,
+                        auth_epoch: ep,
+                        witness_anchor: rec.record_hash.clone(),
+                        execution_manifest_digest: Some(manifest_digest),
+                        model_identity: Some(ModelIdentity {
+                            declared_model,
+                            requested_at_broker: req_broker,
+                            local_verified_artifact_digest: local_sha,
+                        }),
+                    };
+                    check_attribution_completeness(&attr)?;
+                    self.sessions.insert(session_id, attr);
                 }
                 _ => {}
             }

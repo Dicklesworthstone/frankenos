@@ -325,6 +325,42 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
         "rebuild must reject blank line in audit log"
     );
 
+    // 7. Delegation-only root principal (emits no direct records, only delegated child records)
+    //    must be committed into checkpoint `scope_counts` so both `verify_use` and `verify_non_use`
+    //    verify cleanly and still refute when the delegated child touches a protected subtree.
+    let mut w_del = AuditWitness::new();
+    w_del.append(
+        "worker-sub",
+        Some("root-delegator"),
+        "h-del-1",
+        "/work/repo/file.rs",
+        Some("approved.sink"),
+        AuditEffectKind::SendNetwork,
+    );
+    let c_del = w_del.create_checkpoint();
+    let allowed: std::collections::BTreeSet<String> = ["approved.sink".into()].into_iter().collect();
+    let use_del = w_del.build_use_certificate("root-delegator", allowed);
+    assert_eq!(v.verify_use(&use_del, &c_del), CertificateVerdict::Verified);
+    let nu_del = w_del.build_non_use_certificate("root-delegator", "/vault/secrets");
+    assert_eq!(
+        v.verify_non_use(&nu_del, &c_del),
+        CertificateVerdict::Verified
+    );
+    w_del.append(
+        "worker-sub",
+        Some("root-delegator"),
+        "h-del-2",
+        "/vault/secrets/key",
+        None,
+        AuditEffectKind::ReadSubtree,
+    );
+    let c_del2 = w_del.create_checkpoint();
+    let nu_del2 = w_del.build_non_use_certificate("root-delegator", "/vault/secrets");
+    assert!(matches!(
+        v.verify_non_use(&nu_del2, &c_del2),
+        CertificateVerdict::Refuted(ref m) if m.starts_with("subtree_touched:")
+    ));
+
     let _ = fs::remove_dir_all(&dir);
 }
 

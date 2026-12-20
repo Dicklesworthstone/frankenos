@@ -28,7 +28,7 @@ use hosted_plane::{run_hst02_integrated, run_hst02_negative_control};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -250,21 +250,38 @@ fn main() -> ExitCode {
                     }
                     "--amount" => {
                         i += 1;
-                        amount = rest.get(i).and_then(|s| s.parse::<u64>().ok());
+                        match parse_u64_arg("--amount", rest.get(i)) {
+                            Ok(v) => amount = Some(v),
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
                     }
                     "--cleanup-reserve" => {
                         i += 1;
-                        if let Some(v) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) {
-                            cleanup_reserve = v;
+                        match parse_u64_arg("--cleanup-reserve", rest.get(i)) {
+                            Ok(v) => cleanup_reserve = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
                         }
                     }
                     "--final-turn-reserve" => {
                         i += 1;
-                        if let Some(v) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) {
-                            final_turn_reserve = v;
+                        match parse_u64_arg("--final-turn-reserve", rest.get(i)) {
+                            Ok(v) => final_turn_reserve = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
                         }
                     }
-                    _ => {}
+                    other => {
+                        eprintln!("unknown workspace-budget-carve flag `{other}`");
+                        return ExitCode::from(2);
+                    }
                 }
                 i += 1;
             }
@@ -320,7 +337,10 @@ fn main() -> ExitCode {
                             reason = v.clone();
                         }
                     }
-                    _ => {}
+                    other => {
+                        eprintln!("unknown workspace-lease flag `{other}`");
+                        return ExitCode::from(2);
+                    }
                 }
                 i += 1;
             }
@@ -667,7 +687,10 @@ fn main() -> ExitCode {
                         i += 1;
                         workspace = rest.get(i).map(PathBuf::from);
                     }
-                    _ => {}
+                    other => {
+                        eprintln!("unknown workspace-situation flag `{other}`");
+                        return ExitCode::from(2);
+                    }
                 }
                 i += 1;
             }
@@ -707,7 +730,10 @@ fn main() -> ExitCode {
                     "--reset-view" => {
                         reset_view = true;
                     }
-                    _ => {}
+                    other => {
+                        eprintln!("unknown workspace-atlas flag `{other}`");
+                        return ExitCode::from(2);
+                    }
                 }
                 i += 1;
             }
@@ -1183,14 +1209,22 @@ fn main() -> ExitCode {
                     }
                     "--region" => {
                         i += 1;
-                        if let Ok(v) = parse_u64_arg("--region", rest.get(i)) {
-                            region = v;
+                        match parse_u64_arg("--region", rest.get(i)) {
+                            Ok(v) => region = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
                         }
                     }
                     "--gen" => {
                         i += 1;
-                        if let Ok(v) = parse_u64_arg("--gen", rest.get(i)) {
-                            generation = v;
+                        match parse_u64_arg("--gen", rest.get(i)) {
+                            Ok(v) => generation = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
                         }
                     }
                     other => {
@@ -1215,8 +1249,25 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             let token_digest = blake3_hex(token.as_bytes());
-            if sock_path.exists() {
-                let _ = fs::remove_file(&sock_path);
+            match fs::symlink_metadata(&sock_path) {
+                Ok(meta) if meta.file_type().is_socket() => {
+                    if let Err(e) = fs::remove_file(&sock_path) {
+                        eprintln!("service-worker remove stale socket {}: {e}", sock_path.display());
+                        return ExitCode::from(1);
+                    }
+                }
+                Ok(_) => {
+                    eprintln!(
+                        "service-worker refused to overwrite non-socket path {}",
+                        sock_path.display()
+                    );
+                    return ExitCode::from(1);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("service-worker stat {}: {e}", sock_path.display());
+                    return ExitCode::from(1);
+                }
             }
             let listener = match UnixListener::bind(&sock_path) {
                 Ok(l) => l,

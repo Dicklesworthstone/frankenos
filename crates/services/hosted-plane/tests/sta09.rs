@@ -65,6 +65,13 @@ fn fos_f2qz_fos_pe87_scoped_graph_reference_parity_and_hidden_non_interference()
             .reachable_nodes
             .contains(&"leaf\t1%25-日本語🔐".to_string())
     );
+    // Regression: truncated graph snapshot missing trailing newline MUST fail closed!
+    let trunc_snap = dir.join("trunc.snap");
+    fs::write(&trunc_snap, "N\troot\tvis\tok").expect("write truncated snap");
+    assert!(matches!(
+        hosted_plane::graph::SystemGraph::rebuild_from_snapshot(&trunc_snap),
+        Err(hosted_plane::witness::PlaneError::InvalidInput(ref m)) if m.contains("unterminated trailing")
+    ));
     let _ = fs::remove_dir_all(&dir);
 }
 

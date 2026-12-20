@@ -159,6 +159,28 @@ impl ReadOnlyObserver {
         Ok(names)
     }
 
+    pub fn list_dir_symlinks(&mut self, rel: &str) -> Result<Vec<String>, PlaneError> {
+        self.reads_performed = self.reads_performed.saturating_add(1);
+        let Ok(dir) = self.safe_join(rel) else {
+            return Ok(Vec::new());
+        };
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for ent in fs::read_dir(&dir).map_err(|e| PlaneError::Io(e.to_string()))? {
+            let ent = ent.map_err(|e| PlaneError::Io(e.to_string()))?;
+            let path = ent.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                && let Some(name) = ent.file_name().to_str()
+            {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     /// Deliberately traps any write attempted through the storage layer during
     /// diagnosis (`fos-3yqs` negative control).
     pub fn attempt_write_forbidden(&mut self, rel: &str, _bytes: &[u8]) -> Result<(), PlaneError> {
@@ -500,6 +522,9 @@ pub fn diagnose_profile_readonly(
     // Check 3: Depot content-addressed object integrity + replica repair prerequisite (FOS-INV-17)
     let mut verified_obj_count = 0usize;
     let mut corrupt_objects: Vec<String> = Vec::new();
+    for sym in obs.list_dir_symlinks("depot/objects")? {
+        corrupt_objects.push(sym);
+    }
     let obj_files = obs.list_dir_files("depot/objects")?;
     for fname in &obj_files {
         let bytes = obs.read_bytes(&format!("depot/objects/{fname}"))?;
@@ -511,10 +536,19 @@ pub fn diagnose_profile_readonly(
     }
     // Also verify real `depotd::Depot::open_hosted` domain fan-out objects:
     // `depot/domains/<domain>/objects/<2-char-fan>/<blake3_hex>`.
+    for sym in obs.list_dir_symlinks("depot/domains")? {
+        corrupt_objects.push(format!("domains/{sym}"));
+    }
     for domain in obs.list_dir_subdirs("depot/domains")? {
         let obj_root = format!("depot/domains/{domain}/objects");
+        for sym in obs.list_dir_symlinks(&obj_root)? {
+            corrupt_objects.push(format!("{domain}/{sym}"));
+        }
         for fan in obs.list_dir_subdirs(&obj_root)? {
             let fan_dir = format!("{obj_root}/{fan}");
+            for sym in obs.list_dir_symlinks(&fan_dir)? {
+                corrupt_objects.push(format!("{domain}/{sym}"));
+            }
             for fname in obs.list_dir_files(&fan_dir)? {
                 if fname.ends_with(".tmp") {
                     continue;

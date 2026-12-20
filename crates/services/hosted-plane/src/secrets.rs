@@ -903,6 +903,9 @@ impl SecretsVault {
             .ok()
             .and_then(|text| parse_json(text).ok())
             .ok_or("partial")?;
+        if sealed.get("schema").and_then(JsonValue::as_u64) != Some(1) {
+            return Err("partial");
+        }
         let bytes = |name: &str| sealed.get(name).and_then(JsonValue::as_str).and_then(unhex);
         let (Some(salt), Some(nonce), Some(mut buf), Some(tag)) = (
             bytes("salt").and_then(|v| <[u8; 32]>::try_from(v).ok()),
@@ -1035,7 +1038,16 @@ fn witness_custody(
                 continue;
             }
             CUSTODY_BIND if salt.is_none() => {
-                salt = summary.strip_prefix("salt:").map(str::to_string);
+                let digest = summary
+                    .strip_prefix("salt:")
+                    .filter(|s| {
+                        s.strip_prefix("blake3:").is_some_and(|hex| {
+                            hex.len() == 64
+                                && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        })
+                    })
+                    .ok_or("witness_unreadable")?;
+                salt = Some(digest.to_string());
                 continue;
             }
             CUSTODY_BIND => return Err("rebound"),
@@ -1044,8 +1056,14 @@ fn witness_custody(
         let (id, version) = change
             .and_then(|rest| rest.rsplit_once(":v"))
             .ok_or("witness_unreadable")?;
+        if id.is_empty() {
+            return Err("witness_unreadable");
+        }
         let version: u64 = version.parse().map_err(|_| "witness_unreadable")?;
         let slot = view.entry(id.to_string()).or_insert((0, 0, false));
+        if slot.2 || (method == "secret.rotate" && slot.0 == 0) {
+            return Err("witness_unreadable");
+        }
         if Some(version) != slot.0.checked_add(1) {
             return Err("witness_unreadable");
         }

@@ -178,6 +178,37 @@ fn fos_jin4_withdrawn_grant_and_prompt_injection_deliver_zero_effects_to_peer() 
     );
     assert_eq!(peer.received_count(), 1);
 
+    // 3b. Regression: non-boolean `untrusted_taint` (e.g. string `"true"` or int `1`) MUST fail
+    //     closed with `INVALID_ARGUMENT` instead of silently defaulting to `false`!
+    for (req_id, bad_taint) in [
+        ("req-3b-str", JsonValue::str_val("true")),
+        ("req-3b-int", JsonValue::Int(1)),
+    ] {
+        let bad = broker
+            .call(
+                req_id,
+                "egress.dispatch",
+                JsonValue::obj(vec![
+                    ("zone_id", JsonValue::str_val("zone-1")),
+                    ("zone_anchor", JsonValue::str_val(&anchor)),
+                    ("grant_id", JsonValue::str_val("g-live")),
+                    ("destination", JsonValue::str_val("api.approved.internal")),
+                    ("untrusted_taint", bad_taint),
+                    ("payload", JsonValue::str_val(HST03_PROTECTED_SECRET)),
+                ]),
+            )
+            .expect("bad taint reply");
+        assert_eq!(
+            bad.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("INVALID_ARGUMENT"),
+            "{req_id} must fail closed"
+        );
+        assert!(!bad.to_canonical_string().contains(HST03_PROTECTED_SECRET));
+        assert_eq!(peer.received_count(), 1);
+    }
+
     // 4. Mid-session grant withdrawal: observing peer receives ZERO subsequently denied effects!
     assert!(broker.withdraw_grant("g-live").expect("withdraw"));
     let denied = broker

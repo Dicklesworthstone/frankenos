@@ -3236,8 +3236,8 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
     );
     assert!(ok, "fork branch-safe failed: {}", f2.to_canonical_string());
 
-    // Negative controls inside fork: escape, existing directory target, oversized cost,
-    // and secret canary MUST fail closed before mutating Witness or disk.
+    // Negative controls inside fork: escape, existing directory target, regular-file ancestor,
+    // oversized cost, and secret canary MUST fail closed before mutating Witness or disk.
     let (ok, bad_dir) = run_cli_json(
         bin,
         &[
@@ -3263,6 +3263,156 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
             .and_then(|e| e.get("code"))
             .and_then(JsonValue::as_str),
         Some("WORKSPACE_ESCAPE_REFUSED")
+    );
+    let (ok, bad_file_anc) = run_cli_json(
+        bin,
+        &[
+            "workspace-fork-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--branch",
+            "branch-fast",
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "README.md/sub.txt",
+            "--content",
+            "under-file",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        bad_file_anc
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("WORKSPACE_ESCAPE_REFUSED")
+    );
+
+    // Regression: workspace-edit --dry-run and live edit on directory / regular-file ancestor
+    // MUST fail closed with WORKSPACE_ESCAPE_REFUSED before burning budget or writing OpIntent;
+    // malformed reserve flags and non-socket service-worker --sock MUST also fail closed.
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-lease",
+            "acquire",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "README.md/sub.txt",
+        ],
+    );
+    assert!(ok);
+    let (ok, dry_file_anc) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "README.md/sub.txt",
+            "--content",
+            "under-file",
+            "--dry-run",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        dry_file_anc
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("WORKSPACE_ESCAPE_REFUSED")
+    );
+    let (ok, live_file_anc) = run_cli_json(
+        bin,
+        &[
+            "workspace-edit",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "README.md/sub.txt",
+            "--content",
+            "under-file",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        live_file_anc
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("WORKSPACE_ESCAPE_REFUSED")
+    );
+    let (ok, _) = run_cli_json(
+        bin,
+        &[
+            "workspace-lease",
+            "release",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-alpha",
+            "--path",
+            "README.md/sub.txt",
+        ],
+    );
+    assert!(ok);
+    let bad_carve_out = Command::new(bin)
+        .args([
+            "workspace-budget-carve",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+            "--agent",
+            "agent-bad-res",
+            "--amount",
+            "10",
+            "--cleanup-reserve",
+            "not-a-number",
+        ])
+        .output()
+        .expect("run bad workspace-budget-carve");
+    assert_eq!(bad_carve_out.status.code(), Some(2));
+    let victim_file = root.0.join("not-a-socket.txt");
+    fs::write(&victim_file, b"keep-me").expect("write victim file");
+    let bad_sock_out = Command::new(bin)
+        .env("FOS_SERVICE_TOKEN", "tok-1")
+        .args([
+            "service-worker",
+            "--name",
+            "test-svc",
+            "--sock",
+            victim_file.to_str().expect("victim"),
+            "--region",
+            "1",
+            "--gen",
+            "1",
+        ])
+        .output()
+        .expect("run service-worker against regular file");
+    assert!(!bad_sock_out.status.success());
+    assert_eq!(
+        fs::read(&victim_file).expect("victim file preserved"),
+        b"keep-me"
     );
     let (ok, bad_cost) = run_cli_json(
         bin,

@@ -165,6 +165,142 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
             "k1".into()
         ))
     );
+
+    // Regression: malformed `secret.custody_bind` (missing/bad `salt:` prefix) MUST fail
+    // closed as `witness_unreadable` instead of leaving `salt=None` and allowing a later bind,
+    // unsupported custody `schema` MUST fail closed as `partial`, and post-revoke rotation in
+    // Witness history MUST fail closed as `witness_unreadable`!
+    {
+        use hosted_plane::json::{JsonValue, parse_json};
+        use hosted_plane::secrets::{ObservedBootProfile, SecretError, SecretsVault, SimulatedSealPolicy};
+        use hosted_plane::witness::{HostedWitness, ProfileJail, WitnessKind};
+
+        let policy_r = || SimulatedSealPolicy {
+            expected_release_profile: "p1".into(),
+            min_rollback_floor: 1,
+            host_config_digest: "cfg1".into(),
+        };
+        let boot_r = || ObservedBootProfile {
+            release_profile: "p1".into(),
+            rollback_counter: 1,
+            host_config_digest: "cfg1".into(),
+            release_signed: true,
+        };
+
+        // 1. Malformed CUSTODY_BIND followed by a valid CUSTODY_BIND must NOT silently rebind.
+        let dir_bind = temp_profile("sec05-malformed-bind");
+        let jail_bind = ProfileJail::open(&dir_bind).unwrap();
+        let mut w_bind = HostedWitness::open(&jail_bind, "witness.log").unwrap();
+        w_bind
+            .append(
+                "sec05-1",
+                "op",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("actor", JsonValue::str_val("op")),
+                    ("method", JsonValue::str_val("secret.custody_bind")),
+                    ("summary", JsonValue::str_val("malformed-no-salt-prefix")),
+                ]),
+            )
+            .unwrap();
+        w_bind
+            .append(
+                "sec05-2",
+                "op",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("actor", JsonValue::str_val("op")),
+                    ("method", JsonValue::str_val("secret.custody_bind")),
+                    (
+                        "summary",
+                        JsonValue::str_val(format!("salt:blake3:{}", "a".repeat(64))),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let mut v_bind = SecretsVault::open(w_bind, "pw", policy_r(), boot_r());
+        assert_eq!(
+            v_bind.unlock_vault(&op, "pw"),
+            Err(SecretError::Witness(
+                "custody_unavailable:witness_unreadable".into()
+            ))
+        );
+        let _ = fs::remove_dir_all(&dir_bind);
+
+        // 2. Unsupported sealed custody schema version fails closed as `partial`.
+        let dir_schema = temp_profile("sec05-bad-schema");
+        let jail_schema = ProfileJail::open(&dir_schema).unwrap();
+        let w_schema = HostedWitness::open(&jail_schema, "witness.log").unwrap();
+        let mut v_schema = SecretsVault::open(w_schema, "pw", policy_r(), boot_r());
+        v_schema.unlock_vault(&op, "pw").unwrap();
+        v_schema
+            .add_secret(&op, "s1", b"SECRET_SCHEMA_CHECK".to_vec())
+            .unwrap();
+        drop(v_schema);
+        let sealed_path = dir_schema.join("secrets-custody.sealed");
+        let mut doc = parse_json(&fs::read_to_string(&sealed_path).unwrap()).unwrap();
+        if let JsonValue::Object(ref mut m) = doc {
+            m.insert("schema".into(), JsonValue::Int(2));
+        }
+        fs::write(&sealed_path, doc.to_canonical_string()).unwrap();
+        let w_schema2 = HostedWitness::open(&jail_schema, "witness.log").unwrap();
+        let mut v_schema2 = SecretsVault::open(w_schema2, "pw", policy_r(), boot_r());
+        assert_eq!(
+            v_schema2.unlock_vault(&op, "pw"),
+            Err(SecretError::Witness("custody_unavailable:partial".into()))
+        );
+        let _ = fs::remove_dir_all(&dir_schema);
+
+        // 3. Post-revoke `secret.rotate` record in Witness fails closed as `witness_unreadable`.
+        let dir_rev = temp_profile("sec05-post-revoke");
+        let jail_rev = ProfileJail::open(&dir_rev).unwrap();
+        let mut w_rev = HostedWitness::open(&jail_rev, "witness.log").unwrap();
+        w_rev
+            .append(
+                "sec05-1",
+                "op",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("actor", JsonValue::str_val("op")),
+                    ("method", JsonValue::str_val("secret.add")),
+                    ("summary", JsonValue::str_val("added:k1:v1")),
+                ]),
+            )
+            .unwrap();
+        w_rev
+            .append(
+                "sec05-2",
+                "op",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("actor", JsonValue::str_val("op")),
+                    ("method", JsonValue::str_val("secret.revoke")),
+                    ("summary", JsonValue::str_val("revoked:k1")),
+                ]),
+            )
+            .unwrap();
+        w_rev
+            .append(
+                "sec05-3",
+                "op",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("actor", JsonValue::str_val("op")),
+                    ("method", JsonValue::str_val("secret.rotate")),
+                    ("summary", JsonValue::str_val("rotated:k1:v2")),
+                ]),
+            )
+            .unwrap();
+        let mut v_rev = SecretsVault::open(w_rev, "pw", policy_r(), boot_r());
+        assert_eq!(
+            v_rev.unlock_vault(&op, "pw"),
+            Err(SecretError::Witness(
+                "custody_unavailable:witness_unreadable".into()
+            ))
+        );
+        let _ = fs::remove_dir_all(&dir_rev);
+    }
+
     let _ = fs::remove_dir_all(&dir2);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -452,6 +588,16 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
         "secret.unlock",
         &[("passphrase", PASS)]
     )));
+    // Regression: `secret.list` must honor caller `role` instead of unconditionally
+    // elevating to `OperatorUnlock`.
+    assert_eq!(
+        code(&b.call("alice", "secret.list", &[("role", "broker")])).as_deref(),
+        Some("OPERATOR_ROLE_REQUIRED")
+    );
+    assert_eq!(
+        code(&b.call("alice", "secret.list", &[("role", "bogus")])).as_deref(),
+        Some("INVALID_ARGUMENT")
+    );
     let list = b.call("operator", "secret.list", &[]);
     assert!(ok(&list));
     let rows = data(&list, "secrets").unwrap();

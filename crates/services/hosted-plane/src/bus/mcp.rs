@@ -136,7 +136,9 @@ pub(super) fn listen(
                 }
             }
             for (stream, _) in live {
-                let _ = stream.shutdown(Shutdown::Both);
+                // Close only the read side so any worker finishing an in-flight `send`
+                // flushes its reply cleanly before exiting its `frame` loop.
+                let _ = stream.shutdown(Shutdown::Read);
             }
         });
     })
@@ -175,12 +177,14 @@ fn serve(
             None => continue, // Notifications never have a JSON-RPC reply.
             Some(DispatchOutcome::DropConnection) => break,
             Some(DispatchOutcome::Reply(reply)) => {
+                // Increment before writing the reply so clients observing the reply
+                // are guaranteed to see the updated `handled_requests()` count.
+                handled.fetch_add(1, Ordering::SeqCst);
                 if send(peer.get_mut(), &reply).is_err() {
                     break;
                 }
             }
         }
-        handled.fetch_add(1, Ordering::SeqCst);
     }
     if let Session::Initializing(number) = session
         && let Ok(mut host) = state.lock()

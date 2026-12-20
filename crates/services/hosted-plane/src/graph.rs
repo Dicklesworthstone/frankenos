@@ -8,7 +8,9 @@ use crate::json::JsonValue;
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -283,15 +285,35 @@ impl SystemGraph {
                 escape_snap_field(&e.scope)
             ));
         }
-        fs::write(path, out).map_err(|e| PlaneError::Io(e.to_string()))
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut f| {
+                f.write_all(out.as_bytes())?;
+                f.sync_all()
+            })
+            .map_err(|e| PlaneError::Io(e.to_string()))?;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        Ok(())
     }
 
     pub fn rebuild_from_snapshot(path: &Path) -> Result<Self, PlaneError> {
         let raw = fs::read_to_string(path).map_err(|e| PlaneError::Io(e.to_string()))?;
+        if !raw.is_empty() && !raw.ends_with('\n') {
+            return Err(PlaneError::InvalidInput(
+                "unterminated trailing graph snapshot line".into(),
+            ));
+        }
         let mut g = Self::new();
-        for line in raw.lines() {
+        for (line_idx, line) in raw.lines().enumerate() {
             if line.trim().is_empty() {
-                continue;
+                return Err(PlaneError::InvalidInput(format!(
+                    "blank line in graph snapshot at line {}",
+                    line_idx + 1
+                )));
             }
             let p: Vec<&str> = line.split('\t').collect();
             if p.first().copied() == Some("N") && p.len() == 4 {

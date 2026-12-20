@@ -302,6 +302,106 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
         IdentityAuthority::try_open("h1", "ch1", w3),
         Err(IdentityError::AuthorityUnavailable(ref m)) if m.contains("duplicate delegated key")
     ));
+
+    // Regression: forged Witness logs delegating from ConsoleRecovery, authenticating with
+    // HumanApproval, or binding a delegated session with a revoked key MUST fail closed on replay!
+    for (label, extra_payload, expected_substr) in [
+        (
+            "rec-del",
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("identity.register_delegated_key")),
+                ("epoch", JsonValue::Int(1)),
+                ("delegator_key_id", JsonValue::str_val("k-rec")),
+                ("key_id", JsonValue::str_val("k-bad-del")),
+                ("principal_id", JsonValue::str_val("agent/forged")),
+                ("pubkey_fp", JsonValue::str_val("fp-forged")),
+                (
+                    "delegator_chain",
+                    JsonValue::Array(vec![
+                        JsonValue::str_val("human/recovery-console"),
+                        JsonValue::str_val("agent/forged"),
+                    ]),
+                ),
+            ]),
+            "console recovery key",
+        ),
+        (
+            "appr-login",
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("identity.authenticate")),
+                ("epoch", JsonValue::Int(1)),
+                ("session_id", JsonValue::str_val("sess-forged")),
+                ("key_id", JsonValue::str_val("k-appr")),
+                ("principal_id", JsonValue::str_val("human/admin")),
+                ("kind", JsonValue::str_val("human")),
+                (
+                    "delegator_chain",
+                    JsonValue::Array(vec![JsonValue::str_val("human/admin")]),
+                ),
+            ]),
+            "forbidden key role",
+        ),
+        (
+            "forged-chain",
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("identity.register_delegated_key")),
+                ("epoch", JsonValue::Int(1)),
+                ("delegator_key_id", JsonValue::str_val("k-appr")),
+                ("key_id", JsonValue::str_val("k-bad-chain")),
+                ("principal_id", JsonValue::str_val("agent/forged")),
+                ("pubkey_fp", JsonValue::str_val("fp-bad-chain")),
+                (
+                    "delegator_chain",
+                    JsonValue::Array(vec![JsonValue::str_val("agent/forged")]),
+                ),
+            ]),
+            "forged delegator_chain",
+        ),
+    ] {
+        let d_bad = env::temp_dir().join(format!(
+            "fos-sec08-replay-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&d_bad);
+        fs::create_dir_all(&d_bad).unwrap();
+        let j_bad = ProfileJail::open(&d_bad).unwrap();
+        let mut w_bad = HostedWitness::open(&j_bad, "witness.log").unwrap();
+        w_bad
+            .append(
+                "sec08-1",
+                "system/init",
+                hosted_plane::witness::WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("identity.enroll_first_authority")),
+                    ("epoch", JsonValue::Int(1)),
+                    ("enrollment_id", JsonValue::str_val("e1")),
+                    ("host_id", JsonValue::str_val("h1")),
+                    ("login_key_id", JsonValue::str_val("k-login")),
+                    ("login_pubkey_fp", JsonValue::str_val("fp-1")),
+                    ("approval_key_id", JsonValue::str_val("k-appr")),
+                    ("approval_pubkey_fp", JsonValue::str_val("fp-2")),
+                    ("recovery_key_id", JsonValue::str_val("k-rec")),
+                    ("recovery_pubkey_fp", JsonValue::str_val("fp-3")),
+                ]),
+            )
+            .unwrap();
+        w_bad
+            .append(
+                "sec08-2",
+                "human/admin",
+                hosted_plane::witness::WitnessKind::OpCommit,
+                extra_payload,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                IdentityAuthority::try_open("h1", "ch1", w_bad),
+                Err(IdentityError::AuthorityUnavailable(ref m)) if m.contains(expected_substr)
+            ),
+            "expected replay failure containing `{expected_substr}` for `{label}`"
+        );
+        let _ = fs::remove_dir_all(&d_bad);
+    }
     let _ = fs::remove_dir_all(&dir3);
     let _ = fs::remove_dir_all(&dir2);
     let _ = fs::remove_dir_all(&dir);

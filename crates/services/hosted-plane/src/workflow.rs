@@ -25,7 +25,7 @@ use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, Witnes
 use depotd::{Depot, ObjectKind, blake3_hex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
@@ -1304,13 +1304,17 @@ fn atomic_write_file(path: &Path, bytes: &[u8], seq: u64) -> Result<(), Workflow
     let tmp_name = format!(".fos-tmp-{}-{seq}-{file_name}", std::process::id());
     let tmp_path = parent.join(tmp_name);
     {
-        let mut f = File::create(&tmp_path).map_err(|e| {
-            WorkflowError::new(
-                "IO_ERROR",
-                format!("create temp file {} failed: {e}", tmp_path.display()),
-                JsonValue::Null,
-            )
-        })?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                WorkflowError::new(
+                    "IO_ERROR",
+                    format!("create temp file {} failed: {e}", tmp_path.display()),
+                    JsonValue::Null,
+                )
+            })?;
         f.write_all(bytes).map_err(|e| {
             WorkflowError::new("IO_ERROR", format!("write temp file failed: {e}"), JsonValue::Null)
         })?;
@@ -2058,6 +2062,35 @@ pub fn workspace_idem_compact(
     ))
 }
 
+fn validate_editable_target_path(
+    phys_path: &Path,
+    norm_path: &str,
+) -> Result<bool, WorkflowError> {
+    match fs::symlink_metadata(phys_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(WorkflowError::new(
+                    "WORKSPACE_ESCAPE_REFUSED",
+                    format!("target `{norm_path}` is not a regular file"),
+                    JsonValue::obj(vec![("path", JsonValue::str_val(norm_path))]),
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Err(WorkflowError::new(
+            "WORKSPACE_ESCAPE_REFUSED",
+            format!("ancestor of `{norm_path}` is not a directory"),
+            JsonValue::obj(vec![("path", JsonValue::str_val(norm_path))]),
+        )),
+        Err(e) => Err(WorkflowError::new(
+            "IO_ERROR",
+            format!("stat target failed: {e}"),
+            JsonValue::Null,
+        )),
+    }
+}
+
 fn validate_edit_key(key: &str) -> Result<(), WorkflowError> {
     if key.is_empty() {
         return Err(WorkflowError::new(
@@ -2299,6 +2332,10 @@ fn edit_in_scoped(
         ));
     };
 
+    // Validate target path is either absent (with non-file ancestors rejected) or a regular file
+    // BEFORE dry-run reporting, Depot snapshotting, or OpIntent publication.
+    let target_existed = validate_editable_target_path(&phys_path, &norm_path)?;
+
     // Dry-run mode performs ZERO Witness appends, ZERO disk writes, ZERO budget debits,
     // and never occupies the live idempotency key namespace.
     if scope.dry_run {
@@ -2328,17 +2365,7 @@ fn edit_in_scoped(
     // 5. Capture real pre-edit content into BLAKE3-verified `depotd` BEFORE touching workspace.
     let op_seq = witness.head_seq() + 1;
     let op_id = format!("op-edit-{op_seq}");
-    let (pre_existed, pre_digest) = if phys_path.exists() {
-        let meta = fs::symlink_metadata(&phys_path).map_err(|e| {
-            WorkflowError::new("IO_ERROR", format!("stat target failed: {e}"), JsonValue::Null)
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(WorkflowError::new(
-                "WORKSPACE_ESCAPE_REFUSED",
-                format!("target `{norm_path}` is not a regular file"),
-                JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
-            ));
-        }
+    let (pre_existed, pre_digest) = if target_existed {
         let pre_bytes = fs::read(&phys_path).map_err(|e| {
             WorkflowError::new(
                 "IO_ERROR",
@@ -3852,18 +3879,7 @@ pub fn workspace_fork_edit(
     let fork_dir = fork_dir_in_profile(&jail, branch)?;
     let fork_jail = WorkspaceJail::open(&fork_dir)?;
     let (norm_path, phys_path) = fork_jail.resolve_rel(rel_path)?;
-    if phys_path.exists() {
-        let meta = fs::symlink_metadata(&phys_path).map_err(|e| {
-            WorkflowError::new("IO_ERROR", format!("stat target failed: {e}"), JsonValue::Null)
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(WorkflowError::new(
-                "WORKSPACE_ESCAPE_REFUSED",
-                format!("target `{norm_path}` is not a regular file"),
-                JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
-            ));
-        }
-    }
+    let _ = validate_editable_target_path(&phys_path, &norm_path)?;
     let post_digest = blake3_hex(new_bytes);
 
     profile.require_custody(&jail)?;
@@ -4243,6 +4259,26 @@ pub fn workspace_promote(
         }
         let (_n1, b_phys) = fork_jail.resolve_rel(rel)?;
         let (_n2, p_phys) = ws.resolve_rel(rel)?;
+        let b_meta = fs::symlink_metadata(&b_phys).map_err(|e| {
+            WorkflowError::new("IO_ERROR", format!("stat fork file {rel} failed: {e}"), JsonValue::Null)
+        })?;
+        if b_meta.file_type().is_symlink() || !b_meta.is_file() {
+            return Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                format!("fork target `{rel}` is not a regular file"),
+                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+            ));
+        }
+        if b_meta.len() > MAX_EDIT_BYTES as u64 {
+            return Err(WorkflowError::new(
+                "EDIT_TOO_LARGE",
+                format!(
+                    "fork file `{rel}` ({} bytes) exceeds limit {MAX_EDIT_BYTES}",
+                    b_meta.len()
+                ),
+                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+            ));
+        }
         let new_bytes = fs::read(&b_phys).map_err(|e| {
             WorkflowError::new("IO_ERROR", format!("read fork file {rel} failed: {e}"), JsonValue::Null)
         })?;

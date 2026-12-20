@@ -5,8 +5,9 @@ use crate::json::JsonValue;
 use crate::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -423,11 +424,18 @@ impl HostedAtlas {
         let mut encoded = self.to_query_json().to_canonical_string();
         encoded.push('\n');
         {
-            let mut f = File::create(&tmp_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
             f.write_all(encoded.as_bytes())
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
             f.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
         }
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
         fs::rename(&tmp_path, &final_path).map_err(|e| PlaneError::Io(e.to_string()))?;
         if let Some(parent) = final_path.parent()
             && let Ok(dir) = File::open(parent)

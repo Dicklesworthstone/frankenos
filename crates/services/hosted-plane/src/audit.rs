@@ -397,6 +397,9 @@ impl AuditWitness {
         let mut roots = BTreeSet::new();
         for rec in &self.records {
             roots.insert(rec.principal.clone());
+            if let Some(ref parent) = rec.delegated_from {
+                roots.insert(parent.clone());
+            }
         }
         let mut scope_counts = BTreeMap::new();
         for root in roots {
