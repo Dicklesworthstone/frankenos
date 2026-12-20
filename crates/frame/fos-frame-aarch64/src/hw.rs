@@ -681,7 +681,7 @@ fn run_gic_and_generic_timer_check(
             let mut sre: u64;
             asm!("mrs {}, s3_0_c12_c12_5", out(reg) sre, options(nomem, nostack));
             sre |= 1;
-            asm!("msr s3_0_c12_c12_5, {s}; isb; mrs {s}, s3_0_c12_c12_4; bic {s}, {s}, #2; msr s3_0_c12_c12_4, {s}; isb", s = inout(reg) sre, options(nomem, nostack));
+            asm!("msr s3_0_c12_c12_5, {s}; isb; mrs {s}, s3_0_c12_c12_4; bic {s}, {s}, #2; msr s3_0_c12_c12_4, {s}; isb", s = inout(reg) sre => _, options(nomem, nostack));
             let pmr: u64 = 0xFF;
             asm!("msr s3_0_c4_c6_0, {}", in(reg) pmr, options(nomem, nostack));
             asm!("msr s3_0_c12_c12_3, xzr", options(nomem, nostack)); // ICC_BPR1_EL1 = 0
@@ -1237,7 +1237,7 @@ pub type BspEntry<'a> = &'a mut dyn FnMut(
 /// What `scan_pci` claimed for one kind of function.
 type Claimed = Result<Option<fos_frame_pci::Claim>, crate::ecam::ScanError>;
 
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
 fn run_workers(
     cfg: &HandoffConfig<'_>,
     enter: BspEntry<'_>,
