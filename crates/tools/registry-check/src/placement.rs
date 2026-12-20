@@ -1065,6 +1065,23 @@ fn tokenize_rust(source: &str) -> Vec<Token> {
     tokens
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ItemVis {
+    Private,
+    Restricted,
+    Public,
+}
+
+impl ItemVis {
+    fn is_public(self) -> bool {
+        matches!(self, Self::Public)
+    }
+
+    fn is_crate_visible(self) -> bool {
+        matches!(self, Self::Public | Self::Restricted)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ParsedModDecl {
     name: String,
@@ -1083,11 +1100,13 @@ struct ParsedModDecl {
 struct ParsedExternCrate {
     crate_name: String,
     alias: Option<String>,
-    is_pub: bool,
+    vis: ItemVis,
     cfg_gate: Option<String>,
     in_cfg_test: bool,
     line: u64,
     inline_mod_path: Vec<String>,
+    in_block_scope: bool,
+    scope_id: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1096,11 +1115,13 @@ struct ParsedUseItem {
     segments: Vec<String>,
     alias: Option<String>,
     is_glob: bool,
-    is_pub: bool,
+    vis: ItemVis,
     cfg_gate: Option<String>,
     in_cfg_test: bool,
     line: u64,
     inline_mod_path: Vec<String>,
+    in_block_scope: bool,
+    scope_id: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1111,6 +1132,18 @@ struct ParsedQualifiedPath {
     in_cfg_test: bool,
     line: u64,
     inline_mod_path: Vec<String>,
+    in_block_scope: bool,
+    scope_id: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedLocalItem {
+    name: String,
+    cfg_gate: Option<String>,
+    in_cfg_test: bool,
+    inline_mod_path: Vec<String>,
+    in_block_scope: bool,
+    scope_id: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1130,7 +1163,11 @@ struct FileFacts {
     extern_crates: Vec<ParsedExternCrate>,
     uses: Vec<ParsedUseItem>,
     qualified_paths: Vec<ParsedQualifiedPath>,
+    local_items: Vec<ParsedLocalItem>,
     macros: Vec<ParsedMacroFact>,
+    /// Maps each lexical block scope ID to its enclosing block/module scope ID,
+    /// stopping at module boundaries so aliases never leak across modules.
+    block_parents: BTreeMap<usize, usize>,
 }
 
 fn is_ident(tok: Option<&Token>, expected: &str) -> bool {
@@ -1307,11 +1344,13 @@ fn parse_use_tree(
     mut pos: usize,
     prefix: &[String],
     leading_colons: bool,
-    is_pub: bool,
+    vis: ItemVis,
     cfg_gate: &Option<String>,
     in_cfg_test: bool,
     line: u64,
     inline_mod_path: &[String],
+    in_block_scope: bool,
+    scope_id: usize,
     out: &mut Vec<ParsedUseItem>,
 ) -> usize {
     let mut local_leading = leading_colons;
@@ -1341,11 +1380,13 @@ fn parse_use_tree(
                     segments: segs,
                     alias: None,
                     is_glob: true,
-                    is_pub,
+                    vis,
                     cfg_gate: cfg_gate.clone(),
                     in_cfg_test,
                     line,
                     inline_mod_path: inline_mod_path.to_vec(),
+                    in_block_scope,
+                    scope_id,
                 });
                 return pos;
             }
@@ -1360,11 +1401,13 @@ fn parse_use_tree(
                         pos,
                         &segs,
                         local_leading,
-                        is_pub,
+                        vis,
                         cfg_gate,
                         in_cfg_test,
                         line,
                         inline_mod_path,
+                        in_block_scope,
+                        scope_id,
                         out,
                     );
                     if matches!(
@@ -1428,11 +1471,13 @@ fn parse_use_tree(
                         segments: segs,
                         alias,
                         is_glob: false,
-                        is_pub,
+                        vis,
                         cfg_gate: cfg_gate.clone(),
                         in_cfg_test,
                         line,
                         inline_mod_path: inline_mod_path.to_vec(),
+                        in_block_scope,
+                        scope_id,
                     });
                 }
                 return pos;
@@ -1447,6 +1492,8 @@ struct ScopeEntry {
     cfg_gate: Option<String>,
     in_cfg_test: bool,
     mod_name: Option<String>,
+    is_block: bool,
+    scope_id: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1494,7 +1541,19 @@ fn active_cfg(
 fn extract_file_facts(source: &str) -> FileFacts {
     let tokens = tokenize_rust(source);
     let mut facts = FileFacts::default();
-    extract_tokens_facts(&tokens, None, false, &[], 0, &mut facts);
+    let mut next_scope_id = 1usize;
+    extract_tokens_facts(
+        &tokens,
+        None,
+        false,
+        &[],
+        0,
+        false,
+        0,
+        false,
+        &mut next_scope_id,
+        &mut facts,
+    );
     facts
 }
 
@@ -1612,23 +1671,145 @@ fn is_scoped_local_mod(
         .is_some_and(|mods| mods.contains(ident))
 }
 
+fn is_in_block_scope(root_in_block: bool, scopes: &[ScopeEntry]) -> bool {
+    root_in_block || scopes.iter().any(|s| s.is_block)
+}
+
+fn current_scope_id(root_scope_id: usize, scopes: &[ScopeEntry]) -> usize {
+    scopes.last().map_or(root_scope_id, |s| s.scope_id)
+}
+
+fn detect_local_item_name(tokens: &[Token], i: usize) -> Option<(String, usize)> {
+    let TokKind::Ident(kw) = &tokens.get(i)?.kind else {
+        return None;
+    };
+    match kw.as_str() {
+        "fn" => {
+            if let Some(Token {
+                kind: TokKind::Ident(name),
+                ..
+            }) = tokens.get(i + 1)
+                && matches!(
+                    tokens.get(i + 2).map(|t| &t.kind),
+                    Some(TokKind::LParen | TokKind::Other('<'))
+                )
+            {
+                return Some((name.clone(), i + 2));
+            }
+        }
+        "struct" => {
+            if let Some(Token {
+                kind: TokKind::Ident(name),
+                ..
+            }) = tokens.get(i + 1)
+                && (matches!(
+                    tokens.get(i + 2).map(|t| &t.kind),
+                    Some(TokKind::LBrace | TokKind::LParen | TokKind::Semi | TokKind::Other('<'))
+                ) || is_ident(tokens.get(i + 2), "where"))
+            {
+                return Some((name.clone(), i + 2));
+            }
+        }
+        "enum" | "union" => {
+            if let Some(Token {
+                kind: TokKind::Ident(name),
+                ..
+            }) = tokens.get(i + 1)
+                && (matches!(
+                    tokens.get(i + 2).map(|t| &t.kind),
+                    Some(TokKind::LBrace | TokKind::Other('<'))
+                ) || is_ident(tokens.get(i + 2), "where"))
+            {
+                return Some((name.clone(), i + 2));
+            }
+        }
+        "trait" => {
+            if let Some(Token {
+                kind: TokKind::Ident(name),
+                ..
+            }) = tokens.get(i + 1)
+                && (matches!(
+                    tokens.get(i + 2).map(|t| &t.kind),
+                    Some(TokKind::LBrace | TokKind::Other('<') | TokKind::Other(':'))
+                ) || is_ident(tokens.get(i + 2), "where"))
+            {
+                return Some((name.clone(), i + 2));
+            }
+        }
+        "const" => {
+            if let Some(Token {
+                kind: TokKind::Ident(name),
+                ..
+            }) = tokens.get(i + 1)
+                && name != "_"
+                && matches!(
+                    tokens.get(i + 2).map(|t| &t.kind),
+                    Some(TokKind::Other(':'))
+                )
+            {
+                return Some((name.clone(), i + 2));
+            }
+        }
+        "static" => {
+            let name_idx = if is_ident(tokens.get(i + 1), "mut") {
+                i + 2
+            } else {
+                i + 1
+            };
+            if let Some(Token {
+                kind: TokKind::Ident(name),
+                ..
+            }) = tokens.get(name_idx)
+                && matches!(
+                    tokens.get(name_idx + 1).map(|t| &t.kind),
+                    Some(TokKind::Other(':'))
+                )
+            {
+                return Some((name.clone(), name_idx + 1));
+            }
+        }
+        "type" => {
+            if let Some(Token {
+                kind: TokKind::Ident(name),
+                ..
+            }) = tokens.get(i + 1)
+                && matches!(
+                    tokens.get(i + 2).map(|t| &t.kind),
+                    Some(TokKind::Eq | TokKind::Other('<') | TokKind::Semi)
+                )
+            {
+                return Some((name.clone(), i + 2));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_tokens_facts(
     tokens: &[Token],
     base_cfg_gate: Option<String>,
     base_in_cfg_test: bool,
     base_mod_path: &[String],
+    root_scope_id: usize,
+    root_in_block: bool,
     macro_depth: usize,
+    in_cfg_if: bool,
+    next_scope_id: &mut usize,
     facts: &mut FileFacts,
 ) {
     let mut file_scope = ScopeEntry {
         cfg_gate: base_cfg_gate,
         in_cfg_test: base_in_cfg_test,
         mod_name: None,
+        is_block: root_in_block,
+        scope_id: root_scope_id,
     };
     let mut scopes: Vec<ScopeEntry> = Vec::new();
     let mut pending_cfgs: Vec<PendingCfg> = Vec::new();
     let mut pending_paths: Vec<String> = Vec::new();
-    let mut pending_pub = false;
+    let mut pending_vis = ItemVis::Private;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
 
@@ -1739,12 +1920,20 @@ fn extract_tokens_facts(
                 pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
             let gate = consumed.filter(|c| !is_cfg_test_expr(c));
+            let parent_sid = current_scope_id(root_scope_id, &scopes);
+            let is_cfg_if_branch = in_cfg_if && scopes.is_empty() && !root_in_block;
+            let is_block = !is_cfg_if_branch;
+            let sid = *next_scope_id;
+            *next_scope_id += 1;
+            facts.block_parents.insert(sid, parent_sid);
             scopes.push(ScopeEntry {
                 cfg_gate: gate,
                 in_cfg_test: is_test,
                 mod_name: None,
+                is_block,
+                scope_id: sid,
             });
-            pending_pub = false;
+            pending_vis = ItemVis::Private;
             pending_paths.clear();
             i += 1;
             continue;
@@ -1761,7 +1950,7 @@ fn extract_tokens_facts(
                 let _ = pending_cfgs.pop();
             }
             pending_paths.clear();
-            pending_pub = false;
+            pending_vis = ItemVis::Private;
             i += 1;
             continue;
         }
@@ -1782,7 +1971,7 @@ fn extract_tokens_facts(
             }
             if cleared {
                 pending_paths.clear();
-                pending_pub = false;
+                pending_vis = ItemVis::Private;
             }
             i += 1;
             continue;
@@ -1804,7 +1993,7 @@ fn extract_tokens_facts(
             }
             if cleared {
                 pending_paths.clear();
-                pending_pub = false;
+                pending_vis = ItemVis::Private;
             }
             i += 1;
             continue;
@@ -1818,7 +2007,7 @@ fn extract_tokens_facts(
             }) {
                 let _ = pending_cfgs.pop();
                 pending_paths.clear();
-                pending_pub = false;
+                pending_vis = ItemVis::Private;
             }
             i += 1;
             continue;
@@ -1827,7 +2016,7 @@ fn extract_tokens_facts(
         // Visibility prefix `pub`, `pub(crate)`, `pub(super)`, `pub(in ...)`
         if is_ident(tokens.get(i), "pub") {
             let mut next = i + 1;
-            let mut is_public_export = true;
+            let mut vis = ItemVis::Public;
             if matches!(
                 tokens.get(next),
                 Some(Token {
@@ -1836,12 +2025,12 @@ fn extract_tokens_facts(
                 })
             ) && let Some(rp) = find_matching_delim(tokens, next)
             {
-                // `pub(crate)` / `pub(super)` / `pub(in ...)` is restricted visibility,
-                // not an unrestricted crate-surface re-export, though still tracked!
-                is_public_export = false;
+                // `pub(crate)` / `pub(super)` / `pub(in ...)` is restricted visibility:
+                // visible intra-crate, never an unrestricted cross-crate export.
+                vis = ItemVis::Restricted;
                 next = rp + 1;
             }
-            pending_pub = is_public_export;
+            pending_vis = vis;
             i = next;
             continue;
         }
@@ -1863,6 +2052,17 @@ fn extract_tokens_facts(
             let mname = mname.clone();
             let line = *line;
             let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
+            let inline_mod_path = current_inline_mod_path(base_mod_path, &scopes);
+            let cur_in_block = is_in_block_scope(root_in_block, &scopes);
+            let cur_sid = current_scope_id(root_scope_id, &scopes);
+            facts.local_items.push(ParsedLocalItem {
+                name: mname.clone(),
+                cfg_gate: cfg_gate.clone(),
+                in_cfg_test,
+                inline_mod_path,
+                in_block_scope: cur_in_block,
+                scope_id: cur_sid,
+            });
             let mut end_idx = i + 3;
             let mut idents = Vec::new();
             if matches!(
@@ -1926,7 +2126,7 @@ fn extract_tokens_facts(
             });
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
-            pending_pub = false;
+            pending_vis = ItemVis::Private;
             i = end_idx;
             continue;
         }
@@ -1949,6 +2149,8 @@ fn extract_tokens_facts(
                 })
             );
             let inline_mod_path = current_inline_mod_path(base_mod_path, &scopes);
+            let cur_in_block = is_in_block_scope(root_in_block, &scopes);
+            let cur_sid = current_scope_id(root_scope_id, &scopes);
             let enclosing_mod_depth = inline_mod_path.len();
             let mut mod_paths = std::mem::take(&mut pending_paths);
             let path_attr = if mod_paths.is_empty() {
@@ -1956,9 +2158,17 @@ fn extract_tokens_facts(
             } else {
                 Some(mod_paths.remove(0))
             };
+            facts.local_items.push(ParsedLocalItem {
+                name: mname.clone(),
+                cfg_gate: cfg_gate.clone(),
+                in_cfg_test,
+                inline_mod_path: inline_mod_path.clone(),
+                in_block_scope: cur_in_block,
+                scope_id: cur_sid,
+            });
             facts.mods.push(ParsedModDecl {
                 name: mname.clone(),
-                is_pub: pending_pub,
+                is_pub: pending_vis.is_public(),
                 is_inline,
                 path_attr,
                 extra_path_attrs: mod_paths,
@@ -1968,16 +2178,21 @@ fn extract_tokens_facts(
                 enclosing_mod_depth,
                 inline_mod_path,
             });
-            pending_pub = false;
+            pending_vis = ItemVis::Private;
             let consumed =
                 pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             if is_inline {
                 let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
                 let gate = consumed.filter(|c| !is_cfg_test_expr(c));
+                let sid = *next_scope_id;
+                *next_scope_id += 1;
+                // Do NOT link into `block_parents`: nested modules do not inherit parent bindings.
                 scopes.push(ScopeEntry {
                     cfg_gate: gate,
                     in_cfg_test: is_test,
                     mod_name: Some(mname),
+                    is_block: false,
+                    scope_id: sid,
                 });
                 i += 3;
             } else {
@@ -2022,15 +2237,17 @@ fn extract_tokens_facts(
             facts.extern_crates.push(ParsedExternCrate {
                 crate_name: cname,
                 alias,
-                is_pub: pending_pub,
+                vis: pending_vis,
                 cfg_gate,
                 in_cfg_test,
                 line,
                 inline_mod_path: current_inline_mod_path(base_mod_path, &scopes),
+                in_block_scope: is_in_block_scope(root_in_block, &scopes),
+                scope_id: current_scope_id(root_scope_id, &scopes),
             });
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
-            pending_pub = false;
+            pending_vis = ItemVis::Private;
             if matches!(
                 tokens.get(next),
                 Some(Token {
@@ -2049,21 +2266,25 @@ fn extract_tokens_facts(
             let line = tokens[i].line;
             let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
             let inline_mod_path = current_inline_mod_path(base_mod_path, &scopes);
+            let cur_in_block = is_in_block_scope(root_in_block, &scopes);
+            let cur_sid = current_scope_id(root_scope_id, &scopes);
             let next = parse_use_tree(
                 tokens,
                 i + 1,
                 &[],
                 false,
-                pending_pub,
+                pending_vis,
                 &cfg_gate,
                 in_cfg_test,
                 line,
                 &inline_mod_path,
+                cur_in_block,
+                cur_sid,
                 &mut facts.uses,
             );
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
-            pending_pub = false;
+            pending_vis = ItemVis::Private;
             i = if matches!(
                 tokens.get(next),
                 Some(Token {
@@ -2101,19 +2322,24 @@ fn extract_tokens_facts(
             let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
             let inner = &tokens[i + 3..close];
             let cur_mod_path = current_inline_mod_path(base_mod_path, &scopes);
+            let cur_in_block = is_in_block_scope(root_in_block, &scopes);
+            let cur_sid = current_scope_id(root_scope_id, &scopes);
             record_macro_invocation(
                 mname,
                 inner,
                 cfg_gate,
                 in_cfg_test,
                 &cur_mod_path,
+                cur_sid,
+                cur_in_block,
                 macro_depth,
+                next_scope_id,
                 line,
                 facts,
             );
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
-            pending_pub = false;
+            pending_vis = ItemVis::Private;
             i = close + 1;
             continue;
         }
@@ -2164,6 +2390,8 @@ fn extract_tokens_facts(
             }
             let last_seg = segs.last().cloned();
             let cur_mod_path = current_inline_mod_path(base_mod_path, &scopes);
+            let cur_in_block = is_in_block_scope(root_in_block, &scopes);
+            let cur_sid = current_scope_id(root_scope_id, &scopes);
             facts.qualified_paths.push(ParsedQualifiedPath {
                 leading_colons,
                 segments: segs,
@@ -2171,6 +2399,8 @@ fn extract_tokens_facts(
                 in_cfg_test,
                 line,
                 inline_mod_path: cur_mod_path.clone(),
+                in_block_scope: cur_in_block,
+                scope_id: cur_sid,
             });
             // Also catch path-qualified macro invocations like `core::include!("...")`
             // or `core::assert_eq!(::fos_nucleus_object::..., 0)`.
@@ -2198,13 +2428,16 @@ fn extract_tokens_facts(
                     cfg_gate,
                     in_cfg_test,
                     &cur_mod_path,
+                    cur_sid,
+                    cur_in_block,
                     macro_depth,
+                    next_scope_id,
                     line,
                     facts,
                 );
                 let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
                 pending_paths.clear();
-                pending_pub = false;
+                pending_vis = ItemVis::Private;
                 i = close + 1;
                 continue;
             }
@@ -2212,11 +2445,30 @@ fn extract_tokens_facts(
             continue;
         }
 
+        // Local item declarations (`fn`, `struct`, `enum`, `union`, `trait`, `const`, `static`, `type`)
+        if paren_depth == 0
+            && bracket_depth == 0
+            && let Some((item_name, _after_idx)) = detect_local_item_name(tokens, i)
+        {
+            let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
+            let inline_mod_path = current_inline_mod_path(base_mod_path, &scopes);
+            let cur_in_block = is_in_block_scope(root_in_block, &scopes);
+            let cur_sid = current_scope_id(root_scope_id, &scopes);
+            facts.local_items.push(ParsedLocalItem {
+                name: item_name,
+                cfg_gate,
+                in_cfg_test,
+                inline_mod_path,
+                in_block_scope: cur_in_block,
+                scope_id: cur_sid,
+            });
+        }
+
         // Reset item-level pending modifiers on non-prefix boundaries.
         if matches!(tokens[i].kind, TokKind::Semi) {
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
-            pending_pub = false;
+            pending_vis = ItemVis::Private;
         } else if matches!(tokens[i].kind, TokKind::Ident(ref s) if matches!(s.as_str(), "fn" | "struct" | "enum" | "union" | "trait" | "impl" | "const" | "static" | "type"))
             && !matches!(
                 tokens.get(i + 1),
@@ -2233,7 +2485,7 @@ fn extract_tokens_facts(
             }) {
                 last.in_item_header = true;
             }
-            pending_pub = false;
+            pending_vis = ItemVis::Private;
             pending_paths.clear();
         }
 
@@ -2248,7 +2500,10 @@ fn record_macro_invocation(
     cfg_gate: Option<String>,
     in_cfg_test: bool,
     cur_mod_path: &[String],
+    cur_scope_id: usize,
+    cur_in_block: bool,
     macro_depth: usize,
+    next_scope_id: &mut usize,
     line: u64,
     facts: &mut FileFacts,
 ) {
@@ -2275,7 +2530,11 @@ fn record_macro_invocation(
                 cfg_gate,
                 in_cfg_test,
                 cur_mod_path,
+                cur_scope_id,
+                cur_in_block,
                 macro_depth + 1,
+                mname == "cfg_if",
+                next_scope_id,
                 facts,
             );
         }
@@ -2792,13 +3051,60 @@ fn relative_kernel_misplaced_candidate<'a>(
     }
 }
 
-/// Resolve chains of `pub use`, glob re-exports (`pub use foo::*;`), and alias mappings
-/// up to 16 hops (cycle-safe, bounded expansion).
+struct TransitiveEnv<'a> {
+    export_map: &'a BTreeMap<String, Vec<String>>,
+    glob_map: &'a BTreeMap<String, Vec<Vec<String>>>,
+    private_exports: &'a BTreeMap<String, Vec<String>>,
+    private_globs: &'a BTreeMap<String, Vec<Vec<String>>>,
+    local_items: &'a BTreeMap<String, BTreeSet<String>>,
+    caller_mod: &'a str,
+}
+
+impl TransitiveEnv<'_> {
+    fn can_see_private(&self, mod_key: &str) -> bool {
+        if self.caller_mod == mod_key {
+            return true;
+        }
+        self.caller_mod
+            .strip_prefix(mod_key)
+            .is_some_and(|rest| rest.starts_with("::"))
+    }
+
+    fn lookup_explicit(&self, key: &str) -> Option<&Vec<String>> {
+        if let Some(target) = self.export_map.get(key) {
+            return Some(target);
+        }
+        if let Some((mod_key, _)) = key.rsplit_once("::")
+            && self.can_see_private(mod_key)
+        {
+            return self.private_exports.get(key);
+        }
+        None
+    }
+
+    fn is_shadowed_in_mod(&self, mod_key: &str, name: &str) -> bool {
+        if self
+            .local_items
+            .get(mod_key)
+            .is_some_and(|items| items.contains(name))
+        {
+            return true;
+        }
+        let full = format!("{mod_key}::{name}");
+        if self.export_map.contains_key(&full) {
+            return true;
+        }
+        self.can_see_private(mod_key) && self.private_exports.contains_key(&full)
+    }
+}
+
+/// Resolve chains of `pub use`, `pub(crate) use`, visible parent `use`, glob re-exports
+/// (`pub use foo::*;`), and alias mappings up to 16 hops (cycle-safe, bounded expansion),
+/// respecting Rust lexical visibility and local-item shadowing over glob imports.
 fn resolve_transitive_paths(
     initial: &[String],
     include_self_glob: bool,
-    export_map: &BTreeMap<String, Vec<String>>,
-    glob_map: &BTreeMap<String, Vec<Vec<String>>>,
+    env: &TransitiveEnv<'_>,
 ) -> Vec<Vec<String>> {
     let mut queue = std::collections::VecDeque::new();
     let mut visited = BTreeSet::new();
@@ -2813,12 +3119,12 @@ fn resolve_transitive_paths(
         }
         let mut nexts: Vec<Vec<String>> = Vec::new();
         let key_full = cur.join("::");
-        if let Some(target) = export_map.get(&key_full) {
+        if let Some(target) = env.lookup_explicit(&key_full) {
             nexts.push(target.clone());
         } else {
             for split in (1..cur.len()).rev() {
                 let prefix_key = cur[..split].join("::");
-                if let Some(target) = export_map.get(&prefix_key) {
+                if let Some(target) = env.lookup_explicit(&prefix_key) {
                     let mut next = target.clone();
                     next.extend_from_slice(&cur[split..]);
                     nexts.push(next);
@@ -2828,7 +3134,20 @@ fn resolve_transitive_paths(
         }
         for split in (1..cur.len()).rev() {
             let prefix_key = cur[..split].join("::");
-            if let Some(targets) = glob_map.get(&prefix_key) {
+            let next_seg = cur[split].as_str();
+            if env.is_shadowed_in_mod(&prefix_key, next_seg) {
+                continue;
+            }
+            if let Some(targets) = env.glob_map.get(&prefix_key) {
+                for target in targets {
+                    let mut next = target.clone();
+                    next.extend_from_slice(&cur[split..]);
+                    nexts.push(next);
+                }
+            }
+            if env.can_see_private(&prefix_key)
+                && let Some(targets) = env.private_globs.get(&prefix_key)
+            {
                 for target in targets {
                     let mut next = target.clone();
                     next.extend_from_slice(&cur[split..]);
@@ -2836,9 +3155,18 @@ fn resolve_transitive_paths(
                 }
             }
         }
-        if include_self_glob && let Some(targets) = glob_map.get(&key_full) {
-            for target in targets {
-                nexts.push(target.clone());
+        if include_self_glob {
+            if let Some(targets) = env.glob_map.get(&key_full) {
+                for target in targets {
+                    nexts.push(target.clone());
+                }
+            }
+            if env.can_see_private(&key_full)
+                && let Some(targets) = env.private_globs.get(&key_full)
+            {
+                for target in targets {
+                    nexts.push(target.clone());
+                }
             }
         }
         for next in nexts {
@@ -2859,8 +3187,7 @@ fn resolve_transitive_paths(
 fn find_forbidden_transitive(
     initial: &[String],
     include_self_glob: bool,
-    export_map: &BTreeMap<String, Vec<String>>,
-    glob_map: &BTreeMap<String, Vec<Vec<String>>>,
+    env: &TransitiveEnv<'_>,
     package: &str,
     layer: PlacementLayer,
     own_ident: &str,
@@ -2868,7 +3195,7 @@ fn find_forbidden_transitive(
     manifest: &PlacementBoundaryManifest,
     is_test_target: bool,
 ) -> Option<(Vec<String>, PlacementReason, String)> {
-    for candidate in resolve_transitive_paths(initial, include_self_glob, export_map, glob_map) {
+    for candidate in resolve_transitive_paths(initial, include_self_glob, env) {
         if let Some(r_root) = candidate.first()
             && skip_root.is_none_or(|sr| r_root != sr)
             && !is_relative_root(r_root)
@@ -2880,6 +3207,99 @@ fn find_forbidden_transitive(
         }
     }
     None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonicalize_use_segments(
+    u: &ParsedUseItem,
+    eff_mod: &str,
+    local_mods_by_scope: &ScopedLocalMods,
+    local_items_by_mod: &BTreeMap<String, BTreeSet<String>>,
+    module_bindings: &BTreeMap<String, Vec<String>>,
+    crate_extern_aliases: &BTreeMap<String, String>,
+    target: &TargetPlacementUnit,
+) -> Vec<String> {
+    if u.segments.is_empty() {
+        return Vec::new();
+    }
+    let root = u.segments[0].as_str();
+    if is_relative_root(root) {
+        return normalize_relative_to_crate(eff_mod, &u.segments)
+            .unwrap_or_else(|| u.segments.clone());
+    }
+    if !u.leading_colons {
+        if is_scoped_local_mod(local_mods_by_scope, eff_mod, root, target)
+            || (!is_std_facade_crate(root)
+                && !is_known_workspace_crate_ident(root)
+                && !target.declared_deps.contains(root)
+                && local_items_by_mod
+                    .get(eff_mod)
+                    .is_some_and(|items| items.contains(root)))
+        {
+            let mut v: Vec<String> = eff_mod.split("::").map(ToOwned::to_owned).collect();
+            v.extend_from_slice(&u.segments);
+            return v;
+        }
+        let mod_key = format!("{eff_mod}::{root}");
+        if let Some(bound) = module_bindings.get(&mod_key)
+            && bound.first().map(String::as_str) != Some(root)
+        {
+            let mut v = bound.clone();
+            v.extend_from_slice(&u.segments[1..]);
+            return v;
+        }
+        if let Some(ext_crate) = crate_extern_aliases.get(root) {
+            let mut v = vec![ext_crate.clone()];
+            v.extend_from_slice(&u.segments[1..]);
+            return v;
+        }
+    }
+    u.segments.clone()
+}
+
+fn crate_segs_to_global(own_ident: &str, segs: &[String]) -> Vec<String> {
+    if segs.first().map(String::as_str) == Some("crate") {
+        let mut out = vec![own_ident.to_owned()];
+        out.extend_from_slice(&segs[1..]);
+        out
+    } else {
+        segs.to_vec()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_lexical_alias(
+    scope_id: usize,
+    eff_mod: &str,
+    root: &str,
+    block_aliases: &BTreeMap<(usize, String), Vec<String>>,
+    block_parents: &BTreeMap<usize, usize>,
+    target_exports: &BTreeMap<String, Vec<String>>,
+    private_exports: &BTreeMap<String, Vec<String>>,
+    crate_extern_aliases: &BTreeMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut cur = Some(scope_id);
+    let mut hops = 0usize;
+    while let Some(sid) = cur {
+        if hops >= 64 {
+            break;
+        }
+        if let Some(bound) = block_aliases.get(&(sid, root.to_owned())) {
+            return Some(bound.clone());
+        }
+        cur = block_parents.get(&sid).copied();
+        hops += 1;
+    }
+    let mod_key = format!("{eff_mod}::{root}");
+    if let Some(bound) = target_exports
+        .get(&mod_key)
+        .or_else(|| private_exports.get(&mod_key))
+    {
+        return Some(bound.clone());
+    }
+    crate_extern_aliases
+        .get(root)
+        .map(|cname| vec![cname.clone()])
 }
 
 /// Analyze a set of workspace targets against the independently supplied boundary manifest.
@@ -2900,18 +3320,29 @@ pub fn check_workspace_placement(
         inventory: Vec::new(),
     };
 
-    // Pass 1: parse all files and construct global cross-crate + intra-crate export/alias maps.
-    let mut parsed_targets: Vec<(Vec<FileFacts>, ScopedLocalMods)> =
-        Vec::with_capacity(targets.len());
+    // Pass 1: parse all files and construct global cross-crate export, glob, and local-item maps.
+    struct ParsedTarget {
+        file_facts: Vec<FileFacts>,
+        local_mods_by_scope: ScopedLocalMods,
+        target_local_items: BTreeMap<String, BTreeSet<String>>,
+        crate_extern_aliases: BTreeMap<String, String>,
+    }
+
+    let mut parsed_targets: Vec<ParsedTarget> = Vec::with_capacity(targets.len());
     // Maps `crate_ident[::mod]::exported_name` -> target canonical path segments
     let mut global_exports: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Maps `crate_ident[::mod]` -> glob re-exported target prefix segments (`pub use target::*;`)
     let mut global_glob_exports: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+    // Maps `crate_ident[::mod]` -> unconditional module-scope local item names (shadow cross-crate globs)
+    let mut global_local_items: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for target in targets {
         let own_ident = crate_ident(&target.package);
         let mut file_facts = Vec::with_capacity(target.files.len());
         let mut local_mods_by_scope: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut target_local_items: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut crate_extern_aliases: BTreeMap<String, String> = BTreeMap::new();
+
         for file in &target.files {
             report.files_scanned += 1;
             let facts = extract_file_facts(&file.source);
@@ -2925,11 +3356,85 @@ pub fn check_workspace_placement(
                     .or_default()
                     .insert(m.name.clone());
             }
+            for li in &facts.local_items {
+                if li.in_block_scope {
+                    continue;
+                }
+                // Never let `#[cfg(test)]` or unexpanded conditional items shadow a production glob.
+                if (li.in_cfg_test || li.cfg_gate.is_some()) && !target.expanded {
+                    continue;
+                }
+                let eff_mod = effective_module_path(&file.module_path, &li.inline_mod_path);
+                target_local_items
+                    .entry(eff_mod.clone())
+                    .or_default()
+                    .insert(li.name.clone());
+                let global_mod = export_mod_prefix(&own_ident, &eff_mod);
+                global_local_items
+                    .entry(global_mod)
+                    .or_default()
+                    .insert(li.name.clone());
+            }
+            for ec in &facts.extern_crates {
+                if ec.in_block_scope || (ec.in_cfg_test && !target.expanded) {
+                    continue;
+                }
+                let eff_mod = effective_module_path(&file.module_path, &ec.inline_mod_path);
+                if eff_mod == "crate"
+                    && let Some(a) = &ec.alias
+                {
+                    crate_extern_aliases.insert(a.clone(), ec.crate_name.clone());
+                }
+            }
             file_facts.push(facts);
         }
+
+        // Collect module-scope non-glob bindings first so `pub use ImportedEnum::*;` resolves cleanly.
+        let mut mod_non_glob_bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (file, facts) in target.files.iter().zip(file_facts.iter()) {
             for ec in &facts.extern_crates {
-                if ec.is_pub && !(ec.in_cfg_test && !target.expanded) {
+                if ec.in_block_scope || (ec.in_cfg_test && !target.expanded) {
+                    continue;
+                }
+                let eff_mod = effective_module_path(&file.module_path, &ec.inline_mod_path);
+                let name = ec.alias.as_deref().unwrap_or(&ec.crate_name);
+                mod_non_glob_bindings
+                    .insert(format!("{eff_mod}::{name}"), vec![ec.crate_name.clone()]);
+            }
+            for u in &facts.uses {
+                if u.in_block_scope
+                    || u.is_glob
+                    || u.segments.is_empty()
+                    || (u.in_cfg_test && !target.expanded)
+                {
+                    continue;
+                }
+                let eff_mod = effective_module_path(&file.module_path, &u.inline_mod_path);
+                let name = u
+                    .alias
+                    .as_deref()
+                    .or_else(|| u.segments.last().map(String::as_str))
+                    .unwrap_or("");
+                if name.is_empty() || name == "_" {
+                    continue;
+                }
+                let target_segs = canonicalize_use_segments(
+                    u,
+                    &eff_mod,
+                    &local_mods_by_scope,
+                    &target_local_items,
+                    &mod_non_glob_bindings,
+                    &crate_extern_aliases,
+                    target,
+                );
+                mod_non_glob_bindings.insert(format!("{eff_mod}::{name}"), target_segs);
+            }
+        }
+
+        for (file, facts) in target.files.iter().zip(file_facts.iter()) {
+            for ec in &facts.extern_crates {
+                if ec.vis.is_public() && !ec.in_block_scope && !(ec.in_cfg_test && !target.expanded)
+                {
                     let eff_mod = effective_module_path(&file.module_path, &ec.inline_mod_path);
                     let mod_prefix = export_mod_prefix(&own_ident, &eff_mod);
                     let export_name = ec.alias.as_deref().unwrap_or(&ec.crate_name);
@@ -2940,30 +3445,24 @@ pub fn check_workspace_placement(
                 }
             }
             for u in &facts.uses {
-                if !u.is_pub || u.segments.is_empty() || (u.in_cfg_test && !target.expanded) {
+                if !u.vis.is_public()
+                    || u.in_block_scope
+                    || u.segments.is_empty()
+                    || (u.in_cfg_test && !target.expanded)
+                {
                     continue;
                 }
                 let eff_mod = effective_module_path(&file.module_path, &u.inline_mod_path);
-                let canonical = if is_relative_root(&u.segments[0]) {
-                    if let Some(norm) = normalize_relative_to_crate(&eff_mod, &u.segments) {
-                        let mut v = vec![own_ident.clone()];
-                        v.extend_from_slice(&norm[1..]);
-                        v
-                    } else {
-                        u.segments.clone()
-                    }
-                } else if !u.leading_colons
-                    && is_scoped_local_mod(&local_mods_by_scope, &eff_mod, &u.segments[0], target)
-                {
-                    let mut v = vec![own_ident.clone()];
-                    for p in module_path_parts(&eff_mod) {
-                        v.push(p.to_owned());
-                    }
-                    v.extend_from_slice(&u.segments);
-                    v
-                } else {
-                    u.segments.clone()
-                };
+                let crate_segs = canonicalize_use_segments(
+                    u,
+                    &eff_mod,
+                    &local_mods_by_scope,
+                    &target_local_items,
+                    &mod_non_glob_bindings,
+                    &crate_extern_aliases,
+                    target,
+                );
+                let canonical = crate_segs_to_global(&own_ident, &crate_segs);
                 let mod_prefix = export_mod_prefix(&own_ident, &eff_mod);
                 if u.is_glob {
                     let entry = global_glob_exports.entry(mod_prefix).or_default();
@@ -2976,85 +3475,130 @@ pub fn check_workspace_placement(
                         .as_deref()
                         .or_else(|| u.segments.last().map(String::as_str))
                         .unwrap_or("");
-                    if !export_name.is_empty() {
+                    if !export_name.is_empty() && export_name != "_" {
                         global_exports.insert(format!("{mod_prefix}::{export_name}"), canonical);
                     }
                 }
             }
         }
-        parsed_targets.push((file_facts, local_mods_by_scope));
+        parsed_targets.push(ParsedTarget {
+            file_facts,
+            local_mods_by_scope,
+            target_local_items,
+            crate_extern_aliases,
+        });
     }
 
     // Pass 2: validate every target, file, module, import, re-export, qualified path, and macro.
     let mut seen_kernel_mods: BTreeSet<(String, String, ModuleClass)> = BTreeSet::new();
 
-    for (target, (all_facts, local_mods_by_scope)) in targets.iter().zip(parsed_targets.iter()) {
+    for (target, parsed) in targets.iter().zip(parsed_targets.iter()) {
+        let all_facts = &parsed.file_facts;
+        let local_mods_by_scope = &parsed.local_mods_by_scope;
+        let crate_extern_aliases = &parsed.crate_extern_aliases;
         let layer = classify_layer(&target.package);
         let own_ident = crate_ident(&target.package);
         let is_test_target = matches!(target.target_kind.as_str(), "test" | "bench" | "example")
             || target.embedding == "Simulated";
         let is_production_kernel = layer.is_kernel_privileged() && !is_test_target;
 
-        // Build per-target intra-crate alias & export map so cross-module re-exports within
-        // the same target (e.g. `mod bridge { pub use fos_nucleus_object as hidden; }`) resolve!
+        // Combine global cross-crate local items with this target's `crate::...` local items.
+        let mut combined_local_items = global_local_items.clone();
+        for (mod_key, items) in &parsed.target_local_items {
+            combined_local_items
+                .entry(mod_key.clone())
+                .or_default()
+                .extend(items.iter().cloned());
+        }
+
+        // Build per-target intra-crate crate-visible (`pub` / `pub(crate)`) vs module-private
+        // export & glob maps. Block-local `use` items NEVER enter module export maps.
         let mut target_exports = global_exports.clone();
         let mut target_glob_exports = global_glob_exports.clone();
+        let mut private_exports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut private_globs: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+
+        // Step 2a: populate non-glob module-scope bindings first so module-scope globs resolve them.
+        let mut mod_non_glob_bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (file, facts) in target.files.iter().zip(all_facts.iter()) {
             for ec in &facts.extern_crates {
-                if ec.in_cfg_test && !target.expanded {
+                if ec.in_block_scope || (ec.in_cfg_test && !target.expanded) {
                     continue;
                 }
                 let eff_mod = effective_module_path(&file.module_path, &ec.inline_mod_path);
-                if let Some(a) = &ec.alias {
-                    target_exports.insert(a.clone(), vec![ec.crate_name.clone()]);
-                    target_exports.insert(format!("crate::{a}"), vec![ec.crate_name.clone()]);
-                    target_exports.insert(format!("{eff_mod}::{a}"), vec![ec.crate_name.clone()]);
-                    if let Some(short_mod) = eff_mod.strip_prefix("crate::") {
-                        target_exports
-                            .insert(format!("{short_mod}::{a}"), vec![ec.crate_name.clone()]);
-                    }
+                let name = ec.alias.as_deref().unwrap_or(&ec.crate_name);
+                let key = format!("{eff_mod}::{name}");
+                let val = vec![ec.crate_name.clone()];
+                mod_non_glob_bindings.insert(key.clone(), val.clone());
+                if ec.vis.is_crate_visible() {
+                    target_exports.insert(key, val);
+                } else {
+                    private_exports.insert(key, val);
                 }
             }
             for u in &facts.uses {
-                if u.segments.is_empty() || (u.in_cfg_test && !target.expanded) {
+                if u.in_block_scope
+                    || u.is_glob
+                    || u.segments.is_empty()
+                    || (u.in_cfg_test && !target.expanded)
+                {
                     continue;
                 }
                 let eff_mod = effective_module_path(&file.module_path, &u.inline_mod_path);
-                let target_segs = if is_relative_root(&u.segments[0]) {
-                    normalize_relative_to_crate(&eff_mod, &u.segments)
-                        .unwrap_or_else(|| u.segments.clone())
+                let exported = u
+                    .alias
+                    .as_deref()
+                    .or_else(|| u.segments.last().map(String::as_str))
+                    .unwrap_or("");
+                if exported.is_empty() || exported == "_" {
+                    continue;
+                }
+                let target_segs = canonicalize_use_segments(
+                    u,
+                    &eff_mod,
+                    local_mods_by_scope,
+                    &combined_local_items,
+                    &mod_non_glob_bindings,
+                    crate_extern_aliases,
+                    target,
+                );
+                let key = format!("{eff_mod}::{exported}");
+                mod_non_glob_bindings.insert(key.clone(), target_segs.clone());
+                if u.vis.is_crate_visible() {
+                    target_exports.insert(key, target_segs);
                 } else {
-                    u.segments.clone()
+                    private_exports.insert(key, target_segs);
+                }
+            }
+        }
+
+        // Step 2b: populate module-scope glob imports (never block-local globs!).
+        for (file, facts) in target.files.iter().zip(all_facts.iter()) {
+            for u in &facts.uses {
+                if u.in_block_scope
+                    || !u.is_glob
+                    || u.segments.is_empty()
+                    || (u.in_cfg_test && !target.expanded)
+                {
+                    continue;
+                }
+                let eff_mod = effective_module_path(&file.module_path, &u.inline_mod_path);
+                let target_segs = canonicalize_use_segments(
+                    u,
+                    &eff_mod,
+                    local_mods_by_scope,
+                    &combined_local_items,
+                    &mod_non_glob_bindings,
+                    crate_extern_aliases,
+                    target,
+                );
+                let dest = if u.vis.is_crate_visible() {
+                    target_glob_exports.entry(eff_mod).or_default()
+                } else {
+                    private_globs.entry(eff_mod).or_default()
                 };
-                if u.is_glob {
-                    let entry = target_glob_exports.entry(eff_mod.clone()).or_default();
-                    if !entry.contains(&target_segs) {
-                        entry.push(target_segs.clone());
-                    }
-                    if let Some(short_mod) = eff_mod.strip_prefix("crate::") {
-                        let short_entry =
-                            target_glob_exports.entry(short_mod.to_owned()).or_default();
-                        if !short_entry.contains(&target_segs) {
-                            short_entry.push(target_segs);
-                        }
-                    }
-                } else {
-                    let exported = u
-                        .alias
-                        .as_deref()
-                        .or_else(|| u.segments.last().map(String::as_str))
-                        .unwrap_or("");
-                    if !exported.is_empty() {
-                        target_exports
-                            .insert(format!("{eff_mod}::{exported}"), target_segs.clone());
-                        if let Some(short_mod) = eff_mod.strip_prefix("crate::") {
-                            target_exports
-                                .insert(format!("{short_mod}::{exported}"), target_segs.clone());
-                        }
-                        if u.alias.is_some() {
-                            target_exports.insert(exported.to_owned(), target_segs);
-                        }
-                    }
+                if !dest.contains(&target_segs) {
+                    dest.push(target_segs);
                 }
             }
         }
@@ -3106,22 +3650,42 @@ pub fn check_workspace_placement(
 
         for (file, facts) in target.files.iter().zip(all_facts.iter()) {
             let is_crate_root = file.module_path == "crate" || file.module_path.is_empty();
-            // Per-file local alias map (`use x::y as z;` / `extern crate x as z;`)
-            let mut file_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            // Per-block-scope local alias map (`fn f() { use x::y as z; }` / `extern crate x as z;`).
+            // Strictly scoped to `(scope_id, ident)` so aliases never leak across functions or modules.
+            let mut block_aliases: BTreeMap<(usize, String), Vec<String>> = BTreeMap::new();
             for ec in &facts.extern_crates {
-                if let Some(a) = &ec.alias {
-                    file_aliases.insert(a.clone(), vec![ec.crate_name.clone()]);
+                if !ec.in_block_scope || (ec.in_cfg_test && !target.expanded) {
+                    continue;
                 }
+                let name = ec.alias.as_deref().unwrap_or(&ec.crate_name);
+                block_aliases.insert((ec.scope_id, name.to_owned()), vec![ec.crate_name.clone()]);
             }
             for u in &facts.uses {
-                if !u.is_glob && !u.segments.is_empty() {
-                    if let Some(a) = &u.alias {
-                        file_aliases.insert(a.clone(), u.segments.clone());
-                    } else if u.segments.len() >= 2
-                        && let Some(last) = u.segments.last()
-                    {
-                        file_aliases.insert(last.clone(), u.segments.clone());
+                if !u.in_block_scope
+                    || u.is_glob
+                    || u.segments.is_empty()
+                    || (u.in_cfg_test && !target.expanded)
+                {
+                    continue;
+                }
+                let eff_mod = effective_module_path(&file.module_path, &u.inline_mod_path);
+                let bound = canonicalize_use_segments(
+                    u,
+                    &eff_mod,
+                    local_mods_by_scope,
+                    &combined_local_items,
+                    &mod_non_glob_bindings,
+                    crate_extern_aliases,
+                    target,
+                );
+                if let Some(a) = &u.alias {
+                    if a != "_" {
+                        block_aliases.insert((u.scope_id, a.clone()), bound);
                     }
+                } else if u.segments.len() >= 2
+                    && let Some(last) = u.segments.last()
+                {
+                    block_aliases.insert((u.scope_id, last.clone()), bound);
                 }
             }
 
@@ -3337,11 +3901,13 @@ pub fn check_workspace_placement(
                 } else if let Err((reason, expected_owner)) =
                     is_layer_import_allowed(&target.package, layer, dst, manifest, is_test_target)
                 {
-                    violation = Some(if ec.is_pub && layer == PlacementLayer::ServiceOrTool {
-                        PlacementReason::ForbiddenServiceReexport
-                    } else {
-                        reason
-                    });
+                    violation = Some(
+                        if ec.vis.is_public() && layer == PlacementLayer::ServiceOrTool {
+                            PlacementReason::ForbiddenServiceReexport
+                        } else {
+                            reason
+                        },
+                    );
                     owner = expected_owner;
                 }
 
@@ -3351,7 +3917,7 @@ pub fn check_workspace_placement(
                     "extern_crate",
                     format!("{}->{}", target.package, dst),
                     ec.alias.clone(),
-                    ec.is_pub,
+                    ec.vis.is_public(),
                     ec.cfg_gate.clone(),
                     ec.in_cfg_test,
                     owner,
@@ -3372,6 +3938,15 @@ pub fn check_workspace_placement(
                 let root = u.segments[0].as_str();
                 let full_path = u.segments.join("::");
                 let eff_mod = effective_module_path(&file.module_path, &u.inline_mod_path);
+                let u_is_pub = u.vis.is_public();
+                let trans_env = TransitiveEnv {
+                    export_map: &target_exports,
+                    glob_map: &target_glob_exports,
+                    private_exports: &private_exports,
+                    private_globs: &private_globs,
+                    local_items: &combined_local_items,
+                    caller_mod: &eff_mod,
+                };
 
                 // Case 3a: intra-crate `use crate::/self::/super::<mod>::...` inside a kernel crate or Graft!
                 if is_relative_root(root) {
@@ -3404,14 +3979,14 @@ pub fn check_workspace_placement(
                             push_record(
                                 file,
                                 u.line,
-                                if u.is_pub {
+                                if u_is_pub {
                                     "pub_use_local"
                                 } else {
                                     "use_local"
                                 },
                                 format!("{}->{}", target.package, full_path),
                                 u.alias.clone(),
-                                u.is_pub,
+                                u_is_pub,
                                 u.cfg_gate.clone(),
                                 u.in_cfg_test,
                                 owner,
@@ -3427,8 +4002,7 @@ pub fn check_workspace_placement(
                     if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
                         lookup,
                         u.is_glob,
-                        &target_exports,
-                        &target_glob_exports,
+                        &trans_env,
                         &target.package,
                         layer,
                         &own_ident,
@@ -3452,7 +4026,7 @@ pub fn check_workspace_placement(
                                 full_path
                             ),
                             u.alias.clone(),
-                            u.is_pub,
+                            u_is_pub,
                             u.cfg_gate.clone(),
                             u.in_cfg_test,
                             expected_owner,
@@ -3473,29 +4047,14 @@ pub fn check_workspace_placement(
                     if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
                         &scoped_lookup,
                         u.is_glob,
-                        &target_exports,
-                        &target_glob_exports,
+                        &trans_env,
                         &target.package,
                         layer,
                         &own_ident,
                         None,
                         manifest,
                         is_test_target,
-                    )
-                    .or_else(|| {
-                        find_forbidden_transitive(
-                            &u.segments,
-                            u.is_glob,
-                            &target_exports,
-                            &target_glob_exports,
-                            &target.package,
-                            layer,
-                            &own_ident,
-                            None,
-                            manifest,
-                            is_test_target,
-                        )
-                    }) {
+                    ) {
                         let effective_reason = match reason {
                             PlacementReason::GraftPrivateKernelImport
                             | PlacementReason::GraftAmbientAllocation => reason,
@@ -3512,7 +4071,7 @@ pub fn check_workspace_placement(
                                 full_path
                             ),
                             u.alias.clone(),
-                            u.is_pub,
+                            u_is_pub,
                             u.cfg_gate.clone(),
                             u.in_cfg_test,
                             expected_owner,
@@ -3522,21 +4081,128 @@ pub fn check_workspace_placement(
                     continue;
                 }
 
-                // Case 3c: `use MyEnum::Variant;` (uppercase local type path without leading `::`)
+                // Case 3c: `use MyEnum::Variant;` or `use MyEnum::*;` (uppercase local/imported type
+                // path without leading `::`). Resolve through lexical/module imports first so a
+                // forbidden crate's re-exported enum (`use fos_nucleus_object::Op; use Op::*;`) is
+                // still caught, while local enums (`enum Op { ... }; use Op::*;`) remain clean.
                 if !u.leading_colons && !root.chars().next().is_some_and(|c| c.is_ascii_lowercase())
                 {
+                    if let Some(base) = lookup_lexical_alias(
+                        u.scope_id,
+                        &eff_mod,
+                        root,
+                        &block_aliases,
+                        &facts.block_parents,
+                        &target_exports,
+                        &private_exports,
+                        crate_extern_aliases,
+                    ) && base.first().map(String::as_str) != Some(root)
+                    {
+                        let mut expanded = base;
+                        expanded.extend_from_slice(&u.segments[1..]);
+                        if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
+                            &expanded,
+                            u.is_glob,
+                            &trans_env,
+                            &target.package,
+                            layer,
+                            &own_ident,
+                            None,
+                            manifest,
+                            is_test_target,
+                        ) {
+                            let effective_reason = match reason {
+                                PlacementReason::GraftPrivateKernelImport
+                                | PlacementReason::GraftAmbientAllocation => reason,
+                                _ => PlacementReason::TransitiveForbiddenImport,
+                            };
+                            push_record(
+                                file,
+                                u.line,
+                                "use_transitive",
+                                format!(
+                                    "{}->{} (via {})",
+                                    target.package,
+                                    resolved.join("::"),
+                                    full_path
+                                ),
+                                u.alias.clone(),
+                                u_is_pub,
+                                u.cfg_gate.clone(),
+                                u.in_cfg_test,
+                                expected_owner,
+                                Some(effective_reason),
+                            );
+                        }
+                    }
                     continue;
                 }
 
-                // Case 3d: `use <file_alias>::...` (e.g. `extern crate fos_nucleus_region as nr; use nr::x;`)
+                // Case 3d: `use <lexical_alias>::...` (e.g. `extern crate fos_nucleus_region as nr; use nr::x;`)
                 let resolved_via_alias = if !u.leading_colons {
-                    file_aliases.get(root).and_then(|base| {
+                    lookup_lexical_alias(
+                        u.scope_id,
+                        &eff_mod,
+                        root,
+                        &block_aliases,
+                        &facts.block_parents,
+                        &target_exports,
+                        &private_exports,
+                        crate_extern_aliases,
+                    )
+                    .and_then(|base| {
                         if base.first().map(String::as_str) == Some(root) {
                             None
                         } else {
-                            let mut v = base.clone();
+                            let mut v = base;
                             v.extend_from_slice(&u.segments[1..]);
                             Some(v)
+                        }
+                    })
+                    .or_else(|| {
+                        if !is_std_facade_crate(root)
+                            && !is_known_workspace_crate_ident(root)
+                            && !target.declared_deps.contains(root)
+                        {
+                            let mut scoped_probe: Vec<String> =
+                                eff_mod.split("::").map(ToOwned::to_owned).collect();
+                            scoped_probe.extend_from_slice(&u.segments);
+                            let candidates =
+                                resolve_transitive_paths(&scoped_probe, false, &trans_env);
+                            // Prefer an explicit resolved crate/target path (e.g., `use super::*; use linux_abi::...;`)
+                            // or an intra-crate path that lands on a real local item in that parent module.
+                            candidates.into_iter().find(|cand| {
+                                let Some(c0) = cand.first().map(String::as_str) else {
+                                    return false;
+                                };
+                                if c0 == "crate" {
+                                    if cand.len() >= 2 {
+                                        let parent_mod = cand[..cand.len().min(2)].join("::");
+                                        let item_mod = if cand.len() >= 3 {
+                                            cand[..cand.len() - 1].join("::")
+                                        } else {
+                                            "crate".to_owned()
+                                        };
+                                        let _ = parent_mod;
+                                        return combined_local_items
+                                            .get("crate")
+                                            .is_some_and(|s| s.contains(&cand[1]))
+                                            || (cand.len() >= 3
+                                                && combined_local_items
+                                                    .get(&item_mod)
+                                                    .is_some_and(|s| {
+                                                        s.contains(cand.last().unwrap())
+                                                    }));
+                                    }
+                                    false
+                                } else {
+                                    is_std_facade_crate(c0)
+                                        || is_known_workspace_crate_ident(c0)
+                                        || target.declared_deps.contains(c0)
+                                }
+                            })
+                        } else {
+                            None
                         }
                     })
                 } else {
@@ -3583,14 +4249,14 @@ pub fn check_workspace_placement(
                             push_record(
                                 file,
                                 u.line,
-                                if u.is_pub {
+                                if u_is_pub {
                                     "pub_use_local"
                                 } else {
                                     "use_local"
                                 },
                                 format!("{}->{}", target.package, effective_segs.join("::")),
                                 u.alias.clone(),
-                                u.is_pub,
+                                u_is_pub,
                                 u.cfg_gate.clone(),
                                 u.in_cfg_test,
                                 owner,
@@ -3602,29 +4268,14 @@ pub fn check_workspace_placement(
                     if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
                         lookup,
                         u.is_glob,
-                        &target_exports,
-                        &target_glob_exports,
+                        &trans_env,
                         &target.package,
                         layer,
                         &own_ident,
                         None,
                         manifest,
                         is_test_target,
-                    )
-                    .or_else(|| {
-                        find_forbidden_transitive(
-                            effective_segs,
-                            u.is_glob,
-                            &target_exports,
-                            &target_glob_exports,
-                            &target.package,
-                            layer,
-                            &own_ident,
-                            None,
-                            manifest,
-                            is_test_target,
-                        )
-                    }) {
+                    ) {
                         let effective_reason = match reason {
                             PlacementReason::GraftPrivateKernelImport
                             | PlacementReason::GraftAmbientAllocation => reason,
@@ -3641,7 +4292,7 @@ pub fn check_workspace_placement(
                                 full_path
                             ),
                             u.alias.clone(),
-                            u.is_pub,
+                            u_is_pub,
                             u.cfg_gate.clone(),
                             u.in_cfg_test,
                             expected_owner,
@@ -3655,8 +4306,7 @@ pub fn check_workspace_placement(
                 if let Some((trans, reason, expected_owner)) = find_forbidden_transitive(
                     effective_segs,
                     u.is_glob,
-                    &target_exports,
-                    &target_glob_exports,
+                    &trans_env,
                     &target.package,
                     layer,
                     &own_ident,
@@ -3664,7 +4314,7 @@ pub fn check_workspace_placement(
                     manifest,
                     is_test_target,
                 ) {
-                    let final_reason = if u.is_pub && layer == PlacementLayer::ServiceOrTool {
+                    let final_reason = if u_is_pub && layer == PlacementLayer::ServiceOrTool {
                         PlacementReason::ForbiddenServiceReexport
                     } else if matches!(
                         reason,
@@ -3678,7 +4328,7 @@ pub fn check_workspace_placement(
                     push_record(
                         file,
                         u.line,
-                        if u.is_pub {
+                        if u_is_pub {
                             "pub_use_transitive"
                         } else {
                             "use_transitive"
@@ -3690,7 +4340,7 @@ pub fn check_workspace_placement(
                             full_path
                         ),
                         u.alias.clone(),
-                        u.is_pub,
+                        u_is_pub,
                         u.cfg_gate.clone(),
                         u.in_cfg_test,
                         expected_owner,
@@ -3732,10 +4382,10 @@ pub fn check_workspace_placement(
                             push_record(
                                 file,
                                 u.line,
-                                if u.is_pub { "pub_use" } else { "use" },
+                                if u_is_pub { "pub_use" } else { "use" },
                                 format!("{}->{}", target.package, effective_segs.join("::")),
                                 u.alias.clone(),
-                                u.is_pub,
+                                u_is_pub,
                                 u.cfg_gate.clone(),
                                 u.in_cfg_test,
                                 owner,
@@ -3754,7 +4404,7 @@ pub fn check_workspace_placement(
                     manifest,
                     is_test_target,
                 ) {
-                    let final_reason = if u.is_pub && layer == PlacementLayer::ServiceOrTool {
+                    let final_reason = if u_is_pub && layer == PlacementLayer::ServiceOrTool {
                         PlacementReason::ForbiddenServiceReexport
                     } else if u.cfg_gate.is_some()
                         && !matches!(
@@ -3770,10 +4420,10 @@ pub fn check_workspace_placement(
                     push_record(
                         file,
                         u.line,
-                        if u.is_pub { "pub_use" } else { "use" },
+                        if u_is_pub { "pub_use" } else { "use" },
                         format!("{}->{}", target.package, effective_segs.join("::")),
                         u.alias.clone(),
-                        u.is_pub,
+                        u_is_pub,
                         u.cfg_gate.clone(),
                         u.in_cfg_test,
                         expected_owner,
@@ -3786,7 +4436,7 @@ pub fn check_workspace_placement(
                 if !is_std_facade_crate(eff_root)
                     && !target.declared_deps.contains(eff_root)
                     && (u.leading_colons
-                        || u.is_pub
+                        || u_is_pub
                         || is_known_workspace_crate_ident(eff_root)
                         || layer == PlacementLayer::ServiceOrTool
                         || layer == PlacementLayer::Graft
@@ -3802,10 +4452,10 @@ pub fn check_workspace_placement(
                     push_record(
                         file,
                         u.line,
-                        if u.is_pub { "pub_use" } else { "use" },
+                        if u_is_pub { "pub_use" } else { "use" },
                         format!("{}->{}", target.package, effective_segs.join("::")),
                         u.alias.clone(),
-                        u.is_pub,
+                        u_is_pub,
                         u.cfg_gate.clone(),
                         u.in_cfg_test,
                         package_name_from_ident(eff_root),
@@ -3819,10 +4469,10 @@ pub fn check_workspace_placement(
                     push_record(
                         file,
                         u.line,
-                        if u.is_pub { "pub_use" } else { "use" },
+                        if u_is_pub { "pub_use" } else { "use" },
                         format!("{}->{}", target.package, effective_segs.join("::")),
                         u.alias.clone(),
-                        u.is_pub,
+                        u_is_pub,
                         u.cfg_gate.clone(),
                         u.in_cfg_test,
                         package_name_from_ident(eff_root),
@@ -3843,6 +4493,14 @@ pub fn check_workspace_placement(
                 }
                 let root = qp.segments[0].as_str();
                 let eff_mod = effective_module_path(&file.module_path, &qp.inline_mod_path);
+                let trans_env = TransitiveEnv {
+                    export_map: &target_exports,
+                    glob_map: &target_glob_exports,
+                    private_exports: &private_exports,
+                    private_globs: &private_globs,
+                    local_items: &combined_local_items,
+                    caller_mod: &eff_mod,
+                };
 
                 // Inline `crate::/self::/super::...` inside a kernel crate or transitive intra-crate alias
                 if is_relative_root(root) {
@@ -3896,8 +4554,7 @@ pub fn check_workspace_placement(
                     if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
                         lookup,
                         false,
-                        &target_exports,
-                        &target_glob_exports,
+                        &trans_env,
                         &target.package,
                         layer,
                         &own_ident,
@@ -3941,29 +4598,14 @@ pub fn check_workspace_placement(
                     if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
                         &scoped_lookup,
                         false,
-                        &target_exports,
-                        &target_glob_exports,
+                        &trans_env,
                         &target.package,
                         layer,
                         &own_ident,
                         None,
                         manifest,
                         is_test_target,
-                    )
-                    .or_else(|| {
-                        find_forbidden_transitive(
-                            &qp.segments,
-                            false,
-                            &target_exports,
-                            &target_glob_exports,
-                            &target.package,
-                            layer,
-                            &own_ident,
-                            None,
-                            manifest,
-                            is_test_target,
-                        )
-                    }) {
+                    ) {
                         let effective_reason = match reason {
                             PlacementReason::GraftPrivateKernelImport
                             | PlacementReason::GraftAmbientAllocation => reason,
@@ -3990,10 +4632,20 @@ pub fn check_workspace_placement(
                     }
                 }
 
-                // Resolve alias or check leading `::` / known workspace crate / Graft ambient alloc
+                // Resolve lexical alias or check leading `::` / known workspace crate / Graft ambient alloc
                 let resolved_segs = if !qp.leading_colons {
-                    file_aliases.get(root).map(|base| {
-                        let mut v = base.clone();
+                    lookup_lexical_alias(
+                        qp.scope_id,
+                        &eff_mod,
+                        root,
+                        &block_aliases,
+                        &facts.block_parents,
+                        &target_exports,
+                        &private_exports,
+                        crate_extern_aliases,
+                    )
+                    .map(|base| {
+                        let mut v = base;
                         v.extend_from_slice(&qp.segments[1..]);
                         v
                     })
@@ -4014,29 +4666,14 @@ pub fn check_workspace_placement(
                     if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
                         lookup,
                         false,
-                        &target_exports,
-                        &target_glob_exports,
+                        &trans_env,
                         &target.package,
                         layer,
                         &own_ident,
                         None,
                         manifest,
                         is_test_target,
-                    )
-                    .or_else(|| {
-                        find_forbidden_transitive(
-                            eff,
-                            false,
-                            &target_exports,
-                            &target_glob_exports,
-                            &target.package,
-                            layer,
-                            &own_ident,
-                            None,
-                            manifest,
-                            is_test_target,
-                        )
-                    }) {
+                    ) {
                         let effective_reason = match reason {
                             PlacementReason::GraftPrivateKernelImport
                             | PlacementReason::GraftAmbientAllocation => reason,
@@ -4068,8 +4705,7 @@ pub fn check_workspace_placement(
                 if let Some((trans, reason, expected_owner)) = find_forbidden_transitive(
                     eff,
                     false,
-                    &target_exports,
-                    &target_glob_exports,
+                    &trans_env,
                     &target.package,
                     layer,
                     &own_ident,

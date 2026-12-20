@@ -2527,6 +2527,188 @@ authorized_crates = ["core", "fos-nucleus-cap-api"]
             exp_rep.first_finding().unwrap().reason,
             PlacementReason::GraftPrivateKernelImport
         );
+
+        // 3. Paired local-name vs forbidden-reexport resolution (`fos-4nq6a` / `fos-fg56r`):
+        //    (a) Function-local `use layout::*;` inside `smp.rs` MUST NOT poison `use crate::smp::{STACK_SHIFT, layout}`
+        //        or `layout::IDTR` in sibling `hw.rs`.
+        let smp_clean = TargetPlacementUnit {
+            package: "fos-frame-x86_64".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_frame_x86_64".to_owned(),
+            embedding: "Native".to_owned(),
+            target_triple: "x86_64-unknown-uefi".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_frame_api"]),
+            files: vec![
+                SourceFileUnit {
+                    rel_path: "crates/frame/fos-frame-x86_64/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: "pub mod hw;\npub mod smp;\n".to_owned(),
+                },
+                SourceFileUnit {
+                    rel_path: "crates/frame/fos-frame-x86_64/src/smp.rs".to_owned(),
+                    module_path: "crate::smp".to_owned(),
+                    source: r#"
+                        pub const STACK_SHIFT: u32 = 12;
+                        pub mod layout { pub const IDTR: usize = 0x128; }
+                        pub fn fill_page() -> usize { use layout::*; IDTR }
+                    "#
+                    .to_owned(),
+                },
+                SourceFileUnit {
+                    rel_path: "crates/frame/fos-frame-x86_64/src/hw.rs".to_owned(),
+                    module_path: "crate::hw".to_owned(),
+                    source: r#"
+                        use crate::smp;
+                        mod ap_start {
+                            use crate::smp::{STACK_SHIFT, layout};
+                            pub fn probe() -> usize { layout::IDTR + STACK_SHIFT as usize }
+                        }
+                        pub fn call() -> usize { smp::fill_page() }
+                    "#
+                    .to_owned(),
+                },
+            ],
+        };
+        let smp_rep = check_workspace_placement(&manifest, &[smp_clean]);
+        assert!(
+            smp_rep.passed(),
+            "local smp/layout items must not trigger TransitiveForbiddenImport: {:?}",
+            smp_rep.findings
+        );
+
+        //    (b) Function-local `use Op::*;` (imported enum or local enum) in parent module
+        //        MUST NOT misattribute `super::{Stop, draw}` in a child module to external `Op`.
+        let lab_super_clean = TargetPlacementUnit {
+            package: "fos-lab".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_lab".to_owned(),
+            embedding: "Simulated".to_owned(),
+            target_triple: "host".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_reference"]),
+            files: vec![
+                SourceFileUnit {
+                    rel_path: "crates/lab/fos-lab/src/lib.rs".to_owned(),
+                    module_path: "crate".to_owned(),
+                    source: r#"
+                        pub mod cpu;
+                        use fos_reference::Op;
+                        enum LocalOp { A, B }
+                        pub fn step() { use Op::*; use LocalOp::*; }
+                    "#
+                    .to_owned(),
+                },
+                SourceFileUnit {
+                    rel_path: "crates/lab/fos-lab/src/cpu/mod.rs".to_owned(),
+                    module_path: "crate::cpu".to_owned(),
+                    source: "pub mod scheduler;\npub struct Stop;\npub fn draw() {}\n".to_owned(),
+                },
+                SourceFileUnit {
+                    rel_path: "crates/lab/fos-lab/src/cpu/scheduler.rs".to_owned(),
+                    module_path: "crate::cpu::scheduler".to_owned(),
+                    source: "use super::{Stop, draw};\npub fn run() { draw(); }\n".to_owned(),
+                },
+            ],
+        };
+        let lab_rep = check_workspace_placement(&manifest, &[lab_super_clean]);
+        assert!(
+            lab_rep.passed(),
+            "super:: imports must not be misattributed to Op: {:?}",
+            lab_rep.findings
+        );
+
+        //    (c) Mixed glob + local shadowing + `#[cfg(test)]` non-shadowing + parent private `super::`
+        //        and block-local alias containment.
+        let mixed_helper = TargetPlacementUnit {
+            package: "fos-svc-helper".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_svc_helper".to_owned(),
+            embedding: "Hosted".to_owned(),
+            target_triple: "host".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_sdk"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/services/fos-svc-helper/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: r#"
+                    pub use fos_nucleus_object::*;
+                    pub struct SafeApi;
+                    #[cfg(test)]
+                    pub struct ObjectManager;
+                "#
+                .to_owned(),
+            }],
+        };
+        let mixed_consumer = TargetPlacementUnit {
+            package: "wardend".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "wardend".to_owned(),
+            embedding: "Hosted".to_owned(),
+            target_triple: "host".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_sdk", "fos_svc_helper"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/services/wardend/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: r#"
+                    use fos_svc_helper::SafeApi;
+                    use fos_svc_helper::ObjectManager;
+                    mod parent {
+                        use fos_nucleus_object as hidden;
+                        mod child {
+                            use super::hidden::RegionCap;
+                        }
+                    }
+                    pub fn bad_block() {
+                        use fos_nucleus_object as blk_h;
+                        let _ = blk_h::Cap::new();
+                    }
+                    pub fn clean_sibling() {
+                        let _ = blk_h::local_ok();
+                    }
+                "#
+                .to_owned(),
+            }],
+        };
+        let mixed_rep = check_workspace_placement(&manifest, &[mixed_helper, mixed_consumer]);
+        let w_findings: Vec<_> = mixed_rep
+            .findings
+            .iter()
+            .filter(|f| f.package == "wardend")
+            .collect();
+        // `SafeApi` is locally defined in `fos-svc-helper` and shadows the glob -> MUST NOT fire.
+        assert!(
+            !w_findings.iter().any(|f| f.edge.contains("SafeApi")),
+            "local SafeApi must shadow cross-crate glob: {w_findings:?}"
+        );
+        // `ObjectManager` only had a `#[cfg(test)]` shadow -> production import MUST STILL fire!
+        assert!(
+            w_findings.iter().any(|f| {
+                f.reason == PlacementReason::TransitiveForbiddenImport
+                    && f.edge.contains("fos_nucleus_object::ObjectManager")
+            }),
+            "cfg(test) item must not shadow production glob re-export: {w_findings:?}"
+        );
+        // Descendant `super::hidden::RegionCap` sees parent's private `use` -> MUST fire!
+        assert!(
+            w_findings.iter().any(|f| {
+                f.reason == PlacementReason::TransitiveForbiddenImport
+                    && f.edge.contains("via super::hidden::RegionCap")
+            }),
+            "child super:: import of parent private alias must fire: {w_findings:?}"
+        );
+        // Block-local alias fires inside `bad_block` and MUST NOT leak to `clean_sibling`!
+        assert!(
+            w_findings
+                .iter()
+                .any(|f| f.edge.contains("fos_nucleus_object::Cap::new")),
+            "block-local alias must resolve inside declaring block: {w_findings:?}"
+        );
+        assert!(
+            !w_findings.iter().any(|f| f.edge.contains("local_ok")),
+            "block-local alias must not leak to sibling function: {w_findings:?}"
+        );
     }
 
     #[test]
