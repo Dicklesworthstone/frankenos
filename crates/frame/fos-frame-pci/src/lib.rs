@@ -1751,7 +1751,7 @@ impl<P: Port, R, const N: usize> Loan<P, R, N> {
             && pa.checked_add(len).is_some_and(|end| {
                 self.pages
                     .iter()
-                    .any(|&page| pa >= page && end <= page + PAGE)
+                    .any(|&page| pa >= page && pa < page + PAGE && end <= page + PAGE)
             })
     }
 
@@ -2435,9 +2435,36 @@ fn acs(cfg: &mut impl ConfigRead, f: Function, required: u32) -> bool {
     false
 }
 
-/// A root port that enforces ACS on everything below it.
+/// Whether `f`'s device is single-function or every present sibling enforces
+/// ACS (`PORT_ACS` for root/downstream ports, `FUNCTION_ACS` otherwise).
+fn device_acs(cfg: &mut impl ConfigRead, f: Function) -> bool {
+    let fn0 = Function { function: 0, ..f };
+    let header0 = cfg.read32(fn0, 0x0C);
+    let multi = f.function != 0 || header0 == u32::MAX || ((header0 >> 16) as u8 & 0x80 != 0);
+    if !multi {
+        return true;
+    }
+    for function in 0..8 {
+        let g = Function { function, ..f };
+        if cfg.read32(g, 0) & 0xFFFF == 0xFFFF {
+            continue;
+        }
+        let needed = if matches!(pcie(cfg, g), Some((PORT_ROOT | PORT_DOWNSTREAM, _))) {
+            PORT_ACS
+        } else {
+            FUNCTION_ACS
+        };
+        if !acs(cfg, g, needed) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A root port that enforces ACS on everything below it and across any
+/// sibling functions on the same multifunction device.
 fn isolating_root(cfg: &mut impl ConfigRead, f: Function) -> bool {
-    matches!(pcie(cfg, f), Some((PORT_ROOT, _))) && acs(cfg, f, PORT_ACS)
+    matches!(pcie(cfg, f), Some((PORT_ROOT, _))) && acs(cfg, f, PORT_ACS) && device_acs(cfg, f)
 }
 
 /// The one bridge whose secondary bus is `bus`; it must sit on an earlier
@@ -2506,7 +2533,7 @@ pub fn isolation(
             match pcie(cfg, bridge) {
                 Some((PORT_UPSTREAM, _)) => {}
                 Some((PORT_ROOT | PORT_DOWNSTREAM, _)) => {
-                    ports_isolate &= acs(cfg, bridge, PORT_ACS);
+                    ports_isolate &= acs(cfg, bridge, PORT_ACS) && device_acs(cfg, bridge);
                 }
                 _ => {
                     conventional = Some(bridge);
@@ -2516,6 +2543,14 @@ pub fn isolation(
             top = Some(bridge);
             bus = bridge.bus;
         }
+        let multi_shared_root = multi
+            && f.bus == ecam.start_bus
+            && present.iter().any(|b| {
+                matches!(b.header & 0x7F, 1 | 2)
+                    && b.at.bus == f.bus
+                    && b.at.device == f.device
+                    && !isolating_root(cfg, b.at)
+            });
         *slot = Some(Isolation {
             at: f,
             requester_id: conventional.map_or(own, requester_id),
@@ -2527,10 +2562,13 @@ pub fn isolation(
             peer_group: match top {
                 Some(root) if isolating_root(cfg, root) => requester_id(root),
                 Some(root) => requester_id(shared_root.unwrap_or(root)),
+                None if multi_shared_root => {
+                    requester_id(shared_root.unwrap_or(Function { function: 0, ..f }))
+                }
                 None if multi => head,
                 None => own,
             },
-            acs_isolated: ports_isolate && (!multi || acs(cfg, f, FUNCTION_ACS)),
+            acs_isolated: ports_isolate && (!multi || device_acs(cfg, f)),
         });
         derived += 1;
     }

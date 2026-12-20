@@ -1488,6 +1488,69 @@ fn frm10_isolation_follows_ports_and_acs() {
     assert!(fact(&facts, at(7, 0, 0)).acs_isolated);
     isolated[4].extend(switch);
     assert_eq!(groups(&facts), isolated);
+
+    // Regression N36 (Bug 2.1): Multifunction root-bus bridges where one sibling lacks ACS
+    // must NOT allow the ACS-enabled sibling's downstream subtree to escape into a separate
+    // IOMMU isolation group (PCIe Base Spec §6.12.1.1 internal P2P bypass).
+    let mut mf_bus = Bus::default();
+    let mut rp0 = Func::bridge(0, 1, 1).express(ROOT_PORT, true);
+    rp0.regs[3] |= 0x0080_0000; // multifunction bit on header type
+    mf_bus.funcs.insert(at(0, 0x1C, 0), rp0);
+    mf_bus.funcs.insert(
+        at(0, 0x1C, 1),
+        Func::bridge(0, 2, 2).express(ROOT_PORT, true).acs(PORT_ACS),
+    );
+    mf_bus
+        .funcs
+        .insert(at(1, 0, 0), Func::new(0x1AF4, 0x1042, 0x01_00_00, 0));
+    mf_bus
+        .funcs
+        .insert(at(2, 0, 0), Func::new(0x1AF4, 0x1042, 0x01_00_00, 0));
+    let mf_facts = derive(&mut mf_bus).unwrap();
+    assert!(!fact(&mf_facts, at(1, 0, 0)).acs_isolated);
+    assert!(!fact(&mf_facts, at(2, 0, 0)).acs_isolated);
+    assert_eq!(
+        fact(&mf_facts, at(1, 0, 0)).peer_group,
+        fact(&mf_facts, at(2, 0, 0)).peer_group
+    );
+    assert_eq!(
+        groups(&mf_facts),
+        vec![vec![
+            at(0, 0x1C, 0),
+            at(0, 0x1C, 1),
+            at(1, 0, 0),
+            at(2, 0, 0),
+        ]]
+    );
+
+    // Non-ACS multifunction root-bus endpoint + ACS root port sibling + unrelated non-ACS bridge:
+    // endpoint and downstream device must stay grouped together.
+    let mut mf_ep_bus = Bus::default();
+    mf_ep_bus.funcs.insert(
+        at(0, 0x10, 0),
+        Func::bridge(0, 3, 3).express(ROOT_PORT, true),
+    );
+    mf_ep_bus.funcs.insert(
+        at(0, 0x1C, 0),
+        Func::new(0x1B36, 0x0010, 0x01_08_02, 0x80).express(INTEGRATED, true),
+    );
+    mf_ep_bus.funcs.insert(
+        at(0, 0x1C, 1),
+        Func::bridge(0, 1, 1).express(ROOT_PORT, true).acs(PORT_ACS),
+    );
+    mf_ep_bus
+        .funcs
+        .insert(at(1, 0, 0), Func::new(0x1AF4, 0x1042, 0x01_00_00, 0));
+    mf_ep_bus
+        .funcs
+        .insert(at(3, 0, 0), Func::new(0x1AF4, 0x1042, 0x01_00_00, 0));
+    let mf_ep_facts = derive(&mut mf_ep_bus).unwrap();
+    assert!(!fact(&mf_ep_facts, at(0, 0x1C, 0)).acs_isolated);
+    assert!(!fact(&mf_ep_facts, at(1, 0, 0)).acs_isolated);
+    assert_eq!(
+        fact(&mf_ep_facts, at(0, 0x1C, 0)).peer_group,
+        fact(&mf_ep_facts, at(1, 0, 0)).peer_group
+    );
 }
 
 #[test]
@@ -2096,6 +2159,9 @@ fn frm10_lent_disk_checks_every_access_and_ends_with_bus_mastering_off() {
         // Two adjacent lent pages are still two pages.
         (LENT[0] + 0xFFF, 2),
         (LENT[3] + 0x1000, 1),
+        // Regression N36 (Bug 2.2): zero-length access right at page + PAGE must be refused.
+        (LENT[1] + 0x1000, 0),
+        (LENT[3] + 0x1000, 0),
         (0x4000_2000, 1),
         (LENT[0] - 1, 1),
         (u64::MAX, 1),
