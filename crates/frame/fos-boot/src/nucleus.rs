@@ -11643,6 +11643,8 @@ enum LinuxFd {
     McpDevice {
         reply_buf: Vec<u8>,
         reply_pos: usize,
+        readable: bool,
+        writable: bool,
     },
     LandlockRuleset(usize),
     TcpSocket {
@@ -11978,7 +11980,9 @@ impl LinuxProcState {
                 }
             }
             LinuxFd::UnixSocket {
-                rx_pipe, tx_pipe, ..
+                rx_pipe,
+                tx_pipe,
+                shutdown_wr,
             } => {
                 if let Some(pipe) = self.pipes.get_mut(rx_pipe).and_then(Option::as_mut) {
                     pipe.readers = pipe.readers.saturating_sub(1);
@@ -11986,7 +11990,9 @@ impl LinuxProcState {
                         self.pipes[rx_pipe] = None;
                     }
                 }
-                if let Some(pipe) = self.pipes.get_mut(tx_pipe).and_then(Option::as_mut) {
+                if !shutdown_wr
+                    && let Some(pipe) = self.pipes.get_mut(tx_pipe).and_then(Option::as_mut)
+                {
                     pipe.writers = pipe.writers.saturating_sub(1);
                     if pipe.readers == 0 && pipe.writers == 0 {
                         self.pipes[tx_pipe] = None;
@@ -12679,6 +12685,7 @@ fn linux_open_again<'a>(
     proc: &mut LinuxProcState,
     fd: u64,
     access: u64,
+    (want_dir, excl): (bool, bool),
     path: &'a mut [u8; 69],
 ) -> Result<&'a str, i64> {
     let file = proc.file_of(fd).and_then(|file| proc.fds[file].as_ref());
@@ -12712,6 +12719,12 @@ fn linux_open_again<'a>(
         (None, _) => return Err(-LINUX_ENOENT),
         _ => return Err(-LINUX_ENXIO),
     };
+    if excl {
+        return Err(-LINUX_EEXIST);
+    }
+    if want_dir {
+        return Err(-LINUX_ENOTDIR);
+    }
     let ends = match again {
         LinuxFd::PipeRead(pipe) => Some((pipe, 1, 0)),
         LinuxFd::PipeWrite(pipe) => Some((pipe, 0, 1)),
@@ -13089,19 +13102,6 @@ fn linux_openat<I: LoadedIo>(
     if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm) {
         return Ok(errno);
     }
-    let mut named = [0u8; BOOT_MAX_NORM_PATH];
-    let norm = match linux_fd_of_path(norm) {
-        None => norm,
-        Some(fd) => match linux_open_again(proc, fd, flags & LINUX_O_ACCMODE, &mut named) {
-            Ok(path) => {
-                if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), path) {
-                    return Ok(errno);
-                }
-                path
-            }
-            Err(done) => return Ok(done),
-        },
-    };
     let acc = flags & LINUX_O_ACCMODE;
     let readable = acc == 0 || acc == LINUX_O_RDWR;
     let writable = acc == LINUX_O_WRONLY || acc == LINUX_O_RDWR;
@@ -13112,11 +13112,22 @@ fn linux_openat<I: LoadedIo>(
         TargetIsa::Aarch64 => linux_abi::aarch64::open::O_DIRECTORY,
     };
     let want_dir = (flags & o_directory) != 0;
+    let excl = creat && flags & LINUX_O_EXCL != 0;
+    let mut named = [0u8; BOOT_MAX_NORM_PATH];
+    let norm = match linux_fd_of_path(norm) {
+        None => norm,
+        Some(fd) => match linux_open_again(proc, fd, acc, (want_dir, excl), &mut named) {
+            Ok(path) => {
+                if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), path) {
+                    return Ok(errno);
+                }
+                path
+            }
+            Err(done) => return Ok(done),
+        },
+    };
 
-    if creat
-        && flags & LINUX_O_EXCL != 0
-        && linux_resolve_stat(proc, services.as_deref_mut(), norm, budget).is_ok()
-    {
+    if excl && linux_resolve_stat(proc, services.as_deref_mut(), norm, budget).is_ok() {
         return Ok(-LINUX_EEXIST);
     }
 
@@ -13158,6 +13169,8 @@ fn linux_openat<I: LoadedIo>(
             .alloc_fd(LinuxFd::McpDevice {
                 reply_buf: Vec::new(),
                 reply_pos: 0,
+                readable,
+                writable,
             })
             .map_or_else(|e| e, |f| f as i64));
     }
@@ -14397,8 +14410,12 @@ fn linux_read_fd<I: LoadedIo>(
             Ok(8)
         }
         LinuxFd::McpDevice {
+            readable: false, ..
+        } => Ok(-LINUX_EBADF),
+        LinuxFd::McpDevice {
             reply_buf,
             reply_pos,
+            ..
         } => {
             if explicit_off.is_some() {
                 return Ok(-LINUX_ESPIPE);
@@ -14733,7 +14750,10 @@ fn linux_write_fd<I: LoadedIo>(
         }
         return linux_pipe_write(enter, proc, (idx, sink), &[(buf_va, count)], budget);
     }
-    if matches!(proc.fds[idx], Some(LinuxFd::McpDevice { .. })) {
+    if let Some(LinuxFd::McpDevice { writable, .. }) = proc.fds[idx].as_ref() {
+        if !*writable {
+            return Ok(-LINUX_EBADF);
+        }
         if explicit_off.is_some() {
             return Ok(-LINUX_ESPIPE);
         }
@@ -14754,6 +14774,7 @@ fn linux_write_fd<I: LoadedIo>(
         if let Some(LinuxFd::McpDevice {
             reply_buf,
             reply_pos,
+            ..
         }) = proc.fds[idx].as_mut()
         {
             *reply_buf = reply;
@@ -16163,7 +16184,7 @@ fn linux_unlinkat<I: LoadedIo>(
     if let Err(e) = svc.ext4_unlink(rel, remove_dir) {
         return Ok(linux_map_ext4_err(e));
     }
-    linux_follow_name(&mut proc.files, rel, None);
+    linux_follow_name(&mut proc.files, &proc.warden, rel, None);
     if let Err(e) = linux_witness_record(
         Some(svc),
         WITNESS_KIND_EXT4_UNLINK,
@@ -16183,7 +16204,12 @@ fn linux_unlinkat<I: LoadedIo>(
 /// a program still writes to it must not come back as a new file. One whose
 /// new name is too long for any call keeps the old one, so that writing it
 /// fails instead.
-fn linux_follow_name(files: &mut [Option<OpenFile>], old: &str, new: Option<&str>) {
+fn linux_follow_name(
+    files: &mut [Option<OpenFile>],
+    warden: &KernelWarden,
+    old: &str,
+    new: Option<&str>,
+) {
     if new == Some(old) {
         return;
     }
@@ -16203,6 +16229,9 @@ fn linux_follow_name(files: &mut [Option<OpenFile>], old: &str, new: Option<&str
                     name.copy_within(old.len()..old.len() + rest, new.len());
                     name[..new.len()].copy_from_slice(new.as_bytes());
                     *name_len = len as u8;
+                    if let Ok(updated) = core::str::from_utf8(&name[..len]) {
+                        file.is_secret |= warden.is_secret_rel(updated);
+                    }
                 } else {
                     *name_len = 0;
                 }
@@ -16336,7 +16365,7 @@ fn linux_renameat<I: LoadedIo>(
     if let Err(e) = svc.ext4_rename(old_rel, new_rel) {
         return Ok(linux_map_ext4_err(e));
     }
-    linux_follow_name(&mut proc.files, old_rel, Some(new_rel));
+    linux_follow_name(&mut proc.files, &proc.warden, old_rel, Some(new_rel));
     if let Err(e) = linux_witness_record(
         Some(svc),
         WITNESS_KIND_EXT4_RENAME,
@@ -16613,6 +16642,9 @@ fn linux_file_flags(entry: &LinuxFd) -> i64 {
         }
         | LinuxFd::Memory {
             readable, writable, ..
+        }
+        | LinuxFd::McpDevice {
+            readable, writable, ..
         } => {
             if *readable && *writable {
                 LINUX_O_RDWR as i64
@@ -16627,7 +16659,6 @@ fn linux_file_flags(entry: &LinuxFd) -> i64 {
         | LinuxFd::TcpServerConn { .. }
         | LinuxFd::UdpSocket { .. }
         | LinuxFd::UnixSocket { .. }
-        | LinuxFd::McpDevice { .. }
         | LinuxFd::EventFd { .. } => LINUX_O_RDWR as i64,
         LinuxFd::ConsoleIn
         | LinuxFd::StaticFile { .. }
@@ -16962,18 +16993,18 @@ fn linux_landlock_add_rule(
         return Ok(-LINUX_EBADF);
     };
     let slot = *slot;
-    let mut attr = [0u8; 16];
-    if let Err(errno) = linux_read_user(enter, rule_attr_va, &mut attr)? {
-        return Ok(errno);
-    }
-    let allowed_access = u64::from_le_bytes([
-        attr[0], attr[1], attr[2], attr[3], attr[4], attr[5], attr[6], attr[7],
-    ]);
-    if allowed_access == 0 {
-        return Ok(-LINUX_EINVAL);
-    }
     match rule_type {
         LINUX_LANDLOCK_RULE_PATH_BENEATH => {
+            let mut attr = [0u8; 12];
+            if let Err(errno) = linux_read_user(enter, rule_attr_va, &mut attr)? {
+                return Ok(errno);
+            }
+            let allowed_access = u64::from_le_bytes([
+                attr[0], attr[1], attr[2], attr[3], attr[4], attr[5], attr[6], attr[7],
+            ]);
+            if allowed_access == 0 {
+                return Ok(-LINUX_EINVAL);
+            }
             let parent_fd = i32::from_le_bytes([attr[8], attr[9], attr[10], attr[11]]);
             let Some(pidx) = proc.file_of(parent_fd as u64) else {
                 return Ok(-LINUX_EBADF);
@@ -17000,7 +17031,14 @@ fn linux_landlock_add_rule(
             }
         }
         LINUX_LANDLOCK_RULE_NET_PORT => {
-            if (allowed_access & !3) != 0 {
+            let mut attr = [0u8; 16];
+            if let Err(errno) = linux_read_user(enter, rule_attr_va, &mut attr)? {
+                return Ok(errno);
+            }
+            let allowed_access = u64::from_le_bytes([
+                attr[0], attr[1], attr[2], attr[3], attr[4], attr[5], attr[6], attr[7],
+            ]);
+            if allowed_access == 0 || (allowed_access & !3) != 0 {
                 return Ok(-LINUX_EINVAL);
             }
             let port_raw = u64::from_le_bytes([
@@ -17575,9 +17613,11 @@ fn linux_fd_poll_mask(proc: &LinuxProcState, idx: usize) -> u32 {
         LinuxFd::McpDevice {
             reply_buf,
             reply_pos,
+            readable,
+            writable,
         } => {
-            let mut m = LINUX_POLLOUT;
-            if *reply_pos < reply_buf.len() {
+            let mut m = if *writable { LINUX_POLLOUT } else { 0 };
+            if *readable && *reply_pos < reply_buf.len() {
                 m |= LINUX_POLLIN;
             }
             m
@@ -18072,12 +18112,13 @@ fn linux_epoll_wait<I: LoadedIo>(
     timeout: Option<u64>,
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
-    let Ok(max_ev) = usize::try_from(maxevents) else {
+    let Ok(max_ev) = i32::try_from(maxevents) else {
         return Ok(-LINUX_EINVAL);
     };
-    if max_ev == 0 || max_ev > BOOT_EPOLL_MAX_ENTRIES {
+    if max_ev <= 0 {
         return Ok(-LINUX_EINVAL);
     }
+    let max_ev = (max_ev as usize).min(BOOT_EPOLL_MAX_ENTRIES);
     let Ok(ep_idx) = usize::try_from(epfd) else {
         return Ok(-LINUX_EBADF);
     };
@@ -18753,20 +18794,34 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                     _ => Ok(-LINUX_EINVAL),
                 };
             }
-            let entry = match proc.fd_mut(args[0]) {
-                Ok(f) => f,
-                Err(e) => return Ok(e),
-            };
-            if let LinuxFd::UnixSocket { shutdown_wr, .. } = entry {
+            if let Some(&mut Some(LinuxFd::UnixSocket {
+                tx_pipe,
+                ref mut shutdown_wr,
+                ..
+            })) = proc.fds.get_mut(idx)
+            {
                 return match args[1] {
                     0 => Ok(0),
                     1 | 2 => {
-                        *shutdown_wr = true;
+                        if !*shutdown_wr {
+                            *shutdown_wr = true;
+                            if let Some(pipe) = proc.pipes.get_mut(tx_pipe).and_then(Option::as_mut)
+                            {
+                                pipe.writers = pipe.writers.saturating_sub(1);
+                                if pipe.readers == 0 && pipe.writers == 0 {
+                                    proc.pipes[tx_pipe] = None;
+                                }
+                            }
+                        }
                         Ok(0)
                     }
                     _ => Ok(-LINUX_EINVAL),
                 };
             }
+            let entry = match proc.fd_mut(args[0]) {
+                Ok(f) => f,
+                Err(e) => return Ok(e),
+            };
             let LinuxFd::TcpSocket { stream, .. } = entry else {
                 return Ok(-LINUX_EINVAL);
             };
