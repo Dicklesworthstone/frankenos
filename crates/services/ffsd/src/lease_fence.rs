@@ -293,6 +293,8 @@ pub fn globs_overlap(a: &str, b: &str) -> bool {
 struct HistoricalReceipt {
     token: LeaseToken,
     canonical_glob: String,
+    holder_region_id: u64,
+    holder_thread_id: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -414,6 +416,21 @@ impl PathLeaseFencer {
         out
     }
 
+    fn has_strict_descendant_inode_in_lease(&self, dir_path: &str, glob: &str) -> bool {
+        let mut descendant_inodes = BTreeSet::new();
+        for (path, &ino) in &self.path_inodes {
+            if path != dir_path && is_same_or_descendant(dir_path, path) {
+                descendant_inodes.insert(ino);
+            }
+        }
+        if descendant_inodes.is_empty() {
+            return false;
+        }
+        self.path_inodes
+            .iter()
+            .any(|(path, ino)| descendant_inodes.contains(ino) && glob_matches_path(glob, path))
+    }
+
     fn globs_overlap_with_inodes(&self, a: &str, b: &str) -> bool {
         if globs_overlap(a, b) {
             return true;
@@ -522,6 +539,16 @@ impl PathLeaseFencer {
             .receipts
             .get(&(session_id.to_string(), idempotency_key.to_string()))
         {
+            let requested_glob = self.canonicalize(raw_glob)?;
+            if prev.canonical_glob != requested_glob
+                || prev.holder_region_id != holder_region_id
+                || prev.holder_thread_id != holder_thread_id
+            {
+                return Err(LeaseError::Conflict {
+                    fence_token: prev.token,
+                    glob: prev.canonical_glob.clone(),
+                });
+            }
             let lease_opt = self.leases.get(&prev.token);
             let raw_state = lease_opt.map_or(LeaseState::Expired, |l| l.state);
             let not_expired =
@@ -607,6 +634,8 @@ impl PathLeaseFencer {
             HistoricalReceipt {
                 token,
                 canonical_glob: canonical_glob.clone(),
+                holder_region_id,
+                holder_thread_id,
             },
         );
         Ok(LeaseAcquireOutcome {
@@ -803,8 +832,10 @@ impl PathLeaseFencer {
             if lease.state != LeaseState::Active && lease.state != LeaseState::Draining {
                 continue;
             }
-            let src_ancestor = is_ancestor_of_glob(&c_src, &lease.canonical_glob);
-            let dst_ancestor = is_ancestor_of_glob(&c_dst, &lease.canonical_glob);
+            let src_ancestor = is_ancestor_of_glob(&c_src, &lease.canonical_glob)
+                || self.has_strict_descendant_inode_in_lease(&c_src, &lease.canonical_glob);
+            let dst_ancestor = is_ancestor_of_glob(&c_dst, &lease.canonical_glob)
+                || self.has_strict_descendant_inode_in_lease(&c_dst, &lease.canonical_glob);
             let src_in = equivs_src
                 .iter()
                 .any(|p| glob_matches_path(&lease.canonical_glob, p));

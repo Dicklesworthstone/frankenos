@@ -375,8 +375,15 @@ impl NamespaceChangeHub {
     /// an explicit `RescanRequired` signal rather than silently skipping events!
     pub fn tail_journal(&self, after_seq: u64) -> DeliveryResult {
         let head = self.next_seq;
-        if after_seq >= head {
+        if after_seq == head {
             return DeliveryResult::Events(Vec::new());
+        }
+        if after_seq > head {
+            return DeliveryResult::RescanRequired {
+                from_seq: 1,
+                current_head_seq: head,
+                dropped_count: head,
+            };
         }
         let Some(oldest) = self.journal_ring.front() else {
             return DeliveryResult::RescanRequired {

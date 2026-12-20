@@ -62,6 +62,16 @@ fn fos_926s_fos_du26_publication_rename_overflow_rescan_and_pl_build() {
         }
         other => panic!("unexpected delivery result: {other:?}"),
     }
+    // Batch N7 regression: a future/discontinuous journal cursor (`after_seq > head_seq`)
+    // MUST signal `RescanRequired` rather than silently reporting caught-up empty events!
+    assert!(matches!(
+        root_hub.tail_journal(root_hub.head_seq() + 10),
+        ffsd::change_notify::DeliveryResult::RescanRequired {
+            from_seq: 1,
+            current_head_seq,
+            dropped_count,
+        } if current_head_seq == root_hub.head_seq() && dropped_count == root_hub.head_seq()
+    ));
 }
 
 #[test]

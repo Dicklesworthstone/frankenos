@@ -51,6 +51,21 @@ fn fos_nyqv_sibling_fork_index_isolation_and_auto_checkpoint_policy() {
         Some(b"GIT-INDEX-V0".as_slice())
     );
 
+    // Regression: bulk_delete with a missing path fails atomically without deleting earlier paths
+    // or creating a spurious checkpoint.
+    let cp_count_before = reg.workspace("ws-2").unwrap().checkpoints.len();
+    assert!(reg
+        .bulk_delete("ws-2", &["tmp/a.txt", "tmp/does_not_exist.txt"])
+        .is_err());
+    assert_eq!(
+        reg.workspace("ws-2").unwrap().checkpoints.len(),
+        cp_count_before
+    );
+    assert_eq!(
+        reg.workspace("ws-2").unwrap().branch.read_file("tmp/a.txt").unwrap(),
+        b"a"
+    );
+
     // Bulk delete takes an automatic checkpoint BEFORE deleting!
     let cp = reg
         .bulk_delete("ws-2", &["tmp/a.txt", "tmp/b.txt"])
@@ -266,9 +281,18 @@ fn fos_fytb_stalled_seal_custody_survival_and_e2e_harness() {
         .create_file("late.rs", 0o644, b"NO")
         .is_err());
     // Fresh-eyes regression: re-closing an already-closed workspace must refuse instead of
-    // overwriting the active stalled seal.
+    // overwriting the active stalled seal, and discarding undo checkpoints on a closed
+    // workspace must fail closed even with a live lease token.
     assert!(matches!(
         reg.close_workspace_with_stalled_seal("ws-seal", "seal-overwrite", 64),
+        Err(WorkspaceError::WorkspaceClosed(_))
+    ));
+    let live_tok = reg
+        .fencer_mut()
+        .acquire_lease("s-closed", "k-closed", 30, 303, "repo/main/**", 100)
+        .unwrap();
+    assert!(matches!(
+        reg.discard_undo_checkpoint("ws-seal", "cp-any", live_tok.token, 30, 303),
         Err(WorkspaceError::WorkspaceClosed(_))
     ));
 

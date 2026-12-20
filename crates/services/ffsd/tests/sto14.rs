@@ -56,6 +56,23 @@ fn fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced() {
         Err(LeaseError::Conflict { fence_token, .. }) if fence_token == g1.token
     ));
 
+    // 4c. Renaming an ancestor directory above a hard-link alias of a leased inode
+    //     MUST also be refused (`FOS-INV-18` object-authority fence).
+    assert!(matches!(
+        fencer.check_rename_authorized(None, 20, 200, "other", "moved_other"),
+        Err(LeaseError::AncestorRenameFenced { fence_token, .. }) if fence_token == g1.token
+    ));
+    // 4d. Reusing `(session_id, idempotency_key)` with a DIFFERENT glob or holder binding
+    //     MUST fail closed with `Conflict` rather than returning an unrelated receipt.
+    assert!(matches!(
+        fencer.acquire_lease("sess-a", "req-1", 10, 100, "unrelated/dir/**", 100),
+        Err(LeaseError::Conflict { fence_token, .. }) if fence_token == g1.token
+    ));
+    assert!(matches!(
+        fencer.acquire_lease("sess-a", "req-1", 10, 999, "repo/workspace/src/net/**", 100),
+        Err(LeaseError::Conflict { fence_token, .. }) if fence_token == g1.token
+    ));
+
     // 5. Non-holder thread sharing the SAME address space / region -> REFUSED!
     assert!(matches!(
         fencer.check_write_authorized(Some(g1.token), 10, 101, "repo/workspace/src/net/core.rs"),

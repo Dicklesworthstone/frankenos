@@ -16,6 +16,7 @@ use depotd::blake3_hex;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
@@ -1111,13 +1112,19 @@ impl Ext4SocketServer {
                     if count > 0 {
                         items.push(',');
                     }
+                    // Redact foreign holder identity and reason (`FOS-INV-38`: zero foreign principal text).
+                    let (holder, reason) = if lease.client_id == req.client_id {
+                        (lease.client_id.as_str(), lease.reason.as_str())
+                    } else {
+                        ("<redacted>", "<redacted>")
+                    };
                     items.push_str(&format!(
                         "{{\"lease_id\":{},\"token\":\"{}\",\"holder\":\"{}\",\"path\":\"{}\",\"reason\":\"{}\"}}",
                         lease.lease_id,
                         json_escape(&lease.token),
-                        json_escape(&lease.client_id),
+                        json_escape(holder),
                         json_escape(&lease.prefix),
-                        json_escape(&lease.reason)
+                        json_escape(reason)
                     ));
                     count += 1;
                 }
@@ -1255,6 +1262,10 @@ pub fn serve_unix_socket(
     let mut server = Ext4SocketServer::open(image_path, mount_gen)?;
     let check = server.volume().fsck_validate()?;
     let listener = UnixListener::bind(sock_path).map_err(|e| FfsdError::Io(e.to_string()))?;
+    if let Err(e) = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(sock_path);
+        return Err(FfsdError::Io(e.to_string()));
+    }
 
     // Emit one deterministic readiness line on stdout and flush immediately.
     println!(

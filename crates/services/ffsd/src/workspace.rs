@@ -383,11 +383,31 @@ impl WorkspaceRegistry {
     }
 
     /// Bulk delete `paths` in `ws_id`, automatically taking an undo checkpoint BEFORE deletion (`§23.8`).
+    /// Pre-validates every target path before mutating so a missing or duplicate path fails closed
+    /// without partial deletion.
     pub fn bulk_delete(
         &mut self,
         ws_id: &str,
         paths: &[&str],
     ) -> Result<Option<UndoCheckpoint>, WorkspaceError> {
+        {
+            let ws = self
+                .workspaces
+                .get(ws_id)
+                .ok_or_else(|| WorkspaceError::WorkspaceNotFound(ws_id.to_string()))?;
+            if ws.closed {
+                return Err(WorkspaceError::WorkspaceClosed(ws_id.to_string()));
+            }
+            let mut seen = BTreeSet::new();
+            for &p in paths {
+                if !seen.insert(p) {
+                    return Err(WorkspaceError::Branch(format!("duplicate bulk_delete path: {p}")));
+                }
+                ws.branch
+                    .stat(p)
+                    .map_err(|e| WorkspaceError::Branch(e.to_string()))?;
+            }
+        }
         let cp = if paths.len() >= 2 {
             self.maybe_auto_checkpoint(ws_id, "bulk_delete", true)?
         } else {
@@ -425,6 +445,9 @@ impl WorkspaceRegistry {
             )
             .map_err(WorkspaceError::LeaseFenceRefused)?;
         let ws = self.workspace_mut(ws_id)?;
+        if ws.closed {
+            return Err(WorkspaceError::WorkspaceClosed(ws_id.to_string()));
+        }
         ws.checkpoints.retain(|c| c.checkpoint_id != checkpoint_id);
         Ok(())
     }
