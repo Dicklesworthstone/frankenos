@@ -353,7 +353,27 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                             ),
                         });
                     }
+                    let is_same_replay = map
+                        .get("idempotency_key")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|ikey| {
+                            revoke_keys
+                                .get(ikey)
+                                .is_some_and(|(fl, fa)| fl == lease_id && *fa == adv)
+                        });
                     let prev_floor = fenced_tokens.entry(lease_id.to_string()).or_insert(0);
+                    if adv < *prev_floor || (*prev_floor > 0 && adv == *prev_floor && !is_same_replay)
+                    {
+                        violations.push(BindingViolation {
+                            code: "FenceDidNotAdvance",
+                            step: idx,
+                            invariant: "FOS-INV-57",
+                            message: format!(
+                                "revoke receipt on lease `{lease_id}` did not strictly advance past prior fence {} (observed {adv})",
+                                *prev_floor
+                            ),
+                        });
+                    }
                     if adv > *prev_floor {
                         *prev_floor = adv;
                     }
@@ -397,7 +417,20 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                     }
                 });
                 if let Some(cur) = total_dispatches {
-                    last_total_dispatches = Some(cur);
+                    if let Some(prev) = last_total_dispatches
+                        && cur < prev
+                    {
+                        violations.push(BindingViolation {
+                            code: "DispatchCounterRegressed",
+                            step: idx,
+                            invariant: "FOS-INV-57",
+                            message: format!(
+                                "effect_dispatches regressed from {prev} to {cur}"
+                            ),
+                        });
+                    } else {
+                        last_total_dispatches = Some(cur);
+                    }
                 }
                 if is_read_only && delta > 0 {
                     violations.push(BindingViolation {

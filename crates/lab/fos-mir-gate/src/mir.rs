@@ -56,6 +56,7 @@ pub enum CallTarget {
         callee: String,
         generic_args: Vec<GenericArg>,
         const_ty: Option<String>,
+        tupled_args: bool,
     },
     GenericFnTrait {
         trait_call: String,
@@ -78,6 +79,12 @@ pub enum MirStmt {
         src: usize,
         span: Span,
     },
+    MoveField {
+        dst: usize,
+        src: usize,
+        fields: Vec<usize>,
+        span: Span,
+    },
     Copy {
         dst: usize,
         src: usize,
@@ -86,6 +93,7 @@ pub enum MirStmt {
     AssignClosure {
         dst: usize,
         closure_key: String,
+        moved_fields: Vec<(usize, usize)>,
         span: Span,
     },
     AssignFnItem {
@@ -106,6 +114,7 @@ pub enum MirStmt {
     AssignAggregate {
         dst: usize,
         moved_srcs: Vec<usize>,
+        moved_fields: Vec<(usize, usize)>,
         span: Span,
     },
     AssignOther {
@@ -792,12 +801,23 @@ fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
         && let Some(dst) = parse_local_id(lhs.trim())
     {
         let rhs = rhs.trim();
-        if let Some(src) = rhs.strip_prefix("move ").and_then(parse_local_id) {
-            return MirStmt::Move {
-                dst,
-                src,
-                span: span.clone(),
-            };
+        if let Some(rest) = rhs.strip_prefix("move ") {
+            let rest = rest.trim();
+            if let Some(src) = parse_local_id(rest).or_else(|| parse_deref_local_id(rest)) {
+                return MirStmt::Move {
+                    dst,
+                    src,
+                    span: span.clone(),
+                };
+            }
+            if let Some((src, fields)) = parse_field_move_chain(rest) {
+                return MirStmt::MoveField {
+                    dst,
+                    src,
+                    fields,
+                    span: span.clone(),
+                };
+            }
         }
         if let Some(src) = rhs.strip_prefix("copy ").and_then(parse_local_id) {
             return MirStmt::Copy {
@@ -829,9 +849,11 @@ fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
         }
         let rhs_norm = strip_leading_path_dirs_in_spans(&normalize_mir_paths(rhs, strip_prefix));
         if let Some(key) = extract_closure_key(&rhs_norm) {
+            let moved_fields = extract_moved_fields(rhs);
             return MirStmt::AssignClosure {
                 dst,
                 closure_key: key,
+                moved_fields,
                 span: span.clone(),
             };
         }
@@ -843,10 +865,12 @@ fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
             };
         }
         let moved_srcs = extract_moved_locals(rhs);
-        if !moved_srcs.is_empty() {
+        let moved_fields = extract_moved_fields(rhs);
+        if !moved_srcs.is_empty() || !moved_fields.is_empty() {
             return MirStmt::AssignAggregate {
                 dst,
                 moved_srcs,
+                moved_fields,
                 span: span.clone(),
             };
         }
@@ -1018,6 +1042,7 @@ fn classify_call_target(
                     callee: fn_name,
                     generic_args,
                     const_ty: Some(self_ty.to_owned()),
+                    tupled_args: true,
                 },
                 true,
             );
@@ -1056,6 +1081,7 @@ fn classify_call_target(
             callee: callee_norm.to_owned(),
             generic_args,
             const_ty,
+            tupled_args: false,
         },
         false,
     )
@@ -1419,6 +1445,220 @@ fn extract_ref_root_local(rhs: &str) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+fn parse_deref_local_id(s: &str) -> Option<usize> {
+    let inner = strip_outer_parens(s.trim());
+    let rest = inner.strip_prefix('*')?;
+    parse_local_id(rest.trim())
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut depth = 0usize;
+        let mut matches_outer = true;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some(next) = skip_string_literal(trimmed, i) {
+                i = next;
+                continue;
+            }
+            if let Some(next) = skip_char_literal(trimmed, i) {
+                i = next;
+                continue;
+            }
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        matches_outer = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            let ch = trimmed[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+        if matches_outer && depth == 0 {
+            s = &trimmed[1..trimmed.len() - 1];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn strip_top_level_type_ascription(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut paren = 0usize;
+    let mut angle = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(s, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(s, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' if !is_arrow_gt(bytes, i) => angle = angle.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b':' if paren == 0 && angle == 0 && brace == 0 && bracket == 0 => {
+                let prev_colon = i > 0 && bytes[i - 1] == b':';
+                let next_colon = i + 1 < bytes.len() && bytes[i + 1] == b':';
+                if !prev_colon && !next_colon {
+                    return s[..i].trim();
+                }
+            }
+            _ => {}
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    s.trim()
+}
+
+fn find_last_top_level_dot(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut paren = 0usize;
+    let mut angle = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut last_dot = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(s, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(s, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' if !is_arrow_gt(bytes, i) => angle = angle.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'.' if paren == 0 && angle == 0 && brace == 0 && bracket == 0 => {
+                last_dot = Some(i);
+            }
+            _ => {}
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    last_dot
+}
+
+fn parse_field_move_chain(expr: &str) -> Option<(usize, Vec<usize>)> {
+    let mut cur = expr.trim();
+    let mut rev_fields = Vec::new();
+    for _ in 0..8 {
+        cur = strip_top_level_type_ascription(strip_outer_parens(cur));
+        if let Some(id) = parse_local_id(cur).or_else(|| parse_deref_local_id(cur)) {
+            if rev_fields.is_empty() {
+                return None;
+            }
+            rev_fields.reverse();
+            return Some((id, rev_fields));
+        }
+        if let Some((lhs, _variant)) = cur.split_once(" as ")
+            && let Some(id) =
+                parse_local_id(lhs.trim()).or_else(|| parse_deref_local_id(lhs.trim()))
+        {
+            if rev_fields.is_empty() {
+                return None;
+            }
+            rev_fields.reverse();
+            return Some((id, rev_fields));
+        }
+        let dot = find_last_top_level_dot(cur)?;
+        let field_str = cur[dot + 1..].trim();
+        if field_str.is_empty() || !field_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let field_idx = field_str.parse::<usize>().ok()?;
+        rev_fields.push(field_idx);
+        cur = cur[..dot].trim();
+    }
+    None
+}
+
+fn find_matching_open(s: &str, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.last().copied() != Some(close_ch) {
+        return None;
+    }
+    let mut stack = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(s, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(s, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == open_ch {
+            stack.push(i);
+        } else if bytes[i] == close_ch {
+            let start = stack.pop()?;
+            if i + 1 == bytes.len() {
+                return Some(start);
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn extract_moved_fields(rhs: &str) -> Vec<(usize, usize)> {
+    let trimmed = rhs.trim();
+    let inner = if let Some(open) = find_matching_open(trimmed, b'{', b'}') {
+        if trimmed[open..].starts_with("{closure@") {
+            return Vec::new();
+        }
+        &trimmed[open + 1..trimmed.len() - 1]
+    } else if let Some(open) = find_matching_open(trimmed, b'(', b')') {
+        &trimmed[open + 1..trimmed.len() - 1]
+    } else if let Some(open) = find_matching_open(trimmed, b'[', b']') {
+        &trimmed[open + 1..trimmed.len() - 1]
+    } else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, part) in split_top_level(inner, ',').into_iter().enumerate() {
+        if part.trim().is_empty() {
+            continue;
+        }
+        for src in extract_moved_locals(part) {
+            out.push((idx, src));
+        }
+    }
+    out
 }
 
 fn extract_moved_locals(rhs: &str) -> Vec<usize> {

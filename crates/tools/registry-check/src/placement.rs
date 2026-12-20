@@ -1672,7 +1672,8 @@ fn extract_tokens_facts(
         // Track brace, paren, and bracket scopes so parameter/field `#[cfg(...)]`
         // attributes cannot leak across `,`, `)`, `]`, or `}` into subsequent code.
         if matches!(tokens[i].kind, TokKind::LBrace) {
-            let consumed = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            let consumed =
+                pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
             let gate = consumed.filter(|c| !is_cfg_test_expr(c));
             scopes.push(ScopeEntry {
@@ -1904,7 +1905,8 @@ fn extract_tokens_facts(
                 enclosing_mod_depth,
             });
             pending_pub = false;
-            let consumed = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            let consumed =
+                pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             if is_inline {
                 let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
                 let gate = consumed.filter(|c| !is_cfg_test_expr(c));
@@ -2674,7 +2676,11 @@ fn relative_kernel_misplaced_candidate<'a>(
         }
         "self" => {
             let submod = segs[1].as_str();
-            if !submod.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+            if !submod
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase())
+            {
                 return None;
             }
             let is_root = file_module_path.is_empty() || file_module_path == "crate";
@@ -3075,8 +3081,7 @@ pub fn check_workspace_placement(
                         owner,
                         violation,
                     );
-                } else if (layer == PlacementLayer::Graft
-                    || layer == PlacementLayer::ServiceOrTool)
+                } else if (layer == PlacementLayer::Graft || layer == PlacementLayer::ServiceOrTool)
                     && (m.path_attr.is_some()
                         || (layer == PlacementLayer::Graft && m.cfg_gate.is_some()))
                 {
@@ -3123,9 +3128,7 @@ pub fn check_workspace_placement(
                             }
                         }
                     }
-                    if violation.is_none()
-                        && layer == PlacementLayer::Graft
-                        && m.cfg_gate.is_some()
+                    if violation.is_none() && layer == PlacementLayer::Graft && m.cfg_gate.is_some()
                     {
                         let (class, c_owner) =
                             manifest.classify_kernel_module(&target.package, &m.name);
@@ -3241,12 +3244,8 @@ pub fn check_workspace_placement(
                             } else {
                                 PlacementReason::SameCratePolicyBypass
                             }),
-                            ModuleClass::ConfinedGraft => {
-                                Some(PlacementReason::GraftInKernelCrate)
-                            }
-                            ModuleClass::LabHarness => {
-                                Some(PlacementReason::LabHelperInProduction)
-                            }
+                            ModuleClass::ConfinedGraft => Some(PlacementReason::GraftInKernelCrate),
+                            ModuleClass::LabHarness => Some(PlacementReason::LabHelperInProduction),
                             ModuleClass::Unauthorized => Some(if u.cfg_gate.is_some() {
                                 PlacementReason::TargetOnlyHelperBypass
                             } else {

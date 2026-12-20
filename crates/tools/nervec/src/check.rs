@@ -337,6 +337,19 @@ fn check_method(svc: &str, om: &MethodDef, nm: &MethodDef, findings: &mut Vec<Br
                         ),
                     });
                 }
+                if op.default_value.is_some()
+                    && np.default_value.is_none()
+                    && !np.ty.is_optional()
+                {
+                    findings.push(BreakingChange {
+                        code: "RemovedParamDefault",
+                        subject: format!("{mpath}({})", op.name),
+                        message: format!(
+                            "parameter `{}` on `{mpath}` removed its default value within same major version",
+                            op.name
+                        ),
+                    });
+                }
             }
         }
     }
@@ -392,6 +405,14 @@ fn check_method(svc: &str, om: &MethodDef, nm: &MethodDef, findings: &mut Vec<Br
             code: "RemovedIdempotencyKey",
             subject: mpath.clone(),
             message: format!("method `{mpath}` dropped idempotency key guarantee"),
+        });
+    } else if !om.idempotency_key && nm.idempotency_key {
+        findings.push(BreakingChange {
+            code: "AddedIdempotencyKeyRequirement",
+            subject: mpath.clone(),
+            message: format!(
+                "method `{mpath}` added required idempotency key within same major version"
+            ),
         });
     }
     if om.dry_run && !nm.dry_run {

@@ -1553,6 +1553,75 @@ fn fos_mqo_evolution_checker_and_independent_binding_validator() {
     }"#;
     let v4 = validate_binding_trace_json(clean_trace).expect("parse");
     assert!(v4.is_empty(), "clean trace must pass: {v4:?}");
+
+    // 5. Evolution regressions: dropping a parameter default or adding required idempotency_key
+    //    within the same major version MUST fail closed.
+    let defaulted_v1 = parse_and_validate(
+        r#"
+interface fos.defcheck@1;
+service svc {
+  method query(limit: u32 = 10) -> bool { effect R0; tier core; }
+}
+"#,
+    )
+    .expect("defaulted v1");
+    let dropped_default_v2 = parse_and_validate(
+        r#"
+interface fos.defcheck@1;
+service svc {
+  method query(limit: u32) -> bool { effect R0; tier core; }
+}
+"#,
+    )
+    .expect("dropped default v2");
+    assert!(
+        check_evolution(&defaulted_v1, &dropped_default_v2)
+            .iter()
+            .any(|f| f.code == "RemovedParamDefault")
+    );
+    let added_idem_v2 = parse_and_validate(
+        r#"
+interface fos.defcheck@1;
+service svc {
+  method query(limit: u32 = 10) -> bool { effect R0; idempotency key; tier core; }
+}
+"#,
+    )
+    .expect("added idem v2");
+    assert!(
+        check_evolution(&defaulted_v1, &added_idem_v2)
+            .iter()
+            .any(|f| f.code == "AddedIdempotencyKeyRequirement")
+    );
+
+    // 6. Validator regressions: fence regression across distinct revoke receipts and
+    //    effect_dispatches counter rollback MUST both fail closed.
+    let regressed_fence_trace = r#"{
+      "interface": "fos.lease@1",
+      "events": [
+        {"kind":"revoke_receipt","lease_id":"lease-1","previous_fence":"10","advanced_fence":"11","server_handoff":"SyncPending","adapter_handoff":"SyncPending","idempotency_key":"k1"},
+        {"kind":"revoke_receipt","lease_id":"lease-1","previous_fence":"8","advanced_fence":"9","server_handoff":"SyncPending","adapter_handoff":"SyncPending","idempotency_key":"k2"}
+      ]
+    }"#;
+    assert!(
+        validate_binding_trace_json(regressed_fence_trace)
+            .expect("parse")
+            .iter()
+            .any(|v| v.code == "FenceDidNotAdvance")
+    );
+    let regressed_dispatch_trace = r#"{
+      "interface": "fos.lease@1",
+      "events": [
+        {"kind":"operation","scope_key":"s1","ok":true,"effect_dispatches":2},
+        {"kind":"operation","scope_key":"s2","ok":true,"effect_dispatches":1}
+      ]
+    }"#;
+    assert!(
+        validate_binding_trace_json(regressed_dispatch_trace)
+            .expect("parse")
+            .iter()
+            .any(|v| v.code == "DispatchCounterRegressed")
+    );
 }
 
 #[test]

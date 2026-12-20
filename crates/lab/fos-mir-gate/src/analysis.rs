@@ -188,6 +188,7 @@ enum ResolvedCallable {
 struct HeldLock {
     class: String,
     acquire_span: Span,
+    field_path: Vec<usize>,
 }
 
 /// Sanitize a diagnostic token so raw untrusted source strings or whitespace
@@ -753,8 +754,7 @@ fn walk_effects(
                                 );
                             }
                         }
-                    } else if !(path.len() == 1 && ctx.instantiated_generics.contains(&func.name))
-                    {
+                    } else if !(path.len() == 1 && ctx.instantiated_generics.contains(&func.name)) {
                         // Unresolved generic Fn trait call (either uninstantiated root or concrete
                         // call passing an opaque callable): fail closed as unresolved indirect edge.
                         handle_opaque(
@@ -772,6 +772,7 @@ fn walk_effects(
                     callee,
                     generic_args,
                     const_ty,
+                    ..
                 } => {
                     let base = strip_generics(callee);
                     check_external_callee(
@@ -791,8 +792,7 @@ fn walk_effects(
                             &callables,
                             ctx.closure_map,
                         );
-                        let hop_label = if next_param_subst.is_empty() && next_fallback.is_empty()
-                        {
+                        let hop_label = if next_param_subst.is_empty() && next_fallback.is_empty() {
                             base.clone()
                         } else {
                             let arg_names: Vec<&str> = if !next_param_subst.is_empty() {
@@ -1139,6 +1139,59 @@ fn is_mem_drop(callee: &str) -> bool {
     )
 }
 
+fn unpack_tupled_guards(
+    tuple_guards: &[HeldLock],
+    param_offset: usize,
+    dst_params: &mut BTreeMap<usize, Vec<HeldLock>>,
+) {
+    for g in tuple_guards {
+        if let Some((&first, rest)) = g.field_path.split_first() {
+            dst_params
+                .entry(param_offset + first)
+                .or_default()
+                .push(HeldLock {
+                    class: g.class.clone(),
+                    acquire_span: g.acquire_span.clone(),
+                    field_path: rest.to_vec(),
+                });
+        } else {
+            dst_params.entry(param_offset).or_default().push(g.clone());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fail_closed_moved_guards(
+    target: &str,
+    owner_path: &str,
+    span: &Span,
+    via_label: &str,
+    args: &[CallArg],
+    guards: &mut BTreeMap<usize, Vec<HeldLock>>,
+    findings: &mut BTreeSet<Finding>,
+) {
+    for arg in args {
+        if let CallArg::MoveLocal(id) = arg
+            && let Some(leaked_list) = guards.remove(id)
+        {
+            for leaked in leaked_list {
+                findings.insert(Finding {
+                    rule: Rule::LockNotReleased,
+                    target: target.to_owned(),
+                    owner: safe_ident(owner_path),
+                    span: span.to_string(),
+                    detail: format!(
+                        "lock={} acquired={} via_external={}",
+                        safe_ident(&leaked.class),
+                        leaked.acquire_span,
+                        safe_ident(via_label)
+                    ),
+                });
+            }
+        }
+    }
+}
+
 /// Analyze lock acquisitions, nested callbacks, and guard releases across all
 /// reachable CFG paths of `func`. Returns any acquired lock guards returned in
 /// `_0` to its caller.
@@ -1164,7 +1217,7 @@ fn analyze_locks_in_fn(
     let mut returned_guards: Vec<HeldLock> = Vec::new();
 
     // Bounded worklist over `(bb_id, local_guards, moved_out_locals)`.
-    type StateKey = (usize, Vec<(usize, Vec<String>)>, Vec<usize>);
+    type StateKey = (usize, Vec<(usize, Vec<(String, Vec<usize>)>)>, Vec<usize>);
     struct LockWorkItem {
         bb_id: usize,
         guards: BTreeMap<usize, Vec<HeldLock>>,
@@ -1187,7 +1240,14 @@ fn analyze_locks_in_fn(
             bb_id,
             guards
                 .iter()
-                .map(|(k, v)| (*k, v.iter().map(|h| h.class.clone()).collect()))
+                .map(|(k, v)| {
+                    (
+                        *k,
+                        v.iter()
+                            .map(|h| (h.class.clone(), h.field_path.clone()))
+                            .collect(),
+                    )
+                })
                 .collect(),
             moved_out.iter().copied().collect(),
         );
@@ -1207,10 +1267,50 @@ fn analyze_locks_in_fn(
                         guards.insert(*dst, gs);
                     }
                 }
+                MirStmt::MoveField {
+                    dst, src, fields, ..
+                } => {
+                    moved_out.remove(dst);
+                    if let Some(src_gs) = guards.get_mut(src) {
+                        let mut extracted = Vec::new();
+                        let mut remaining = Vec::new();
+                        for g in src_gs.drain(..) {
+                            if g.field_path.starts_with(fields) {
+                                extracted.push(HeldLock {
+                                    class: g.class,
+                                    acquire_span: g.acquire_span,
+                                    field_path: g.field_path[fields.len()..].to_vec(),
+                                });
+                            } else {
+                                remaining.push(g);
+                            }
+                        }
+                        if remaining.is_empty() {
+                            guards.remove(src);
+                        } else {
+                            *src_gs = remaining;
+                        }
+                        if !extracted.is_empty() {
+                            guards.insert(*dst, extracted);
+                        }
+                    }
+                }
                 MirStmt::AssignAggregate {
-                    dst, moved_srcs, ..
+                    dst,
+                    moved_srcs,
+                    moved_fields,
+                    ..
                 } => {
                     let mut aggregated = Vec::new();
+                    for &(field_idx, src) in moved_fields {
+                        moved_out.insert(src);
+                        if let Some(gs) = guards.remove(&src) {
+                            for mut g in gs {
+                                g.field_path.insert(0, field_idx);
+                                aggregated.push(g);
+                            }
+                        }
+                    }
                     for src in moved_srcs {
                         moved_out.insert(*src);
                         if let Some(mut gs) = guards.remove(src) {
@@ -1222,8 +1322,25 @@ fn analyze_locks_in_fn(
                         guards.insert(*dst, aggregated);
                     }
                 }
+                MirStmt::AssignClosure {
+                    dst, moved_fields, ..
+                } => {
+                    let mut aggregated = Vec::new();
+                    for &(field_idx, src) in moved_fields {
+                        moved_out.insert(src);
+                        if let Some(gs) = guards.remove(&src) {
+                            for mut g in gs {
+                                g.field_path.insert(0, field_idx);
+                                aggregated.push(g);
+                            }
+                        }
+                    }
+                    moved_out.remove(dst);
+                    if !aggregated.is_empty() {
+                        guards.insert(*dst, aggregated);
+                    }
+                }
                 MirStmt::Copy { dst, .. }
-                | MirStmt::AssignClosure { dst, .. }
                 | MirStmt::AssignFnItem { dst, .. }
                 | MirStmt::AssignOrdering { dst, .. }
                 | MirStmt::AssignRef { dst, .. }
@@ -1276,12 +1393,12 @@ fn analyze_locks_in_fn(
             } => {
                 // In un-elaborated built MIR, rustc still emits `drop(_x) -> [return, unwind]`
                 // for locals that were already moved out; those drops are runtime no-ops whose
-                // drop flag is false and cannot unwind.
+                // drop flag is false and cannot unwind or release a moved-out guard.
                 let dead_drop = moved_out.contains(local);
-                guards.remove(local);
-                if !dead_drop
-                    && let Some(u) = unwind_bb
-                {
+                if !dead_drop {
+                    guards.remove(local);
+                }
+                if !dead_drop && let Some(u) = unwind_bb {
                     stack.push(LockWorkItem {
                         bb_id: *u,
                         guards: guards.clone(),
@@ -1342,7 +1459,12 @@ fn analyze_locks_in_fn(
 
                 // Before transferring any moved guard argument into a callee, check
                 // `mem::forget`, `mem::drop`, lock acquisition, and nested calls/callbacks.
-                if let CallTarget::Direct { callee, .. } = target {
+                if let CallTarget::Direct {
+                    callee,
+                    tupled_args,
+                    ..
+                } = target
+                {
                     if is_mem_forget(callee) {
                         for arg in args {
                             if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg
@@ -1416,6 +1538,7 @@ fn analyze_locks_in_fn(
                                 vec![HeldLock {
                                     class: lock_cls,
                                     acquire_span: span.clone(),
+                                    field_path: Vec::new(),
                                 }],
                             ));
                         }
@@ -1429,12 +1552,21 @@ fn analyze_locks_in_fn(
                             let mut moved_locals: BTreeSet<usize> = BTreeSet::new();
                             let mut callee_param_guards: BTreeMap<usize, Vec<HeldLock>> =
                                 BTreeMap::new();
-                            for (arg_idx, arg) in args.iter().enumerate() {
-                                if let CallArg::MoveLocal(id) = arg
+                            if *tupled_args {
+                                if let Some(CallArg::MoveLocal(id)) = args.first()
                                     && let Some(gs) = guards.get(id)
                                 {
                                     moved_locals.insert(*id);
-                                    callee_param_guards.insert(arg_idx + 1, gs.clone());
+                                    unpack_tupled_guards(gs, 1, &mut callee_param_guards);
+                                }
+                            } else {
+                                for (arg_idx, arg) in args.iter().enumerate() {
+                                    if let CallArg::MoveLocal(id) = arg
+                                        && let Some(gs) = guards.get(id)
+                                    {
+                                        moved_locals.insert(*id);
+                                        callee_param_guards.insert(arg_idx + 1, gs.clone());
+                                    }
                                 }
                             }
                             let mut combined: Vec<HeldLock> = inherited.to_vec();
@@ -1497,26 +1629,15 @@ fn analyze_locks_in_fn(
                         } else {
                             // Unknown external direct callee consuming a held guard by move
                             // cannot be proven to release it: fail closed with LockNotReleased.
-                            for arg in args {
-                                if let CallArg::MoveLocal(id) = arg
-                                    && let Some(leaked_list) = guards.remove(id)
-                                {
-                                    for leaked in leaked_list {
-                                        findings.insert(Finding {
-                                            rule: Rule::LockNotReleased,
-                                            target: ctx.target.to_owned(),
-                                            owner: safe_ident(&owner_path),
-                                            span: span.to_string(),
-                                            detail: format!(
-                                                "lock={} acquired={} via_external={}",
-                                                safe_ident(&leaked.class),
-                                                leaked.acquire_span,
-                                                safe_ident(&base)
-                                            ),
-                                        });
-                                    }
-                                }
-                            }
+                            fail_closed_moved_guards(
+                                ctx.target,
+                                &owner_path,
+                                span,
+                                &base,
+                                args,
+                                &mut guards,
+                                findings,
+                            );
                         }
                     }
                 } else if let CallTarget::GenericFnTrait {
@@ -1535,6 +1656,15 @@ fn analyze_locks_in_fn(
                             span,
                             &owner_path,
                             lock_edges,
+                        );
+                        fail_closed_moved_guards(
+                            ctx.target,
+                            &owner_path,
+                            span,
+                            trait_call,
+                            args,
+                            &mut guards,
+                            findings,
                         );
                     } else {
                         // Propagate currently held locks into the instantiated callback/closure!
@@ -1571,13 +1701,60 @@ fn analyze_locks_in_fn(
                                     &owner_path,
                                     lock_edges,
                                 );
+                                fail_closed_moved_guards(
+                                    ctx.target,
+                                    &owner_path,
+                                    span,
+                                    trait_call,
+                                    args,
+                                    &mut guards,
+                                    findings,
+                                );
+                            } else {
+                                // Uninstantiated root of a polymorphic helper whose concrete call
+                                // sites are analyzed individually: relinquish moved guards here so
+                                // the template pass does not emit spurious leaks.
+                                for arg in args {
+                                    if let CallArg::MoveLocal(id) = arg {
+                                        guards.remove(id);
+                                    }
+                                }
                             }
                         } else {
+                            let mut moved_locals: BTreeSet<usize> = BTreeSet::new();
+                            for arg in args {
+                                if let CallArg::MoveLocal(id) = arg
+                                    && guards.contains_key(id)
+                                {
+                                    moved_locals.insert(*id);
+                                }
+                            }
                             let mut combined: Vec<HeldLock> = inherited.to_vec();
-                            combined.extend(guards.values().flatten().cloned());
-                            let no_param_guards: BTreeMap<usize, Vec<HeldLock>> = BTreeMap::new();
+                            for (id, gs) in &guards {
+                                if !moved_locals.contains(id) {
+                                    combined.extend(gs.iter().cloned());
+                                }
+                            }
                             for target_name in targets_to_visit {
                                 if let Some(callee_fn) = ctx.fn_map.get(&target_name) {
+                                    let mut callee_param_guards: BTreeMap<usize, Vec<HeldLock>> =
+                                        BTreeMap::new();
+                                    if callee_fn.closure_key.is_some() {
+                                        if let Some(CallArg::MoveLocal(recv)) = args.first()
+                                            && let Some(gs) = guards.get(recv)
+                                        {
+                                            callee_param_guards.insert(1, gs.clone());
+                                        }
+                                        if let Some(CallArg::MoveLocal(tup)) = args.get(1)
+                                            && let Some(gs) = guards.get(tup)
+                                        {
+                                            unpack_tupled_guards(gs, 2, &mut callee_param_guards);
+                                        }
+                                    } else if let Some(CallArg::MoveLocal(tup)) = args.get(1)
+                                        && let Some(gs) = guards.get(tup)
+                                    {
+                                        unpack_tupled_guards(gs, 1, &mut callee_param_guards);
+                                    }
                                     if active_fns.insert(target_name.clone()) {
                                         call_path.push(target_name.clone());
                                         let ret_locks = analyze_locks_in_fn(
@@ -1586,7 +1763,7 @@ fn analyze_locks_in_fn(
                                             &empty_params,
                                             &[],
                                             &combined,
-                                            &no_param_guards,
+                                            &callee_param_guards,
                                             call_path,
                                             active_fns,
                                             lock_edges,
@@ -1617,7 +1794,7 @@ fn analyze_locks_in_fn(
                                 } else if is_mem_forget(&target_name) {
                                     for arg in args {
                                         if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg
-                                            && let Some(leaked_list) = guards.remove(id)
+                                            && let Some(leaked_list) = guards.get(id)
                                         {
                                             for leaked in leaked_list {
                                                 findings.insert(Finding {
@@ -1635,10 +1812,44 @@ fn analyze_locks_in_fn(
                                         }
                                     }
                                 } else if is_mem_drop(&target_name) {
+                                    // Released cleanly; `moved_locals` removes it after loop.
+                                } else if is_guard_wrapper_ctor(&target_name) {
+                                    let mut wrapped = Vec::new();
                                     for arg in args {
-                                        if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg
+                                        if let CallArg::MoveLocal(id) = arg
+                                            && let Some(gs) = guards.get(id)
                                         {
-                                            guards.remove(id);
+                                            for g in gs {
+                                                if let Some((_, rest)) = g.field_path.split_first()
+                                                {
+                                                    wrapped.push(HeldLock {
+                                                        class: g.class.clone(),
+                                                        acquire_span: g.acquire_span.clone(),
+                                                        field_path: rest.to_vec(),
+                                                    });
+                                                } else {
+                                                    wrapped.push(g.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !wrapped.is_empty() {
+                                        if let Some(dst_id) = dst {
+                                            produced_guards = Some((*dst_id, wrapped));
+                                        } else {
+                                            for leaked in wrapped {
+                                                findings.insert(Finding {
+                                                    rule: Rule::LockNotReleased,
+                                                    target: ctx.target.to_owned(),
+                                                    owner: safe_ident(&owner_path),
+                                                    span: span.to_string(),
+                                                    detail: format!(
+                                                        "lock={} acquired={}",
+                                                        safe_ident(&leaked.class),
+                                                        leaked.acquire_span
+                                                    ),
+                                                });
+                                            }
                                         }
                                     }
                                 } else if let Some(lock_cls) = extract_lock_class(
@@ -1660,6 +1871,7 @@ fn analyze_locks_in_fn(
                                             vec![HeldLock {
                                                 class: lock_cls,
                                                 acquire_span: span.clone(),
+                                                field_path: Vec::new(),
                                             }],
                                         ));
                                     }
@@ -1674,7 +1886,28 @@ fn analyze_locks_in_fn(
                                         &owner_path,
                                         lock_edges,
                                     );
+                                    for id in &moved_locals {
+                                        if let Some(leaked_list) = guards.get(id) {
+                                            for leaked in leaked_list {
+                                                findings.insert(Finding {
+                                                    rule: Rule::LockNotReleased,
+                                                    target: ctx.target.to_owned(),
+                                                    owner: safe_ident(&owner_path),
+                                                    span: span.to_string(),
+                                                    detail: format!(
+                                                        "lock={} acquired={} via_external={}",
+                                                        safe_ident(&leaked.class),
+                                                        leaked.acquire_span,
+                                                        safe_ident(&target_name)
+                                                    ),
+                                                });
+                                            }
+                                        }
+                                    }
                                 }
+                            }
+                            for id in moved_locals {
+                                guards.remove(&id);
                             }
                         }
                     }
@@ -1683,8 +1916,8 @@ fn analyze_locks_in_fn(
                         Some(CallableState::Known(name)) => Some(name.clone()),
                         _ => None,
                     });
-                    if let Some(target_name) = resolved_local
-                        && let Some(callee_fn) = ctx.fn_map.get(&target_name)
+                    if let Some(ref target_name) = resolved_local
+                        && let Some(callee_fn) = ctx.fn_map.get(target_name)
                     {
                         let mut moved_locals: BTreeSet<usize> = BTreeSet::new();
                         let mut callee_param_guards: BTreeMap<usize, Vec<HeldLock>> =
@@ -1718,13 +1951,13 @@ fn analyze_locks_in_fn(
                                 findings,
                             );
                             call_path.pop();
-                            active_fns.remove(&target_name);
+                            active_fns.remove(target_name);
                             if let Some(dst_id) = dst
                                 && !ret_locks.is_empty()
                             {
                                 produced_guards = Some((*dst_id, ret_locks));
                             }
-                        } else if let Some(rec_locks) = ctx.fn_acquired_locks.get(&target_name) {
+                        } else if let Some(rec_locks) = ctx.fn_acquired_locks.get(target_name) {
                             for outer in &combined {
                                 for (cls, acq_span) in rec_locks {
                                     lock_edges.push(LockEdge {
@@ -1741,10 +1974,20 @@ fn analyze_locks_in_fn(
                         for id in moved_locals {
                             guards.remove(&id);
                         }
+                    } else if let Some(ref target_name) = resolved_local
+                        && is_mem_drop(target_name)
+                    {
+                        for arg in args {
+                            if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg {
+                                guards.remove(id);
+                            }
+                        }
                     } else {
-                        let sym = local
-                            .and_then(|id| func.local_types.get(&id).cloned())
-                            .unwrap_or_else(|| raw.clone());
+                        let sym = resolved_local.unwrap_or_else(|| {
+                            local
+                                .and_then(|id| func.local_types.get(&id).cloned())
+                                .unwrap_or_else(|| raw.clone())
+                        });
                         record_opaque_summary_locks(
                             ctx.policy,
                             OpaqueKind::IndirectCall,
@@ -1754,6 +1997,15 @@ fn analyze_locks_in_fn(
                             span,
                             &owner_path,
                             lock_edges,
+                        );
+                        fail_closed_moved_guards(
+                            ctx.target,
+                            &owner_path,
+                            span,
+                            &sym,
+                            args,
+                            &mut guards,
+                            findings,
                         );
                     }
                 } else if let CallTarget::Ffi { symbol, .. } = target {
@@ -1766,6 +2018,15 @@ fn analyze_locks_in_fn(
                         span,
                         &owner_path,
                         lock_edges,
+                    );
+                    fail_closed_moved_guards(
+                        ctx.target,
+                        &owner_path,
+                        span,
+                        symbol,
+                        args,
+                        &mut guards,
+                        findings,
                     );
                 }
 
@@ -1798,10 +2059,11 @@ fn analyze_locks_in_fn(
             MirTerminator::Return { span } => {
                 if let Some(ret_gs) = guards.remove(&0) {
                     for g in ret_gs {
-                        if !returned_guards
-                            .iter()
-                            .any(|e| e.class == g.class && e.acquire_span == g.acquire_span)
-                        {
+                        if !returned_guards.iter().any(|e| {
+                            e.class == g.class
+                                && e.acquire_span == g.acquire_span
+                                && e.field_path == g.field_path
+                        }) {
                             returned_guards.push(g);
                         }
                     }
@@ -2148,6 +2410,7 @@ fn compute_conservative_callables_with_params(
                     }
                     MirStmt::AssignOrdering { dst, .. }
                     | MirStmt::AssignAggregate { dst, .. }
+                    | MirStmt::MoveField { dst, .. }
                     | MirStmt::AssignOther { dst, .. } => {
                         changed |= join_callable(&mut callables, *dst, CallableState::Ambiguous);
                     }
@@ -2247,12 +2510,19 @@ fn compute_conservative_origins_and_orderings(
                             OrderingState::Known(ordering.clone()),
                         );
                     }
-                    MirStmt::AssignRef { dst, src, .. } => {
+                    MirStmt::AssignRef { dst, src, .. } | MirStmt::MoveField { dst, src, .. } => {
                         let incoming = local_origins
                             .get(src)
                             .cloned()
                             .unwrap_or(LocalOrigin::Ambiguous);
                         changed |= join_origin(&mut local_origins, *dst, incoming);
+                        if f.local_types
+                            .get(dst)
+                            .is_some_and(|ty| ty.contains("Ordering"))
+                        {
+                            changed |=
+                                join_ordering(&mut local_orderings, *dst, OrderingState::Ambiguous);
+                        }
                     }
                     MirStmt::AssignOther { dst, .. }
                     | MirStmt::AssignAggregate { dst, .. }
@@ -2358,6 +2628,7 @@ fn compute_conservative_local_locks(f: &MirFunction) -> BTreeMap<usize, String> 
                     }
                     MirStmt::AssignOrdering { dst, .. }
                     | MirStmt::AssignRef { dst, .. }
+                    | MirStmt::MoveField { dst, .. }
                     | MirStmt::AssignClosure { dst, .. }
                     | MirStmt::AssignFnItem { dst, .. }
                     | MirStmt::AssignOther { dst, .. } => {

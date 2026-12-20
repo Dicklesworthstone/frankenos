@@ -1548,10 +1548,9 @@ fn crashpack_never_grants_native_provenance_from_flags_or_generated_bytes() {
         .is_err()
     );
     assert!(
-        fos_lab::crashpack::CrashpackManifest::from_canonical_text(&base_text.replace(
-            &valid_manifest.config_sha256,
-            "not-a-64-char-hex-digest"
-        ))
+        fos_lab::crashpack::CrashpackManifest::from_canonical_text(
+            &base_text.replace(&valid_manifest.config_sha256, "not-a-64-char-hex-digest")
+        )
         .is_err()
     );
     std::fs::write(
@@ -1892,7 +1891,9 @@ fn qemu_capture_verifies_identity_restore_position_gaps_and_access_refusal() {
             fos_lab::qemu_capture::serialize_permitted_inputs(arch, &attempt, 77, &inputs).unwrap();
         let dup_total = good_inputs.replacen("total=", "total=1 total=", 1);
         assert!(matches!(
-            fos_lab::qemu_capture::parse_and_verify_permitted_inputs(&dup_total, arch, &attempt, 77),
+            fos_lab::qemu_capture::parse_and_verify_permitted_inputs(
+                &dup_total, arch, &attempt, 77
+            ),
             Err(QemuCaptureError::MalformedInputLog(_))
         ));
         let dup_head = good_inputs.replacen(

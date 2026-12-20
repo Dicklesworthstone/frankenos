@@ -638,10 +638,7 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
     let p_v3 = vec![0x33u8; pcap];
     assert_eq!(post_crash.write_block(1, &p_v1), Ok(1));
     pc_oracle.record_write(1, &p_v1);
-    assert_eq!(
-        post_crash.flush(),
-        Ok(FlushOutcome::Committed { epoch: 1 })
-    );
+    assert_eq!(post_crash.flush(), Ok(FlushOutcome::Committed { epoch: 1 }));
     pc_oracle.record_flush_committed();
     // InvalidBlockSize must NOT consume seq 2!
     assert_eq!(
@@ -658,10 +655,7 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
     // must commit epoch 3 (burning crashed epoch 2) and keep LBA 1 rolled back to p_v1.
     assert_eq!(post_crash.write_block(3, &p_v3), Ok(4));
     pc_oracle.record_write(3, &p_v3);
-    assert_eq!(
-        post_crash.flush(),
-        Ok(FlushOutcome::Committed { epoch: 3 })
-    );
+    assert_eq!(post_crash.flush(), Ok(FlushOutcome::Committed { epoch: 3 }));
     pc_oracle.record_flush_committed();
     let pc_rec = post_crash.recover_durable_prefix().unwrap();
     pc_oracle.verify_recovery(&pc_rec).unwrap();

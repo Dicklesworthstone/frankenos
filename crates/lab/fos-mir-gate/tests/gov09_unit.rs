@@ -1377,6 +1377,155 @@ pub fn leaks_via_indirect(a: &LockA) {
         leak_findings[0]
     );
 
+    // 8. Regressions for field projections, Box deref moves, move-capturing closures,
+    //    closure value parameters, and opaque function pointers receiving moved guards.
+    let field_and_closure_leaks_src = write_file(
+        &dir,
+        "field_and_closure_leaks.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn tuple_field_leak(a: &LockA) {
+    let pair = (a.lock(), 42u32);
+    core::mem::forget(pair.0);
+}
+
+pub fn option_unpack_leak(a: &LockA) {
+    let opt = Some(a.lock());
+    if let Some(g) = opt {
+        core::mem::forget(g);
+    }
+}
+
+pub fn box_deref_leak(a: &LockA) {
+    let b = Box::new(a.lock());
+    core::mem::forget(*b);
+}
+
+pub fn closure_capture_leak(a: &LockA) {
+    let g = a.lock();
+    let f = move || {
+        core::mem::forget(g);
+    };
+    f();
+}
+
+pub fn closure_capture_forgotten(a: &LockA) {
+    let g = a.lock();
+    let f = move || {
+        drop(g);
+    };
+    core::mem::forget(f);
+}
+
+pub fn closure_param_leak(a: &LockA) {
+    let g = a.lock();
+    let f = |guard: Guard<'_, LockA>| {
+        core::mem::forget(guard);
+    };
+    f(g);
+}
+
+pub fn opaque_fn_ptr_leak(a: &LockA, cb: fn(Guard<'_, LockA>)) {
+    let g = a.lock();
+    cb(g);
+}
+"#,
+    );
+    let fc_leaks_rep = verify_source(&GateConfig {
+        source_path: field_and_closure_leaks_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("field and closure lock leak check must run");
+    for owner in [
+        "tuple_field_leak",
+        "option_unpack_leak",
+        "box_deref_leak",
+        "closure_capture_leak",
+        "closure_capture_forgotten",
+        "closure_param_leak",
+        "opaque_fn_ptr_leak",
+    ] {
+        assert!(
+            fc_leaks_rep
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::LockNotReleased && f.owner.contains(owner)),
+            "expected LockNotReleased in `{owner}`: {:?}",
+            fc_leaks_rep.findings
+        );
+    }
+
+    let field_and_closure_clean_src = write_file(
+        &dir,
+        "field_and_closure_clean.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn tuple_two_guards_clean(a: &LockA, b: &LockB) {
+    let pair = (a.lock(), b.lock());
+    drop(pair.0);
+}
+
+pub fn option_unpack_clean(a: &LockA) {
+    let opt = Some(a.lock());
+    if let Some(g) = opt {
+        drop(g);
+    }
+}
+
+pub fn closure_capture_clean(a: &LockA) {
+    let g = a.lock();
+    let f = move || {
+        drop(g);
+    };
+    f();
+}
+
+pub fn closure_param_clean(a: &LockA) {
+    let g = a.lock();
+    let f = |guard: Guard<'_, LockA>| {
+        drop(guard);
+    };
+    f(g);
+}
+
+fn with_guard<F: FnOnce(Guard<'_, LockA>)>(a: &LockA, f: F) {
+    f(a.lock());
+}
+
+pub fn generic_raii_clean(a: &LockA) {
+    with_guard(a, |g| drop(g));
+}
+"#,
+    );
+    let fc_clean_rep = verify_source(&GateConfig {
+        source_path: field_and_closure_clean_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("field and closure clean lock check must run");
+    assert!(
+        fc_clean_rep.passed(),
+        "clean field/closure/generic guard releases must not false-positive: {:?}",
+        fc_clean_rep.findings
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

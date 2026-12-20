@@ -1321,19 +1321,23 @@ mod tests {
         };
         assert_eq!(
             crate::timer::check_once_per_expiry(&[7], &[one_edge_pkt, zero_edge_pkt]),
-            Err(crate::timer::TimerOracleFault::DuplicateOrDroppedOneShotSignal {
-                key: 7,
-                expected_count: 1,
-                observed_count: 0,
-            })
+            Err(
+                crate::timer::TimerOracleFault::DuplicateOrDroppedOneShotSignal {
+                    key: 7,
+                    expected_count: 1,
+                    observed_count: 0,
+                }
+            )
         );
         assert_eq!(
             crate::timer::check_once_per_expiry(&[7, 7], &[coalesced_pkt]),
-            Err(crate::timer::TimerOracleFault::DuplicateOrDroppedOneShotSignal {
-                key: 7,
-                expected_count: 1,
-                observed_count: 2,
-            })
+            Err(
+                crate::timer::TimerOracleFault::DuplicateOrDroppedOneShotSignal {
+                    key: 7,
+                    expected_count: 1,
+                    observed_count: 2,
+                }
+            )
         );
     }
 }
