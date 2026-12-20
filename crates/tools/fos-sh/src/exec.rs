@@ -4,9 +4,9 @@
 use crate::ext4_volume::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
 use crate::ffsd_client::{Ext4Backend, FfsdClient, FfsdWatchDelivery};
 use crate::job_region::{JobBudget, JobRegion, ReversibilityClass, SIGINT_EXIT_CODE, StageSpec};
-use crate::parser::{AndOrOp, Command, RedirectKind, Word, WordPart, parse_script};
+use crate::parser::{AndOrOp, Command, CondExpr, RedirectKind, Word, WordPart, parse_script};
 use crate::plane_client::{JsonVal, PlaneClient, PlaneError, PlaneReply};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +20,50 @@ static NEXT_ZONE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn prefix_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..s.floor_char_boundary(s.len().min(max_bytes))]
+}
+
+fn validate_zone_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!("invalid zone name `{name}`"));
+    }
+    Ok(())
+}
+
+fn is_ext4_not_found(err: &str) -> bool {
+    let mut body = err.strip_prefix("FS_ERROR: ").unwrap_or(err);
+    if let Some(inner) = body
+        .strip_prefix("Io(\"")
+        .and_then(|s| s.strip_suffix("\")"))
+    {
+        body = inner;
+    }
+    body.starts_with("no such file:")
+        || body.starts_with("no such directory:")
+        || body.starts_with("path not found:")
+        || (body.starts_with("entry `") && body.ends_with("` not found"))
+        || err.starts_with("NOT_FOUND:")
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RedirFileTarget {
+    Ext4(String),
+    Host(PathBuf),
+}
+
+#[derive(Clone)]
+enum RedirDest {
+    ParentOut,
+    ParentErr,
+    DevNull,
+    File {
+        target: RedirFileTarget,
+        append: bool,
+    },
 }
 
 fn validate_zone_host_root(raw: &str) -> Result<(), String> {
@@ -132,6 +176,28 @@ impl ZoneRegistryState {
                         .map_err(|_| "bad ZSTATE next_region_id".to_string())?;
                 }
                 Some("ZONE") if parts.len() == 11 || parts.len() == 12 => {
+                    let name = parts[1];
+                    validate_zone_name(name)?;
+                    let image = parts[2];
+                    if image.is_empty() || image.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err(format!("invalid ZONE image `{image}`"));
+                    }
+                    let expected_root = format!("/zones/{name}");
+                    if parts[3] != expected_root {
+                        return Err(format!(
+                            "invalid ZONE root_path `{}` for zone `{name}` (expected `{expected_root}`)",
+                            parts[3]
+                        ));
+                    }
+                    if !matches!(parts[4], "rw" | "ro") {
+                        return Err(format!("invalid ZONE rights `{}`", parts[4]));
+                    }
+                    if !matches!(parts[5], "open" | "closed") {
+                        return Err(format!("invalid ZONE state `{}`", parts[5]));
+                    }
+                    if parts[9].bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err("invalid ZONE last_exec_mode".into());
+                    }
                     let region_id = parts[6]
                         .parse::<u64>()
                         .map_err(|_| "bad ZONE region_id".to_string())?;
@@ -144,6 +210,9 @@ impl ZoneRegistryState {
                     let active_token = if parts[10] == "-" {
                         None
                     } else {
+                        if parts[10].bytes().any(|b| b < 0x20 || b == 0x7f) {
+                            return Err("invalid ZONE active_token".into());
+                        }
                         Some(parts[10].to_string())
                     };
                     let host_root = parts
@@ -155,11 +224,11 @@ impl ZoneRegistryState {
                         validate_zone_host_root(hr)?;
                     }
                     zones.insert(
-                        parts[1].to_string(),
+                        name.to_string(),
                         ZoneRecord {
-                            name: parts[1].to_string(),
-                            image: parts[2].to_string(),
-                            root_path: parts[3].to_string(),
+                            name: name.to_string(),
+                            image: image.to_string(),
+                            root_path: expected_root,
                             rights: parts[4].to_string(),
                             state: parts[5].to_string(),
                             region_id,
@@ -172,6 +241,9 @@ impl ZoneRegistryState {
                     );
                 }
                 Some("ZREVOKED") if parts.len() == 2 => {
+                    if parts[1].bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err("invalid ZREVOKED token".into());
+                    }
                     revoked_tokens.push(parts[1].to_string());
                 }
                 Some("") | None => {}
@@ -408,17 +480,25 @@ impl ShellState {
     pub fn mount_ext4_root(&mut self, path: PathBuf) -> Result<(), String> {
         let vol = Ext4Volume::open_file(&path)
             .map_err(|e| format!("mount ext4 root {}: {e}", path.display()))?;
-        if let Ok(raw) = vol.read_file(SERVICES_STATE_PATH)
-            && let Ok(text) = std::str::from_utf8(&raw)
-            && let Ok(decoded) = ServiceSupervisionState::decode(text)
-        {
-            self.services = decoded;
+        match vol.read_file(SERVICES_STATE_PATH) {
+            Ok(raw) => {
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: non-utf8: {e}"))?;
+                self.services = ServiceSupervisionState::decode(text)
+                    .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: {e}"))?;
+            }
+            Err(e) if is_ext4_not_found(&e) => {}
+            Err(e) => return Err(format!("read {SERVICES_STATE_PATH}: {e}")),
         }
-        if let Ok(raw) = vol.read_file(ZONES_STATE_PATH)
-            && let Ok(text) = std::str::from_utf8(&raw)
-            && let Ok(decoded) = ZoneRegistryState::decode(text)
-        {
-            self.zones = decoded;
+        match vol.read_file(ZONES_STATE_PATH) {
+            Ok(raw) => {
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: non-utf8: {e}"))?;
+                self.zones = ZoneRegistryState::decode(text)
+                    .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: {e}"))?;
+            }
+            Err(e) if is_ext4_not_found(&e) => {}
+            Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
         }
         self.ext4_root_path = Some(path);
         self.ffsd_client = None;
@@ -446,17 +526,25 @@ impl ShellState {
         expected_mount_gen: Option<u64>,
     ) -> Result<(), String> {
         let (client, _) = FfsdClient::connect(sock_path, client_id, expected_mount_gen)?;
-        if let Ok(raw) = client.read_file(SERVICES_STATE_PATH)
-            && let Ok(text) = std::str::from_utf8(&raw)
-            && let Ok(decoded) = ServiceSupervisionState::decode(text)
-        {
-            self.services = decoded;
+        match client.read_file(SERVICES_STATE_PATH) {
+            Ok(raw) => {
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: non-utf8: {e}"))?;
+                self.services = ServiceSupervisionState::decode(text)
+                    .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: {e}"))?;
+            }
+            Err(e) if is_ext4_not_found(&e) => {}
+            Err(e) => return Err(format!("read {SERVICES_STATE_PATH}: {e}")),
         }
-        if let Ok(raw) = client.read_file(ZONES_STATE_PATH)
-            && let Ok(text) = std::str::from_utf8(&raw)
-            && let Ok(decoded) = ZoneRegistryState::decode(text)
-        {
-            self.zones = decoded;
+        match client.read_file(ZONES_STATE_PATH) {
+            Ok(raw) => {
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: non-utf8: {e}"))?;
+                self.zones = ZoneRegistryState::decode(text)
+                    .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: {e}"))?;
+            }
+            Err(e) if is_ext4_not_found(&e) => {}
+            Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
         }
         self.ffsd_client = Some(client);
         self.ext4_root_path = None;
@@ -722,49 +810,162 @@ impl ShellState {
         }
     }
 
-    fn fs_append_bytes(&self, target: &str, data: &[u8]) -> Result<(), String> {
+    fn validate_redir_target(&self, raw: &str, append: bool) -> Result<RedirDest, String> {
+        if raw == "/dev/null" {
+            return Ok(RedirDest::DevNull);
+        }
         self.check_zone_writable()?;
         if self.has_ext4_root() {
-            let p = self.resolve_ext4_path_checked(target)?;
-            let mut vol = self.open_ext4()?;
-            vol.append_file(&p, data)?;
-            Ok(())
+            let p = self.resolve_ext4_path_checked(raw)?;
+            if p == "/" {
+                return Err("cannot redirect to directory `/`".into());
+            }
+            let vol = self.open_ext4()?;
+            if let Some((parent, _)) = p.rsplit_once('/') {
+                let parent_dir = if parent.is_empty() { "/" } else { parent };
+                let pst = vol.stat(parent_dir)?;
+                if pst.kind != EntryKind::Directory {
+                    return Err(format!("`{parent_dir}` is not a directory"));
+                }
+            }
+            if let Ok(st) = vol.stat(&p)
+                && st.kind == EntryKind::Directory
+            {
+                return Err(format!("`{p}` is a directory"));
+            }
+            Ok(RedirDest::File {
+                target: RedirFileTarget::Ext4(p),
+                append,
+            })
         } else if self.zone_host_root.is_some() {
-            let p = self.resolve_host_zone_path(target)?;
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-                .and_then(|mut f| f.write_all(data))
-                .map_err(|e| e.to_string())
+            let p = self.resolve_host_zone_path(raw)?;
+            if p.is_dir() {
+                return Err(format!("`{raw}` is a directory"));
+            }
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.is_dir()
+            {
+                return Err(format!("parent directory for `{raw}` does not exist"));
+            }
+            Ok(RedirDest::File {
+                target: RedirFileTarget::Host(p),
+                append,
+            })
         } else {
             self.check_host_fs_allowed()?;
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(target)
-                .and_then(|mut f| f.write_all(data))
-                .map_err(|e| e.to_string())
+            let p = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                std::env::current_dir()
+                    .map(|d| d.join(raw))
+                    .unwrap_or_else(|_| PathBuf::from(raw))
+            };
+            if p.is_dir() {
+                return Err(format!("`{raw}` is a directory"));
+            }
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.is_dir()
+            {
+                return Err(format!("parent directory for `{raw}` does not exist"));
+            }
+            Ok(RedirDest::File {
+                target: RedirFileTarget::Host(p),
+                append,
+            })
         }
     }
 
-    fn reload_services_if_mounted(&mut self) {
-        if self.has_ext4_root()
-            && let Ok(vol) = self.open_ext4()
-        {
-            if let Ok(raw) = vol.read_file(SERVICES_STATE_PATH)
-                && let Ok(text) = std::str::from_utf8(&raw)
-                && let Ok(decoded) = ServiceSupervisionState::decode(text)
-            {
-                self.services = decoded;
+    fn commit_redir_file(
+        &self,
+        target: &RedirFileTarget,
+        append: bool,
+        data: &[u8],
+    ) -> Result<(), String> {
+        match target {
+            RedirFileTarget::Ext4(p) => {
+                let mut vol = self.open_ext4()?;
+                if append {
+                    vol.append_file(p, data)?;
+                } else {
+                    vol.write_file(p, data)?;
+                }
+                Ok(())
             }
-            if let Ok(raw) = vol.read_file(ZONES_STATE_PATH)
-                && let Ok(text) = std::str::from_utf8(&raw)
-                && let Ok(decoded) = ZoneRegistryState::decode(text)
-            {
-                self.zones = decoded;
+            RedirFileTarget::Host(p) => {
+                if append {
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(p)
+                        .and_then(|mut f| f.write_all(data))
+                        .map_err(|e| e.to_string())
+                } else {
+                    fs::write(p, data).map_err(|e| e.to_string())
+                }
             }
         }
+    }
+
+    fn flush_superseded_redir(&self, prev: &RedirDest, other: &RedirDest) -> Result<(), String> {
+        if let RedirDest::File { target, append } = prev {
+            let still_held = matches!(other, RedirDest::File { target: ot, .. } if ot == target);
+            if !still_held {
+                self.commit_redir_file(target, *append, b"")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_redir_dest(
+        &self,
+        dest: &RedirDest,
+        data: &str,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> Result<(), String> {
+        match dest {
+            RedirDest::ParentOut => {
+                stdout.push_str(data);
+                Ok(())
+            }
+            RedirDest::ParentErr => {
+                stderr.push_str(data);
+                Ok(())
+            }
+            RedirDest::DevNull => Ok(()),
+            RedirDest::File { target, append } => {
+                self.commit_redir_file(target, *append, data.as_bytes())
+            }
+        }
+    }
+
+    fn reload_services_if_mounted(&mut self) -> Result<(), String> {
+        if self.has_ext4_root() {
+            let vol = self.open_ext4()?;
+            match vol.read_file(SERVICES_STATE_PATH) {
+                Ok(raw) => {
+                    let text = std::str::from_utf8(&raw)
+                        .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: non-utf8: {e}"))?;
+                    self.services = ServiceSupervisionState::decode(text)
+                        .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: {e}"))?;
+                }
+                Err(e) if is_ext4_not_found(&e) => {}
+                Err(e) => return Err(format!("read {SERVICES_STATE_PATH}: {e}")),
+            }
+            match vol.read_file(ZONES_STATE_PATH) {
+                Ok(raw) => {
+                    let text = std::str::from_utf8(&raw)
+                        .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: non-utf8: {e}"))?;
+                    self.zones = ZoneRegistryState::decode(text)
+                        .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: {e}"))?;
+                }
+                Err(e) if is_ext4_not_found(&e) => {}
+                Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
+            }
+        }
+        Ok(())
     }
 
     fn persist_services_if_mounted(&self) -> Result<(), String> {
@@ -810,6 +1011,7 @@ impl ShellState {
         let mut stdout = String::new();
         let mut stderr = String::new();
         let code = self.eval_command(&ast, "", &mut stdout, &mut stderr);
+        self.return_requested = None;
         self.last_status = code;
         Ok(ExecResult {
             exit_code: code,
@@ -935,12 +1137,17 @@ impl ShellState {
                         return code;
                     }
                     if c == 0 {
-                        return self.eval_command(body, stdin, stdout, stderr);
+                        let st = self.eval_command(body, stdin, stdout, stderr);
+                        self.last_status = st;
+                        return st;
                     }
                 }
                 if let Some(el) = else_branch {
-                    self.eval_command(el, stdin, stdout, stderr)
+                    let st = self.eval_command(el, stdin, stdout, stderr);
+                    self.last_status = st;
+                    st
                 } else {
+                    self.last_status = 0;
                     0
                 }
             }
@@ -953,7 +1160,11 @@ impl ShellState {
                 for val in expanded {
                     self.set_var(var, val);
                     status = self.eval_command(body, stdin, stdout, stderr);
+                    self.last_status = status;
                     if self.exit_requested.is_some() || self.return_requested.is_some() {
+                        break;
+                    }
+                    if self.errexit && status != 0 {
                         break;
                     }
                 }
@@ -975,7 +1186,11 @@ impl ShellState {
                         break;
                     }
                     status = self.eval_command(body, stdin, stdout, stderr);
+                    self.last_status = status;
                     if self.exit_requested.is_some() || self.return_requested.is_some() {
+                        break;
+                    }
+                    if self.errexit && status != 0 {
                         break;
                     }
                 }
@@ -983,14 +1198,17 @@ impl ShellState {
             }
             Command::FuncDef { name, body } => {
                 self.functions.insert(name.clone(), (**body).clone());
+                self.last_status = 0;
                 0
             }
-            Command::DoubleBracket(words) => {
-                let vals: Vec<String> = words
-                    .iter()
-                    .map(|w| self.expand_word_single(w, stderr))
-                    .collect();
-                if self.eval_cond_expr(&vals) { 0 } else { 1 }
+            Command::DoubleBracket(expr) => {
+                let status = if self.eval_cond_ast(expr, stderr) {
+                    0
+                } else {
+                    1
+                };
+                self.last_status = status;
+                status
             }
             Command::Simple {
                 assignments,
@@ -1011,24 +1229,27 @@ impl ShellState {
                         let target = self.expand_word_single(&r.target, stderr);
                         let res = match r.kind {
                             RedirectKind::StdinRead => self.fs_read_string(&target).map(|_| ()),
-                            RedirectKind::StdoutTrunc | RedirectKind::StderrTrunc => {
-                                if target == "/dev/null" {
-                                    Ok(())
-                                } else {
-                                    self.fs_write_bytes(&target, b"")
-                                }
-                            }
-                            RedirectKind::StdoutAppend | RedirectKind::StderrAppend => {
-                                if target == "/dev/null" {
-                                    Ok(())
-                                } else {
-                                    self.fs_append_bytes(&target, b"")
-                                }
-                            }
+                            RedirectKind::StdoutTrunc | RedirectKind::StderrTrunc => self
+                                .validate_redir_target(&target, false)
+                                .and_then(|d| match d {
+                                    RedirDest::File { target: t, append } => {
+                                        self.commit_redir_file(&t, append, b"")
+                                    }
+                                    _ => Ok(()),
+                                }),
+                            RedirectKind::StdoutAppend | RedirectKind::StderrAppend => self
+                                .validate_redir_target(&target, true)
+                                .and_then(|d| match d {
+                                    RedirDest::File { target: t, append } => {
+                                        self.commit_redir_file(&t, append, b"")
+                                    }
+                                    _ => Ok(()),
+                                }),
                             RedirectKind::StderrToStdout => Ok(()),
                         };
                         if let Err(e) = res {
                             stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
+                            self.last_status = 1;
                             return 1;
                         }
                     }
@@ -1046,9 +1267,8 @@ impl ShellState {
                 let mut local_in = stdin.to_string();
                 let mut local_out = String::new();
                 let mut local_err = String::new();
-                let mut redir_out_target: Option<(String, bool)> = None;
-                let mut redir_err_to_out = false;
-                let mut redir_err_target: Option<(String, bool)> = None;
+                let mut fd1 = RedirDest::ParentOut;
+                let mut fd2 = RedirDest::ParentErr;
 
                 for r in redirects {
                     let target = self.expand_word_single(&r.target, stderr);
@@ -1058,20 +1278,55 @@ impl ShellState {
                             Err(e) => {
                                 stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
                                 restore_vars(&mut self.vars, saved_vars);
+                                self.last_status = 1;
                                 return 1;
                             }
                         },
-                        RedirectKind::StdoutTrunc => redir_out_target = Some((target, false)),
-                        RedirectKind::StdoutAppend => redir_out_target = Some((target, true)),
-                        RedirectKind::StderrToStdout => redir_err_to_out = true,
-                        RedirectKind::StderrTrunc => redir_err_target = Some((target, false)),
-                        RedirectKind::StderrAppend => redir_err_target = Some((target, true)),
+                        RedirectKind::StdoutTrunc | RedirectKind::StdoutAppend => {
+                            let append = matches!(r.kind, RedirectKind::StdoutAppend);
+                            let res = self
+                                .flush_superseded_redir(&fd1, &fd2)
+                                .and_then(|()| self.validate_redir_target(&target, append));
+                            match res {
+                                Ok(dest) => fd1 = dest,
+                                Err(e) => {
+                                    stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
+                                    restore_vars(&mut self.vars, saved_vars);
+                                    self.last_status = 1;
+                                    return 1;
+                                }
+                            }
+                        }
+                        RedirectKind::StderrToStdout => {
+                            if let Err(e) = self.flush_superseded_redir(&fd2, &fd1) {
+                                stderr.push_str(&format!("fos-sh: redirect failed: {e}\n"));
+                                restore_vars(&mut self.vars, saved_vars);
+                                self.last_status = 1;
+                                return 1;
+                            }
+                            fd2 = fd1.clone();
+                        }
+                        RedirectKind::StderrTrunc | RedirectKind::StderrAppend => {
+                            let append = matches!(r.kind, RedirectKind::StderrAppend);
+                            let res = self
+                                .flush_superseded_redir(&fd2, &fd1)
+                                .and_then(|()| self.validate_redir_target(&target, append));
+                            match res {
+                                Ok(dest) => fd2 = dest,
+                                Err(e) => {
+                                    stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
+                                    restore_vars(&mut self.vars, saved_vars);
+                                    self.last_status = 1;
+                                    return 1;
+                                }
+                            }
+                        }
                     }
                 }
 
                 let cmd_name = expanded_argv[0].as_str();
                 let args = &expanded_argv[1..];
-                let status = self.dispatch_command(
+                let mut status = self.dispatch_command(
                     cmd_name,
                     args,
                     &local_in,
@@ -1081,40 +1336,31 @@ impl ShellState {
 
                 restore_vars(&mut self.vars, saved_vars);
 
-                if redir_err_to_out {
+                if let (
+                    RedirDest::File {
+                        target: t1,
+                        append: a1,
+                    },
+                    RedirDest::File { target: t2, .. },
+                ) = (&fd1, &fd2)
+                    && t1 == t2
+                {
                     local_out.push_str(&local_err);
-                    local_err.clear();
-                } else if let Some((path, append)) = redir_err_target {
-                    if path != "/dev/null" {
-                        let res = if append {
-                            self.fs_append_bytes(&path, local_err.as_bytes())
-                        } else {
-                            self.fs_write_bytes(&path, local_err.as_bytes())
-                        };
-                        if let Err(e) = res {
-                            stderr.push_str(&format!("fos-sh: {path}: {e}\n"));
-                            return 1;
-                        }
-                    }
-                    local_err.clear();
-                }
-
-                if let Some((path, append)) = redir_out_target {
-                    if path != "/dev/null" {
-                        let res = if append {
-                            self.fs_append_bytes(&path, local_out.as_bytes())
-                        } else {
-                            self.fs_write_bytes(&path, local_out.as_bytes())
-                        };
-                        if let Err(e) = res {
-                            stderr.push_str(&format!("fos-sh: {path}: {e}\n"));
-                            return 1;
-                        }
+                    if let Err(e) = self.commit_redir_file(t1, *a1, local_out.as_bytes()) {
+                        stderr.push_str(&format!("fos-sh: redirect write failed: {e}\n"));
+                        status = 1;
                     }
                 } else {
-                    stdout.push_str(&local_out);
+                    if let Err(e) = self.write_redir_dest(&fd1, &local_out, stdout, stderr) {
+                        stderr.push_str(&format!("fos-sh: redirect write failed: {e}\n"));
+                        status = 1;
+                    }
+                    if let Err(e) = self.write_redir_dest(&fd2, &local_err, stdout, stderr) {
+                        stderr.push_str(&format!("fos-sh: redirect write failed: {e}\n"));
+                        status = 1;
+                    }
                 }
-                stderr.push_str(&local_err);
+                self.last_status = status;
                 status
             }
         }
@@ -1216,18 +1462,38 @@ impl ShellState {
                 0
             }
             "exit" => {
-                let code = args
-                    .first()
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .unwrap_or(self.last_status);
+                let code = match args.first() {
+                    Some(raw) => match raw.parse::<i32>() {
+                        Ok(n) => n.rem_euclid(256),
+                        Err(_) => {
+                            stderr.push_str(&format!(
+                                "fos-sh: exit: {raw}: numeric argument required\n"
+                            ));
+                            2
+                        }
+                    },
+                    None => self.last_status.rem_euclid(256),
+                };
                 self.exit_requested = Some(code);
                 code
             }
             "return" => {
-                let code = args
-                    .first()
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .unwrap_or(self.last_status);
+                if self.call_depth == 0 {
+                    stderr.push_str("fos-sh: return: can only 'return' from a function\n");
+                    return 2;
+                }
+                let code = match args.first() {
+                    Some(raw) => match raw.parse::<i32>() {
+                        Ok(n) => n.rem_euclid(256),
+                        Err(_) => {
+                            stderr.push_str(&format!(
+                                "fos-sh: return: {raw}: numeric argument required\n"
+                            ));
+                            2
+                        }
+                    },
+                    None => self.last_status.rem_euclid(256),
+                };
                 self.return_requested = Some(code);
                 code
             }
@@ -1241,7 +1507,7 @@ impl ShellState {
                 } else {
                     args
                 };
-                if self.eval_cond_expr(slice) { 0 } else { 1 }
+                self.eval_posix_test(slice, stderr)
             }
             "pwd" => {
                 if self.has_ext4_root()
@@ -1425,13 +1691,16 @@ impl ShellState {
                 // don't mutate the parent shell's variables, and strips trailing '\n' per POSIX.
                 let mut sub = self.clone();
                 sub.call_depth = self.call_depth + 1;
+                sub.job_regions_closed = 0;
                 sub.exit_requested = None;
                 sub.return_requested = None;
                 match sub.eval_script(script) {
                     Ok(res) => {
                         stderr.push_str(&res.stderr);
                         self.last_status = res.exit_code;
-                        self.job_regions_closed += res.job_regions_closed;
+                        self.job_regions_closed = self
+                            .job_regions_closed
+                            .saturating_add(res.job_regions_closed);
                         out.push_str(res.stdout.trim_end_matches('\n'));
                     }
                     Err(e) => {
@@ -1442,33 +1711,21 @@ impl ShellState {
             }
         }
     }
-    fn eval_cond_expr(&self, args: &[String]) -> bool {
-        if args.is_empty() {
-            return false;
-        }
-        if let Some(pos) = args.iter().position(|s| s == "||") {
-            return self.eval_cond_expr(&args[..pos]) || self.eval_cond_expr(&args[pos + 1..]);
-        }
-        if let Some(pos) = args.iter().position(|s| s == "&&") {
-            return self.eval_cond_expr(&args[..pos]) && self.eval_cond_expr(&args[pos + 1..]);
-        }
-        if args[0] == "!" {
-            return !self.eval_cond_expr(&args[1..]);
-        }
-        match args {
-            [a] => !a.is_empty(),
-            [op, a] if op == "-n" => !a.is_empty(),
-            [op, a] if op == "-z" => a.is_empty(),
-            [op, p] if matches!(op.as_str(), "-e" | "-f" | "-d" | "-s") => {
-                if self.has_ext4_root() {
-                    let Ok(resolved) = self.resolve_ext4_path_checked(p) else {
-                        return false;
+
+    fn eval_cond_unary(&self, op: &str, arg: &str) -> Option<bool> {
+        match op {
+            "-n" => Some(!arg.is_empty()),
+            "-z" => Some(arg.is_empty()),
+            "-e" | "-f" | "-d" | "-s" => {
+                let matched = if self.has_ext4_root() {
+                    let Ok(resolved) = self.resolve_ext4_path_checked(arg) else {
+                        return Some(false);
                     };
                     match self
                         .open_ext4()
                         .and_then(|v| v.stat(&resolved).map_err(|e| e.to_string()))
                     {
-                        Ok(st) => match op.as_str() {
+                        Ok(st) => match op {
                             "-e" => true,
                             "-f" => st.kind == EntryKind::File,
                             "-d" => st.kind == EntryKind::Directory,
@@ -1478,11 +1735,11 @@ impl ShellState {
                         Err(_) => false,
                     }
                 } else if self.zone_host_root.is_some() {
-                    let Ok(resolved) = self.resolve_host_zone_path(p) else {
-                        return false;
+                    let Ok(resolved) = self.resolve_host_zone_path(arg) else {
+                        return Some(false);
                     };
                     match fs::metadata(&resolved) {
-                        Ok(m) => match op.as_str() {
+                        Ok(m) => match op {
                             "-e" => true,
                             "-f" => m.is_file(),
                             "-d" => m.is_dir(),
@@ -1494,8 +1751,8 @@ impl ShellState {
                 } else if self.zone_jail_root.is_some() {
                     false
                 } else {
-                    match fs::metadata(p) {
-                        Ok(m) => match op.as_str() {
+                    match fs::metadata(arg) {
+                        Ok(m) => match op {
                             "-e" => true,
                             "-f" => m.is_file(),
                             "-d" => m.is_dir(),
@@ -1504,20 +1761,114 @@ impl ShellState {
                         },
                         Err(_) => false,
                     }
+                };
+                Some(matched)
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_cond_binary(a: &str, op: &str, b: &str) -> Option<bool> {
+        match op {
+            "=" | "==" => Some(a == b),
+            "!=" => Some(a != b),
+            "-eq" => Some(parse_int_pair(a, b).is_some_and(|(x, y)| x == y)),
+            "-ne" => Some(parse_int_pair(a, b).is_some_and(|(x, y)| x != y)),
+            "-lt" => Some(parse_int_pair(a, b).is_some_and(|(x, y)| x < y)),
+            "-le" => Some(parse_int_pair(a, b).is_some_and(|(x, y)| x <= y)),
+            "-gt" => Some(parse_int_pair(a, b).is_some_and(|(x, y)| x > y)),
+            "-ge" => Some(parse_int_pair(a, b).is_some_and(|(x, y)| x >= y)),
+            _ => None,
+        }
+    }
+
+    fn eval_cond_ast(&mut self, expr: &CondExpr, stderr: &mut String) -> bool {
+        self.eval_cond_ast_depth(expr, stderr, 0)
+    }
+
+    fn eval_cond_ast_depth(&mut self, expr: &CondExpr, stderr: &mut String, depth: usize) -> bool {
+        if depth > MAX_CALL_DEPTH {
+            stderr.push_str("fos-sh: [[: conditional nesting depth exceeded\n");
+            return false;
+        }
+        match expr {
+            CondExpr::Or(lhs, rhs) => {
+                self.eval_cond_ast_depth(lhs, stderr, depth + 1)
+                    || self.eval_cond_ast_depth(rhs, stderr, depth + 1)
+            }
+            CondExpr::And(lhs, rhs) => {
+                self.eval_cond_ast_depth(lhs, stderr, depth + 1)
+                    && self.eval_cond_ast_depth(rhs, stderr, depth + 1)
+            }
+            CondExpr::Not(inner) => !self.eval_cond_ast_depth(inner, stderr, depth + 1),
+            CondExpr::Unary { op, arg } => {
+                let val = self.expand_word_single(arg, stderr);
+                self.eval_cond_unary(op, &val).unwrap_or(false)
+            }
+            CondExpr::Binary { lhs, op, rhs } => {
+                let a = self.expand_word_single(lhs, stderr);
+                let b = self.expand_word_single(rhs, stderr);
+                Self::eval_cond_binary(&a, op, &b).unwrap_or(false)
+            }
+            CondExpr::NonEmpty(word) => !self.expand_word_single(word, stderr).is_empty(),
+        }
+    }
+
+    /// Evaluate POSIX `test`/`[` arguments using standard 0/1/2/3/4-arg precedence:
+    /// no splitting on `"&&"`/`"||"`, binary 3-arg operators win before leading `"!"`,
+    /// and repeated leading `"!"` is peeled iteratively with a strict bound.
+    fn eval_posix_test(&self, mut args: &[String], stderr: &mut String) -> i32 {
+        let mut invert = false;
+        let mut negations = 0usize;
+        loop {
+            match args {
+                [] => return if invert { 0 } else { 1 },
+                [a] => {
+                    let res = !a.is_empty();
+                    return if res ^ invert { 0 } else { 1 };
+                }
+                [op, a] => {
+                    if op == "!" {
+                        let res = a.is_empty();
+                        return if res ^ invert { 0 } else { 1 };
+                    }
+                    if let Some(res) = self.eval_cond_unary(op, a) {
+                        return if res ^ invert { 0 } else { 1 };
+                    }
+                    stderr.push_str(&format!("fos-sh: test: unknown unary operator `{op}`\n"));
+                    return 2;
+                }
+                [a, op, b] => {
+                    if let Some(res) = Self::eval_cond_binary(a, op, b) {
+                        return if res ^ invert { 0 } else { 1 };
+                    }
+                    if a == "!" {
+                        invert = !invert;
+                        negations += 1;
+                        if negations > MAX_CALL_DEPTH {
+                            stderr.push_str("fos-sh: test: negation depth exceeded\n");
+                            return 2;
+                        }
+                        args = &args[1..];
+                        continue;
+                    }
+                    stderr.push_str(&format!("fos-sh: test: unknown binary operator `{op}`\n"));
+                    return 2;
+                }
+                [first, ..] if first == "!" => {
+                    invert = !invert;
+                    negations += 1;
+                    if negations > MAX_CALL_DEPTH {
+                        stderr.push_str("fos-sh: test: negation depth exceeded\n");
+                        return 2;
+                    }
+                    args = &args[1..];
+                }
+                _ => {
+                    stderr.push_str("fos-sh: test: too many arguments\n");
+                    return 2;
                 }
             }
-            [a, op, b] => match op.as_str() {
-                "=" | "==" => a == b,
-                "!=" => a != b,
-                "-eq" => parse_int_pair(a, b).is_some_and(|(x, y)| x == y),
-                "-ne" => parse_int_pair(a, b).is_some_and(|(x, y)| x != y),
-                "-lt" => parse_int_pair(a, b).is_some_and(|(x, y)| x < y),
-                "-le" => parse_int_pair(a, b).is_some_and(|(x, y)| x <= y),
-                "-gt" => parse_int_pair(a, b).is_some_and(|(x, y)| x > y),
-                "-ge" => parse_int_pair(a, b).is_some_and(|(x, y)| x >= y),
-                _ => false,
-            },
-            _ => false,
         }
     }
 
@@ -1822,15 +2173,23 @@ impl ShellState {
                 stderr.push_str(&format!("rm: {f}: {e}\n"));
                 return 1;
             }
-            let res = if self.has_ext4_root() {
-                let resolved = match self.resolve_ext4_path_checked(f) {
-                    Ok(p) => p,
+            let res: Result<(), (bool, String)> = if self.has_ext4_root() {
+                let (logical, resolved) = match self.resolve_logical_and_physical(f) {
+                    Ok(pair) => pair,
                     Err(e) => {
                         stderr.push_str(&format!("rm: {f}: {e}\n"));
                         return 1;
                     }
                 };
-                self.open_ext4().and_then(|mut vol| vol.unlink(&resolved))
+                if self.zone_jail_root.is_some() && logical == "/" {
+                    stderr.push_str(&format!(
+                        "rm: {f}: PERMISSION_DENIED: refusing to modify zone root `/`\n"
+                    ));
+                    return 1;
+                }
+                self.open_ext4()
+                    .and_then(|mut vol| vol.unlink(&resolved))
+                    .map_err(|e| (is_ext4_not_found(&e), e))
             } else if self.zone_host_root.is_some() {
                 let hp = match self.resolve_host_zone_entry_path(f, false) {
                     Ok(p) => p,
@@ -1839,16 +2198,18 @@ impl ShellState {
                         return 1;
                     }
                 };
-                fs::remove_file(&hp).map_err(|e| e.to_string())
+                fs::remove_file(&hp)
+                    .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()))
             } else {
                 if let Err(e) = self.check_host_fs_allowed() {
                     stderr.push_str(&format!("rm: {f}: {e}\n"));
                     return 1;
                 }
-                fs::remove_file(f).map_err(|e| e.to_string())
+                fs::remove_file(f)
+                    .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()))
             };
-            if let Err(e) = res
-                && !force
+            if let Err((is_missing, e)) = res
+                && !(force && is_missing)
             {
                 stderr.push_str(&format!("rm: {f}: {e}\n"));
                 return 1;
@@ -1865,7 +2226,10 @@ impl ShellState {
         for d in args {
             let res = self.check_zone_writable().and_then(|()| {
                 if self.has_ext4_root() {
-                    let resolved = self.resolve_ext4_path_checked(d)?;
+                    let (logical, resolved) = self.resolve_logical_and_physical(d)?;
+                    if self.zone_jail_root.is_some() && logical == "/" {
+                        return Err("PERMISSION_DENIED: refusing to modify zone root `/`".into());
+                    }
                     self.open_ext4().and_then(|mut vol| vol.rmdir(&resolved))
                 } else if self.zone_host_root.is_some() {
                     let hp = self.resolve_host_zone_entry_path(d, false)?;
@@ -2024,17 +2388,23 @@ impl ShellState {
         }
         let res = self.check_zone_writable().and_then(|()| {
             if self.has_ext4_root() {
-                let src = self.resolve_ext4_path_checked(&args[0])?;
-                let mut dst = self.resolve_ext4_path_checked(&args[1])?;
+                let (src_log, src) = self.resolve_logical_and_physical(&args[0])?;
+                let (dst_log, mut dst) = self.resolve_logical_and_physical(&args[1])?;
+                if self.zone_jail_root.is_some() && src_log == "/" {
+                    return Err("PERMISSION_DENIED: refusing to modify zone root `/`".into());
+                }
                 self.open_ext4().and_then(|mut vol| {
-                    if vol.stat(&dst).is_ok_and(|s| s.kind == EntryKind::Directory)
-                        && let Some(base) = src.rsplit('/').next()
+                    let dst_is_dir = vol.stat(&dst).is_ok_and(|s| s.kind == EntryKind::Directory);
+                    if dst_is_dir
+                        && let Some(base) = src.rsplit('/').next().filter(|s| !s.is_empty())
                     {
                         dst = if dst == "/" {
                             format!("/{base}")
                         } else {
                             format!("{dst}/{base}")
                         };
+                    } else if self.zone_jail_root.is_some() && dst_log == "/" {
+                        return Err("PERMISSION_DENIED: refusing to modify zone root `/`".into());
                     }
                     vol.rename(&src, &dst).map_err(|e| e.to_string())
                 })
@@ -2231,7 +2601,10 @@ impl ShellState {
                 }
             };
         }
-        self.reload_services_if_mounted();
+        if let Err(e) = self.reload_services_if_mounted() {
+            stderr.push_str(&format!("fos: state reload failed: {e}\n"));
+            return 1;
+        }
         let Some((sub, rest)) = args.split_first() else {
             stderr.push_str(
                 "usage: fos <situation|doctor|confinement|config|fsck|sync|service|zone|watch|fs-lease|mcp|image|approval|secret|atlas|budget|lease|edit|edit-status|undo|swarm|fork|fork-edit|compare|promote|discard> ...\n",
@@ -5058,10 +5431,10 @@ impl ShellState {
                                     };
                                     role = Some(v.clone());
                                 }
-                                other => {
-                                    stderr.push_str(&format!(
-                                        "fos secret unlock: unknown option `{other}`\n"
-                                    ));
+                                _ => {
+                                    stderr.push_str(
+                                        "fos secret unlock: invalid option (usage: fos secret unlock <passphrase> [--actor <op>] [--role <operator|broker>] [--json])\n",
+                                    );
                                     return 2;
                                 }
                             }
@@ -5110,10 +5483,9 @@ impl ShellState {
                                 };
                                 actor = v.clone();
                             } else {
-                                stderr.push_str(&format!(
-                                    "fos secret add: unknown option `{}`\n",
-                                    sargs[i]
-                                ));
+                                stderr.push_str(
+                                    "fos secret add: invalid option (usage: fos secret add <secret_id> <value> [--actor <op>] [--json])\n",
+                                );
                                 return 2;
                             }
                             i += 1;
@@ -5348,10 +5720,9 @@ impl ShellState {
                                 };
                                 actor = v.clone();
                             } else {
-                                stderr.push_str(&format!(
-                                    "fos secret rotate: unknown option `{}`\n",
-                                    sargs[i]
-                                ));
+                                stderr.push_str(
+                                    "fos secret rotate: invalid option (usage: fos secret rotate <secret_id> <new_value> [--actor <op>] [--json])\n",
+                                );
                                 return 2;
                             }
                             i += 1;
@@ -6560,10 +6931,11 @@ impl ShellState {
                         }
                     }
                     "unlock-vault" => {
-                        let Some(key) = crargs.first() else {
+                        if crargs.len() != 1 {
                             stderr.push_str("usage: fos crash unlock-vault <vault_key> [--json]\n");
                             return 2;
-                        };
+                        }
+                        let key = &crargs[0];
                         match self.call_hosted_plane(
                             "operator",
                             "crash.unlock-vault",
@@ -6629,10 +7001,10 @@ impl ShellState {
                                     };
                                     key = Some(v.clone());
                                 }
-                                other => {
-                                    stderr.push_str(&format!(
-                                        "fos crash open-harvest: unknown option `{other}`\n"
-                                    ));
+                                _ => {
+                                    stderr.push_str(
+                                        "fos crash open-harvest: invalid option (usage: fos crash open-harvest <crash_id> [--clearance <public|operator|private_secret>] [--key <k>] [--json])\n",
+                                    );
                                     return 2;
                                 }
                             }
@@ -8351,13 +8723,29 @@ impl ShellState {
             return 126;
         }
         #[cfg(unix)]
-        {
+        if rec.rights != "ro" {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(bin_path, fs::Permissions::from_mode(0o755));
         }
         let child = self.make_confined_zone_shell(rec);
         let mut mapped_args = Vec::with_capacity(cmd_args.len());
         for a in cmd_args {
+            if let Some((prefix, val)) = a.split_once('=') {
+                let val_needs_zone_check = val.starts_with('/')
+                    || val.split('/').any(|seg| seg == "..")
+                    || (!val.is_empty()
+                        && (val.contains('/') || fs::symlink_metadata(host_dir.join(val)).is_ok()));
+                if val_needs_zone_check {
+                    match child.resolve_host_zone_path(val) {
+                        Ok(p) => mapped_args.push(format!("{prefix}={}", p.display())),
+                        Err(e) => {
+                            stderr.push_str(&format!("fos zone exec: arg `{a}` refused: {e}\n"));
+                            return 1;
+                        }
+                    }
+                    continue;
+                }
+            }
             let needs_zone_check = a.starts_with('/')
                 || a.split('/').any(|seg| seg == "..")
                 || (!a.starts_with('-')
@@ -8449,7 +8837,8 @@ impl ShellState {
                 return 1;
             }
         }
-        if let Err(e) = extract_ext4_subtree(&vol, &rec.root_path, &stage_dir) {
+        let mut visited = BTreeSet::new();
+        if let Err(e) = extract_ext4_subtree(&vol, &rec.root_path, &stage_dir, &mut visited, 0) {
             stderr.push_str(&format!("fos zone exec: materialize zone failed: {e}\n"));
             let _ = fs::remove_dir_all(&stage_dir);
             return 1;
@@ -8472,11 +8861,25 @@ impl ShellState {
             let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755));
         }
 
-        // Remap zone-absolute and relative `..` file arguments to the materialized zone tree,
-        // rejecting any `..` escape attempts!
+        // Remap zone-absolute and relative `..` file arguments (including `flag=path` forms)
+        // to the materialized zone tree, rejecting any `..` escape attempts!
         let mut mapped_args = Vec::with_capacity(cmd_args.len());
         for a in cmd_args {
-            if a.starts_with('/') || a.split('/').any(|seg| seg == "..") {
+            if let Some((prefix, val)) = a.split_once('=')
+                && (val.starts_with('/') || val.split('/').any(|seg| seg == ".."))
+            {
+                match child.resolve_logical_and_physical(val) {
+                    Ok((logical, _)) => {
+                        let rel = logical.trim_start_matches('/');
+                        mapped_args.push(format!("{prefix}={}", stage_dir.join(rel).display()));
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("fos zone exec: arg `{a}` refused: {e}\n"));
+                        let _ = fs::remove_dir_all(&stage_dir);
+                        return 1;
+                    }
+                }
+            } else if a.starts_with('/') || a.split('/').any(|seg| seg == "..") {
                 match child.resolve_logical_and_physical(a) {
                     Ok((logical, _)) => {
                         let rel = logical.trim_start_matches('/');
@@ -8516,7 +8919,26 @@ impl ShellState {
     }
 }
 
-fn extract_ext4_subtree(vol: &Ext4Backend, ext4_dir: &str, host_dir: &Path) -> Result<(), String> {
+fn extract_ext4_subtree(
+    vol: &Ext4Backend,
+    ext4_dir: &str,
+    host_dir: &Path,
+    visited_dirs: &mut BTreeSet<u32>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_CALL_DEPTH {
+        return Err("ext4 directory nesting depth exceeded".into());
+    }
+    let dir_stat = vol.stat(ext4_dir)?;
+    if dir_stat.kind != EntryKind::Directory {
+        return Err(format!("ext4 path `{ext4_dir}` is not a directory"));
+    }
+    if !visited_dirs.insert(dir_stat.ino) {
+        return Err(format!(
+            "ext4 directory cycle detected at inode {} (`{ext4_dir}`)",
+            dir_stat.ino
+        ));
+    }
     fs::create_dir_all(host_dir).map_err(|e| e.to_string())?;
     let entries = vol.list_dir(ext4_dir)?;
     for entry in entries {
@@ -8538,7 +8960,9 @@ fn extract_ext4_subtree(vol: &Ext4Backend, ext4_dir: &str, host_dir: &Path) -> R
         };
         let child_host = host_dir.join(&entry.name);
         match entry.kind {
-            EntryKind::Directory => extract_ext4_subtree(vol, &child_ext4, &child_host)?,
+            EntryKind::Directory => {
+                extract_ext4_subtree(vol, &child_ext4, &child_host, visited_dirs, depth + 1)?
+            }
             EntryKind::File => {
                 let bytes = vol.read_file(&child_ext4)?;
                 fs::write(&child_host, &bytes).map_err(|e| e.to_string())?;
@@ -9447,6 +9871,7 @@ impl ShellState {
                 }
             };
             let mut stack = vec![(resolved, root_arg.clone())];
+            let mut visited_dirs: BTreeSet<u32> = BTreeSet::new();
             let mut results: Vec<(String, char)> = Vec::new();
             while let Some((phys, disp)) = stack.pop() {
                 let Ok(st) = vol.stat(&phys) else {
@@ -9454,12 +9879,34 @@ impl ShellState {
                     return 1;
                 };
                 let is_dir = st.kind == EntryKind::Directory;
+                if is_dir && !visited_dirs.insert(st.ino) {
+                    stderr.push_str(&format!(
+                        "find: {disp}: directory cycle detected at inode {}\n",
+                        st.ino
+                    ));
+                    return 1;
+                }
                 results.push((disp.clone(), if is_dir { 'd' } else { 'f' }));
-                if is_dir && let Ok(mut ents) = vol.list_dir(&phys) {
+                if is_dir {
+                    let mut ents = match vol.list_dir(&phys) {
+                        Ok(ents) => ents,
+                        Err(e) => {
+                            stderr.push_str(&format!("find: {disp}: {e}\n"));
+                            return 1;
+                        }
+                    };
                     ents.sort_by(|a, b| b.name.cmp(&a.name));
                     for ent in ents {
                         if ent.name == "." || ent.name == ".." {
                             continue;
+                        }
+                        if ent.name.is_empty() || ent.name.contains('/') || ent.name.contains('\0')
+                        {
+                            stderr.push_str(&format!(
+                                "find: {disp}: refusing invalid directory entry name `{}`\n",
+                                ent.name
+                            ));
+                            return 1;
                         }
                         let next_phys = if phys == "/" {
                             format!("/{}", ent.name)
@@ -10056,7 +10503,8 @@ mod zone_confinement_tests {
         assert!(!outside_dir.join("u1.txt").exists());
         assert!(!outside_dir.join("utouch").exists());
 
-        //  (b) `ZoneRegistryState::decode` rejects `/` and non-canonical `host_root`, and
+        //  (b) `ZoneRegistryState::decode` rejects `/`, non-canonical `host_root`,
+        //      traversal zone names, mismatched `root_path`, and invalid `rights`, and
         //      ext4-backed `make_confined_zone_shell` clears `zone_host_root` (no host ELF fallback).
         let bad_root_state =
             "ZSTATE\t10\nZONE\tdev\talpine\t/zones/dev\trw\topen\t1\t1\t0\tnone\t-\t/\n";
@@ -10064,6 +10512,33 @@ mod zone_confinement_tests {
         let bad_dotdot_state =
             "ZSTATE\t10\nZONE\tdev\talpine\t/zones/dev\trw\topen\t1\t1\t0\tnone\t-\t/tmp/../etc\n";
         assert!(ZoneRegistryState::decode(bad_dotdot_state).is_err());
+        let bad_zone_name = "ZSTATE\t10\nZONE\t../escape\talpine\t/zones/../escape\trw\topen\t1\t1\t0\tnone\t-\t-\n";
+        assert!(ZoneRegistryState::decode(bad_zone_name).is_err());
+        let bad_root_path = "ZSTATE\t10\nZONE\tdev\talpine\t/\trw\topen\t1\t1\t0\tnone\t-\t-\n";
+        assert!(ZoneRegistryState::decode(bad_root_path).is_err());
+        let bad_rights =
+            "ZSTATE\t10\nZONE\tdev\talpine\t/zones/dev\tadmin\topen\t1\t1\t0\tnone\t-\t-\n";
+        assert!(ZoneRegistryState::decode(bad_rights).is_err());
+
+        //  (b2) `rm -f` on a directory MUST NOT silently exit 0 (only NotFound is suppressed).
+        let rm_dir_f = sh.eval_script("rm -f /sub").expect("rm -f dir");
+        assert_ne!(rm_dir_f.exit_code, 0, "rm -f on directory must fail closed");
+
+        //  (b3) Secret/crash CLI errors never echo unknown option tokens back to stderr.
+        let secret_err = host_sh
+            .eval_script("fos secret unlock p1 --bogus-secret-canary")
+            .expect("secret unlock bad opt");
+        assert_eq!(secret_err.exit_code, 2);
+        assert!(
+            !secret_err.stderr.contains("bogus-secret-canary"),
+            "unknown option leaked into stderr: {}",
+            secret_err.stderr
+        );
+        let crash_extra = host_sh
+            .eval_script("fos crash unlock-vault k1 extra-token-canary")
+            .expect("crash unlock extra arg");
+        assert_eq!(crash_extra.exit_code, 2);
+        assert!(!crash_extra.stderr.contains("extra-token-canary"));
         let mut ext4_host_sh = ShellState::new();
         ext4_host_sh.ext4_root_path = Some(base.join("dummy.ext4"));
         let rec_with_hr = ZoneRecord {

@@ -362,6 +362,9 @@ impl FfsdClient {
                 .and_then(JsonVal::as_str)
                 .ok_or_else(|| "ffsd ls entry missing `name`".to_string())?
                 .to_string();
+            if name.is_empty() || name.contains('/') || name.contains('\0') {
+                return Err(format!("ffsd ls entry has invalid name `{name}`"));
+            }
             out.push(Ext4DirEntry {
                 ino: json_u32(item, "ino")?,
                 kind,
@@ -802,11 +805,11 @@ fn send_frame(sock_path: &Path, payload: &JsonVal) -> Result<JsonVal, String> {
     let n = reader
         .read_line(&mut line)
         .map_err(|e| format!("FFSD_IO_ERROR: read failed: {e}"))?;
-    if n == 0 || !line.ends_with('\n') {
-        return Err("FFSD_IO_ERROR: server closed connection without complete reply".into());
-    }
     if n > MAX_FFSD_FRAME_BYTES {
         return Err("FRAME_TOO_LARGE: ffsd reply exceeded 16 MiB limit".into());
+    }
+    if n == 0 || !line.ends_with('\n') {
+        return Err("FFSD_IO_ERROR: server closed connection without complete reply".into());
     }
     let parsed = parse_json(line.trim())
         .map_err(|e| format!("PROTOCOL_ERROR: malformed ffsd JSON reply: {e}"))?;

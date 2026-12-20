@@ -722,12 +722,17 @@ impl Ext4Volume {
             return Err(format!("inode {ino} is not allocated"));
         }
         let inode = InodeDisk::decode(&self.blocks[blk as usize][off..off + EXT4_INODE_SIZE])?;
+        let min_block = if ino == EXT4_ROOT_INO {
+            FIRST_DATA_BLOCK_NUM
+        } else {
+            FIRST_DATA_BLOCK_NUM + 1
+        };
         for ext in &inode.extents {
             let end = ext
                 .phys_start
                 .checked_add(u32::from(ext.len))
                 .ok_or_else(|| format!("inode {ino} extent block overflow"))?;
-            if ext.phys_start < FIRST_DATA_BLOCK_NUM || end > self.block_count {
+            if ext.phys_start < min_block || end > self.block_count {
                 return Err(format!(
                     "inode {ino} references out-of-range extent blocks {}..{end} (volume blocks={})",
                     ext.phys_start, self.block_count
@@ -774,6 +779,9 @@ impl Ext4Volume {
                     let name = std::str::from_utf8(&blk[off + 8..off + 8 + name_len])
                         .map_err(|_| "non-utf8 dir entry name".to_string())?
                         .to_string();
+                    if name.contains('/') || name.contains('\0') {
+                        return Err(format!("invalid ext4 dir entry name `{name}`"));
+                    }
                     let kind = match file_type {
                         EXT4_FT_DIR => EntryKind::Directory,
                         EXT4_FT_REG_FILE => EntryKind::File,
@@ -1150,7 +1158,10 @@ impl Ext4Volume {
                                 })
                                 .collect();
                             for (b, _) in saved_old {
-                                if !reused.contains(&b) {
+                                if b > FIRST_DATA_BLOCK_NUM
+                                    && b < self.block_count
+                                    && !reused.contains(&b)
+                                {
                                     self.blocks[b as usize].fill(0);
                                     self.dirty_blocks.insert(b);
                                 }

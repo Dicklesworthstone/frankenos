@@ -132,7 +132,17 @@ pub enum Command {
         name: String,
         body: Box<Command>,
     },
-    DoubleBracket(Vec<Word>),
+    DoubleBracket(CondExpr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CondExpr {
+    Or(Box<CondExpr>, Box<CondExpr>),
+    And(Box<CondExpr>, Box<CondExpr>),
+    Not(Box<CondExpr>),
+    Unary { op: String, arg: Word },
+    Binary { lhs: Word, op: String, rhs: Word },
+    NonEmpty(Word),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -821,24 +831,7 @@ impl Parser {
 
     fn parse_double_bracket(&mut self) -> Result<Command, ParseError> {
         self.bump(); // [[
-        let mut words = Vec::new();
-        while !matches!(self.peek(), Token::DoubleRBracket | Token::Eof) {
-            match self.bump() {
-                Token::Word(w) => words.push(w),
-                Token::AndIf => words.push(Word {
-                    parts: vec![WordPart::Literal("&&".into())],
-                }),
-                Token::OrIf => words.push(Word {
-                    parts: vec![WordPart::Literal("||".into())],
-                }),
-                other => {
-                    return Err(ParseError::UnexpectedToken {
-                        expected: "word or ']]'".into(),
-                        found: format!("{other:?}"),
-                    });
-                }
-            }
-        }
+        let expr = self.parse_cond_or()?;
         if !matches!(self.peek(), Token::DoubleRBracket) {
             return Err(ParseError::UnexpectedToken {
                 expected: "']]'".into(),
@@ -846,7 +839,128 @@ impl Parser {
             });
         }
         self.bump();
-        Ok(Command::DoubleBracket(words))
+        Ok(Command::DoubleBracket(expr))
+    }
+
+    fn parse_cond_or(&mut self) -> Result<CondExpr, ParseError> {
+        let mut lhs = self.parse_cond_and()?;
+        while matches!(self.peek(), Token::OrIf) {
+            self.bump();
+            let rhs = self.parse_cond_and()?;
+            lhs = CondExpr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cond_and(&mut self) -> Result<CondExpr, ParseError> {
+        let mut lhs = self.parse_cond_not()?;
+        while matches!(self.peek(), Token::AndIf) {
+            self.bump();
+            let rhs = self.parse_cond_not()?;
+            lhs = CondExpr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cond_not(&mut self) -> Result<CondExpr, ParseError> {
+        let mut negations = 0usize;
+        while let Token::Word(w) = self.peek() {
+            if w.as_plain_literal() != Some("!") {
+                break;
+            }
+            // Keep `!` as an operand when it is alone (`[[ ! ]]`) or is the LHS of a binary op
+            // (`[[ ! == foo ]]`), rather than a logical prefix negation.
+            let next_is_term = matches!(
+                self.peek_n(1),
+                Token::DoubleRBracket | Token::AndIf | Token::OrIf | Token::RParen | Token::Eof
+            );
+            let next_is_binary_op = match self.peek_n(1) {
+                Token::Word(opw) => opw.as_plain_literal().is_some_and(is_cond_binary_op),
+                _ => false,
+            };
+            if next_is_term || next_is_binary_op {
+                break;
+            }
+            negations += 1;
+            if negations > MAX_PARSE_DEPTH {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "bounded conditional negation".into(),
+                    found: format!("negation depth > {MAX_PARSE_DEPTH}"),
+                });
+            }
+            self.bump();
+        }
+        let mut expr = self.parse_cond_primary()?;
+        for _ in 0..negations {
+            expr = CondExpr::Not(Box::new(expr));
+        }
+        Ok(expr)
+    }
+
+    fn parse_cond_primary(&mut self) -> Result<CondExpr, ParseError> {
+        if matches!(self.peek(), Token::LParen) {
+            if self.depth >= MAX_PARSE_DEPTH {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "bounded conditional grouping".into(),
+                    found: format!("nesting depth > {MAX_PARSE_DEPTH}"),
+                });
+            }
+            self.bump();
+            self.depth += 1;
+            let inner = self.parse_cond_or();
+            self.depth -= 1;
+            let inner = inner?;
+            if !matches!(self.peek(), Token::RParen) {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "')'".into(),
+                    found: format!("{:?}", self.peek()),
+                });
+            }
+            self.bump();
+            return Ok(inner);
+        }
+        let first = match self.bump() {
+            Token::Word(w) => w,
+            other => {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "conditional expression".into(),
+                    found: format!("{other:?}"),
+                });
+            }
+        };
+        // Check binary operator (`lhs op rhs`) BEFORE unary so `[[ -z == -z ]]` works properly.
+        if let Token::Word(opw) = self.peek()
+            && let Some(op_str) = opw.as_plain_literal()
+            && is_cond_binary_op(op_str)
+        {
+            let op = op_str.to_string();
+            self.bump();
+            let rhs = match self.bump() {
+                Token::Word(w) => w,
+                other => {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: "right-hand conditional operand".into(),
+                        found: format!("{other:?}"),
+                    });
+                }
+            };
+            return Ok(CondExpr::Binary {
+                lhs: first,
+                op,
+                rhs,
+            });
+        }
+        if let Some(op_str) = first.as_plain_literal()
+            && is_cond_unary_op(op_str)
+            && matches!(self.peek(), Token::Word(_))
+        {
+            let op = op_str.to_string();
+            let Token::Word(arg) = self.bump() else {
+                unreachable!();
+            };
+            return Ok(CondExpr::Unary { op, arg });
+        }
+        Ok(CondExpr::NonEmpty(first))
     }
 
     fn parse_if(&mut self) -> Result<Command, ParseError> {
@@ -1014,6 +1128,17 @@ pub fn is_valid_ident(s: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_cond_unary_op(s: &str) -> bool {
+    matches!(s, "-n" | "-z" | "-e" | "-f" | "-d" | "-s")
+}
+
+fn is_cond_binary_op(s: &str) -> bool {
+    matches!(
+        s,
+        "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+    )
 }
 
 fn try_split_assignment(w: &Word) -> Option<Assignment> {

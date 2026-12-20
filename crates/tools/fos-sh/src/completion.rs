@@ -374,143 +374,10 @@ fn redact_embedded_auth_scheme(tok: &str) -> Option<String> {
 /// Redact secret assignments (`TOKEN=...`, `SECRET=...`, `PASSWORD=...`, `PASSPHRASE=...`,
 /// `API_KEY=...`, including quoted values containing spaces and assignments glued to `;`, `|`,
 /// `&`, `(`, `)`), secret CLI flags, positional `fos secret`/`fos crash` credentials, embedded
-/// `Bearer`/`Authorization: Basic` headers, and any caller-provided protected values
-/// (longest-first) before persisting history to Atlas.
+/// `Bearer`/`Authorization: Basic` headers, nested `$(...)` and `-c` sub-scripts, and any
+/// caller-provided protected values (longest-first) before persisting history to Atlas.
 pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0usize;
-    let mut redact_next = false;
-    let mut cmd_head: Vec<String> = Vec::with_capacity(3);
-    let mut positional_after_subcmd = 0usize;
-    let mut skip_flag_value = false;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
-            if matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
-                redact_next = false;
-                cmd_head.clear();
-                positional_after_subcmd = 0;
-                skip_flag_value = false;
-            }
-            out.push(bytes[i] as char);
-            i += 1;
-            continue;
-        }
-        let tok_start = i;
-        let mut quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                    let ch = line[i + 1..].chars().next().unwrap_or('\0');
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-                i += 1;
-            } else if b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'(' | b')') {
-                break;
-            } else if b == b'\\' && i + 1 < bytes.len() {
-                let ch = line[i + 1..].chars().next().unwrap_or('\0');
-                i += 1 + ch.len_utf8();
-            } else if b == b'\'' || b == b'"' {
-                quote = Some(b);
-                i += 1;
-            } else {
-                let ch = line[i..].chars().next().unwrap_or('\0');
-                i += ch.len_utf8();
-            }
-        }
-        let tok = &line[tok_start..i];
-        let unquoted = strip_outer_quotes(tok);
-
-        // Track command head (`fos secret unlock|add|rotate`, `fos crash unlock-vault|seal-core`)
-        // while ignoring leading `VAR=VAL` assignments before the command word.
-        let is_leading_assignment = cmd_head.is_empty() && tok.contains('=');
-        let mut redact_positional_secret = false;
-        if !is_leading_assignment {
-            if skip_flag_value {
-                skip_flag_value = false;
-            } else if unquoted == "--json"
-                || unquoted.starts_with("--actor=")
-                || unquoted.starts_with("--role=")
-            {
-                // Flag without separate value token; does not advance command head or positional index.
-            } else if matches!(unquoted, "--actor" | "--role") {
-                skip_flag_value = true;
-            } else if cmd_head.len() < 3 {
-                cmd_head.push(unquoted.to_string());
-            } else {
-                let secret_pos = match (
-                    cmd_head[0].as_str(),
-                    cmd_head[1].as_str(),
-                    cmd_head[2].as_str(),
-                ) {
-                    ("fos", "secret", "unlock") | ("fos", "crash", "unlock-vault") => Some(0usize),
-                    ("fos", "secret", "add" | "rotate") | ("fos", "crash", "seal-core") => {
-                        Some(1usize)
-                    }
-                    _ => None,
-                };
-                if let Some(target_idx) = secret_pos {
-                    if positional_after_subcmd == target_idx {
-                        redact_positional_secret = true;
-                    }
-                    positional_after_subcmd += 1;
-                }
-            }
-        }
-
-        if redact_positional_secret {
-            redact_next = false;
-            out.push_str("[REDACTED]");
-            continue;
-        }
-        if redact_next {
-            redact_next = false;
-            if !tok.starts_with("--") {
-                out.push_str("[REDACTED]");
-                continue;
-            }
-        }
-        if let Some((k, _)) = tok.split_once('=') {
-            let ku = k.to_ascii_uppercase();
-            if !ku.contains("TTL")
-                && (ku.contains("SECRET")
-                    || ku.contains("TOKEN")
-                    || ku.contains("PASSWORD")
-                    || ku.contains("PASSPHRASE")
-                    || ku.contains("KEY")
-                    || ku.contains("SESSION-MAC")
-                    || ku.contains("SESSION_MAC"))
-            {
-                out.push_str(k);
-                out.push_str("=[REDACTED]");
-                continue;
-            }
-        } else {
-            let ku = tok.to_ascii_uppercase();
-            let is_secret_flag = tok.starts_with("--")
-                && !ku.contains("TTL")
-                && (ku.contains("SECRET")
-                    || ku.contains("TOKEN")
-                    || ku.contains("PASSWORD")
-                    || ku.contains("PASSPHRASE")
-                    || ku.contains("KEY")
-                    || ku.contains("SESSION-MAC")
-                    || ku.contains("SESSION_MAC"));
-            if is_secret_flag || tok.eq_ignore_ascii_case("bearer") {
-                redact_next = true;
-            }
-        }
-        if let Some(scrubbed) = redact_embedded_auth_scheme(tok) {
-            out.push_str(&scrubbed);
-        } else {
-            out.push_str(tok);
-        }
-    }
+    let out = redact_history_tokens(line, 0);
     let mut sorted_secrets: Vec<&str> = extra_secrets
         .iter()
         .copied()
@@ -559,6 +426,343 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
     }
     redacted.push_str(&out[cursor..]);
     redacted
+}
+
+fn is_shell_cmd_prefix_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "if" | "then"
+            | "elif"
+            | "else"
+            | "do"
+            | "while"
+            | "until"
+            | "!"
+            | "{"
+            | "time"
+            | "command"
+            | "builtin"
+            | "exec"
+    )
+}
+
+fn is_standalone_redir_op(tok: &str) -> bool {
+    matches!(
+        tok,
+        ">" | ">>" | "<" | "2>" | "2>>" | "1>" | "1>>" | "&>" | "&>>"
+    )
+}
+
+fn is_attached_redir_tok(tok: &str) -> bool {
+    tok == "2>&1"
+        || tok.starts_with('>')
+        || tok.starts_with('<')
+        || tok.starts_with("2>")
+        || tok.starts_with("1>")
+        || tok.starts_with("&>")
+}
+
+fn redact_cmd_substs_in_token(tok: &str, depth: usize) -> String {
+    if depth >= 8 || !tok.contains("$(") {
+        return tok.to_string();
+    }
+    let bytes = tok.as_bytes();
+    let mut out = String::with_capacity(tok.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            let ch = tok[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let ch = tok[i + 1..].chars().next().unwrap_or('\0');
+            out.push('\\');
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let inner_start = i + 2;
+            let mut j = inner_start;
+            let mut paren_depth = 1usize;
+            let mut q: Option<u8> = None;
+            while j < bytes.len() && paren_depth > 0 {
+                let c = bytes[j];
+                if let Some(qc) = q {
+                    if c == b'\\' && qc == b'"' && j + 1 < bytes.len() {
+                        let ch = tok[j + 1..].chars().next().unwrap_or('\0');
+                        j += 1 + ch.len_utf8();
+                        continue;
+                    }
+                    if c == qc {
+                        q = None;
+                    }
+                    j += 1;
+                } else if c == b'\\' && j + 1 < bytes.len() {
+                    let ch = tok[j + 1..].chars().next().unwrap_or('\0');
+                    j += 1 + ch.len_utf8();
+                } else if c == b'\'' || c == b'"' {
+                    q = Some(c);
+                    j += 1;
+                } else if c == b'(' {
+                    paren_depth += 1;
+                    j += 1;
+                } else if c == b')' {
+                    paren_depth -= 1;
+                    j += 1;
+                } else {
+                    let ch = tok[j..].chars().next().unwrap_or('\0');
+                    j += ch.len_utf8();
+                }
+            }
+            if paren_depth == 0 {
+                let inner = &tok[inner_start..j - 1];
+                out.push_str("$(");
+                out.push_str(&redact_history_tokens(inner, depth + 1));
+                out.push(')');
+                i = j;
+                continue;
+            }
+        }
+        let ch = tok[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_history_tokens(line: &str, depth: usize) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut redact_next = false;
+    let mut cmd_head: Vec<String> = Vec::with_capacity(3);
+    let mut positional_after_subcmd = 0usize;
+    let mut skip_flag_value = false;
+    let mut skip_redir_target = false;
+    let mut saw_auth_header = false;
+    let mut redact_nested_script_next = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace()
+            || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')' | b'\n')
+        {
+            if matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')' | b'\n') {
+                redact_next = false;
+                cmd_head.clear();
+                positional_after_subcmd = 0;
+                skip_flag_value = false;
+                skip_redir_target = false;
+                saw_auth_header = false;
+                redact_nested_script_next = false;
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let tok_start = i;
+        let mut quote: Option<u8> = None;
+        let mut subst_depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    let ch = line[i + 1..].chars().next().unwrap_or('\0');
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+            } else if subst_depth == 0
+                && (b.is_ascii_whitespace()
+                    || matches!(b, b';' | b'|' | b'&' | b'(' | b')' | b'\n'))
+            {
+                break;
+            } else if b == b'\\' && i + 1 < bytes.len() {
+                let ch = line[i + 1..].chars().next().unwrap_or('\0');
+                i += 1 + ch.len_utf8();
+            } else if b == b'\'' || b == b'"' {
+                quote = Some(b);
+                i += 1;
+            } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                subst_depth += 1;
+                i += 2;
+            } else if b == b')' && subst_depth > 0 {
+                subst_depth -= 1;
+                i += 1;
+            } else {
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
+            }
+        }
+        let tok = &line[tok_start..i];
+        let unquoted = strip_outer_quotes(tok);
+
+        if redact_nested_script_next {
+            redact_nested_script_next = false;
+            if depth < 8 {
+                if tok.len() >= 2
+                    && ((tok.starts_with('\'') && tok.ends_with('\''))
+                        || (tok.starts_with('"') && tok.ends_with('"')))
+                {
+                    let q = &tok[..1];
+                    out.push_str(q);
+                    out.push_str(&redact_history_tokens(&tok[1..tok.len() - 1], depth + 1));
+                    out.push_str(q);
+                    continue;
+                }
+                out.push_str(&redact_history_tokens(tok, depth + 1));
+                continue;
+            }
+        }
+
+        // Skip redirection operators and targets so `>log fos secret unlock ...` still tracks `fos`.
+        if skip_redir_target {
+            skip_redir_target = false;
+            let scrubbed_subst = redact_cmd_substs_in_token(tok, depth);
+            out.push_str(&scrubbed_subst);
+            continue;
+        }
+        if tok == unquoted && is_standalone_redir_op(tok) {
+            skip_redir_target = true;
+            out.push_str(tok);
+            continue;
+        }
+        if tok == unquoted && is_attached_redir_tok(tok) {
+            let scrubbed_subst = redact_cmd_substs_in_token(tok, depth);
+            out.push_str(&scrubbed_subst);
+            continue;
+        }
+
+        // Reset command-head tracking across shell prefix keywords (`if`, `then`, `do`, `!`, `{`, ...).
+        if cmd_head.is_empty() && tok == unquoted && is_shell_cmd_prefix_keyword(tok) {
+            out.push_str(tok);
+            continue;
+        }
+
+        // Track command head (`fos secret unlock|add|rotate`, `fos crash unlock-vault|seal-core`)
+        // while ignoring leading `VAR=VAL` assignments before the command word.
+        let is_leading_assignment = cmd_head.is_empty() && tok.contains('=');
+        let mut redact_positional_secret = false;
+        if !is_leading_assignment {
+            if skip_flag_value {
+                skip_flag_value = false;
+            } else if unquoted == "--json"
+                || unquoted.starts_with("--actor=")
+                || unquoted.starts_with("--role=")
+            {
+                // Flag without separate value token; does not advance command head or positional index.
+            } else if matches!(unquoted, "--actor" | "--role") {
+                skip_flag_value = true;
+            } else if cmd_head.len() < 3 {
+                if cmd_head
+                    .first()
+                    .is_some_and(|c| matches!(c.as_str(), "sh" | "bash" | "zsh" | "fos-sh"))
+                    && unquoted == "-c"
+                {
+                    redact_nested_script_next = true;
+                }
+                cmd_head.push(unquoted.to_string());
+            } else {
+                let secret_pos = match (
+                    cmd_head[0].as_str(),
+                    cmd_head[1].as_str(),
+                    cmd_head[2].as_str(),
+                ) {
+                    ("fos", "secret", "unlock") | ("fos", "crash", "unlock-vault") => Some(0usize),
+                    ("fos", "secret", "add" | "rotate") | ("fos", "crash", "seal-core") => {
+                        Some(1usize)
+                    }
+                    _ => None,
+                };
+                if let Some(target_idx) = secret_pos {
+                    if positional_after_subcmd == target_idx {
+                        redact_positional_secret = true;
+                    }
+                    positional_after_subcmd += 1;
+                }
+            }
+        }
+
+        if redact_positional_secret {
+            redact_next = false;
+            saw_auth_header = false;
+            out.push_str("[REDACTED]");
+            continue;
+        }
+        if redact_next {
+            redact_next = false;
+            saw_auth_header = false;
+            if !unquoted.starts_with("--") {
+                out.push_str("[REDACTED]");
+                continue;
+            }
+        }
+        if let Some((k, _)) = tok.split_once('=') {
+            let ku = k.to_ascii_uppercase();
+            if !ku.contains("TTL")
+                && (ku.contains("SECRET")
+                    || ku.contains("TOKEN")
+                    || ku.contains("PASSWORD")
+                    || ku.contains("PASSPHRASE")
+                    || ku.contains("KEY")
+                    || ku.contains("SESSION-MAC")
+                    || ku.contains("SESSION_MAC"))
+            {
+                out.push_str(k);
+                out.push_str("=[REDACTED]");
+                continue;
+            }
+        } else {
+            let ku = unquoted.to_ascii_uppercase();
+            let is_secret_flag = unquoted.starts_with("--")
+                && !ku.contains("TTL")
+                && (ku.contains("SECRET")
+                    || ku.contains("TOKEN")
+                    || ku.contains("PASSWORD")
+                    || ku.contains("PASSPHRASE")
+                    || ku.contains("KEY")
+                    || ku.contains("SESSION-MAC")
+                    || ku.contains("SESSION_MAC"));
+            if is_secret_flag
+                || unquoted.eq_ignore_ascii_case("bearer")
+                || (saw_auth_header && unquoted.eq_ignore_ascii_case("basic"))
+            {
+                redact_next = true;
+                saw_auth_header = false;
+            } else {
+                saw_auth_header = unquoted.to_ascii_lowercase().ends_with("authorization:");
+            }
+        }
+        let with_subst = redact_cmd_substs_in_token(tok, depth);
+        if let Some(scrubbed) = redact_embedded_auth_scheme(&with_subst) {
+            out.push_str(&scrubbed);
+        } else {
+            out.push_str(&with_subst);
+        }
+    }
+    out
 }
 
 fn word_contains_cmd_subst(word: &crate::parser::Word) -> bool {

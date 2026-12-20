@@ -140,6 +140,99 @@ fn run01_nested_substitutions_and_quoted_delimiters_match_posix() {
 
     // 12. Batch N30 (SH6): malformed `2>&` followed by multi-byte UTF-8 fails cleanly (no panic).
     assert!(parse_script("echo hi 2>&ééééé").is_err());
+
+    // 13. Wave F15d: POSIX `test`/`[` & typed `[[ ... ]]` semantics, bounded negation,
+    //     redirect ordering (`2>&1 >/dev/null`), `set -e` in loops, top-level `return`,
+    //     `exit` wrapping, `$(...)` job counter non-doubling, and history redaction.
+    let cond_fix = sh2
+        .eval_script(
+            r#"
+            [ "!" = "admin" ] && echo BAD_BANG
+            [ -z "||" ] && echo BAD_OR
+            V="||"; [[ "$V" == "||" ]] && echo OK_OR_VAL
+            [[ "!" == "admin" ]] && echo BAD_DB_BANG
+            [[ -z "&&" ]] && echo BAD_DB_AND
+            "#,
+        )
+        .expect("posix test and typed double-bracket");
+    assert_eq!(cond_fix.stdout, "OK_OR_VAL\n");
+    let deep_bang_test = format!("[ {}a ]", "! ".repeat(100));
+    assert_eq!(
+        sh2.eval_script(&deep_bang_test)
+            .expect("deep bang test")
+            .exit_code,
+        2
+    );
+    let deep_bang_db = format!("[[ {}a ]]", "! ".repeat(100));
+    assert!(parse_script(&deep_bang_db).is_err());
+
+    // `2>&1 >/dev/null` sends stderr to stdout and discards stdout (POSIX left-to-right).
+    let redir_ord = sh2
+        .eval_script("cat /no-such-fos-sh-redir-ord 2>&1 >/dev/null")
+        .expect("redir order");
+    assert!(
+        redir_ord.stdout.contains("/no-such-fos-sh-redir-ord"),
+        "expected stderr captured on stdout, got stdout={:?} stderr={:?}",
+        redir_ord.stdout,
+        redir_ord.stderr
+    );
+    assert!(redir_ord.stderr.is_empty());
+
+    // `set -e` aborts `for`/`while` loops; top-level `return` returns 2 without wedging REPL.
+    let mut sh_loop = ShellState::new();
+    let loop_e = sh_loop
+        .eval_script("set -e; for x in a b c; do echo $x; false; done; echo AFTER")
+        .expect("set -e in for");
+    assert_eq!(loop_e.stdout, "a\n");
+    assert_ne!(loop_e.exit_code, 0);
+    let mut sh_ret = ShellState::new();
+    let top_ret = sh_ret.eval_script("return 5").expect("top-level return");
+    assert_eq!(top_ret.exit_code, 2);
+    let after_ret = sh_ret.eval_script("echo ALIVE").expect("post-return eval");
+    assert_eq!(after_ret.exit_code, 0);
+    assert_eq!(after_ret.stdout, "ALIVE\n");
+
+    // `exit -1` wraps mod 256 to 255; non-numeric `exit bogus` exits 2.
+    let mut sh_exit1 = ShellState::new();
+    assert_eq!(
+        sh_exit1.eval_script("exit -1").expect("exit -1").exit_code,
+        255
+    );
+    let mut sh_exit2 = ShellState::new();
+    assert_eq!(
+        sh_exit2
+            .eval_script("exit bogus")
+            .expect("exit bogus")
+            .exit_code,
+        2
+    );
+
+    // 70 consecutive `$(...)` substitutions do NOT exponentially double `job_regions_closed`.
+    let mut sh_subst = ShellState::new();
+    let many_subst = "x=$(echo a); ".repeat(70) + "echo $x";
+    let many_res = sh_subst.eval_script(&many_subst).expect("70 cmd substs");
+    assert_eq!(many_res.exit_code, 0);
+    assert_eq!(many_res.stdout, "a\n");
+    assert!(many_res.job_regions_closed < 1000);
+
+    // History redaction catches prefix keywords, leading redirs, `$(...)`, `sh -c`, and split Basic auth.
+    use fos_sh::completion::redact_history_entry;
+    for (raw, leaked) in [
+        (
+            "if fos secret unlock TopSecretPass; then echo ok; fi",
+            "TopSecretPass",
+        ),
+        (">log fos secret unlock TopSecretPass2", "TopSecretPass2"),
+        ("echo $(fos secret unlock TopSecretPass3)", "TopSecretPass3"),
+        ("sh -c 'fos secret unlock TopSecretPass4'", "TopSecretPass4"),
+        ("curl -H Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+    ] {
+        let scrubbed = redact_history_entry(raw, &[]);
+        assert!(
+            !scrubbed.contains(leaked),
+            "history redaction leaked `{leaked}` from `{raw}` -> `{scrubbed}`"
+        );
+    }
 }
 
 #[test]

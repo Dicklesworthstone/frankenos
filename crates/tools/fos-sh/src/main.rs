@@ -59,8 +59,7 @@ fn run_repl(sh: &mut ShellState, show_prompt: bool) -> ExitCode {
                 let _ = stderr.flush();
                 last_code = res.exit_code;
                 if let Some(code) = sh.exit_requested {
-                    let c = u8::try_from(code.clamp(0, 255)).unwrap_or(1);
-                    return ExitCode::from(c);
+                    return ExitCode::from(code.rem_euclid(256) as u8);
                 }
             }
             Err(e) => {
@@ -71,8 +70,7 @@ fn run_repl(sh: &mut ShellState, show_prompt: bool) -> ExitCode {
         }
     }
     let _ = history.len();
-    let code = u8::try_from(last_code.clamp(0, 255)).unwrap_or(1);
-    ExitCode::from(code)
+    ExitCode::from(last_code.rem_euclid(256) as u8)
 }
 
 fn main() -> ExitCode {
@@ -286,8 +284,7 @@ fn main() -> ExitCode {
             Ok(res) => {
                 print!("{}", res.stdout);
                 eprint!("{}", res.stderr);
-                let code = u8::try_from(res.exit_code.clamp(0, 255)).unwrap_or(1);
-                ExitCode::from(code)
+                ExitCode::from(res.exit_code.rem_euclid(256) as u8)
             }
             Err(e) => {
                 eprintln!("fos-sh: syntax error: {e}");
