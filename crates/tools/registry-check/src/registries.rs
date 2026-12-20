@@ -491,7 +491,7 @@ const LAYOUT_KEYS: [&str; 10] = [
 ];
 /// `scripts/probe_linux_constants.py` (`probe:constants-v1`): single-bit groups enforce powers of two,
 /// `dirfd` and `si_code` carry signed `i32` values (`AT_FDCWD`, `SI_TKILL`).
-const CONSTANT_GROUPS: [&str; 42] = [
+const CONSTANT_GROUPS: [&str; 43] = [
     "syscalls",
     "errno",
     "open",
@@ -513,6 +513,7 @@ const CONSTANT_GROUPS: [&str; 42] = [
     "audit",
     "landlock_flag",
     "landlock_rule",
+    "landlock_access_fs",
     "dirent",
     "fcntl",
     "fd_flag",
@@ -535,7 +536,7 @@ const CONSTANT_GROUPS: [&str; 42] = [
     "prot",
     "map",
 ];
-const CONSTANT_KEYS: [&str; 46] = [
+const CONSTANT_KEYS: [&str; 47] = [
     "source",
     "isa",
     "embedding",
@@ -561,6 +562,7 @@ const CONSTANT_KEYS: [&str; 46] = [
     "audit",
     "landlock_flag",
     "landlock_rule",
+    "landlock_access_fs",
     "dirent",
     "fcntl",
     "fd_flag",
@@ -583,7 +585,7 @@ const CONSTANT_KEYS: [&str; 46] = [
     "prot",
     "map",
 ];
-const SINGLE_BIT_GROUPS: [&str; 16] = [
+const SINGLE_BIT_GROUPS: [&str; 17] = [
     "open",
     "at",
     "poll",
@@ -592,6 +594,7 @@ const SINGLE_BIT_GROUPS: [&str; 16] = [
     "timerfd_flag",
     "seccomp_flag",
     "landlock_flag",
+    "landlock_access_fs",
     "fd_flag",
     "wait",
     "clone",

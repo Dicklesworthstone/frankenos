@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: 4a047cfa28008b14fc99fd27d8a750f4fed8e102e398ad42eda05704022567d3
+//! Registry SHA-256: 796f29be05e6d7df25c763fc9abf0018e0a8dca375f61cbeda76496ab9f7c055
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -1952,6 +1952,19 @@ pub mod common {
     pub mod landlock_rule {
         pub const LANDLOCK_RULE_PATH_BENEATH: u64 = 1;
         pub const LANDLOCK_RULE_NET_PORT: u64 = 2;
+    }
+
+    pub mod landlock_access_fs {
+        pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1;
+        pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 2;
+        pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 4;
+        pub const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 8;
+        pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 16;
+        pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 32;
+        pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 128;
+        pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 256;
+        pub const LANDLOCK_ACCESS_FS_REFER: u64 = 8192;
+        pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 16384;
     }
 
     pub mod dirent {

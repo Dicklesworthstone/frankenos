@@ -1160,6 +1160,82 @@ aarch64_source = "probe:other-aarch64"
             (err.group, err.reason),
             (RegistryGroup::LinuxAbi, ParseError)
         );
+        // fos-nv14d: Landlock filesystem access right missing, duplicate, wrong-group,
+        // wrong-architecture, and changed-value negative controls.
+        let ll_read_pos = live
+            .linux_abi
+            .find("[[flags]]\ngroup = \"landlock_access_fs\"\nname = \"LANDLOCK_ACCESS_FS_READ_FILE\"\n")
+            .expect("LANDLOCK_ACCESS_FS_READ_FILE row");
+        let ll_read_end = ll_read_pos
+            + live.linux_abi[ll_read_pos + 1..]
+                .find("[[")
+                .expect("next row after LANDLOCK_ACCESS_FS_READ_FILE")
+            + 1;
+        let ll_read_row = &live.linux_abi[ll_read_pos..ll_read_end];
+        let without_ll_read = format!(
+            "{}{}",
+            &live.linux_abi[..ll_read_pos],
+            &live.linux_abi[ll_read_end..]
+        );
+        let dup_ll_read = format!("{}{ll_read_row}", live.linux_abi);
+        let wrong_group_ll = live.linux_abi.replacen(
+            "group = \"landlock_access_fs\"\nname = \"LANDLOCK_ACCESS_FS_READ_FILE\"",
+            "group = \"landlock_flag\"\nname = \"LANDLOCK_ACCESS_FS_READ_FILE\"",
+            1,
+        );
+        let wrong_arch_ll = live.linux_abi.replacen(
+            ll_read_row,
+            &ll_read_row.replacen(
+                "aarch64_source = \"probe:constants-v1-aarch64\"",
+                "aarch64_source = \"probe:constants-v1-x86_64\"",
+                1,
+            ),
+            1,
+        );
+        let changed_val_ll = live.linux_abi.replacen(
+            ll_read_row,
+            &ll_read_row.replacen("x86_64_value = 4\n", "x86_64_value = 6\n", 1),
+            1,
+        );
+        for (text, key, reason) in [
+            (
+                without_ll_read,
+                "landlock_access_fs.LANDLOCK_ACCESS_FS_READ_FILE:x86_64",
+                MissingAbiSource,
+            ),
+            (dup_ll_read, "flags", RegistryReason::DuplicateId),
+            (
+                wrong_group_ll,
+                "landlock_flag.LANDLOCK_ACCESS_FS_READ_FILE:x86_64",
+                UnsupportedAbiSource,
+            ),
+            (wrong_arch_ll, "flags:aarch64", UnsupportedAbiSource),
+            (
+                changed_val_ll,
+                "landlock_access_fs.LANDLOCK_ACCESS_FS_READ_FILE:x86_64",
+                UnsupportedAbiSource,
+            ),
+        ] {
+            let mut regs = live.clone();
+            assert_ne!(text, regs.linux_abi, "landlock mutation missed {key}");
+            regs.linux_abi = text;
+            let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+            assert_eq!(
+                (err.group, err.key.as_str(), err.reason),
+                (RegistryGroup::LinuxAbi, key, reason)
+            );
+        }
+        let mut bad_ll_json = live.clone();
+        bad_ll_json.linux_constants = last(
+            &live.linux_constants,
+            "\"LANDLOCK_ACCESS_FS_READ_FILE\": 4,",
+            "\"LANDLOCK_ACCESS_FS_READ_FILE\": 3,",
+        );
+        let err = check_registry_texts(&bad_ll_json.as_texts(), &[], &edges).unwrap_err();
+        assert_eq!(
+            (err.group, err.key.as_str(), err.reason),
+            (RegistryGroup::LinuxAbi, "constant_reference", ParseError)
+        );
         // Corrupted census JSON fails closed on census_reference.
         let mut bad_census_json = live.clone();
         bad_census_json.linux_census =

@@ -3,7 +3,7 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "76094d6eb90e8ddee777170ebb8d3860e87d152b8572e4fc7aa0f631376ad788",
+    "observer_sha256": "a4d2185567bc8dbf64036ecf504dc186ab8ba58cfd8c009c5b8215ea1209ae3a",
     "syscalls": {
       "exit": 60,
       "exit_group": 231,
@@ -198,6 +198,18 @@
       "LANDLOCK_RULE_PATH_BENEATH": 1,
       "LANDLOCK_RULE_NET_PORT": 2
     },
+    "landlock_access_fs": {
+      "LANDLOCK_ACCESS_FS_EXECUTE": 1,
+      "LANDLOCK_ACCESS_FS_WRITE_FILE": 2,
+      "LANDLOCK_ACCESS_FS_READ_FILE": 4,
+      "LANDLOCK_ACCESS_FS_READ_DIR": 8,
+      "LANDLOCK_ACCESS_FS_REMOVE_DIR": 16,
+      "LANDLOCK_ACCESS_FS_REMOVE_FILE": 32,
+      "LANDLOCK_ACCESS_FS_MAKE_DIR": 128,
+      "LANDLOCK_ACCESS_FS_MAKE_REG": 256,
+      "LANDLOCK_ACCESS_FS_REFER": 8192,
+      "LANDLOCK_ACCESS_FS_TRUNCATE": 16384
+    },
     "dirent": {
       "DT_CHR": 2,
       "DT_DIR": 4,
@@ -339,7 +351,7 @@
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "76094d6eb90e8ddee777170ebb8d3860e87d152b8572e4fc7aa0f631376ad788",
+    "observer_sha256": "a4d2185567bc8dbf64036ecf504dc186ab8ba58cfd8c009c5b8215ea1209ae3a",
     "syscalls": {
       "exit": 93,
       "exit_group": 94,
@@ -521,6 +533,18 @@
     "landlock_rule": {
       "LANDLOCK_RULE_PATH_BENEATH": 1,
       "LANDLOCK_RULE_NET_PORT": 2
+    },
+    "landlock_access_fs": {
+      "LANDLOCK_ACCESS_FS_EXECUTE": 1,
+      "LANDLOCK_ACCESS_FS_WRITE_FILE": 2,
+      "LANDLOCK_ACCESS_FS_READ_FILE": 4,
+      "LANDLOCK_ACCESS_FS_READ_DIR": 8,
+      "LANDLOCK_ACCESS_FS_REMOVE_DIR": 16,
+      "LANDLOCK_ACCESS_FS_REMOVE_FILE": 32,
+      "LANDLOCK_ACCESS_FS_MAKE_DIR": 128,
+      "LANDLOCK_ACCESS_FS_MAKE_REG": 256,
+      "LANDLOCK_ACCESS_FS_REFER": 8192,
+      "LANDLOCK_ACCESS_FS_TRUNCATE": 16384
     },
     "dirent": {
       "DT_CHR": 2,

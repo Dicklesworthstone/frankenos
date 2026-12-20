@@ -10112,6 +10112,18 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
             F_SETFL as LINUX_F_SETFL,
         },
         fd_flag::FD_CLOEXEC as LINUX_FD_CLOEXEC,
+        landlock_access_fs::{
+            LANDLOCK_ACCESS_FS_EXECUTE as LINUX_LANDLOCK_ACCESS_FS_EXECUTE,
+            LANDLOCK_ACCESS_FS_MAKE_DIR as LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR,
+            LANDLOCK_ACCESS_FS_MAKE_REG as LINUX_LANDLOCK_ACCESS_FS_MAKE_REG,
+            LANDLOCK_ACCESS_FS_READ_DIR as LINUX_LANDLOCK_ACCESS_FS_READ_DIR,
+            LANDLOCK_ACCESS_FS_READ_FILE as LINUX_LANDLOCK_ACCESS_FS_READ_FILE,
+            LANDLOCK_ACCESS_FS_REFER as LINUX_LANDLOCK_ACCESS_FS_REFER,
+            LANDLOCK_ACCESS_FS_REMOVE_DIR as LINUX_LANDLOCK_ACCESS_FS_REMOVE_DIR,
+            LANDLOCK_ACCESS_FS_REMOVE_FILE as LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE,
+            LANDLOCK_ACCESS_FS_TRUNCATE as LINUX_LANDLOCK_ACCESS_FS_TRUNCATE,
+            LANDLOCK_ACCESS_FS_WRITE_FILE as LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE,
+        },
         landlock_flag::LANDLOCK_CREATE_RULESET_VERSION as LINUX_LANDLOCK_CREATE_RULESET_VERSION,
         landlock_rule::{
             LANDLOCK_RULE_NET_PORT as LINUX_LANDLOCK_RULE_NET_PORT,
@@ -10957,17 +10969,18 @@ impl KernelWarden {
 
 const BOOT_MAX_NORM_PATH: usize = 69;
 
-// Published `landlock(7)` filesystem access flags (ABI v1–v3).
-const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
-const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
-const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
-const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
-const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
-const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
-const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
-const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
-const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
-const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+fn supported_landlock_fs_mask() -> u64 {
+    LINUX_LANDLOCK_ACCESS_FS_EXECUTE
+        | LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LINUX_LANDLOCK_ACCESS_FS_READ_FILE
+        | LINUX_LANDLOCK_ACCESS_FS_READ_DIR
+        | LINUX_LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LINUX_LANDLOCK_ACCESS_FS_MAKE_REG
+        | LINUX_LANDLOCK_ACCESS_FS_REFER
+        | LINUX_LANDLOCK_ACCESS_FS_TRUNCATE
+}
 
 #[derive(Clone, Copy)]
 struct KernelLandlockLayer {
@@ -13197,22 +13210,22 @@ fn linux_openat<I: LoadedIo>(
     let want_dir = (flags & o_directory) != 0;
     let excl = creat && flags & LINUX_O_EXCL != 0;
     let ll_access = if want_dir {
-        LANDLOCK_ACCESS_FS_READ_DIR
+        LINUX_LANDLOCK_ACCESS_FS_READ_DIR
     } else {
         (if readable {
-            LANDLOCK_ACCESS_FS_READ_FILE
+            LINUX_LANDLOCK_ACCESS_FS_READ_FILE
         } else {
             0
         }) | (if writable {
-            LANDLOCK_ACCESS_FS_WRITE_FILE
+            LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE
         } else {
             0
         }) | (if creat {
-            LANDLOCK_ACCESS_FS_MAKE_REG
+            LINUX_LANDLOCK_ACCESS_FS_MAKE_REG
         } else {
             0
         }) | (if trunc {
-            LANDLOCK_ACCESS_FS_TRUNCATE
+            LINUX_LANDLOCK_ACCESS_FS_TRUNCATE
         } else {
             0
         })
@@ -16126,7 +16139,7 @@ fn linux_mkdirat<I: LoadedIo>(
         proc,
         services.as_deref_mut(),
         norm,
-        LANDLOCK_ACCESS_FS_MAKE_DIR,
+        LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR,
     ) {
         return Ok(errno);
     }
@@ -16278,7 +16291,7 @@ fn linux_set_mode<I: LoadedIo>(
         proc,
         services.as_deref_mut(),
         norm,
-        LANDLOCK_ACCESS_FS_WRITE_FILE,
+        LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE,
     ) {
         return errno;
     }
@@ -16380,9 +16393,9 @@ fn linux_unlinkat<I: LoadedIo>(
         services.as_deref_mut(),
         norm,
         if remove_dir {
-            LANDLOCK_ACCESS_FS_REMOVE_DIR
+            LINUX_LANDLOCK_ACCESS_FS_REMOVE_DIR
         } else {
-            LANDLOCK_ACCESS_FS_REMOVE_FILE
+            LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE
         },
     ) {
         return Ok(errno);
@@ -16581,7 +16594,7 @@ fn linux_renameat<I: LoadedIo>(
         proc,
         services.as_deref_mut(),
         old_norm,
-        LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_REFER,
+        LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE | LINUX_LANDLOCK_ACCESS_FS_REFER,
     ) {
         return Ok(errno);
     }
@@ -16589,7 +16602,7 @@ fn linux_renameat<I: LoadedIo>(
         proc,
         services.as_deref_mut(),
         new_norm,
-        LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_REFER,
+        LINUX_LANDLOCK_ACCESS_FS_MAKE_REG | LINUX_LANDLOCK_ACCESS_FS_REFER,
     ) {
         return Ok(errno);
     }
@@ -17256,7 +17269,10 @@ fn linux_landlock_create_ruleset(
     } else {
         0
     };
-    if (handled_fs == 0 && handled_net == 0) || (handled_net & !3) != 0 {
+    if (handled_fs == 0 && handled_net == 0)
+        || (handled_fs & !supported_landlock_fs_mask()) != 0
+        || (handled_net & !3) != 0
+    {
         return Ok(-LINUX_EINVAL);
     }
     let Some(slot) = proc
@@ -19898,9 +19914,12 @@ fn linux_exec_file<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..len]) else {
         return Ok(Err(-LINUX_ENOENT));
     };
-    if let Err(errno) =
-        linux_landlock_check_path(proc, Some(&mut *services), norm, LANDLOCK_ACCESS_FS_EXECUTE)
-    {
+    if let Err(errno) = linux_landlock_check_path(
+        proc,
+        Some(&mut *services),
+        norm,
+        LINUX_LANDLOCK_ACCESS_FS_EXECUTE,
+    ) {
         return Ok(Err(errno));
     }
     let stat = match linux_resolve_stat(proc, Some(&mut *services), norm, budget) {
@@ -26532,6 +26551,136 @@ mod tests {
                 Seen::Retire,
             ]
         );
+
+        // fos-nv14d: verify generated LANDLOCK_ACCESS_FS_* path-based enforcement
+        // (unknown handled_fs bit -> -EINVAL; legal READ_FILE under /data/sandbox allowed;
+        // ungranted WRITE_FILE under /data/sandbox denied; outside path denied) on BOTH ISAs!
+        let mut ll_elf = three_segment_elf(62, 6);
+        ll_elf.resize(0x2000 + 4096, 0);
+        ll_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&4096u64.to_le_bytes());
+        ll_elf[64 + 56 * 2 + 40..64 + 56 * 2 + 48].copy_from_slice(&0x2000u64.to_le_bytes());
+        let ll_file = 0x2000usize;
+        let ll_va = WINDOW.base + 0x2000;
+        let mut ll_cur = 0usize;
+        let mut put_ll = |raw: &[u8]| -> u64 {
+            ll_cur = (ll_cur + 7) & !7;
+            let va = ll_va + ll_cur as u64;
+            ll_elf[ll_file + ll_cur..ll_file + ll_cur + raw.len()].copy_from_slice(raw);
+            ll_cur += raw.len();
+            va
+        };
+        let ll_p_sandbox = put_ll(b"/data/sandbox\0");
+        let ll_p_ok = put_ll(b"/data/sandbox/ok.txt\0");
+        let ll_p_outside = put_ll(b"/data/secret/api.key\0");
+        let mut ll_bad_attr = [0u8; 16];
+        ll_bad_attr[0..8].copy_from_slice(&(1u64 << 60).to_le_bytes());
+        let ll_va_bad_attr = put_ll(&ll_bad_attr);
+        let mut ll_rw_attr = [0u8; 16];
+        let handled_rw = LINUX_LANDLOCK_ACCESS_FS_READ_FILE | LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE;
+        ll_rw_attr[0..8].copy_from_slice(&handled_rw.to_le_bytes());
+        let ll_va_rw_attr = put_ll(&ll_rw_attr);
+        let mut ll_ro_rule = [0u8; 16];
+        ll_ro_rule[0..8].copy_from_slice(&LINUX_LANDLOCK_ACCESS_FS_READ_FILE.to_le_bytes());
+        ll_ro_rule[8..12].copy_from_slice(&4i32.to_le_bytes()); // fd 4 = /data/sandbox
+        let ll_va_ro_rule = put_ll(&ll_ro_rule);
+        for (ll_isa, nr_prctl, nr_openat, nr_close, nr_exit_grp, o_dir) in [
+            (
+                TargetIsa::X86_64,
+                157u64,
+                257u64,
+                3u64,
+                231u64,
+                linux_abi::x86_64::open::O_DIRECTORY,
+            ),
+            (
+                TargetIsa::Aarch64,
+                167u64,
+                56u64,
+                57u64,
+                94u64,
+                linux_abi::aarch64::open::O_DIRECTORY,
+            ),
+        ] {
+            let mut elf_isa = ll_elf.clone();
+            elf_isa[18..20].copy_from_slice(
+                &(if ll_isa == TargetIsa::X86_64 {
+                    62u16
+                } else {
+                    183u16
+                })
+                .to_le_bytes(),
+            );
+            let (lr, lseen, _) = boot_linux(
+                &elf_isa,
+                ll_isa,
+                &[
+                    lsys(
+                        nr_prctl,
+                        [LINUX_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0],
+                        None,
+                        false,
+                    ),
+                    // Unknown handled_fs bit must fail closed with -EINVAL.
+                    lsys(444, [ll_va_bad_attr, 16, 0, 0, 0, 0], None, false),
+                    // Create ruleset handling READ_FILE | WRITE_FILE -> fd 3.
+                    lsys(444, [ll_va_rw_attr, 16, 0, 0, 0, 0], None, false),
+                    // Open /data/sandbox directory -> fd 4.
+                    lsys(
+                        nr_openat,
+                        [at_fdcwd, ll_p_sandbox, o_dir, 0, 0, 0],
+                        None,
+                        false,
+                    ),
+                    // Grant ONLY READ_FILE under /data/sandbox.
+                    lsys(
+                        445,
+                        [3, LINUX_LANDLOCK_RULE_PATH_BENEATH, ll_va_ro_rule, 0, 0, 0],
+                        None,
+                        false,
+                    ),
+                    lsys(446, [3, 0, 0, 0, 0, 0], None, false),
+                    lsys(nr_close, [4, 0, 0, 0, 0, 0], None, false),
+                    lsys(nr_close, [3, 0, 0, 0, 0, 0], None, false),
+                    // Legal access: O_RDONLY on /data/sandbox/ok.txt -> fd 3.
+                    lsys(nr_openat, [at_fdcwd, ll_p_ok, 0, 0, 0, 0], None, false),
+                    lsys(nr_close, [3, 0, 0, 0, 0, 0], None, false),
+                    // Denied right: O_WRONLY on /data/sandbox/ok.txt -> -EACCES.
+                    lsys(
+                        nr_openat,
+                        [at_fdcwd, ll_p_ok, LINUX_O_WRONLY, 0, 0, 0],
+                        None,
+                        false,
+                    ),
+                    // Denied path: O_RDONLY on /data/secret/api.key -> -EACCES.
+                    lsys(nr_openat, [at_fdcwd, ll_p_outside, 0, 0, 0, 0], None, false),
+                    lsys(nr_exit_grp, [0; 6], Some(0), false),
+                ],
+                false,
+                Some(&mut i_io),
+                None,
+            );
+            assert_eq!(lr, Ok(()), "landlock fs check failed for {ll_isa:?}");
+            assert_eq!(
+                lseen,
+                [
+                    Seen::Start,
+                    Seen::Linux(0),
+                    Seen::Linux((-LINUX_EINVAL) as u64),
+                    Seen::Linux(3),
+                    Seen::Linux(4),
+                    Seen::Linux(0),
+                    Seen::Linux(0),
+                    Seen::Linux(0),
+                    Seen::Linux(0),
+                    Seen::Linux(3),
+                    Seen::Linux(0),
+                    Seen::Linux((-LINUX_EACCES) as u64),
+                    Seen::Linux((-LINUX_EACCES) as u64),
+                    Seen::Retire,
+                ],
+                "landlock fs transitions mismatch for {ll_isa:?}"
+            );
+        }
 
         // Track J: Live Bet B5 (AtlasReplica rebuilt from on-disk FOSWIT01),
         // Live Bet B6 (McpGateway + SessionRuntime via /dev/mcp & /proc/self/{atlas,mcp,session}),

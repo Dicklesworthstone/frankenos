@@ -136,6 +136,18 @@ SECCOMP_FLAG = ("SECCOMP_FILTER_FLAG_TSYNC",)
 AUDIT = ("AUDIT_ARCH",)
 LANDLOCK_FLAG = ("LANDLOCK_CREATE_RULESET_VERSION",)
 LANDLOCK_RULE = ("LANDLOCK_RULE_PATH_BENEATH", "LANDLOCK_RULE_NET_PORT")
+LANDLOCK_ACCESS_FS = (
+    "LANDLOCK_ACCESS_FS_EXECUTE",
+    "LANDLOCK_ACCESS_FS_WRITE_FILE",
+    "LANDLOCK_ACCESS_FS_READ_FILE",
+    "LANDLOCK_ACCESS_FS_READ_DIR",
+    "LANDLOCK_ACCESS_FS_REMOVE_DIR",
+    "LANDLOCK_ACCESS_FS_REMOVE_FILE",
+    "LANDLOCK_ACCESS_FS_MAKE_DIR",
+    "LANDLOCK_ACCESS_FS_MAKE_REG",
+    "LANDLOCK_ACCESS_FS_REFER",
+    "LANDLOCK_ACCESS_FS_TRUNCATE",
+)
 DIRENT = ("DT_CHR", "DT_DIR", "DT_REG")
 FCNTL = ("F_DUPFD", "F_GETFD", "F_SETFD", "F_GETFL", "F_SETFL", "F_DUPFD_CLOEXEC")
 FD_FLAG = ("FD_CLOEXEC",)
@@ -1364,13 +1376,17 @@ def observe_prctl_seccomp_audit(lib, table, errnos):
     return pr_map, sec_map, sec_flag_map, {"AUDIT_ARCH": audit_arch}
 
 
-def observe_landlock(lib, table):
-    # Discover LANDLOCK_CREATE_RULESET_VERSION and rule types via strace inject, then verify live!
+def observe_landlock(lib, table, pr_map, errnos):
+    # Discover LANDLOCK_CREATE_RULESET_VERSION, rule types, and all ten LANDLOCK_ACCESS_FS_* bits
+    # via strace fault-injection decode, then verify every bit via live Landlock kernel enforcement!
     code = (
-        f"import ctypes\n"
+        f"import ctypes, struct\n"
         f"lib = ctypes.CDLL(None, use_errno=True); lib.syscall.restype = ctypes.c_long\n"
         f"for b in range(8):\n"
         f"  lib.syscall(ctypes.c_long({table['landlock_create_ruleset']}), ctypes.c_void_p(0), ctypes.c_long(0), ctypes.c_long(1 << b))\n"
+        f"for b in range(20):\n"
+        f"  buf = ctypes.create_string_buffer(struct.pack('<QQ', 1 << b, 0))\n"
+        f"  lib.syscall(ctypes.c_long({table['landlock_create_ruleset']}), ctypes.c_void_p(ctypes.addressof(buf)), ctypes.c_long(16), ctypes.c_long(0))\n"
         f"for rt in range(1, 8):\n"
         f"  lib.syscall(ctypes.c_long({table['landlock_add_rule']}), ctypes.c_long(-1), ctypes.c_long(rt), ctypes.c_void_p(0), ctypes.c_long(0))\n"
     )
@@ -1383,24 +1399,37 @@ def observe_landlock(lib, table):
     require(proc.returncode == 0, "landlock_scan_failed")
     cr_lines = [ln for ln in proc.stderr.splitlines() if "(INJECTED)" in ln and "landlock_create_ruleset(" in ln]
     ar_lines = [ln for ln in proc.stderr.splitlines() if "(INJECTED)" in ln and "landlock_add_rule(" in ln]
-    require(len(cr_lines) == 8 and len(ar_lines) == 7, "landlock_scan_count")
-    ver_flag = next((1 << i for i, ln in enumerate(cr_lines) if "LANDLOCK_CREATE_RULESET_VERSION" in ln), None)
+    require(len(cr_lines) == 28 and len(ar_lines) == 7, "landlock_scan_count")
+    ver_lines = cr_lines[:8]
+    fs_lines = cr_lines[8:]
+    ver_flag = next((1 << i for i, ln in enumerate(ver_lines) if "LANDLOCK_CREATE_RULESET_VERSION" in ln), None)
     path_rule = next((i + 1 for i, ln in enumerate(ar_lines) if "LANDLOCK_RULE_PATH_BENEATH" in ln), None)
     net_rule = next((i + 1 for i, ln in enumerate(ar_lines) if "LANDLOCK_RULE_NET_PORT" in ln), None)
     require(ver_flag is not None and path_rule is not None and net_rule is not None, "landlock_scan_missing")
-    # Second witness: live landlock_create_ruleset(NULL, 0, ver_flag) returns ABI version >= 1,
-    # and creating a ruleset + adding path & net rules succeeds on Linux 6.12!
+    access_fs = {}
+    for name in LANDLOCK_ACCESS_FS:
+        hits = [1 << i for i, ln in enumerate(fs_lines) if re.search(rf"\b{name}\b", ln)]
+        require(len(hits) == 1, f"landlock_fs_scan_{name}")
+        access_fs[name] = hits[0]
+    require(
+        len(set(access_fs.values())) == len(LANDLOCK_ACCESS_FS)
+        and all(single_bit(v) for v in access_fs.values()),
+        "landlock_fs_bits",
+    )
+    # Second witness: live landlock_create_ruleset(NULL, 0, ver_flag) returns ABI version >= 3,
+    # creating a ruleset + adding path & net rules succeeds, and each of the ten filesystem rights
+    # denies the matching operation when unhandled/ungranted and permits it once granted via PATH_BENEATH.
     abi = lib.syscall(ctypes.c_long(table["landlock_create_ruleset"]), ctypes.c_void_p(0), ctypes.c_long(0), ctypes.c_long(ver_flag))
-    require(abi >= 1, "landlock_version_live")
-    # Create ruleset handling read_file (bit 2 = 4) and bind_tcp (bit 0 = 1)
-    attr = ctypes.create_string_buffer(struct.pack("<QQ", 4, 1))
+    require(abi >= 3, "landlock_version_live")
+    read_file_bit = access_fs["LANDLOCK_ACCESS_FS_READ_FILE"]
+    attr = ctypes.create_string_buffer(struct.pack("<QQ", read_file_bit, 1))
     rs = lib.syscall(ctypes.c_long(table["landlock_create_ruleset"]), ctypes.c_void_p(ctypes.addressof(attr)), ctypes.c_long(16), ctypes.c_long(0))
     require(rs >= 0, "landlock_ruleset_live")
     try:
         with tempfile.TemporaryDirectory() as td:
             dfd = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                pb = ctypes.create_string_buffer(struct.pack("<Qi", 4, dfd))
+                pb = ctypes.create_string_buffer(struct.pack("<Qi", read_file_bit, dfd))
                 require(lib.syscall(ctypes.c_long(table["landlock_add_rule"]), ctypes.c_long(rs),
                                     ctypes.c_long(path_rule), ctypes.c_void_p(ctypes.addressof(pb)), ctypes.c_long(0)) == 0,
                         "landlock_path_live")
@@ -1413,9 +1442,148 @@ def observe_landlock(lib, table):
                     "landlock_net_live")
     finally:
         os.close(int(rs))
+
+    def run_ll(handled_fs, grant_dir, grant_fs, action):
+        def work():
+            require(
+                lib.syscall(
+                    ctypes.c_long(table["prctl"]),
+                    ctypes.c_long(pr_map["PR_SET_NO_NEW_PRIVS"]),
+                    ctypes.c_long(1),
+                    ctypes.c_long(0),
+                    ctypes.c_long(0),
+                    ctypes.c_long(0),
+                ) == 0,
+                "ll_nnp",
+            )
+            a = ctypes.create_string_buffer(struct.pack("<QQ", handled_fs, 0))
+            rfd = lib.syscall(
+                ctypes.c_long(table["landlock_create_ruleset"]),
+                ctypes.c_void_p(ctypes.addressof(a)),
+                ctypes.c_long(16),
+                ctypes.c_long(0),
+            )
+            require(rfd >= 0, "ll_rs")
+            try:
+                if grant_dir is not None and grant_fs != 0:
+                    dfd = os.open(grant_dir, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        p = ctypes.create_string_buffer(struct.pack("<Qi", grant_fs, dfd))
+                        require(
+                            lib.syscall(
+                                ctypes.c_long(table["landlock_add_rule"]),
+                                ctypes.c_long(rfd),
+                                ctypes.c_long(path_rule),
+                                ctypes.c_void_p(ctypes.addressof(p)),
+                                ctypes.c_long(0),
+                            ) == 0,
+                            "ll_add",
+                        )
+                    finally:
+                        os.close(dfd)
+                require(
+                    lib.syscall(
+                        ctypes.c_long(table["landlock_restrict_self"]),
+                        ctypes.c_long(rfd),
+                        ctypes.c_long(0),
+                    ) == 0,
+                    "ll_restrict",
+                )
+            finally:
+                os.close(int(rfd))
+            try:
+                action()
+                return 0
+            except OSError as error:
+                return error.errno
+        return isolated(work)
+
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "run_true")
+        shutil.copy2("/bin/busybox", exe)
+        os.chmod(exe, 0o755)
+        def do_exec():
+            r_fd, w_fd = os.pipe()
+            fcntl.fcntl(w_fd, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
+            gpid = os.fork()
+            if gpid == 0:
+                os.close(r_fd)
+                try:
+                    os.execv(exe, ["true"])
+                except OSError as err:
+                    os.write(w_fd, str(err.errno).encode())
+                os._exit(127)
+            os.close(w_fd)
+            err_data = os.read(r_fd, 32)
+            os.close(r_fd)
+            _, st = os.waitpid(gpid, 0)
+            if err_data:
+                raise OSError(int(err_data.decode()), "exec_denied")
+            require(os.waitstatus_to_exitcode(st) == 0, "ll_exec_exit")
+        bit_exec = access_fs["LANDLOCK_ACCESS_FS_EXECUTE"]
+        require(run_ll(bit_exec, None, 0, do_exec) == errnos["EACCES"], "ll_deny_EXECUTE")
+        require(run_ll(bit_exec, "/", bit_exec, do_exec) == 0, "ll_allow_EXECUTE")
+
+        wf = os.path.join(td, "wf")
+        Path(wf).write_bytes(b"abc")
+        bit_wf = access_fs["LANDLOCK_ACCESS_FS_WRITE_FILE"]
+        require(run_ll(bit_wf, None, 0, lambda: os.close(os.open(wf, os.O_WRONLY))) == errnos["EACCES"], "ll_deny_WRITE_FILE")
+        require(run_ll(bit_wf, td, bit_wf, lambda: os.close(os.open(wf, os.O_WRONLY))) == 0, "ll_allow_WRITE_FILE")
+
+        rf = os.path.join(td, "rf")
+        Path(rf).write_bytes(b"abc")
+        bit_rf = access_fs["LANDLOCK_ACCESS_FS_READ_FILE"]
+        require(run_ll(bit_rf, None, 0, lambda: os.close(os.open(rf, os.O_RDONLY))) == errnos["EACCES"], "ll_deny_READ_FILE")
+        require(run_ll(bit_rf, td, bit_rf, lambda: os.close(os.open(rf, os.O_RDONLY))) == 0, "ll_allow_READ_FILE")
+
+        bit_rd = access_fs["LANDLOCK_ACCESS_FS_READ_DIR"]
+        require(run_ll(bit_rd, None, 0, lambda: os.close(os.open(td, os.O_RDONLY | os.O_DIRECTORY))) == errnos["EACCES"], "ll_deny_READ_DIR")
+        require(run_ll(bit_rd, td, bit_rd, lambda: os.close(os.open(td, os.O_RDONLY | os.O_DIRECTORY))) == 0, "ll_allow_READ_DIR")
+
+        rmd = os.path.join(td, "rmd")
+        os.mkdir(rmd)
+        bit_rmd = access_fs["LANDLOCK_ACCESS_FS_REMOVE_DIR"]
+        require(run_ll(bit_rmd, None, 0, lambda: os.rmdir(rmd)) == errnos["EACCES"], "ll_deny_REMOVE_DIR")
+        require(run_ll(bit_rmd, td, bit_rmd, lambda: os.rmdir(rmd)) == 0, "ll_allow_REMOVE_DIR")
+
+        rmf = os.path.join(td, "rmf")
+        Path(rmf).write_bytes(b"x")
+        bit_rmf = access_fs["LANDLOCK_ACCESS_FS_REMOVE_FILE"]
+        require(run_ll(bit_rmf, None, 0, lambda: os.unlink(rmf)) == errnos["EACCES"], "ll_deny_REMOVE_FILE")
+        require(run_ll(bit_rmf, td, bit_rmf, lambda: os.unlink(rmf)) == 0, "ll_allow_REMOVE_FILE")
+
+        mkd = os.path.join(td, "mkd")
+        bit_mkd = access_fs["LANDLOCK_ACCESS_FS_MAKE_DIR"]
+        require(run_ll(bit_mkd, None, 0, lambda: os.mkdir(mkd)) == errnos["EACCES"], "ll_deny_MAKE_DIR")
+        require(run_ll(bit_mkd, td, bit_mkd, lambda: os.mkdir(mkd)) == 0, "ll_allow_MAKE_DIR")
+
+        mkr = os.path.join(td, "mkr")
+        bit_mkr = access_fs["LANDLOCK_ACCESS_FS_MAKE_REG"]
+        require(run_ll(bit_mkr, None, 0, lambda: os.close(os.open(mkr, os.O_WRONLY | os.O_CREAT, 0o600))) == errnos["EACCES"], "ll_deny_MAKE_REG")
+        require(run_ll(bit_mkr, td, bit_mkr, lambda: os.close(os.open(mkr, os.O_WRONLY | os.O_CREAT, 0o600))) == 0, "ll_allow_MAKE_REG")
+
+        rsrc = os.path.join(td, "rsrc")
+        rdst = os.path.join(td, "rdst")
+        os.mkdir(rsrc)
+        os.mkdir(rdst)
+        sf = os.path.join(rsrc, "f")
+        df = os.path.join(rdst, "f")
+        Path(sf).write_bytes(b"x")
+        bit_ref = access_fs["LANDLOCK_ACCESS_FS_REFER"]
+        ref_base = bit_rmf | bit_mkr
+        require(run_ll(ref_base | bit_ref, td, ref_base, lambda: os.rename(sf, df)) == errno.EXDEV, "ll_deny_REFER")
+        require(run_ll(ref_base | bit_ref, td, ref_base | bit_ref, lambda: os.rename(sf, df)) == 0, "ll_allow_REFER")
+
+        tf = os.path.join(td, "tf")
+        Path(tf).write_bytes(b"abcd")
+        bit_tr = access_fs["LANDLOCK_ACCESS_FS_TRUNCATE"]
+        require(run_ll(bit_tr, None, 0, lambda: os.truncate(tf, 0)) == errnos["EACCES"], "ll_deny_TRUNCATE")
+        require(run_ll(bit_tr, td, bit_tr, lambda: os.truncate(tf, 0)) == 0, "ll_allow_TRUNCATE")
+
     return (
         {"LANDLOCK_CREATE_RULESET_VERSION": ver_flag},
         {"LANDLOCK_RULE_PATH_BENEATH": path_rule, "LANDLOCK_RULE_NET_PORT": net_rule},
+        access_fs,
     )
 
 
@@ -2289,7 +2457,7 @@ def observe():
     eventfd_vals = observe_eventfd_flag(lib, table)
     clock_vals, timer_flag_vals, timerfd_flag_vals = observe_clock(lib, table)
     prctl_vals, seccomp_vals, seccomp_flag_vals, audit_vals = observe_prctl_seccomp_audit(lib, table, errnos)
-    landlock_flag_vals, landlock_rule_vals = observe_landlock(lib, table)
+    landlock_flag_vals, landlock_rule_vals, landlock_access_fs_vals = observe_landlock(lib, table, prctl_vals, errnos)
     dirent_vals = observe_dirent(lib, table)
     fcntl_vals = observe_fcntl(lib, table)
     (signal_vals, sigmask_vals, sig_handler_vals, sa_flag_vals, si_code_vals, ss_flag_vals, sigaction_vals,
@@ -2324,6 +2492,7 @@ def observe():
         audit=audit_vals,
         landlock_flag=landlock_flag_vals,
         landlock_rule=landlock_rule_vals,
+        landlock_access_fs=landlock_access_fs_vals,
         dirent=dirent_vals,
         fcntl=fcntl_vals,
         fd_flag=fd_flag_vals,

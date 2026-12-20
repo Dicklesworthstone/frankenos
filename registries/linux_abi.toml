@@ -779,6 +779,86 @@ aarch64_value = 2
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_EXECUTE"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_WRITE_FILE"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_READ_FILE"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_READ_DIR"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_REMOVE_DIR"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_REMOVE_FILE"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_MAKE_DIR"
+x86_64_value = 128
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 128
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_MAKE_REG"
+x86_64_value = 256
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 256
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_REFER"
+x86_64_value = 8192
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8192
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_TRUNCATE"
+x86_64_value = 16384
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16384
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "dirent"
 name = "DT_CHR"
 x86_64_value = 2

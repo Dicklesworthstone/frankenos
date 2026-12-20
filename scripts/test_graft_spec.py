@@ -53,6 +53,7 @@ def constant_flags(isa):
         "audit": constant_probe.AUDIT,
         "landlock_flag": constant_probe.LANDLOCK_FLAG,
         "landlock_rule": constant_probe.LANDLOCK_RULE,
+        "landlock_access_fs": constant_probe.LANDLOCK_ACCESS_FS,
         "dirent": constant_probe.DIRENT,
         "fcntl": constant_probe.FCNTL,
         "fd_flag": constant_probe.FD_FLAG,
@@ -98,6 +99,7 @@ CONSTANT_TYPES = {
     "audit": "u32",
     "landlock_flag": "u64",
     "landlock_rule": "u64",
+    "landlock_access_fs": "u64",
     "dirent": "u8",
     "fcntl": "u64",
     "fd_flag": "u64",
@@ -387,6 +389,7 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
         "linux_abi::aarch64::layout::stat",
         "linux_abi::x86_64::audit::AUDIT_ARCH",
         "linux_abi::aarch64::audit::AUDIT_ARCH",
+        "landlock_access_fs::{",
     ):
         if needle not in nucleus_text:
             found.append(f"missing {needle}")
@@ -1064,7 +1067,27 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, expected_missing):
                         gen.validate_and_extract(rows, isa)
         self.assertEqual(observed["x86_64"]["errno"], observed["aarch64"]["errno"])
+        self.assertEqual(observed["x86_64"]["landlock_access_fs"], observed["aarch64"]["landlock_access_fs"])
         self.assertNotEqual(observed["x86_64"]["syscalls"], observed["aarch64"]["syscalls"])
+        # fos-nv14d: duplicate, wrongly grouped, wrong-architecture, and missing Landlock FS right controls.
+        ll_idx = next(
+            i for i, r in enumerate(self.rows["flags"])
+            if r["group"] == "landlock_access_fs" and r["name"] == "LANDLOCK_ACCESS_FS_READ_FILE"
+        )
+        dup_rows = copy.deepcopy(self.rows)
+        dup_rows["flags"].append(copy.deepcopy(self.rows["flags"][ll_idx]))
+        for isa in ARCHES:
+            with self.assertRaisesRegex(gen.ValidationError, "flags.landlock_access_fs.LANDLOCK_ACCESS_FS_READ_FILE .*DuplicateFlag"):
+                gen.validate_and_extract(dup_rows, isa)
+        with self.assertRaisesRegex(ValueError, "wrong constant flags inventory"):
+            check_registry(dup_rows)
+        wrong_group = copy.deepcopy(self.rows)
+        wrong_group["flags"][ll_idx]["group"] = "landlock_flag"
+        for isa in ARCHES:
+            with self.assertRaisesRegex(gen.ValidationError, "flags.landlock_flag.LANDLOCK_ACCESS_FS_READ_FILE .*UntraceableConstant"):
+                gen.validate_and_extract(wrong_group, isa)
+        with self.assertRaisesRegex(ValueError, "wrong constant landlock_access_fs.LANDLOCK_ACCESS_FS_READ_FILE"):
+            check_registry(wrong_group)
 
     def test_constant_observation_rechecks_its_own_derivation(self):
         import tempfile
@@ -1077,6 +1100,10 @@ class GraftSpec(unittest.TestCase):
 
         cases = (
             corrupt(lambda d: d["aarch64"]["poll"].update(POLLIN=3)),
+            corrupt(lambda d: d["aarch64"]["landlock_access_fs"].update(LANDLOCK_ACCESS_FS_READ_FILE=3)),
+            corrupt(lambda d: d["aarch64"]["landlock_access_fs"].update(LANDLOCK_ACCESS_FS_WRITE_FILE=d["aarch64"]["landlock_access_fs"]["LANDLOCK_ACCESS_FS_EXECUTE"])),
+            corrupt(lambda d: d["aarch64"]["landlock_access_fs"].update(LANDLOCK_ACCESS_FS_TRUNCATE=1 << 64)),
+            corrupt(lambda d: d["aarch64"]["landlock_access_fs"].pop("LANDLOCK_ACCESS_FS_REFER")),
             corrupt(lambda d: d["aarch64"]["open"].update(O_TRUNC=d["aarch64"]["open"]["O_CREAT"])),
             corrupt(lambda d: d["aarch64"]["errno"].update(EPERM=d["aarch64"]["errno"]["ENOENT"])),
             corrupt(lambda d: d["aarch64"]["errno"].pop("ENOSYS")),
@@ -1097,8 +1124,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 191)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 188)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 201)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 198)
             finally:
                 gen.CONSTANT_OBSERVATIONS = saved
 
@@ -1291,6 +1318,9 @@ class GraftSpec(unittest.TestCase):
             ("\nconst LINUX_O_DIRECTORY: u64 = 0x10000;\n", "LINUX_O_DIRECTORY"),
             ("\nconst ARCH_SET_FS: u64 = 0x1002;\n", "ARCH_SET_FS"),
             ("\nconst EBADF: i64 = 9;\n", "EBADF"),
+            ("\nconst LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;\n", "LANDLOCK_ACCESS_FS_READ_FILE"),
+            ("\nconst LINUX_LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;\n", "LINUX_LANDLOCK_ACCESS_FS_TRUNCATE"),
+            ("\npub(crate) const LANDLOCK_FS_ALIAS: u64 = 1 << 0;\n", "LANDLOCK_FS_ALIAS"),
             ("\nenum LinuxSyscall { Read }\n", "handwritten LinuxSyscall enum"),
             ("\n// (TargetIsa::X86_64, 257) => openat\n", "numbered dispatch"),
         ):
@@ -1301,6 +1331,7 @@ class GraftSpec(unittest.TestCase):
             "linux_abi::aarch64::lookup(nr)",
             "linux_abi::aarch64::open::O_DIRECTORY",
             "linux_abi::aarch64::layout::epoll_event::STRIDE",
+            "landlock_access_fs::{",
         ):
             hits = boot_consumer_bypasses(nucleus_override=text.replace(removed, "0"))
             self.assertIn(f"missing {removed}", hits)
