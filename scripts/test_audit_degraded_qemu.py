@@ -215,7 +215,9 @@ def verify_arch(
         elif mode == "ignore":
             expected_fail = f"FOS_BOOT:ready arch={arch} attempt={attempt} reason=audit_degraded_ignored fail"
             previous = list(lab06.REQUIRED_STAGES[:-1])
-            if judged.get("error_code") != "BootStageFailed" or judged.get("stages_passed") != previous:
+            if res["returncode"] != 0:
+                failure = f"unexpected QEMU returncode {res['returncode']}"
+            elif judged.get("error_code") != "BootStageFailed" or judged.get("stages_passed") != previous:
                 failure = (
                     f"expected BootStageFailed after {previous}, got "
                     f"{judged.get('error_code')} / {judged.get('stages_passed')}"

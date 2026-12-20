@@ -286,7 +286,7 @@ def run_suite(run: Cases) -> None:
     )
 
     # 12. `fos-abb`: C5 exit-2 unavailable check on missing crashpack + clean repeat from fresh dir.
-    subprocess.run(
+    emit_proc = subprocess.run(
         [str(run.binary), "crashpack-emit", str(cp_repeat), "--padding", "20"],
         check=False,
         capture_output=True,
@@ -298,7 +298,9 @@ def run_suite(run: Cases) -> None:
         b"missing-crashpack-exit-2",
         2,
         {"status": "unavailable", "code": "IO_ERROR"},
-        lambda _p: None if (cp_repeat / "manifest.txt").is_file() else "clean repeat emit failed",
+        lambda _p, rc=emit_proc.returncode: None
+        if rc == 0 and (cp_repeat / "manifest.txt").is_file()
+        else f"clean repeat emit failed (rc={rc})",
     )
 
 

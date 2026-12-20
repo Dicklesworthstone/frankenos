@@ -418,7 +418,13 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
             status, reason = "failed", str(exc)
         except Unavailable as exc:
             reason = str(exc)
-        except (subprocess.TimeoutExpired, OSError):
+        except subprocess.TimeoutExpired as exc:
+            out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", errors="replace")
+            err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", errors="replace")
+            leaked = canary.encode() in out_b or canary.encode() in err_b
+            status = "failed"
+            reason = "canary leaked" if leaked else "subject timed out"
+        except OSError:
             reason = "subject or fixture unavailable"
         events.append(
             dict(

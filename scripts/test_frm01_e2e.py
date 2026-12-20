@@ -613,6 +613,9 @@ def main(argv: list[str] | None = None) -> int:
     except (Invalid, Unavailable):
         print(json.dumps({"status": "failed", "reason": "invalid evidence", "qualifies_qemu_boot": False}))
         return 1
+    except subprocess.TimeoutExpired:
+        print(json.dumps({"status": "failed", "reason": "checker timed out", "qualifies_qemu_boot": False}))
+        return 1
     except (OSError, subprocess.SubprocessError):
         print(json.dumps({"status": "did-not-run", "reason": "checker or new evidence path unavailable",
                           "qualifies_qemu_boot": False}))

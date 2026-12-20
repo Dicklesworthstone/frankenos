@@ -490,7 +490,9 @@ class Attempt:
             if binary == "spark-replay":
                 return subprocess.run(["./spark-replay", *args], timeout=30, check=False, **options)
             raise ValueError("unknown LAB.02 executable")
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except subprocess.TimeoutExpired as error:
+            self.check(binary, "process completed", type(error).__name__, missing=False)
+        except OSError as error:
             self.check(binary, "process completed", type(error).__name__, missing=True)
 
     def focused(self, tests):

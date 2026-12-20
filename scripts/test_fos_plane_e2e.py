@@ -1911,10 +1911,14 @@ def main() -> int:
         }
         rendered = json.dumps(report, indent=2, sort_keys=True)
         if any(secret and secret in rendered for secret in redactions):
-            errors.append("redaction violation: raw key or private edit content appeared in report")
-            report["status"] = "failed"
-            report["errors"] = errors
-            print(json.dumps(report, indent=2, sort_keys=True))
+            sanitized = {
+                "run": run_id,
+                "tree": args.tree,
+                "evidence_class": "Hosted",
+                "status": "failed",
+                "errors": ["redaction violation: raw key or private edit content appeared in report"],
+            }
+            print(json.dumps(sanitized, indent=2, sort_keys=True))
             return 1
         print(rendered)
         return rc
@@ -2311,23 +2315,26 @@ def main() -> int:
                 errors.append(f"graph query 1 failed: {r_g1.stderr!r}")
             else:
                 g1_d = json.loads(r_g1.stdout).get("data", {})
-                run_fos(
+                r_gmut = run_fos(
                     fos_bin,
                     nerve_sock,
                     "fos graph add-node sec-mid secret-e2e broker && fos graph add-edge init.supervisor sec-mid delegates secret-e2e",
                 )
-                r_g2 = run_fos(fos_bin, nerve_sock, "fos graph query init.supervisor --scope public --json")
-                if r_g2.returncode != 0:
-                    errors.append(f"graph query 2 failed: {r_g2.stderr!r}")
+                if r_gmut.returncode != 0:
+                    errors.append(f"graph secret mutation failed: rc={r_gmut.returncode} err={r_gmut.stderr!r}")
                 else:
-                    g2_d = json.loads(r_g2.stdout).get("data", {})
-                    results["graph_non_interference"] = (
-                        g1_d.get("digest") == g2_d.get("digest")
-                        and g1_d.get("fuel_units") == g2_d.get("fuel_units")
-                        and g2_d.get("reference_equivalent") is True
-                    )
-                    if not results["graph_non_interference"]:
-                        errors.append(f"graph non-interference failed: g1={g1_d!r} g2={g2_d!r}")
+                    r_g2 = run_fos(fos_bin, nerve_sock, "fos graph query init.supervisor --scope public --json")
+                    if r_g2.returncode != 0:
+                        errors.append(f"graph query 2 failed: {r_g2.stderr!r}")
+                    else:
+                        g2_d = json.loads(r_g2.stdout).get("data", {})
+                        results["graph_non_interference"] = (
+                            g1_d.get("digest") == g2_d.get("digest")
+                            and g1_d.get("fuel_units") == g2_d.get("fuel_units")
+                            and g2_d.get("reference_equivalent") is True
+                        )
+                        if not results["graph_non_interference"]:
+                            errors.append(f"graph non-interference failed: g1={g1_d!r} g2={g2_d!r}")
 
             # 44-52. Live SEC.08 IdentityAuthority, STA.10/11 Anchors/Export+Restore, AGT.08/09 Exposure & Situation Capsules
             r_id = run_fos(
@@ -2406,10 +2413,14 @@ def main() -> int:
     }
     rendered = json.dumps(report, indent=2, sort_keys=True)
     if any(secret and secret in rendered for secret in redactions):
-        errors.append("redaction violation: raw key or private edit content appeared in report")
-        report["status"] = "failed"
-        report["errors"] = errors
-        print(json.dumps(report, indent=2, sort_keys=True))
+        sanitized = {
+            "run": run_id,
+            "tree": args.tree,
+            "evidence_class": "Hosted",
+            "status": "failed",
+            "errors": ["redaction violation: raw key or private edit content appeared in report"],
+        }
+        print(json.dumps(sanitized, indent=2, sort_keys=True))
         return 1
     print(rendered)
     return 0 if not errors else 1

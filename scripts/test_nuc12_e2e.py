@@ -657,8 +657,8 @@ def explore(bin_path: Path, canary: str, run_id: str) -> tuple[dict[str, Any], l
         if seed == 0 and not divergence:
             replay = subprocess.run([str(bin_path), "nuc12", "explore", *ops], cwd=str(ROOT),
                                     capture_output=True, check=False, timeout=30)
-            if replay.stdout != proc.stdout and first is None:
-                first = "seed 0 replay differs"
+            if (replay.returncode != 0 or replay.stdout != proc.stdout) and first is None:
+                first = f"seed 0 replay differs (rc={replay.returncode})"
             escapes = explore_fault_escapes(ops, payload["steps"])
     unexercised = [want for want in EXPLORE_REQUIRED if seen[want] == 0]
     if first is None and escapes:

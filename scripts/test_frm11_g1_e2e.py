@@ -111,10 +111,16 @@ def run_suite(run: Cases) -> None:
         lambda p: None if p.get("counterexample") else "missing counterexample",
     )
     for isa, expected_count in (("x86_64", 4), ("aarch64", 3)):
-        def check_rows(p: dict[str, Any], target_isa: str = isa) -> str | None:
+        def check_rows(
+            p: dict[str, Any], target_isa: str = isa, want_count: int = expected_count
+        ) -> str | None:
             rows = p.get("rows")
-            if not isinstance(rows, list) or not all(r.get("isa") == target_isa for r in rows):
-                return f"rows did not match isa={target_isa}"
+            if (
+                not isinstance(rows, list)
+                or len(rows) != want_count
+                or not all(isinstance(r, dict) and r.get("isa") == target_isa for r in rows)
+            ):
+                return f"rows did not match count={want_count} isa={target_isa}"
             return None
 
         run.case(

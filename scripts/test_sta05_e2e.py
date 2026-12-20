@@ -268,8 +268,34 @@ def main() -> int:
             try:
                 proc = subprocess.run(cmd, cwd=scratch, capture_output=True, env=env, input=fixture,
                                       check=False, timeout=30)
-            except (OSError, subprocess.TimeoutExpired):
+            except OSError:
                 continue  # Reconciled as unrun below.
+            except subprocess.TimeoutExpired as exc:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                leaked = canary in out_s or canary in err_s
+                by_embedding[emb]["failed"] += 1
+                expected = {"status": "passed", "embedding": emb, "scenario": scenario,
+                            "unit": unit, **expected_flags}
+                events.append({
+                    "run": run_id,
+                    "attempt": f"attempt-{attempt}",
+                    "step": len(events) + 1,
+                    "case": case_id,
+                    "unit": unit,
+                    "embedding": emb,
+                    "fixture": (hashlib.sha256(fixture).hexdigest() if fixture else
+                                ABC if args.g2 else hashlib.sha256(replay.encode()).hexdigest()),
+                    "expected": expected,
+                    "observed": {},
+                    "first_divergence": "canary leaked" if leaked else "subject timed out",
+                    "leaked_canary": leaked,
+                    "elapsed_ms": elapsed_ms,
+                    "replay_cmd": ("python3 -IB scripts/test_sta05_e2e.py --bin <depotd> --g2"
+                                   if args.g2 else replay),
+                })
+                continue
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             out = proc.stdout.decode("utf-8", errors="replace")
             err = proc.stderr.decode("utf-8", errors="replace")

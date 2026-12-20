@@ -253,7 +253,7 @@ def main() -> int:
             rc = 1
     if args.e2e:
         e2e_rc = run_e2e()
-        if e2e_rc != 0:
+        if e2e_rc == 1 or (e2e_rc != 0 and rc == 0):
             rc = e2e_rc
     return rc
 

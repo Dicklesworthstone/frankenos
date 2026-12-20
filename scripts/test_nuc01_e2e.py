@@ -665,10 +665,16 @@ def run_cli_case(binary: Path, name: str, args: list[str], canary: str = "") -> 
             timeout=120,
             env=env,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        leaked = bool(canary) and (canary in out_s or canary in err_s)
         return {
             "case": name,
-            "status": "did-not-run",
+            "command": [str(binary), *args],
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "status": "failed",
+            "reason": "canary leaked" if leaked else "did not finish within 120s",
             "returncode": None,
             "payload": None,
             "stderr": "did not finish within 120s",
@@ -738,7 +744,7 @@ def run_live_miri(target_dir: Path) -> dict:
     except subprocess.TimeoutExpired:
         return {
             "case": "live_miri_weak_memory",
-            "status": "did-not-run",
+            "status": "failed",
             "returncode": None,
             "stdout_tail": "",
             "stderr_tail": f"did not finish within {MIRI_TIMEOUT_S}s",
