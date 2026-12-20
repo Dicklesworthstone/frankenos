@@ -732,6 +732,34 @@ fn drv04_refusals_change_nothing() {
     assert_eq!(got, Err(NetError::Queue(QueueError::Full)));
     assert_eq!(full.nic.posted(), 0);
     assert!(r.nic.census() && full.nic.census());
+    // Mutating public `NicInfo::max_pairs` past `MAX_PAIRS` must never overflow `u16` or alias
+    // queue 0 in `pair_queues`, `control_queue`, or `Control::set_pairs`.
+    let mut cfg = [0u8; 12];
+    cfg[..6].copy_from_slice(&MAC);
+    cfg[6..8].copy_from_slice(&1u16.to_le_bytes());
+    cfg[8..10].copy_from_slice(&2u16.to_le_bytes());
+    cfg[10..12].copy_from_slice(&1500u16.to_le_bytes());
+    let mut info = NicInfo::new(F_VERSION_1 | NET_F_CTRL_VQ | NET_F_MQ | NET_F_STATUS | NET_F_MTU, &cfg).unwrap();
+    info.max_pairs = 0x8000;
+    assert_eq!(info.control_queue(), None);
+    assert_eq!(info.pair_queues(0x8000), None);
+    assert_eq!(info.pair_queues(MAX_PAIRS), None);
+    assert_eq!(
+        info.pair_queues(MAX_PAIRS - 1),
+        Some((2 * (MAX_PAIRS - 1), 2 * (MAX_PAIRS - 1) + 1))
+    );
+    let mut ctrl = Control::new(HEADER);
+    let mut q = Q {
+        limit: 4,
+        ..Q::default()
+    };
+    let mut mem = Mem {
+        bufs: vec![vec![0; CTRL_SCRATCH as usize]],
+    };
+    assert_eq!(
+        ctrl.set_pairs(&info, &mut q, &mut mem, 0x8000),
+        Err(NetError::Unsupported)
+    );
 }
 
 #[test]

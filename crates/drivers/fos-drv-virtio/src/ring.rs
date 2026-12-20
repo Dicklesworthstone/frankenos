@@ -98,6 +98,12 @@ impl Layout {
     pub fn used_bytes(self) -> u64 {
         6 + 8 * u64::from(self.size)
     }
+
+    fn overlaps_ring(self, addr: u64, len: u64) -> bool {
+        ranges_overlap(addr, len, self.desc, self.desc_bytes())
+            || ranges_overlap(addr, len, self.avail, self.avail_bytes())
+            || ranges_overlap(addr, len, self.used, self.used_bytes())
+    }
 }
 
 #[derive(Debug)]
@@ -229,9 +235,10 @@ impl SplitRing {
             && chain.len() <= MAX_CHAIN
             && chain.iter().all(|d| d.len != 0)
             && chain[first_writable..].iter().all(|d| d.writable)
-            && chain
-                .iter()
-                .all(|d| d.addr.checked_add(u64::from(d.len)).is_some());
+            && chain.iter().all(|d| {
+                d.addr.checked_add(u64::from(d.len)).is_some()
+                    && !self.layout.overlaps_ring(d.addr, u64::from(d.len))
+            });
         let writable: u64 = chain
             .iter()
             .filter(|d| d.writable)

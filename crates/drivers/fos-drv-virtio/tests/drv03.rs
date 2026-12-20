@@ -622,4 +622,41 @@ fn drv03_refusals_change_nothing() {
         Err(DiskError::Range)
     );
     assert_eq!(r.disk.in_flight(), 1);
+    // Quarantine (`DiskError::Stopped`) must take precedence over `ReadOnly`, `Unsupported`, and
+    // `Range` on every submission method until `reset`.
+    let mut stopped = rig(F_VERSION_1 | BLK_F_RO, 2);
+    let rogue = Completion {
+        token: Token(999),
+        written: 1,
+    };
+    let expected = DiskError::Stopped(Anomaly::UnknownToken(Token(999)));
+    assert_eq!(stopped.disk.complete(&stopped.mem, rogue), Err(expected));
+    assert_eq!(
+        stopped
+            .disk
+            .write(&mut stopped.model, &mut stopped.mem, 0, &[data(0, 1)]),
+        Err(expected)
+    );
+    assert_eq!(
+        stopped.disk.flush(&mut stopped.model, &mut stopped.mem),
+        Err(expected)
+    );
+    assert_eq!(
+        stopped.disk.identify(
+            &mut stopped.model,
+            &mut stopped.mem,
+            Data {
+                buffer: DATA,
+                offset: 0,
+                len: 0,
+            }
+        ),
+        Err(expected)
+    );
+    assert_eq!(
+        stopped
+            .disk
+            .read(&mut stopped.model, &mut stopped.mem, SECTORS, &[data(0, 1)]),
+        Err(expected)
+    );
 }

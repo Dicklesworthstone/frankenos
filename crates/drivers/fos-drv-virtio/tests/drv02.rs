@@ -563,4 +563,14 @@ fn drv02_reset_forgets_chains_but_never_reuses_tokens() {
             written: 1
         }))
     );
+    // Descriptors overlapping the ring's own DMA regions (`desc`/`avail`/`used`) must be refused
+    // before publishing or consuming any descriptor slots.
+    for addr in [LAYOUT.desc, LAYOUT.avail, LAYOUT.used] {
+        assert_eq!(
+            ring.submit(&mut bus, &[desc(addr, 16, true)]),
+            Err(QueueError::Refused)
+        );
+        assert_eq!((ring.in_flight(), ring.free_descriptors()), (0, 8));
+    }
+    assert!(ring.census());
 }

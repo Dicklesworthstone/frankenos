@@ -174,12 +174,13 @@ impl NicInfo {
 
     /// The receive and transmit queue indices of pair `pair` (from 0).
     pub fn pair_queues(&self, pair: u16) -> Option<(u16, u16)> {
-        (pair < self.max_pairs).then(|| (2 * pair, 2 * pair + 1))
+        let bound = self.max_pairs.min(MAX_PAIRS);
+        (pair < bound).then(|| (2 * pair, 2 * pair + 1))
     }
 
     /// The control queue's index, after every pair's queues.
     pub fn control_queue(&self) -> Option<u16> {
-        self.control.then(|| 2 * self.max_pairs)
+        (self.control && self.max_pairs <= MAX_PAIRS).then(|| 2 * self.max_pairs)
     }
 
     /// Largest frame including the Ethernet header.
@@ -459,7 +460,7 @@ impl Control {
         if info.control_queue().is_none() {
             return Err(NetError::Unsupported);
         }
-        if !(1..=info.max_pairs).contains(&pairs) {
+        if !(1..=info.max_pairs.min(MAX_PAIRS)).contains(&pairs) {
             return Err(NetError::Range);
         }
         if self.pending.is_some() {

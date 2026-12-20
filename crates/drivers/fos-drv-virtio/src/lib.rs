@@ -390,6 +390,13 @@ impl Disk {
             .count()
     }
 
+    fn running(&self) -> Result<(), DiskError> {
+        if let Some(anomaly) = self.stopped {
+            return Err(DiskError::Stopped(anomaly));
+        }
+        Ok(())
+    }
+
     pub fn read(
         &mut self,
         queue: &mut impl Queue,
@@ -397,6 +404,7 @@ impl Disk {
         sector: u64,
         data: &[Data],
     ) -> Result<ReqId, DiskError> {
+        self.running()?;
         self.transfer(queue, mem, Kind::Read, sector, data)
     }
 
@@ -407,6 +415,7 @@ impl Disk {
         sector: u64,
         data: &[Data],
     ) -> Result<ReqId, DiskError> {
+        self.running()?;
         if self.info.read_only {
             return Err(DiskError::ReadOnly);
         }
@@ -418,6 +427,7 @@ impl Disk {
         queue: &mut impl Queue,
         mem: &mut impl Memory,
     ) -> Result<ReqId, DiskError> {
+        self.running()?;
         if !self.info.flush {
             return Err(DiskError::Unsupported);
         }
@@ -431,6 +441,7 @@ impl Disk {
         mem: &mut impl Memory,
         id: Data,
     ) -> Result<ReqId, DiskError> {
+        self.running()?;
         if id.len != ID_LEN || id.offset.checked_add(u64::from(id.len)).is_none() {
             return Err(DiskError::Range);
         }
