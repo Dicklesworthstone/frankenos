@@ -876,6 +876,32 @@ pub fn shrink_crashpack(in_dir: &Path, out_dir: &Path) -> Result<ShrinkResult, C
     }
     let events =
         parse_schedule(&verified.schedule_text).map_err(CrashpackError::MalformedManifest)?;
+    // Verify the unshrunk schedule actually reproduces the manifest's exact failure BEFORE
+    // running ddmin so Clean or mismatched schedules fail fast with `ReplayMismatch`.
+    match evaluate_schedule(&events) {
+        RaceOracleVerdict::Failed {
+            oracle, transition, ..
+        } => {
+            if oracle != verified.manifest.oracle_fired {
+                return Err(CrashpackError::ReplayMismatch {
+                    expected: verified.manifest.oracle_fired,
+                    observed: oracle.to_string(),
+                });
+            }
+            if transition != verified.manifest.first_bad_transition {
+                return Err(CrashpackError::ReplayMismatch {
+                    expected: verified.manifest.first_bad_transition,
+                    observed: transition.to_string(),
+                });
+            }
+        }
+        RaceOracleVerdict::Clean => {
+            return Err(CrashpackError::ReplayMismatch {
+                expected: verified.manifest.first_bad_transition,
+                observed: "Clean".to_string(),
+            });
+        }
+    }
     let shrunk = shrink_schedule_preserving_transition(&events)
         .map_err(CrashpackError::MalformedManifest)?;
     if shrunk.oracle != verified.manifest.oracle_fired {
@@ -942,19 +968,22 @@ pub struct ExecReplayCapture {
 
 impl ExecReplayCapture {
     pub fn digest(&self) -> String {
-        let mut raw = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|",
-            self.arch,
-            self.qemu_pin,
-            self.machine,
-            self.firmware_sha256,
-            self.image_sha256,
-            self.checkpoint_seq,
-            self.oracle_version,
-            self.oracle_coverage_limit,
-        );
+        fn push_field(buf: &mut String, val: &str) {
+            buf.push_str(&format!("{}:{}|", val.len(), val));
+        }
+        let mut raw = String::new();
+        push_field(&mut raw, &self.arch);
+        push_field(&mut raw, &self.qemu_pin);
+        push_field(&mut raw, &self.machine);
+        push_field(&mut raw, &self.firmware_sha256);
+        push_field(&mut raw, &self.image_sha256);
+        let seq = self.checkpoint_seq.to_string();
+        push_field(&mut raw, &seq);
+        push_field(&mut raw, &self.oracle_version);
+        push_field(&mut raw, &self.oracle_coverage_limit);
         for ev in &self.inputs {
-            raw.push_str(&format!("{ev:?};"));
+            let rendered = format!("{ev:?}");
+            push_field(&mut raw, &rendered);
         }
         sha256_hex(raw.as_bytes())
     }

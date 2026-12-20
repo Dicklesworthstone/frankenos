@@ -1214,9 +1214,12 @@ pub fn verify_qemu_capture_dir(
             "candidate_tree must be 40 lowercase hex chars".to_string(),
         ));
     }
-    if !is_valid_token(&manifest.run_id) || !is_valid_token(&manifest.attempt_id) {
+    if !is_valid_token(&manifest.run_id)
+        || !is_valid_token(&manifest.attempt_id)
+        || !is_valid_token(&manifest.checkpoint_tag)
+    {
         return Err(QemuCaptureError::MalformedManifest(
-            "invalid run_id or attempt_id".to_string(),
+            "invalid run_id, attempt_id, or checkpoint_tag".to_string(),
         ));
     }
     if manifest.emulator_version.trim().is_empty()
@@ -1387,10 +1390,11 @@ pub fn verify_qemu_capture_dir(
         &policy.expected_oracle_version,
         &[],
     )?;
-    if cold_verdict != repeat_verdict {
+    let repeat_markers = extract_boot_marker_lines(&serial_cold_repeat);
+    if cold_verdict != repeat_verdict || repeat_markers != extracted_markers {
         return Err(QemuCaptureError::ColdRepeatDiverged {
-            cold: format!("{cold_verdict:?}"),
-            repeat: format!("{repeat_verdict:?}"),
+            cold: format!("{cold_verdict:?} markers={extracted_markers:?}"),
+            repeat: format!("{repeat_verdict:?} markers={repeat_markers:?}"),
         });
     }
 
@@ -1434,6 +1438,14 @@ pub fn verify_qemu_capture_dir(
             if policy.require_failing {
                 return Err(QemuCaptureError::ExpectedFailingCapture);
             }
+            if pre_ckpt_stages.len() >= REQUIRED_STAGES.len() {
+                return Err(QemuCaptureError::InvalidRestorePosition {
+                    detail: format!(
+                        "checkpoint stage `{}` leaves zero post-checkpoint stages to reproduce",
+                        manifest.checkpoint_stage
+                    ),
+                });
+            }
             if manifest.checkpoint_icount == 0 && manifest.checkpoint_stage != "cold" {
                 return Err(QemuCaptureError::InvalidRestorePosition {
                     detail: "mid-boot checkpoint requires checkpoint_icount > 0".to_string(),
@@ -1456,6 +1468,14 @@ pub fn verify_qemu_capture_dir(
                 return Err(QemuCaptureError::CheckpointDiverged {
                     expected: "Passed".to_string(),
                     observed: format!("{ck_v:?}"),
+                });
+            }
+            let ckpt_markers = extract_boot_marker_lines(&serial_ckpt);
+            let expected_suffix = &extracted_markers[pre_ckpt_stages.len()..];
+            if ckpt_markers != expected_suffix {
+                return Err(QemuCaptureError::CheckpointDiverged {
+                    expected: format!("{expected_suffix:?}"),
+                    observed: format!("{ckpt_markers:?}"),
                 });
             }
             (Some(ck_v), true)
@@ -1538,8 +1558,13 @@ pub fn run_simulated_boot_order_model(
     inputs: &[PermittedInputEntry],
 ) -> Result<GuestBootVerdict, QemuCaptureError> {
     let mut serial = String::new();
+    let strict_guard = if oracle_version == ORACLE_V3_STRICT_GUARD {
+        " order_guard=verified"
+    } else {
+        ""
+    };
     serial.push_str(&format!(
-        "FOS_BOOT:loader arch={arch} attempt={attempt_id} slot=0 trial=0 exit_boot_services=1 ok\n"
+        "FOS_BOOT:loader arch={arch} attempt={attempt_id} slot=0 trial=0 exit_boot_services=1{strict_guard} ok\n"
     ));
     let mut order_fault = false;
     let mut decoy_refusal = false;
