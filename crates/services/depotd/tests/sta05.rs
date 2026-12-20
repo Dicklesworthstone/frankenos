@@ -981,10 +981,13 @@ fn check_log_recovery() -> Result<(), std::io::Error> {
     );
 
     // Valid frame checksums must not turn an unknown record, a torn append,
-    // or a transfer with no authoritative root into permission to sweep.
+    // a self-cycle / conflicting metadata replay, or a transfer with no
+    // authoritative root into permission to sweep.
     let digest = blake3_hex(b"live");
     let wrong_owner = format!("ADD_ROOT\tdom-a\tother\t{digest}\t1\tbob\t{digest}");
     let wrong_closure = format!("ADD_ROOT\tdom-a\tother\t{digest}\t1\talice\t{digest},{digest}");
+    let self_cycle_put = format!("PUT\tpub_2\ttx2\talice\tdom-a\t{digest}\tManifest\t2\t3\t{digest}");
+    let conflicting_kind_put = format!("PUT\tpub_2\ttx2\talice\tdom-a\t{digest}\tManifest\t2\t3\t");
     for (file, body, terminator) in [
         ("pin_wal.log", "TRANSFER\tpub_1", "\n"),
         ("pin_wal.log", "TRANSFER\tpub_2", "\n"),
@@ -992,6 +995,8 @@ fn check_log_recovery() -> Result<(), std::io::Error> {
         ("pin_wal.log", "ABORT\tpub_1", ""),
         ("pin_wal.log", "COLLECTOR_GEN\tbad", "\n"),
         ("pin_wal.log", "COLLECTOR_GEN\t18446744073709551615", "\n"),
+        ("pin_wal.log", self_cycle_put.as_str(), "\n"),
+        ("pin_wal.log", conflicting_kind_put.as_str(), "\n"),
         ("roots.log", "UNKNOWN", "\n"),
         ("roots.log", "ADD_ROOT\tdom-a\tname", "\n"),
         ("roots.log", wrong_owner.as_str(), "\n"),

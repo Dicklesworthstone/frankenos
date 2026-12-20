@@ -694,17 +694,35 @@ impl Depot {
                     };
                     for child in &children {
                         validate_digest(child)?;
-                        if !self
-                            .generations
-                            .contains_key(&(domain.clone(), child.clone()))
+                        if child == &digest
+                            || !self
+                                .generations
+                                .contains_key(&(domain.clone(), child.clone()))
                         {
+                            return Err(DepotError::InvalidManifest);
+                        }
+                    }
+                    let key = (domain.clone(), digest.clone());
+                    if self.objects.get(&key).is_some_and(|existing| {
+                        existing.kind != kind || existing.children != children
+                    }) {
+                        return Err(DepotError::InvalidManifest);
+                    }
+                    if !children.is_empty() {
+                        let descendants = self.expand_closure(
+                            children
+                                .iter()
+                                .map(|child| (domain.clone(), child.clone()))
+                                .collect(),
+                        );
+                        if descendants.contains(&key) {
                             return Err(DepotError::InvalidManifest);
                         }
                     }
                     self.gc_epoch = self.gc_epoch.max(gc_epoch);
                     let previous = self
                         .generations
-                        .insert((domain.clone(), digest.clone()), generation);
+                        .insert(key.clone(), generation);
                     if generation == 0 || previous.is_some_and(|g| g >= generation) {
                         return Err(DepotError::InvalidManifest);
                     }
@@ -716,7 +734,6 @@ impl Depot {
                         Err(err) => return Err(err),
                     };
                     if let Some(bytes) = surviving {
-                        let key = (domain.clone(), digest.clone());
                         let quarantined = blake3_hex(&bytes) != digest;
                         let ph = if quarantined {
                             Vec::new()
