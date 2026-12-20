@@ -3033,11 +3033,15 @@ impl ObjectManager {
                         _ => None,
                     };
                 if let Some((hv, object_id)) = target_handle {
-                    let _ = self
+                    let (_, was_charged) = self
                         .tables
                         .get_mut(tid)
                         .ok_or(ObjectError::NoTable)?
                         .remove_slot(hv)?;
+                    if was_charged {
+                        accounting.refund_local(region, 1, 0);
+                        accounting.spend_teardown(region, 1);
+                    }
                     let mut retired_home = None;
                     if let Some(obj) = self.objects.get_mut(object_id) {
                         obj.refcount = obj.refcount.saturating_sub(1);

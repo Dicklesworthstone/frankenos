@@ -924,11 +924,22 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
             &mut budget,
         )
         .unwrap();
+    // 1 base region teardown unit + (1 object, 1 teardown) + (1 handle, 1 teardown).
+    let home_pre = ledger.region(home).unwrap();
+    assert_eq!(home_pre.memory_local, 2);
+    assert_eq!(home_pre.cpu_protected, 3);
+    assert_eq!(home_pre.cpu_spent, 0);
     assert_eq!(
         mgr.retire_region_objects(&mut ledger, home, 16, &mut budget),
         Ok(RevokeOutcome::Draining)
     );
     assert_eq!(mgr.census().active_consumers_on_revoked_objects, 1);
+    // Retiring `home`'s handle while DMA is still stalled must release the handle's `memory_local`
+    // and spend its prepaid teardown unit once without leaking or double-charging on retry.
+    let home_draining = ledger.region(home).unwrap();
+    assert_eq!(home_draining.memory_local, 1);
+    assert_eq!(home_draining.cpu_protected, 2);
+    assert_eq!(home_draining.cpu_spent, 1);
 
     mgr.quiesce_consumer_dma(dma_id).unwrap();
     assert_eq!(
@@ -936,6 +947,10 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         Ok(RevokeOutcome::Retired)
     );
     assert_eq!(mgr.census().active_consumers_on_revoked_objects, 0);
+    let home_retired = ledger.region(home).unwrap();
+    assert_eq!(home_retired.memory_local, 1);
+    assert_eq!(home_retired.cpu_protected, 2);
+    assert_eq!(home_retired.cpu_spent, 1);
 
     // Pass-2 fresh-eyes regressions:
     // 1. Corrupt RetiredExhausted snapshot with high_water < max_generation MUST fail closed.
@@ -2775,6 +2790,72 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
         Ok(2)
     );
     dm.close_fd(&mut mgr, &mut ledger, p_a, f_fork_p7, &mut budget)
+        .unwrap();
+
+    // OBJ-9: `scm_close_channel` must pre-validate EVERY queued in-flight handle atomically
+    // before releasing or popping any entry, so a stale second entry never half-drains the channel.
+    let h_scm_a = mgr
+        .create_object(
+            &mut ledger,
+            t_a,
+            r_a,
+            CreateOptions::value_cell(901),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let h_scm_b = mgr
+        .create_object(
+            &mut ledger,
+            t_a,
+            r_a,
+            CreateOptions::value_cell(902),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let f_scm_a = dm
+        .install_handle(&mgr, p_a, h_scm_a, false, &mut budget)
+        .unwrap();
+    let f_scm_b = dm
+        .install_handle(&mgr, p_a, h_scm_b, false, &mut budget)
+        .unwrap();
+    let t_fl_p9 = mgr.create_table(909, 4, u64::MAX, &mut budget).unwrap();
+    let chan_p9 = dm
+        .create_scm_channel(&mgr, t_fl_p9, r_fl, 2, &mut budget)
+        .unwrap();
+    dm.scm_send_fd(&mut mgr, &mut ledger, chan_p9, p_a, f_scm_a, None, &mut budget)
+        .unwrap();
+    dm.scm_send_fd(&mut mgr, &mut ledger, chan_p9, p_a, f_scm_b, None, &mut budget)
+        .unwrap();
+    // Release the second in-flight handle out-of-band so slot 0 stays live while slot 1 is stale.
+    mgr.release(&mut ledger, t_fl_p9, HandleValue::new(1, 1), &mut budget)
+        .unwrap();
+    assert_eq!(
+        dm.scm_close_channel(&mut mgr, &mut ledger, chan_p9, &mut budget),
+        Err(DescriptorError::Object(ObjectError::StaleHandle))
+    );
+    // Both queue slots remain intact and the first in-flight handle is still live and readable!
+    assert_eq!(dm.scm_in_flight(chan_p9), Ok(2));
+    assert_eq!(mgr.read_value(&ledger, t_fl_p9, HandleValue::new(0, 1)), Ok(901));
+    // Receiving the healthy head succeeds, then the stale tail is retired cleanly, and close finishes.
+    let f_recv_a = dm
+        .scm_recv_fd(&mut mgr, &mut ledger, chan_p9, p_b, false, &mut budget)
+        .unwrap();
+    assert_eq!(dm.read_fd(&mgr, &ledger, p_b, f_recv_a), Ok(901));
+    assert_eq!(
+        dm.scm_recv_fd(&mut mgr, &mut ledger, chan_p9, p_b, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::StaleHandle))
+    );
+    assert_eq!(
+        dm.scm_close_channel(&mut mgr, &mut ledger, chan_p9, &mut budget),
+        Ok(0)
+    );
+    dm.close_fd(&mut mgr, &mut ledger, p_b, f_recv_a, &mut budget)
+        .unwrap();
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f_scm_a, &mut budget)
+        .unwrap();
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f_scm_b, &mut budget)
         .unwrap();
     assert_eq!(dm.verify_invariants(), Ok(()));
 }

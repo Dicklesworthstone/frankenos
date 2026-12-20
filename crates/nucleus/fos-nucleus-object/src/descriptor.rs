@@ -996,26 +996,33 @@ impl DescriptorAliasManager {
         chan_id: ScmChannelId,
         budget: &mut AllocBudget,
     ) -> Result<usize, DescriptorError> {
-        let (flight_table, flight_region, has_items) = {
+        let flight_table = {
             let ch = self
                 .channels
                 .get(chan_id)
                 .ok_or(DescriptorError::NoChannel)?;
-            (ch.flight_table, ch.flight_region, ch.len > 0)
+            // Pre-validate that every queued flight handle is live, distinct, and release-admissible
+            // before mutating the queue or marking the channel closed, so a refused close never
+            // half-drains the channel or leaves unread entries on a closed channel.
+            for offset in 0..ch.len {
+                let idx = (ch.head + offset) % ch.capacity;
+                let entry = ch
+                    .ring
+                    .get(idx)
+                    .and_then(|slot| *slot)
+                    .ok_or(DescriptorError::Object(ObjectError::StaleHandle))?;
+                mgr.check_release_admissible(accounting, ch.flight_table, entry.handle)?;
+                for prev_offset in 0..offset {
+                    let prev_idx = (ch.head + prev_offset) % ch.capacity;
+                    if let Some(prev_entry) = ch.ring.get(prev_idx).and_then(|slot| *slot)
+                        && prev_entry.handle == entry.handle
+                    {
+                        return Err(DescriptorError::Object(ObjectError::StaleHandle));
+                    }
+                }
+            }
+            ch.flight_table
         };
-        // Pre-validate that every queued flight handle can actually be released before
-        // marking the channel closed so a refused close never leaves unread entries on a closed channel.
-        if has_items {
-            let phase = accounting.region_phase(flight_region)?;
-            if accounting.is_cleanup_fenced(flight_region)?
-                || matches!(phase, RegionPhase::Finalizing | RegionPhase::Closed)
-            {
-                return Err(DescriptorError::Object(ObjectError::RegionClosing));
-            }
-            if !accounting.is_member_at_home(flight_region)? {
-                return Err(DescriptorError::Object(ObjectError::Busy));
-            }
-        }
         let mut released = 0usize;
         while let Some(flight_entry) = self
             .channels
