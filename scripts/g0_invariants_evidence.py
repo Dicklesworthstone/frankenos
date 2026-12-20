@@ -783,9 +783,6 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         ):
             raise ValueError(f"invalid g0-invariants result at step {step}")
 
-    if withheld_live:
-        return "did not run"
-
     if summary is not None:
         if len(seen) != count:
             raise ValueError("forged g0-invariants summary with omitted rows")
@@ -794,7 +791,28 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         inv_hash = summary.get("invariants_sha256")
         if not isinstance(inv_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", inv_hash):
             raise ValueError("invalid g0-invariants digest")
-        if summary.get("withheld_invariants"):
+        if (
+            summary["run"] != run
+            or summary["attempt"] != attempt
+            or summary["tree"] != tree
+            or summary["embedding"] != EMBEDDING
+            or summary["target"] != TARGET
+            or summary["fixture"] != expected_fixture
+            or summary["replay_cmd"] != REPLAY_CMD
+            or type(summary["expected"]) is not int
+            or summary["expected"] != count
+            or type(summary["passed"]) is not int
+            or not 0 <= summary["passed"] <= count
+            or summary["failed"] != []
+            or summary["duplicates"] != []
+            or summary["foreign"] != []
+            or not isinstance(summary["unrun"], list)
+            or any(not isinstance(x, str) for x in summary["unrun"])
+            or not isinstance(summary["withheld_invariants"], list)
+            or any(not isinstance(x, str) for x in summary["withheld_invariants"])
+        ):
+            raise ValueError("invalid g0-invariants summary")
+        if withheld_live or summary["withheld_invariants"]:
             return "did not run"
         want_summary = dict(
             run=run,
@@ -813,12 +831,11 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             replay_cmd=REPLAY_CMD,
             invariants_sha256=inv_hash,
         )
-        if (
-            type(summary["expected"]) is not int
-            or type(summary["passed"]) is not int
-            or summary != want_summary
-        ):
+        if summary != want_summary:
             raise ValueError("invalid g0-invariants summary")
+
+    if withheld_live:
+        return "did not run"
 
     if len(seen) == count and summary is not None:
         return "passed"
@@ -1119,6 +1136,33 @@ class G0InvariantsEvidenceTests(unittest.TestCase):
                 judge(proc.stdout, proc.returncode, box_manifest, box_manifest["subjects"][OBLIGATION]),
                 "failed",
             )
+
+        # 9. Forged/foreign/failed summary must stay "failed" even when a live row or summary
+        # marks an invariant withheld (never downgraded to "did not run").
+        withheld_rows = []
+        for line in lines[:-1]:
+            row = json.loads(line[len(ROW_PREFIX):])
+            if row["case"] == "inv-FOS-INV-05":
+                row["executed_checks"] = 0
+            withheld_rows.append(ROW_PREFIX + json.dumps(row, sort_keys=True))
+        base_sum = json.loads(lines[-1][len(SUMMARY_PREFIX):])
+        for bad_sum in (
+            dict(base_sum, run="00000000-0000-0000-0000-00000000ffff"),
+            dict(base_sum, failed=["inv-FOS-INV-01"]),
+            dict(base_sum, withheld_invariants=["FOS-INV-05"], run="00000000-0000-0000-0000-00000000ffff"),
+            dict(base_sum, withheld_invariants=["FOS-INV-05"], failed=["inv-FOS-INV-01"]),
+            dict(base_sum, withheld_invariants=True),
+        ):
+            bad_line = SUMMARY_PREFIX + json.dumps(bad_sum, sort_keys=True)
+            self.assertEqual(judge("\n".join(withheld_rows + [bad_line]), 0, manifest, lane_row), "failed")
+            self.assertEqual(judge("\n".join(lines[:-1] + [bad_line]), 0, manifest, lane_row), "failed")
+        # Omitted row + summary alongside withheld live row must also fail closed.
+        self.assertEqual(judge("\n".join(withheld_rows[:-1] + [lines[-1]]), 0, manifest, lane_row), "failed")
+        # Honest clean-identity summary with withheld_invariants still withholds cleanly.
+        honest_withheld = SUMMARY_PREFIX + json.dumps(
+            dict(base_sum, withheld_invariants=["FOS-INV-05"]), sort_keys=True
+        )
+        self.assertEqual(judge("\n".join(lines[:-1] + [honest_withheld]), 0, manifest, lane_row), "did not run")
 
 
 def main(argv: list[str] | None = None) -> int:

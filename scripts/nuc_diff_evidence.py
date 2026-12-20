@@ -624,7 +624,9 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
             diag = "REDACTED_CANARY"
             div = "canary leaked in output"
         matched = (observed_rc == expected_rc and div is None and not leaked)
-        if observed_rc == 2:
+        if leaked:
+            failed.append(case_id)
+        elif observed_rc == 2 and expected_rc != 2:
             unrun.append(case_id)
         elif matched:
             passed += 1
@@ -894,6 +896,29 @@ class NucDiffEvidenceTests(unittest.TestCase):
         # Leaked canary -> failed.
         canary = hashlib.sha256(manifest["run"].encode("utf-8")).hexdigest()
         self.assertEqual(judge(valid_log + canary + "\n", 0, manifest, lane), "failed")
+
+        # Canary leak paired with child exit code 2 must record failure (exit 1), never unrun (exit 2).
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory(prefix="fos-nuc-diff-leak-", dir=os.environ.get("BIG_SCRATCH")) as tmp:
+            leaky_bin = Path(tmp) / "leaky_refine.py"
+            leaky_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "print(os.environ.get('FOS_NUC_DIFF_CANARY', ''), file=sys.stderr)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            leaky_bin.chmod(0o755)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                leak_rc = run_cli(leaky_bin, ROOT)
+            self.assertEqual(leak_rc, 1)
+            leak_summary = json.loads(
+                next(ln for ln in buf.getvalue().splitlines() if ln.startswith(SUMMARY_PREFIX))[len(SUMMARY_PREFIX):]
+            )
+            self.assertIn("hand-worked-two-granule-and-7-faults", leak_summary["failed"])
+            self.assertNotIn("hand-worked-two-granule-and-7-faults", leak_summary["unrun"])
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -634,7 +634,9 @@ def run_cli(root: Path, tree: str, run_id: str) -> int:
                 diag = "REDACTED_CANARY"
                 div = "canary leaked in diagnostic"
             matched = (observed_rc == expected_rc and diag == expected_diag and div is None and not leaked)
-            if observed_rc == 2:
+            if leaked:
+                failed.append(case_id)
+            elif observed_rc == 2 and expected_rc != 2:
                 unrun.append(case_id)
             elif matched:
                 passed += 1
@@ -782,6 +784,28 @@ class G0SpecEvidenceTests(unittest.TestCase):
         self.assertEqual(judge(float_summary_log, 0, manifest, lane_row), "failed")
         nan_log = "\n".join(lines[:-1] + [summary_line.replace('"duplicates": []', '"duplicates": NaN')])
         self.assertEqual(judge(nan_log, 0, manifest, lane_row), "failed")
+
+        # 7. Canary leak paired with observed_rc=2 must record failure (exit 1), never unrun (exit 2).
+        import contextlib
+        import io
+        from unittest import mock
+
+        orig_run_case = run_case
+
+        def _leaky_step1(r, sc, cid, erc, ediag, fb):
+            if cid == CASES[0][0]:
+                return 2, f"leaked={canary}", None
+            return orig_run_case(r, sc, cid, erc, ediag, fb)
+
+        buf = io.StringIO()
+        with mock.patch(f"{__name__}.run_case", side_effect=_leaky_step1), contextlib.redirect_stdout(buf):
+            leak_rc = run_cli(ROOT, tree, run_id)
+        self.assertEqual(leak_rc, 1)
+        leak_summary = json.loads(
+            next(ln for ln in buf.getvalue().splitlines() if ln.startswith(SUMMARY_PREFIX))[len(SUMMARY_PREFIX):]
+        )
+        self.assertIn(CASES[0][0], leak_summary["failed"])
+        self.assertNotIn(CASES[0][0], leak_summary["unrun"])
 
     def test_notes_control_missing_failures_names_exact_incomplete_contract(self):
         with tempfile.TemporaryDirectory(prefix="fos-z8knu-notes-") as tmp:
