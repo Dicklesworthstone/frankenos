@@ -1368,6 +1368,296 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         mgr.restore_table(&stripped_flag, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
+
+    // Pass-7 fresh-eyes regressions (OBJ-1..OBJ-5):
+    {
+        let mut ledger = SimpleRegionLedger::new_root(128, 128, 128, true, &mut budget).unwrap();
+        let mut mgr = ObjectManager::new(true);
+        let r_p7_home = ledger.open_child(0, 7, 32, 32, 32, &mut budget).unwrap();
+        let r_p7_peer = ledger.open_child(0, 7, 32, 32, 32, &mut budget).unwrap();
+        let t_p7_home = mgr.create_table(7, 16, u64::MAX, &mut budget).unwrap();
+        let t_p7_peer = mgr.create_table(7, 16, u64::MAX, &mut budget).unwrap();
+
+    // OBJ-1: DMA-stalled consumer ahead of unstalled mapping must not starve max_teardown_steps=1.
+    let h_dma_obj = mgr
+        .create_object(
+            &mut ledger,
+            t_p7_home,
+            r_p7_home,
+            CreateOptions::memory_object(701, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let (h_dma_der, rev_dma_cell) = mgr
+        .derive_revocable(
+            &mut ledger,
+            t_p7_home,
+            h_dma_obj,
+            Rights::READ.union(Rights::MAP_READ).union(Rights::DMA_READ),
+            DeriveOptions { unmaps: true },
+            &mut budget,
+        )
+        .unwrap();
+    let c_stalled = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: t_p7_home,
+                handle: h_dma_der,
+                consumer_region: r_p7_peer,
+                kind: ConsumerKind::DeviceDma,
+                dma_stalled: true,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    let _c_unstalled = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: t_p7_home,
+                handle: h_dma_der,
+                consumer_region: r_p7_peer,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.revoke_cell(&mut ledger, t_p7_home, rev_dma_cell, 1, &mut budget),
+        Ok(RevokeOutcome::Draining)
+    );
+    // Unstalled mapping behind c_stalled MUST have been torn down in 1 step!
+    assert_eq!(mgr.census().active_consumers_on_revoked_cells, 1);
+    let _c_unstalled_whole = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: t_p7_home,
+                handle: h_dma_obj,
+                consumer_region: r_p7_peer,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.teardown_region_consumers(&mut ledger, r_p7_peer, 1, &mut budget),
+        Ok(1)
+    );
+    let _c_unstalled_whole2 = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: t_p7_home,
+                handle: h_dma_obj,
+                consumer_region: r_p7_peer,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.revoke_whole_object(&mut ledger, t_p7_home, h_dma_obj, 1, &mut budget),
+        Ok(RevokeOutcome::Draining)
+    );
+    assert_eq!(mgr.census().active_consumers_on_revoked_objects, 1);
+    mgr.quiesce_consumer_dma(c_stalled).unwrap();
+    assert_eq!(
+        mgr.revoke_cell(&mut ledger, t_p7_home, rev_dma_cell, 1, &mut budget),
+        Ok(RevokeOutcome::Retired)
+    );
+    assert_eq!(mgr.census().active_consumers_on_revoked_objects, 0);
+
+    // OBJ-3: `object_rehome` must refuse EntryFlags-confined handles (borrowed/nondelegable).
+    let mut b_rehome_opts = CreateOptions::memory_object(702, 0);
+    b_rehome_opts.entry_flags.borrowed = true;
+    let h_b_rehome = mgr
+        .create_object(
+            &mut ledger,
+            t_p7_home,
+            r_p7_home,
+            b_rehome_opts,
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.object_rehome(&mut ledger, t_p7_home, h_b_rehome, r_p7_peer, &mut budget),
+        Err(ObjectError::NotRehomeable)
+    );
+    let mut nd_rehome_opts = CreateOptions::memory_object(703, 0);
+    nd_rehome_opts.entry_flags.nondelegable = true;
+    let h_nd_rehome = mgr
+        .create_object(
+            &mut ledger,
+            t_p7_home,
+            r_p7_home,
+            nd_rehome_opts,
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.object_rehome(&mut ledger, t_p7_home, h_nd_rehome, r_p7_peer, &mut budget),
+        Err(ObjectError::NotRehomeable)
+    );
+
+    // OBJ-4: `revoke_cell` on an ancestor cell must also fence and retire descendant cells.
+    let h_tree = mgr
+        .create_object(
+            &mut ledger,
+            t_p7_home,
+            r_p7_home,
+            CreateOptions::memory_object(704, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let (h_c1, rev_c1) = mgr
+        .derive_revocable(
+            &mut ledger,
+            t_p7_home,
+            h_tree,
+            Rights::READ
+                .union(Rights::MAP_READ)
+                .union(Rights::DUPLICATE)
+                .union(Rights::DERIVE_REVOCABLE),
+            DeriveOptions { unmaps: true },
+            &mut budget,
+        )
+        .unwrap();
+    let (h_c2, rev_c2) = mgr
+        .derive_revocable(
+            &mut ledger,
+            t_p7_home,
+            h_c1,
+            Rights::READ.union(Rights::MAP_READ),
+            DeriveOptions { unmaps: true },
+            &mut budget,
+        )
+        .unwrap();
+    let _c_desc = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: t_p7_home,
+                handle: h_c2,
+                consumer_region: r_p7_peer,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.revoke_cell(&mut ledger, t_p7_home, rev_c1, 8, &mut budget),
+        Ok(RevokeOutcome::Retired)
+    );
+    assert_eq!(mgr.revoker_is_retired(&ledger, t_p7_home, rev_c1), Ok(true));
+    assert_eq!(mgr.revoker_is_retired(&ledger, t_p7_home, rev_c2), Ok(true));
+
+    // OBJ-5: releasing a `restore_table` handle must NOT refund uncharged region accounting.
+    let h_snap_src = mgr
+        .create_object(
+            &mut ledger,
+            t_p7_peer,
+            r_p7_peer,
+            CreateOptions::value_cell(705),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let snap_p7 = mgr.snapshot_table(t_p7_peer, &mut budget).unwrap();
+    let t_p7_restored = mgr.restore_table(&snap_p7, &mut budget).unwrap();
+    let mem_before_restored_rel = ledger.region(r_p7_peer).unwrap().memory_local;
+    let td_before_restored_rel = ledger.region(r_p7_peer).unwrap().cpu_protected;
+    mgr.release(&mut ledger, t_p7_restored, h_snap_src, &mut budget)
+        .unwrap();
+    assert_eq!(
+        ledger.region(r_p7_peer).unwrap().memory_local,
+        mem_before_restored_rel
+    );
+    assert_eq!(
+        ledger.region(r_p7_peer).unwrap().cpu_protected,
+        td_before_restored_rel
+    );
+    mgr.release(&mut ledger, t_p7_peer, h_snap_src, &mut budget)
+        .unwrap();
+    assert_eq!(
+        ledger.region(r_p7_peer).unwrap().memory_local,
+        mem_before_restored_rel - 1
+    );
+    assert_eq!(
+        ledger.region(r_p7_peer).unwrap().cpu_protected,
+        td_before_restored_rel - 1
+    );
+
+    // OBJ-2: `retire_region_objects` must NOT mark an object retired while foreign handles live.
+    let h_foreign_src = mgr
+        .create_object(
+            &mut ledger,
+            t_p7_home,
+            r_p7_home,
+            CreateOptions::value_cell(706),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let oid_foreign = mgr
+        .table(t_p7_home)
+        .unwrap()
+        .lookup_raw(h_foreign_src)
+        .unwrap()
+        .object_id;
+    let h_foreign_peer = mgr
+        .duplicate_to(
+            &mut ledger,
+            TransferSpec {
+                src_table: t_p7_home,
+                handle: h_foreign_src,
+                dst_table: t_p7_peer,
+                dst_region: r_p7_peer,
+                mask: Some(Rights::READ),
+            },
+            &mut budget,
+        )
+        .unwrap();
+    ledger
+        .set_phase(r_p7_home, RegionPhase::Finalizing)
+        .unwrap();
+    assert_eq!(
+        mgr.retire_region_objects(&mut ledger, r_p7_home, 16, &mut budget),
+        Ok(RevokeOutcome::Retired)
+    );
+    assert_eq!(mgr.objects()[oid_foreign].refcount, 1);
+    assert!(!mgr.objects()[oid_foreign].retired);
+    assert!(
+        !mgr.events().iter().any(|e| matches!(
+            e,
+            LinearizationEvent::FinalReferenceRetired { object_id, .. } if *object_id == oid_foreign
+        )),
+        "FinalReferenceRetired must not fire while foreign handle is still held"
+    );
+    mgr.release(&mut ledger, t_p7_peer, h_foreign_peer, &mut budget)
+        .unwrap();
+    assert_eq!(mgr.objects()[oid_foreign].refcount, 0);
+    assert!(mgr.objects()[oid_foreign].retired);
+    assert_eq!(
+        mgr.events()
+            .iter()
+            .filter(|e| matches!(
+                e,
+                LinearizationEvent::FinalReferenceRetired { object_id, .. } if *object_id == oid_foreign
+            ))
+            .count(),
+        1
+    );
+    }
 }
 
 /// `fos-vet`: two holders and one object through transfer, close and final
@@ -2345,6 +2635,146 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
     dm.close_fd(&mut mgr, &mut ledger, p_a, f_nondeleg, &mut budget)
         .unwrap();
     dm.close_fd(&mut mgr, &mut ledger, p_a, f_borrowed, &mut budget)
+        .unwrap();
+    assert_eq!(dm.verify_invariants(), Ok(()));
+
+    // Pass-7 descriptor regressions (OBJ-6, OBJ-7, OBJ-8):
+    // OBJ-6: `scm_recv_fd` on a revoked in-flight handle with busy flight_region must NOT pop/leak.
+    let h_scm_p7 = mgr
+        .create_object(
+            &mut ledger,
+            t_a,
+            r_a,
+            CreateOptions::value_cell(770),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let f_scm_p7 = dm
+        .install_handle(&mgr, p_a, h_scm_p7, false, &mut budget)
+        .unwrap();
+    let chan_p7 = dm
+        .create_scm_channel(&mgr, t_fl, r_fl, 2, &mut budget)
+        .unwrap();
+    let fl_mem_before = ledger.region(r_fl).unwrap().memory_local;
+    dm.scm_send_fd(&mut mgr, &mut ledger, chan_p7, p_a, f_scm_p7, None, &mut budget)
+        .unwrap();
+    assert_eq!(ledger.region(r_fl).unwrap().memory_local, fl_mem_before + 1);
+    mgr.revoke_whole_object(&mut ledger, t_a, h_scm_p7, 8, &mut budget)
+        .unwrap();
+    ledger.set_member_away(r_fl, true).unwrap();
+    assert_eq!(
+        dm.scm_recv_fd(&mut mgr, &mut ledger, chan_p7, p_b, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::Busy))
+    );
+    assert_eq!(dm.scm_in_flight(chan_p7), Ok(1));
+    ledger.set_member_away(r_fl, false).unwrap();
+    assert_eq!(
+        dm.scm_recv_fd(&mut mgr, &mut ledger, chan_p7, p_b, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::Revoked))
+    );
+    assert_eq!(dm.scm_in_flight(chan_p7), Ok(0));
+    assert_eq!(ledger.region(r_fl).unwrap().memory_local, fl_mem_before);
+    dm.scm_close_channel(&mut mgr, &mut ledger, chan_p7, &mut budget)
+        .unwrap();
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f_scm_p7, &mut budget)
+        .unwrap();
+
+    // OBJ-7: `fork_process` rejects away or cleanup-fenced child_region up front with zero leaks.
+    let h_fork_p7 = mgr
+        .create_object(
+            &mut ledger,
+            t_a,
+            r_a,
+            CreateOptions::value_cell(771),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let f_fork_p7 = dm
+        .install_handle(&mgr, p_a, h_fork_p7, false, &mut budget)
+        .unwrap();
+    let r_child_p7 = ledger.open_child(0, 77, 16, 16, 16, &mut budget).unwrap();
+    let t_child_p7 = mgr.create_table(77, 8, u64::MAX, &mut budget).unwrap();
+    ledger.set_member_away(r_child_p7, true).unwrap();
+    assert_eq!(
+        dm.fork_process(
+            &mut mgr,
+            &mut ledger,
+            p_a,
+            77,
+            t_child_p7,
+            r_child_p7,
+            &mut budget
+        ),
+        Err(DescriptorError::Object(ObjectError::Busy))
+    );
+    assert_eq!(ledger.region(r_child_p7).unwrap().memory_local, 0);
+    ledger.set_member_away(r_child_p7, false).unwrap();
+    ledger.set_cleanup_fenced(r_child_p7, true).unwrap();
+    assert_eq!(
+        dm.fork_process(
+            &mut mgr,
+            &mut ledger,
+            p_a,
+            77,
+            t_child_p7,
+            r_child_p7,
+            &mut budget
+        ),
+        Err(DescriptorError::Object(ObjectError::RegionClosing))
+    );
+    assert_eq!(ledger.region(r_child_p7).unwrap().memory_local, 0);
+    ledger.set_cleanup_fenced(r_child_p7, false).unwrap();
+
+    // OBJ-8: `close_fd`/`dup2` enforce release admissibility even when OFD refcount > 1,
+    // and `exec_cloexec` pre-validates all cloexec slots atomically before closing any.
+    let f_shared_dup = dm
+        .dup(&mgr, &ledger, p_a, f_fork_p7, true, &mut budget)
+        .unwrap();
+    let h_other_reg = mgr
+        .create_object(
+            &mut ledger,
+            t_a,
+            r_child_p7,
+            CreateOptions::value_cell(772),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let f_other_cloexec = dm
+        .install_handle(&mgr, p_a, h_other_reg, true, &mut budget)
+        .unwrap();
+    ledger.set_member_away(r_a, true).unwrap();
+    assert_eq!(
+        dm.close_fd(&mut mgr, &mut ledger, p_a, f_shared_dup, &mut budget),
+        Err(DescriptorError::Object(ObjectError::Busy))
+    );
+    assert_eq!(
+        dm.dup2(
+            &mut mgr,
+            &mut ledger,
+            p_a,
+            f_other_cloexec,
+            f_shared_dup,
+            false,
+            &mut budget
+        ),
+        Err(DescriptorError::Object(ObjectError::Busy))
+    );
+    // `exec_cloexec` has two cloexec fds (`f_shared_dup` in away `r_a`, `f_other_cloexec` in home `r_child_p7`).
+    // It MUST fail closed with Busy and leave BOTH fds open!
+    assert_eq!(
+        dm.exec_cloexec(&mut mgr, &mut ledger, p_a, &mut budget),
+        Err(DescriptorError::Object(ObjectError::Busy))
+    );
+    assert_eq!(dm.read_fd(&mgr, &ledger, p_a, f_other_cloexec), Ok(772));
+    ledger.set_member_away(r_a, false).unwrap();
+    assert_eq!(
+        dm.exec_cloexec(&mut mgr, &mut ledger, p_a, &mut budget),
+        Ok(2)
+    );
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f_fork_p7, &mut budget)
         .unwrap();
     assert_eq!(dm.verify_invariants(), Ok(()));
 }

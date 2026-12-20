@@ -493,6 +493,8 @@ impl DescriptorAliasManager {
                 .ok_or(DescriptorError::BadFd)?;
             if old_ofd.refcount == 1 {
                 mgr.release(accounting, old_ofd.table_id, old_ofd.handle, budget)?;
+            } else {
+                mgr.check_release_admissible(accounting, old_ofd.table_id, old_ofd.handle)?;
             }
             if let Some(o) = self.ofds.get_mut(old_binding.ofd_id) {
                 o.refcount = o.refcount.saturating_sub(1);
@@ -533,6 +535,8 @@ impl DescriptorAliasManager {
             .refcount;
         if refcount == 1 {
             mgr.release(accounting, table_id, handle, budget)?;
+        } else {
+            mgr.check_release_admissible(accounting, table_id, handle)?;
         }
         if let Some(o) = self.ofds.get_mut(ofd_id) {
             o.refcount = o.refcount.saturating_sub(1);
@@ -562,6 +566,20 @@ impl DescriptorAliasManager {
             .ok_or(DescriptorError::NoProcess)?
             .slots
             .len();
+        // Pre-validate every FD_CLOEXEC slot before mutating any descriptor so a busy,
+        // fenced, or stale entry never leaves exec_cloexec partially applied.
+        for idx in 0..slot_count {
+            let is_cloexec = self
+                .processes
+                .get(proc_id)
+                .and_then(|p| p.slots.get(idx))
+                .and_then(|s| s.binding)
+                .is_some_and(|b| b.cloexec);
+            if is_cloexec {
+                let (table_id, handle, _, _) = self.resolve_fd(proc_id, idx as Fd)?;
+                mgr.check_release_admissible(accounting, table_id, handle)?;
+            }
+        }
         let mut closed = 0usize;
         for idx in 0..slot_count {
             let is_cloexec = self
@@ -603,8 +621,13 @@ impl DescriptorAliasManager {
             (p.table_id, p.max_fds, p.slots.len())
         };
         let _ = mgr.table(child_table)?;
-        if accounting.region_phase(child_region)? != RegionPhase::Open {
+        if accounting.region_phase(child_region)? != RegionPhase::Open
+            || accounting.is_cleanup_fenced(child_region)?
+        {
             return Err(DescriptorError::Object(ObjectError::RegionClosing));
+        }
+        if !accounting.is_member_at_home(child_region)? {
+            return Err(DescriptorError::Object(ObjectError::Busy));
         }
 
         // Snapshot (fd_idx, parent_ofd_id, cloexec) fallibly before mutating manager state.
@@ -914,21 +937,25 @@ impl DescriptorAliasManager {
         ) {
             Ok(h) => h,
             Err(err @ (ObjectError::Revoked | ObjectError::StaleHandle)) => {
-                // Pop and cleanly retire the inert flight handle so no charge or dead slot wedges the queue.
+                // Retire the inert flight handle BEFORE popping so a busy or fenced
+                // flight region never leaks a charged handle out of the flight queue.
+                if err == ObjectError::Revoked {
+                    let mut cleanup_budget = AllocBudget::unlimited();
+                    match mgr.release(
+                        accounting,
+                        flight_table,
+                        flight_entry.handle,
+                        &mut cleanup_budget,
+                    ) {
+                        Ok(()) | Err(ObjectError::StaleHandle) => {}
+                        Err(release_err) => return Err(DescriptorError::Object(release_err)),
+                    }
+                }
                 let _ = self
                     .channels
                     .get_mut(chan_id)
                     .expect("channel checked")
                     .pop_front();
-                if err == ObjectError::Revoked {
-                    let mut cleanup_budget = AllocBudget::unlimited();
-                    let _ = mgr.release(
-                        accounting,
-                        flight_table,
-                        flight_entry.handle,
-                        &mut cleanup_budget,
-                    );
-                }
                 return Err(DescriptorError::Object(err));
             }
             Err(err) => return Err(err.into()),

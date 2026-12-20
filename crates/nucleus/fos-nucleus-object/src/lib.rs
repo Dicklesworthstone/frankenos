@@ -1119,6 +1119,9 @@ pub struct HandleTable {
     pub max_slots: usize,
     pub max_generation: u64,
     slots: FallibleVec<HandleSlot>,
+    /// Tracks occupied slots restored via `restore_table` without a region accounting debit.
+    /// Empty (zero allocations) on normally constructed tables.
+    uncharged_slots: FallibleVec<bool>,
 }
 
 impl HandleTable {
@@ -1135,6 +1138,7 @@ impl HandleTable {
             max_slots,
             max_generation,
             slots: FallibleVec::new(),
+            uncharged_slots: FallibleVec::new(),
         })
     }
 
@@ -1196,12 +1200,57 @@ impl HandleTable {
             };
             slots.try_push(normalized, budget)?;
         }
+        let has_occupied = snapshot
+            .slots
+            .as_slice()
+            .iter()
+            .any(|s| matches!(s.state, SlotState::Occupied(_)));
+        let mut uncharged_slots = if has_occupied {
+            FallibleVec::try_with_capacity(snapshot.slots.len(), budget)?
+        } else {
+            FallibleVec::new()
+        };
+        if has_occupied {
+            for slot in slots.as_slice() {
+                uncharged_slots.try_push(matches!(slot.state, SlotState::Occupied(_)), budget)?;
+            }
+        }
         Ok(Self {
             process_id: snapshot.process_id,
             max_slots: snapshot.max_slots,
             max_generation: snapshot.max_generation,
             slots,
+            uncharged_slots,
         })
+    }
+
+    fn is_slot_charged(&self, idx: usize) -> bool {
+        !self.uncharged_slots.get(idx).copied().unwrap_or(false)
+    }
+
+    fn reserve_uncharged_slot(
+        &mut self,
+        idx: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), ObjectError> {
+        while self.uncharged_slots.len() <= idx {
+            self.uncharged_slots.try_push(false, budget)?;
+        }
+        Ok(())
+    }
+
+    fn mark_slot_charged(&mut self, idx: usize, charged: bool) {
+        if charged {
+            if let Some(flag) = self.uncharged_slots.get_mut(idx) {
+                *flag = false;
+            }
+        } else {
+            let flag = self
+                .uncharged_slots
+                .get_mut(idx)
+                .expect("uncharged slot must be pre-reserved");
+            *flag = true;
+        }
     }
 
     /// Reserve one fresh slot (reusing lowest non-exhausted Empty slot, or appending a
@@ -1248,7 +1297,12 @@ impl HandleTable {
     }
 
     /// Commit an entry into a previously reserved slot (100% infallible; zero allocations).
-    fn commit_reservation(&mut self, res: SlotReservation, mut entry: HandleEntry) -> HandleValue {
+    fn commit_reservation(
+        &mut self,
+        res: SlotReservation,
+        mut entry: HandleEntry,
+        charged: bool,
+    ) -> HandleValue {
         let slot = self
             .slots
             .get_mut(res.idx)
@@ -1259,6 +1313,7 @@ impl HandleTable {
         slot.high_water_generation = next_gen;
         entry.slot_generation = SlotGeneration(next_gen);
         slot.state = SlotState::Occupied(entry);
+        self.mark_slot_charged(res.idx, charged);
         HandleValue {
             slot: res.idx,
             generation: SlotGeneration(next_gen),
@@ -1278,7 +1333,9 @@ impl HandleTable {
     }
 
     /// Release an occupied slot, retiring it permanently if `high_water_generation == max_generation`.
-    fn remove_slot(&mut self, handle: HandleValue) -> Result<HandleEntry, ObjectError> {
+    /// Returns the removed entry and whether it carried an active region accounting charge.
+    fn remove_slot(&mut self, handle: HandleValue) -> Result<(HandleEntry, bool), ObjectError> {
+        let was_charged = self.is_slot_charged(handle.slot);
         let slot = self
             .slots
             .get_mut(handle.slot)
@@ -1290,7 +1347,8 @@ impl HandleTable {
                 } else {
                     SlotState::Empty
                 };
-                Ok(entry)
+                self.mark_slot_charged(handle.slot, true);
+                Ok((entry, was_charged))
             }
             _ => Err(ObjectError::StaleHandle),
         }
@@ -1659,7 +1717,7 @@ impl ObjectManager {
             .tables
             .get_mut(table_id)
             .expect("table checked")
-            .commit_reservation(slot_res, entry);
+            .commit_reservation(slot_res, entry, true);
 
         self.emit_event(
             LinearizationEvent::ObjectCreated {
@@ -1814,7 +1872,7 @@ impl ObjectManager {
             .tables
             .get_mut(table_id)
             .expect("table checked")
-            .commit_reservation(slot_res, new_entry);
+            .commit_reservation(slot_res, new_entry, true);
         if let Some(obj_mut) = self.objects.get_mut(entry.object_id) {
             obj_mut.refcount += 1;
         }
@@ -1874,11 +1932,24 @@ impl ObjectManager {
                 generation: SlotGeneration(next_gen),
             }
         } else {
+            let was_charged = self.table(table_id)?.is_slot_charged(handle.slot);
             let slot_res = self
                 .tables
                 .get_mut(table_id)
                 .ok_or(ObjectError::NoTable)?
                 .reserve_slot(None, budget)?;
+            if !was_charged
+                && let Err(err) = self
+                    .tables
+                    .get_mut(table_id)
+                    .expect("table checked")
+                    .reserve_uncharged_slot(slot_res.idx, budget)
+            {
+                if let Some(tbl) = self.tables.get_mut(table_id) {
+                    tbl.rollback_reservation(slot_res);
+                }
+                return Err(err);
+            }
             let new_entry = HandleEntry {
                 owner: entry.owner,
                 object_id: entry.object_id,
@@ -1889,7 +1960,7 @@ impl ObjectManager {
                 flags: entry.flags,
             };
             let table = self.tables.get_mut(table_id).expect("table checked");
-            let nh = table.commit_reservation(slot_res, new_entry);
+            let nh = table.commit_reservation(slot_res, new_entry, was_charged);
             let _ = table.remove_slot(handle)?;
             nh
         };
@@ -1958,20 +2029,41 @@ impl ObjectManager {
         };
         debug_assert!(new_rights.is_subset_of(entry.rights));
 
+        let src_charged = self.table(src_table)?.is_slot_charged(handle.slot);
         let slot_res = self
             .tables
             .get_mut(dst_table)
             .ok_or(ObjectError::NoTable)?
             .reserve_slot(None, budget)?;
 
-        if entry.owner != dst_region
-            && let Err(err) = accounting.move_charge(entry.owner, dst_region, 1, 1)
-        {
-            if let Some(tbl) = self.tables.get_mut(dst_table) {
-                tbl.rollback_reservation(slot_res);
+        let dst_charged = if entry.owner != dst_region {
+            let charge_res = if src_charged {
+                accounting.move_charge(entry.owner, dst_region, 1, 1)
+            } else {
+                accounting.charge_local(dst_region, 1, 1)
+            };
+            if let Err(err) = charge_res {
+                if let Some(tbl) = self.tables.get_mut(dst_table) {
+                    tbl.rollback_reservation(slot_res);
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+            true
+        } else {
+            if !src_charged
+                && let Err(err) = self
+                    .tables
+                    .get_mut(dst_table)
+                    .expect("dst_table checked")
+                    .reserve_uncharged_slot(slot_res.idx, budget)
+            {
+                if let Some(tbl) = self.tables.get_mut(dst_table) {
+                    tbl.rollback_reservation(slot_res);
+                }
+                return Err(err);
+            }
+            src_charged
+        };
 
         // Install in a distinct slot BEFORE removing the source entry (`fos-reference` rule).
         let new_entry = HandleEntry {
@@ -1987,7 +2079,7 @@ impl ObjectManager {
             .tables
             .get_mut(dst_table)
             .expect("dst_table checked")
-            .commit_reservation(slot_res, new_entry);
+            .commit_reservation(slot_res, new_entry, dst_charged);
         let _ = self
             .tables
             .get_mut(src_table)
@@ -2083,7 +2175,7 @@ impl ObjectManager {
             .tables
             .get_mut(dst_table)
             .expect("dst_table checked")
-            .commit_reservation(slot_res, new_entry);
+            .commit_reservation(slot_res, new_entry, true);
         if let Some(obj_mut) = self.objects.get_mut(entry.object_id) {
             obj_mut.refcount += 1;
         }
@@ -2232,8 +2324,8 @@ impl ObjectManager {
             flags: EntryFlags::ordinary(),
         };
         let tbl = self.tables.get_mut(table_id).expect("table checked");
-        let derived_handle = tbl.commit_reservation(d_res, derived_entry);
-        let revoker_handle = tbl.commit_reservation(r_res, revoker_entry);
+        let derived_handle = tbl.commit_reservation(d_res, derived_entry, true);
+        let revoker_handle = tbl.commit_reservation(r_res, revoker_entry, true);
 
         if let Some(obj_mut) = self.objects.get_mut(entry.object_id) {
             obj_mut.refcount += 1;
@@ -2514,7 +2606,7 @@ impl ObjectManager {
             );
         }
 
-        // Bounded preemption-slice walk over foreign consumers targeting `object_id`.
+        // Bounded preemption-slice walk over unstalled foreign consumers targeting `object_id`.
         let mut steps = 0usize;
         let total = self.consumers.len();
         for cid in 0..total {
@@ -2524,7 +2616,7 @@ impl ObjectManager {
             let targets = self
                 .consumers
                 .get(cid)
-                .is_some_and(|c| c.active && c.object_id == object_id);
+                .is_some_and(|c| c.active && !c.dma_stalled && c.object_id == object_id);
             if !targets {
                 continue;
             }
@@ -2544,6 +2636,20 @@ impl ObjectManager {
         } else {
             Ok(RevokeOutcome::Draining)
         }
+    }
+
+    /// True iff `cid == ancestor` or `cid`'s `parent_cell` chain reaches `ancestor`.
+    fn cell_is_or_descends_from(&self, mut cid: CellId, ancestor: CellId) -> bool {
+        for _ in 0..=MAX_REVOCATION_CHAIN_DEPTH {
+            if cid == ancestor {
+                return true;
+            }
+            let Some(parent) = self.cells.get(cid).and_then(|c| c.parent_cell) else {
+                return false;
+            };
+            cid = parent;
+        }
+        false
     }
 
     /// Tier-2 selective revocation via a `Revoker` handle (`fos-58i`, §7.2, §A.4).
@@ -2569,31 +2675,37 @@ impl ObjectManager {
             .ok_or(ObjectError::WrongObjectKind)?;
 
         let (already_fenced, fenced_count) = {
-            let cell = self.cells.get_mut(cell_id).ok_or(ObjectError::Revoked)?;
-            let was_active = cell.state == CellDrainState::Active;
-            let count = cell.active_consumers;
-            if was_active {
-                if count == 0 {
+            let cell = self.cells.get(cell_id).ok_or(ObjectError::Revoked)?;
+            (cell.state != CellDrainState::Active, cell.active_consumers)
+        };
+
+        // Fence `cell_id` and every descendant cell in its revocation subtree so
+        // descendant revokers retire cleanly once their consumers drain (§7.2).
+        let cell_count = self.cells.len();
+        for cid in 0..cell_count {
+            if self.cell_is_or_descends_from(cid, cell_id)
+                && let Some(cell) = self.cells.get_mut(cid)
+                && cell.state == CellDrainState::Active
+            {
+                if cell.active_consumers == 0 {
                     cell.state = CellDrainState::Retired;
                     cell.retired_signal_sticky = true;
                 } else {
                     cell.state = CellDrainState::Draining;
                 }
             }
-            (!was_active, count)
-        };
+        }
 
-        // Bounded drain pass claiming each tracked consumer's prepaid ticket once.
+        // Bounded drain pass claiming each unstalled tracked consumer's prepaid ticket once.
         let mut steps = 0usize;
         let total = self.consumers.len();
         for cid in 0..total {
             if steps >= max_teardown_steps {
                 break;
             }
-            let belongs = self
-                .consumers
-                .get(cid)
-                .is_some_and(|c| c.active && c.revocation_chain.as_slice().contains(&cell_id));
+            let belongs = self.consumers.get(cid).is_some_and(|c| {
+                c.active && !c.dma_stalled && c.revocation_chain.as_slice().contains(&cell_id)
+            });
             if !belongs {
                 continue;
             }
@@ -2606,6 +2718,17 @@ impl ObjectManager {
             ) {
                 Ok(_) | Err(ObjectError::DmaStalled) => {}
                 Err(e) => return Err(e),
+            }
+        }
+
+        for cid in 0..cell_count {
+            if self.cell_is_or_descends_from(cid, cell_id)
+                && let Some(cell) = self.cells.get_mut(cid)
+                && cell.state == CellDrainState::Draining
+                && cell.active_consumers == 0
+            {
+                cell.state = CellDrainState::Retired;
+                cell.retired_signal_sticky = true;
             }
         }
 
@@ -2671,10 +2794,9 @@ impl ObjectManager {
             if steps >= max_teardown_steps {
                 break;
             }
-            let belongs = self
-                .consumers
-                .get(cid)
-                .is_some_and(|c| c.active && c.consumer_region == consumer_region);
+            let belongs = self.consumers.get(cid).is_some_and(|c| {
+                c.active && !c.dma_stalled && c.consumer_region == consumer_region
+            });
             if !belongs {
                 continue;
             }
@@ -2706,7 +2828,14 @@ impl ObjectManager {
         if !entry.revocation_chain.is_empty() {
             return Err(ObjectError::RehomeDeniedByRevocationCell);
         }
-        if !obj.kind.is_rehome_allowlisted() || obj.pinned || obj.custody_bound {
+        if !obj.kind.is_rehome_allowlisted()
+            || obj.pinned
+            || obj.custody_bound
+            || entry.flags.borrowed
+            || entry.flags.per_activation
+            || entry.flags.custody_bound
+            || entry.flags.nondelegable
+        {
             return Err(ObjectError::NotRehomeable);
         }
         let old_home = obj.home;
@@ -2777,7 +2906,12 @@ impl ObjectManager {
         }
 
         // Move ONLY the 1-unit slot liability; object home, generations, and revocation chain stay intact.
-        accounting.move_charge(entry.owner, ancestor, 1, 1)?;
+        let src_charged = self.table(table_id)?.is_slot_charged(handle.slot);
+        if src_charged {
+            accounting.move_charge(entry.owner, ancestor, 1, 1)?;
+        } else {
+            accounting.charge_local(ancestor, 1, 1)?;
+        }
 
         let table = self.tables.get_mut(table_id).ok_or(ObjectError::NoTable)?;
         let slot = table
@@ -2787,6 +2921,7 @@ impl ObjectManager {
         if let SlotState::Occupied(ref mut occ) = slot.state {
             occ.owner = ancestor;
         }
+        table.mark_slot_charged(handle.slot, true);
         self.emit_event(
             LinearizationEvent::HandleRehomed {
                 table_id,
@@ -2801,14 +2936,13 @@ impl ObjectManager {
         Ok(())
     }
 
-    /// Release a handle entry (even if its target object or revocation cell was revoked!).
-    /// Requires a live current slot and unfenced owner region (`docs/spec/nucleus-objects.md`).
-    pub fn release<A: RegionAccounting>(
-        &mut self,
-        accounting: &mut A,
+    /// Pre-check whether releasing `handle` in `table_id` is currently admissible:
+    /// live slot/generation, unfenced non-finalizing owner region, and member at home.
+    pub fn check_release_admissible<A: RegionAccounting>(
+        &self,
+        accounting: &A,
         table_id: TableId,
         handle: HandleValue,
-        budget: &mut AllocBudget,
     ) -> Result<(), ObjectError> {
         let entry = self.table(table_id)?.lookup_raw(handle)?;
         let phase = accounting.region_phase(entry.owner)?;
@@ -2820,13 +2954,28 @@ impl ObjectManager {
         if !accounting.is_member_at_home(entry.owner)? {
             return Err(ObjectError::Busy);
         }
+        Ok(())
+    }
 
-        let _ = self
+    /// Release a handle entry (even if its target object or revocation cell was revoked!).
+    /// Requires a live current slot and unfenced owner region (`docs/spec/nucleus-objects.md`).
+    pub fn release<A: RegionAccounting>(
+        &mut self,
+        accounting: &mut A,
+        table_id: TableId,
+        handle: HandleValue,
+        budget: &mut AllocBudget,
+    ) -> Result<(), ObjectError> {
+        self.check_release_admissible(accounting, table_id, handle)?;
+
+        let (entry, was_charged) = self
             .tables
             .get_mut(table_id)
             .ok_or(ObjectError::NoTable)?
             .remove_slot(handle)?;
-        accounting.refund_local(entry.owner, 1, 1);
+        if was_charged {
+            accounting.refund_local(entry.owner, 1, 1);
+        }
 
         self.emit_event(
             LinearizationEvent::HandleReleased {
@@ -2934,6 +3083,7 @@ impl ObjectManager {
                     any_draining = true;
                 } else {
                     let newly_retired = if let Some(obj) = self.objects.get_mut(oid)
+                        && obj.refcount == 0
                         && obj.active_consumers == 0
                         && !obj.retired
                     {
