@@ -315,11 +315,25 @@ impl ConfigTransactor {
         principal: &str,
         units: u64,
     ) -> Result<u64, ConfigError> {
+        if principal.is_empty() || principal.contains('\0') {
+            return Err(ConfigError::SchemaViolation(
+                "principal must be non-empty and NUL-free".into(),
+            ));
+        }
         if units == 0 {
             return Err(ConfigError::SchemaViolation(
                 "spend units must be > 0".into(),
             ));
         }
+        let units_i64 = i64::try_from(units)
+            .map_err(|_| ConfigError::SchemaViolation("spend units exceed i64::MAX".into()))?;
+        let next_spent = self
+            .spent_authority_units
+            .checked_add(units)
+            .filter(|v| i64::try_from(*v).is_ok())
+            .ok_or_else(|| {
+                ConfigError::SchemaViolation("spent authority units overflow".into())
+            })?;
         witness
             .append(
                 op_id,
@@ -327,11 +341,11 @@ impl ConfigTransactor {
                 WitnessKind::OpCommit,
                 JsonValue::obj(vec![
                     ("method", JsonValue::str_val("config.authority_spend")),
-                    ("units", JsonValue::Int(units as i64)),
+                    ("units", JsonValue::Int(units_i64)),
                 ]),
             )
             .map_err(ConfigError::Plane)?;
-        self.spent_authority_units = self.spent_authority_units.saturating_add(units);
+        self.spent_authority_units = next_spent;
         Ok(self.spent_authority_units)
     }
 
@@ -428,7 +442,17 @@ impl ConfigTransactor {
         kind: BatchKind,
         changes: BTreeMap<String, ConfigValue>,
     ) -> Result<ConfigRevision, ConfigError> {
-        let next_rev = self.revision + 1;
+        if principal.is_empty() || principal.contains('\0') {
+            return Err(ConfigError::SchemaViolation(
+                "principal must be non-empty and NUL-free".into(),
+            ));
+        }
+        let next_rev = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| ConfigError::SchemaViolation("config revision overflow".into()))?;
+        let next_rev_i64 = i64::try_from(next_rev)
+            .map_err(|_| ConfigError::SchemaViolation("config revision exceeds i64::MAX".into()))?;
         let prev_head = self.authority_head.clone();
         let mut digest_input = format!(
             "FOS-CFG-V1\0{prev_head}\0{next_rev}\0{principal}\0{}\0",
@@ -450,7 +474,7 @@ impl ConfigTransactor {
                 JsonValue::obj(vec![
                     ("method", JsonValue::str_val("config.commit")),
                     ("batch_kind", JsonValue::str_val(kind.as_str())),
-                    ("revision", JsonValue::Int(next_rev as i64)),
+                    ("revision", JsonValue::Int(next_rev_i64)),
                     ("prev_head", JsonValue::str_val(&prev_head)),
                     ("new_head", JsonValue::str_val(&new_head)),
                 ]),
@@ -629,6 +653,11 @@ impl ConfigTransactor {
         now_tick: u64,
         health_credited: bool,
     ) -> Result<TrialOutcome, ConfigError> {
+        if principal.is_empty() || principal.contains('\0') {
+            return Err(ConfigError::SchemaViolation(
+                "principal must be non-empty and NUL-free".into(),
+            ));
+        }
         let trial = self
             .active_trial
             .clone()

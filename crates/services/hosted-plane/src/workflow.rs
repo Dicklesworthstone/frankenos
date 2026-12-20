@@ -1269,7 +1269,10 @@ fn seal_snapshot_in_depot(
         .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
     let root = depot
         .publish_root(root_name, &put.pub_id, &put.digest, put.generation, false)
-        .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+        .map_err(|e| {
+            let _ = depot.cancel_publish(&put.pub_id);
+            WorkflowError::from_plane(PlaneError::Depot(e.to_string()))
+        })?;
     witness
         .append(
             op_id,
@@ -1301,7 +1304,9 @@ fn atomic_write_file(path: &Path, bytes: &[u8], seq: u64) -> Result<(), Workflow
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| WorkflowError::new("INVALID_INPUT", "invalid file name", JsonValue::Null))?;
-    let tmp_name = format!(".fos-tmp-{}-{seq}-{file_name}", std::process::id());
+    let name_tag = blake3_hex(file_name.as_bytes());
+    let name_tag = &name_tag.strip_prefix("blake3:").unwrap_or(&name_tag)[..16];
+    let tmp_name = format!(".fos-tmp-{}-{seq}-{name_tag}", std::process::id());
     let tmp_path = parent.join(tmp_name);
     {
         let mut f = OpenOptions::new()
@@ -1315,12 +1320,14 @@ fn atomic_write_file(path: &Path, bytes: &[u8], seq: u64) -> Result<(), Workflow
                     JsonValue::Null,
                 )
             })?;
-        f.write_all(bytes).map_err(|e| {
-            WorkflowError::new("IO_ERROR", format!("write temp file failed: {e}"), JsonValue::Null)
-        })?;
-        f.sync_all().map_err(|e| {
-            WorkflowError::new("IO_ERROR", format!("sync temp file failed: {e}"), JsonValue::Null)
-        })?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(WorkflowError::new(
+                "IO_ERROR",
+                format!("write/sync temp file failed: {e}"),
+                JsonValue::Null,
+            ));
+        }
     }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
