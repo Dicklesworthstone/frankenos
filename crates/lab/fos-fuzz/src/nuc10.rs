@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use fos_frame_sync::{AllocBudget, NoopYield};
 use fos_lab::devices::SeedRng;
 use fos_nucleus_collections::FallibleVec;
-use fos_nucleus_region::{Budget as NucBudget, RegionOp, RegionRuntime};
+use fos_nucleus_region::{Budget as NucBudget, RegionError, RegionOp, RegionRuntime};
 use fos_nucleus_sched::port::{PortPacket, Signals, TriggerMode};
 use fos_nucleus_sched::timer::{
     CpuTimerWheel, FiredTimer, NEAR_HORIZON_NS, PeriodicTimer, TimerError, TimerHandle,
@@ -110,23 +110,38 @@ fn to_ref_fired(f: FiredTimer) -> RefFiredTimer {
     }
 }
 
-fn to_ref_timer_err(e: TimerError) -> RefTimerError {
+pub fn to_ref_timer_err(e: TimerError) -> Option<RefTimerError> {
     match e {
-        TimerError::InvalidHandle => RefTimerError::InvalidHandle,
-        TimerError::StaleHandle => RefTimerError::StaleHandle,
-        TimerError::GenerationExhausted => RefTimerError::GenerationExhausted,
-        TimerError::SequenceExhausted => RefTimerError::SequenceExhausted,
-        TimerError::ClockRegression => RefTimerError::ClockRegression,
-        TimerError::OutOfMemory | TimerError::InvariantViolation(_) => RefTimerError::InvalidHandle,
+        TimerError::InvalidHandle => Some(RefTimerError::InvalidHandle),
+        TimerError::StaleHandle => Some(RefTimerError::StaleHandle),
+        TimerError::GenerationExhausted => Some(RefTimerError::GenerationExhausted),
+        TimerError::SequenceExhausted => Some(RefTimerError::SequenceExhausted),
+        TimerError::ClockRegression => Some(RefTimerError::ClockRegression),
+        TimerError::OutOfMemory | TimerError::InvariantViolation(_) => None,
     }
 }
 
-fn to_ref_sched_err(e: SchedError) -> RefTimerError {
+pub fn to_ref_sched_err(e: SchedError) -> Option<RefTimerError> {
     match e {
-        SchedError::InvalidCpu => RefTimerError::InvalidCpu,
-        SchedError::Region(_) => RefTimerError::RegionNotOpen,
+        SchedError::InvalidCpu => Some(RefTimerError::InvalidCpu),
+        SchedError::Region(
+            RegionError::NoRegion | RegionError::Closing | RegionError::WrongPhase,
+        ) => Some(RefTimerError::RegionNotOpen),
+        SchedError::Region(RegionError::ClockRegression) => Some(RefTimerError::ClockRegression),
         SchedError::Timer(te) => to_ref_timer_err(te),
-        _ => RefTimerError::InvalidHandle,
+        _ => None,
+    }
+}
+
+fn results_match<T: PartialEq, E: Copy>(
+    ref_res: &Result<T, RefTimerError>,
+    nuc_res: &Result<T, E>,
+    map_err: fn(E) -> Option<RefTimerError>,
+) -> bool {
+    match (ref_res, nuc_res) {
+        (Ok(rv), Ok(nv)) => rv == nv,
+        (Err(re), Err(ne)) => map_err(*ne) == Some(*re),
+        _ => false,
     }
 }
 
@@ -252,9 +267,8 @@ pub fn run_nuc10_sorted_list_differential(
                 let ref_res = ref_list.arm(owner, key, deadline, slack);
                 let nuc_res = wheel
                     .arm(owner, key, deadline, slack, &mut budget)
-                    .map(to_ref_handle)
-                    .map_err(to_ref_timer_err);
-                if nuc_res != ref_res {
+                    .map(to_ref_handle);
+                if !results_match(&ref_res, &nuc_res, to_ref_timer_err) {
                     return Err(Box::new(Nuc10Divergence {
                         case: "nuc10-sorted-list-diff",
                         seed,
@@ -284,10 +298,8 @@ pub fn run_nuc10_sorted_list_differential(
                     known_handles[idx]
                 };
                 let ref_res = ref_list.cancel(handle);
-                let nuc_res = wheel
-                    .cancel(to_nuc_handle(handle))
-                    .map_err(to_ref_timer_err);
-                if nuc_res != ref_res {
+                let nuc_res = wheel.cancel(to_nuc_handle(handle));
+                if !results_match(&ref_res, &nuc_res, to_ref_timer_err) {
                     return Err(Box::new(Nuc10Divergence {
                         case: "nuc10-sorted-list-diff",
                         seed,
@@ -324,11 +336,9 @@ pub fn run_nuc10_sorted_list_differential(
                 if reg_now < ref_list.now_ns() {
                     fired_buf.clear();
                     let ref_res = ref_list.advance_to(reg_now);
-                    let nuc_res = wheel
-                        .advance_to(reg_now, &mut fired_buf, &mut budget)
-                        .map_err(to_ref_timer_err);
+                    let nuc_res = wheel.advance_to(reg_now, &mut fired_buf, &mut budget);
                     if ref_res != Err(RefTimerError::ClockRegression)
-                        || nuc_res != Err(RefTimerError::ClockRegression)
+                        || !matches!(nuc_res, Err(TimerError::ClockRegression))
                         || !fired_buf.is_empty()
                     {
                         return Err(Box::new(Nuc10Divergence {
@@ -717,7 +727,7 @@ pub fn run_nuc10_timer_ports_differential(
                         handles.push((nh, rh));
                         stats.oneshot_arms += 1;
                     }
-                    (Err(re), Err(ne)) if to_ref_sched_err(ne) == re => {}
+                    (Err(re), Err(ne)) if to_ref_sched_err(ne) == Some(re) => {}
                     (r, n) => {
                         return Err(Box::new(Nuc10Divergence {
                             case: "nuc10-timer-ports-diff",
@@ -750,7 +760,7 @@ pub fn run_nuc10_timer_ports_differential(
                         handles.push((nh, rh));
                         stats.periodic_arms += 1;
                     }
-                    (Err(re), Err(ne)) if to_ref_sched_err(ne) == re => {}
+                    (Err(re), Err(ne)) if to_ref_sched_err(ne) == Some(re) => {}
                     (r, n) => {
                         return Err(Box::new(Nuc10Divergence {
                             case: "nuc10-timer-ports-diff",
@@ -769,8 +779,8 @@ pub fn run_nuc10_timer_ports_differential(
                 let idx = (rng.next_u64() as usize) % handles.len();
                 let (nh, rh) = handles[idx];
                 let ref_res = ref_model.cancel_timer(rh);
-                let nuc_res = sched.cancel_timer(nh).map_err(to_ref_sched_err);
-                if nuc_res != ref_res {
+                let nuc_res = sched.cancel_timer(nh);
+                if !results_match(&ref_res, &nuc_res, to_ref_sched_err) {
                     return Err(Box::new(Nuc10Divergence {
                         case: "nuc10-timer-ports-diff",
                         seed,
@@ -803,9 +813,8 @@ pub fn run_nuc10_timer_ports_differential(
                 let ref_res = ref_model.cancel_region_tree(target_r);
                 let nuc_res = sched
                     .region_step(RegionOp::Cancel(target_r), &mut budget)
-                    .map(|_| ())
-                    .map_err(to_ref_sched_err);
-                if nuc_res != ref_res {
+                    .map(|_| ());
+                if !results_match(&ref_res, &nuc_res, to_ref_sched_err) {
                     return Err(Box::new(Nuc10Divergence {
                         case: "nuc10-timer-ports-diff",
                         seed,
@@ -842,7 +851,7 @@ pub fn run_nuc10_timer_ports_differential(
                             }
                         }
                     }
-                    (Err(re), Err(ne)) if to_ref_sched_err(ne) == re => {}
+                    (Err(re), Err(ne)) if to_ref_sched_err(ne) == Some(re) => {}
                     (r, n) => {
                         return Err(Box::new(Nuc10Divergence {
                             case: "nuc10-timer-ports-diff",
@@ -872,9 +881,9 @@ pub fn run_nuc10_timer_ports_differential(
                         }
                     },
                     Ok(None) => Ok(None),
-                    Err(e) => Err(to_ref_sched_err(e)),
+                    Err(e) => Err(e),
                 };
-                if nuc_res != ref_res {
+                if !results_match(&ref_res, &nuc_res, to_ref_sched_err) {
                     return Err(Box::new(Nuc10Divergence {
                         case: "nuc10-timer-ports-diff",
                         seed,
@@ -923,8 +932,8 @@ pub fn run_nuc10_timer_ports_differential(
             // Linearization-point next-deadline and tickless-idle equivalence on BOTH CPUs!
             for c in 0..2 {
                 let ref_dl = ref_model.compute_next_deadline(c);
-                let nuc_dl = sched.compute_next_deadline(c).map_err(to_ref_sched_err);
-                if nuc_dl != ref_dl {
+                let nuc_dl = sched.compute_next_deadline(c);
+                if !results_match(&ref_dl, &nuc_dl, to_ref_sched_err) {
                     return Err(Box::new(Nuc10Divergence {
                         case: "nuc10-timer-ports-diff",
                         seed,
@@ -1539,10 +1548,10 @@ pub fn run_nuc10_negative_controls() -> Result<NegativeControlStats, Box<Nuc10Di
     assert_eq!(to_ref_handle(h2_nuc), h2_ref);
     // Simulate a buggy mutant returning Ok(()) on stale h1 cancel: differential MUST detect it!
     let ref_stale = ref_list.cancel(h1_ref);
-    let nuc_stale = wheel.cancel(h1_nuc).map_err(to_ref_timer_err);
+    let nuc_stale = wheel.cancel(h1_nuc);
     let mutant_accepted: Result<(), RefTimerError> = Ok(());
     if ref_stale == Err(RefTimerError::StaleHandle)
-        && nuc_stale == Err(RefTimerError::StaleHandle)
+        && results_match(&ref_stale, &nuc_stale, to_ref_timer_err)
         && mutant_accepted != ref_stale
         && wheel.active_count() == 1
     {

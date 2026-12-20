@@ -1927,6 +1927,20 @@ fn fos_2ii_padded_defects_minimize_preserving_classification_and_replay_digest()
         min_handle.classification.replay_digest,
         orig_handle_cls.replay_digest
     );
+
+    // 3. FUZ-2: Minimizing a routable TruncatedHeader seed must keep its 8-byte magic prefix
+    // so `route_target` still routes the minimized seed to the original parser.
+    let mut trunc_boot = raw_boot[..12].to_vec();
+    trunc_boot.extend_from_slice(&[0xaa; 4]);
+    assert_eq!(route_target(&trunc_boot), Some(TargetKind::BootInfo));
+    let min_trunc =
+        minimize_failure(TargetKind::BootInfo, &trunc_boot).expect("truncated seed minimizes");
+    assert_eq!(min_trunc.classification.error_code, "TruncatedHeader");
+    assert_eq!(min_trunc.minimized_len, 8);
+    assert_eq!(
+        route_target(&min_trunc.minimized_bytes),
+        Some(TargetKind::BootInfo)
+    );
 }
 
 #[test]
@@ -2025,4 +2039,30 @@ fn pass1_fresh_eyes_regressions_boot_info_and_handle_ops() {
     let err4 = parse_and_replay_handle_ops(&encode_handle_ops(&overwrite_live), &mut hcov)
         .expect_err("creating on live slot must fail");
     assert_eq!(err4.code, "SlotAlreadyLive");
+
+    // 6. FUZ-1: Fatal timer/scheduler/region errors must never alias to modeled refusals.
+    assert_eq!(
+        fos_fuzz::nuc10::to_ref_timer_err(fos_nucleus_sched::timer::TimerError::OutOfMemory),
+        None
+    );
+    assert_eq!(
+        fos_fuzz::nuc10::to_ref_timer_err(fos_nucleus_sched::timer::TimerError::InvariantViolation(
+            "boom"
+        )),
+        None
+    );
+    assert_eq!(
+        fos_fuzz::nuc10::to_ref_sched_err(fos_nucleus_sched::SchedError::OutOfMemory),
+        None
+    );
+    assert_eq!(
+        fos_fuzz::nuc10::to_ref_sched_err(fos_nucleus_sched::SchedError::WrongState),
+        None
+    );
+    assert_eq!(
+        fos_fuzz::nuc10::to_ref_sched_err(fos_nucleus_sched::SchedError::Region(
+            fos_nucleus_region::RegionError::LockOrderViolation
+        )),
+        None
+    );
 }

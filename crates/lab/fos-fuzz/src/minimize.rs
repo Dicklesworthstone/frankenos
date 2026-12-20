@@ -100,12 +100,16 @@ pub fn minimize_failure(target: TargetKind, original: &[u8]) -> Result<Minimizat
     })?;
     let mut current = original.to_vec();
 
-    // Pass 1: Strip any trailing padding bytes while keeping exact failure signature.
+    // Pass 1: Strip any trailing padding bytes while keeping exact failure signature
+    // and preserving the 8-byte target magic prefix when the original seed was routable.
+    let preserve_route = route_target(original) == Some(target);
+    let min_len = if preserve_route { 8 } else { 1 };
     let mut step = current.len() / 2;
     while step > 0 {
-        while current.len() > step {
+        while current.len() > step && current.len() - step >= min_len {
             let candidate = &current[..current.len() - step];
-            if let Some(cls) = classify_failure(target, candidate)
+            if (!preserve_route || route_target(candidate) == Some(target))
+                && let Some(cls) = classify_failure(target, candidate)
                 && same_signature(&orig_class, &cls)
             {
                 current.truncate(current.len() - step);
