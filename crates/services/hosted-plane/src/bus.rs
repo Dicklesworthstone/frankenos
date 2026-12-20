@@ -47,7 +47,6 @@ use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -55,12 +54,13 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod mcp;
 pub use mcp::serve_stdio;
 
 const MAX_FRAME_BYTES: usize = 65_536;
+const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
 const MAX_OCI_LAYERS: usize = 64;
 const MAX_APPROVAL_TTL_MS: u64 = 86_400_000;
 const MAX_NERVE_CONNECTIONS: usize = 16;
@@ -359,8 +359,7 @@ impl HostedState {
         if matches!(kind, WitnessKind::OpIntent | WitnessKind::OpCommit) {
             let method = payload.get("method").and_then(JsonValue::as_str);
             if let Some(existing) = self.atlas.operations.get(op_id)
-                && (existing.principal != principal
-                    || method.is_none_or(|m| existing.method != m))
+                && (existing.principal != principal || method.is_none_or(|m| existing.method != m))
             {
                 return Err(PlaneError::InvalidInput(format!(
                     "op_id `{op_id}` already bound to a different principal or method"
@@ -1262,9 +1261,7 @@ impl HostedState {
                 self.handle_secret_unlock(request_id, posture, surface, principal, args)
             }
             "secret.add" => self.handle_secret_add(request_id, posture, surface, principal, args),
-            "secret.list" => {
-                self.handle_secret_list(request_id, posture, surface, principal, args)
-            }
+            "secret.list" => self.handle_secret_list(request_id, posture, surface, principal, args),
             "secret.issue-ref" => {
                 self.handle_secret_issue_ref(request_id, posture, surface, principal, args)
             }
@@ -1403,11 +1400,9 @@ impl HostedState {
                                 path,
                                 opt.unwrap_or(false),
                             ),
-                            Err(msg) => Err(WorkflowError::new(
-                                "INVALID_ARGUMENT",
-                                msg,
-                                JsonValue::Null,
-                            )),
+                            Err(msg) => {
+                                Err(WorkflowError::new("INVALID_ARGUMENT", msg, JsonValue::Null))
+                            }
                         }
                     }
                     "workspace.budget.carve" => {
@@ -1637,11 +1632,9 @@ impl HostedState {
                             Ok(branches) => {
                                 workspace_compare(&prof_root, &ws_root, branches.as_deref())
                             }
-                            Err(msg) => Err(WorkflowError::new(
-                                "INVALID_ARGUMENT",
-                                msg,
-                                JsonValue::Null,
-                            )),
+                            Err(msg) => {
+                                Err(WorkflowError::new("INVALID_ARGUMENT", msg, JsonValue::Null))
+                            }
                         }
                     }
                     "workspace.promote" => {
@@ -1820,7 +1813,7 @@ impl HostedState {
             ));
         };
 
-        if layer_specs.len() > 64 {
+        if layer_specs.len() > MAX_OCI_LAYERS {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
@@ -1831,6 +1824,30 @@ impl HostedState {
             ));
         }
 
+        let Some(ref ws_root) = self.workspace_root else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WORKSPACE_NOT_BOUND",
+                "OCI layer paths require a bound workspace_root",
+                JsonValue::Null,
+            ));
+        };
+        let ws_jail = match WorkspaceJail::open(ws_root) {
+            Ok(j) => j,
+            Err(err) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    err.code,
+                    &err.message,
+                    err.details,
+                ));
+            }
+        };
+        let ws_canon = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.clone());
         let profile_canon =
             fs::canonicalize(self.jail.root()).unwrap_or_else(|_| self.jail.root().to_path_buf());
         let mut owned_layers: Vec<([u8; 32], Vec<u8>)> = Vec::with_capacity(layer_specs.len());
@@ -1874,43 +1891,50 @@ impl HostedState {
                 }
             };
             let phys_path = if Path::new(raw_path).is_absolute() {
-                match fs::canonicalize(raw_path) {
-                    Ok(p) => {
-                        if p.starts_with(&profile_canon) {
-                            return DispatchOutcome::Reply(Self::err_envelope(
-                                request_id,
-                                posture,
-                                surface,
-                                "PERMISSION_DENIED",
-                                "OCI layer path cannot read inside hosted profile jail",
-                                JsonValue::Null,
-                            ));
-                        }
-                        p
-                    }
-                    Err(e) => {
-                        return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id,
-                            posture,
-                            surface,
-                            "IO_ERROR",
-                            &format!("cannot open layer `{raw_path}`: {e}"),
-                            JsonValue::Null,
-                        ));
-                    }
-                }
-            } else {
-                let Some(ref ws_root) = self.workspace_root else {
+                // Never canonicalize/stat arbitrary host or ProfileJail paths (closes both
+                // host-file read and ProfileJail existence oracle). Only absolute paths
+                // lexically under the bound workspace_root are permitted and re-jailed.
+                let raw = Path::new(raw_path);
+                if raw.starts_with(self.jail.root()) || raw.starts_with(&profile_canon) {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
                         surface,
-                        "WORKSPACE_NOT_BOUND",
-                        "relative OCI layer paths require a bound workspace_root",
+                        "PERMISSION_DENIED",
+                        "OCI layer path cannot read inside hosted profile jail",
+                        JsonValue::Null,
+                    ));
+                }
+                let stripped = raw
+                    .strip_prefix(&ws_canon)
+                    .or_else(|_| raw.strip_prefix(ws_root))
+                    .ok()
+                    .and_then(|p| p.to_str());
+                let Some(rel_in_ws) = stripped.filter(|s| !s.is_empty()) else {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "PERMISSION_DENIED",
+                        "OCI layer path must lie inside bound workspace_root",
                         JsonValue::Null,
                     ));
                 };
-                match WorkspaceJail::open(ws_root).and_then(|j| j.resolve_rel(raw_path)) {
+                match ws_jail.resolve_rel(rel_in_ws) {
+                    Ok((_, p)) => p,
+                    Err(err) => {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            err.code,
+                            &err.message,
+                            err.details,
+                        ));
+                    }
+                }
+            } else {
+                match ws_jail.resolve_rel(raw_path) {
                     Ok((_, p)) => p,
                     Err(err) => {
                         return DispatchOutcome::Reply(Self::err_envelope(
@@ -1924,6 +1948,51 @@ impl HostedState {
                     }
                 }
             };
+            // Refuse symlinks, FIFOs, sockets, and directories BEFORE calling `File::open`
+            // so opening a FIFO can never deadlock `HostedState` while holding `state.lock()`.
+            let pre_meta = match fs::symlink_metadata(&phys_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "IO_ERROR",
+                        &format!("stat layer `{}`: {e}", phys_path.display()),
+                        JsonValue::Null,
+                    ));
+                }
+            };
+            if pre_meta.file_type().is_symlink() {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "PERMISSION_DENIED",
+                    "OCI layer path cannot be a symlink",
+                    JsonValue::Null,
+                ));
+            }
+            if !pre_meta.is_file() {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_LAYER",
+                    "OCI layer path must be a regular file",
+                    JsonValue::Null,
+                ));
+            }
+            if pre_meta.len() > remaining_archive_bytes as u64 {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_LAYER",
+                    "OCI layer exceeds MAX_ARCHIVE_BYTES",
+                    JsonValue::Null,
+                ));
+            }
             let file = match fs::File::open(&phys_path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -1937,6 +2006,29 @@ impl HostedState {
                     ));
                 }
             };
+            let post_meta = match file.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "IO_ERROR",
+                        &format!("fstat layer `{}`: {e}", phys_path.display()),
+                        JsonValue::Null,
+                    ));
+                }
+            };
+            if !post_meta.is_file() {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_LAYER",
+                    "OCI layer path must be a regular file",
+                    JsonValue::Null,
+                ));
+            }
             let mut bytes = Vec::new();
             if let Err(e) = file
                 .take((remaining_archive_bytes + 1) as u64)
@@ -2235,10 +2327,12 @@ impl HostedState {
                 ));
             }
         };
-        // Pre-validate every entry and symlink ancestor BEFORE removing any existing
-        // zone directory or recording `OpIntent` in Witness so invalid layers never
+        // Pre-validate every entry, case-insensitive collision, and symlink ancestor
+        // BEFORE touching disk or recording `OpIntent` so invalid layers (including
+        // case-insensitive APFS symlink traversal like `C -> B` + `c/pwn`) never
         // leave half-materialized state or clobber a prior zone on failure.
-        let mut symlink_paths: BTreeSet<&str> = BTreeSet::new();
+        let mut symlink_paths_folded: BTreeSet<String> = BTreeSet::new();
+        let mut seen_paths_folded: BTreeSet<String> = BTreeSet::new();
         for (rel, entry) in &image.entries {
             if rel.is_empty()
                 || rel.starts_with('/')
@@ -2252,6 +2346,17 @@ impl HostedState {
                     surface,
                     "INVALID_LAYER",
                     &format!("unsafe materialized path `{rel}`"),
+                    JsonValue::Null,
+                ));
+            }
+            let folded = rel.to_lowercase();
+            if !seen_paths_folded.insert(folded.clone()) {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_LAYER",
+                    &format!("case-insensitive path collision for `{rel}`"),
                     JsonValue::Null,
                 ));
             }
@@ -2272,13 +2377,14 @@ impl HostedState {
                         JsonValue::Null,
                     ));
                 }
-                symlink_paths.insert(rel.as_str());
+                symlink_paths_folded.insert(folded);
             }
         }
         for rel in image.entries.keys() {
-            let mut cursor = rel.as_str();
+            let folded = rel.to_lowercase();
+            let mut cursor = folded.as_str();
             while let Some((parent, _)) = cursor.rsplit_once('/') {
-                if symlink_paths.contains(parent) {
+                if symlink_paths_folded.contains(parent) {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
@@ -2304,13 +2410,13 @@ impl HostedState {
                     JsonValue::Null,
                 ));
             }
-            Ok(meta) if !meta.is_dir() => {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
                     surface,
                     "WORKSPACE_ESCAPE_REFUSED",
-                    &format!("zone target `{zone_rel}` is not a directory"),
+                    &format!("zone target `{zone_rel}` is not a real directory"),
                     JsonValue::Null,
                 ));
             }
@@ -2353,27 +2459,40 @@ impl HostedState {
             ));
         }
 
-        if zone_existed
-            && overwrite
-            && let Err(e) = fs::remove_dir_all(&zone_dir)
-        {
+        // Stage into a fresh sibling directory first and atomically swap into `zone_dir`
+        // so failures never leave half-materialized state or clobber a prior zone.
+        let Some(zones_parent) = zone_dir.parent() else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "IO_ERROR",
-                &format!("clear existing zone dir: {e}"),
+                "zone_dir missing parent directory",
+                JsonValue::Null,
+            ));
+        };
+        if let Err(e) = fs::create_dir_all(zones_parent) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "IO_ERROR",
+                &format!("create zones parent dir: {e}"),
                 JsonValue::Null,
             ));
         }
-
-        if let Err(e) = fs::create_dir_all(&zone_dir) {
+        let stage_seq = NEXT_BUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = zones_parent.join(format!(
+            ".stage-{zone_name}-{}-{stage_seq}",
+            std::process::id()
+        ));
+        if let Err(e) = DirBuilder::new().mode(0o755).create(&stage_dir) {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "IO_ERROR",
-                &format!("create zone dir `{}`: {e}", zone_dir.display()),
+                &format!("create zone staging dir: {e}"),
                 JsonValue::Null,
             ));
         }
@@ -2383,23 +2502,11 @@ impl HostedState {
         let mut elf_paths: Vec<JsonValue> = Vec::new();
         let mut digest_transcript = String::new();
         for (rel, entry) in &image.entries {
-            if rel.is_empty()
-                || rel.starts_with('/')
-                || rel.split('/').any(|seg| matches!(seg, "" | "." | ".."))
-            {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_LAYER",
-                    &format!("unsafe materialized path `{rel}`"),
-                    JsonValue::Null,
-                ));
-            }
-            let target = zone_dir.join(rel);
+            let target = stage_dir.join(rel);
             match &entry.content {
                 OciContent::Directory => {
                     if let Err(e) = fs::create_dir_all(&target) {
+                        let _ = fs::remove_dir_all(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2416,6 +2523,7 @@ impl HostedState {
                     if let Some(parent) = target.parent()
                         && let Err(e) = fs::create_dir_all(parent)
                     {
+                        let _ = fs::remove_dir_all(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2425,7 +2533,19 @@ impl HostedState {
                             JsonValue::Null,
                         ));
                     }
-                    if let Err(e) = fs::write(&target, bytes) {
+                    let mode = if (entry.mode & 0o111) != 0 {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    let write_res = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(mode)
+                        .open(&target)
+                        .and_then(|mut f| f.write_all(bytes));
+                    if let Err(e) = write_res {
+                        let _ = fs::remove_dir_all(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2435,12 +2555,8 @@ impl HostedState {
                             JsonValue::Null,
                         ));
                     }
-                    let mode = if (entry.mode & 0o111) != 0 {
-                        0o755
-                    } else {
-                        0o644
-                    };
                     if let Err(e) = fs::set_permissions(&target, fs::Permissions::from_mode(mode)) {
+                        let _ = fs::remove_dir_all(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2461,23 +2577,10 @@ impl HostedState {
                     ));
                 }
                 OciContent::Symlink(link_target) => {
-                    if link_target.starts_with('/')
-                        || link_target
-                            .split('/')
-                            .any(|seg| matches!(seg, "" | "." | ".."))
-                    {
-                        return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id,
-                            posture,
-                            surface,
-                            "INVALID_LAYER",
-                            &format!("unsafe symlink target `{link_target}` for `{rel}`"),
-                            JsonValue::Null,
-                        ));
-                    }
                     if let Some(parent) = target.parent()
                         && let Err(e) = fs::create_dir_all(parent)
                     {
+                        let _ = fs::remove_dir_all(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2488,6 +2591,7 @@ impl HostedState {
                         ));
                     }
                     if let Err(e) = std::os::unix::fs::symlink(link_target, &target) {
+                        let _ = fs::remove_dir_all(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2500,6 +2604,47 @@ impl HostedState {
                     digest_transcript.push_str(&format!("L\t{rel}\t{link_target}\n"));
                 }
             }
+        }
+
+        if zone_existed {
+            let backup_dir = zones_parent.join(format!(
+                ".old-{zone_name}-{}-{stage_seq}",
+                std::process::id()
+            ));
+            if let Err(e) = fs::rename(&zone_dir, &backup_dir) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "IO_ERROR",
+                    &format!("rotate existing zone dir: {e}"),
+                    JsonValue::Null,
+                ));
+            }
+            if let Err(e) = fs::rename(&stage_dir, &zone_dir) {
+                let _ = fs::rename(&backup_dir, &zone_dir);
+                let _ = fs::remove_dir_all(&stage_dir);
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "IO_ERROR",
+                    &format!("publish materialized zone dir: {e}"),
+                    JsonValue::Null,
+                ));
+            }
+            let _ = fs::remove_dir_all(&backup_dir);
+        } else if let Err(e) = fs::rename(&stage_dir, &zone_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "IO_ERROR",
+                &format!("publish materialized zone dir: {e}"),
+                JsonValue::Null,
+            ));
         }
 
         let tree_digest = blake3_hex(digest_transcript.as_bytes());
@@ -2816,31 +2961,49 @@ impl HostedState {
             return Err("service-worker missing stdout pipe".into());
         };
         let mut child_stderr = child.stderr.take();
-        let mut ready_line = String::new();
-        match BufReader::new(stdout)
-            .take((MAX_FRAME_BYTES + 1) as u64)
-            .read_line(&mut ready_line)
-        {
-            Ok(n) if n > 0 && n <= MAX_FRAME_BYTES && ready_line.ends_with('\n') => {}
-            Ok(n) if n > MAX_FRAME_BYTES => {
+        let (tx, rx) = mpsc::channel();
+        let reader_handle = thread::spawn(move || {
+            let mut buf = String::new();
+            let res = BufReader::new(stdout)
+                .take((MAX_FRAME_BYTES + 1) as u64)
+                .read_line(&mut buf)
+                .map(|n| (n, buf));
+            let _ = tx.send(res);
+        });
+        let ready_line = match rx.recv_timeout(SERVICE_WORKER_READY_TIMEOUT) {
+            Ok(Ok((n, line))) if n > 0 && n <= MAX_FRAME_BYTES && line.ends_with('\n') => {
+                let _ = reader_handle.join();
+                line
+            }
+            Ok(Ok((n, _))) if n > MAX_FRAME_BYTES => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader_handle.join();
                 let _ = fs::remove_file(&svc_sock);
                 return Err("service-worker ready line exceeded MAX_FRAME_BYTES".into());
             }
-            Ok(_) => {
+            Ok(Ok(_)) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader_handle.join();
                 let _ = fs::remove_file(&svc_sock);
                 return Err("service-worker exited without complete ready line".into());
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader_handle.join();
                 let _ = fs::remove_file(&svc_sock);
                 return Err(format!("read service-worker ready line: {e}"));
             }
-        }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                let _ = fs::remove_file(&svc_sock);
+                return Err("service-worker timed out waiting for ready line".into());
+            }
+        };
         let ready = match parse_json(ready_line.trim()) {
             Ok(v) if v.get("ready").and_then(JsonValue::as_bool) == Some(true) => v,
             other => {
@@ -3076,7 +3239,10 @@ impl HostedState {
         let region_id = self.next_service_region_id;
         self.next_service_region_id = self.next_service_region_id.saturating_add(1);
         let generation = prev_gen.saturating_add(1);
-        let token = format!("svc:{name}:r{region_id}:g{generation}:live");
+        let token = format!(
+            "svc:{name}:r{region_id}:g{generation}:{}",
+            Self::random_service_token_hex(name, region_id, generation)
+        );
 
         if let Err(e) = self.record_and_apply(
             op_id,
@@ -3431,12 +3597,18 @@ impl HostedState {
         self.next_service_region_id = self.next_service_region_id.saturating_add(1);
         let generation = prev_gen.saturating_add(1);
         let restarts = prev_restarts.saturating_add(1);
-        let new_token = format!("svc:{name}:r{new_region}:g{generation}:live");
+        let new_token = format!(
+            "svc:{name}:r{new_region}:g{generation}:{}",
+            Self::random_service_token_hex(name, new_region, generation)
+        );
 
         let (child, new_pid, svc_sock, token_digest) =
             match self.spawn_service_worker(name, new_region, generation, &new_token) {
                 Ok(v) => v,
                 Err(msg) => {
+                    if let Some(svc) = self.services.get_mut(name) {
+                        svc.state = "stopped".into();
+                    }
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
@@ -3800,6 +3972,31 @@ impl HostedState {
         }
     }
 
+    fn random_service_token_hex(name: &str, region_id: u64, generation: u32) -> String {
+        let mut entropy = [0u8; 32];
+        let mut got_urandom = false;
+        if let Ok(mut f) = fs::File::open("/dev/urandom")
+            && f.read_exact(&mut entropy).is_ok()
+        {
+            got_urandom = true;
+        }
+        let seq = NEXT_BUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut seed = Vec::with_capacity(96);
+        seed.extend_from_slice(&entropy);
+        seed.extend_from_slice(&(got_urandom as u8).to_le_bytes());
+        seed.extend_from_slice(&std::process::id().to_le_bytes());
+        seed.extend_from_slice(&seq.to_le_bytes());
+        seed.extend_from_slice(&now_ns.to_le_bytes());
+        seed.extend_from_slice(&region_id.to_le_bytes());
+        seed.extend_from_slice(&generation.to_le_bytes());
+        seed.extend_from_slice(name.as_bytes());
+        blake3_hex(&seed)[..32].to_string()
+    }
+
     fn parse_vault_role(
         args: &JsonValue,
         principal: &str,
@@ -3917,13 +4114,46 @@ impl HostedState {
                 JsonValue::obj(vec![("operation_id", JsonValue::str_val(operation_id))]),
             ));
         }
-        let proposer_id = args
-            .get("proposer_id")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(principal);
+        if let Some(claimed) = args.get("proposer_id") {
+            match claimed.as_str().filter(|s| !s.is_empty()) {
+                Some(p) if p == principal => {}
+                Some(_) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "PERMISSION_DENIED",
+                        "`proposer_id` must match authenticated caller `principal`",
+                        JsonValue::Null,
+                    ));
+                }
+                None if matches!(claimed, JsonValue::Null) => {}
+                None => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "invalid `proposer_id`",
+                        JsonValue::Null,
+                    ));
+                }
+            }
+        }
+        let proposer_id = principal;
         let ttl_ms = match Self::parse_opt_u64(args, "ttl_ms") {
-            Ok(opt) => opt.unwrap_or(60_000),
+            Ok(Some(v)) if (1..=MAX_APPROVAL_TTL_MS).contains(&v) => v,
+            Ok(Some(_)) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    "`ttl_ms` must be in 1..=86400000",
+                    JsonValue::Null,
+                ));
+            }
+            Ok(None) => 60_000,
             Err(msg) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -3935,19 +4165,17 @@ impl HostedState {
                 ));
             }
         };
-        let issued_at_ms = match Self::parse_opt_u64(args, "issued_at_ms") {
-            Ok(opt) => opt.unwrap_or_else(Self::now_epoch_ms),
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
+        if matches!(args.get("issued_at_ms"), Some(v) if !matches!(v, JsonValue::Null)) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "`issued_at_ms` is server-assigned and cannot be supplied by caller",
+                JsonValue::Null,
+            ));
+        }
+        let issued_at_ms = Self::now_epoch_ms();
         let ch = self.approvals.issue_challenge(
             operation_id,
             proposer_id,
@@ -4068,11 +4296,33 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let reviewer_id = args
-            .get("reviewer_id")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(principal);
+        if let Some(claimed) = args.get("reviewer_id") {
+            match claimed.as_str().filter(|s| !s.is_empty()) {
+                Some(r) if r == principal => {}
+                Some(_) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "PERMISSION_DENIED",
+                        "`reviewer_id` must match authenticated caller `principal`",
+                        JsonValue::Null,
+                    ));
+                }
+                None if matches!(claimed, JsonValue::Null) => {}
+                None => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "invalid `reviewer_id`",
+                        JsonValue::Null,
+                    ));
+                }
+            }
+        }
+        let reviewer_id = principal;
         let controller_chain = match Self::parse_opt_string_vec(args, "controller_chain", true) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(msg) => {
@@ -4104,19 +4354,17 @@ impl HostedState {
                 ));
             }
         };
-        let cast_at_ms = match Self::parse_opt_u64(args, "cast_at_ms") {
-            Ok(opt) => opt.unwrap_or_else(Self::now_epoch_ms),
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
+        if matches!(args.get("cast_at_ms"), Some(v) if !matches!(v, JsonValue::Null)) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "`cast_at_ms` is server-assigned and cannot be supplied by caller",
+                JsonValue::Null,
+            ));
+        }
+        let cast_at_ms = Self::now_epoch_ms();
         let vote = ApprovalVote {
             operation_id: operation_id.to_string(),
             presented_compensation_summary: presented_compensation_summary.to_string(),
@@ -5473,6 +5721,17 @@ impl HostedState {
                 ));
             }
         };
+        let trial_op_id = format!("trial-start-{trial_id}");
+        if self.atlas.operations.contains_key(&trial_op_id) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "OP_ID_CONFLICT",
+                "trial_id already exists in Witness operation ledger",
+                JsonValue::obj(vec![("op_id", JsonValue::str_val(&trial_op_id))]),
+            ));
+        }
         let trial = match self.config.start_config_trial(
             &mut self.witness,
             trial_id,
@@ -5655,7 +5914,9 @@ impl HostedState {
             .create_new(true)
             .mode(0o444)
             .open(&tmp)
-            .map_err(|e| WorkflowError::new("IO_ERROR", format!("create {name}: {e}"), JsonValue::Null))?;
+            .map_err(|e| {
+                WorkflowError::new("IO_ERROR", format!("create {name}: {e}"), JsonValue::Null)
+            })?;
         if let Err(e) = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp);
             return Err(WorkflowError::new(
@@ -5947,11 +6208,33 @@ impl HostedState {
         caller: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
-        let target_principal = args
-            .get("principal")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(caller);
+        if let Some(claimed) = args.get("principal") {
+            match claimed.as_str().filter(|s| !s.is_empty()) {
+                Some(p) if p == caller => {}
+                Some(_) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "PERMISSION_DENIED",
+                        "cannot record audit events for a different principal",
+                        JsonValue::Null,
+                    ));
+                }
+                None if matches!(claimed, JsonValue::Null) => {}
+                None => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "invalid `principal`",
+                        JsonValue::Null,
+                    ));
+                }
+            }
+        }
+        let target_principal = caller;
         let delegated_from = args
             .get("delegated_from")
             .and_then(JsonValue::as_str)
@@ -6338,6 +6621,7 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
         self.reap_all_exited();
@@ -6381,17 +6665,47 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        if clearance == ClearanceLevel::PrivateSecret && !self.crashes.vault_is_unlocked() {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "VAULT_LOCKED",
-                "vault must be unlocked before reading private_secret crash clearance",
-                JsonValue::Null,
-            ));
-        }
-        match self.crashes.view_local_crash(crash_id, clearance) {
+        let view_res = if clearance == ClearanceLevel::PrivateSecret {
+            if !self.crashes.vault_is_unlocked() {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "VAULT_LOCKED",
+                    "vault must be unlocked before reading private_secret crash clearance",
+                    JsonValue::Null,
+                ));
+            }
+            if self.crashes.harvested_ids().contains(crash_id) {
+                // Cryptographically verify the unlocked crash vault key against the sealed
+                // blob's AEAD/MAC instead of trusting `vault_is_unlocked()` alone.
+                self.crashes.read_harvested_core_fault(
+                    crash_id,
+                    ClearanceLevel::PrivateSecret,
+                    None,
+                )
+            } else {
+                // Unharvested local crash payloads require authenticated operator unlock on
+                // the primary SecretsVault (cannot be unlocked with an arbitrary crash key).
+                let op_role = VaultRole::OperatorUnlock {
+                    operator_id: principal.to_string(),
+                };
+                if self.vault.list_metadata(&op_role).is_err() {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "VAULT_LOCKED",
+                        "operator secrets vault must be unlocked before reading unsealed private_secret crash payloads",
+                        JsonValue::Null,
+                    ));
+                }
+                self.crashes.view_local_crash(crash_id, clearance)
+            }
+        } else {
+            self.crashes.view_local_crash(crash_id, clearance)
+        };
+        match view_res {
             Ok(view) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
                 posture,
@@ -8381,7 +8695,17 @@ impl HostedState {
 
     fn handle_fos_frame(&mut self, line: &str) -> DispatchOutcome {
         let req = match parse_json(line) {
-            Ok(v) => v,
+            Ok(v) if matches!(v, JsonValue::Object(_)) => v,
+            Ok(_) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    "invalid",
+                    MediationPosture::ObserveOnly,
+                    "fos",
+                    "PARSE_ERROR",
+                    "request frame must be a JSON object",
+                    JsonValue::Null,
+                ));
+            }
             Err(e) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     "invalid",
@@ -8393,34 +8717,94 @@ impl HostedState {
                 ));
             }
         };
-        let req_id = req
+        let Some(req_id) = req
             .get("request_id")
             .and_then(JsonValue::as_str)
-            .unwrap_or("missing")
-            .to_string();
-        let principal = req
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                "invalid",
+                MediationPosture::ObserveOnly,
+                "fos",
+                "INVALID_ARGUMENT",
+                "missing non-empty `request_id`",
+                JsonValue::Null,
+            ));
+        };
+        let participating = match req.get("tool_participating") {
+            None | Some(JsonValue::Null) => false,
+            Some(JsonValue::Bool(b)) => *b,
+            Some(_) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    &req_id,
+                    MediationPosture::ObserveOnly,
+                    "fos",
+                    "INVALID_ARGUMENT",
+                    "`tool_participating` must be a boolean",
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let posture = MediationPosture::from_participating(participating);
+        let Some(principal) = req
             .get("principal")
             .and_then(JsonValue::as_str)
-            .unwrap_or("anonymous")
-            .to_string();
-        let participating = req
-            .get("tool_participating")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let method = req
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                &req_id,
+                posture,
+                "fos",
+                "INVALID_ARGUMENT",
+                "missing non-empty `principal`",
+                JsonValue::Null,
+            ));
+        };
+        let Some(method) = req
             .get("method")
             .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_string();
-        let op_id = req
-            .get("op_id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or(&req_id)
-            .to_string();
-        let args = req
-            .get("args")
-            .cloned()
-            .unwrap_or_else(|| JsonValue::obj(vec![]));
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                &req_id,
+                posture,
+                "fos",
+                "INVALID_ARGUMENT",
+                "missing non-empty `method`",
+                JsonValue::Null,
+            ));
+        };
+        let op_id = match req.get("op_id") {
+            None | Some(JsonValue::Null) => req_id.clone(),
+            Some(JsonValue::Str(s)) if !s.is_empty() => s.clone(),
+            Some(_) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    &req_id,
+                    posture,
+                    "fos",
+                    "INVALID_ARGUMENT",
+                    "`op_id` must be a non-empty string",
+                    JsonValue::Null,
+                ));
+            }
+        };
+        let args = match req.get("args") {
+            None | Some(JsonValue::Null) => JsonValue::obj(vec![]),
+            Some(v @ JsonValue::Object(_)) => v.clone(),
+            Some(_) => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    &req_id,
+                    posture,
+                    "fos",
+                    "INVALID_ARGUMENT",
+                    "`args` must be a JSON object",
+                    JsonValue::Null,
+                ));
+            }
+        };
 
         let reply_id = if let Some(spoofed) = self.faults.mismatch_next_fos_req_id.take() {
             spoofed
@@ -8574,20 +8958,54 @@ impl HostedServer {
         Self::start_internal(jail, Some(workspace_root))
     }
 
+    fn bind_private_unix_socket(
+        jail: &ProfileJail,
+        sock_name: &str,
+    ) -> Result<(UnixListener, PathBuf), PlaneError> {
+        let sock_path = jail.resolve_rel(sock_name)?;
+        match fs::symlink_metadata(&sock_path) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                fs::remove_file(&sock_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+            }
+            Ok(_) => {
+                return Err(PlaneError::Io(format!(
+                    "refusing to unlink non-socket path {}",
+                    sock_path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(PlaneError::Io(e.to_string())),
+        }
+        // Bind inside a private 0o700 sibling directory with a short path (<= sock_name len
+        // so macOS 104-byte SUN_LEN is never exceeded), chmod 0o600, then atomically rename
+        // into place to eliminate the bind-then-chmod permission window.
+        let seq = NEXT_BUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = jail.resolve_rel(&format!(".s{seq}"))?;
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&stage_dir)
+            .map_err(|e| PlaneError::Io(format!("create socket staging dir: {e}")))?;
+        let stage_sock = stage_dir.join("s");
+        let bind_res = (|| -> Result<UnixListener, PlaneError> {
+            let listener = UnixListener::bind(&stage_sock)
+                .map_err(|e| PlaneError::Io(format!("bind {} failed: {e}", sock_path.display())))?;
+            fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600))
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            fs::rename(&stage_sock, &sock_path)
+                .map_err(|e| PlaneError::Io(format!("publish {}: {e}", sock_path.display())))?;
+            Ok(listener)
+        })();
+        let _ = fs::remove_file(&stage_sock);
+        let _ = fs::remove_dir(&stage_dir);
+        Ok((bind_res?, sock_path))
+    }
+
     fn start_internal(
         jail: ProfileJail,
         workspace_root: Option<PathBuf>,
     ) -> Result<Self, PlaneError> {
         let tool = mcp::situation_tool()?;
-        let nerve_sock = jail.resolve_rel(NERVE_SOCK)?;
-        let mcp_sock = jail.resolve_rel(MCP_SOCK)?;
-        if nerve_sock.exists() {
-            let _ = fs::remove_file(&nerve_sock);
-        }
-        if mcp_sock.exists() {
-            let _ = fs::remove_file(&mcp_sock);
-        }
-
+        let jail_for_sockets = jail.clone();
         let state = Arc::new(Mutex::new(match workspace_root {
             Some(ws) => HostedState::open_with_workspace(jail, ws)?,
             None => HostedState::open(jail)?,
@@ -8595,15 +9013,16 @@ impl HostedServer {
         let stop = Arc::new(AtomicBool::new(false));
         let handled = Arc::new(AtomicU64::new(0));
 
-        let nerve_listener = UnixListener::bind(&nerve_sock)
-            .map_err(|e| PlaneError::Io(format!("bind {} failed: {e}", nerve_sock.display())))?;
-        fs::set_permissions(&nerve_sock, fs::Permissions::from_mode(0o600))
-            .map_err(|e| PlaneError::Io(e.to_string()))?;
-
-        let mcp_listener = UnixListener::bind(&mcp_sock)
-            .map_err(|e| PlaneError::Io(format!("bind {} failed: {e}", mcp_sock.display())))?;
-        fs::set_permissions(&mcp_sock, fs::Permissions::from_mode(0o600))
-            .map_err(|e| PlaneError::Io(e.to_string()))?;
+        let (nerve_listener, nerve_sock) =
+            Self::bind_private_unix_socket(&jail_for_sockets, NERVE_SOCK)?;
+        let (mcp_listener, mcp_sock) =
+            match Self::bind_private_unix_socket(&jail_for_sockets, MCP_SOCK) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = fs::remove_file(&nerve_sock);
+                    return Err(err);
+                }
+            };
 
         let nerve_thread = spawn_listener(
             nerve_listener,
@@ -8660,10 +9079,10 @@ impl HostedServer {
         if let Ok(mut guard) = self.state.lock() {
             guard.reap_all_services();
         }
-        if self.nerve_sock.exists() {
+        if fs::symlink_metadata(&self.nerve_sock).is_ok_and(|meta| meta.file_type().is_socket()) {
             fs::remove_file(&self.nerve_sock).map_err(|e| PlaneError::Io(e.to_string()))?;
         }
-        if self.mcp_sock.exists() {
+        if fs::symlink_metadata(&self.mcp_sock).is_ok_and(|meta| meta.file_type().is_socket()) {
             fs::remove_file(&self.mcp_sock).map_err(|e| PlaneError::Io(e.to_string()))?;
         }
         Ok(!self.nerve_sock.exists() && !self.mcp_sock.exists())
@@ -8677,52 +9096,120 @@ fn spawn_listener(
     handled: Arc<AtomicU64>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        for incoming in listener.incoming() {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(mut stream) = incoming else {
-                continue;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-            let mut reader = BufReader::new(match stream.try_clone() {
-                Ok(s) => s,
-                Err(_) => continue,
-            });
-            let mut line = String::new();
-            let Ok(n) = reader
-                .by_ref()
-                .take((MAX_FRAME_BYTES + 1) as u64)
-                .read_line(&mut line)
-            else {
-                continue;
-            };
-            if n == 0 || n > MAX_FRAME_BYTES || !line.ends_with('\n') {
-                continue;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let outcome = {
-                let Ok(mut guard) = state.lock() else {
+        thread::scope(|scope| {
+            let mut live: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+            for incoming in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = incoming else {
                     continue;
                 };
-                guard.handle_fos_frame(trimmed)
-            };
-            // Increment before writing the reply so any client observing the reply (or EOF on
-            // DropConnection) is guaranteed to see the updated `handled_requests()` count.
-            handled.fetch_add(1, Ordering::SeqCst);
-            if let DispatchOutcome::Reply(reply) = outcome {
-                let mut wire = reply.to_canonical_string();
-                wire.push('\n');
-                let _ = stream.write_all(wire.as_bytes());
-                let _ = stream.flush();
+                live.retain(|worker| !worker.is_finished());
+                if live.len() >= MAX_NERVE_CONNECTIONS {
+                    continue;
+                }
+                let (state, handled, stop) = (&state, &handled, &stop);
+                let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                    serve_nerve_connection(stream, state, handled, stop);
+                });
+                if let Ok(worker) = worker {
+                    live.push(worker);
+                }
             }
-            // DropConnection simply closes `stream` without writing a reply!
-        }
+        });
     })
+}
+
+fn serve_nerve_connection(
+    mut stream: UnixStream,
+    state: &Mutex<HostedState>,
+    handled: &AtomicU64,
+    stop: &AtomicBool,
+) {
+    if stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .is_err()
+        || stream
+            .set_write_timeout(Some(Duration::from_secs(30)))
+            .is_err()
+    {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut complete = false;
+    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.iter().position(|&b| b == b'\n') {
+                    raw.truncate(pos + 1);
+                    complete = raw.len() <= MAX_FRAME_BYTES;
+                    break;
+                }
+                if raw.len() > MAX_FRAME_BYTES {
+                    return;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        }
+    }
+    if !complete {
+        return;
+    }
+    let Ok(line) = std::str::from_utf8(&raw) else {
+        return;
+    };
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let outcome = {
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        guard.handle_fos_frame(trimmed)
+    };
+    // Increment before writing the reply so any client observing the reply (or EOF on
+    // DropConnection) is guaranteed to see the updated `handled_requests()` count.
+    handled.fetch_add(1, Ordering::SeqCst);
+    if let DispatchOutcome::Reply(reply) = outcome {
+        let mut wire = reply.to_canonical_string();
+        wire.push('\n');
+        if wire.len() > MAX_REPLY_FRAME_BYTES {
+            let req_id = reply
+                .get("meta")
+                .and_then(|m| m.get("request_id"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("oversized");
+            let fallback = HostedState::err_envelope(
+                req_id,
+                MediationPosture::ObserveOnly,
+                "fos",
+                "RESPONSE_TOO_LARGE",
+                "reply exceeded MAX_REPLY_FRAME_BYTES",
+                JsonValue::Null,
+            );
+            wire = fallback.to_canonical_string();
+            wire.push('\n');
+        }
+        let _ = stream.write_all(wire.as_bytes());
+        let _ = stream.flush();
+    }
+    // DropConnection simply drops `stream` (the sole FD) for immediate peer EOF!
 }
 
 /// Client-side pending call registry proving a mismatched reply NEVER satisfies
@@ -8796,12 +9283,12 @@ fn roundtrip_unix(sock_path: &Path, payload: &JsonValue) -> Result<JsonValue, Pl
     let mut line = String::new();
     let n = reader
         .by_ref()
-        .take((MAX_FRAME_BYTES + 1) as u64)
+        .take((MAX_REPLY_FRAME_BYTES + 1) as u64)
         .read_line(&mut line)
         .map_err(|e| PlaneError::TransportInterrupted(format!("read failed: {e}")))?;
-    if n > MAX_FRAME_BYTES {
+    if n > MAX_REPLY_FRAME_BYTES {
         return Err(PlaneError::TransportInterrupted(
-            "Unix socket reply exceeded MAX_FRAME_BYTES".into(),
+            "Unix socket reply exceeded MAX_REPLY_FRAME_BYTES".into(),
         ));
     }
     if n == 0 || !line.ends_with('\n') {
@@ -8996,9 +9483,9 @@ impl<'a> McpUnixClient<'a> {
 
 fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
     let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
-            "sha256 digest must be 64 hex chars (got {})",
+            "sha256 digest must be 64 ASCII hex chars (got len {})",
             hex.len()
         ));
     }

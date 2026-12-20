@@ -186,11 +186,11 @@ fn fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons() {
     let empty_atlas = HostedAtlas::empty();
     assert!(matches!(
         empty_atlas.persist(&sym_jail, "atlas.view"),
-        Err(PlaneError::PathEscape(_) | PlaneError::InvalidInput(_))
+        Err(PlaneError::LivePathForbidden(_) | PlaneError::InvalidInput(_))
     ));
     assert!(matches!(
         HostedAtlas::reset_view_file(&sym_jail, "atlas.view"),
-        Err(PlaneError::PathEscape(_) | PlaneError::InvalidInput(_))
+        Err(PlaneError::LivePathForbidden(_) | PlaneError::InvalidInput(_))
     ));
     assert_eq!(fs::read(&outside_target).unwrap(), b"keep");
     let _ = fs::remove_file(&outside_target);
@@ -201,17 +201,17 @@ fn fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons() {
     let mut mismatch_w = HostedWitness::open(&mismatch_jail, "witness.log").unwrap();
     mismatch_w
         .append(
-            WitnessKind::OpIntent,
-            "alice",
             "op-mismatch-1",
+            "alice",
+            WitnessKind::OpIntent,
             JsonValue::obj(vec![("method", JsonValue::str_val("workspace.edit"))]),
         )
         .unwrap();
     mismatch_w
         .append(
-            WitnessKind::OpCommit,
-            "mallory",
             "op-mismatch-1",
+            "mallory",
+            WitnessKind::OpCommit,
             JsonValue::obj(vec![("method", JsonValue::str_val("workspace.edit"))]),
         )
         .unwrap();

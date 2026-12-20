@@ -1585,6 +1585,337 @@ fn verify_durable_edit_retries() {
     assert_eq!(edit("first", "2", "B", "one").0, 1);
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"C");
     verify_zckc7_1_epoch_session_dry_run_and_compaction();
+    verify_bus_hardening_n34();
+}
+
+fn verify_bus_hardening_n34() {
+    use hosted_plane::atlas::HostedAtlas;
+    use hosted_plane::witness::HostedWitness;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let root = CleanupDir(temp_profile_dir("bus-n34"));
+    let profile = root.0.join("profile");
+    let ws = root.0.join("workspace");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    // H8: HostedServer::start refuses to unlink a pre-existing regular file at nerve.sock.
+    fs::write(profile.join("nerve.sock"), b"do-not-unlink").unwrap();
+    let jail_blocked = ProfileJail::open(&profile).unwrap();
+    assert!(
+        HostedServer::start_with_workspace(jail_blocked, ws.clone()).is_err(),
+        "start must refuse to unlink non-socket nerve.sock"
+    );
+    assert_eq!(
+        fs::read(profile.join("nerve.sock")).unwrap(),
+        b"do-not-unlink"
+    );
+    fs::remove_file(profile.join("nerve.sock")).unwrap();
+
+    let jail = ProfileJail::open(&profile).unwrap();
+    let srv = HostedServer::start_with_workspace(jail.clone(), ws.clone()).unwrap();
+    let mut cli = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+    let err_code = |v: &JsonValue| {
+        v.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str)
+            .map(String::from)
+    };
+
+    // H1: Malformed frames missing request_id / principal / method fail closed with INVALID_ARGUMENT.
+    {
+        let mut s = UnixStream::connect(srv.nerve_socket()).unwrap();
+        s.write_all(b"{\"method\":\"atlas.query\",\"args\":{}}\n")
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        let rep = hosted_plane::json::parse_json(line.trim()).unwrap();
+        assert_eq!(err_code(&rep).as_deref(), Some("INVALID_ARGUMENT"));
+    }
+
+    // H8: Idle slowloris peer on nerve.sock must NOT block another client's RPC.
+    let _slowloris = UnixStream::connect(srv.nerve_socket()).unwrap();
+    let lease_ok = cli
+        .call(
+            "alice",
+            true,
+            "op-n34-lease",
+            "lease.acquire",
+            JsonValue::obj(vec![("path", JsonValue::str_val("src/lib.rs"))]),
+        )
+        .unwrap();
+    assert_eq!(lease_ok.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+    // H1: Conflicting op_id across methods/principals (including approval.vote / service.stop)
+    // must fail closed with OP_ID_CONFLICT WITHOUT corrupting witness.log!
+    let conflict_vote = cli
+        .call(
+            "bob",
+            true,
+            "op-n34-lease",
+            "approval.vote",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("op-x")),
+                ("signed_challenge_digest", JsonValue::str_val("d")),
+                ("presented_compensation_summary", JsonValue::str_val("c")),
+                ("presence_nonce", JsonValue::str_val("n")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(err_code(&conflict_vote).as_deref(), Some("OP_ID_CONFLICT"));
+
+    // H6: op.reconcile hides alice's lease.acquire from foreign principal bob.
+    let foreign_rec = cli
+        .call(
+            "bob",
+            true,
+            "op-n34-rec-bob",
+            "op.reconcile",
+            JsonValue::obj(vec![("op_id", JsonValue::str_val("op-n34-lease"))]),
+        )
+        .unwrap();
+    assert_eq!(
+        foreign_rec
+            .get("data")
+            .and_then(|d| d.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("NotFound")
+    );
+
+    // H6: mail.send rejects idempotency_key reuse with changed body/recipient.
+    let mail1 = cli
+        .call(
+            "alice",
+            true,
+            "op-n34-mail-1",
+            "mail.send",
+            JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("bob")),
+                ("idempotency_key", JsonValue::str_val("idem-n34")),
+                ("subject", JsonValue::str_val("s1")),
+                ("body", JsonValue::str_val("body-1")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(mail1.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let mail_conflict = cli
+        .call(
+            "alice",
+            true,
+            "op-n34-mail-2",
+            "mail.send",
+            JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("bob")),
+                ("idempotency_key", JsonValue::str_val("idem-n34")),
+                ("subject", JsonValue::str_val("s1")),
+                ("body", JsonValue::str_val("DIFFERENT-BODY")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(err_code(&mail_conflict).as_deref(), Some("IDEM_CONFLICT"));
+
+    // H2: session.replay refuses client-supplied cleared=true for both own and foreign principals.
+    let bad_replay = cli
+        .call(
+            "bob",
+            true,
+            "op-n34-replay",
+            "session.replay",
+            JsonValue::obj(vec![
+                ("principal", JsonValue::str_val("alice")),
+                ("cleared", JsonValue::Bool(true)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(err_code(&bad_replay).as_deref(), Some("PERMISSION_DENIED"));
+
+    // H3: approval.challenge / approval.vote / audit.record reject spoofed principals & client clocks.
+    let bad_proposer = cli
+        .call(
+            "mallory",
+            true,
+            "op-n34-appr-1",
+            "approval.challenge",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("ap-1")),
+                ("proposer_id", JsonValue::str_val("alice")),
+                ("effect_identity", JsonValue::str_val("eff-1")),
+                ("target_summary", JsonValue::str_val("tgt")),
+                ("compensation_summary", JsonValue::str_val("comp")),
+                ("presence_nonce", JsonValue::str_val("nonce")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        err_code(&bad_proposer).as_deref(),
+        Some("PERMISSION_DENIED")
+    );
+    let bad_clock = cli
+        .call(
+            "alice",
+            true,
+            "op-n34-appr-2",
+            "approval.challenge",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("ap-2")),
+                ("effect_identity", JsonValue::str_val("eff-2")),
+                ("target_summary", JsonValue::str_val("tgt")),
+                ("compensation_summary", JsonValue::str_val("comp")),
+                ("presence_nonce", JsonValue::str_val("nonce")),
+                ("issued_at_ms", JsonValue::Int(12345)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(err_code(&bad_clock).as_deref(), Some("INVALID_ARGUMENT"));
+    let bad_reviewer = cli
+        .call(
+            "mallory",
+            true,
+            "op-n34-vote-1",
+            "approval.vote",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("ap-1")),
+                ("reviewer_id", JsonValue::str_val("bob")),
+                ("signed_challenge_digest", JsonValue::str_val("d")),
+                ("presented_compensation_summary", JsonValue::str_val("comp")),
+                ("presence_nonce", JsonValue::str_val("nonce")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        err_code(&bad_reviewer).as_deref(),
+        Some("PERMISSION_DENIED")
+    );
+    let bad_audit = cli
+        .call(
+            "mallory",
+            true,
+            "op-n34-audit-1",
+            "audit.record",
+            JsonValue::obj(vec![
+                ("principal", JsonValue::str_val("alice")),
+                ("handle_id", JsonValue::str_val("h1")),
+                ("subtree", JsonValue::str_val("/ws")),
+                ("kind", JsonValue::str_val("read_subtree")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(err_code(&bad_audit).as_deref(), Some("PERMISSION_DENIED"));
+
+    // H5 & H9: oci.import rejects `+`-prefixed hex, host absolute paths, profile-jail paths
+    // (without existence oracle), and non-regular directory paths.
+    let bad_hex = cli
+        .call(
+            "operator",
+            true,
+            "op-n34-oci-hex",
+            "oci.import",
+            JsonValue::obj(vec![
+                ("image", JsonValue::str_val("bad:hex")),
+                (
+                    "layers",
+                    JsonValue::Array(vec![JsonValue::obj(vec![
+                        ("path", JsonValue::str_val("layers/a.tar")),
+                        (
+                            "sha256",
+                            JsonValue::str_val(
+                                "+a00000000000000000000000000000000000000000000000000000000000000",
+                            ),
+                        ),
+                    ])]),
+                ),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(err_code(&bad_hex).as_deref(), Some("INVALID_ARGUMENT"));
+
+    let zero_sha = "0".repeat(64);
+    for probe_path in [
+        "/etc/hosts".to_string(),
+        profile.join("witness.log").to_string_lossy().to_string(),
+        profile.join("does-not-exist").to_string_lossy().to_string(),
+    ] {
+        let rep = cli
+            .call(
+                "operator",
+                true,
+                &format!("op-n34-oci-probe-{}", probe_path.len()),
+                "oci.import",
+                JsonValue::obj(vec![
+                    ("image", JsonValue::str_val("bad:path")),
+                    (
+                        "layers",
+                        JsonValue::Array(vec![JsonValue::obj(vec![
+                            ("path", JsonValue::str_val(&probe_path)),
+                            ("sha256", JsonValue::str_val(&zero_sha)),
+                        ])]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            err_code(&rep).as_deref(),
+            Some("PERMISSION_DENIED"),
+            "oci.import must uniformly refuse {probe_path}"
+        );
+    }
+
+    fs::create_dir_all(ws.join("not_a_file")).unwrap();
+    let dir_layer = cli
+        .call(
+            "operator",
+            true,
+            "op-n34-oci-dir",
+            "oci.import",
+            JsonValue::obj(vec![
+                ("image", JsonValue::str_val("bad:dir")),
+                (
+                    "layers",
+                    JsonValue::Array(vec![JsonValue::obj(vec![
+                        ("path", JsonValue::str_val("not_a_file")),
+                        ("sha256", JsonValue::str_val(&zero_sha)),
+                    ])]),
+                ),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(err_code(&dir_layer).as_deref(), Some("INVALID_LAYER"));
+
+    // H4: crash.unlock-vault with an arbitrary key cannot unlock unharvested private_secret crash.view
+    // without authenticated operator SecretsVault unlock.
+    let ul = cli
+        .call(
+            "operator",
+            true,
+            "op-n34-crash-ul",
+            "crash.unlock-vault",
+            JsonValue::obj(vec![("vault_key", JsonValue::str_val("bogus-key"))]),
+        )
+        .unwrap();
+    assert_eq!(ul.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let priv_denied = cli
+        .call(
+            "operator",
+            true,
+            "op-n34-crash-priv",
+            "crash.view",
+            JsonValue::obj(vec![
+                ("crash_id", JsonValue::str_val("nonexistent")),
+                ("clearance", JsonValue::str_val("private_secret")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(err_code(&priv_denied).as_deref(), Some("VAULT_LOCKED"));
+
+    drop(_slowloris);
+    assert!(srv.shutdown().unwrap());
+
+    // Confirm Witness + Atlas replay cleanly with ZERO corruption after all conflict probes!
+    let witness = HostedWitness::open(&jail, "witness.log").unwrap();
+    assert!(!witness.records().is_empty());
+    let atlas = HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view").unwrap();
+    assert!(atlas.applied_seq >= 2);
 }
 
 fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
