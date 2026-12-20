@@ -582,21 +582,25 @@ impl IdentityAuthority {
                             "corrupt Witness revoke record: key `{key_id}` already revoked"
                         )));
                     }
-                    if let Some(k) = self.keys.get_mut(key_id) {
-                        k.revoked = true;
-                    }
-                    if let Some(cascaded) = rec
-                        .payload
-                        .get("cascaded_keys")
-                        .and_then(parse_string_array)
-                    {
-                        for child in cascaded {
-                            if let Some(ck) = self.keys.get_mut(&child) {
-                                ck.revoked = true;
+                    let descendants = self.collect_descendant_keys(key_id);
+                    if let Some(cascaded_val) = rec.payload.get("cascaded_keys") {
+                        let cascaded = parse_string_array(cascaded_val).ok_or_else(|| {
+                            IdentityError::AuthorityUnavailable(
+                                "corrupt Witness revoke record: invalid `cascaded_keys`".into(),
+                            )
+                        })?;
+                        for child in &cascaded {
+                            if !descendants.contains(child) {
+                                return Err(IdentityError::AuthorityUnavailable(format!(
+                                    "corrupt Witness revoke record: forged cascaded key `{child}` is not a descendant of `{key_id}`"
+                                )));
                             }
                         }
                     }
-                    for child in self.collect_descendant_keys(key_id) {
+                    if let Some(k) = self.keys.get_mut(key_id) {
+                        k.revoked = true;
+                    }
+                    for child in descendants {
                         if let Some(ck) = self.keys.get_mut(&child) {
                             ck.revoked = true;
                         }
@@ -773,8 +777,13 @@ impl IdentityAuthority {
     /// Observe independent session/key/Witness sink state (`fos-tlkc3`).
     pub fn observe_identity_sink(&self) -> IdentitySinkObservation {
         let revoked_keys = self.keys.values().filter(|k| k.revoked).count();
+        let active_sessions = self
+            .sessions
+            .values()
+            .filter(|rec| !self.key_or_ancestor_revoked(&rec.key_id))
+            .count();
         IdentitySinkObservation {
-            active_sessions: self.sessions.len(),
+            active_sessions,
             enrolled_keys: self.keys.len(),
             revoked_keys,
             auth_epoch: self.auth_epoch,
@@ -1397,6 +1406,9 @@ impl IdentityAuthority {
             .sessions
             .get(session_id)
             .ok_or_else(|| IdentityError::UnknownKey(session_id.to_string()))?;
+        if self.key_or_ancestor_revoked(&rec.key_id) {
+            return Err(IdentityError::KeyRevokedAuthoritatively(rec.key_id.clone()));
+        }
         let mut fields = vec![
             ("session_id", JsonValue::str_val(&rec.session_id)),
             ("principal_id", JsonValue::str_val(&rec.principal_id)),

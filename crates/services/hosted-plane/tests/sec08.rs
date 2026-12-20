@@ -193,6 +193,12 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
         reopened.verify_session_active(&bound.session_id),
         Err(IdentityError::KeyRevokedAuthoritatively("del-1".into()))
     );
+    // Revoked sessions must also be refused by `describe_session_json` and excluded from `active_sessions`.
+    assert_eq!(post_sink.active_sessions, 0);
+    assert_eq!(
+        reopened.describe_session_json(&bound.session_id),
+        Err(IdentityError::KeyRevokedAuthoritatively("del-1".into()))
+    );
     assert_eq!(
         reopened.authenticate_key("same-id", LoginTransport::RemoteNetwork, None, &stale_atlas),
         Err(IdentityError::KeyRevokedAuthoritatively("same-id".into()))
@@ -356,6 +362,19 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
                 ),
             ]),
             "forged delegator_chain",
+        ),
+        (
+            "forged-cascaded-revoke",
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("identity.revoke_key")),
+                ("epoch", JsonValue::Int(2)),
+                ("key_id", JsonValue::str_val("k-login")),
+                (
+                    "cascaded_keys",
+                    JsonValue::Array(vec![JsonValue::str_val("k-rec")]),
+                ),
+            ]),
+            "forged cascaded key",
         ),
     ] {
         let d_bad = env::temp_dir().join(format!(
