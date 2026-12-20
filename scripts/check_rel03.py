@@ -70,7 +70,29 @@ REQUIRED_EVIDENCE_FILES: tuple[str, ...] = (
 )
 
 VALID_THREE_STATES = frozenset({"passed", "failed", "did not run"})
-FORBIDDEN_PROVENANCE_TOKENS = ("github-actions", "github_actions", "gha-runner", ".github/workflows")
+FORBIDDEN_PROVENANCE_TOKENS = (
+    "github",
+    "gha",
+    "actions",
+    "workflow",
+    ".github/workflows",
+)
+EXPECTED_BUILD_WITNESS_ENV: dict[str, Any] = {
+    "CARGO_INCREMENTAL": "0",
+    "SOURCE_DATE_EPOCH": "0",
+    "remap_path_prefix": True,
+    "codegen_units": 1,
+}
+
+
+def is_allowed_dsr_provenance(tool: Any) -> bool:
+    """Enforce Standing Policy: DSR only — explicit allowlist plus forbidden-token rejection."""
+    if not isinstance(tool, str):
+        return False
+    norm = tool.strip().lower()
+    if not norm or any(tok in norm for tok in FORBIDDEN_PROVENANCE_TOKENS):
+        return False
+    return norm == "dsr" or norm.startswith("dsr-")
 
 # Fixture-only DSR signing key (distinct from G0 probe key; never a production key).
 FIXTURE_DSR_SIGNING_KEY = b"FOS-REL03-LOCAL-DSR-FIXTURE-SIGNING-KEY-V1"
@@ -226,9 +248,7 @@ def assemble_dsr_release(
         [
             {
                 "criterion": "provenance:dsr_only_no_github_actions",
-                "verdict": "passed"
-                if not any(t in provenance_tool.lower() for t in FORBIDDEN_PROVENANCE_TOKENS)
-                else "failed",
+                "verdict": "passed" if is_allowed_dsr_provenance(provenance_tool) else "failed",
                 "decision": provenance_tool,
             },
             {
@@ -309,7 +329,7 @@ def assemble_dsr_release(
         )
 
     # 6. Publication gate: block publication if ANY required artifact is missing or provenance violates DSR-only!
-    provenance_bad = any(t in provenance_tool.lower() for t in FORBIDDEN_PROVENANCE_TOKENS)
+    provenance_bad = not is_allowed_dsr_provenance(provenance_tool)
     published = (len(missing_artifacts) == 0) and (not provenance_bad)
 
     manifest_body = {
@@ -456,22 +476,22 @@ def verify_dsr_release(
             "fixture-signed bundle must set qualifies_production_release=false",
             "manifest",
         )
+    if env_body.get("embedding") != "Hosted":
+        return fail(
+            "EmbeddingMismatch",
+            f"fixture-signed bundle reported embedding={env_body.get('embedding')!r}, expected 'Hosted'",
+            "manifest",
+        )
 
     # 2. Enforce Standing Policy: DSR Only — Never GitHub Actions!
     raw_prov = env_body.get("provenance_tool")
-    if not isinstance(raw_prov, str) or not raw_prov.strip():
+    if not is_allowed_dsr_provenance(raw_prov):
         return fail(
             "PolicyViolation",
             f"forbidden or missing provenance_tool={raw_prov!r}; DSR only",
             "provenance",
         )
-    prov = raw_prov.lower()
-    if any(tok in prov for tok in FORBIDDEN_PROVENANCE_TOKENS):
-        return fail(
-            "PolicyViolation",
-            f"forbidden or missing provenance_tool={prov!r}; DSR only",
-            "provenance",
-        )
+    prov = raw_prov.strip().lower()
 
     # 3. Verify all required §32.9 artifacts and evidence files exist (`fos-fyhu`).
     for name in REQUIRED_ARTIFACTS:
@@ -588,10 +608,10 @@ def verify_dsr_release(
             return fail("DuplicateQualificationCriterion", f"duplicate qualification criterion {crit!r}", "qualification")
         rows_by_criterion[crit] = row
     prov_row = rows_by_criterion.get("provenance:dsr_only_no_github_actions")
-    if not prov_row or prov_row.get("verdict") != "passed":
+    if not prov_row or prov_row.get("verdict") != "passed" or prov_row.get("decision") != raw_prov:
         return fail(
             "IncompleteQualificationTable",
-            "qualification_table missing passing DSR-only provenance row",
+            "qualification_table missing matching passing DSR-only provenance row",
             "qualification",
         )
 
@@ -608,17 +628,19 @@ def verify_dsr_release(
     if type(bw_doc.get("schema")) is not int or bw_doc["schema"] != 1:
         return fail("MalformedBuildWitness", "unsupported build_witness schema", "witness")
     raw_bw_prov = bw_doc.get("provenance_tool")
-    if not isinstance(raw_bw_prov, str) or not raw_bw_prov.strip():
+    if not is_allowed_dsr_provenance(raw_bw_prov) or raw_bw_prov.strip().lower() != prov:
         return fail(
             "PolicyViolation",
             f"build_witness provenance_tool={raw_bw_prov!r} violates DSR-only or disagrees with manifest",
             "witness",
         )
-    bw_prov = raw_bw_prov.lower()
-    if any(tok in bw_prov for tok in FORBIDDEN_PROVENANCE_TOKENS) or bw_prov != prov:
+    bw_env = bw_doc.get("env")
+    if not isinstance(bw_env, dict) or bw_env != EXPECTED_BUILD_WITNESS_ENV or any(
+        type(bw_env.get(k)) is not type(v) for k, v in EXPECTED_BUILD_WITNESS_ENV.items()
+    ):
         return fail(
-            "PolicyViolation",
-            f"build_witness provenance_tool={bw_prov!r} violates DSR-only or disagrees with manifest",
+            "BuildWitnessEnvMismatch",
+            f"build_witness env tampered or non-deterministic: {bw_env!r}",
             "witness",
         )
     if (

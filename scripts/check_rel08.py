@@ -422,6 +422,9 @@ def check_generated_reference(binary: Path, source: Path, directory: Path | None
 
     live_digest = inspect_bundle(fresh, parsed)
     drift = verify_reference_matches_nerve(text, expected, source.name)
+    for name in ("reference.md", "cli_surface.json", "manifest.json"):
+        if not (published / name).is_file():
+            raise ValueError(f"published reference bundle missing {name}")
     unequal = [name for name in ("reference.md", "cli_surface.json", "manifest.json")
                if (published / name).read_bytes() != (fresh / name).read_bytes()]
     if unequal or drift["status"] != "passed":
@@ -544,7 +547,7 @@ def run_manual_examples_in_isolated_profile(
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as server:
         try:
             if not select.select([server.stdout], [], [], 10)[0]:
-                raise TimeoutError("sample did not start")
+                raise ValueError("sample did not start within timeout")
             ready = _strict_json_loads(server.stdout.readline())
             if (ready["status"] != "ready" or ready["embedding"] != "Hosted"
                     or ready["scope"] != "single-session-fixture"):
@@ -553,7 +556,10 @@ def run_manual_examples_in_isolated_profile(
                 # Untrusted documentation cannot select a binary, endpoint or input stream.
                 argv = [str(binary), "fos", "--nerve", str(nerve_path.resolve()), "--socket", ready["socket"],
                         *(key if word == "$KEY" else word for word in parts[4:])]
-                proc = subprocess.run(argv, **isolated, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                try:
+                    proc = subprocess.run(argv, **isolated, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError(f"manual step {index} timed out") from exc
                 if key.encode() in proc.stdout + proc.stderr:
                     raise ValueError("private key disclosed")
                 ok = False
@@ -580,18 +586,30 @@ def run_manual_examples_in_isolated_profile(
                 if not ok:
                     stale.append({"step": index, "stale_instruction": safe,
                                   "actual_exit_status": proc.returncode, "error_code": error})
-            before_close = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "list",
-                                           "--format", "json"], **isolated, stdin=subprocess.DEVNULL,
-                                          capture_output=True, timeout=20)
-            rows = _strict_json_loads(before_close.stdout)["data"]["leases"]
-            if (before_close.returncode or before_close.stderr or len(rows) != 1
+            try:
+                before_close = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "list",
+                                               "--format", "json"], **isolated, stdin=subprocess.DEVNULL,
+                                              capture_output=True, timeout=20)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("before_close lease list timed out") from exc
+            if key.encode() in before_close.stdout + before_close.stderr:
+                raise ValueError("private key disclosed in before_close")
+            before_close_reply = _strict_json_loads(before_close.stdout)
+            rows = before_close_reply["data"]["leases"]
+            if (before_close.returncode or before_close.stderr
+                    or before_close_reply.get("ok") is not True
+                    or before_close_reply.get("meta", {}).get("embedding") != "Hosted"
+                    or len(rows) != 1
                     or rows[0]["id"] != "lease-0001" or rows[0]["token"] != str((1 << 53) + 1)):
                 raise ValueError("preview changed the live lease")
-            recovered = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "status",
-                                        "--idempotency-key", key, "--format", "json"], **isolated,
-                                       stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+            try:
+                recovered = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "status",
+                                            "--idempotency-key", key, "--format", "json"], **isolated,
+                                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("recovered lease status timed out") from exc
             receipt = _strict_json_loads(recovered.stdout)
-            if (recovered.returncode or recovered.stderr or key.encode() in recovered.stdout
+            if (recovered.returncode or recovered.stderr or key.encode() in recovered.stdout + recovered.stderr
                     or receipt["ok"] is not True or receipt["meta"]["embedding"] != "Hosted"
                     or receipt["data"]["replayed"] is not True or receipt["data"]["live_binding"] is not True
                     or any(receipt["data"][k] != rows[0][k] for k in ("id", "token", "expires"))):

@@ -503,7 +503,14 @@ def render_implementation_status(
     lines.extend(["", "## QEMU results by architecture", ""])
     for name in BOOT_LANES:
         lines.append(f"- `{name}` — `{lanes[name]['verdict']}`")
-    failed = sorted(name for name, info in lanes.items() if info["verdict"] == "failed")
+    failed = sorted(
+        {name for name, info in lanes.items() if info["verdict"] == "failed"}
+        | {
+            row["gate_lane"]
+            for row in claims
+            if row["evidence_status"] == "failed" and row["gate_lane"] not in lanes
+        }
+    )
     if failed:
         lines.extend(["", "## Failed lanes", ""])
         lines.extend(f"- `{name}` — `failed`" for name in failed)
@@ -734,10 +741,25 @@ def main() -> int:
             tree=tree,
             embed_subject_hash=embed_hash,
         )
-        gate_exit = 0 if args.historical_fixture else gate_report["gate_exit"]
+        failed_lanes = sorted(
+            {name for name, info in lanes.items() if info["verdict"] == "failed"}
+            | {
+                row["gate_lane"]
+                for row in claims
+                if row["evidence_status"] == "failed" and row["gate_lane"] not in lanes
+            }
+        )
+        if args.historical_fixture:
+            gate_exit = 0
+        elif gate_report["gate_exit"] == 1 or failed_lanes:
+            gate_exit = 1
+        elif gate_report["gate_exit"] == 2 or unrun:
+            gate_exit = 2
+        else:
+            gate_exit = 0
         details = (
             f"evidence={evidence} claims={len(claims)} targets={len(targets)} unrun={len(unrun)} "
-            f"failed={sum(row['verdict'] == 'failed' for row in lanes.values())} "
+            f"failed={len(failed_lanes)} "
             f"commit={args.commit} tree={tree} verifier={verifier_commit} "
             f"report_sha256={report_sha256[:16]} renderer_sha256={renderer_sha256[:16]}"
         )

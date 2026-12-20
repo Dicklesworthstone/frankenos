@@ -135,6 +135,27 @@ def _safe_int(val: Any, default: int = 0) -> int:
     return val if type(val) is int else default
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_nonfinite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_nonfinite_constant,
+    )
+
+
 def contains_canary(obj: Any, canary: str) -> bool:
     if not canary:
         return False
@@ -194,6 +215,10 @@ def correlate_first_breath(
     *,
     expected_nonces: tuple[str, str],
     canary: str = "",
+    expected_boot_id: str | None = None,
+    expected_arch: str | None = None,
+    expected_granule: int | None = None,
+    expected_embedding: str | None = None,
 ) -> dict[str, Any]:
     """Independently correlate a complete First-Breath run from four distinct observation sources.
 
@@ -252,25 +277,51 @@ def correlate_first_breath(
         )
 
     # --- T1: Boot manifest, authorized launch route, granule, and supervised readiness ---
+    arch = manifest.get("architecture")
+    granule = manifest.get("granule")
+    embedding = manifest.get("embedding")
+    launch_route = manifest.get("launch_route")
+    valid_arch_granule = (arch == "x86_64" and granule == 4096) or (
+        arch == "aarch64" and granule in (4096, 16384)
+    )
+    valid_embedding_route = (
+        embedding == "Simulated" and launch_route == "simulated-supervised-init"
+    ) or (embedding == "Native" and launch_route == "sealed-init-elf")
     if (
         not isinstance(observation, dict)
         or not isinstance(boot_id, str)
         or not boot_id.strip()
-        or type(manifest.get("granule")) is not int
-        or manifest.get("granule") not in (4096, 16384)
-        or manifest.get("launch_route") not in ALLOWED_LAUNCH_ROUTES
-        or manifest.get("embedding") not in ("Simulated", "Hosted", "Native")
+        or not isinstance(manifest.get("tree"), str)
+        or not manifest["tree"].strip()
+        or not isinstance(manifest.get("run"), str)
+        or not manifest["run"].strip()
+        or type(granule) is not int
+        or not valid_arch_granule
+        or launch_route not in ALLOWED_LAUNCH_ROUTES
+        or not valid_embedding_route
         or not is_sha256_hex(manifest.get("build_digest"))
         or not is_sha256_hex(manifest.get("fixture_digest"))
-        or manifest.get("architecture") not in ("x86_64", "aarch64")
+        or (expected_arch is not None and arch != expected_arch)
+        or (expected_granule is not None and granule != expected_granule)
+        or (expected_embedding is not None and embedding != expected_embedding)
     ):
         return _fail(
             "T1_BOOT_AND_SUPERVISED_READY",
             "INVALID_BOOT_MANIFEST",
-            "missing or unauthorized boot_id, granule, launch_route, arch, or digests",
+            "missing or unauthorized boot_id, tree, run, granule, launch_route, arch, embedding, or digests",
             1,
             base_report,
             expected="authorized_boot_manifest",
+        )
+
+    if expected_boot_id is not None and boot_id != expected_boot_id:
+        return _fail(
+            "T1_BOOT_AND_SUPERVISED_READY",
+            "BOOT_ID_MISMATCH",
+            f"manifest boot_id={boot_id!r} != expected {expected_boot_id!r}",
+            1,
+            base_report,
+            expected=f"boot_id={expected_boot_id}",
         )
 
     if not isinstance(audit_ring, list) or not audit_ring:
@@ -618,6 +669,25 @@ def correlate_first_breath(
             expected="retired_handle refused with typed stale/revoked error",
         )
 
+    has_refused_audit = any(
+        ev.get("event") == "retired_handle_refused"
+        and ev.get("service") == target_svc
+        and _int_eq(ev.get("generation"), 1)
+        and _int_eq(ev.get("seq"), probe["seq"])
+        for ev in audit_ring
+    )
+    if not has_refused_audit:
+        return _fail(
+            "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+            "RETIRED_HANDLE_ACCEPTED",
+            f"audit ring missing retired_handle_refused(service={target_svc}, gen=1, seq={probe['seq']})",
+            5,
+            base_report,
+            owner_generation=1,
+            sync_frontier=sync1_frontier,
+            expected="audit_ring.retired_handle_refused(gen=1)",
+        )
+
     if (
         d_stop.get("boot_id") != boot_id
         or d_stop.get("file_sha256") != expected_sha1
@@ -632,6 +702,18 @@ def correlate_first_breath(
             owner_generation=1,
             sync_frontier=sync1_frontier,
             expected=f"disk unchanged sha256={expected_sha1} sync={sync1_frontier}",
+        )
+
+    if "boot_id" in p_stop and p_stop["boot_id"] != boot_id:
+        return _fail(
+            "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+            "BOOT_ID_MISMATCH",
+            f"peer post_stop carries foreign boot_id={p_stop.get('boot_id')!r}",
+            5,
+            base_report,
+            owner_generation=1,
+            sync_frontier=sync1_frontier,
+            expected=f"boot_id={boot_id}",
         )
 
     if not _int_eq(p_stop.get("packets_received"), 0):
@@ -928,6 +1010,62 @@ def correlate_first_breath(
                 expected="approved_public_serial_codes_only",
             )
 
+    missing_serial = sorted(APPROVED_SERIAL_CODES - set(serial_lines))
+    if missing_serial:
+        return _fail(
+            "T8_TEARDOWN_AND_AUDIT_POSTURE",
+            "INCOMPLETE_SERIAL_TRACE",
+            f"missing required approved serial codes: {missing_serial}",
+            8,
+            base_report,
+            owner_generation=2,
+            sync_frontier=sync2_frontier,
+            sent_len=expected_len1 + expected_len2,
+            received_len=expected_len1 + expected_len2,
+            sent_sha256=expected_sha2,
+            received_sha256=expected_sha2,
+            expected="all_approved_public_serial_codes",
+        )
+
+    has_teardown_audit = any(
+        ev.get("event") == "teardown_clean"
+        and _int_eq(ev.get("generation"), 2)
+        and type(ev.get("seq")) is int
+        and ev["seq"] > echo2_rx_seq
+        for ev in audit_ring
+    )
+    if not has_teardown_audit:
+        return _fail(
+            "T8_TEARDOWN_AND_AUDIT_POSTURE",
+            "UNCLEAN_TEARDOWN",
+            f"audit ring missing teardown_clean(gen=2, seq>{echo2_rx_seq})",
+            8,
+            base_report,
+            owner_generation=2,
+            sync_frontier=sync2_frontier,
+            sent_len=expected_len1 + expected_len2,
+            received_len=expected_len1 + expected_len2,
+            sent_sha256=expected_sha2,
+            received_sha256=expected_sha2,
+            expected="audit_ring.teardown_clean(gen=2)",
+        )
+
+    if type(client.get("total_charge")) is not int or client["total_charge"] <= 0:
+        return _fail(
+            "T8_TEARDOWN_AND_AUDIT_POSTURE",
+            "INVALID_BUDGET_CHARGE",
+            f"client.total_charge must be a positive integer, got {client.get('total_charge')!r}",
+            8,
+            base_report,
+            owner_generation=2,
+            sync_frontier=sync2_frontier,
+            sent_len=expected_len1 + expected_len2,
+            received_len=expected_len1 + expected_len2,
+            sent_sha256=expected_sha2,
+            received_sha256=expected_sha2,
+            expected="client.total_charge>0",
+        )
+
     if (
         client.get("teardown") != "clean"
         or not _int_eq(client.get("leaked_obligations"), 0)
@@ -1169,7 +1307,11 @@ def evaluate_prerequisites(
                     check=False,
                 )
                 prereqs[key] = {
-                    "status": "passed" if proc.returncode == 0 else "failed",
+                    "status": (
+                        "passed"
+                        if proc.returncode == 0
+                        else ("did_not_run" if proc.returncode == 2 else "failed")
+                    ),
                     "embedding": "Simulated",
                     "exit_code": proc.returncode,
                     "harness": script.name,
@@ -1188,7 +1330,11 @@ def evaluate_prerequisites(
                 check=False,
             )
             prereqs["STO.05"] = {
-                "status": "passed" if proc.returncode == 0 else "failed",
+                "status": (
+                    "passed"
+                    if proc.returncode == 0
+                    else ("did_not_run" if proc.returncode == 2 else "failed")
+                ),
                 "embedding": "Hosted+Simulated",
                 "exit_code": proc.returncode,
                 "harness": sto_script.name,
@@ -1206,6 +1352,14 @@ def run_simulated_campaign(
     arch: str = "x86_64",
 ) -> tuple[int, dict[str, Any]]:
     """Run good + seeded-fault First-Breath runs against the real `fos-nucleus-region` binary."""
+    if not ((arch == "x86_64" and granule == 4096) or (arch == "aarch64" and granule in (4096, 16384))):
+        return 1, {
+            "bead": "fos-gmu0o.2",
+            "embedding": "Simulated",
+            "status": "failed",
+            "reason": f"invalid architecture/granule pair: arch={arch!r}, granule={granule!r}",
+        }
+
     prereqs = evaluate_prerequisites(nucleus_bin=nucleus_bin, ffsd_bin=ffsd_bin)
     if not nucleus_bin.is_file():
         return 2, {
@@ -1220,7 +1374,7 @@ def run_simulated_campaign(
     build_digest = sha256_file(nucleus_bin)
     fix_digest = sha256_file(Path(__file__).resolve())
 
-    def invoke(fault: str) -> tuple[dict[str, Any], tuple[str, str], str]:
+    def invoke(fault: str) -> tuple[dict[str, Any] | None, tuple[str, str], str, bool]:
         boot_id = f"sim-{run_id}-{fault}-{uuid.uuid4().hex[:6]}"
         nonce1 = f"n1-{uuid.uuid4().hex[:12]}"
         nonce2 = f"n2-{uuid.uuid4().hex[:12]}"
@@ -1246,18 +1400,71 @@ def run_simulated_campaign(
             f"fos-nucleus-region first-breath --boot-id <boot> --nonce-1 <n1> "
             f"--nonce-2 <n2> --granule {granule} --arch {arch} --fault {fault}"
         )
+        raw_canary_leaked = bool(canary and (canary in proc.stdout or canary in proc.stderr))
+        if raw_canary_leaked:
+            return None, (nonce1, nonce2), boot_id, True
         if proc.returncode != 0:
-            raise RuntimeError(f"first-breath fault={fault} rc={proc.returncode} stderr={proc.stderr[:300]!r}")
-        obs = json.loads(proc.stdout)
+            safe_stderr = proc.stderr[:300]
+            raise RuntimeError(f"first-breath fault={fault} rc={proc.returncode} stderr={safe_stderr!r}")
+        obs = _strict_json_loads(proc.stdout)
+        if not isinstance(obs, dict):
+            raise ValueError(f"first-breath fault={fault} did not emit a JSON object")
         obs.setdefault("manifest", {})
-        obs["manifest"]["run"] = run_id
-        obs["manifest"]["build_digest"] = build_digest
-        obs["manifest"]["fixture_digest"] = fix_digest
-        obs["manifest"]["replay_cmd"] = replay
-        return obs, (nonce1, nonce2), replay
+        if isinstance(obs["manifest"], dict):
+            obs["manifest"]["run"] = run_id
+            obs["manifest"]["build_digest"] = build_digest
+            obs["manifest"]["fixture_digest"] = fix_digest
+            obs["manifest"]["replay_cmd"] = replay
+        return obs, (nonce1, nonce2), boot_id, False
 
-    good_obs, good_nonces, _ = invoke("none")
-    good_report = correlate_first_breath(good_obs, expected_nonces=good_nonces, canary=canary)
+    def _raw_canary_fail_report(boot_id: str, fault: str) -> dict[str, Any]:
+        return _fail(
+            "T8_TEARDOWN_AND_AUDIT_POSTURE",
+            "CANARY_LEAKED",
+            f"unredacted canary observed in raw subprocess stdout/stderr (fault={fault})",
+            8,
+            {
+                "tree": "",
+                "run": run_id,
+                "embedding": "Simulated",
+                "architecture": arch,
+                "boot_id": boot_id,
+                "build_digest": build_digest,
+                "fixture_digest": fix_digest,
+                "granule": granule,
+                "step": 8,
+                "launch_route": "simulated-supervised-init",
+                "owner_generation": 0,
+                "charge": 0,
+                "sync_frontier": 0,
+                "sent_len": 0,
+                "received_len": 0,
+                "sent_sha256": "",
+                "received_sha256": "",
+                "teardown": "unknown",
+                "expected": "zero_canary_leaks",
+                "actual": "pending",
+                "replay_cmd": (
+                    f"fos-nucleus-region first-breath --boot-id <boot> --nonce-1 <n1> "
+                    f"--nonce-2 <n2> --granule {granule} --arch {arch} --fault {fault}"
+                ),
+            },
+            expected="zero_canary_leaks",
+        )
+
+    good_obs, good_nonces, good_boot_id, good_canary_leaked = invoke("none")
+    if good_canary_leaked or good_obs is None:
+        good_report = _raw_canary_fail_report(good_boot_id, "none")
+    else:
+        good_report = correlate_first_breath(
+            good_obs,
+            expected_nonces=good_nonces,
+            canary=canary,
+            expected_boot_id=good_boot_id,
+            expected_arch=arch,
+            expected_granule=granule,
+            expected_embedding="Simulated",
+        )
 
     fault_expect = {
         "stale-peer-response": ("T2_ROUND1_FRESH_HTTP_CHALLENGE", "STALE_PEER_RESPONSE"),
@@ -1267,8 +1474,19 @@ def run_simulated_campaign(
     fault_reports: dict[str, dict[str, Any]] = {}
     all_faults_caught = True
     for fault_name, (want_tr, want_code) in fault_expect.items():
-        f_obs, f_nonces, _ = invoke(fault_name)
-        f_rep = correlate_first_breath(f_obs, expected_nonces=f_nonces, canary=canary)
+        f_obs, f_nonces, f_boot_id, f_canary_leaked = invoke(fault_name)
+        if f_canary_leaked or f_obs is None:
+            f_rep = _raw_canary_fail_report(f_boot_id, fault_name)
+        else:
+            f_rep = correlate_first_breath(
+                f_obs,
+                expected_nonces=f_nonces,
+                canary=canary,
+                expected_boot_id=f_boot_id,
+                expected_arch=arch,
+                expected_granule=granule,
+                expected_embedding="Simulated",
+            )
         caught = (
             f_rep["verdict"] == "failed"
             and f_rep["first_mismatch_transition"] == want_tr
@@ -1281,13 +1499,32 @@ def run_simulated_campaign(
 
     prereq_failures = [k for k, v in prereqs.items() if v["status"] == "failed"]
     unrun_prereqs = [k for k, v in prereqs.items() if v["status"] == "did_not_run"]
-    sim_ok = good_report["verdict"] == "passed" and all_faults_caught and not prereq_failures
+    required_sim_prereqs = ["RTM.07", "NET.02", "GFT.07"]
+    if ffsd_bin is not None:
+        required_sim_prereqs.append("STO.05")
+    missing_required_prereqs = [
+        k for k in required_sim_prereqs if prereqs[k]["status"] == "did_not_run"
+    ]
+    sim_failed = (
+        good_report["verdict"] != "passed"
+        or not all_faults_caught
+        or bool(prereq_failures)
+    )
+    if sim_failed:
+        status = "failed"
+        rc = 1
+    elif missing_required_prereqs:
+        status = "did_not_run"
+        rc = 2
+    else:
+        status = "passed"
+        rc = 0
 
     summary = {
         "bead": "fos-gmu0o.2",
         "embedding": "Simulated",
         "run": run_id,
-        "status": "passed" if sim_ok else "failed",
+        "status": status,
         "native_prerequisite_status": prereqs["FRM.Native"]["status"],
         "unrun_prerequisites": unrun_prereqs,
         "failed_prerequisites": prereq_failures,
@@ -1295,7 +1532,7 @@ def run_simulated_campaign(
         "good_run": good_report,
         "seeded_fault_controls": fault_reports,
     }
-    return (0 if sim_ok else 1), summary
+    return rc, summary
 
 
 class FirstBreathCorrelatorUnitTests(unittest.TestCase):

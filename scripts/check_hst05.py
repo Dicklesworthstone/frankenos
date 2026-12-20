@@ -221,81 +221,85 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     hosted = bundle.get("hosted")
     native = bundle.get("native")
 
-    # 1. Distinguish missing backend / zero observations -> exit 2 `did-not-run` (`fos-48hl`)!
-    if not isinstance(hosted, dict) or not isinstance(hosted.get("results"), list) or not hosted["results"]:
-        return verdict(2, "did-not-run", "MissingBackend", "hosted backend observations missing or empty")
-    if not isinstance(native, dict) or not isinstance(native.get("results"), list) or not native["results"]:
-        return verdict(2, "did-not-run", "MissingBackend", "native backend observations missing or empty")
+    # 1. Distinguish wrong-typed payloads (exit 1 MalformedBundle) from absent/empty backends
+    #    (candidate exit 2 MissingBackend), and always validate any present side before returning 2!
+    missing_backends: list[str] = []
+    present_sides: dict[str, dict[str, Any]] = {}
+    for side_name, side_obj in (("hosted", hosted), ("native", native)):
+        if side_obj is None:
+            missing_backends.append(side_name)
+            continue
+        if not isinstance(side_obj, dict):
+            return verdict(1, "failed", "MalformedBundle", f"{side_name} backend must be an object")
+        raw_results = side_obj.get("results")
+        if raw_results is None:
+            missing_backends.append(side_name)
+            present_sides[side_name] = side_obj
+            continue
+        if not isinstance(raw_results, list):
+            return verdict(1, "failed", "MalformedBundle", f"{side_name}.results must be a list")
+        present_sides[side_name] = side_obj
+        if not raw_results:
+            missing_backends.append(side_name)
 
-    if hosted.get("embedding") != "Hosted":
-        return verdict(
-            1,
-            "failed",
-            "EmbeddingMismatch",
-            f"hosted side reported embedding={hosted.get('embedding')!r}, expected 'Hosted'",
-            {"side": "hosted", "embedding": hosted.get("embedding")},
-        )
-    if native.get("embedding") != "Native":
-        return verdict(
-            1,
-            "failed",
-            "EmbeddingMismatch",
-            f"native side reported embedding={native.get('embedding')!r}, expected 'Native'",
-            {"side": "native", "embedding": native.get("embedding")},
-        )
-
-    # 2. Enforce identical input revision & lock & frozen corpus digest (`fos-hwxk`)!
-    for rev_field in ("source_revision", "constellation_lock_sha256", "corpus_digest"):
-        h_val = hosted.get(rev_field)
-        n_val = native.get(rev_field)
-        if (
-            not isinstance(h_val, str)
-            or not h_val.strip()
-            or not isinstance(n_val, str)
-            or not n_val.strip()
-        ):
-            return verdict(2, "did-not-run", "MissingRevisionMetadata", f"missing {rev_field}")
-        if h_val != n_val:
+    # Validate embeddings, postures, revision types/values, and present rows for EVERY present side first!
+    side_postures: dict[str, str] = {}
+    side_rows: dict[str, dict[str, dict[str, Any]]] = {"hosted": {}, "native": {}}
+    missing_rev_fields: list[str] = []
+    for side_name, side_obj in present_sides.items():
+        want_emb = "Hosted" if side_name == "hosted" else "Native"
+        if side_obj.get("embedding") != want_emb:
             return verdict(
                 1,
                 "failed",
-                "InputRevisionMismatch",
-                f"{rev_field} differs between hosted ({h_val}) and native ({n_val})",
-                {"field": rev_field, "hosted": h_val, "native": n_val},
+                "EmbeddingMismatch",
+                f"{side_name} side reported embedding={side_obj.get('embedding')!r}, expected {want_emb!r}",
+                {"side": side_name, "embedding": side_obj.get("embedding")},
             )
-    if hosted.get("corpus_digest") != expected_corpus_digest:
-        return verdict(
-            1,
-            "failed",
-            "CorpusDigestMismatch",
-            "replay corpus_digest does not match frozen HST.05 parity corpus",
-            {"expected": expected_corpus_digest, "observed": hosted.get("corpus_digest")},
-        )
+        posture = side_obj.get("mediation_posture")
+        if side_name == "hosted":
+            if posture not in HOSTED_ALLOWED_POSTURES or side_obj.get("kernel_fencing") is not False:
+                return verdict(
+                    1,
+                    "failed",
+                    "DishonestHostedPosture",
+                    f"hosted reported invalid posture={posture!r} kernel_fencing={side_obj.get('kernel_fencing')!r}",
+                    {"side": "hosted", "mediation_posture": posture, "kernel_fencing": side_obj.get("kernel_fencing")},
+                )
+        else:
+            if posture not in NATIVE_ALLOWED_POSTURES or side_obj.get("kernel_fencing") is not True:
+                return verdict(
+                    1,
+                    "failed",
+                    "UndeclaredPostureDiscrepancy",
+                    f"native reported posture={posture!r} kernel_fencing={side_obj.get('kernel_fencing')!r}",
+                    {"side": "native", "mediation_posture": posture, "kernel_fencing": side_obj.get("kernel_fencing")},
+                )
+        side_postures[side_name] = posture
 
-    # 3. Validate embedding-typed postures honestly (Doctrine C5).
-    h_posture = hosted.get("mediation_posture")
-    n_posture = native.get("mediation_posture")
-    if h_posture not in HOSTED_ALLOWED_POSTURES or hosted.get("kernel_fencing") is not False:
-        return verdict(
-            1,
-            "failed",
-            "DishonestHostedPosture",
-            f"hosted reported invalid posture={h_posture!r} kernel_fencing={hosted.get('kernel_fencing')!r}",
-            {"side": "hosted", "mediation_posture": h_posture, "kernel_fencing": hosted.get("kernel_fencing")},
-        )
-    if n_posture not in NATIVE_ALLOWED_POSTURES or native.get("kernel_fencing") is not True:
-        return verdict(
-            1,
-            "failed",
-            "UndeclaredPostureDiscrepancy",
-            f"native reported posture={n_posture!r} kernel_fencing={native.get('kernel_fencing')!r}",
-            {"side": "native", "mediation_posture": n_posture, "kernel_fencing": native.get("kernel_fencing")},
-        )
+        for rev_field in ("source_revision", "constellation_lock_sha256", "corpus_digest"):
+            val = side_obj.get(rev_field)
+            if val is None or (isinstance(val, str) and not val.strip()):
+                if rev_field not in missing_rev_fields:
+                    missing_rev_fields.append(rev_field)
+            elif not isinstance(val, str):
+                return verdict(
+                    1,
+                    "failed",
+                    "MalformedBundle",
+                    f"{side_name}.{rev_field} must be a string, got {type(val).__name__}",
+                )
+            elif rev_field == "corpus_digest" and val != expected_corpus_digest:
+                return verdict(
+                    1,
+                    "failed",
+                    "CorpusDigestMismatch",
+                    "replay corpus_digest does not match frozen HST.05 parity corpus",
+                    {"expected": expected_corpus_digest, "observed": val},
+                )
 
-    # 4. Reconcile exact case coverage (no silent omission, no duplicate rows, no foreign cases).
-    h_by_id: dict[str, dict[str, Any]] = {}
-    n_by_id: dict[str, dict[str, Any]] = {}
-    for side_name, rows, dest in (("hosted", hosted["results"], h_by_id), ("native", native["results"], n_by_id)):
+        rows = side_obj.get("results") or []
+        dest = side_rows[side_name]
         for row in rows:
             if not isinstance(row, dict):
                 return verdict(1, "failed", "MalformedRow", f"{side_name} emitted non-object result row")
@@ -306,6 +310,106 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                 return verdict(1, "failed", "DuplicateCase", f"{side_name} has duplicate case_id {cid}")
             dest[cid] = row
 
+    # 2. Check cross-backend revision agreement whenever both sides supplied a field!
+    if "hosted" in present_sides and "native" in present_sides:
+        for rev_field in ("source_revision", "constellation_lock_sha256", "corpus_digest"):
+            h_val = present_sides["hosted"].get(rev_field)
+            n_val = present_sides["native"].get(rev_field)
+            if isinstance(h_val, str) and h_val.strip() and isinstance(n_val, str) and n_val.strip() and h_val != n_val:
+                return verdict(
+                    1,
+                    "failed",
+                    "InputRevisionMismatch",
+                    f"{rev_field} differs between hosted ({h_val}) and native ({n_val})",
+                    {"field": rev_field, "hosted": h_val, "native": n_val},
+                )
+
+    # 3. Validate EVERY present row against posture, redaction, cross-backend parity, and frozen oracle
+    #    BEFORE returning any exit-2 incomplete-coverage / missing-backend verdict!
+    h_by_id = side_rows["hosted"]
+    n_by_id = side_rows["native"]
+    for ref in FROZEN_CORPUS:
+        cid = ref["case_id"]
+        hr = h_by_id.get(cid)
+        nr = n_by_id.get(cid)
+        if hr is not None:
+            if hr.get("mediation_posture") != side_postures["hosted"] or hr.get("kernel_fencing") is not False:
+                return verdict(
+                    1,
+                    "failed",
+                    "DishonestHostedPosture",
+                    f"hosted row {cid} posture mismatch: {hr.get('mediation_posture')!r}/{hr.get('kernel_fencing')!r}",
+                    {"case_id": cid, "side": "hosted"},
+                )
+            if hr.get("redacted_secret_leaked") is not False:
+                return verdict(1, "failed", "SecretLeak", f"secret leaked or unattested in {cid}", {"case_id": cid})
+        if nr is not None:
+            if nr.get("mediation_posture") != side_postures["native"] or nr.get("kernel_fencing") is not True:
+                return verdict(
+                    1,
+                    "failed",
+                    "UndeclaredPostureDiscrepancy",
+                    f"native row {cid} posture mismatch: {nr.get('mediation_posture')!r}/{nr.get('kernel_fencing')!r}",
+                    {"case_id": cid, "side": "native"},
+                )
+            if nr.get("redacted_secret_leaked") is not False:
+                return verdict(1, "failed", "SecretLeak", f"secret leaked or unattested in {cid}", {"case_id": cid})
+        if hr is not None and nr is not None:
+            for field in INVARIANT_FIELDS:
+                hv = hr.get(field)
+                nv = nr.get(field)
+                rv = ref[field]
+                if type(hv) is not type(nv) or hv != nv:
+                    code = (
+                        "AuthorizationOutcomeDiscrepancy"
+                        if field in ("decision", "error_code")
+                        else "ContractDiscrepancy"
+                    )
+                    return verdict(
+                        1,
+                        "failed",
+                        code,
+                        f"case {cid} field {field} diverged: hosted={hv!r} vs native={nv!r}",
+                        {"case_id": cid, "field": field, "hosted": hv, "native": nv, "expected": rv},
+                    )
+                if type(hv) is not type(rv) or hv != rv:
+                    return verdict(
+                        1,
+                        "failed",
+                        "OracleMismatch",
+                        f"case {cid} field {field} matched across backends ({hv!r}) but violated frozen oracle ({rv!r})",
+                        {"case_id": cid, "field": field, "observed": hv, "expected": rv},
+                    )
+        else:
+            single_row = hr if hr is not None else nr
+            if single_row is not None:
+                for field in INVARIANT_FIELDS:
+                    sv = single_row.get(field)
+                    rv = ref[field]
+                    if type(sv) is not type(rv) or sv != rv:
+                        return verdict(
+                            1,
+                            "failed",
+                            "OracleMismatch",
+                            f"case {cid} field {field} violated frozen oracle ({sv!r} != {rv!r})",
+                            {"case_id": cid, "field": field, "observed": sv, "expected": rv},
+                        )
+
+    # 4. Only after zero hard failures, report honest exit-2 did-not-run for missing backends/metadata/cases!
+    if missing_backends:
+        return verdict(
+            2,
+            "did-not-run",
+            "MissingBackend",
+            f"{missing_backends[0]} backend observations missing or empty",
+        )
+    if missing_rev_fields:
+        return verdict(
+            2,
+            "did-not-run",
+            "MissingRevisionMetadata",
+            f"missing {missing_rev_fields[0]}",
+        )
     missing_h = sorted(expected_ids - set(h_by_id.keys()))
     missing_n = sorted(expected_ids - set(n_by_id.keys()))
     if missing_h or missing_n:
@@ -317,55 +421,6 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             {"missing_hosted": missing_h, "missing_native": missing_n},
         )
 
-    # 5. Compare every non-embedding-typed field across Hosted, Native, and Frozen Oracle!
-    for ref in FROZEN_CORPUS:
-        cid = ref["case_id"]
-        hr = h_by_id[cid]
-        nr = n_by_id[cid]
-        if hr.get("mediation_posture") != h_posture or hr.get("kernel_fencing") is not False:
-            return verdict(
-                1,
-                "failed",
-                "DishonestHostedPosture",
-                f"hosted row {cid} posture mismatch: {hr.get('mediation_posture')!r}/{hr.get('kernel_fencing')!r}",
-                {"case_id": cid, "side": "hosted"},
-            )
-        if nr.get("mediation_posture") != n_posture or nr.get("kernel_fencing") is not True:
-            return verdict(
-                1,
-                "failed",
-                "UndeclaredPostureDiscrepancy",
-                f"native row {cid} posture mismatch: {nr.get('mediation_posture')!r}/{nr.get('kernel_fencing')!r}",
-                {"case_id": cid, "side": "native"},
-            )
-        if hr.get("redacted_secret_leaked") is not False or nr.get("redacted_secret_leaked") is not False:
-            return verdict(1, "failed", "SecretLeak", f"secret leaked or unattested in {cid}", {"case_id": cid})
-        for field in INVARIANT_FIELDS:
-            hv = hr.get(field)
-            nv = nr.get(field)
-            rv = ref[field]
-            if type(hv) is not type(nv) or hv != nv:
-                code = (
-                    "AuthorizationOutcomeDiscrepancy"
-                    if field in ("decision", "error_code")
-                    else "ContractDiscrepancy"
-                )
-                return verdict(
-                    1,
-                    "failed",
-                    code,
-                    f"case {cid} field {field} diverged: hosted={hv!r} vs native={nv!r}",
-                    {"case_id": cid, "field": field, "hosted": hv, "native": nv, "expected": rv},
-                )
-            if type(hv) is not type(rv) or hv != rv:
-                return verdict(
-                    1,
-                    "failed",
-                    "OracleMismatch",
-                    f"case {cid} field {field} matched across backends ({hv!r}) but violated frozen oracle ({rv!r})",
-                    {"case_id": cid, "field": field, "observed": hv, "expected": rv},
-                )
-
     return 0, {
         "status": "passed",
         "error_code": None,
@@ -374,8 +429,8 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         "expected_cases": len(FROZEN_CORPUS),
         "matched_cases": len(FROZEN_CORPUS),
         "source_revision": hosted["source_revision"],
-        "hosted_posture": h_posture,
-        "native_posture": n_posture,
+        "hosted_posture": side_postures["hosted"],
+        "native_posture": side_postures["native"],
         "corpus_digest": expected_corpus_digest,
         "evidence_class": "FixtureReadiness",
         "qualifies_product_parity": False,
