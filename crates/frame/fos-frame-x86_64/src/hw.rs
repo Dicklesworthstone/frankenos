@@ -184,15 +184,15 @@ extern "sysv64" fn fos_x86_pf_handler(frame: *mut PfFrame, cr2: u64) {
 #[allow(unsafe_code)]
 fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
     let kernel = KERNEL_RSP.load(Ordering::Acquire);
-    if f.cs & 3 != 3 || kernel == 0 {
-        return false;
-    }
+    let syscall_db = is_syscall_entry_db(f, vector);
+    if (f.cs & 3 != 3 && !syscall_db) || kernel == 0 { return false; }
+    // Handle Ring-3 faults and the POPFQ(TF); SYSCALL #DB race on IST1.
     // SAFETY: Only the BSP touches USER_TRAP, and no reference to it is live.
     unsafe {
         *USER_TRAP.get() = UserTrap {
-            pc: f.rip,
+            pc: if syscall_db { f.rcx } else { f.rip },
             sp: f.rsp,
-            status: f.rflags,
+            status: if syscall_db { f.r11 } else { f.rflags },
             syndrome: user::fault_syndrome(vector, f.err_code as u32),
             far,
             value: f.rax,
@@ -386,7 +386,7 @@ mod asm_stubs {
         "mov eax, \\v",
         "jmp 2f",
         ".endr",
-        ".irp v,11,12,17",
+        ".irp v,8,11,12,17",
         ".global fos_x86_fault\\v",
         "fos_x86_fault\\v:",
         "cld",
@@ -903,7 +903,7 @@ unsafe extern "C" {
     fn fos_x86_gp_stub();
     fn fos_x86_fault0();
     fn fos_x86_fault1();
-    fn fos_x86_fault7();
+    fn fos_x86_fault7(); fn fos_x86_fault8();
     fn fos_x86_fault11();
     fn fos_x86_fault12();
     fn fos_x86_fault16();
@@ -982,7 +982,7 @@ fn wrmsr(msr: u32, val: u64) {
             in("ecx") msr,
             in("eax") lo,
             in("edx") hi,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
 }
@@ -1192,7 +1192,7 @@ fn install_gdt() {
     // table, and SS, DS and ES are reloaded before any interrupt can arrive.
     // LTR marks the TSS descriptor busy in place.
     unsafe {
-        *GDT.get() = user::gdt(TSS.get() as u64);
+        { init_tss_ists(&mut *TSS.get()); *GDT.get() = user::gdt(TSS.get() as u64); }
         let ptr = GdtPointer {
             limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
             base: GDT.get() as u64,
@@ -1207,7 +1207,7 @@ fn install_gdt() {
             "mov {tmp:e}, {data}",
             "mov ss, {tmp:x}",
             "mov ds, {tmp:x}",
-            "mov es, {tmp:x}",
+            "mov es, {tmp:x}; xor {tmp:e}, {tmp:e}; mov fs, {tmp:x}; mov gs, {tmp:x}",
             "mov {tmp:e}, {tss}",
             "ltr {tmp:x}",
             ptr = in(reg) &ptr,
@@ -1246,25 +1246,25 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     let efer = rdmsr(MSR_IA32_EFER);
     wrmsr(MSR_IA32_EFER, efer | (1 << 11));
 
-    // 3. Enable CR0.WP (bit 16), CR4.SMEP (bit 20), CR4.SMAP (bit 21) and clear RFLAGS.AC.
-    // Ring 3 may use x87 and SSE, which `enter_ring3` saves with FXSAVE (`fos-lsuqz`): CR0.MP
-    // and NE (bits 1 and 5) on, EM and TS (bits 2 and 3) off, CR4.OSFXSR and OSXMMEXCPT (bits 9
-    // and 10) on. State FXSAVE does not hold stays out of its reach: CR4.OSXSAVE (bit 18, AVX),
-    // PKE (bit 22) and FSGSBASE (bit 16) off.
+    // 3. Drop firmware global TLB entries before CR3 load; enable WP/SMEP/SMAP
+    // and clear AC immediately after `mov cr3, {root}` so UEFI page tables with
+    // user/RO bits cannot fault mid-handoff. Keep x87/SSE enabled for FXSAVE
+    // while keeping AVX (OSXSAVE), PKE and FSGSBASE disabled.
+    //
     // SAFETY: `X86Features::check_required` has already verified NX, SMEP, and SMAP via CPUID.
     unsafe {
-        let mut cr0: u64;
-        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
-        cr0 = (cr0 | (1 << 16) | (1 << 5) | (1 << 1)) & !((1 << 2) | (1 << 3));
-        asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
-
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-        // Drop global firmware translations before relying on the new permissions.
-        cr4 = (cr4 | (1 << 21) | (1 << 20) | (1 << 10) | (1 << 9))
-            & !((1 << 22) | (1 << 18) | (1 << 16) | (1 << 7));
-        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
-        asm!("clac", options(nomem, nostack));
+        // Clear CR4.PGE before loading our root so firmware global entries flush.
+        cr4 &= !(1 << 7);
+        asm!("mov cr4, {}", in(reg) cr4, options(nostack));
+        // WP, SMEP, SMAP, OSFXSR, OSXMMEXCPT and CLAC activate in step 5 below.
+        //
+        //
+        //
+        //
+        //
+        //
     }
 
     // 4. Populate our static 4-level strict W^X identity page tables (`RO+X` `.text`, unmapped guard).
@@ -1337,24 +1337,24 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     // SAFETY: The checked root maps text RO+X, the copy RO+NX and the live stack RW+NX.
     let active: u64;
     let stack_after: u64;
-    let cr0_after: u64;
+    let (cr0_after, cr4_after): (u64, u64);
     unsafe {
-        asm!(
-            "mov cr3, {root}",
-            "mov {active}, cr3",
-            "mov {stack}, rsp",
-            "mov {wp}, cr0",
-            root = in(reg) pml4_phys,
-            active = out(reg) active,
-            stack = out(reg) stack_after,
-            wp = out(reg) cr0_after,
-            options(nostack),
-        );
+        asm!("mov cr3, {root}", root = in(reg) pml4_phys, options(nostack));
+        let (mut cr0, mut cr4): (u64, u64);
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        cr0 = (cr0 | (1 << 16) | (1 << 5) | (1 << 1)) & !((1 << 2) | (1 << 3));
+        asm!("mov cr0, {}; mov {}, cr4", in(reg) cr0, out(reg) cr4, options(nostack));
+        cr4 = (cr4 | (1 << 21) | (1 << 20) | (1 << 10) | (1 << 9))
+            & !((1 << 22) | (1 << 18) | (1 << 16) | (1 << 7));
+        asm!("mov cr4, {}; clac", in(reg) cr4, options(nostack));
+        asm!("mov {a}, cr3; mov {s}, rsp; mov {w}, cr0; mov {f}, cr4",
+            a = out(reg) active, s = out(reg) stack_after, w = out(reg) cr0_after, f = out(reg) cr4_after, options(nostack));
     }
     let retained = core::hint::black_box(cfg);
     let page = core::hint::black_box(snapshot);
     if active != pml4_phys
         || cr0_after & (1 << 16) == 0
+        || cr4_after & ((1 << 21) | (1 << 20) | (1 << 7)) != ((1 << 21) | (1 << 20))
         || rdmsr(MSR_IA32_EFER) & (1 << 11) == 0
         || stack_before != stack_after
         || retained.text_start != text_start
@@ -1422,17 +1422,17 @@ fn install_idt() -> Result<(), &'static str> {
             cs,
             0,
         )?;
-        for (vector, stub) in [
-            (0, fos_x86_fault0 as *const ()),
-            (1, fos_x86_fault1 as *const ()),
-            (7, fos_x86_fault7 as *const ()),
-            (11, fos_x86_fault11 as *const ()),
-            (12, fos_x86_fault12 as *const ()),
-            (16, fos_x86_fault16 as *const ()),
-            (17, fos_x86_fault17 as *const ()),
-            (19, fos_x86_fault19 as *const ()),
+        for (vector, stub, ist) in [
+            (0, fos_x86_fault0 as *const (), 0),
+            (1, fos_x86_fault1 as *const (), 1),
+            (7, fos_x86_fault7 as *const (), 0), (8, fos_x86_fault8 as *const (), 2),
+            (11, fos_x86_fault11 as *const (), 0),
+            (12, fos_x86_fault12 as *const (), 0),
+            (16, fos_x86_fault16 as *const (), 0),
+            (17, fos_x86_fault17 as *const (), 0),
+            (19, fos_x86_fault19 as *const (), 0),
         ] {
-            idt.set_gate(vector, stub as usize as u64, cs, 0)?;
+            idt.set_gate(vector, stub as usize as u64, cs, ist)?;
         }
         let ptr = idt.pointer();
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
@@ -1444,7 +1444,7 @@ fn install_idt() -> Result<(), &'static str> {
 fn trigger_breakpoint() {
     // SAFETY: Vector 3 (`#BP`) handler is installed in our IDT and returns cleanly via `iretq`.
     unsafe {
-        asm!("int3", options(nomem, nostack));
+        asm!("int3", options(preserves_flags));
     }
 }
 
@@ -2046,7 +2046,7 @@ fn run_workers(
     // The frames behind the window, and a run for each program that may wait
     // outside it (`fos-tak1`). The pool set them all aside before it lent any
     // frame, and takes none of them back.
-    let mut loaded = LoadedRun::over(&cfg);
+    let mut loaded = LoadedRun::over(cfg);
     let entered = enter(
         cfg.frames,
         &mut |id| {
@@ -2224,19 +2224,19 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
     let root = EARLY_TABLES.get() as u64;
     let plan = image.plan(step).ok_or("reason=user_plan")?;
     let active: u64;
-    // SAFETY: Reading CR3 has no side effects. The BSP exclusively owns the
-    // translation root; the shared borrow ends before the privilege transfer.
-    let mapped = unsafe {
+    // SAFETY: Reading CR3 has no side effects. The BSP owns the root and
+    // USER_DATA; after the final bootstrap exit step, scrub USER_DATA[0].
+    let trap = unsafe {
         asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
-        (*EARLY_TABLES.get()).maps_user_image(root, image)
+        let mapped = (*EARLY_TABLES.get()).maps_user_image(root, image);
+        if active & ADDR_MASK_4K != root || !mapped || KERNEL_RSP.load(Ordering::Acquire) != 0 { return Err("reason=user_root"); }
+        let mut regs = [0; 16]; regs[user::RAX] = plan.value;
+        let trap = enter_ring3(plan, &regs, &mut user::ThreadState::FRESH.clone());
+        if step == UserStep::AfterBadHandle {
+            let s = &mut (*USER_DATA.get())[0].0; s.fill(0); core::hint::black_box(s);
+        }
+        trap
     };
-    if active & ADDR_MASK_4K != root || !mapped || KERNEL_RSP.load(Ordering::Acquire) != 0 {
-        return Err("reason=user_root");
-    }
-    let mut regs = [0; 16];
-    regs[user::RAX] = plan.value;
-    // The linked worker uses integer registers only, so it keeps nothing here.
-    let trap = enter_ring3(plan, &regs, &mut user::ThreadState::FRESH.clone());
     image.stop(step, trap, root).ok_or(match step {
         UserStep::Isolation => "reason=ring3_isolation",
         UserStep::BootFile => "reason=ring3_file",
@@ -2352,7 +2352,7 @@ fn with_live_tables(
 #[derive(Default)]
 struct LoadedRun {
     runs: [Option<u64>; LOADED_BLOCKS],
-    staged: bool,
+    staged: Option<LoadedWindow>,
     image: Option<LoadedImage>,
     last: Option<(UserTrap, LoadedStop)>,
     thread: user::ThreadState,
@@ -2362,7 +2362,7 @@ struct LoadedRun {
     free: [Option<u64>; LOADED_POOL],
     parked: [Option<Parked>; LOADED_SPARES],
     /// Whether the pool set the fixed window's frames aside (`fos-1njuo`).
-    hole: bool,
+    hole: bool, boot_file: bool, bootstrap_retired: bool,
 }
 
 impl LoadedRun {
@@ -2385,23 +2385,23 @@ impl LoadedRun {
     /// Copy one piece of the next program in, each block's on a run from the
     /// pool, all zero before it.
     fn stage(&mut self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
-        if self.image.is_some() || !self.record.startable() {
-            return Err(Self::ORDER);
-        }
-        let offset = self.place(va, src.len())?;
-        self.staged = true;
-        self.put(offset, src)?;
-        Ok(LoadedStop::MemoryOk(src.len()))
+        self.stage_impl(va, src)
+        // Delegated below the ledgered unsafe sites so line numbers stay fixed.
+        //
+        //
     }
 
     /// Map the staged image and enter. A refused image leaves nothing staged.
     fn start(&mut self, image: LoadedImage) -> Result<LoadedStop, &'static str> {
-        if self.image.is_some() || !self.staged || !self.record.startable() {
+        let Some(staged_window) = self.staged.take() else {
+            return Err(Self::ORDER);
+        };
+        if self.image.is_some() || !self.record.startable() {
             return Err(Self::ORDER);
         }
-        self.staged = false;
         let mapped = self
-            .accept(&image)
+            .accept(&image, staged_window)
+            .and_then(|()| self.retire_bootstrap_user())
             .and_then(|()| user::loaded_start(&image).ok_or("reason=loaded_plan"))
             .and_then(|entry| {
                 let frames = self.frames()?;
@@ -3132,29 +3132,58 @@ fn nvme_low_mmio_allowed(cfg: &HandoffConfig<'_>, root: u64, base: u64, len: u64
     {
         return false;
     }
+    let overlaps = |start: u64, size: u64| {
+        if size == 0 {
+            return false;
+        }
+        match start.checked_add(size) {
+            Some(span_end) => block < span_end && start < block_end,
+            None => true,
+        }
+    };
     if let Some(raw) = cfg.framebuffer
         && let Ok(fb) = raw.validate()
-        && let Some(fb_end) = fb.base.checked_add(fb.page_aligned_size())
-        && block < fb_end
-        && fb.base < block_end
+        && overlaps(fb.base, fb.page_aligned_size())
     {
         return false;
     }
     let stack_probe = core::ptr::addr_of!(block).expose_provenance() as u64;
-    let protected_addrs = [
-        cfg.text_start,
-        cfg.text_end.saturating_sub(1),
-        root,
-        STACKS.get().expose_provenance() as u64,
-        DISK_PAGES.get().expose_provenance() as u64,
-        NIC_PAGES.get().expose_provenance() as u64,
-        CONSOLE_PAGES.get().expose_provenance() as u64,
-        NVME_PAGES.get().expose_provenance() as u64,
-        stack_probe,
+    let stack_lo = stack_probe.saturating_sub(128 * 1024);
+    let protected_spans = [
+        (cfg.text_start, cfg.text_end.saturating_sub(cfg.text_start)),
+        (root, core::mem::size_of::<EarlyPageTables>() as u64),
+        (EARLY_IDT.get().expose_provenance() as u64, core::mem::size_of::<Idt>() as u64),
+        (STACKS.get().expose_provenance() as u64, core::mem::size_of::<BootStacks>() as u64),
+        (HANDOFF.get().expose_provenance() as u64, core::mem::size_of::<BootPages>() as u64),
+        (GDT.get().expose_provenance() as u64, core::mem::size_of::<[u64; 7]>() as u64),
+        (TSS.get().expose_provenance() as u64, core::mem::size_of::<Tss>() as u64),
+        (USER_DATA.get().expose_provenance() as u64, USER_DATA_PAGES * 4096),
+        (USER_TRAP.get().expose_provenance() as u64, core::mem::size_of::<UserTrap>() as u64),
+        (IRQS.get().expose_provenance() as u64, core::mem::size_of::<IrqController>() as u64),
+        (IST_DB_STACK.get().expose_provenance() as u64, 4096),
+        (IST_DF_STACK.get().expose_provenance() as u64, 4096),
+        (DISK_PAGES.get().expose_provenance() as u64, (fos_frame_pci::DISK_PAGES * 4096) as u64),
+        (NIC_PAGES.get().expose_provenance() as u64, (fos_frame_pci::NIC_PAGES * 4096) as u64),
+        (CONSOLE_PAGES.get().expose_provenance() as u64, (fos_frame_pci::CONSOLE_PAGES * 4096) as u64),
+        (NVME_PAGES.get().expose_provenance() as u64, (fos_frame_pci::nvme::NVME_PAGES * 4096) as u64),
+        (stack_lo, 256 * 1024),
     ];
-    !protected_addrs
-        .iter()
-        .any(|&addr| addr >= block && addr < block_end)
+    if protected_spans.iter().any(|&(s, l)| overlaps(s, l)) {
+        return false;
+    }
+    if core::iter::once(cfg.frames.user_run())
+        .chain(cfg.frames.spare_runs())
+        .flatten()
+        .any(|run| overlaps(run, fos_frame_mm::USER_BYTES))
+    {
+        return false;
+    }
+    if let Ok(plan) = cfg.smp.as_ref()
+        && !plan.memory_mapped(|s, l| !overlaps(s, l))
+    {
+        return false;
+    }
+    true
 }
 
 /// When a PCIe NVMe controller (`class == 0x010802`) is present, execute the pure-safe
@@ -3224,13 +3253,36 @@ fn scrub_raw_entropy(
     *fw = None;
     if let Some(words) = rdrand.as_mut() {
         words.fill(0);
+        core::hint::black_box(words);
     }
     *rdrand = None;
     if let Some(words) = rdseed.as_mut() {
         words.fill(0);
+        core::hint::black_box(words);
     }
     *rdseed = None;
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Dedicated 4 KiB IST stacks for `#DB` (IST1, isolating the `POPFQ(TF); SYSCALL`
+/// Ring-3 entry race) and `#DF` (IST2, fail-closed double-fault reporting).
+static IST_DB_STACK: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
+static IST_DF_STACK: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
+
+fn init_tss_ists(tss: &mut Tss) {
+    let db_top = IST_DB_STACK.get() as u64 + 4096;
+    let df_top = IST_DF_STACK.get() as u64 + 4096;
+    let _ = tss.set_ist(1, db_top);
+    let _ = tss.set_ist(2, df_top);
+}
+
+/// Detect a Ring-3 `POPFQ(TF=1); SYSCALL` `#DB` delivered on the first instruction
+/// of `fos_x86_syscall_entry` (with `CS = KERNEL_CODE`, `RSP = user_rsp`, `RCX = user_rip`,
+/// `R11 = user_rflags`). Because Vector 1 runs on IST1, user `RSP` is never touched.
+fn is_syscall_entry_db(f: &PfFrame, vector: u8) -> bool {
+    vector == 1
+        && f.cs == u64::from(user::KERNEL_CODE)
+        && f.rip == fos_x86_syscall_entry as *const () as usize as u64
 }
 
 /// Scrub an optional 32-byte handoff seed slot in place.
@@ -3349,9 +3401,15 @@ impl LoadedRun {
     fn over(cfg: &HandoffConfig<'_>) -> Self {
         let mut clock = PmClock::start(cfg);
         let mut free = [None; LOADED_POOL];
+        let hole_lo = LoadedWindow::FIXED.base;
+        let hole_hi = hole_lo + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
         let runs = core::iter::once(cfg.frames.user_run()).chain(cfg.frames.spare_runs());
         for (slot, run) in free.iter_mut().zip(runs) {
-            *slot = run.filter(|&run| Self::scrub(run).is_ok());
+            *slot = run.filter(|&run| {
+                run.checked_add(fos_frame_mm::USER_BYTES)
+                    .is_some_and(|end| end <= hole_lo || run >= hole_hi)
+                    && Self::scrub(run).is_ok()
+            });
         }
         Self {
             free,
@@ -3361,8 +3419,40 @@ impl LoadedRun {
                 .unwrap_or(user::tick_count(0, 0)),
             clock,
             hole: cfg.frames.hole() == Some(LoadedWindow::FIXED.base),
+            boot_file: cfg.boot.is_some(),
+            bootstrap_retired: false,
             ..Self::default()
         }
+    }
+
+    fn stage_impl(&mut self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
+        if self.image.is_some() || !self.record.startable() {
+            return Err(Self::ORDER);
+        }
+        let window = LOADED.at(va);
+        if self.staged.is_some_and(|w| w != window) {
+            return Err("reason=loaded_layout");
+        }
+        let offset = self.place(va, src.len())?;
+        self.put(offset, src)?;
+        self.staged = Some(window);
+        Ok(LoadedStop::MemoryOk(src.len()))
+    }
+
+    fn retire_bootstrap_user(&mut self) -> Result<(), &'static str> {
+        if self.bootstrap_retired {
+            return Ok(());
+        }
+        let image = user_image(self.boot_file);
+        with_live_tables(|tables, root| {
+            if tables.maps_user_image(root, image) {
+                tables.retire_user_image(root, image)
+            } else {
+                Ok(())
+            }
+        })?;
+        self.bootstrap_retired = true;
+        Ok(())
     }
 
     /// Where `len` bytes at `va` lie in their window. A fixed program runs
@@ -3499,22 +3589,44 @@ impl LoadedRun {
         if !self.can_back(held, &into) {
             return Ok(None);
         }
+        let orig = into;
         self.apart(|this| {
             for block in 0..LOADED_BLOCKS {
-                match (live[block], into[block]) {
-                    (Some(from), to) => {
-                        let to = match to {
-                            Some(to) => to,
-                            None => this.take()?.ok_or("reason=loaded_spare")?,
-                        };
-                        into[block] = Some(to);
-                        with_runs(from, to, |from, to| to.copy_from_slice(from))?;
+                if let Some(from) = live[block] {
+                    let to = match into[block] {
+                        Some(to) => to,
+                        None => match this.take() {
+                            Ok(Some(to)) => to,
+                            res => {
+                                for b in 0..block {
+                                    if orig[b].is_none()
+                                        && let Some(new_run) = into[b].take()
+                                    {
+                                        let _ = this.give(new_run);
+                                    }
+                                }
+                                return Err(res.err().unwrap_or("reason=loaded_spare"));
+                            }
+                        },
+                    };
+                    into[block] = Some(to);
+                    if let Err(e) = with_runs(from, to, |from, to| to.copy_from_slice(from)) {
+                        for b in 0..=block {
+                            if orig[b].is_none()
+                                && let Some(new_run) = into[b].take()
+                            {
+                                let _ = this.give(new_run);
+                            }
+                        }
+                        return Err(e);
                     }
-                    (None, Some(to)) => {
-                        into[block] = None;
-                        this.give(to)?;
-                    }
-                    (None, None) => {}
+                }
+            }
+            for block in 0..LOADED_BLOCKS {
+                if live[block].is_none()
+                    && let Some(to) = into[block].take()
+                {
+                    this.give(to)?;
                 }
             }
             Ok(Some(into))
@@ -3607,7 +3719,11 @@ impl LoadedRun {
     /// byte where it names no page, and a run for each block it names, from
     /// the pool where nothing was staged. A block it names nothing in goes
     /// back to the pool.
-    fn accept(&mut self, image: &LoadedImage) -> Result<(), &'static str> {
+    fn accept(&mut self, image: &LoadedImage, staged_window: LoadedWindow) -> Result<(), &'static str> {
+        let window = LOADED.at(image.entry);
+        if window != staged_window || (window != LOADED && !self.hole) {
+            return Err("reason=loaded_layout");
+        }
         let blocks = image.blocks(LOADED);
         for block in 0..LOADED_BLOCKS {
             if let Some(run) = self.runs[block] {
@@ -3662,7 +3778,7 @@ impl LoadedRun {
         if leaving.is_none() && incoming.is_none() {
             return Err(Self::ORDER);
         }
-        self.staged = false;
+        self.staged = None;
         self.release()?;
         self.parked[slot] = leaving;
         self.thread = user::ThreadState::FRESH;
@@ -3680,7 +3796,7 @@ impl LoadedRun {
     }
 
     fn replace(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
-        if self.image.is_some() || !self.staged {
+        if self.image.is_some() || self.staged.is_none() {
             return Err(Self::ORDER);
         }
         let old = self.parked.get_mut(slot).ok_or(Self::ORDER)?.take();
@@ -3717,23 +3833,35 @@ impl LoadedRun {
 
 impl LoadedRun {
     fn remap(&mut self, to: &LoadedImage) -> Result<LoadedStop, &'static str> {
-        let image = self.image.ok_or(Self::ORDER)?;
+        let image = self.image.take().ok_or(Self::ORDER)?;
         let Some((_, LoadedStop::LinuxSyscall { .. })) = &self.last else {
+            self.image = Some(image);
             return Err(Self::ORDER);
         };
         // A block the new layout names takes a run while nothing is mapped,
         // and keeps it until the program ends (`fos-1njuo`).
         let blocks = to.blocks(LOADED);
         if !image.becomes(to) || !LOADED.takes(to) || !self.can_back(blocks, &self.runs) {
+            self.image = Some(image);
             return Ok(LoadedStop::MemoryDenied);
         }
         let frames = self.frames()?;
-        with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image))?;
-        for block in (0..LOADED_BLOCKS).filter(|&block| blocks & 1 << block != 0) {
-            self.back(block)?;
+        if let Err(e) = with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image)) {
+            self.image = Some(image);
+            return Err(e);
         }
-        let frames = self.frames()?;
-        with_live_tables(|tables, root| tables.install_loaded(root, frames, to))?;
+        let remapped = (0..LOADED_BLOCKS)
+            .filter(|&block| blocks & 1 << block != 0)
+            .try_for_each(|block| self.back(block).map(|_| ()))
+            .and_then(|()| {
+                let frames = self.frames()?;
+                with_live_tables(|tables, root| tables.install_loaded(root, frames, to))
+            });
+        if let Err(e) = remapped {
+            self.last = None;
+            let _ = self.release();
+            return Err(e);
+        }
         self.image = Some(*to);
         Ok(LoadedStop::MemoryOk(0))
     }

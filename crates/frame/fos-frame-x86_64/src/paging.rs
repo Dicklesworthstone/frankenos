@@ -458,6 +458,51 @@ impl EarlyPageTables {
         Ok(())
     }
 
+    /// Retire the bootstrap user image leaves before any loaded program runs
+    /// (`FOS-INV-11`), restoring all 5 leaves back to supervisor-only mappings
+    /// and clearing `PTE_USER` from the identity upper links when no fixed
+    /// loaded window is active. The caller flushes the TLB immediately after.
+    pub fn retire_user_image(&mut self, root: u64, image: UserImage) -> Result<(), PagingError> {
+        if !image.valid() || !self.maps_user_image(root, image) {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        let pages = user_leaves(image);
+        for (i, &(addr, _)) in pages.iter().enumerate() {
+            let supervisor = make_leaf_4k(addr, i >= 2, i < 2, false)?;
+            let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
+            let upper = self.pt_b_holds(root, addr);
+            let table = if upper {
+                &mut self.pt_b
+            } else {
+                &mut self.pt_a
+            };
+            table.entries[((addr >> 12) & 511) as usize] = supervisor;
+            self.pds[gb].entries[pd] &= !PTE_USER;
+        }
+        let fixed_linked = (0..LOADED_BLOCKS).any(|block| {
+            let (_, entry) = Self::fixed_block(block);
+            self.pds[0].entries[entry] & !PTE_ACCESSED == Self::block_link(root, block)
+        });
+        if !fixed_linked {
+            self.pml4.entries[0] &= !PTE_USER;
+            for entry in &mut self.pdpt.entries[..4] {
+                *entry &= !PTE_USER;
+            }
+        }
+        if self.has_bootstrap_user_leaves() {
+            return Err(PagingError::WritableAndExecutable);
+        }
+        Ok(())
+    }
+
+    fn has_bootstrap_user_leaves(&self) -> bool {
+        self.pt_a
+            .entries
+            .iter()
+            .chain(&self.pt_b.entries)
+            .any(|&e| (e & (PTE_PRESENT | PTE_USER)) == (PTE_PRESENT | PTE_USER))
+    }
+
     /// Recheck exact address, access, write and execute bits at each entry.
     /// The CPU sets accessed and dirty bits after CR3 is live; ignore only those.
     pub fn maps_user_image(&self, root: u64, image: UserImage) -> bool {
@@ -698,6 +743,7 @@ impl EarlyPageTables {
         }
         LOADED.takes(image)
             && frames.backs(image.blocks(LOADED))
+            && !self.has_bootstrap_user_leaves()
             && hidden
             && upper
             && fixed
@@ -1083,9 +1129,9 @@ impl EarlyPageTables {
             || (user_data & (PAGE_SIZE_4K - 1)) != 0
             || (text_start & (PAGE_SIZE_4K - 1)) != 0
             || (text_end & (PAGE_SIZE_4K - 1)) != 0
-            || (pdpt_phys & 0xFFF) != 0
-            || (pt_a_phys & 0xFFF) != 0
-            || (pt_b_phys & 0xFFF) != 0
+            || (pdpt_phys & !ADDR_MASK_4K) != 0
+            || (pt_a_phys & !ADDR_MASK_4K) != 0
+            || (pt_b_phys & !ADDR_MASK_4K) != 0
         {
             return Err(PagingError::MisalignedAddress);
         }
@@ -1117,7 +1163,7 @@ impl EarlyPageTables {
         {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
-        if pds_phys.iter().any(|pd_phys| (pd_phys & 0xFFF) != 0) {
+        if pds_phys.iter().any(|pd_phys| (pd_phys & !ADDR_MASK_4K) != 0) {
             return Err(PagingError::MisalignedAddress);
         }
 

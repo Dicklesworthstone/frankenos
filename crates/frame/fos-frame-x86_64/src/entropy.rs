@@ -75,6 +75,7 @@ impl ConditionedSeed {
         }
         derived.zeroize();
         child.fill(0);
+        core::hint::black_box(&mut child);
         mix_word(
             &mut self.state,
             0,
@@ -91,6 +92,7 @@ impl ConditionedSeed {
     /// Explicitly scrub conditioned state bytes in place.
     pub fn zeroize(&mut self) {
         self.state.fill(0);
+        core::hint::black_box(&mut self.state);
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -202,5 +204,6 @@ pub fn condition_boot_entropy(
 /// Scrub a loader transfer secret buffer in place using safe slice writes + compiler fence.
 pub fn scrub_transfer_buffer(buf: &mut [u8]) {
     buf.fill(0);
+    core::hint::black_box(buf);
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }

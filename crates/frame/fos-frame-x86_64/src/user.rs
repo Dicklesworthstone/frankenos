@@ -38,8 +38,12 @@ const IOPL: u64 = 3 << 12;
 const NT: u64 = 1 << 14;
 const RF: u64 = 1 << 16;
 const AC: u64 = 1 << 18;
+const ID: u64 = 1 << 21;
 /// CF, PF, AF, ZF, SF and OF: the only flags the program itself may change.
 const ARITHMETIC: u64 = 0x8d5;
+/// Linux programs may legitimately enter `SYSCALL` with `DF` or `ID` set (e.g.
+/// `CPUID` probes or string routines); `SYSRET` restores clean `USER_RFLAGS`.
+const LINUX_SYSCALL_FLAGS: u64 = ARITHMETIC | DF | ID;
 
 /// `SYSCALL` clears these. Kernel code never runs with a user's IF, TF, DF,
 /// AC, NT or IOPL (§6.5; SMAP stays effective until an explicit `STAC`).
@@ -582,14 +586,14 @@ pub fn loaded_resume_at(
 /// the end of its turn may find it at any instruction. Anything else stops the
 /// program, and so does a stack pointer at a call that no resume takes.
 pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
-    let valid_syscall = trap.syndrome == SYSCALL_SYNDROME
-        && trap.far == 0
-        && trap.status & !ARITHMETIC == USER_RFLAGS;
     if image.is_linux() {
         if trap.syndrome == TICK_SYNDROME && is_user_canonical(trap.pc, AddrWidth::Bits48) {
             return LoadedStop::Tick;
         }
-        let site = (valid_syscall && is_user_canonical(trap.sp, AddrWidth::Bits48))
+        let valid_linux_syscall = trap.syndrome == SYSCALL_SYNDROME
+            && trap.far == 0
+            && trap.status & !LINUX_SYSCALL_FLAGS == USER_RFLAGS;
+        let site = (valid_linux_syscall && is_user_canonical(trap.sp, AddrWidth::Bits48))
             .then(|| trap.pc.checked_sub(SYSCALL_LEN))
             .flatten()
             .filter(|&site| image.exec_contains(site));
@@ -619,6 +623,9 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
             },
         };
     }
+    let valid_syscall = trap.syndrome == SYSCALL_SYNDROME
+        && trap.far == 0
+        && trap.status & !ARITHMETIC == USER_RFLAGS;
     let call = valid_syscall
         .then(|| trap.pc.checked_sub(SYSCALL_LEN))
         .flatten()
@@ -661,6 +668,25 @@ impl Tss {
 
     pub fn rsp0(&self) -> u64 {
         u64::from(self.words[1]) | (u64::from(self.words[2]) << 32)
+    }
+
+    /// Install an Interrupt Stack Table pointer (`index` in `1..=7`, byte offset `36 + (index-1)*8`).
+    pub fn set_ist(&mut self, index: usize, rsp: u64) -> bool {
+        if !(1..=7).contains(&index) || rsp == 0 || !rsp.is_multiple_of(16) {
+            return false;
+        }
+        let slot = 7 + index * 2;
+        self.words[slot] = rsp as u32;
+        self.words[slot + 1] = (rsp >> 32) as u32;
+        true
+    }
+
+    pub fn ist(&self, index: usize) -> u64 {
+        if !(1..=7).contains(&index) {
+            return 0;
+        }
+        let slot = 7 + index * 2;
+        u64::from(self.words[slot]) | (u64::from(self.words[slot + 1]) << 32)
     }
 
     pub fn io_map_base(&self) -> u32 {
