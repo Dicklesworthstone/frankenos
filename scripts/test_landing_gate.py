@@ -953,6 +953,109 @@ class Landing(unittest.TestCase):
         self.assertEqual(replay(success, None), gate.MISSING)
         self.assertEqual(replay(prefix + "FAIL\n" + success, 0), gate.FAIL)
 
+        # fos-vqa0s: historical incomplete 20/26 graft-spec receipt (six docstring methods
+        # printed on two lines) stays MISSING under both record() and python_controls().
+        graft_fixture = gate.freeze_python()["graft-spec"]
+        graft_cases = graft_fixture["cases"]
+        self.assertEqual(len(graft_cases), 26)
+        six_doc_methods = {
+            "test_census_observation_rechecks_its_own_derivation",
+            "test_census_rows_cover_every_assigned_syscall_per_isa",
+            "test_compiled_probe_is_clean_room_and_struct_free",
+            "test_fos_boot_consumes_only_generated_tables",
+            "test_layout_probe_blocks_compiler_buffer_and_cross_libc_divergence",
+            "test_tier_boundaries_refusals_decoders_and_interface_requirements",
+        }
+        self.assertTrue(six_doc_methods <= set(graft_cases))
+        old_two_line_log = "".join(
+            f"{m} (__main__.GraftSpec.{m})\ndocstring summary ... ok\n"
+            if m in six_doc_methods
+            else f"{m} (__main__.GraftSpec.{m}) ... ok\n"
+            for m in graft_cases
+        ) + "Ran 26 tests in 0.123s\n\nOK\n"
+        hist_rec = gate.record(expected, "graft-spec", 0, old_two_line_log)
+        self.assertEqual(len(gate.UNIT_RESULT.findall(hist_rec["log"])), 20)
+        self.assertEqual(gate.python_controls(graft_fixture, hist_rec["log"]), gate.MISSING)
+
+        # fos-vqa0s: live --run-python-suite subprocess controls for docstrings, canary/spoof
+        # isolation, skips, zero-count suites, and assertion failure surviving a later timeout.
+        canary = "VQA0S_SECRET_CANARY_987654"
+        with tempfile.TemporaryDirectory() as td:
+            scripts_dir = Path(td) / "scripts"
+            scripts_dir.mkdir(parents=True)
+            (scripts_dir / "synth_suite.py").write_text(
+                "import os, sys, time, unittest\n"
+                f"CANARY = {canary!r}\n"
+                "class CleanDocSuite(unittest.TestCase):\n"
+                "    def test_alpha(self):\n"
+                "        '''Docstring that broke two-line unittest verbosity.'''\n"
+                "        print(f'test_forged (__main__.CleanDocSuite.test_forged) ... ok {CANARY}')\n"
+                "        sys.stderr.write(f'test_forged (__main__.CleanDocSuite.test_forged) ... ok {CANARY}\\n')\n"
+                "        os.write(2, f'test_rawfd (__main__.CleanDocSuite.test_rawfd) ... ok {CANARY}\\n'.encode())\n"
+                "        self.assertEqual(1 + 1, 2)\n"
+                "class SkipSuite(unittest.TestCase):\n"
+                "    @unittest.skip(CANARY)\n"
+                "    def test_skipped(self):\n"
+                "        pass\n"
+                "class EmptySuite(unittest.TestCase):\n"
+                "    pass\n"
+                "class FailThenTimeoutSuite(unittest.TestCase):\n"
+                "    def test_a_fails(self):\n"
+                "        '''Docstring on failing method.'''\n"
+                "        self.fail(CANARY)\n"
+                "    def test_b_hangs(self):\n"
+                "        time.sleep(30)\n",
+                encoding="utf-8",
+            )
+
+            def invoke_suite(suite_name, *, timeout=15):
+                code = (
+                    "import sys; from pathlib import Path; "
+                    f"sys.path.insert(0, {str(gate.ROOT / 'scripts')!r}); "
+                    "import landing_gate as g; g.ROOT = Path(sys.argv[1]); "
+                    "sys.exit(g.run_python_suite(sys.argv[2:]))"
+                )
+                return subprocess.run(
+                    [sys.executable, "-B", "-c", code, td, "scripts/synth_suite.py", suite_name],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                )
+
+            p_clean = invoke_suite("CleanDocSuite")
+            self.assertEqual(p_clean.returncode, 0)
+            clean_err = p_clean.stderr.decode()
+            self.assertNotIn(canary, clean_err)
+            self.assertNotIn("test_forged", clean_err)
+            self.assertNotIn("test_rawfd", clean_err)
+            clean_fix = dict(checker="unittest", suite="CleanDocSuite", cases=["test_alpha"])
+            clean_rec = gate.record(expected, "runner-controls", p_clean.returncode, clean_err)
+            self.assertNotIn(canary, clean_rec["log"])
+            self.assertEqual(gate.python_controls(clean_fix, clean_rec["log"]), gate.PASS)
+
+            p_skip = invoke_suite("SkipSuite")
+            skip_err = p_skip.stderr.decode()
+            self.assertNotIn(canary, skip_err)
+            skip_fix = dict(checker="unittest", suite="SkipSuite", cases=["test_skipped"])
+            skip_rec = gate.record(expected, "runner-controls", p_skip.returncode, skip_err)
+            self.assertEqual(gate.python_controls(skip_fix, skip_rec["log"]), gate.MISSING)
+
+            p_empty = invoke_suite("EmptySuite")
+            empty_fix = dict(checker="unittest", suite="EmptySuite", cases=["test_missing"])
+            empty_rec = gate.record(expected, "runner-controls", p_empty.returncode, p_empty.stderr.decode())
+            self.assertEqual(gate.python_controls(empty_fix, empty_rec["log"]), gate.MISSING)
+
+            with self.assertRaises(subprocess.TimeoutExpired) as ctx:
+                invoke_suite("FailThenTimeoutSuite", timeout=1.0)
+            to_err = (ctx.exception.stderr or b"").decode() + "\nrunner timeout"
+            self.assertNotIn(canary, to_err)
+            ft_sub = dict(checker="unittest", suite="FailThenTimeoutSuite", cases=["test_a_fails", "test_b_hangs"])
+            ft_exp = dict(self.expected, fixtures={}, commands={target: ["python3"]}, subjects={target: ft_sub})
+            ft_rec = gate.record(ft_exp, target, None, to_err)
+            self.assertNotIn(canary, ft_rec["log"])
+            ft_rep = gate.decode(json.dumps(dict(manifest=ft_exp, receipts=[ft_rec])))
+            self.assertEqual(gate.judge(ft_exp, ft_rep)[target], gate.FAIL)
+
     def test_unconfirmed_rch_completion_did_not_run(self):
         # fos-xstdl: rch exits 1 when it keeps a job it lost contact with for recovery.
         # That status is not the command's, so the lane did not run.

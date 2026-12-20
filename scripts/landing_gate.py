@@ -3,6 +3,8 @@ import argparse
 import ast
 from collections import Counter
 import hashlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,8 @@ import platform
 import re
 import subprocess
 import sys
+import time
+import unittest
 import uuid
 
 
@@ -3409,6 +3413,137 @@ def remote_cargo(args):
     return remote, paths
 
 
+def python_suite_command(path, suite, *opts):
+    return ["python3", "-B", "scripts/landing_gate.py", "--run-python-suite", path, suite, *opts]
+
+
+def run_python_suite(argv):
+    """Run one frozen unittest.TestCase with isolated stderr and single-line terminal verdicts (fos-vqa0s)."""
+    if len(argv) < 2:
+        sys.stderr.write("usage: --run-python-suite <relative_path> <suite_name> [opts...]\n")
+        return 2
+    rel_path, suite_name, *opts = argv
+    if not suite_name.isidentifier():
+        sys.stderr.write(f"invalid suite name: {suite_name}\n")
+        return 2
+    root_resolved = ROOT.resolve()
+    rel_parts = Path(rel_path).parts
+    if not rel_parts or Path(rel_path).is_absolute() or ".." in rel_parts:
+        sys.stderr.write(f"refusing non-relative suite: {rel_path}\n")
+        return 2
+    cur = ROOT
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            sys.stderr.write(f"refusing symlink suite: {rel_path}\n")
+            return 2
+    raw_path = ROOT / rel_path
+    target_path = raw_path.resolve()
+    if not target_path.is_file() or not target_path.is_relative_to(root_resolved):
+        sys.stderr.write(f"missing or escaping suite: {rel_path}\n")
+        return 2
+
+    # Claim fd 2 exclusively for real unittest callback verdicts; redirect fd 2 and sys.stderr
+    # so fixture output, diagnostic prints, assertion text, and child stderr cannot forge or leak.
+    verdict_fd = os.dup(2)
+    verdict_stream = os.fdopen(verdict_fd, "w", encoding="utf-8", buffering=1)
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull_fd, 2)
+    finally:
+        os.close(devnull_fd)
+    sys.stderr = io.StringIO()
+    sys.argv = [str(target_path), *opts]
+
+    class _GateUnitResult(unittest.TestResult):
+        def __init__(self, stream, owner):
+            super().__init__(stream=stream, descriptions=False, verbosity=2)
+            self.buffer = True
+            self._verdict_stream = stream
+            self._owner = owner
+            self._seen_failed = set()
+
+        def _label(self, test):
+            method = getattr(test, "_testMethodName", None)
+            if not isinstance(method, str) or not re.fullmatch(r"test_\w+", method):
+                return None
+            return f"{method} (__main__.{self._owner}.{method})"
+
+        def _emit(self, test, status):
+            label = self._label(test)
+            if label is None:
+                return
+            self._verdict_stream.write(f"{label} ... {status}\n")
+            self._verdict_stream.flush()
+
+        def addSuccess(self, test):
+            super().addSuccess(test)
+            self._emit(test, "ok")
+
+        def addFailure(self, test, err):
+            super().addFailure(test, err)
+            if id(test) not in self._seen_failed:
+                self._seen_failed.add(id(test))
+                self._emit(test, "FAIL")
+
+        def addError(self, test, err):
+            super().addError(test, err)
+            if id(test) not in self._seen_failed:
+                self._seen_failed.add(id(test))
+                self._emit(test, "ERROR")
+
+        def addSubTest(self, test, subtest, err):
+            super().addSubTest(test, subtest, err)
+            if err is not None and id(test) not in self._seen_failed:
+                self._seen_failed.add(id(test))
+                status = "FAIL" if issubclass(err[0], test.failureException) else "ERROR"
+                self._emit(test, status)
+
+        def addUnexpectedSuccess(self, test):
+            super().addUnexpectedSuccess(test)
+            if id(test) not in self._seen_failed:
+                self._seen_failed.add(id(test))
+                self._emit(test, "unexpected success")
+
+        def addSkip(self, test, reason):
+            super().addSkip(test, reason)
+            # Never emit skip reason text (prevents canary/user text leakage);
+            # `skipped` does not match UNIT_RESULT and cannot pass python_controls().
+            self._emit(test, "skipped")
+
+        def addExpectedFailure(self, test, err):
+            super().addExpectedFailure(test, err)
+            self._emit(test, "expected failure")
+
+    try:
+        spec = importlib.util.spec_from_file_location("__fos_python_suite__", str(target_path))
+        if spec is None or spec.loader is None:
+            return 2
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls = getattr(mod, suite_name, None)
+        if not (isinstance(cls, type) and issubclass(cls, unittest.TestCase)):
+            return 2
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
+        result = _GateUnitResult(verdict_stream, suite_name)
+        t0 = time.monotonic()
+        suite.run(result)
+        elapsed = time.monotonic() - t0
+        noun = "test" if result.testsRun == 1 else "tests"
+        verdict_stream.write(f"Ran {result.testsRun} {noun} in {elapsed:.3f}s\n\n")
+        clean_ok = (
+            result.wasSuccessful()
+            and not result.skipped
+            and not result.expectedFailures
+            and result.testsRun > 0
+        )
+        verdict_stream.write("OK\n" if clean_ok else "FAILED\n")
+        verdict_stream.flush()
+        return 0 if result.wasSuccessful() else 1
+    finally:
+        verdict_stream.close()
+
+
 def build_manifest(base, tree, mode, run, lab02_target, remote, *,
                    missing=None, verifiers=None):
     """Build and validate a complete landing manifest against the frozen obligations."""
@@ -3421,8 +3556,8 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
     )
     flags = ["--workspace", "--locked", "--offline", "-j", "2"]
     commands = {
-        **{name: ["python3", "-B", path, *opts, "-v"]
-           for name, (path, _, _, *opts) in PYTHON_SUITES.items()},
+        **{name: python_suite_command(path, suite, *opts)
+           for name, (path, suite, _, *opts) in PYTHON_SUITES.items()},
         "fmt": ["cargo", "fmt", "--all", "--check"],
         "check": remote + ["check", *flags, "--all-targets"],
         "clippy": remote + ["clippy", *flags, "--all-targets", "--", "-D", "warnings"],
@@ -3508,6 +3643,8 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
 
 
 def main():
+    if sys.argv[1:2] == ["--run-python-suite"]:
+        return run_python_suite(sys.argv[2:])
     parser = argparse.ArgumentParser()
     parser.add_argument("base")
     parser.add_argument("tree")
