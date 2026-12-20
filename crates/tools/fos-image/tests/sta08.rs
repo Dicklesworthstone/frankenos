@@ -401,6 +401,10 @@ fn check_ordinary_floor(mut eng: UpdateEngine, root_seed: &[u8; 32], admin_seed:
                 floor_pending: false
             })
         );
+        assert_eq!(eng.recover_cold().unwrap().anti_rollback_floor, 2);
+        assert_eq!(eng.nv_floor.read(), 2);
+        assert_eq!(eng.nv_floor.physical_writes(), 0);
+        assert!(eng.consumed_floor_auths.is_empty());
     }
     let selected = eng.slot(SlotId::SlotA).unwrap().manifest.clone();
     let alternate = eng.slot(SlotId::SlotB).unwrap().manifest.clone();
@@ -465,6 +469,7 @@ fn check_ordinary_floor(mut eng: UpdateEngine, root_seed: &[u8; 32], admin_seed:
     assert_eq!(damaged.floor_pending(), eng.floor_pending());
     assert_eq!(eng.step_floor_pending(phase, false), Ok(true));
     assert_eq!(eng.nv_floor.read(), 4);
+    assert_eq!(eng.recover_cold().unwrap().anti_rollback_floor, 4);
     assert_eq!(eng.nv_floor.physical_writes(), 2);
     assert_eq!(
         eng.slot(SlotId::SlotB).unwrap().status,

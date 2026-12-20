@@ -752,6 +752,7 @@ fn map_cold_error(e: &'static str) -> &'static str {
         "reason=journal_selector" => "raw_selector",
         "slot_signature" => "raw_signature",
         "slot_digest" => "raw_digest",
+        "slot_sidecar" => "raw_sidecar",
         _ => "raw_selection",
     }
 }
@@ -833,9 +834,6 @@ fn verify_slot_bootfs_and_init(
     use crate::cold::Authority;
 
     let sidecar = selected.sidecar;
-    if !sidecar.starts_with(b"FOSSIDE2\x02\0\0\0") {
-        return Err("raw_sidecar");
-    }
     let root = sidecar
         .get(184..216)
         .and_then(|s| s.try_into().ok())
@@ -923,12 +921,11 @@ fn slot_partition(parts: &[GptPartitionSpec], slot: u8) -> Result<GptPartitionSp
     }
 }
 
-/// Persisted trial debit metadata retained on the heap during an active
-/// `Authority::Execute` A/B trial boot so userspace can commit or credit the
-/// boot via `SLOT:COMMIT` without re-reading the journal partition.
+/// Only a verified Execute trial with a durable debit can create this
+/// context. Retain its digest to check the disk again at `SLOT:COMMIT`.
 pub struct TrialCommitContext {
-    pub journal_part: GptPartitionSpec,
-    pub debit_sector: Vec<u8>,
+    journal_part: GptPartitionSpec,
+    debit_digest: [u8; 32],
 }
 
 /// Complete boot-disk read result, including the optional verified Data
@@ -1061,20 +1058,12 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
                 Ok((init, os_release)) => {
                     permit_write(backend).map_err(|_| "raw_journal_write")?;
                     write_raw_journal_sector(backend, parts[4], &debit_write, budget)?;
-                    let trial_commit = if selection.authority() == Authority::Execute {
-                        budget.charge().map_err(|_| "raw_budget")?;
-                        let mut debit_sector = Vec::new();
-                        debit_sector
-                            .try_reserve_exact(debit_write.sector.len())
-                            .map_err(|_| "raw_budget")?;
-                        debit_sector.extend_from_slice(&debit_write.sector);
-                        Some(TrialCommitContext {
+                    let trial_commit = (selection.authority() == Authority::Execute).then_some(
+                        TrialCommitContext {
                             journal_part: parts[4],
-                            debit_sector,
-                        })
-                    } else {
-                        None
-                    };
+                            debit_digest: debit_write.sector_digest,
+                        },
+                    );
                     return Ok((
                         VerifiedSlotSummary {
                             slot: candidate_slot,
@@ -2531,21 +2520,34 @@ fn user_blk_read_on_disk(
     )
 }
 
-struct JournalWriteOp<'a> {
-    journal_part: GptPartitionSpec,
-    update: &'a JournalUpdate,
+struct TrialCreditOp<'a> {
+    ctx: &'a TrialCommitContext,
+    selection: &'a QemuSelection,
 }
 
-impl DiskBackendOp for JournalWriteOp<'_> {
-    type Output = ();
+impl DiskBackendOp for TrialCreditOp<'_> {
+    type Output = TrialCommitResult;
 
     #[inline(never)]
     fn run<B: BlockBackend<SECTOR>>(
         self,
         backend: &mut B,
         budget: &mut AllocBudget,
-    ) -> Result<(), &'static str> {
-        write_raw_journal_sector(backend, self.journal_part, self.update, budget)
+    ) -> Result<TrialCommitResult, &'static str> {
+        let part = self.ctx.journal_part;
+        let journal = read_raw(backend, part, 17, budget)?;
+        let credit = self
+            .selection
+            .credit_trial_boot(&journal, self.ctx.debit_digest)?;
+        drop(journal);
+        write_raw_journal_sector(backend, part, &credit.update, budget)?;
+        Ok(TrialCommitResult {
+            slot: credit.slot,
+            generation: credit.generation,
+            committed: credit.committed,
+            healthy_credits: credit.healthy_credits,
+            required_boots: credit.required_boots,
+        })
     }
 }
 
@@ -2558,33 +2560,6 @@ pub struct TrialCommitResult {
     pub committed: bool,
     pub healthy_credits: u8,
     pub required_boots: u8,
-}
-
-/// Persist an authenticated `FOSJRNL1` healthy-boot credit/commit sector to
-/// `COLD-JOURNAL` via `BlockDeviceRuntime` FUA + Flush + readback.
-#[inline(never)]
-fn commit_trial_on_disk(
-    disk: &mut dyn Disk,
-    ctx: &TrialCommitContext,
-    selection: &QemuSelection,
-    polls: u32,
-) -> Result<TrialCommitResult, &'static str> {
-    let credit = selection.credit_trial_boot(&ctx.debit_sector)?;
-    with_disk_backend(
-        disk,
-        polls,
-        JournalWriteOp {
-            journal_part: ctx.journal_part,
-            update: &credit.update,
-        },
-    )?;
-    Ok(TrialCommitResult {
-        slot: credit.slot,
-        generation: credit.generation,
-        committed: credit.committed,
-        healthy_credits: credit.healthy_credits,
-        required_boots: credit.required_boots,
-    })
 }
 
 /// Starting sector offset of the 4 KiB-aligned ext4 volume inside the verified
@@ -6476,7 +6451,7 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         else {
             return Err("not_trial");
         };
-        let credit = commit_trial_on_disk(disk, ctx, selection, DISK_POLLS)?;
+        let credit = with_disk_backend(disk, DISK_POLLS, TrialCreditOp { ctx, selection })?;
         self.trial_commit = None;
         if let Some(summary) = self.slot.as_mut() {
             summary.slot = credit.slot;

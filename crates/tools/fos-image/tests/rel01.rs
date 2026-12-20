@@ -1991,7 +1991,7 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
             .write_to_partition(&mut committed_b_disk[cold_range.clone()], &TEST_JOURNAL_KEY)
             .unwrap();
         committed_b_journal
-            .credit_healthy_boot(77, img_b.payload_sha256, true)
+            .credit_healthy_boot(77, img_b.payload_sha256)
             .unwrap();
         committed_b_journal
             .write_to_partition(&mut committed_b_disk[cold_range.clone()], &TEST_JOURNAL_KEY)
@@ -1999,6 +1999,7 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     }
     assert_eq!(committed_b_journal.state, JournalState::Idle);
     assert_eq!(committed_b_journal.committed_slot, SlotId::SlotB);
+    assert_eq!(committed_b_journal.anti_rollback_floor, 2);
     sim.write_blocks(0, committed_b_disk.as_chunks::<512>().0)
         .unwrap();
     let wire_b_committed = encode_raw03(
@@ -2124,6 +2125,160 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
         .unwrap();
     assert_eq!(init, Some(SealedProgram::Init(init_b)));
     assert_eq!(summary.unwrap().slot, 2);
+
+    // Execute may commit the ordinary release. Only a separate R3 decision can
+    // retire the fallback. Compare the entire authenticated record to STA.08.
+    sim.read_blocks(0, observed.as_chunks_mut::<512>().0)
+        .unwrap();
+    let journal = &observed[ex_cold_range.clone()];
+    let mut expected = ex_journal.clone();
+    expected.debit_attempt_before_launch().unwrap();
+    let debit = expected.sector_digest(&TEST_JOURNAL_KEY);
+    assert_eq!(sha256(&journal[8192..8704]), debit);
+    let credit = granted_ex_sel.credit_trial_boot(journal, debit).unwrap();
+    assert!(credit.committed);
+    assert_eq!(credit.slot, 2);
+    assert_eq!(credit.generation, 4);
+    assert_eq!(
+        u64::from_le_bytes(credit.update.sector[16..24].try_into().unwrap()),
+        2
+    );
+    let mut foreign = expected.clone();
+    foreign.trial_id += 1;
+    let mut changed = journal.to_vec();
+    foreign
+        .write_to_partition(&mut changed, &TEST_JOURNAL_KEY)
+        .unwrap();
+    // An authentic debit for the wrong trial cannot be substituted, even if
+    // both the presented digest and the generation match the foreign debit.
+    for digest in [debit, foreign.sector_digest(&TEST_JOURNAL_KEY)] {
+        assert_eq!(
+            granted_ex_sel.credit_trial_boot(&changed, digest),
+            Err("trial_debit")
+        );
+    }
+    assert_eq!(
+        granted_ex_sel.credit_trial_boot(journal, [0; 32]),
+        Err("trial_debit")
+    );
+    assert_eq!(
+        QemuSelection::parse(&base_ex_wire, isa)
+            .unwrap()
+            .credit_trial_boot(journal, debit),
+        Err("not_trial")
+    );
+    changed[8192 + 511] ^= 1;
+    assert!(granted_ex_sel.credit_trial_boot(&changed, debit).is_err());
+    assert!(
+        expected
+            .credit_healthy_boot(88, ex_b.payload_sha256)
+            .unwrap()
+    );
+    assert_eq!(
+        credit.update.sector,
+        expected.encode_segment(&TEST_JOURNAL_KEY)
+    );
+    let mut spent = journal.to_vec();
+    expected
+        .write_to_partition(&mut spent, &TEST_JOURNAL_KEY)
+        .unwrap();
+    assert!(granted_ex_sel.credit_trial_boot(&spent, debit).is_err());
+
+    // Reselect after every credit, including the final allowed boot. Intermediate
+    // credits retain A, and the final one changes only the committed slot.
+    for k in [2, 3] {
+        let mut state = ex_journal.clone();
+        state.required_healthy_boots = k;
+        let mut records = ex_disk[ex_cold_range.clone()].to_vec();
+        for n in 1..=k {
+            state
+                .write_to_partition(&mut records, &TEST_JOURNAL_KEY)
+                .unwrap();
+            let wire = encode_raw03(
+                &ex_disk,
+                &state,
+                ex_a.envelope_sha256,
+                ex_b.envelope_sha256,
+                ex_a.layout_identity,
+            );
+            let selection = QemuSelection::parse_with_root(
+                &grant_raw03(&wire, &root_seed, isa, release_pub),
+                isa,
+                Some(root_pub),
+            )
+            .unwrap();
+            state.debit_attempt_before_launch().unwrap();
+            state
+                .write_to_partition(&mut records, &TEST_JOURNAL_KEY)
+                .unwrap();
+            let actual = selection
+                .credit_trial_boot(&records, state.sector_digest(&TEST_JOURNAL_KEY))
+                .unwrap();
+            assert_eq!(actual.committed, n == k);
+            assert_eq!((actual.healthy_credits, actual.required_boots), (n, k));
+            assert_eq!(
+                state.credit_healthy_boot(88, ex_b.payload_sha256),
+                Ok(n == k)
+            );
+            assert_eq!(state.anti_rollback_floor, 2);
+            assert_eq!(
+                state.committed_slot,
+                if n == k { SlotId::SlotB } else { SlotId::SlotA }
+            );
+            assert_eq!(
+                actual.update.sector,
+                state.encode_segment(&TEST_JOURNAL_KEY)
+            );
+        }
+    }
+
+    // A signed security trial has no R3 transition on FOSRAW03. Also reject an
+    // authentic ordinary release whose counter is above the exact armed value.
+    ex_spec_b.security_release = true;
+    let security = build_guest_image(&ex_spec_b).unwrap();
+    for (candidate, counter) in [(&security, 3), (&ex_b, 2)] {
+        let mut disk = ex_disk.clone();
+        disk[dst_sb.byte_offset()..dst_sb.byte_offset() + dst_sb.byte_len()].copy_from_slice(
+            &candidate.image_bytes[src_sa.byte_offset()..src_sa.byte_offset() + src_sa.byte_len()],
+        );
+        let mut armed = ex_journal.clone();
+        armed.candidate_rollback = counter;
+        armed.candidate_digest = candidate.payload_sha256;
+        armed
+            .write_to_partition(&mut disk[ex_cold_range.clone()], &TEST_JOURNAL_KEY)
+            .unwrap();
+        let wire = encode_raw03(
+            &disk,
+            &armed,
+            ex_a.envelope_sha256,
+            candidate.envelope_sha256,
+            ex_a.layout_identity,
+        );
+        let selection = QemuSelection::parse_with_root(
+            &grant_raw03(&wire, &root_seed, isa, release_pub),
+            isa,
+            Some(root_pub),
+        )
+        .unwrap();
+        sim.write_blocks(0, disk.as_chunks::<512>().0).unwrap();
+        let (_, _, init, summary) =
+            boot_volumes_with_slot(&mut sim, None, Some(&selection), &mut budget, |_| Ok(()))
+                .unwrap();
+        assert_eq!(init, Some(SealedProgram::Init(init_a.clone())));
+        assert_eq!(
+            summary.unwrap().mode,
+            BootMode::RolledBack {
+                excluded_trial_id: 88,
+                reason: "candidate_invalid",
+            }
+        );
+        sim.read_blocks(0, observed.as_chunks_mut::<512>().0)
+            .unwrap();
+        let fallback = decode_active_journal(&observed, 3);
+        assert_eq!(fallback.committed_slot, SlotId::SlotA);
+        assert_eq!(fallback.anti_rollback_floor, 2);
+        assert!(!fallback.outstanding_boot);
+    }
 
     // Corrupt SLOT-B -> rolls back and extracts SLOT-A's distinct /sbin/init!
     ex_disk[dst_sb.byte_offset() + DEFAULT_PAYLOAD_OFFSET as usize] ^= 0x01;
@@ -2261,10 +2416,7 @@ fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
     assert!(rec.journal.outstanding_boot);
 
     // Credit 1st healthy boot -> not committed yet (needs k=2)!
-    assert!(
-        !j.credit_healthy_boot(7, img_b.payload_sha256, true)
-            .unwrap()
-    );
+    assert!(!j.credit_healthy_boot(7, img_b.payload_sha256).unwrap());
     assert_eq!(j.state, JournalState::Trial);
     assert_eq!(j.committed_slot, SlotId::SlotA);
     j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
@@ -2307,7 +2459,7 @@ fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
     );
     assert_eq!(j, rolled_back);
 
-    // Arm a new healthy candidate C (k=1) -> debit -> credit -> commits SlotB and raises floor to 4!
+    // A healthy release with counter 4 can commit without retiring the fallback.
     let c_digest = sha256(b"candidate-c-healthy");
     j.arm_trial(9, SlotId::SlotB, c_digest, 4, 1).unwrap();
     j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
@@ -2319,10 +2471,23 @@ fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
             remaining_attempts: 2
         }
     ));
-    assert!(j.credit_healthy_boot(9, c_digest, true).unwrap());
+    assert!(j.credit_healthy_boot(9, c_digest).unwrap());
     assert_eq!(j.committed_slot, SlotId::SlotB);
-    assert_eq!(j.anti_rollback_floor, 4);
+    assert_eq!(j.anti_rollback_floor, 2);
     j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
+    assert_eq!(
+        ColdUpdateJournal::recover_selected_from_partition(
+            &jpart,
+            &TEST_JOURNAL_KEY,
+            j.generation,
+            j.sector_digest(&TEST_JOURNAL_KEY),
+            4,
+        ),
+        Err(JournalError::StaleFloorRejected {
+            observed: 2,
+            known_min: 4
+        })
+    );
 
     // Dual-segment corruption -> MUST refuse operational entry with RecoveryEnvironmentRequired!
     jpart[20] ^= 0xff;
@@ -2492,7 +2657,7 @@ fn check_selected_history(journal: &ColdUpdateJournal, valid: bool) {
         assert_eq!(invalid, *journal);
         assert!(
             invalid
-                .credit_healthy_boot(journal.trial_id, journal.candidate_digest, false)
+                .credit_healthy_boot(journal.trial_id, journal.candidate_digest)
                 .is_err()
         );
         assert_eq!(invalid, *journal);

@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `STA.08` (`fos-3uook`: `fos-uwmif`, `fos-g6uik`, `fos-hgl71`, `fos-sj7rg`, `fos-0c1ty`, `fos-sulbf`, `fos-jtrdg`)
-* **Decision:** `DEC-14` / `OQ-38` (A/B immutable slots with fixed Stage-0 stubs, separated two-segment cold update journal and warm operational ledger, bounded 3-attempt trial boots with configurable healthy-boot threshold `k in 1..=3`, separate R3 monotonic rollback-floor advancement, and generation-fenced post-commit format migrations)
+* **Decision:** `DEC-26` / `OQ-38` (A/B immutable slots with fixed Stage-0 stubs, separated two-segment cold update journal and warm operational ledger, bounded 3-attempt trial boots with configurable healthy-boot threshold `k in 1..=3`, separate R3 monotonic rollback-floor advancement, and generation-fenced post-commit format migrations)
 * **First gate:** `G3`
 * **Plan references:** [§21.3 System image, slots and updates (STA.08)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#213-system-image-slots-and-updates-sta08), [§22.9 Boot integrity and executable admission](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#229-boot-integrity-and-executable-admission)
 * **Principal:** `fos-image` update protocol engine (`crates/tools/fos-image/src/update.rs`) composing `ColdUpdateJournal` (`FOSJRNL1`), `ed25519_sign`, and `fos-kernel-crypto`.

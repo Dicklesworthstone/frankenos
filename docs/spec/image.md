@@ -179,6 +179,15 @@ both its ID and its payload from automatic reuse. Refuse inconsistent
 state even with an authentic MAC and matching selector, before writing
 the spare or returning a launch decision.
 
+For an ordinary trial, crediting a healthy boot can switch slots but
+must preserve the rollback floor, including on the final attempt. The
+development `FOSRAW03` loader requires the signed rollback counter to
+equal the armed counter. It has no conditional R3 authorization or
+protected `FloorPending` publication, so it refuses security trials.
+Before writing a credit, recheck the selected context and its exact
+persisted debit on disk. A different authentic debit at the same
+generation, a missing debit or an already spent boot cannot earn credit.
+
 * **`GptDiskImage` (`src/gpt.rs`):** 512-byte sector disposable loop image carrying Protective MBR (LBA 0), Primary GPT Header (LBA 1) + 128-entry Partition Array (LBAs 2..34), all 10 §21.3 partitions (`ESP-A`, `ESP-B`, `SLOT-A`, `SLOT-B`, `COLD-JOURNAL`, `WARM-JOURNAL`, `WITNESS`, `PRE-ROOT-VAULT`, `RECOVERY-LOG`, `DATA`), and Backup Partition Array + Backup GPT Header at `last_lba`. `layout_identity` is the SHA-256 digest of the canonical sorted GPT partition geometry table.
 * **`BootfsArchive` (`src/bootfs.rs`):** Deterministic read-only `FOSBFS01` archive of sorted entries with zero timestamps, embedding `/etc/os-release`, `/boot/constellation.lock.sha256`, `/boot/trust-roots.bin`, and early service manifests (`init`, `devd`, `blockd`, `witnessd`, `secretd`, `ffsd`).
 * **`DetachedSidecar` & `SignedSlotEnvelope` (`src/candidate.rs`):** Stored inside a raw slot at non-overlapping bounded offsets `[envelope | payload | sidecar]`. The sidecar is excluded from the measured payload digest and MUST NOT contain its enclosing envelope digest. The outer envelope is signed with RFC 8032 Ed25519 (`src/ed25519_sign.rs`) by a role-scoped channel key and verified independently by `fos_kernel_crypto::ed25519::verify`.
@@ -217,4 +226,4 @@ the spare or returning a launch decision.
 ## Open questions
 
 * **OQ-38 (resolved in plan §21.3):** The trial-boot counter lives in the authenticated two-segment Cold Update Journal, not in UEFI NVRAM variables.
-* **OQ-69 (owner, default applied):** An ordinary release raises the anti-rollback floor only on the next committed update unless explicitly marked `security_release = true` with separate R3 authorization.
+* **OQ-69 (owner, default applied):** Defer ordinary advancement until the next update. Always require the separate R3 decision and fallback check in §21.3. A security release requires conditional approval before arming.

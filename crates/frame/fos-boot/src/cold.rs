@@ -204,6 +204,8 @@ pub struct CommittedSelection {
 pub struct CommittedSlot<'a> {
     /// One-based REL.01 slot number.
     pub slot: u8,
+    pub rollback_counter: u64,
+    pub security_release: bool,
     pub kernel: &'a [u8],
     pub bootfs: &'a [u8],
     pub sidecar: &'a [u8],
@@ -500,15 +502,21 @@ impl QemuSelection {
     ) -> Result<CommittedSlot<'a>, &'static str> {
         if is_candidate {
             let expected_envelope = self.candidate_envelope.as_ref().ok_or("slot_selection")?;
-            return self.committed.verify_slot_bytes(
+            let verified = self.committed.verify_slot_bytes(
                 raw,
                 slot,
                 expected_envelope,
                 expected_payload,
                 min_rollback,
-            );
+            )?;
+            // The Trial record freezes the exact counter. FOSRAW03 has no
+            // conditional R3 decision or protected FloorPending publication.
+            if verified.rollback_counter != min_rollback || verified.security_release {
+                return Err("slot_selection");
+            }
+            return Ok(verified);
         }
-        match self.committed.verify_slot_bytes(
+        let verified = match self.committed.verify_slot_bytes(
             raw,
             slot,
             &self.committed.envelope_digest,
@@ -527,51 +535,54 @@ impl QemuSelection {
                 )
             }
             Err(e) => Err(e),
+        }?;
+        if verified.security_release && verified.rollback_counter > min_rollback {
+            return Err("slot_selection");
         }
+        Ok(verified)
     }
 
     /// Build the authenticated `FOSJRNL1` healthy-boot credit (and final commit
     /// when `healthy_credits + 1 >= required_healthy_boots`) from the exact
-    /// persisted debit sector of this active A/B trial boot. Bit-for-bit match
-    /// to `fos-image::journal::ColdUpdateJournal::credit_healthy_boot(_, _, true)`.
+    /// persisted debit of this boot. Recheck both records before overwriting
+    /// the selected predecessor. Ordinary credit never advances the floor.
     #[inline(never)]
-    pub fn credit_trial_boot(&self, debit_sector: &[u8]) -> Result<TrialCredit, &'static str> {
-        if !self.ab_mode || self.authority != Authority::Execute {
+    pub fn credit_trial_boot(
+        &self,
+        journal: &[u8],
+        launched_debit: [u8; 32],
+    ) -> Result<TrialCredit, &'static str> {
+        if !self.ab_mode || self.authority != Authority::Execute || !self.has_candidate_envelope() {
             return Err("not_trial");
         }
-        let sector: &[u8; SEGMENT_BYTES] = debit_sector.try_into().map_err(|_| "not_trial")?;
-        if !verify_mac(sector, &QEMU_JOURNAL) || sector[25] != 2 || sector[31] != 1 {
+        let SlotPlan::Trial { debit_write, .. } = self.plan_ab(journal)? else {
             return Err("not_trial");
+        };
+        let sector = sector_at(journal, debit_write.segment_offset).ok_or("trial_debit")?;
+        if !ct_eq(&launched_debit, &debit_write.sector_digest)
+            || !ct_eq(sector, &debit_write.sector)
+        {
+            return Err("trial_debit");
         }
-        validate_sector(sector, self.committed.min_floor).map_err(|_| "not_trial")?;
-        let debit_gen = read_u64(sector, 8);
-        if Some(debit_gen) != self.committed.generation.checked_add(1) {
-            return Err("journal_generation");
-        }
-        let next_gen = debit_gen.checked_add(1).ok_or("journal_generation")?;
+        let next_gen = debit_write
+            .generation
+            .checked_add(1)
+            .ok_or("journal_generation")?;
         let candidate_slot = sector[26];
         let required_boots = sector[28];
-        let prev_credits = sector[30];
-        if !matches!(candidate_slot, 1 | 2) || required_boots == 0 {
-            return Err("not_trial");
-        }
-        let next_credits = prev_credits.saturating_add(1);
+        // plan_ab validates credits < threshold <= 3 before deriving the debit.
+        let next_credits = sector[30] + 1;
         let mut next = *sector;
         write_u64(&mut next, 8, next_gen);
         next[31] = 0; // outstanding_boot = false
         next[30] = next_credits;
         let committed = if next_credits >= required_boots {
-            let floor = read_u64(sector, 16);
-            let candidate_rollback = read_u64(sector, 104);
-            let mut candidate_digest = [0u8; 32];
-            candidate_digest.copy_from_slice(&sector[72..104]);
-            write_u64(&mut next, 16, floor.max(candidate_rollback));
             next[24] = candidate_slot;
             next[25] = 0; // JournalState::Idle (Committed)
             next[28] = 0;
             next[29] = 0;
             next[30] = 0;
-            next[32..64].copy_from_slice(&candidate_digest);
+            next[32..64].copy_from_slice(&sector[72..104]);
             write_u64(&mut next, 64, 0); // trial_id = 0
             true
         } else {
@@ -770,6 +781,13 @@ impl CommittedSelection {
         {
             return Err("slot_digest");
         }
+        if !sidecar.starts_with(b"FOSSIDE2\x02\0\0\0")
+            || sidecar.get(12..15) != Some(&header[16..19])
+            || sidecar.get(15) != Some(&0)
+            || sidecar.get(16..24) != Some(&header[32..40])
+        {
+            return Err("slot_sidecar");
+        }
         let (kernel, rest) = packed_file(payload)?;
         let (bootfs, tail) = packed_file(rest)?;
         if !tail.is_empty() || !ct_eq(&sha256(bootfs), &header[168..200]) {
@@ -778,6 +796,8 @@ impl CommittedSelection {
         KernelImage::parse(kernel, self.arch)?;
         Ok(CommittedSlot {
             slot,
+            rollback_counter: read_u64(header, 32),
+            security_release: header[18] == 1,
             kernel,
             bootfs,
             sidecar,

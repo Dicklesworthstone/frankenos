@@ -361,11 +361,11 @@ impl ColdUpdateJournal {
 
     /// Credit one verified healthy boot of the active trial. Commits the candidate
     /// slot ONLY once `healthy_credits == required_healthy_boots` (`FOS-INV-26`).
+    /// Health does not authorize the separate R3 floor transition (§21.3).
     pub fn credit_healthy_boot(
         &mut self,
         trial_id: u64,
         booted_digest: [u8; 32],
-        raise_floor: bool,
     ) -> Result<bool, JournalError> {
         self.validate_state()?;
         if self.state != JournalState::Trial || !self.outstanding_boot {
@@ -381,9 +381,6 @@ impl ColdUpdateJournal {
         let committed = if self.healthy_credits >= self.required_healthy_boots {
             self.committed_slot = self.candidate_slot;
             self.committed_digest = self.candidate_digest;
-            if raise_floor {
-                self.anti_rollback_floor = self.anti_rollback_floor.max(self.candidate_rollback);
-            }
             self.state = JournalState::Idle;
             self.trial_id = 0;
             self.required_healthy_boots = 0;

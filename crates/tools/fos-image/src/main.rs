@@ -944,7 +944,7 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
                 .write_to_partition(&mut disk[cold_range.clone()], &DEFAULT_JOURNAL_KEY)
                 .map_err(|e| format!("write commit debit: {e}"))?;
             journal
-                .credit_healthy_boot(trial_id, verified_next.payload_sha256, true)
+                .credit_healthy_boot(trial_id, verified_next.payload_sha256)
                 .map_err(|e| format!("credit healthy boot: {e}"))?;
             journal
                 .write_to_partition(&mut disk[cold_range.clone()], &DEFAULT_JOURNAL_KEY)

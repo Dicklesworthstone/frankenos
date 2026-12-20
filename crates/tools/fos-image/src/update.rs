@@ -1244,7 +1244,7 @@ impl UpdateEngine {
                 return Err(UpdateError::InvalidWarmMac);
             }
             self.verify_outstanding_health(&cold, &warm)?;
-            if cold.credit_healthy_boot(warm.trial_id, warm.booted_digest, false)? {
+            if cold.credit_healthy_boot(warm.trial_id, warm.booted_digest)? {
                 if self.publish_trial_commit(&cold, warm, false)? {
                     self.active_boot_id = None;
                     self.active_boot_deadline = 0;
@@ -1530,7 +1530,7 @@ impl UpdateEngine {
             self.pending_warm_health = Some(decl);
             return Ok(HealthCreditOutcome::InterruptedAfterWarmWrite { boot_id });
         }
-        if !cold.credit_healthy_boot(decl.trial_id, decl.booted_digest, false)? {
+        if !cold.credit_healthy_boot(decl.trial_id, decl.booted_digest)? {
             self.pending_warm_health = Some(decl);
             return Ok(HealthCreditOutcome::CreditedPendingMore {
                 credits: cold.healthy_credits,
