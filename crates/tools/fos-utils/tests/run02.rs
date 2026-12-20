@@ -266,6 +266,238 @@ fn fos_bzo5_cp_tree_preserves_symlink_identity_and_rm_quarantines_outside_branch
     assert_eq!(rm_self_q.exit_code, 2);
     assert!(dir_a.exists());
 
+    // Regressions: `mv --dry-run` fails closed on move-into-self, dir/non-dir mismatch,
+    // and missing parent; `rm` pre-validates duplicate/overlapping targets and non-dir quarantine.
+    let mv_into_self = run_utility(
+        "mv",
+        &[
+            "--dry-run".into(),
+            dir_a.display().to_string(),
+            dir_a.join("nested").display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(mv_into_self.exit_code, 1, "mv --dry-run dir into itself must fail closed");
+    let mv_dir_over_file = run_utility(
+        "mv",
+        &[
+            "--dry-run".into(),
+            dir_a.display().to_string(),
+            keep_victim.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(
+        mv_dir_over_file.exit_code, 1,
+        "mv --dry-run dir over regular file must fail closed"
+    );
+    let mv_missing_parent = run_utility(
+        "mv",
+        &[
+            "--dry-run".into(),
+            keep_victim.display().to_string(),
+            root.join("no_such_parent/target.txt").display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(
+        mv_missing_parent.exit_code, 1,
+        "mv --dry-run into nonexistent parent dir must fail closed"
+    );
+    let rm_dup = run_utility(
+        "rm",
+        &[
+            "--branch".into(),
+            keep_victim.display().to_string(),
+            keep_victim.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(rm_dup.exit_code, 1, "duplicate rm target without -f must fail atomically");
+    assert!(keep_victim.exists(), "duplicate rm target must not partially unlink target");
+    let rm_overlap = run_utility(
+        "rm",
+        &[
+            "--branch".into(),
+            "-r".into(),
+            dir_a.display().to_string(),
+            dir_a.join("a.txt").display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(rm_overlap.exit_code, 1, "overlapping parent+child rm must fail atomically");
+    assert!(dir_a.join("a.txt").exists(), "overlapping rm must not mutate disk");
+    let rm_bad_qdir = run_utility(
+        "rm",
+        &[
+            "--dry-run".into(),
+            "--quarantine".into(),
+            keep_victim.display().to_string(),
+            reg_file.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(
+        rm_bad_qdir.exit_code, 1,
+        "rm --dry-run with non-directory quarantine path must fail closed"
+    );
+    assert!(reg_file.exists());
+
+    // Regressions: pre_canonicalize_path with `..` under nonexistent dir, mv --dry-run edge
+    // cases (non-empty dir, trailing slash, dot source), rm quarantine nested non-dir/empty,
+    // hard-link self-copy preservation, and option-value preservation for `--dry-run`/`--json`.
+    let cp_dotdot_self = run_utility(
+        "cp",
+        &[
+            "--dry-run".into(),
+            "-R".into(),
+            dir_a.display().to_string(),
+            dir_a.join("no_such/../nested").display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(
+        cp_dotdot_self.exit_code, 1,
+        "cp -R into nonexistent/../nested inside self must fail closed"
+    );
+    let rm_dotdot_q = run_utility(
+        "rm",
+        &[
+            "--dry-run".into(),
+            "-r".into(),
+            "--quarantine".into(),
+            dir_a.join("no_such/../q").display().to_string(),
+            dir_a.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(
+        rm_dotdot_q.exit_code, 2,
+        "rm --quarantine with nonexistent/../q inside target must fail closed"
+    );
+    let nonempty_dst_parent = root.join("mv_nonempty_parent");
+    let nonempty_dst_dir = nonempty_dst_parent.join("dir_a");
+    fs::create_dir_all(&nonempty_dst_dir).expect("mkdir nonempty dst");
+    fs::write(nonempty_dst_dir.join("occupant.txt"), "stay").expect("write occupant");
+    assert_eq!(
+        run_utility(
+            "mv",
+            &[
+                "--dry-run".into(),
+                dir_a.display().to_string(),
+                nonempty_dst_parent.display().to_string(),
+            ],
+            None,
+        )
+        .exit_code,
+        1,
+        "mv --dry-run over non-empty directory must fail closed"
+    );
+    assert_eq!(
+        run_utility(
+            "mv",
+            &[
+                "--dry-run".into(),
+                keep_victim.display().to_string(),
+                format!("{}/", root.join("no_such_dir").display()),
+            ],
+            None,
+        )
+        .exit_code,
+        1,
+        "mv --dry-run regular file to trailing-slash path must fail closed"
+    );
+    assert_eq!(
+        run_utility(
+            "mv",
+            &[
+                "--dry-run".into(),
+                dir_a.join(".").display().to_string(),
+                root.join("renamed_dot").display().to_string(),
+            ],
+            None,
+        )
+        .exit_code,
+        1,
+        "mv --dry-run with `/.` source must fail closed"
+    );
+    assert_eq!(
+        run_utility(
+            "rm",
+            &[
+                "--dry-run".into(),
+                "--quarantine".into(),
+                keep_victim.join("nested").display().to_string(),
+                reg_file.display().to_string(),
+            ],
+            None,
+        )
+        .exit_code,
+        1,
+        "rm --dry-run with non-directory quarantine ancestor must fail closed"
+    );
+    assert_eq!(
+        run_utility(
+            "rm",
+            &[
+                "--dry-run".into(),
+                "--quarantine".into(),
+                String::new(),
+                reg_file.display().to_string(),
+            ],
+            None,
+        )
+        .exit_code,
+        2,
+        "rm --quarantine empty path must fail closed"
+    );
+    let hl_orig = root.join("hl_orig.txt");
+    let hl_link = root.join("hl_link.txt");
+    fs::write(&hl_orig, "precious-data").expect("write hl_orig");
+    assert_eq!(
+        run_utility(
+            "ln",
+            &[hl_orig.display().to_string(), hl_link.display().to_string()],
+            None,
+        )
+        .exit_code,
+        0
+    );
+    assert_eq!(
+        run_utility(
+            "cp",
+            &[hl_orig.display().to_string(), hl_link.display().to_string()],
+            None,
+        )
+        .exit_code,
+        1,
+        "cp onto hard link to same inode must fail instead of truncating"
+    );
+    assert_eq!(
+        fs::read_to_string(&hl_orig).expect("read hl_orig"),
+        "precious-data"
+    );
+    let find_dir = root.join("find_val_case");
+    fs::create_dir_all(&find_dir).expect("mkdir find_val_case");
+    fs::write(find_dir.join("--dry-run"), "x").expect("write --dry-run file");
+    let find_val = run_utility(
+        "find",
+        &[
+            find_dir.display().to_string(),
+            "-name".into(),
+            "--dry-run".into(),
+        ],
+        None,
+    );
+    assert_eq!(find_val.exit_code, 0, "find -name --dry-run must not strip pattern");
+    assert!(find_val.stdout.contains("--dry-run"));
+    let limit_json_val = run_utility("ls", &["--limit".into(), "--json".into()], None);
+    assert_eq!(limit_json_val.exit_code, 2);
+    assert!(
+        !limit_json_val.stdout.starts_with('{'),
+        "ls --limit --json must treat --json as invalid --limit value, not enable JSON"
+    );
+
     // `--` end-of-options allows removing a literal `--dry-run`-named file inside `--branch`
     let dash_dir = root.join("dash_case");
     fs::create_dir_all(&dash_dir).expect("mkdir dash_case");
@@ -602,6 +834,24 @@ fn fos_3l7v_ssh_client_logs_into_both_servers_and_refuses_ungranted_port_forward
         sess.cancel_and_close();
         assert!(sess.closed);
     }
+
+    // Regression: open_multiplexed_channel fails closed when control_master is disabled.
+    let mut no_mux = SshClientSession::connect(
+        SshServerKind::FosSshd,
+        "alice",
+        &ed_key,
+        None,
+        login_only.clone(),
+        false,
+    )
+    .expect("non-multiplexed login succeeds");
+    assert_eq!(
+        no_mux.open_multiplexed_channel(),
+        Err(SshError::InvalidRequest(
+            "control_master multiplexing is disabled"
+        ))
+    );
+    assert_eq!(no_mux.active_channels, 1);
 
     // Regression: empty principal, empty key fingerprint, and zero forward port fail closed!
     assert_eq!(

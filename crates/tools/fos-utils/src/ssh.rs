@@ -176,6 +176,11 @@ impl SshClientSession {
         if self.closed {
             return Err(SshError::SessionClosed);
         }
+        if !self.control_master {
+            return Err(SshError::InvalidRequest(
+                "control_master multiplexing is disabled",
+            ));
+        }
         self.active_channels += 1;
         Ok(self.active_channels)
     }

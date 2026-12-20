@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 
 pub const ALL_UTILITIES: &[&str] = &[
@@ -72,26 +72,64 @@ impl CmdOutput {
     }
 }
 
+fn takes_value_opt(cmd: &str, opt: &str) -> bool {
+    match cmd {
+        "rm" => opt == "--quarantine",
+        "find" => matches!(opt, "-name" | "-type"),
+        "ssh" => matches!(opt, "--server" | "--principal" | "-L"),
+        "head" | "tail" => opt == "-n",
+        "cut" => matches!(opt, "-d" | "-f"),
+        _ => false,
+    }
+}
+
 /// Dispatch a multi-call utility invocation. `stdin_override` lets callers/tests supply stdin.
 pub fn run_utility(cmd: &str, args: &[String], stdin_override: Option<&str>) -> CmdOutput {
-    // Pre-scan shared robot flags (`--json`, `--dry-run`, `--limit <N>`) and catch malformed
-    // robot options strictly before any `--` end-of-options sentinel so literal dash-prefixed
-    // operands or patterns after `--` are never hijacked as robot flags.
-    let opt_end = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    let json = args[..opt_end].iter().any(|a| a == "--json");
-    let dry_run = args[..opt_end].iter().any(|a| a == "--dry-run");
-    let mut limit: Option<usize> = None;
+    // Pass 1: determine whether `--json` was passed as a real option (skipping values
+    // consumed by `--limit` or subcommand value-taking options, stopping at `--`).
+    let mut json = false;
+    let mut scan = 0usize;
+    while scan < args.len() {
+        let a = args[scan].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--json" {
+            json = true;
+            scan += 1;
+            continue;
+        }
+        if a == "--limit" || takes_value_opt(cmd, a) {
+            scan += 2;
+            continue;
+        }
+        scan += 1;
+    }
 
+    // Pass 2: parse shared robot flags (`--json`, `--dry-run`, `--limit <N>`) and catch
+    // malformed robot options strictly before an actual `--` end-of-options sentinel,
+    // without hijacking values belonging to subcommand value-taking options.
+    let mut dry_run = false;
+    let mut limit: Option<usize> = None;
     let mut filtered = Vec::new();
     let mut i = 0usize;
-    while i < opt_end {
+    while i < args.len() {
         let a = args[i].as_str();
-        if a == "--json" || a == "--dry-run" {
+        if a == "--" {
+            filtered.extend_from_slice(&args[i..]);
+            break;
+        }
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if a == "--dry-run" {
+            dry_run = true;
             i += 1;
             continue;
         }
         if a == "--limit" {
-            let Some(raw) = args[..opt_end].get(i + 1) else {
+            let Some(raw) = args.get(i + 1) else {
                 return CmdOutput::err(cmd, json, 2, "USAGE_ERROR", "--limit requires an integer");
             };
             let Ok(n) = raw.parse::<usize>() else {
@@ -107,6 +145,16 @@ pub fn run_utility(cmd: &str, args: &[String], stdin_override: Option<&str>) -> 
             i += 2;
             continue;
         }
+        if takes_value_opt(cmd, a) {
+            filtered.push(args[i].clone());
+            if let Some(val) = args.get(i + 1) {
+                filtered.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if a.starts_with("--bad-") || a == "--malformed-robot-request" {
             return CmdOutput::err(
                 cmd,
@@ -118,9 +166,6 @@ pub fn run_utility(cmd: &str, args: &[String], stdin_override: Option<&str>) -> 
         }
         filtered.push(args[i].clone());
         i += 1;
-    }
-    if opt_end < args.len() {
-        filtered.extend_from_slice(&args[opt_end..]);
     }
 
     match cmd {
@@ -408,17 +453,44 @@ fn pre_canonicalize_path(path: &Path) -> Option<PathBuf> {
         env::current_dir().ok()?.join(path)
     };
     let mut existing = abs.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut tail: Vec<std::path::Component<'_>> = Vec::new();
     while !existing.exists() {
-        let name = existing.file_name()?;
-        tail.push(name.to_os_string());
-        existing = existing.parent()?;
+        let comp = existing.components().next_back()?;
+        match comp {
+            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
+                tail.push(comp);
+                existing = existing.parent()?;
+            }
+            std::path::Component::CurDir => {
+                existing = existing.parent()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
     }
     let mut resolved = fs::canonicalize(existing).ok()?;
-    for seg in tail.into_iter().rev() {
-        resolved.push(seg);
+    for comp in tail.into_iter().rev() {
+        match comp {
+            std::path::Component::Normal(seg) => resolved.push(seg),
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            _ => {}
+        }
     }
     Some(resolved)
+}
+
+/// Canonicalize a target's parent directory without dereferencing the final
+/// path component so symlink targets keep their link identity.
+fn link_preserving_canonical(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().ok()?.join(path)
+    };
+    let name = abs.file_name()?;
+    let parent = abs.parent()?;
+    Some(fs::canonicalize(parent).ok()?.join(name))
 }
 
 fn is_unsafe_rm_target(path: &Path) -> bool {
@@ -515,9 +587,13 @@ fn copy_tree(
         return Ok(());
     }
     ops.push(format!("copy {} -> {}", src.display(), dst.display()));
-    if let (Ok(canon_src), Ok(canon_dst)) = (fs::canonicalize(src), fs::canonicalize(dst))
-        && canon_src == canon_dst
-    {
+    let same_path = matches!(
+        (fs::canonicalize(src), fs::canonicalize(dst)),
+        (Ok(canon_src), Ok(canon_dst)) if canon_src == canon_dst
+    );
+    let same_inode = fs::metadata(dst)
+        .is_ok_and(|dm| dm.dev() == meta.dev() && dm.ino() == meta.ino());
+    if same_path || same_inode {
         return Err(format!(
             "cannot copy `{}` onto itself (`{}`)",
             src.display(),
@@ -549,9 +625,19 @@ fn cmd_mv(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
     }
     let src = &paths[0];
     let dst = &paths[1];
-    if let Err(e) = fs::symlink_metadata(src) {
-        return CmdOutput::err("mv", json, 1, "IO_ERROR", &format!("{}: {e}", src.display()));
+    if is_unsafe_rm_target(src) {
+        return CmdOutput::err(
+            "mv",
+            json,
+            1,
+            "IO_ERROR",
+            &format!("cannot move `{}`", src.display()),
+        );
     }
+    let src_meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) => return CmdOutput::err("mv", json, 1, "IO_ERROR", &format!("{}: {e}", src.display())),
+    };
     let effective_dst = if fs::metadata(dst).is_ok_and(|m| m.is_dir()) {
         let Some(name) = src.file_name() else {
             return CmdOutput::err(
@@ -566,6 +652,109 @@ fn cmd_mv(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
     } else {
         dst.clone()
     };
+    if !src_meta.is_dir() && effective_dst.to_string_lossy().ends_with('/') {
+        return CmdOutput::err(
+            "mv",
+            json,
+            1,
+            "IO_ERROR",
+            &format!(
+                "cannot move non-directory `{}` to trailing-slash path `{}`",
+                src.display(),
+                effective_dst.display()
+            ),
+        );
+    }
+    if src_meta.is_dir()
+        && let Ok(canon_src) = fs::canonicalize(src)
+        && let Some(canon_dst) = pre_canonicalize_path(&effective_dst)
+        && canon_dst != canon_src
+        && canon_dst.starts_with(&canon_src)
+    {
+        return CmdOutput::err(
+            "mv",
+            json,
+            1,
+            "IO_ERROR",
+            &format!(
+                "cannot move directory `{}` into itself (`{}`)",
+                src.display(),
+                effective_dst.display()
+            ),
+        );
+    }
+    match fs::symlink_metadata(&effective_dst) {
+        Ok(dst_meta) => {
+            if src_meta.is_dir() && !dst_meta.is_dir() {
+                return CmdOutput::err(
+                    "mv",
+                    json,
+                    1,
+                    "IO_ERROR",
+                    &format!(
+                        "cannot overwrite non-directory `{}` with directory `{}`",
+                        effective_dst.display(),
+                        src.display()
+                    ),
+                );
+            }
+            if !src_meta.is_dir() && dst_meta.is_dir() {
+                return CmdOutput::err(
+                    "mv",
+                    json,
+                    1,
+                    "IO_ERROR",
+                    &format!(
+                        "cannot overwrite directory `{}` with non-directory `{}`",
+                        effective_dst.display(),
+                        src.display()
+                    ),
+                );
+            }
+            if src_meta.is_dir()
+                && dst_meta.is_dir()
+                && fs::canonicalize(src).ok() != fs::canonicalize(&effective_dst).ok()
+                && fs::read_dir(&effective_dst).is_ok_and(|mut r| r.next().is_some())
+            {
+                return CmdOutput::err(
+                    "mv",
+                    json,
+                    1,
+                    "IO_ERROR",
+                    &format!(
+                        "cannot overwrite non-empty directory `{}`",
+                        effective_dst.display()
+                    ),
+                );
+            }
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return CmdOutput::err(
+                "mv",
+                json,
+                1,
+                "IO_ERROR",
+                &format!("{}: {e}", effective_dst.display()),
+            );
+        }
+        Err(_) => {
+            if let Some(parent) = effective_dst.parent()
+                && !parent.as_os_str().is_empty()
+                && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
+            {
+                return CmdOutput::err(
+                    "mv",
+                    json,
+                    1,
+                    "IO_ERROR",
+                    &format!(
+                        "destination parent `{}` is not an existing directory",
+                        parent.display()
+                    ),
+                );
+            }
+        }
+    }
     if !dry_run
         && let Err(e) = fs::rename(src, &effective_dst)
     {
@@ -662,6 +851,7 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
     let mut planned = Vec::new();
     let mut actions = Vec::new();
     let mut reserved_qdsts = BTreeSet::new();
+    let mut planned_targets: Vec<(PathBuf, bool)> = Vec::new();
     for t in &targets {
         if is_unsafe_rm_target(t) {
             return CmdOutput::err(
@@ -680,10 +870,73 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
         if meta.is_dir() && !recursive {
             return CmdOutput::err("rm", json, 1, "IS_DIRECTORY", &format!("{} is a directory", t.display()));
         }
+        let canon_target = if meta.is_dir() {
+            fs::canonicalize(t).ok()
+        } else {
+            link_preserving_canonical(t)
+        };
+        if let Some(ref ct) = canon_target {
+            if planned_targets
+                .iter()
+                .any(|(prev, prev_is_dir)| ct == prev || (*prev_is_dir && ct.starts_with(prev)))
+            {
+                if force {
+                    continue;
+                }
+                return CmdOutput::err(
+                    "rm",
+                    json,
+                    1,
+                    "IO_ERROR",
+                    &format!("duplicate or overlapping target `{}`", t.display()),
+                );
+            }
+            if meta.is_dir() && planned_targets.iter().any(|(prev, _)| prev.starts_with(ct)) {
+                return CmdOutput::err(
+                    "rm",
+                    json,
+                    1,
+                    "IO_ERROR",
+                    &format!("overlapping target `{}` covers an earlier target", t.display()),
+                );
+            }
+        }
         if !in_branch {
             let qdir = quarantine_dir
                 .clone()
                 .unwrap_or_else(|| env::temp_dir().join("fos-quarantine"));
+            if qdir.as_os_str().is_empty() {
+                return CmdOutput::err(
+                    "rm",
+                    json,
+                    2,
+                    "USAGE_ERROR",
+                    "--quarantine directory cannot be empty",
+                );
+            }
+            let mut ancestor: Option<&Path> = Some(qdir.as_path());
+            while let Some(cur) = ancestor {
+                if cur.as_os_str().is_empty() {
+                    break;
+                }
+                if cur.symlink_metadata().is_ok() {
+                    if !fs::metadata(cur).is_ok_and(|m| m.is_dir()) {
+                        return CmdOutput::err(
+                            "rm",
+                            json,
+                            1,
+                            "IO_ERROR",
+                            &format!(
+                                "quarantine path `{}` has non-directory ancestor `{}`",
+                                qdir.display(),
+                                cur.display()
+                            ),
+                        );
+                    }
+                    break;
+                }
+                ancestor = cur.parent();
+            }
             if meta.is_dir()
                 && let Ok(canon_t) = fs::canonicalize(t)
                 && let Some(canon_q) = pre_canonicalize_path(&qdir)
@@ -727,6 +980,9 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
                 src: t.clone(),
                 is_dir: meta.is_dir(),
             });
+        }
+        if let Some(ct) = canon_target {
+            planned_targets.push((ct, meta.is_dir()));
         }
     }
     // Phase 2: apply validated plan.
