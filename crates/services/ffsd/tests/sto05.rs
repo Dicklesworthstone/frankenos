@@ -909,6 +909,60 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
     );
     let refused = srv.handle_line("{\"op\":\"ping\",\"client_id\":\"c2\",\"mount_gen\":3}");
     assert!(refused.contains("ACTIVATION_CANCELLED"), "{refused}");
+
+    // Scoped zone confinement regressions (`FOS-INV-10`, `FOS-INV-38`, `FOS-INV-50`):
+    // a zone-scoped activation (`host:zone:untrusted:r1:g1`) cannot cancel host/peer
+    // activations, cannot shut down the host daemon, and cannot read foreign activations.
+    let zone_cancel_host = srv.handle_line(
+        "{\"op\":\"cancel_client\",\"client_id\":\"host:zone:untrusted:r1:g1\",\"mount_gen\":3,\"target_client\":\"watcher\"}",
+    );
+    assert!(
+        zone_cancel_host.contains("PERMISSION_DENIED")
+            && !zone_cancel_host.contains("watcher")
+            && srv.active_watch_count() == 1,
+        "scoped zone must not cancel host/peer activation: {zone_cancel_host}"
+    );
+    assert!(
+        srv.handle_line("{\"op\":\"ping\",\"client_id\":\"watcher\",\"mount_gen\":3}")
+            .contains("\"ok\":true"),
+        "watcher activation must remain live after refused zone cancel"
+    );
+    let zone_shutdown = srv.handle_line(
+        "{\"op\":\"shutdown\",\"client_id\":\"host:zone:untrusted:r1:g1\",\"mount_gen\":3}",
+    );
+    assert!(
+        zone_shutdown.contains("PERMISSION_DENIED") && !srv.shutdown_requested(),
+        "scoped zone must not shut down host daemon: {zone_shutdown}"
+    );
+    let _ = srv.handle_line(
+        "{\"op\":\"ping\",\"client_id\":\"host:zone:untrusted:r1:g1:child\",\"mount_gen\":3}",
+    );
+    let zone_acts = srv.handle_line(
+        "{\"op\":\"activations\",\"client_id\":\"host:zone:untrusted:r1:g1\",\"mount_gen\":3}",
+    );
+    assert!(
+        zone_acts.contains("\"ok\":true")
+            && zone_acts.contains("host:zone:untrusted:r1:g1")
+            && zone_acts.contains("host:zone:untrusted:r1:g1:child")
+            && !zone_acts.contains("watcher")
+            && !zone_acts.contains("admin")
+            && !zone_acts.contains("\"c2\""),
+        "scoped zone activations list must redact all foreign clients: {zone_acts}"
+    );
+    let zone_cancel_child = srv.handle_line(
+        "{\"op\":\"cancel_client\",\"client_id\":\"host:zone:untrusted:r1:g1\",\"mount_gen\":3,\"target_client\":\"host:zone:untrusted:r1:g1:child\"}",
+    );
+    assert!(
+        zone_cancel_child.contains("\"ok\":true"),
+        "scoped zone may cancel its own nested child scope: {zone_cancel_child}"
+    );
+    let zone_cancel_self = srv.handle_line(
+        "{\"op\":\"cancel_client\",\"client_id\":\"host:zone:untrusted:r1:g1\",\"mount_gen\":3}",
+    );
+    assert!(
+        zone_cancel_self.contains("\"ok\":true"),
+        "scoped zone may cancel itself: {zone_cancel_self}"
+    );
     drop(srv);
 
     // Live multi-process Unix-socket daemon check: spawn real `ffsd serve` and run

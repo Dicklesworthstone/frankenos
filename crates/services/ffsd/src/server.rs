@@ -238,6 +238,16 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     a == b || is_strict_ancestor(a, b) || is_strict_ancestor(b, a)
 }
 
+fn is_scoped_client(client_id: &str) -> bool {
+    client_id.contains(':')
+}
+
+fn is_child_scope(parent: &str, candidate: &str) -> bool {
+    candidate
+        .strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SocketRequest {
     pub op: String,
@@ -1140,6 +1150,20 @@ impl Ext4SocketServer {
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&req.client_id);
+                if is_scoped_client(&req.client_id)
+                    && target != req.client_id
+                    && !is_child_scope(&req.client_id, target)
+                {
+                    return error_json(
+                        "PERMISSION_DENIED",
+                        &format!(
+                            "scoped activation `{}` cannot cancel foreign client",
+                            req.client_id
+                        ),
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                }
                 let entry = self
                     .activations
                     .entry(target.to_owned())
@@ -1164,11 +1188,20 @@ impl Ext4SocketServer {
                 )
             }
             "activations" => {
+                let scoped = is_scoped_client(&req.client_id);
                 let mut items = String::from("[");
-                for (idx, a) in self.activations.values().enumerate() {
-                    if idx > 0 {
+                let mut emitted = 0usize;
+                for a in self.activations.values() {
+                    if scoped
+                        && a.client_id != req.client_id
+                        && !is_child_scope(&req.client_id, &a.client_id)
+                    {
+                        continue;
+                    }
+                    if emitted > 0 {
                         items.push(',');
                     }
+                    emitted += 1;
                     items.push_str(&format!(
                         "{{\"client_id\":\"{}\",\"requests\":{},\"bytes_read\":{},\"bytes_written\":{},\"cancelled\":{}}}",
                         json_escape(&a.client_id),
@@ -1184,16 +1217,31 @@ impl Ext4SocketServer {
                     self.mount_gen, self.durable_seq
                 )
             }
-            "shutdown" => match self.vol.sync() {
-                Ok(()) => {
-                    self.shutdown_requested = true;
-                    format!(
-                        "{{\"ok\":true,\"op\":\"shutdown\",\"mount_gen\":{},\"durable_seq\":{}}}",
-                        self.mount_gen, self.durable_seq
-                    )
+            "shutdown" => {
+                if is_scoped_client(&req.client_id) {
+                    return error_json(
+                        "PERMISSION_DENIED",
+                        &format!(
+                            "scoped activation `{}` cannot shut down host ffsd daemon",
+                            req.client_id
+                        ),
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
                 }
-                Err(e) => error_json("FS_ERROR", &e.to_string(), self.mount_gen, self.durable_seq),
-            },
+                match self.vol.sync() {
+                    Ok(()) => {
+                        self.shutdown_requested = true;
+                        format!(
+                            "{{\"ok\":true,\"op\":\"shutdown\",\"mount_gen\":{},\"durable_seq\":{}}}",
+                            self.mount_gen, self.durable_seq
+                        )
+                    }
+                    Err(e) => {
+                        error_json("FS_ERROR", &e.to_string(), self.mount_gen, self.durable_seq)
+                    }
+                }
+            }
             other => error_json(
                 "UNKNOWN_OP",
                 &format!("unknown ffsd socket operation `{other}`"),
@@ -1253,7 +1301,7 @@ pub fn serve_unix_socket(
     sock_path: &Path,
     mount_gen: u64,
 ) -> Result<(), FfsdError> {
-    if sock_path.exists() {
+    if sock_path.symlink_metadata().is_ok() {
         return Err(FfsdError::Io(format!(
             "refusing to clobber existing socket path: {}",
             sock_path.display()
@@ -1358,10 +1406,15 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
 
 /// Send one JSON request frame to a running `ffsd serve` Unix socket and return its JSON reply line.
 pub fn send_client_request(sock_path: &Path, req: &SocketRequest) -> Result<String, FfsdError> {
+    let payload = encode_request_json(req);
+    if payload.len() + 1 > MAX_FRAME_BYTES {
+        return Err(FfsdError::Io(
+            "ffsd request exceeds 16 MiB frame limit".into(),
+        ));
+    }
     let mut stream = UnixStream::connect(sock_path).map_err(|e| FfsdError::Io(e.to_string()))?;
     let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-    let payload = encode_request_json(req);
     stream
         .write_all(payload.as_bytes())
         .and_then(|()| stream.write_all(b"\n"))
