@@ -1800,6 +1800,85 @@ fn fos_r0w8_multi_root_atomicity_and_lock_disjointness() {
         "seeded PartialMultiRootCommit must be caught by table census: {:?}",
         bad.census()
     );
+
+    // 5. Large multi-root (>64 root slots) lock tracking must coalesce contiguous RootSlot
+    // ranges without dropping slot >= 64 or ObjectReverse, preserving disjointness & inversion checks.
+    {
+        use fos_nucleus_vm::{LockViolation, ObjectId, SpaceId};
+        let mut oracle = LockOracle::default();
+        oracle.begin_op();
+        let sp = SpaceId(7);
+        for slot in 0..=64u16 {
+            oracle.acquire(LockKind::RootSlot { space: sp, slot });
+        }
+        oracle.acquire(LockKind::ObjectReverse(ObjectId(9)));
+        assert_eq!(oracle.violation(), None);
+        assert!(oracle.is_holding(LockKind::RootSlot { space: sp, slot: 64 }));
+        assert!(oracle.is_holding(LockKind::ObjectReverse(ObjectId(9))));
+        let snap65 = oracle.last_op_snapshot();
+        assert!(!snap65.overflowed());
+        assert!(snap65.contains(LockKind::RootSlot { space: sp, slot: 64 }));
+        // Acquiring a rank-1 lock while ObjectReverse is held past 64 slots MUST report Inversion.
+        oracle.acquire(LockKind::RootSlot { space: sp, slot: 65 });
+        assert!(matches!(
+            oracle.violation(),
+            Some(LockViolation::Inversion { .. })
+        ));
+
+        let mut probe_oracle = LockOracle::default();
+        probe_oracle.begin_op();
+        probe_oracle.acquire(LockKind::RootSlot { space: sp, slot: 64 });
+        assert!(
+            !snap65.root_slots_disjoint(&probe_oracle.last_op_snapshot()),
+            "overlap at root slot 64 must not be dropped by 64-entry truncation"
+        );
+        probe_oracle.begin_op();
+        probe_oracle.acquire(LockKind::RootSlot { space: sp, slot: 65 });
+        assert!(snap65.root_slots_disjoint(&probe_oracle.last_op_snapshot()));
+
+        // End-to-end 65-root-slot sparse mapping on 4 KiB granule (root slots 0..=64).
+        let mut big_vm = Vm::new();
+        let kh = big_vm.region_open(1 << 24, &mut alloc()).unwrap();
+        let ko = big_vm.region_open(1 << 24, &mut alloc()).unwrap();
+        let span65 = ROOT_SPAN * 65;
+        let (ksp, kroot) = big_vm
+            .space_create(kh, BASE, span65 + ROOT_SPAN, &mut alloc())
+            .unwrap();
+        let kobj = big_vm
+            .vmo_create(kh, span65 / PAGE, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        big_vm
+            .vm_map(
+                kroot,
+                kobj,
+                MapRequest {
+                    start: BASE,
+                    len: span65,
+                    offset: 0,
+                    perm: Perm::R,
+                    sharing: Sharing::Private,
+                    region: ko,
+                },
+                &mut alloc(),
+            )
+            .unwrap();
+        let map_snap = big_vm.last_lock_snapshot();
+        assert!(!map_snap.overflowed());
+        assert!(map_snap.contains(LockKind::RootSlot {
+            space: ksp,
+            slot: 64
+        }));
+        assert!(matches!(
+            big_vm.fault(ksp, ROOT_SPAN * 64, Access::Read, &mut alloc()),
+            Ok(Resolved::Mapped { .. })
+        ));
+        assert!(
+            !map_snap.root_slots_disjoint(&big_vm.last_lock_snapshot()),
+            "fault at root slot 64 must overlap the 65-slot map's lock snapshot"
+        );
+        assert_eq!(big_vm.lock_violation(), None);
+        assert_eq!(big_vm.census(), Ok(()));
+    }
 }
 
 /// `fos-5z37`: Reverse walks release `ObjectReverse` BEFORE acquiring any
@@ -2242,6 +2321,42 @@ fn fos_bjud_separate_execute_publication_from_mapping_permission() {
             ]
         );
         assert_eq!(xvm.census(), Ok(()));
+    }
+
+    // 4e. OOM inside `record_exec_pte_install` must not leak `next_exec_gen` or partial state.
+    {
+        let mut oom_vm = Vm::new();
+        let ohome = oom_vm.region_open(1 << 20, &mut alloc()).unwrap();
+        let oowner = oom_vm.region_open(1 << 20, &mut alloc()).unwrap();
+        let (ospace, oroot) = oom_vm.space_create(ohome, BASE, TOP, &mut alloc()).unwrap();
+        let oanon = oom_vm
+            .vmo_create(ohome, 1, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        let osealed = oom_vm.vmo_seal(oanon, true, &mut alloc()).unwrap();
+        oom_vm
+            .vm_map(oroot, osealed, req(BASE, 1, Perm::RX, oowner), &mut alloc())
+            .unwrap();
+        // Pre-populate leaf table, backing frame, and translation via a read fault so the
+        // first allocation in the subsequent execute fault is `exec_pub.try_insert`.
+        assert!(matches!(
+            oom_vm.fault_on_cpu(0, ospace, BASE, Access::Read, &mut alloc()),
+            Ok(Resolved::Mapped { .. })
+        ));
+        let mut fail_first = AllocBudget::fail_on(1);
+        assert_eq!(
+            oom_vm.fault_on_cpu(0, ospace, BASE, Access::Execute, &mut fail_first),
+            Err(VmError::NoMemory)
+        );
+        assert!(oom_vm.exec_pub_state(ospace, BASE).is_none());
+        assert_eq!(oom_vm.census(), Ok(()));
+        // Next successful execute fault must receive exec_gen == 1 (no leaked increment).
+        assert_eq!(
+            oom_vm.fault_on_cpu(0, ospace, BASE, Access::Execute, &mut alloc()),
+            Ok(Resolved::Event(FaultEvent::ExecNotPublished {
+                required_gen: 1
+            }))
+        );
+        assert_eq!(oom_vm.census(), Ok(()));
     }
 
     // 5. Seeded defect: SkipExecSyncCheck permits execution on unsynchronized CPU 2!

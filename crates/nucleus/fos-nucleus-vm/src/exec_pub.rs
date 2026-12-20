@@ -105,12 +105,13 @@ impl Vm {
         {
             return Ok(existing);
         }
-        self.next_exec_gen = self.next_exec_gen.saturating_add(1);
+        let next_gen = self.next_exec_gen.saturating_add(1);
         let state = ExecPubState {
             mapping_gen,
-            exec_gen: self.next_exec_gen,
+            exec_gen: next_gen,
         };
         self.exec_pub.try_insert((space.0, page), state, alloc)?;
+        self.next_exec_gen = next_gen;
         // A new PTE / mapping generation invalidates prior per-CPU I-cache sync proofs.
         while let Some(&(key, _)) = self
             .cpu_exec_sync

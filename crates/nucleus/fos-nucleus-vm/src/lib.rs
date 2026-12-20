@@ -27,7 +27,7 @@ mod table;
 
 pub use cow::{ActiveWritableTlb, FrameEpoch, FrameMeta};
 pub use exec_pub::ExecPubState;
-pub use locking::{LockKind, LockOracle, LockViolation, MAX_RECORDED_LOCKS};
+pub use locking::{LockKind, LockOracle, LockSnapshot, LockViolation, MAX_RECORDED_LOCKS};
 pub use reverse::{ReverseAction, ReverseEntry, ReverseStepOutcome, ReverseWalk};
 pub use table::{LEVELS, slot_span, slot_span_for};
 
@@ -451,6 +451,10 @@ impl Vm {
     /// Locks acquired by the most recent VM operation (for the lock-set oracle).
     pub fn last_lock_set(&self) -> ([Option<LockKind>; MAX_RECORDED_LOCKS], usize) {
         (self.locks.last_op_locks(), self.locks.last_op_len())
+    }
+
+    pub fn last_lock_snapshot(&self) -> LockSnapshot {
+        self.locks.last_op_snapshot()
     }
 
     pub fn lock_violation(&self) -> Option<LockViolation> {
