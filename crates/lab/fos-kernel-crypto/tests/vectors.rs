@@ -689,6 +689,16 @@ fn hpke_rfc9180_appendix_a21_base_mode_vectors_and_controls() {
         "5acb09211139c43b3090489a9da433e8a30ee7188ba8b0a9a1ccf0c229283e53"
     );
 
+    // RFC 9180 §7.1.3 requires `ikm.len() >= N_SK` (32 bytes).
+    assert!(matches!(
+        hpke::derive_key_pair(&[]),
+        Err(HpkeError::InsufficientKeyMaterial)
+    ));
+    assert!(matches!(
+        hpke::setup_base_sender_deterministic(&pk_r, info, &[0x11u8; 31]),
+        Err(HpkeError::InsufficientKeyMaterial)
+    ));
+
     // Low-order recipient key / encapsulation rejected.
     let zero_pk = [0u8; 32];
     assert!(matches!(
@@ -934,12 +944,29 @@ fn crash_seal_plan_31_5_prearmed_single_use_and_rel06_controls() {
         Err(CrashSealError::OuterMacMismatch)
     );
 
-    // 5. Wrong outer verification key rejected.
+    // 5. Wrong outer verification key rejected, and all-zero key fails closed with
+    //    `InvalidKeyMaterial` even on a syntactically valid envelope MACed with `[0u8; 32]`.
     let mut wrong_outer_key = outer_mac_key;
     wrong_outer_key[0] ^= 0x01;
     assert_eq!(
         verify_outer_envelope(&envelope, &wrong_outer_key),
         Err(CrashSealError::OuterMacMismatch)
+    );
+    let zero_outer_key = [0u8; 32];
+    let mut zero_mac_env = envelope.clone();
+    let z_mac_off = zero_mac_env.len() - crash_seal::OUTER_MAC_LEN;
+    let mut z_mac = sha256::HmacSha256::new(&zero_outer_key);
+    z_mac.update(b"FOS-CRASH-OUTER-MAC-v1");
+    z_mac.update(&zero_mac_env[crash_seal::MARKER_LEN..z_mac_off]);
+    zero_mac_env[z_mac_off..].copy_from_slice(&z_mac.finalize());
+    assert_eq!(
+        verify_outer_envelope(&zero_mac_env, &zero_outer_key),
+        Err(CrashSealError::InvalidKeyMaterial)
+    );
+    let mut zero_out = vec![0xaa; canary_payload.len()];
+    assert_eq!(
+        open_envelope(&zero_mac_env, &recipient_sk, &zero_outer_key, &mut zero_out),
+        Err(CrashSealError::InvalidKeyMaterial)
     );
 
     // 6. Wrong offline recipient private key fails inner AEAD and wipes output buffer.

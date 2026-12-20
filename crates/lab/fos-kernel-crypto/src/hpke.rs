@@ -34,6 +34,7 @@ const HPKE_SUITE_ID: [u8; 10] = [b'H', b'P', b'K', b'E', 0x00, 0x20, 0x00, 0x01,
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HpkeError {
     LowOrderPeerKey,
+    InsufficientKeyMaterial,
     MessageLimitReached,
     MessageTooLong,
     AuthenticationFailed,
@@ -45,6 +46,7 @@ impl fmt::Display for HpkeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::LowOrderPeerKey => "HpkeLowOrderPeerKey",
+            Self::InsufficientKeyMaterial => "HpkeInsufficientKeyMaterial",
             Self::MessageLimitReached => "HpkeMessageLimitReached",
             Self::MessageTooLong => "HpkeMessageTooLong",
             Self::AuthenticationFailed => "HpkeAuthenticationFailed",
@@ -94,14 +96,17 @@ fn labeled_expand(
 }
 
 /// RFC 9180 §7.1.3 `DeriveKeyPair(ikm)` for `DHKEM(X25519, HKDF-SHA256)`.
-/// Returns `(sk, pk)`.
-pub fn derive_key_pair(ikm: &[u8]) -> ([u8; N_SK], [u8; N_PK]) {
+/// Requires `ikm.len() >= N_SK` (32 bytes) per RFC 9180 §7.1.3 and returns `(sk, pk)`.
+pub fn derive_key_pair(ikm: &[u8]) -> Result<([u8; N_SK], [u8; N_PK]), HpkeError> {
+    if ikm.len() < N_SK {
+        return Err(HpkeError::InsufficientKeyMaterial);
+    }
     let mut dkp_prk = labeled_extract(&KEM_SUITE_ID, b"", b"dkp_prk", ikm);
     let mut sk = [0u8; N_SK];
     let _ = labeled_expand(&KEM_SUITE_ID, &dkp_prk, b"sk", &[], &mut sk);
     wipe_bytes(&mut dkp_prk);
     let pk = x25519::public_key(&sk);
-    (sk, pk)
+    Ok((sk, pk))
 }
 
 fn extract_and_expand(dh: &[u8; 32], enc: &[u8; N_ENC], pk_r: &[u8; N_PK]) -> [u8; N_SECRET] {
@@ -342,7 +347,7 @@ pub fn setup_base_sender_deterministic(
     info: &[u8],
     ikm_e: &[u8],
 ) -> Result<([u8; N_ENC], HpkeSenderContext), HpkeError> {
-    let (mut sk_e, enc) = derive_key_pair(ikm_e);
+    let (mut sk_e, enc) = derive_key_pair(ikm_e)?;
     let dh_res = x25519::diffie_hellman(&sk_e, pk_r);
     wipe_bytes(&mut sk_e);
     let mut dh = dh_res?;

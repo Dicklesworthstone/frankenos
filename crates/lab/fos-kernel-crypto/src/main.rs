@@ -82,19 +82,39 @@ fn run_blake3(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--msg-hex" => {
                 i += 1;
-                msg_hex = args.get(i).cloned();
+                let Some(val) = args.get(i) else {
+                    eprintln!("fos-kernel-crypto status=unavailable reason=InvalidArguments");
+                    return ExitCode::from(2);
+                };
+                msg_hex = Some(val.clone());
             }
             "--pattern-len" => {
                 i += 1;
-                pattern_len = args.get(i).and_then(|s| s.parse::<usize>().ok());
+                let Some(val) = args.get(i) else {
+                    eprintln!("fos-kernel-crypto status=unavailable reason=InvalidArguments");
+                    return ExitCode::from(2);
+                };
+                let Ok(len) = val.parse::<usize>() else {
+                    eprintln!("fos-kernel-crypto status=unavailable reason=InvalidArguments");
+                    return ExitCode::from(2);
+                };
+                pattern_len = Some(len);
             }
             "--expected" => {
                 i += 1;
-                expected_hex = args.get(i).cloned();
+                let Some(val) = args.get(i) else {
+                    eprintln!("fos-kernel-crypto status=unavailable reason=InvalidArguments");
+                    return ExitCode::from(2);
+                };
+                expected_hex = Some(val.clone());
             }
             "--derive-context" => {
                 i += 1;
-                derive_ctx = args.get(i).cloned();
+                let Some(val) = args.get(i) else {
+                    eprintln!("fos-kernel-crypto status=unavailable reason=InvalidArguments");
+                    return ExitCode::from(2);
+                };
+                derive_ctx = Some(val.clone());
             }
             _ => {
                 eprintln!("fos-kernel-crypto status=unavailable reason=InvalidArguments");
@@ -102,6 +122,11 @@ fn run_blake3(args: &[String]) -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    if msg_hex.is_some() && pattern_len.is_some() {
+        eprintln!("fos-kernel-crypto status=unavailable reason=ConflictingInputs");
+        return ExitCode::from(2);
     }
 
     let msg = if let Some(len) = pattern_len {
@@ -528,6 +553,11 @@ fn run_swap_aead(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let Ok(payload_len_u32) = u32::try_from(payload.len()) else {
+        eprintln!("fos-kernel-crypto status=unavailable reason=PayloadTooLarge");
+        return ExitCode::from(2);
+    };
+
     let boot_key = [0x42u8; 32];
     let desc = SwapDescriptor {
         slot_id: 7,
@@ -536,8 +566,8 @@ fn run_swap_aead(args: &[String]) -> ExitCode {
         page_offset: 4096,
         label_epoch: 19,
         codec: 0,
-        raw_len: payload.len() as u32,
-        encoded_len: payload.len() as u32,
+        raw_len: payload_len_u32,
+        encoded_len: payload_len_u32,
     };
 
     match mode.as_str() {

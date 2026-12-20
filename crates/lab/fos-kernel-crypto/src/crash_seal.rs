@@ -403,6 +403,9 @@ pub fn verify_outer_envelope(
     envelope: &[u8],
     outer_mac_key: &[u8; 32],
 ) -> Result<CrashEnvelopeHeader, CrashSealError> {
+    if outer_mac_key.iter().all(|&b| b == 0) {
+        return Err(CrashSealError::InvalidKeyMaterial);
+    }
     if envelope.len() < ENVELOPE_OVERHEAD {
         return Err(CrashSealError::TruncatedEnvelope);
     }
