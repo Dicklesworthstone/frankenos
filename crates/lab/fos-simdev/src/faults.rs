@@ -336,7 +336,7 @@ pub fn execute_boot_plan(plan: &FaultPlan) -> Result<BootTraceReport, String> {
 
         // Inspect fault rules for boot-block request #1.
         let mut req1_dropped = false;
-        let mut req1_delay = 0u64;
+        let mut req1_delay = 0u128;
         for rule in &plan.rules {
             if rule.device == "boot-block" && rule.request_id == 1 {
                 match rule.class {
@@ -361,7 +361,7 @@ pub fn execute_boot_plan(plan: &FaultPlan) -> Result<BootTraceReport, String> {
                         }
                     }
                     FaultClass::DelayedIrq => {
-                        req1_delay = req1_delay.saturating_add(rule.delay_ticks);
+                        req1_delay = req1_delay.saturating_add(u128::from(rule.delay_ticks));
                         events.push(format!(
                             "t=5:fault:inject:dev=boot-block:req=1:class=DelayedIrq:delay={req1_delay}"
                         ));
@@ -403,8 +403,10 @@ pub fn execute_boot_plan(plan: &FaultPlan) -> Result<BootTraceReport, String> {
             }
         }
 
-        if !req1_dropped {
-            irqc.enqueue(8u64.saturating_add(req1_delay), 0x31, 6, false);
+        if !req1_dropped
+            && let Ok(tick) = u64::try_from(8u128.saturating_add(req1_delay))
+        {
+            irqc.enqueue(tick, 0x31, 6, false);
         }
 
         // Deliver IRQ 0x30 at tick 5 and draw 16 bytes of entropy during that scheduled IRQ (`fos-8x4`).

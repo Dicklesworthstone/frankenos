@@ -383,7 +383,9 @@ pub fn run_storage_scenario(plan: &StorageScenarioPlan) -> Result<StorageScenari
             &mut staged,
             &mut oracle_pending,
         );
-        if plan.drop_next_flush_completion {
+        if disappeared {
+            events.push("storage:flush:refused:DeviceDisappeared".to_string());
+        } else if plan.drop_next_flush_completion {
             let attempted = committed_epoch + 1;
             dropped_flush_epochs.push(attempted);
             events.push(format!("storage:flush:completion_lost:epoch={attempted}"));
@@ -774,16 +776,18 @@ pub fn run_net_scenario(plan: &NetScenarioPlan) -> Result<NetScenarioReport, Str
     }
 
     let delivery_order_seqs: Vec<u64> = observations.iter().map(|o| o.seq).collect();
-    let p1 = observations.iter().find(|o| o.seq == 1);
-    let p2 = observations.iter().find(|o| o.seq == 2);
-    let wire_reordered = match (p1, p2) {
-        (Some(a), Some(b)) => b.deliver_tick < a.deliver_tick,
-        _ => false,
-    };
-    let irq_delay_shifted_order = match (p1, p2) {
-        (Some(a), Some(b)) => b.irq_tick > a.irq_tick,
-        _ => false,
-    };
+    let (wire_reordered, irq_delay_shifted_order) =
+        if let Some((first, second)) = plan.reorder_pair {
+            match (
+                observations.iter().find(|o| o.seq == first),
+                observations.iter().find(|o| o.seq == second),
+            ) {
+                (Some(a), Some(b)) => (b.deliver_tick < a.deliver_tick, b.irq_tick > a.irq_tick),
+                _ => (false, false),
+            }
+        } else {
+            (false, false)
+        };
 
     let obs_lines: Vec<String> = observations
         .iter()

@@ -244,4 +244,43 @@ fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
     let bad_nrep = run_net_scenario(&bad_nplan).expect("perturbed net");
     assert_eq!(bad_nrep.status, "faulted");
     assert_ne!(bad_nrep.delivery_order_seqs, nrep1.delivery_order_seqs);
+
+    // 8. Fresh-eyes regressions:
+    // (a) DelayedIrq overflowing past u64::MAX must time out with MissingCompletion, never saturate to deadline.
+    let overflow_delay = FaultPlan {
+        schema: 1,
+        seed: 7,
+        entropy_hex: "00112233445566778899aabbccddeeff".to_string(),
+        deadline_tick: u64::MAX,
+        rules: vec![FaultRule {
+            device: "boot-block".to_string(),
+            request_id: 1,
+            class: FaultClass::DelayedIrq,
+            side: CompletionSide::PostCompletion,
+            delay_ticks: u64::MAX - 7,
+        }],
+    };
+    let rep_ovf = execute_boot_plan(&overflow_delay).expect("overflow delay plan");
+    assert_eq!(rep_ovf.status, "faulted");
+    assert_eq!(rep_ovf.missing_completions, vec![1]);
+
+    // (b) Epoch-2 device disappearance must refuse flush rather than claiming a lost flush completion.
+    let mut gone_epoch2 = StorageScenarioPlan::default_g1();
+    gone_epoch2.disappear_after_writes = Some(2);
+    let rep_gone2 = run_storage_scenario(&gone_epoch2).expect("epoch2 gone");
+    assert!(rep_gone2.dropped_flush_epochs.is_empty());
+    assert!(
+        rep_gone2
+            .events
+            .iter()
+            .any(|e| e == "storage:flush:refused:DeviceDisappeared")
+    );
+
+    // (c) Net scenario wire_reordered / irq_delay_shifted_order honor arbitrary plan.reorder_pair.
+    let mut pair45 = NetScenarioPlan::default_g1();
+    pair45.reorder_pair = Some((4, 5));
+    pair45.delay_irq_for_seq = Some((5, 6));
+    let rep45 = run_net_scenario(&pair45).expect("pair (4,5) net scenario");
+    assert!(rep45.wire_reordered);
+    assert!(rep45.irq_delay_shifted_order);
 }
