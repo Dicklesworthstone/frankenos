@@ -329,6 +329,34 @@ fn fos_4sup2_radix_oom_rollback_and_key_bounds_refused() {
         dir.lookup(&foreign_guard, 1, &NoopYield),
         Err(CollectionError::DirectoryMismatch)
     );
+
+    // Single-writer exclusivity: binding a second writer to `dir` MUST be refused fail-closed
+    // (before charging budget), both while `writer` is live and after dropping it, whereas a
+    // failed OOM attempt on an unclaimed directory must NOT permanently poison it!
+    let mut no_charge = AllocBudget::fail_on(1);
+    assert!(matches!(
+        RadixWriter::try_for_directory(&dir, &mut no_charge),
+        Err(CollectionError::DirectoryMismatch)
+    ));
+    assert_eq!(no_charge.allocations, 0);
+    drop(writer);
+    assert!(matches!(
+        RadixWriter::try_for_directory(&dir, &mut budget),
+        Err(CollectionError::DirectoryMismatch)
+    ));
+
+    let fresh_dir = RadixDirectory::try_new(128, 2, 8, &mut budget).expect("fresh dir");
+    let mut oom_writer = AllocBudget::fail_on(1);
+    assert!(matches!(
+        RadixWriter::try_for_directory(&fresh_dir, &mut oom_writer),
+        Err(CollectionError::AllocFailed)
+    ));
+    let mut fresh_writer =
+        RadixWriter::try_for_directory(&fresh_dir, &mut budget).expect("retry after OOM succeeds");
+    assert_eq!(
+        fresh_writer.try_insert(&fresh_dir, 0, 777, &mut budget, &NoopYield),
+        Ok(None)
+    );
 }
 
 /// Counts its own drops, so a test can prove no value is lost or dropped twice.

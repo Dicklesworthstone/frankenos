@@ -17,7 +17,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use fos_frame_sync::{AllocBudget, EpochDomain, ReadGuard, ReclaimQueue, SyncError, YieldHook};
 
@@ -377,6 +377,7 @@ pub struct RadixDirectory {
     root: Box<[AtomicUsize]>,
     leaves: Box<[RadixLeaf]>,
     domain: EpochDomain,
+    writer_claimed: AtomicBool,
 }
 
 impl RadixDirectory {
@@ -422,6 +423,7 @@ impl RadixDirectory {
             root: root.into_boxed_slice(),
             leaves: leaves.into_boxed_slice(),
             domain,
+            writer_claimed: AtomicBool::new(false),
         })
     }
 
@@ -438,10 +440,6 @@ impl RadixDirectory {
             .iter()
             .filter(|r| r.load(Ordering::Acquire) != 0)
             .count()
-    }
-
-    pub fn domain(&self) -> &EpochDomain {
-        &self.domain
     }
 
     /// Pin a reader slot on the underlying `EpochDomain`.
@@ -498,11 +496,17 @@ pub struct RadixWriter {
 }
 
 impl RadixWriter {
-    /// Construct a writer bound to `dir`, pre-allocating slot tracking and reclaim headroom.
+    /// Construct a single writer bound to `dir`, pre-allocating slot tracking and reclaim headroom.
+    /// Each `RadixDirectory` may be bound to at most one `RadixWriter` over its lifetime so writer
+    /// private state (`next_leaf`, `free_slots`, `slot_values`, `reclaim_queue`) can never alias
+    /// or diverge from `dir`.
     pub fn try_for_directory(
         dir: &RadixDirectory,
         budget: &mut AllocBudget,
     ) -> Result<Self, CollectionError> {
+        if dir.writer_claimed.load(Ordering::Acquire) {
+            return Err(CollectionError::DirectoryMismatch);
+        }
         let max_slots = dir.domain.slot_count();
         let max_leaves = dir.leaves.len();
         budget.charge()?;
@@ -520,6 +524,13 @@ impl RadixWriter {
             .map_err(|_| CollectionError::AllocFailed)?;
         slot_values.extend(core::iter::repeat_n(0, max_slots));
         let reclaim_queue = ReclaimQueue::try_with_capacity(max_slots, budget)?;
+        if dir
+            .writer_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(CollectionError::DirectoryMismatch);
+        }
         Ok(Self {
             dir_id: dir.id,
             free_slots,

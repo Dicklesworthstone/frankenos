@@ -200,15 +200,20 @@ fn cmd_radix_check() -> ExitCode {
     }
 
     // Concurrent lock-free readers verifying every observed value is valid for that exact key!
+    // Synchronize startup so both reader threads are live before round 1 begins, and require
+    // at least one pass per reader so scheduler latency can never yield zero concurrent reads.
     let done = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(std::sync::Barrier::new(3));
     let mut readers = Vec::new();
     for reader_id in 1usize..=2 {
         let d = Arc::clone(&dir);
         let h = Arc::clone(&hook);
         let flag = Arc::clone(&done);
+        let barrier = Arc::clone(&start_barrier);
         readers.push(thread::spawn(move || -> Result<usize, CollectionError> {
             let mut reads = 0usize;
-            while !flag.load(Ordering::Acquire) {
+            barrier.wait();
+            loop {
                 let guard = d.pin(reader_id, h.as_ref())?;
                 for &k in &keys {
                     if let Some(v) = d.lookup(&guard, k, h.as_ref())? {
@@ -223,11 +228,15 @@ fn cmd_radix_check() -> ExitCode {
                     reads += 1;
                 }
                 drop(guard);
+                if flag.load(Ordering::Acquire) {
+                    break;
+                }
                 thread::yield_now();
             }
             Ok(reads)
         }));
     }
+    start_barrier.wait();
 
     for round in 1u64..=8 {
         for &k in &keys {
@@ -276,7 +285,7 @@ fn cmd_radix_check() -> ExitCode {
     drop(guard);
 
     let _ = writer.reclaim(&dir, &NoopYield);
-    let ok = writer.pending_reclaim_len() == 0 && dir.allocated_leaf_count() == 2;
+    let ok = total_reads > 0 && writer.pending_reclaim_len() == 0 && dir.allocated_leaf_count() == 2;
     println!(
         "{{\"unit\":\"fos-e6n\",\"status\":\"{}\",\"concurrent_reads\":{},\"pending_reclaim\":{},\"allocated_leaves\":{},\"model_equal\":true}}",
         if ok { "passed" } else { "failed" },
