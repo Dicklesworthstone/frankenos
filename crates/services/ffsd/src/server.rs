@@ -12,13 +12,14 @@
 use crate::change_notify::{ChangeEvent, ChangeKind};
 use crate::device::FfsdError;
 use crate::ext4_fs::{EntryKind, Ext4Volume};
+use crate::recovery_binding::{BackendEngine, EmbeddingKind, PersistenceProfile};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -277,6 +278,34 @@ struct AppliedOp {
     lease_id: Option<u64>,
 }
 
+/// Configuration options for `Ext4SocketServer` and `ffsd serve` (`fos-0268x` / `fos-vptb5`).
+#[derive(Clone, Debug)]
+pub struct ServeOptions {
+    pub mount_gen: u64,
+    pub trace_path: Option<PathBuf>,
+    pub persistence_profile: PersistenceProfile,
+    pub device_id: Option<String>,
+    pub source_revision: String,
+    pub transport: String,
+    pub include_block_hex: bool,
+}
+
+impl ServeOptions {
+    pub fn default_for_mount(mount_gen: u64) -> Self {
+        Self {
+            mount_gen,
+            trace_path: None,
+            persistence_profile: PersistenceProfile::HonestSyncAll,
+            device_id: None,
+            source_revision: option_env!("FOS_SOURCE_REVISION")
+                .unwrap_or("workspace-untagged")
+                .to_owned(),
+            transport: "unix-socket".to_owned(),
+            include_block_hex: true,
+        }
+    }
+}
+
 /// Stateful in-process handler for the live `ffsd serve` daemon.
 pub struct Ext4SocketServer {
     vol: Ext4Volume,
@@ -295,22 +324,42 @@ pub struct Ext4SocketServer {
 impl Ext4SocketServer {
     /// Open and validate an existing standard ext4 image before serving any request.
     pub fn open(image_path: &Path, mount_gen: u64) -> Result<Self, FfsdError> {
-        if mount_gen == 0 {
+        Self::open_with_options(image_path, ServeOptions::default_for_mount(mount_gen))
+    }
+
+    /// Open and validate an existing standard ext4 image with explicit block-boundary trace
+    /// observation and persistence profile options (`fos-0268x` / `fos-vptb5`).
+    pub fn open_with_options(image_path: &Path, opts: ServeOptions) -> Result<Self, FfsdError> {
+        if opts.mount_gen == 0 {
             return Err(FfsdError::StaleMountGeneration {
                 expected: 1,
                 observed: 0,
             });
         }
-        let vol = Ext4Volume::open_file(image_path)?;
+        let mut vol = Ext4Volume::open_file(image_path)?;
         let report = vol.fsck_validate()?;
         if !report.valid {
             return Err(FfsdError::OracleViolation(
                 "ext4 fsck_validate reported invalid volume".into(),
             ));
         }
+        let device_id = opts.device_id.unwrap_or_else(|| {
+            let canon = fs::canonicalize(image_path).unwrap_or_else(|_| image_path.to_path_buf());
+            format!("hosted-file:{}", canon.display())
+        });
+        vol.attach_observer(
+            opts.source_revision,
+            opts.transport,
+            EmbeddingKind::Hosted,
+            opts.persistence_profile,
+            device_id,
+            opts.mount_gen,
+            opts.trace_path,
+            opts.include_block_hex,
+        )?;
         Ok(Self {
             vol,
-            mount_gen,
+            mount_gen: opts.mount_gen,
             durable_seq: 0,
             change_seq: 0,
             next_watch_id: 1,
@@ -474,6 +523,18 @@ impl Ext4SocketServer {
                 );
             }
         }
+
+        let active_op_id = req
+            .op_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("auto-g{}-s{}", self.mount_gen, self.durable_seq + 1));
+        self.vol.set_active_op(
+            active_op_id,
+            req.client_id.clone(),
+            req.op.clone(),
+            self.mount_gen,
+        );
 
         let response = match req.op.as_str() {
             "ping" => format!(
@@ -855,6 +916,40 @@ impl Ext4SocketServer {
                 ),
                 Err(e) => error_json("FS_ERROR", &e.to_string(), self.mount_gen, self.durable_seq),
             },
+            "trace_summary" => {
+                if let Some(rec) = self.vol.trace_recorder() {
+                    let s = rec.stream();
+                    format!(
+                        "{{\"ok\":true,\"op\":\"trace_summary\",\"mount_gen\":{},\"durable_seq\":{},\"engine\":\"{}\",\"format\":\"{}\",\"features\":\"{}\",\"geometry\":\"{}\",\"transport\":\"{}\",\"embedding\":\"{}\",\"persistence_profile\":\"{}\",\"source_revision\":\"{}\",\"owner_pid\":{},\"device_id\":\"{}\",\"base_image_digest\":\"{}\",\"durable_image_digest\":\"{}\",\"stream_digest\":\"{}\",\"event_count\":{},\"write_count\":{},\"flush_count\":{},\"sync_debt\":{}}}",
+                        self.mount_gen,
+                        self.durable_seq,
+                        json_escape(s.engine.as_str()),
+                        json_escape(&s.format_id),
+                        json_escape(&s.features),
+                        json_escape(&s.geometry_tag),
+                        json_escape(&s.transport),
+                        json_escape(s.embedding.as_str()),
+                        json_escape(s.persistence_profile.as_str()),
+                        json_escape(&s.source_revision),
+                        s.owner_pid,
+                        json_escape(&s.block_owner_device_id),
+                        json_escape(&s.base_image_digest),
+                        json_escape(rec.durable_image_digest()),
+                        json_escape(&s.stream_digest),
+                        s.events.len(),
+                        s.write_count(),
+                        s.flush_count(),
+                        rec.sync_debt()
+                    )
+                } else {
+                    error_json(
+                        "TRACE_UNAVAILABLE",
+                        "block-boundary observer not attached",
+                        self.mount_gen,
+                        self.durable_seq,
+                    )
+                }
+            }
             "watch_register" => {
                 let Some(raw_path) = req.path.as_deref() else {
                     return error_json(
@@ -1303,6 +1398,8 @@ impl Ext4SocketServer {
             ),
         };
 
+        self.vol.clear_active_op();
+
         if is_mutating
             && response.starts_with("{\"ok\":true,")
             && let Some(op_id) = req.op_id.as_deref()
@@ -1354,13 +1451,26 @@ pub fn serve_unix_socket(
     sock_path: &Path,
     mount_gen: u64,
 ) -> Result<(), FfsdError> {
+    serve_unix_socket_with_options(
+        image_path,
+        sock_path,
+        ServeOptions::default_for_mount(mount_gen),
+    )
+}
+
+/// Run the live blocking `ffsd serve` Unix-socket daemon with explicit trace/persistence options.
+pub fn serve_unix_socket_with_options(
+    image_path: &Path,
+    sock_path: &Path,
+    opts: ServeOptions,
+) -> Result<(), FfsdError> {
     if sock_path.symlink_metadata().is_ok() {
         return Err(FfsdError::Io(format!(
             "refusing to clobber existing socket path: {}",
             sock_path.display()
         )));
     }
-    let mut server = Ext4SocketServer::open(image_path, mount_gen)?;
+    let mut server = Ext4SocketServer::open_with_options(image_path, opts)?;
     let check = server.volume().fsck_validate()?;
     // Bind inside a private `0o700` staging directory, set `0o600`, then atomically
     // publish via `hard_link` (fails closed with EEXIST on race; zero open-mode window).
@@ -1398,9 +1508,35 @@ pub fn serve_unix_socket(
     let _ = fs::remove_file(&staged_sock);
     let _ = fs::remove_dir(&stage_dir);
 
-    // Emit one deterministic readiness line on stdout and flush immediately.
+    // Emit one deterministic readiness line on stdout (including live backend & provenance fields)
+    // and flush immediately.
+    let (engine_id, format_id, features, profile, owner_pid, device_id, base_digest, source_rev) =
+        if let Some(rec) = server.volume().trace_recorder() {
+            let s = rec.stream();
+            (
+                s.engine.as_str(),
+                s.format_id.as_str(),
+                s.features.as_str(),
+                s.persistence_profile.as_str(),
+                s.owner_pid,
+                s.block_owner_device_id.as_str(),
+                s.base_image_digest.as_str(),
+                s.source_revision.as_str(),
+            )
+        } else {
+            (
+                BackendEngine::ServedExt4Fs.as_str(),
+                BackendEngine::ServedExt4Fs.expected_format_id(),
+                BackendEngine::ServedExt4Fs.expected_features(),
+                PersistenceProfile::HonestSyncAll.as_str(),
+                std::process::id(),
+                "unknown",
+                "",
+                "unknown",
+            )
+        };
     println!(
-        "{{\"status\":\"ready\",\"mount_gen\":{},\"image\":\"{}\",\"socket\":\"{}\",\"blocks\":{},\"free_blocks\":{},\"free_inodes\":{},\"label\":\"{}\"}}",
+        "{{\"status\":\"ready\",\"mount_gen\":{},\"image\":\"{}\",\"socket\":\"{}\",\"blocks\":{},\"free_blocks\":{},\"free_inodes\":{},\"label\":\"{}\",\"engine\":\"{}\",\"format\":\"{}\",\"features\":\"{}\",\"persistence_profile\":\"{}\",\"owner_pid\":{},\"device_id\":\"{}\",\"base_image_digest\":\"{}\",\"source_revision\":\"{}\"}}",
         server.mount_gen(),
         json_escape(&image_path.to_string_lossy()),
         json_escape(&sock_path.to_string_lossy()),
@@ -1408,6 +1544,14 @@ pub fn serve_unix_socket(
         check.free_blocks,
         check.free_inodes,
         json_escape(&check.volume_name),
+        json_escape(engine_id),
+        json_escape(format_id),
+        json_escape(features),
+        json_escape(profile),
+        owner_pid,
+        json_escape(device_id),
+        json_escape(base_digest),
+        json_escape(source_rev),
     );
     let _ = io::stdout().flush();
 

@@ -4,9 +4,10 @@
 use ffsd::change_notify::run_sto07_integrated;
 use ffsd::ext4_fs::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
 use ffsd::formats::run_sto15_integrated;
+use ffsd::recovery_binding::PersistenceProfile;
 use ffsd::server::{
-    SocketRequest, decode_hex, encode_hex, extract_json_string_field, send_client_request,
-    serve_unix_socket,
+    ServeOptions, SocketRequest, decode_hex, encode_hex, extract_json_string_field,
+    send_client_request, serve_unix_socket_with_options,
 };
 use ffsd::workspace::run_agt07_integrated;
 use ffsd::{
@@ -75,7 +76,7 @@ fn main() -> ExitCode {
         "serve" => {
             let mut image: Option<PathBuf> = None;
             let mut sock: Option<PathBuf> = None;
-            let mut mount_gen: u64 = 1;
+            let mut opts = ServeOptions::default_for_mount(1);
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -93,7 +94,42 @@ fn main() -> ExitCode {
                             eprintln!("invalid --mount-gen value");
                             return ExitCode::from(2);
                         };
-                        mount_gen = g;
+                        opts.mount_gen = g;
+                    }
+                    "--trace" => {
+                        i += 1;
+                        let Some(p) = rest.get(i) else {
+                            eprintln!("missing --trace value");
+                            return ExitCode::from(2);
+                        };
+                        opts.trace_path = Some(PathBuf::from(p));
+                    }
+                    "--persistence-profile" => {
+                        i += 1;
+                        let Some(prof) = rest.get(i).and_then(|s| PersistenceProfile::parse(s))
+                        else {
+                            eprintln!(
+                                "invalid --persistence-profile (expected honest|dishonest-drop-flush|skip-flush)"
+                            );
+                            return ExitCode::from(2);
+                        };
+                        opts.persistence_profile = prof;
+                    }
+                    "--device-id" => {
+                        i += 1;
+                        let Some(d) = rest.get(i) else {
+                            eprintln!("missing --device-id value");
+                            return ExitCode::from(2);
+                        };
+                        opts.device_id = Some(d.clone());
+                    }
+                    "--source-revision" => {
+                        i += 1;
+                        let Some(rev) = rest.get(i) else {
+                            eprintln!("missing --source-revision value");
+                            return ExitCode::from(2);
+                        };
+                        opts.source_revision = rev.clone();
                     }
                     other => {
                         eprintln!("unknown serve flag `{other}`");
@@ -103,10 +139,12 @@ fn main() -> ExitCode {
                 i += 1;
             }
             let (Some(img_path), Some(sock_path)) = (image, sock) else {
-                eprintln!("usage: ffsd serve --image <path> --sock <path> [--mount-gen <N>]");
+                eprintln!(
+                    "usage: ffsd serve --image <path> --sock <path> [--mount-gen <N>] [--trace <path>] [--persistence-profile <honest|dishonest-drop-flush|skip-flush>] [--device-id <id>] [--source-revision <rev>]"
+                );
                 return ExitCode::from(2);
             };
-            match serve_unix_socket(&img_path, &sock_path, mount_gen) {
+            match serve_unix_socket_with_options(&img_path, &sock_path, opts) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("ffsd serve failed: {e}");
@@ -483,6 +521,7 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
         "ping" | "fsync" | "check" | "activations" | "shutdown" => {
             (op_raw.clone(), None, None, None, None)
         }
+        "trace-summary" => ("trace_summary".to_owned(), None, None, None, None),
         "mkdir" | "cat" | "stat" | "rm" | "rmdir" => {
             let Some(p) = op_args.first() else {
                 eprintln!("missing path for {op_raw}");

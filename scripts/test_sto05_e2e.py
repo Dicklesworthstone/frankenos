@@ -30,6 +30,9 @@ import sys
 import tempfile
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sto_recovery_judge as judge  # noqa: E402
+
 REQUIRED_KEYS = (
     "fos_by1f",
     "fos_cn1w",
@@ -378,8 +381,11 @@ def main() -> int:
         return 2
 
     run_id = str(uuid.uuid4())
+    repo_root = Path(__file__).resolve().parent.parent
+    source_rev, source_tree = judge.git_source_identity(repo_root)
     root = Path(tempfile.mkdtemp(prefix="fos-s05-", dir="/tmp")).resolve()
     digests = []
+    model_reports = []
     try:
         for attempt in (1, 2):
             img = root / f"ext4-{attempt}.img"
@@ -396,6 +402,8 @@ def main() -> int:
                     json.dumps(
                         {
                             "run": run_id,
+                            "source_revision": source_rev,
+                            "source_tree": source_tree,
                             "attempt": attempt,
                             "result": "failed",
                             "stderr": proc.stderr.strip(),
@@ -408,14 +416,35 @@ def main() -> int:
                 not isinstance(rep, dict)
                 or rep.get("all_passed") is not True
                 or not all(rep.get(k) is True for k in REQUIRED_KEYS)
+                or rep.get("subject") != "model-frnkext4"
+                or rep.get("verdict_scope") != "model_only"
+                or rep.get("real_root_credit_granted") is not False
+                or rep.get("independent_recovery_credit_granted") is not False
+                or rep.get("served_campaign_credit_granted") is not False
+                or rep.get("g1_root_qualified") is not False
             ):
                 print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "report": rep}))
+                return 1
+            # Discriminant control: `ffsd ext4-check` MUST refuse the FRNKEXT4 model geometry!
+            chk_model = run_cmd(binary, ["ext4-check", "--image", str(img)])
+            if chk_model.returncode == 0:
+                print(
+                    json.dumps(
+                        {
+                            "run": run_id,
+                            "attempt": attempt,
+                            "result": "failed",
+                            "reason": "ext4_check_accepted_model_frnkext4",
+                        }
+                    )
+                )
                 return 1
             digest = rep.get("fixture_digest")
             if not isinstance(digest, str) or not digest:
                 print(json.dumps({"run": run_id, "attempt": attempt, "result": "failed", "reason": "missing_fixture_digest"}))
                 return 1
             digests.append(digest)
+            model_reports.append(rep)
 
         if len(digests) != 2 or digests[0] != digests[1]:
             print(
@@ -426,16 +455,38 @@ def main() -> int:
             return 1
 
         live_ext4 = run_live_ext4_suite(binary, root)
+        binding_dir = root / "binding-judge"
+        binding_dir.mkdir(parents=True, exist_ok=True)
+        binding_regression = judge.run_swap_and_binding_regression(binary, binding_dir, source_rev)
+        shutil.rmtree(root, ignore_errors=True)
+        cleaned = not root.exists()
         print(
             json.dumps(
                 {
                     "run": run_id,
+                    "source_revision": source_rev,
+                    "source_tree": source_tree,
                     "target": "ffsd/sto05",
                     "embedding": "Simulated+Hosted",
                     "binary_sha256": sha256_file(binary),
                     "fixture_digest": digests[0],
                     "attempts": 2,
+                    "model_verdict": {
+                        "subject": "model-frnkext4",
+                        "verdict_scope": "model_only",
+                        "all_passed": True,
+                        "real_root_credit_granted": False,
+                        "independent_recovery_credit_granted": False,
+                        "served_campaign_credit_granted": False,
+                        "g1_root_qualified": False,
+                        "ext4_check_refused_model_geometry": True,
+                    },
                     "live_ext4_server": live_ext4,
+                    "served_recovery_binding": binding_regression,
+                    "g1_root_qualified": False,
+                    "first_mismatch": None,
+                    "cleanup": "ok" if cleaned else "partial",
+                    "replay_command": "python3 -IB scripts/test_sto05_e2e.py --bin <ffsd>",
                     "result": "passed",
                 },
                 sort_keys=True,
@@ -443,7 +494,17 @@ def main() -> int:
         )
         return 0
     except Exception as exc:  # noqa: BLE001
-        print(json.dumps({"run": run_id, "result": "failed", "error": str(exc)}))
+        print(
+            json.dumps(
+                {
+                    "run": run_id,
+                    "source_revision": source_rev,
+                    "source_tree": source_tree,
+                    "result": "failed",
+                    "error": str(exc),
+                }
+            )
+        )
         return 1
     finally:
         shutil.rmtree(root, ignore_errors=True)

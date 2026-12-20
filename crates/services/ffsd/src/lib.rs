@@ -12,6 +12,7 @@ pub mod ext4;
 pub mod ext4_fs;
 pub mod formats;
 pub mod lease_fence;
+pub mod recovery_binding;
 pub mod server;
 pub mod workspace;
 
@@ -24,6 +25,7 @@ use crate::campaign::{
 use crate::device::{ByteDevice, FfsdError, HostedImageDevice, SimByteDevice};
 use crate::ext4::{FfsdServer, JournalOp, cut_and_recover_sim, recover_ext4_image};
 use crate::lease_fence::{LeaseError, LeaseState, PathLeaseFencer};
+use crate::recovery_binding::{BackendEngine, ReaderKind, inspect_block_boundary};
 use depotd::blake3_hex;
 use std::path::Path;
 
@@ -116,15 +118,41 @@ pub fn run_sto05_integrated(img_path: &Path) -> Result<String, FfsdError> {
             new_name: "old_b".into(),
         },
     )?;
-    srv2.abort_private("op-ren")?;
+    // Race prepared rename against cancellation (`UCR-37` / `FOS-INV-50` / `M20`):
+    // stale generation (1) cannot spend gen-2's decision slot; cancellation wins;
+    // resuming preparer, dirty-page writeback, fsync, fresh remount, and unrelated client
+    // must NEVER expose the staged rename!
+    let stale_abort_refused = matches!(
+        srv2.abort_private_fenced(1, "op-ren"),
+        Err(FfsdError::StaleMountGeneration {
+            expected: 2,
+            observed: 1
+        })
+    );
+    let stale_pub_refused = matches!(
+        srv2.publish_private_fenced(1, "op-ren", true),
+        Err(FfsdError::StaleMountGeneration {
+            expected: 2,
+            observed: 1
+        })
+    );
+    srv2.abort_private_fenced(2, "op-ren")?;
     let resume_refused = matches!(
-        srv2.publish_private("op-ren", true),
+        srv2.publish_private_fenced(2, "op-ren", true),
         Err(FfsdError::TxAborted(_))
     );
-    let x7yw_ok = resume_refused
+    srv2.dirty_page("unrelated.bin", 0, b"WRITEBACK")?;
+    let _ = srv2.drain_dirty_zero_alloc()?;
+    let _ = srv2.fsync_root()?;
+    let fresh_view = FfsdServer::remount_from_device(srv2.device().clone(), 4)?;
+    let x7yw_ok = stale_abort_refused
+        && stale_pub_refused
+        && resume_refused
         && srv2.staged_reservations() == 0
         && srv2.files().get("old_a").map(Vec::as_slice) == Some(b"AAA")
-        && srv2.files().get("old_b").map(Vec::as_slice) == Some(b"BBB");
+        && srv2.files().get("old_b").map(Vec::as_slice) == Some(b"BBB")
+        && fresh_view.files().get("old_a").map(Vec::as_slice) == Some(b"AAA")
+        && fresh_view.files().get("old_b").map(Vec::as_slice) == Some(b"BBB");
 
     // 6. `fos-ea7s` & `fos-g6br`: Cut power between journal writes + stop before publication & after commit!
     let cut_rec = cut_and_recover_sim(srv2.device(), srv2.device().history().len())?;
@@ -180,12 +208,15 @@ pub fn run_sto05_integrated(img_path: &Path) -> Result<String, FfsdError> {
     )?;
     hsrv.publish_private("op-h1", true)?;
     let raw_disk = hsrv.device().snapshot_durable_bytes()?;
+    let detected_fmt = inspect_block_boundary(&raw_disk);
+    let model_image_digest = blake3_hex(&raw_disk);
     let offline = recover_ext4_image(&raw_disk)?;
     let remounted = FfsdServer::remount_from_device(
         HostedImageDevice::open_existing("hosted-ext4-root", img_path)?,
         4,
     )?;
     let mhng_ok = offline.superblock_magic_valid
+        && detected_fmt.format_id() == BackendEngine::ModelFrnkExt4.expected_format_id()
         && offline.files == *remounted.files()
         && remounted.durable_lsn() == offline.watermark_lsn;
 
@@ -201,7 +232,14 @@ pub fn run_sto05_integrated(img_path: &Path) -> Result<String, FfsdError> {
         .as_bytes(),
     );
     Ok(format!(
-        "{{\"target\":\"ffsd/sto05\",\"embedding\":\"Simulated+Hosted\",\"fos_by1f\":{by1f_ok},\"fos_cn1w\":{cn1w_ok},\"fos_ea7s\":{ea7s_ok},\"fos_g6br\":{g6br_ok},\"fos_gknz\":{gknz_ok},\"fos_h3x2\":{h3x2_ok},\"fos_mhng\":{mhng_ok},\"fos_x7yw\":{x7yw_ok},\"fixture_digest\":\"{digest}\",\"all_passed\":{all_ok}}}"
+        "{{\"target\":\"ffsd/sto05\",\"embedding\":\"Simulated+Hosted\",\"subject\":\"model-frnkext4\",\"verdict_scope\":\"model_only\",\"engine\":\"{}\",\"format\":\"{}\",\"detected_block_format\":\"{}\",\"geometry\":\"{}\",\"features\":\"{}\",\"reader_kind\":\"{}\",\"image_digest\":\"{}\",\"fos_by1f\":{by1f_ok},\"fos_cn1w\":{cn1w_ok},\"fos_ea7s\":{ea7s_ok},\"fos_g6br\":{g6br_ok},\"fos_gknz\":{gknz_ok},\"fos_h3x2\":{h3x2_ok},\"fos_mhng\":{mhng_ok},\"fos_mhng_scope\":\"model_only\",\"fos_mhng_real_ext4_credit\":false,\"fos_x7yw\":{x7yw_ok},\"real_root_credit_granted\":false,\"independent_recovery_credit_granted\":false,\"served_campaign_credit_granted\":false,\"g1_root_qualified\":false,\"credit_denial_reasons\":[\"model_only_subject_frnkext4\",\"producer_decoder_not_independent\",\"hosted_or_model_cannot_qualify_g1_root\"],\"fixture_digest\":\"{digest}\",\"all_passed\":{all_ok}}}",
+        BackendEngine::ModelFrnkExt4.as_str(),
+        BackendEngine::ModelFrnkExt4.expected_format_id(),
+        detected_fmt.format_id(),
+        detected_fmt.geometry_tag(),
+        detected_fmt.features_string(),
+        ReaderKind::ProducerDecoder.as_str(),
+        model_image_digest,
     ))
 }
 
@@ -241,8 +279,14 @@ pub fn run_sto10_integrated() -> Result<String, FfsdError> {
     let het8_ok = same_rejected && replica_recovered && replica_lsn == 1;
     let all_ok = zhab_ok && iyxc_ok && het8_ok;
     Ok(format!(
-        "{{\"target\":\"ffsd/sto10\",\"embedding\":\"Simulated\",\"corpus_workloads\":{},\"cuts_expected\":{},\"cuts_executed\":{},\"fos_zhab\":{zhab_ok},\"fos_iyxc\":{iyxc_ok},\"fos_8het\":{het8_ok},\"campaign_digest\":\"{}\",\"all_passed\":{all_ok}}}",
-        rep.workloads_run, rep.total_cuts_expected, rep.total_cuts_executed, rep.campaign_digest
+        "{{\"target\":\"ffsd/sto10\",\"embedding\":\"Simulated\",\"subject\":\"model-frnkext4\",\"verdict_scope\":\"model_only\",\"engine\":\"{}\",\"format\":\"{}\",\"reader_kind\":\"{}\",\"corpus_workloads\":{},\"cuts_expected\":{},\"cuts_executed\":{},\"fos_zhab\":{zhab_ok},\"fos_iyxc\":{iyxc_ok},\"fos_8het\":{het8_ok},\"real_root_credit_granted\":false,\"independent_recovery_credit_granted\":false,\"served_campaign_credit_granted\":false,\"g1_root_qualified\":false,\"credit_denial_reasons\":[\"model_only_subject_frnkext4\",\"producer_decoder_not_independent\",\"hosted_or_model_cannot_qualify_g1_root\"],\"campaign_digest\":\"{}\",\"all_passed\":{all_ok}}}",
+        BackendEngine::ModelFrnkExt4.as_str(),
+        BackendEngine::ModelFrnkExt4.expected_format_id(),
+        ReaderKind::ProducerDecoder.as_str(),
+        rep.workloads_run,
+        rep.total_cuts_expected,
+        rep.total_cuts_executed,
+        rep.campaign_digest
     ))
 }
 

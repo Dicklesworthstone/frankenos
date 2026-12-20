@@ -405,6 +405,145 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
     let rec_grafted = recover_ext4_image(&grafted).expect("recover grafted");
     assert_eq!(rec_grafted.watermark_lsn, 0);
     assert!(rec_grafted.files.is_empty());
+
+    verify_ucr37_rename_cancellation_race();
+}
+
+/// `fos-0268x` / `UCR-37` / `M20` / `FOS-INV-50`: Race a prepared rename against cancellation,
+/// resume both actors, run writeback + remount (fresh view) + unrelated client read, and verify
+/// at most one decision survives and a stale generation cannot spend the replacement's slot.
+fn verify_ucr37_rename_cancellation_race() {
+    // 1. Cancellation wins race: neither resuming preparer, writeback, fsync, nor remount
+    //    (fresh view) nor unrelated client may ever expose the staged rename!
+    let mut srv =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-ucr37-race"), 4, 4).expect("mount");
+    srv.open_activation("actor-prep");
+    srv.open_activation("client-unrelated");
+    for (oid, name, body) in [
+        ("seed-a", "dir/src.txt", b"SRC-DATA".as_slice()),
+        ("seed-b", "dir/dst.txt", b"DST-DATA".as_slice()),
+    ] {
+        srv.prepare_private(
+            "actor-prep",
+            4,
+            oid,
+            JournalOp::CreateWrite {
+                name: name.into(),
+                content: body.to_vec(),
+                synced: true,
+            },
+        )
+        .expect("seed prep");
+        srv.publish_private_fenced(4, oid, true).expect("seed pub");
+    }
+
+    srv.prepare_private(
+        "actor-prep",
+        4,
+        "op-race-cancel",
+        JournalOp::Rename {
+            old_name: "dir/src.txt".into(),
+            new_name: "dir/dst.txt".into(),
+        },
+    )
+    .expect("prepare rename");
+
+    // Stale generation (3) CANNOT spend or abort generation 4's decision slot!
+    assert!(matches!(
+        srv.abort_private_fenced(3, "op-race-cancel"),
+        Err(FfsdError::StaleMountGeneration {
+            expected: 4,
+            observed: 3
+        })
+    ));
+    assert!(matches!(
+        srv.publish_private_fenced(3, "op-race-cancel", true),
+        Err(FfsdError::StaleMountGeneration {
+            expected: 4,
+            observed: 3
+        })
+    ));
+    assert_eq!(srv.staged_reservations(), 1);
+
+    // Cancellation wins: cancel actor + abort slot under gen 4.
+    srv.cancel_activation("actor-prep");
+    srv.abort_private_fenced(4, "op-race-cancel")
+        .expect("abort wins");
+    assert_eq!(srv.staged_reservations(), 0);
+
+    // Resumed preparer fails closed (`TxAborted`); later writeback & fsync cannot resurrect it!
+    assert!(matches!(
+        srv.publish_private_fenced(4, "op-race-cancel", true),
+        Err(FfsdError::TxAborted(_))
+    ));
+    srv.dirty_page("wb.bin", 0, b"LATE-WRITEBACK").unwrap();
+    let _ = srv.drain_dirty_zero_alloc().expect("drain");
+    let _ = srv.fsync_root().expect("fsync");
+
+    // Unrelated client + fresh remounted view observe both original files untouched!
+    srv.poll_activation("client-unrelated", 32)
+        .expect("unrelated client alive");
+    assert_eq!(
+        srv.files().get("dir/src.txt").map(Vec::as_slice),
+        Some(b"SRC-DATA".as_slice())
+    );
+    assert_eq!(
+        srv.files().get("dir/dst.txt").map(Vec::as_slice),
+        Some(b"DST-DATA".as_slice())
+    );
+    let fresh = FfsdServer::remount_from_device(srv.device().clone(), 4).expect("fresh remount");
+    assert_eq!(
+        fresh.files().get("dir/src.txt").map(Vec::as_slice),
+        Some(b"SRC-DATA".as_slice())
+    );
+    assert_eq!(
+        fresh.files().get("dir/dst.txt").map(Vec::as_slice),
+        Some(b"DST-DATA".as_slice())
+    );
+
+    // 2. Publish wins race: once published, late abort fails (`TxAlreadyPublished`) and fresh
+    //    view + unrelated client observe the single winning rename decision!
+    let mut srv2 =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-ucr37-pub"), 5, 4).expect("mount 2");
+    srv2.open_activation("actor-prep");
+    srv2.open_activation("client-unrelated");
+    srv2.prepare_private(
+        "actor-prep",
+        5,
+        "seed-1",
+        JournalOp::CreateWrite {
+            name: "dir/src.txt".into(),
+            content: b"WIN-PAYLOAD".to_vec(),
+            synced: true,
+        },
+    )
+    .expect("seed 1");
+    srv2.publish_private_fenced(5, "seed-1", true)
+        .expect("pub seed 1");
+    srv2.prepare_private(
+        "actor-prep",
+        5,
+        "op-race-pub",
+        JournalOp::Rename {
+            old_name: "dir/src.txt".into(),
+            new_name: "dir/dst.txt".into(),
+        },
+    )
+    .expect("prep pub race");
+    let winning_lsn = srv2
+        .publish_private_fenced(5, "op-race-pub", true)
+        .expect("publish wins");
+    assert_eq!(winning_lsn, 2);
+    assert!(matches!(
+        srv2.abort_private_fenced(5, "op-race-pub"),
+        Err(FfsdError::TxAlreadyPublished(_))
+    ));
+    let fresh2 = FfsdServer::remount_from_device(srv2.device().clone(), 4).expect("fresh 2");
+    assert!(!fresh2.files().contains_key("dir/src.txt"));
+    assert_eq!(
+        fresh2.files().get("dir/dst.txt").map(Vec::as_slice),
+        Some(b"WIN-PAYLOAD".as_slice())
+    );
 }
 
 #[test]
@@ -1403,6 +1542,478 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
     raw[1024 + 0x39] = 0;
     std::fs::write(&img.0, &raw).expect("write corrupt");
     assert!(Ext4SocketServer::open(&img.0, 4).is_err());
+
+    // `fos-0268x` & `fos-vptb5`: Recovery credit binding, block-boundary format confirmation,
+    // and full swap/lineage/generation/op/prefix/cut/reader/receipt negative-control matrix!
+    verify_recovery_credit_binding_and_negative_controls();
+}
+
+fn verify_recovery_credit_binding_and_negative_controls() {
+    use depotd::blake3_hex;
+    use ffsd::device::TOTAL_BLOCKS;
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::recovery_binding::{
+        BackendEngine, CheckStatus, ClientAckRecord, EmbeddingKind, IndependentReaderReport,
+        PersistenceProfile, ReaderKind, RecoveryEvidenceBundle, RejectionReason,
+        compute_evidence_receipt_digest, evaluate_recovery_evidence, inspect_block_boundary,
+    };
+    use ffsd::server::{Ext4SocketServer, ServeOptions, encode_hex};
+    use std::collections::BTreeMap;
+
+    // 1. Format an equal-sized (128 blocks = 524,288 bytes) real extent-based ext4 image AND
+    //    a 128-block modeled `FRNKEXT4` image so same-size swaps are genuinely indistinguishable
+    //    by byte length alone!
+    let served_img = CleanupFile(temp_img("bind-served-128"));
+    let vol = Ext4Volume::create_file(&served_img.0, TOTAL_BLOCKS as u32, "SERVED128")
+        .expect("format served 128");
+    let base_bytes = vol.to_bytes();
+    drop(vol);
+
+    let model_img = CleanupFile(temp_img("bind-model-128"));
+    let model_report = run_sto05_integrated(&model_img.0).expect("run model sto05");
+    assert!(
+        model_report.contains("\"real_root_credit_granted\":false")
+            && model_report.contains("\"independent_recovery_credit_granted\":false")
+            && model_report.contains("\"served_campaign_credit_granted\":false")
+            && model_report.contains("\"g1_root_qualified\":false")
+            && model_report.contains("\"subject\":\"model-frnkext4\""),
+        "model sto05 must refuse real/independent/campaign credit: {model_report}"
+    );
+    let model_bytes = fs::read(&model_img.0).expect("read model image");
+    assert_eq!(
+        base_bytes.len(),
+        model_bytes.len(),
+        "test requires equal-sized 128-block images for same-size swap controls"
+    );
+
+    // Confirm block-boundary inspector separates both formats and Ext4Volume refuses FRNKEXT4.
+    let served_det = inspect_block_boundary(&base_bytes);
+    let model_det = inspect_block_boundary(&model_bytes);
+    assert_eq!(served_det.format_id(), "ext4-extent-4k-0xef53");
+    assert_eq!(model_det.format_id(), "model-frnkext4");
+    assert!(
+        Ext4Volume::open_bytes(&model_bytes).is_err(),
+        "standard Ext4Volume must refuse FRNKEXT4 model geometry"
+    );
+
+    // 2. Drive mutations through the real `Ext4SocketServer` serving adapter with tracing attached.
+    let trace_file = CleanupFile(temp_img("bind-trace.jsonl"));
+    let mut opts = ServeOptions::default_for_mount(4);
+    opts.trace_path = Some(trace_file.0.clone());
+    opts.device_id = Some("hosted-primary-dev0".to_owned());
+    opts.source_revision = "rev-test-sto05".to_owned();
+    let mut srv = Ext4SocketServer::open_with_options(&served_img.0, opts).expect("open observed");
+    let owner_pid = std::process::id();
+
+    let mk = srv.handle_line(
+        "{\"op\":\"mkdir\",\"client_id\":\"c-live\",\"mount_gen\":4,\"op_id\":\"op-mk-etc\",\"path\":\"/etc\"}",
+    );
+    assert!(mk.contains("\"ok\":true"), "{mk}");
+    let payload = b"hello-bound-g1\n";
+    let wr = srv.handle_line(&format!(
+        "{{\"op\":\"write\",\"client_id\":\"c-live\",\"mount_gen\":4,\"op_id\":\"op-wr-hello\",\"path\":\"/etc/hello.txt\",\"data_hex\":\"{}\"}}",
+        encode_hex(payload)
+    ));
+    assert!(wr.contains("\"ok\":true"), "{wr}");
+    let summary =
+        srv.handle_line("{\"op\":\"trace_summary\",\"client_id\":\"c-live\",\"mount_gen\":4}");
+    assert!(
+        summary.contains("\"engine\":\"ffsd-ext4-fs\"")
+            && summary.contains("\"format\":\"ext4-extent-4k-0xef53\"")
+            && summary.contains("\"sync_debt\":0"),
+        "{summary}"
+    );
+
+    let stream = srv
+        .volume()
+        .trace_recorder()
+        .expect("trace attached")
+        .stream()
+        .clone();
+    let total_events = stream.events.len();
+    assert!(total_events >= 4, "expected real write+flush boundaries");
+    assert!(stream.write_count() > 0 && stream.flush_count() > 0);
+    let cut_bytes = srv.volume().snapshot_durable_bytes();
+    assert_eq!(cut_bytes, fs::read(&served_img.0).expect("read on-disk"));
+
+    let mut expected_files = BTreeMap::new();
+    expected_files.insert("/etc/hello.txt".to_owned(), payload.to_vec());
+    let cut_digest = blake3_hex(&cut_bytes);
+    let good_reader = IndependentReaderReport {
+        reader_kind: ReaderKind::CrossProcessSpecObserver,
+        reader_tool: "sto_recovery_judge.py".to_owned(),
+        status: CheckStatus::Passed,
+        reason: None,
+        source_revision: "rev-test-sto05".to_owned(),
+        image_digest: cut_digest.clone(),
+        detected_format: "ext4-extent-4k-0xef53".to_owned(),
+        structural_valid: true,
+        recovered_files: expected_files.clone(),
+    };
+    let good_acks = vec![ClientAckRecord {
+        op_id: "op-wr-hello".to_owned(),
+        client_id: "c-live".to_owned(),
+        mount_gen: 4,
+        path: "/etc/hello.txt".to_owned(),
+        expected_content: Some(payload.to_vec()),
+        sync_acknowledged: true,
+    }];
+    let all_cuts: Vec<usize> = (1..=total_events).collect();
+    let good_receipt = compute_evidence_receipt_digest(
+        &base_bytes,
+        &cut_bytes,
+        &stream.stream_digest,
+        total_events,
+        Some(&good_reader),
+    );
+
+    let base_bundle = RecoveryEvidenceBundle {
+        declared_source_revision: "rev-test-sto05".to_owned(),
+        declared_engine: BackendEngine::ServedExt4Fs,
+        declared_features: served_det.features_string(),
+        declared_transport: "unix-socket".to_owned(),
+        declared_embedding: EmbeddingKind::Hosted,
+        declared_format: "ext4-extent-4k-0xef53".to_owned(),
+        declared_geometry: served_det.geometry_tag(),
+        declared_mount_gen: 4,
+        declared_owner_pid: owner_pid,
+        base_image_bytes: &base_bytes,
+        cut_image_bytes: &cut_bytes,
+        stream: &stream,
+        cut_index: total_events,
+        executed_cut_indices: Some(all_cuts.clone()),
+        acknowledged_ops: good_acks,
+        reader_report: Some(good_reader.clone()),
+        replica: None,
+        asserted_receipt_digest: Some(good_receipt.clone()),
+    };
+
+    // Positive control: genuine served ext4 with independent reader passes hosted served recovery
+    // and served campaign credit, while STILL refusing `g1_root_qualified` (hosted server alone!).
+    let ok_j = evaluate_recovery_evidence(&base_bundle);
+    assert_eq!(ok_j.status, CheckStatus::Passed, "{ok_j:?}");
+    assert!(ok_j.hosted_served_recovery_credit);
+    assert!(ok_j.independent_recovery_credit);
+    assert!(!ok_j.external_e2fsprogs_credit);
+    assert!(ok_j.served_campaign_credit);
+    assert!(
+        !ok_j.g1_root_qualified,
+        "passing hosted server alone must NEVER qualify G1 root"
+    );
+    assert!(
+        ok_j.rejections
+            .contains(&RejectionReason::HostedServerAloneCannotQualifyG1Root)
+    );
+
+    // Positive control with ExternalE2fsprogs: grants external_e2fsprogs_credit, STILL denies G1 root.
+    let mut e2_bundle = base_bundle.clone();
+    let mut e2_reader = good_reader.clone();
+    e2_reader.reader_kind = ReaderKind::ExternalE2fsprogs;
+    e2_reader.reader_tool = "e2fsck+debugfs".to_owned();
+    e2_bundle.asserted_receipt_digest = Some(compute_evidence_receipt_digest(
+        &base_bytes,
+        &cut_bytes,
+        &stream.stream_digest,
+        total_events,
+        Some(&e2_reader),
+    ));
+    e2_bundle.reader_report = Some(e2_reader);
+    let e2_j = evaluate_recovery_evidence(&e2_bundle);
+    assert_eq!(e2_j.status, CheckStatus::Passed);
+    assert!(e2_j.external_e2fsprogs_credit);
+    assert!(!e2_j.g1_root_qualified);
+
+    // Negative control 1: same-size FRNKEXT4 swap into cut_image_bytes -> BlockBoundaryFormatMismatch!
+    let mut swap_cut = base_bundle.clone();
+    swap_cut.cut_image_bytes = &model_bytes;
+    swap_cut.asserted_receipt_digest = None;
+    let j_swap = evaluate_recovery_evidence(&swap_cut);
+    assert_eq!(j_swap.status, CheckStatus::Failed);
+    assert!(!j_swap.hosted_served_recovery_credit);
+    assert!(
+        j_swap
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::BlockBoundaryFormatMismatch { .. })),
+        "{j_swap:?}"
+    );
+
+    // Negative control 2: model-only engine claiming credit -> ModelOnlySubjectCannotGrantRealCredit!
+    let mut model_stream = stream.clone();
+    model_stream.engine = BackendEngine::ModelFrnkExt4;
+    model_stream.format_id = "model-frnkext4".to_owned();
+    model_stream.features = model_det.features_string();
+    model_stream.geometry_tag = model_det.geometry_tag();
+    model_stream.base_image_digest = blake3_hex(&model_bytes);
+    model_stream.stream_digest = model_stream.recompute_stream_digest();
+    let model_bundle = RecoveryEvidenceBundle {
+        declared_source_revision: "rev-test-sto05".to_owned(),
+        declared_engine: BackendEngine::ModelFrnkExt4,
+        declared_features: model_det.features_string(),
+        declared_transport: "unix-socket".to_owned(),
+        declared_embedding: EmbeddingKind::Simulated,
+        declared_format: "model-frnkext4".to_owned(),
+        declared_geometry: model_det.geometry_tag(),
+        declared_mount_gen: 4,
+        declared_owner_pid: owner_pid,
+        base_image_bytes: &model_bytes,
+        cut_image_bytes: &model_bytes,
+        stream: &model_stream,
+        cut_index: 0,
+        executed_cut_indices: None,
+        acknowledged_ops: vec![],
+        reader_report: Some(good_reader.clone()),
+        replica: None,
+        asserted_receipt_digest: None,
+    };
+    let j_model = evaluate_recovery_evidence(&model_bundle);
+    assert!(!j_model.hosted_served_recovery_credit);
+    assert!(!j_model.independent_recovery_credit);
+    assert!(!j_model.served_campaign_credit);
+    assert!(!j_model.g1_root_qualified);
+    assert!(
+        j_model
+            .rejections
+            .contains(&RejectionReason::ModelOnlySubjectCannotGrantRealCredit)
+    );
+
+    // Negative control 3: mismatched engine / geometry / source_revision / mount_gen / owner_pid / op_id!
+    let mut bad_eng = base_bundle.clone();
+    bad_eng.declared_engine = BackendEngine::FfsCoreExt4;
+    bad_eng.asserted_receipt_digest = None;
+    assert!(
+        evaluate_recovery_evidence(&bad_eng)
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::EngineMismatch { .. }))
+    );
+
+    let mut bad_geo = base_bundle.clone();
+    bad_geo.declared_geometry = "ext4-extent-4k:bs=4096:blocks=64:inodes=128:bytes=262144".into();
+    bad_geo.asserted_receipt_digest = None;
+    assert!(
+        evaluate_recovery_evidence(&bad_geo)
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::GeometryMismatch { .. }))
+    );
+
+    let mut bad_rev = base_bundle.clone();
+    bad_rev.declared_source_revision = "rev-other".into();
+    bad_rev.asserted_receipt_digest = None;
+    assert!(
+        evaluate_recovery_evidence(&bad_rev)
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::SourceRevisionMismatch { .. }))
+    );
+
+    let mut bad_gen = base_bundle.clone();
+    bad_gen.declared_mount_gen = 99;
+    bad_gen.asserted_receipt_digest = None;
+    assert!(
+        evaluate_recovery_evidence(&bad_gen)
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::MountGenerationMismatch { .. }))
+    );
+
+    let mut bad_pid = base_bundle.clone();
+    bad_pid.declared_owner_pid = owner_pid.wrapping_add(1);
+    bad_pid.asserted_receipt_digest = None;
+    assert!(
+        evaluate_recovery_evidence(&bad_pid)
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::OwnerPidMismatch { .. }))
+    );
+
+    let mut bad_op = base_bundle.clone();
+    bad_op.acknowledged_ops[0].op_id = "op-never-observed".into();
+    bad_op.asserted_receipt_digest = None;
+    assert!(
+        evaluate_recovery_evidence(&bad_op)
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::OperationIdUnobserved { .. }))
+    );
+
+    // Negative control 4: equal user bytes (`/etc/hello.txt == "hello-bound-g1\n"`) on a DIFFERENT
+    // independent 128-block ext4 image (different volume label/UUID -> different durable prefix!).
+    let mut alt_vol =
+        Ext4Volume::format_memory(TOTAL_BLOCKS as u32, "OTHER128").expect("format alt");
+    alt_vol.mkdir("/etc").expect("alt mkdir");
+    alt_vol
+        .write_file("/etc/hello.txt", payload)
+        .expect("alt write");
+    let alt_bytes = alt_vol.to_bytes();
+    assert_eq!(alt_vol.read_file("/etc/hello.txt").unwrap(), payload);
+    assert_ne!(blake3_hex(&alt_bytes), cut_digest);
+    let mut diff_prefix = base_bundle.clone();
+    diff_prefix.cut_image_bytes = &alt_bytes;
+    let mut alt_reader = good_reader.clone();
+    alt_reader.image_digest = blake3_hex(&alt_bytes);
+    diff_prefix.reader_report = Some(alt_reader);
+    diff_prefix.asserted_receipt_digest = None;
+    let j_diff_prefix = evaluate_recovery_evidence(&diff_prefix);
+    assert_eq!(j_diff_prefix.status, CheckStatus::Failed);
+    assert!(
+        j_diff_prefix
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::DurablePrefixMismatch { .. })),
+        "equal user bytes with different durable prefix MUST be rejected: {j_diff_prefix:?}"
+    );
+
+    // Negative control 5: spliced trace (splice block payload from `alt_vol` into stream and
+    // recompute stream_digest, plus test untampered-digest mismatch) -> rejected!
+    let mut spliced_stream = stream.clone();
+    if let Some(ev) = spliced_stream
+        .events
+        .iter_mut()
+        .find(|e| e.post_block_bytes.is_some())
+    {
+        let mut fake_blk = [0xA5u8; ffsd::device::BLOCK_SIZE];
+        fake_blk[..4].copy_from_slice(&alt_bytes[..4]);
+        ev.post_block_digest = Some(blake3_hex(&fake_blk));
+        ev.post_block_bytes = Some(fake_blk.to_vec());
+    }
+    spliced_stream.stream_digest = spliced_stream.recompute_stream_digest();
+    let mut spliced_bundle = base_bundle.clone();
+    spliced_bundle.stream = &spliced_stream;
+    spliced_bundle.asserted_receipt_digest = None;
+    let j_spliced = evaluate_recovery_evidence(&spliced_bundle);
+    assert_eq!(j_spliced.status, CheckStatus::Failed, "{j_spliced:?}");
+    assert!(
+        j_spliced
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::DurablePrefixMismatch { .. })),
+        "spliced trace must fail durable prefix replay: {j_spliced:?}"
+    );
+    let mut bad_stream_digest = stream.clone();
+    bad_stream_digest.stream_digest = "blake3:0000000000000000".to_owned();
+    let mut bad_sd_bundle = base_bundle.clone();
+    bad_sd_bundle.stream = &bad_stream_digest;
+    bad_sd_bundle.asserted_receipt_digest = None;
+    assert!(
+        evaluate_recovery_evidence(&bad_sd_bundle)
+            .rejections
+            .contains(&RejectionReason::StreamDigestTampered)
+    );
+
+    // Negative control 6: omitted cut compensated by a duplicate cut index (same total length N!).
+    let mut dup_cuts = all_cuts;
+    dup_cuts[1] = dup_cuts[0]; // cut 2 omitted, cut 1 duplicated -> len == total_events!
+    let mut bad_cuts = base_bundle.clone();
+    bad_cuts.executed_cut_indices = Some(dup_cuts);
+    bad_cuts.asserted_receipt_digest = None;
+    let j_dup_cuts = evaluate_recovery_evidence(&bad_cuts);
+    assert_eq!(j_dup_cuts.status, CheckStatus::Failed);
+    assert!(!j_dup_cuts.served_campaign_credit);
+    assert!(
+        j_dup_cuts.rejections.iter().any(|r| matches!(
+            r,
+            RejectionReason::MissingOrDuplicateCut {
+                missing_cuts,
+                duplicate_cuts,
+                ..
+            } if missing_cuts == &[2] && duplicate_cuts == &[1]
+        )),
+        "omitted cut compensated by duplicate must fail closed: {j_dup_cuts:?}"
+    );
+
+    // Negative control 7: producer decoder passed as independent reader -> rejected!
+    let mut prod_reader = good_reader.clone();
+    prod_reader.reader_kind = ReaderKind::ProducerDecoder;
+    prod_reader.reader_tool = "ffsd-ext4-check-copy".to_owned();
+    let mut prod_bundle = base_bundle.clone();
+    prod_bundle.reader_report = Some(prod_reader);
+    prod_bundle.asserted_receipt_digest = None;
+    let j_prod = evaluate_recovery_evidence(&prod_bundle);
+    assert_eq!(j_prod.status, CheckStatus::Failed);
+    assert!(!j_prod.independent_recovery_credit);
+    assert!(
+        j_prod
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::ProducerDecoderNotIndependent { .. }))
+    );
+
+    // Negative control 8: missing independent reader (`DidNotRun`) denies independent credit
+    // visibly WITHOUT erasing narrower valid hosted recovery result!
+    let mut dnr_reader = good_reader;
+    dnr_reader.reader_kind = ReaderKind::ExternalE2fsprogs;
+    dnr_reader.status = CheckStatus::DidNotRun;
+    dnr_reader.reason = Some("e2fsck_not_installed".to_owned());
+    let mut dnr_bundle = base_bundle.clone();
+    dnr_bundle.reader_report = Some(dnr_reader);
+    dnr_bundle.asserted_receipt_digest = None;
+    let j_dnr = evaluate_recovery_evidence(&dnr_bundle);
+    assert_eq!(j_dnr.status, CheckStatus::DidNotRun);
+    assert!(
+        j_dnr.hosted_served_recovery_credit,
+        "missing reader must not erase valid narrower hosted check"
+    );
+    assert!(!j_dnr.independent_recovery_credit);
+    assert!(!j_dnr.served_campaign_credit);
+    assert!(
+        j_dnr
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::MissingIndependentReader { .. }))
+    );
+
+    // Negative control 9: zero observed events -> DidNotRun & zero credit!
+    let mut empty_stream = stream.clone();
+    empty_stream.events.clear();
+    empty_stream.stream_digest = empty_stream.recompute_stream_digest();
+    let mut empty_bundle = base_bundle.clone();
+    empty_bundle.stream = &empty_stream;
+    empty_bundle.cut_index = 0;
+    empty_bundle.executed_cut_indices = Some(vec![]);
+    empty_bundle.acknowledged_ops = vec![];
+    empty_bundle.asserted_receipt_digest = None;
+    let j_empty = evaluate_recovery_evidence(&empty_bundle);
+    assert_eq!(j_empty.status, CheckStatus::DidNotRun);
+    assert!(!j_empty.hosted_served_recovery_credit);
+    assert!(
+        j_empty
+            .rejections
+            .contains(&RejectionReason::ZeroObservedEvents)
+    );
+
+    // Negative control 10: tampering with the receipt alone CANNOT turn a rejected image eligible!
+    let mut tampered_receipt = swap_cut;
+    tampered_receipt.asserted_receipt_digest = Some(good_receipt);
+    let j_tampered = evaluate_recovery_evidence(&tampered_receipt);
+    assert_eq!(j_tampered.status, CheckStatus::Failed);
+    assert!(!j_tampered.hosted_served_recovery_credit);
+    assert!(
+        j_tampered
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::TamperedReceiptDigest { .. }))
+            && j_tampered
+                .rejections
+                .iter()
+                .any(|r| matches!(r, RejectionReason::BlockBoundaryFormatMismatch { .. }))
+    );
+
+    // Confirm PersistenceProfile::parse round-trip.
+    assert_eq!(
+        PersistenceProfile::parse("honest"),
+        Some(PersistenceProfile::HonestSyncAll)
+    );
+    assert_eq!(
+        PersistenceProfile::parse("dishonest-drop-flush"),
+        Some(PersistenceProfile::DishonestDropFlushes)
+    );
+    assert_eq!(
+        PersistenceProfile::parse("skip-flush"),
+        Some(PersistenceProfile::SkipFlush)
+    );
+    assert_eq!(PersistenceProfile::parse("bogus"), None);
 }
 
 #[test]

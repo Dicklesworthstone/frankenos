@@ -9,6 +9,9 @@
 #![forbid(unsafe_code)]
 
 use crate::device::{BLOCK_SIZE, FfsdError};
+use crate::recovery_binding::{
+    BackendEngine, BlockTraceRecorder, EmbeddingKind, PersistenceProfile,
+};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -282,6 +285,11 @@ pub struct Ext4Volume {
     block_count: u32,
     inode_count: u32,
     clock: u32,
+    persistence_profile: PersistenceProfile,
+    durable_blocks: Option<Vec<[u8; BLOCK_SIZE]>>,
+    last_written_blocks: Option<Vec<[u8; BLOCK_SIZE]>>,
+    trace_recorder: Option<BlockTraceRecorder>,
+    active_op: Option<(String, String, String, u64)>,
 }
 
 impl Ext4Volume {
@@ -299,6 +307,11 @@ impl Ext4Volume {
             block_count,
             inode_count: EXT4_INODES_PER_GROUP,
             clock: DETERMINISTIC_EPOCH,
+            persistence_profile: PersistenceProfile::HonestSyncAll,
+            durable_blocks: None,
+            last_written_blocks: None,
+            trace_recorder: None,
+            active_op: None,
         };
         vol.initialize_fresh_ext4(volume_name)?;
         Ok(vol)
@@ -416,7 +429,73 @@ impl Ext4Volume {
             block_count,
             inode_count: sb_inodes,
             clock: wtime,
+            persistence_profile: PersistenceProfile::HonestSyncAll,
+            durable_blocks: None,
+            last_written_blocks: None,
+            trace_recorder: None,
+            active_op: None,
         })
+    }
+
+    /// Attach a block-boundary persistence observer & persistence profile to this volume
+    /// without altering the durable on-disk ext4 format (`fos-0268x` / `fos-vptb5`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_observer(
+        &mut self,
+        source_revision: impl Into<String>,
+        transport: impl Into<String>,
+        embedding: EmbeddingKind,
+        persistence_profile: PersistenceProfile,
+        device_id: impl Into<String>,
+        mount_gen: u64,
+        trace_path: Option<PathBuf>,
+        include_block_hex: bool,
+    ) -> Result<(), FfsdError> {
+        let base_bytes = self.to_bytes();
+        let recorder = BlockTraceRecorder::new(
+            source_revision,
+            BackendEngine::ServedExt4Fs,
+            transport,
+            embedding,
+            persistence_profile,
+            device_id,
+            mount_gen,
+            &base_bytes,
+            trace_path,
+            include_block_hex,
+        )?;
+        self.persistence_profile = persistence_profile;
+        self.durable_blocks = Some(self.blocks.clone());
+        self.last_written_blocks = Some(self.blocks.clone());
+        self.trace_recorder = Some(recorder);
+        Ok(())
+    }
+
+    pub fn set_active_op(&mut self, op_id: String, client_id: String, op_name: String, mount_gen: u64) {
+        self.active_op = Some((op_id, client_id, op_name, mount_gen));
+    }
+
+    pub fn clear_active_op(&mut self) {
+        self.active_op = None;
+    }
+
+    pub fn trace_recorder(&self) -> Option<&BlockTraceRecorder> {
+        self.trace_recorder.as_ref()
+    }
+
+    pub fn persistence_profile(&self) -> PersistenceProfile {
+        self.persistence_profile
+    }
+
+    /// Return the exact durable platter bytes (diverges from `to_bytes()` under dishonest or
+    /// skipped-flush persistence profiles to reflect true power-cut survival).
+    pub fn snapshot_durable_bytes(&self) -> Vec<u8> {
+        let src = self.durable_blocks.as_deref().unwrap_or(&self.blocks);
+        let mut out = Vec::with_capacity(src.len() * BLOCK_SIZE);
+        for blk in src {
+            out.extend_from_slice(blk);
+        }
+        out
     }
 
     pub fn backing_path(&self) -> Option<&Path> {
@@ -436,26 +515,123 @@ impl Ext4Volume {
     }
 
     /// Flush all modified blocks to the backing disk file and issue `sync_all()`.
+    /// When an observer is attached, records every block write and flush boundary in order.
     pub fn sync(&mut self) -> Result<(), FfsdError> {
-        let Some(path) = self.backing_path.as_ref() else {
+        let dirty: Vec<u32> = self.dirty_blocks.iter().copied().collect();
+        let explicit_fsync = self
+            .active_op
+            .as_ref()
+            .is_some_and(|(_, _, op_name, _)| op_name == "fsync");
+
+        if self.trace_recorder.is_none() {
+            let Some(path) = self.backing_path.as_ref() else {
+                self.dirty_blocks.clear();
+                return Ok(());
+            };
+            if dirty.is_empty() {
+                return Ok(());
+            }
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|e| FfsdError::Io(e.to_string()))?;
+            for &blk_idx in &dirty {
+                f.seek(SeekFrom::Start(u64::from(blk_idx) * (BLOCK_SIZE as u64)))
+                    .map_err(|e| FfsdError::Io(e.to_string()))?;
+                f.write_all(&self.blocks[blk_idx as usize])
+                    .map_err(|e| FfsdError::Io(e.to_string()))?;
+            }
+            f.sync_all().map_err(|e| FfsdError::Io(e.to_string()))?;
             self.dirty_blocks.clear();
             return Ok(());
-        };
-        if self.dirty_blocks.is_empty() {
+        }
+
+        if dirty.is_empty() && !explicit_fsync {
             return Ok(());
         }
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| FfsdError::Io(e.to_string()))?;
-        for &blk_idx in &self.dirty_blocks {
-            f.seek(SeekFrom::Start(u64::from(blk_idx) * (BLOCK_SIZE as u64)))
-                .map_err(|e| FfsdError::Io(e.to_string()))?;
-            f.write_all(&self.blocks[blk_idx as usize])
-                .map_err(|e| FfsdError::Io(e.to_string()))?;
+
+        let (op_id, client_id, op_name, mount_gen) = self
+            .active_op
+            .clone()
+            .unwrap_or_else(|| ("internal-sync".to_owned(), "internal".to_owned(), "sync".to_owned(), 1));
+
+        // 1. Record every dirty block write boundary in deterministic ascending LBA order.
+        for &blk_idx in &dirty {
+            let idx = blk_idx as usize;
+            let pre_blk = self
+                .last_written_blocks
+                .as_ref()
+                .map_or(self.blocks[idx], |b| b[idx]);
+            let post_blk = self.blocks[idx];
+            if let Some(ref mut rec) = self.trace_recorder {
+                rec.record_write_block(
+                    u64::from(blk_idx),
+                    &pre_blk,
+                    &post_blk,
+                    &op_id,
+                    &client_id,
+                    &op_name,
+                    mount_gen,
+                )?;
+            }
+            if let Some(ref mut last) = self.last_written_blocks {
+                last[idx] = post_blk;
+            }
         }
-        f.sync_all().map_err(|e| FfsdError::Io(e.to_string()))?;
+
+        // 2. Apply persistence profile flush semantics without altering ext4 on-disk format.
+        match self.persistence_profile {
+            PersistenceProfile::HonestSyncAll => {
+                if let Some(path) = self.backing_path.as_ref() {
+                    let mut f = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(path)
+                        .map_err(|e| FfsdError::Io(e.to_string()))?;
+                    for &blk_idx in &dirty {
+                        f.seek(SeekFrom::Start(u64::from(blk_idx) * (BLOCK_SIZE as u64)))
+                            .map_err(|e| FfsdError::Io(e.to_string()))?;
+                        f.write_all(&self.blocks[blk_idx as usize])
+                            .map_err(|e| FfsdError::Io(e.to_string()))?;
+                    }
+                    f.sync_all().map_err(|e| FfsdError::Io(e.to_string()))?;
+                }
+                if let Some(ref mut durable) = self.durable_blocks {
+                    for &blk_idx in &dirty {
+                        durable[blk_idx as usize] = self.blocks[blk_idx as usize];
+                    }
+                }
+                let new_durable_digest = blake3_hex(&self.snapshot_durable_bytes());
+                if let Some(ref mut rec) = self.trace_recorder {
+                    rec.record_flush(
+                        true,
+                        new_durable_digest,
+                        &op_id,
+                        &client_id,
+                        &op_name,
+                        mount_gen,
+                    )?;
+                }
+            }
+            PersistenceProfile::DishonestDropFlushes => {
+                // Acknowledge flush to volatile server WITHOUT persisting to durable backing file!
+                let unchanged_digest = blake3_hex(&self.snapshot_durable_bytes());
+                if let Some(ref mut rec) = self.trace_recorder {
+                    rec.record_flush(
+                        false,
+                        unchanged_digest,
+                        &op_id,
+                        &client_id,
+                        &op_name,
+                        mount_gen,
+                    )?;
+                }
+            }
+            PersistenceProfile::SkipFlush => {
+                // Omit flush barrier altogether, leaving outstanding sync_debt > 0 and durable platter unchanged.
+            }
+        }
         self.dirty_blocks.clear();
         Ok(())
     }

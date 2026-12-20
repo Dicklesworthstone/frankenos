@@ -623,6 +623,39 @@ impl<D: ByteDevice> FfsdServer<D> {
         Ok(())
     }
 
+    /// `fos-x7yw` / `M20` / `FOS-INV-50`: Mount-generation-fenced abort ensuring a stale
+    /// generation can NEVER spend or abort the replacement generation's decision slot.
+    pub fn abort_private_fenced(
+        &mut self,
+        mount_gen: u64,
+        op_id: &str,
+    ) -> Result<(), FfsdError> {
+        if mount_gen != self.mount_gen {
+            return Err(FfsdError::StaleMountGeneration {
+                expected: self.mount_gen,
+                observed: mount_gen,
+            });
+        }
+        self.abort_private(op_id)
+    }
+
+    /// `fos-x7yw` / `M20` / `FOS-INV-50`: Mount-generation-fenced publication ensuring a stale
+    /// generation can NEVER spend the replacement generation's decision slot.
+    pub fn publish_private_fenced(
+        &mut self,
+        mount_gen: u64,
+        op_id: &str,
+        sync_immediately: bool,
+    ) -> Result<u64, FfsdError> {
+        if mount_gen != self.mount_gen {
+            return Err(FfsdError::StaleMountGeneration {
+                expected: self.mount_gen,
+                observed: mount_gen,
+            });
+        }
+        self.publish_private(op_id, sync_immediately)
+    }
+
     /// `fos-x7yw`: Abort a privately prepared mutation, releasing all staged reservations
     /// and leaving visible namespace completely untouched even if the preparer later resumes!
     pub fn abort_private(&mut self, op_id: &str) -> Result<(), FfsdError> {
