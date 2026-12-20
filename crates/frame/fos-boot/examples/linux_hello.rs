@@ -102,6 +102,85 @@ fn naps() -> std::io::Result<String> {
     ))
 }
 
+/// More than 2 MiB of numbers in the file itself, read-only: an xorshift
+/// sequence, made when this program is compiled (`fos-1njuo`).
+const TABLE_LEN: usize = 640 * 1024;
+#[allow(long_running_const_eval)]
+static TABLE: [u32; TABLE_LEN] = {
+    let mut table = [0; TABLE_LEN];
+    let mut x = 0x9E37_79B9u32;
+    let mut i = 0;
+    while i < TABLE_LEN {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        table[i] = x;
+        i += 1;
+    }
+    table
+};
+/// Words of a heap allocation of more than 2 MiB.
+const HEAP_WORDS: usize = 400_000;
+
+/// The sum of the table, and a hash of more than 2 MiB of heap that depends
+/// on every word of it, each word made from the table. The heap is all zero
+/// when it comes, and so is the next one after this one is given back: each
+/// is read as memory, not as what the compiler knows of `calloc`.
+fn large() -> (String, bool) {
+    let numbers = std::hint::black_box(&TABLE);
+    let table: u64 = numbers.iter().map(|&x| u64::from(x)).sum();
+    let mut heap = std::hint::black_box(vec![0u64; HEAP_WORDS]);
+    let zero = heap.iter().all(|&word| word == 0);
+    for (i, word) in heap.iter_mut().enumerate() {
+        *word = u64::from(numbers[i % TABLE_LEN]) * (i as u64 + 1);
+    }
+    let hash = heap
+        .iter()
+        .fold(0u64, |hash, &word| hash.rotate_left(5) ^ word);
+    drop(heap);
+    let again = std::hint::black_box(vec![0u64; HEAP_WORDS]);
+    let again = again.iter().all(|&word| word == 0);
+    (
+        format!("table={table} heap={hash:016x} zero={zero} again={again}"),
+        zero && again,
+    )
+}
+
+/// Numbers that depend on every step before them, in integer and in
+/// floating-point registers, with no call on the way.
+fn work() -> String {
+    let (mut whole, mut part) = (1u64, 0.5f64);
+    for _ in 0..2_000_000 {
+        whole ^= whole << 13;
+        whole ^= whole >> 7;
+        whole ^= whole << 17;
+        part = part * 3.7 * (1.0 - part) + (whole >> 60) as f64 * 1e-9;
+    }
+    format!("{whole:x} {:x}", part.to_bits())
+}
+
+/// A child that computes for ever makes no call, and still this program wakes
+/// up and kills it. Two more take turns at the same numbers as this one, and
+/// neither disturbs the other's.
+fn busy() -> std::io::Result<String> {
+    let mut child = Command::new("/data/bin/hello").arg("spin").spawn()?;
+    std::thread::sleep(Duration::from_millis(100));
+    let first = child.try_wait()?.is_none();
+    child.kill()?;
+    let signal = child.wait()?.signal();
+    let mut command = Command::new("/data/bin/hello");
+    command.arg("work").stdout(Stdio::piped());
+    let pair = [command.spawn()?, command.spawn()?];
+    let alone = work();
+    let mut same = Vec::new();
+    for child in pair {
+        same.push(child.wait_with_output()?.stdout == alone.as_bytes());
+    }
+    Ok(format!(
+        "woke first={first} killed={signal:?} same={same:?}"
+    ))
+}
+
 fn child() -> std::io::Result<()> {
     let add: u8 = std::env::var("ADD")
         .ok()
@@ -124,6 +203,13 @@ fn main() -> ExitCode {
             std::thread::sleep(Duration::from_secs(1));
             return ExitCode::from(7);
         }
+        Some("spin") => loop {
+            std::hint::spin_loop();
+        },
+        Some("work") => {
+            print!("{}", work());
+            return ExitCode::SUCCESS;
+        }
         _ => {}
     }
     let begun = Instant::now();
@@ -140,6 +226,8 @@ fn main() -> ExitCode {
     let big: Vec<u64> = (0..16_384).collect();
     let sum: u64 = big.iter().sum();
     println!("heap sum={sum} monotonic={}", Instant::now() >= begun);
+    let (large, fresh) = large();
+    println!("big: {large}");
     let own = own_file();
     match &own {
         Ok(text) => println!("own file: {text}"),
@@ -160,8 +248,13 @@ fn main() -> ExitCode {
         Ok(text) => println!("naps: {text}"),
         Err(error) => println!("naps: {error}"),
     }
-    let done = own.is_ok() && tcp.is_ok() && children.is_ok() && naps.is_ok();
-    if sum == 134_209_536 && counts.len() == 5 && done {
+    let busy = busy();
+    match &busy {
+        Ok(text) => println!("busy: {text}"),
+        Err(error) => println!("busy: {error}"),
+    }
+    let done = own.is_ok() && tcp.is_ok() && children.is_ok() && naps.is_ok() && busy.is_ok();
+    if sum == 134_209_536 && counts.len() == 5 && fresh && done {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

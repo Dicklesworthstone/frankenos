@@ -1317,11 +1317,11 @@ mod uefi_entry {
         .ok_or("reason=map_buffer_busy")??;
         let slot = frames_slot().ok_or("reason=frame_pool_taken")?;
         let frames = slot.insert(frames);
-        // The loaded program's frames, before anything else can take them. On
-        // x86_64 a fixed program's window must be these frames' own address.
-        frames
-            .carve_user(fos_boot::nucleus::LoadedWindow::FIXED.base)
-            .map_err(|_| "reason=user_run_missing")?;
+        // The loaded programs' frames, before anything else can take them.
+        // On x86_64 `free_frames` set the fixed window's hole aside first,
+        // where the firmware left nothing Frame still reaches; or no fixed
+        // program runs (`fos-1njuo`).
+        frames.carve_user().map_err(|_| "reason=user_run_missing")?;
         frames.carve_spares();
         Ok(frames)
     }

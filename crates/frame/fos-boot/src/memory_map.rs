@@ -1,4 +1,6 @@
 //! EFI 2.x §7.2.3 and §7.4.6. Only the successful exit transfers RAM.
+use core::ops::Range;
+use fos_frame_api::trap::{LOADED_BLOCKS, LoadedWindow};
 use fos_frame_mm::{BootFrames, PAGE};
 
 pub enum Exit {
@@ -41,6 +43,10 @@ struct Descriptor {
     start: u64,
     end: u64,
     usable: bool,
+    /// Memory no code reaches once the firmware has exited, but the stack
+    /// it left the loader on: free, reserved, unusable, the firmware's own
+    /// boot services memory or its sleep state.
+    unused: bool,
 }
 
 fn descriptor(bytes: &[u8]) -> Option<Descriptor> {
@@ -57,7 +63,34 @@ fn descriptor(bytes: &[u8]) -> Option<Descriptor> {
         start,
         end: start.checked_add(pages.checked_mul(PAGE)?)?,
         usable: kind == 7 && attr & 8 != 0 && attr & !0xf == 0,
+        unused: [0, 3, 4, 7, 8, 10].contains(&kind) && attr & (1 << 63) == 0,
     })
+}
+
+/// Whether nothing Frame may still reach lies in `hole` (`fos-1njuo`): the
+/// map describes every page of it, as memory no code reaches once the
+/// firmware has exited, and neither a live range nor the descriptor of the
+/// `stack` the loader runs on touches it.
+fn hole_unused(
+    map: &[u8],
+    stride: usize,
+    hole: Range<u64>,
+    live: &[Range<u64>],
+    stack: u64,
+) -> bool {
+    let spans = || map.chunks_exact(stride).filter_map(descriptor);
+    let touches = |span: &Range<u64>| span.start < hole.end && hole.start < span.end;
+    let mut at = hole.start;
+    while at < hole.end {
+        match spans().find(|span| (span.start..span.end).contains(&at)) {
+            Some(span) => at = span.end,
+            None => return false,
+        }
+    }
+    !live.iter().any(touches)
+        && spans()
+            .filter(|span| touches(&(span.start..span.end)))
+            .all(|span| span.unused && !(span.start..span.end).contains(&stack))
 }
 
 /// Validate *all* owners, including reserved and out-of-window spans. The
@@ -105,7 +138,16 @@ pub fn free_frames(
         let span = descriptor(row)?;
         (span.usable && span.end > floor).then(|| span.start.max(floor)..span.end)
     });
-    BootFrames::from_ranges(base, usable)
+    // On x86_64 a program linked at the fixed window runs in place of
+    // Frame's own map of it, so only where nothing of Frame's is: the pool
+    // lends its frames to nobody then. Elsewhere no fixed program runs. The
+    // pool is made in the caller's place, never copied on Frame's stack.
+    let fixed = LoadedWindow::FIXED.base;
+    let hole = fixed..fixed + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
+    let here = 0u8;
+    let stack = core::ptr::from_ref(&here).addr() as u64;
+    let carve = matches!(ram, BootRam::X86) && hole_unused(map, stride, hole, live, stack);
+    BootFrames::with_hole(base, usable, carve.then_some((fixed, LOADED_BLOCKS)))
 }
 
 /// Pre-`ExitBootServices` UEFI memory-map summary for OQ-60 bare-metal readiness probes.

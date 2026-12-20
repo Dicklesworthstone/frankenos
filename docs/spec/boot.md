@@ -216,7 +216,10 @@ disks:
   also talks TCP to the one service that QEMU's closed network holds for this
   disk: 300,000 bytes to a reader that starts late, the end of its side, and
   then an answer in two parts (`fos-p3cu`). It is refused on a port where
-  nobody listens and at an address that no policy allows;
+  nobody listens and at an address that no policy allows. Its file holds
+  more than 2 MiB of numbers, and it makes a heap of more than 2 MiB from
+  them, which must come all zero, then a second after it gives the first
+  back (`fos-1njuo`);
 - one with a byte of its code inverted;
 - one with half of the file;
 - an ungranted one, where the linked program runs instead.

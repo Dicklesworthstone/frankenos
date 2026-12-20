@@ -136,6 +136,46 @@ fn only_successful_exit_can_supply_frames() {
     let mut pool = free_frames(&map, 48, BootRam::X86, &[end..end + 1, end + 2..end + 3]).unwrap();
     assert_eq!(pool.census_twice(), Ok(1));
     assert_eq!(pool.allocate().unwrap().address(), 1 << 20);
+    assert_eq!(pool.hole(), None);
+
+    // fos-1njuo: on x86_64 the fixed window's hole, 4..20 MiB, leaves the
+    // pool only where the map describes all of it as memory nothing reaches
+    // once the firmware has exited. Memory 1..24 MiB, with 8..9 MiB as given.
+    let typed = |kind: u32, start: u64, pages: u64, attr: u64| {
+        let mut r = row(start, pages, attr);
+        r[0..4].copy_from_slice(&kind.to_le_bytes());
+        r
+    };
+    let mib = 1u64 << 20;
+    let runtime = 8 | 1 << 63;
+    for (middle, live, hole, census) in [
+        (Some((7, 8)), None, true, 1792),
+        (Some((10, 8)), None, true, 1792),
+        (Some((4, 8)), None, true, 1792),
+        (Some((0, 0)), None, true, 1792),
+        (Some((8, 0)), None, true, 1792),
+        (Some((4, 8)), Some(8 * mib..8 * mib + 4096), false, 5632),
+        (Some((2, 8)), None, false, 5632),
+        (Some((1, 8)), None, false, 5632),
+        (Some((6, runtime)), None, false, 5632),
+        (Some((4, runtime)), None, false, 5632),
+        (Some((9, 8)), None, false, 5632),
+        (Some((11, 1)), None, false, 5632),
+        (None, None, false, 5632),
+    ] {
+        let mut map = Vec::new();
+        map.extend_from_slice(&typed(7, 0, 8 * 256, 8));
+        if let Some((kind, attr)) = middle {
+            map.extend_from_slice(&typed(kind, 8 * mib, 256, attr));
+        }
+        map.extend_from_slice(&typed(7, 9 * mib, 15 * 256, 8));
+        let live: Vec<_> = live.into_iter().collect();
+        let mut pool = free_frames(&map, 48, BootRam::X86, &live).unwrap();
+        assert_eq!(pool.hole(), hole.then_some(4 * mib), "{middle:?} {live:?}");
+        assert_eq!(pool.census_twice(), Ok(census), "{middle:?} {live:?}");
+        let arm = free_frames(&map, 48, BootRam::ArmVirt, &live);
+        assert!(arm.is_err() || arm.unwrap().hole().is_none());
+    }
 
     // OQ-60 memory map summary accurately counts usable vs attr-flagged conventional RAM and RSDP type.
     let mut mixed = Vec::new();

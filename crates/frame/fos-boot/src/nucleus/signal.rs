@@ -834,6 +834,21 @@ pub(super) fn linux_deliver(
     handle(enter, proc, &mut context, again)
 }
 
+/// Let the process in the window go on where its time was up, after what its
+/// signals make of it (`fos-3k4gv`).
+#[inline(never)]
+pub(super) fn linux_after_tick(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+) -> Result<LoadedStop, &'static str> {
+    if !proc.is_signalled(&proc.task) {
+        return enter(LoadedStep::AfterTick);
+    }
+    let mut context = LoadedContext::ZERO;
+    linux_move(enter, LoadedStep::Context(&mut context))?;
+    handle(enter, proc, &mut context, None)
+}
+
 /// Start the handlers of the signals that wait for the process in the window,
 /// on top of `context`, and resume it there. `again` is what that has to be for
 /// a call to be made again.
@@ -1134,9 +1149,10 @@ impl Frame {
     }
 
     /// Make `context` that with which the handler starts. It keeps every other
-    /// register of the program.
+    /// register of the program, but no flag: a function expects the direction
+    /// flag clear.
     fn enter(&self, context: &mut LoadedContext) {
-        (context.pc, context.sp) = (self.pc, self.at);
+        (context.pc, context.sp, context.flags) = (self.pc, self.at, 0);
         for (number, value) in self.regs {
             context.regs[number] = value;
         }
@@ -1165,6 +1181,7 @@ impl Frame {
         }
         context.sp = word(&bytes, places.sp);
         context.pc = word(&bytes, places.pc);
+        context.flags = word(&bytes, places.flags);
         if arm {
             use linux_abi::aarch64::signal_fp::*;
             let half = |at: usize| word(&bytes, at) as u32;
@@ -1259,7 +1276,7 @@ mod tests {
                 .unwrap();
                 let mut new = old;
                 frame.enter(&mut new);
-                assert_eq!(new.pc, action.handler);
+                assert_eq!((new.pc, new.flags), (action.handler, 0));
                 assert_eq!(new.sp % 16, if arm { 0 } else { 8 });
                 let on_other = flags & SA_ONSTACK != 0;
                 assert_eq!(other.holds(new.sp), on_other);
@@ -1319,7 +1336,6 @@ mod tests {
                 assert_eq!(mask, 0xF0F0);
                 assert_eq!(OtherStack::from_wire(&wire, 0), Ok(stack));
                 let mut want = old;
-                want.flags = 0;
                 if !arm {
                     want.regs[4] = old.sp;
                     want.regs[16..].fill(0);

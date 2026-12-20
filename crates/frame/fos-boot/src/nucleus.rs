@@ -7457,8 +7457,9 @@ impl Drop for ComposedProgram<'_> {
 /// `argv[0]` [`LOADED_NAME`], no environment, `AT_RANDOM` naming 16 bytes
 /// copied from `at_random` and `AT_SYSINFO_EHDR` zero: there is no vDSO).
 /// The load bias is the window's base. Under `linux_personality` the pages
-/// between the program and the stack's guard are its anonymous memory, and
-/// the native gateway page and handles are never given to it (`FOS-INV-11`).
+/// between the program and the stack's guard are its anonymous memory, none
+/// mapped until `mmap` gives it out (`fos-1njuo`), and the native gateway
+/// page and handles are never given to it (`FOS-INV-11`).
 pub fn compose_loaded<'a>(
     file: LoadedFile<'a>,
     isa: TargetIsa,
@@ -7548,14 +7549,10 @@ fn compose_program<'a>(
         });
         pool = pool.max(segment.va_end);
     }
+    // No page of it is mapped, so no block of the window needs a run for
+    // it, until `mmap` gives it out.
     let mmap_pages = ((image_end - pool) / PAGE as u64) as u16;
     let mmap = if linux_personality && mmap_pages != 0 {
-        let slot = spans.iter_mut().find(|span| span.is_none()).ok_or(SPAN)?;
-        *slot = Some(LoadedSpan {
-            base: pool,
-            pages: usize::from(mmap_pages),
-            access: PageAccess::ReadWrite,
-        });
         (pool, mmap_pages)
     } else {
         (0, 0)
@@ -11780,6 +11777,8 @@ struct LinuxWait {
 enum LinuxWake {
     /// Its last call returned this.
     Return(u64),
+    /// Where its time was up, in the middle of its own instructions.
+    Tick,
     /// It makes this call again, once a file has what it waits for.
     Files(LoadedStop, LinuxWait),
     /// It makes this `wait4` again, once a child of its choice has ended.
@@ -11808,6 +11807,8 @@ struct LinuxEnded {
 enum LinuxTurn {
     /// The call returned this.
     Return(i64),
+    /// It made no call: its time is up.
+    Tick,
     /// The call cannot return yet.
     Wait(LinuxWake),
     /// Another process took the window, and goes on like this.
@@ -12110,7 +12111,7 @@ impl LinuxProcState {
         match wake {
             LinuxWake::Lent(_) => false,
             _ if self.is_signalled(task) => true,
-            LinuxWake::Return(_) => true,
+            LinuxWake::Return(_) | LinuxWake::Tick => true,
             LinuxWake::Files(_, wait) => {
                 wait.until.is_some_and(|at| at <= self.now)
                     || wait.files.iter().enumerate().any(|(file, &want)| {
@@ -17343,11 +17344,10 @@ fn linux_mmap<I: LoadedIo>(
     }) else {
         return Ok(-LINUX_ENOMEM);
     };
+    // A free page is mapped nowhere and all zero (`fos-1njuo`): Frame backs
+    // a block with a zero run, and `munmap` zeroes what it takes back.
     let first = last + 1 - need;
     let va = proc.task.mmap_base + (first * PAGE) as u64;
-    if let Err(errno) = linux_zero_user_pages(enter, va, need)? {
-        return Ok(errno);
-    }
     let from = ((va - proc.window_base()) / PAGE as u64) as usize;
     if let Err(errno) = linux_protect(enter, proc, from..from + need, linux_access(prot))? {
         return Ok(errno);
@@ -17379,13 +17379,17 @@ fn linux_munmap(
     if count == 0 || first.checked_add(count).is_none_or(|end| end > total) {
         return Ok(-LINUX_EINVAL);
     }
-    // The pages go back as they came, whatever the program did to them.
+    // The pages go back as they came, whatever the program did to them: all
+    // zero, and mapped nowhere. They are writable for the zeroing.
     let from = ((addr - proc.window_base()) / PAGE as u64) as usize;
     let fresh = Some(PageAccess::ReadWrite);
     if let Err(errno) = linux_protect(enter, proc, from..from + count, fresh)? {
         return Ok(errno);
     }
     if let Err(errno) = linux_zero_user_pages(enter, addr, count)? {
+        return Ok(errno);
+    }
+    if let Err(errno) = linux_protect(enter, proc, from..from + count, None)? {
         return Ok(errno);
     }
     proc.mmap_mark(first..first + count, false);
@@ -18850,6 +18854,7 @@ fn linux_go_on(
 ) -> Result<(LoadedStop, Option<bool>), &'static str> {
     match wake {
         LinuxWake::Return(ret) => Ok((signal::linux_deliver(enter, proc, ret, false)?, None)),
+        LinuxWake::Tick => Ok((signal::linux_after_tick(enter, proc)?, None)),
         LinuxWake::Files(call, wait) => {
             proc.until = wait.until;
             Ok((call, Some(gives_up)))
@@ -18870,7 +18875,14 @@ fn linux_turn(
     let (wake, next, gives_up) = match turn {
         LinuxTurn::Stopped(stop) => return Ok((stop, None)),
         LinuxTurn::Woke(wake) => return linux_go_on(enter, proc, wake, false),
-        LinuxTurn::Return(ret) => {
+        LinuxTurn::Return(_) | LinuxTurn::Tick => {
+            let wake = match turn {
+                LinuxTurn::Return(ret) => LinuxWake::Return(ret as u64),
+                _ => {
+                    proc.turn = TURN_CALLS;
+                    LinuxWake::Tick
+                }
+            };
             let mut next = None;
             if proc.next_alarm().is_some() {
                 proc.read_clock(enter, 0)?;
@@ -18882,7 +18894,7 @@ fn linux_turn(
                 }
                 next = proc.next_ready().or_else(|| proc.next_listener());
             }
-            (LinuxWake::Return(ret as u64), next, false)
+            (wake, next, false)
         }
         LinuxTurn::Wait(wake) => {
             if proc.is_signalled(&proc.task) {
@@ -19524,6 +19536,22 @@ fn run_linux_instance<I: LoadedIo>(
         }
         if fatal.is_some() {
             break Err("reason=loaded_signal");
+        }
+        if stop == LoadedStop::Tick {
+            // A program that makes no call uses its region's time all the same.
+            if calls >= GUEST_CALL_COUNT
+                || sched
+                    .region_step(RegionOp::SpendCpu(child, 1), budget)
+                    .is_err()
+            {
+                break Err("reason=loaded_accounting");
+            }
+            calls += 1;
+            match linux_turn(enter, proc, LinuxTurn::Tick) {
+                Ok(next) => (stop, again) = next,
+                Err(reason) => break Err(reason),
+            }
+            continue;
         }
         let LoadedStop::LinuxSyscall {
             root,
@@ -20741,7 +20769,7 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fos_frame_api::trap::LoadedContext;
+    use fos_frame_api::trap::{LOADED_BLOCKS, LoadedContext};
     use fos_nucleus_region::block_ring::{SimDisk, build_gpt_fixture, crc32_ieee};
     use fos_nucleus_region::net_proto::{
         TCP_ACK, TCP_RST, TcpEndpoint, TcpHeader, TcpSegment, TcpState, decode_tcp_eth_frame,
@@ -20955,7 +20983,7 @@ mod tests {
     }
 
     /// Frame's side of staging: pieces land in a window that is zero before
-    /// the first.
+    /// the first, every block of it.
     fn stage_into(
         ram: &mut Vec<u8>,
         staged: &mut bool,
@@ -20964,7 +20992,7 @@ mod tests {
     ) -> Result<LoadedStop, &'static str> {
         if !core::mem::replace(staged, true) {
             ram.clear();
-            ram.resize(LoadedWindow::BYTES, 0);
+            ram.resize(LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES, 0);
         }
         let at = (WINDOW.at(va).offset(va, src.len())).ok_or("reason=loaded_layout")?;
         ram[at..at + src.len()].copy_from_slice(src);
@@ -21474,8 +21502,8 @@ mod tests {
         };
         assert_eq!(refuse(&fixed, true), Ok(()));
         assert_eq!(refuse(&fixed, false), Err("reason=loaded_span"));
-        let last = LoadedWindow::FIXED.range().end - 0x2_0000;
-        for base in [0x20_0000, 0x3F_F000, last, 0x60_0000, WINDOW.base] {
+        let end = LoadedWindow::FIXED.range().end;
+        for base in [0x20_0000, 0x3F_F000, end - 0x2_0000, end, WINDOW.base] {
             let elsewhere = fixed_elf(&elf, base);
             assert_eq!(
                 refuse(&elsewhere, true),
@@ -21519,7 +21547,7 @@ mod tests {
         ];
         let (image, bytes) = composed_window(&elf, TargetIsa::X86_64, false, at_random_a);
         let bytes = bytes.as_slice();
-        assert_eq!(bytes.len(), LoadedWindow::BYTES);
+        assert_eq!(bytes.len(), LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES);
         let base = WINDOW.base;
         let span = |at: u64, pages, access| LoadedSpan {
             base: base + at,
@@ -21533,17 +21561,25 @@ mod tests {
             span(0x2000, 2, PageAccess::ReadWrite),
         ];
         assert_eq!(spans, segments);
-        // The same program under `Linux` also maps every page up to the
-        // stack's guard, zero, as its anonymous memory.
+        // The same program under `Linux` keeps every page up to the stack's
+        // guard, zero, as its anonymous memory, but maps none of it until
+        // `mmap` gives it out (`fos-1njuo`).
         let (linux, linux_bytes) = composed_window(&elf, TargetIsa::X86_64, true, at_random_b);
         let spans: std::vec::Vec<_> = linux.image_spans().collect();
         let pool = LOADED_WINDOW - LOADED_STACK_PAGES - 1 - 4;
-        assert_eq!(spans[..3], segments);
-        assert_eq!(spans[3..], [span(0x4000, pool, PageAccess::ReadWrite)]);
+        assert_eq!(spans, segments);
+        assert_eq!(linux.access(base + 0x4000), None, "anonymous memory");
+        assert_eq!(linux.access(linux.stack - 2 * PAGE as u64), None);
         assert_eq!(linux.access(linux.stack - 1), None, "the stack's guard");
         assert_eq!((linux.gateway, linux.stack), (0, image.stack));
-        assert_eq!(linux.page_count(), LOADED_WINDOW - 1);
+        assert_eq!(linux.page_count(), 4 + LOADED_STACK_PAGES);
+        assert_eq!(linux.blocks(WINDOW), 1 | 1 << (LOADED_BLOCKS - 1));
         assert!(linux_bytes[0x4000..][..pool * PAGE].iter().all(|&b| b == 0));
+        let budget = &mut AllocBudget::unlimited();
+        let file = LoadedFile::Memory(&elf);
+        let composed =
+            compose_loaded(file, TargetIsa::X86_64, WINDOW, true, budget, at_random_b).unwrap();
+        assert_eq!(composed.mmap, (base + 0x4000, pool as u16));
         assert_eq!(image.gateway, WINDOW.gateway);
         assert_eq!(image.entry, base + 0x1010);
         assert_eq!(image.stack_pages, LOADED_STACK_PAGES);
@@ -21590,26 +21626,23 @@ mod tests {
         let (arm_linux, arm_bytes) =
             composed_window(&arm_elf, TargetIsa::Aarch64, true, at_random_a);
         let arm_spans: std::vec::Vec<_> = arm_linux.image_spans().collect();
-        let arm_pool = pool - 1;
         let arm_tramp = arm_linux.stack - 2 * PAGE as u64;
         assert_eq!(arm_spans[..3], segments);
         assert_eq!(
             arm_spans[3..],
-            [
-                span(0x4000, arm_pool, PageAccess::ReadWrite),
-                LoadedSpan {
-                    base: arm_tramp,
-                    pages: 1,
-                    access: PageAccess::ReadExecute,
-                },
-            ]
+            [LoadedSpan {
+                base: arm_tramp,
+                pages: 1,
+                access: PageAccess::ReadExecute,
+            }]
         );
+        assert_eq!(arm_linux.access(base + 0x4000), None, "anonymous memory");
         assert_eq!(
             arm_linux.access(arm_linux.stack - 1),
             None,
             "the stack's guard"
         );
-        assert_eq!(arm_linux.page_count(), LOADED_WINDOW - 1);
+        assert_eq!(arm_linux.page_count(), 4 + 1 + LOADED_STACK_PAGES);
         let tramp_off = (arm_tramp - base) as usize;
         let tramp = signal::arm_sigreturn_trampoline().unwrap();
         assert_eq!(&arm_bytes[tramp_off..tramp_off + tramp.len()], &tramp);
@@ -21798,10 +21831,15 @@ mod tests {
         Handles(u64),
         /// A program goes on at this address, with this result or call number.
         Back(u64, u64),
+        /// A program goes on where a tick stopped it.
+        GoesOn,
     }
 
     /// Where a test's handlers start, from the program's code on.
     const HANDLER: u64 = 0x20;
+    /// Where a tick finds a test's program, and what is in its first register
+    /// and its flags. Each takes 600 ms.
+    const TICKED: (u64, u64, u64) = (0x44, 0x7717, 0xCD7);
 
     type Booted = (
         Result<(), &'static str>,
@@ -22609,6 +22647,7 @@ mod tests {
                 | LoadedStep::Remap(_)
                 | LoadedStep::Context(_)
                 | LoadedStep::ResumeAt(_)
+                | LoadedStep::AfterTick
                 | LoadedStep::Reap => return Err("reason=loaded_order"),
                 LoadedStep::Stage { va, src } => {
                     assert!(live_image.is_none());
@@ -23177,6 +23216,7 @@ mod tests {
                         let img = live_image.expect("live image on ResumeAt");
                         regs = *at;
                         seen.push(if at.pc == rx_va + HANDLER {
+                            assert_eq!(at.flags, 0);
                             if arm {
                                 assert!(
                                     img.exec_contains(at.regs[30]),
@@ -23186,12 +23226,22 @@ mod tests {
                             }
                             Seen::Handles(at.regs[if arm { 0 } else { 7 }])
                         } else {
+                            if at.pc == rx_va + TICKED.0 {
+                                assert_eq!(at.flags, TICKED.2);
+                            }
                             Seen::Back(at.pc, at.regs[0])
                         });
                     }
                     LoadedStep::AfterLinuxSyscall(ret) => {
                         assert!(live_image.is_some());
                         seen.push(Seen::Linux(ret));
+                    }
+                    LoadedStep::AfterTick => {
+                        assert!(live_image.is_some());
+                        let (pc, first, flags) = TICKED;
+                        assert_eq!((regs.pc, regs.regs[0]), (rx_va + pc, first));
+                        assert_eq!(regs.flags, flags);
+                        seen.push(Seen::GoesOn);
                     }
                     LoadedStep::Fork { slot, stack } => {
                         let img = live_image.ok_or("reason=loaded_order")?;
@@ -23266,6 +23316,11 @@ mod tests {
                     _ => return Err("reason=loaded_order"),
                 }
                 let stop = next.next().copied().ok_or("reason=script_ended")?;
+                if stop == LoadedStop::Tick {
+                    let (pc, first, flags) = TICKED;
+                    (regs.pc, regs.regs[0], regs.flags) = (rx_va + pc, first, flags);
+                    clock += 600_000_000;
+                }
                 if let LoadedStop::LinuxSyscall {
                     instruction,
                     nr,
@@ -27115,6 +27170,84 @@ mod tests {
                 p_ram[at(b_old) + 8..at(b_old) + 16],
                 10_000u64.to_le_bytes()
             );
+
+            // A program that makes no call gives way at a tick, and takes its
+            // signals there (`fos-3k4gv`). It goes on exactly where it was.
+            let tick = LoadedStop::Tick;
+            let was = Seen::Back(rx_va + TICKED.0, TICKED.1);
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    action(SIGALRM, a_plain),
+                    one(37, 1),
+                    tick,
+                    tick, // the alarm rings
+                    tick, // in the handler
+                    back,
+                    tick,
+                    exit(60, 0),
+                ],
+                false,
+                None,
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    Seen::Linux(0),
+                    Seen::Linux(0),
+                    Seen::GoesOn,
+                    Seen::Handles(SIGALRM),
+                    Seen::GoesOn,
+                    was,
+                    Seen::GoesOn,
+                    Seen::Retire,
+                ]
+            );
+            // Two that only compute take turns. One that has a child to wait for
+            // gets no turn, and a signal with no handler ends a busy one.
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    sys(57, [0; 6]),
+                    tick,          // the parent
+                    tick,          // the child
+                    kill(5, term), // the parent, whose turn goes on
+                    tick,
+                    sys(61, [5, b_st, 0, 0, 0, 0]),
+                    tick, // alone
+                    exit(60, 0),
+                ],
+                false,
+                None,
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    Seen::Fork(0, 0),
+                    Seen::Linux(5),
+                    Seen::Swap(0),
+                    Seen::Linux(0),
+                    Seen::Swap(0),
+                    Seen::GoesOn,
+                    Seen::Linux(0),
+                    Seen::Swap(0),
+                    Seen::Reap,
+                    Seen::Swap(0),
+                    Seen::GoesOn,
+                    Seen::Linux(5),
+                    Seen::GoesOn,
+                    Seen::Retire,
+                ]
+            );
+            assert_eq!(p_ram[at(b_st)..at(b_st) + 4], [term as u8, 0, 0, 0]);
 
             // `fos-uspjr`: aarch64 handlers without `SA_RESTORER` return through
             // the kernel's `ReadExecute` trampoline page, which the program cannot
