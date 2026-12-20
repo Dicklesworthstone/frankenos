@@ -1822,9 +1822,37 @@ impl ShellState {
                 stderr.push_str(&format!("touch: {f}: {e}\n"));
                 return 1;
             }
-            if self.fs_read_bytes(f).is_err()
-                && let Err(e) = self.fs_write_bytes(f, b"")
-            {
+            let res = if self.has_ext4_root() {
+                self.resolve_ext4_path_checked(f).and_then(|p| {
+                    let mut vol = self.open_ext4()?;
+                    match vol.stat(&p) {
+                        Ok(_) => Ok(()),
+                        Err(e) if e.contains("not found") || e.contains("NOT_FOUND") => {
+                            vol.write_file(&p, b"").map(|_| ())
+                        }
+                        Err(e) => Err(e),
+                    }
+                })
+            } else if self.zone_host_root.is_some() {
+                self.resolve_host_zone_path(f).and_then(|p| {
+                    match fs::symlink_metadata(&p) {
+                        Ok(_) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            fs::write(&p, b"").map_err(|w| w.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+            } else {
+                match fs::metadata(f) {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::write(f, b"").map_err(|w| w.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            if let Err(e) = res {
                 stderr.push_str(&format!("touch: {f}: {e}\n"));
                 return 1;
             }
@@ -1940,18 +1968,21 @@ impl ShellState {
                 let (src_log, _) = self.resolve_logical_and_physical(&args[0])?;
                 let (dst_log, _) = self.resolve_logical_and_physical(&args[1])?;
                 let src = self.resolve_host_zone_entry_path(&args[0], false)?;
-                let dst = if let Ok(existing_dir) = self.resolve_host_zone_path(&args[1])
-                    && existing_dir.is_dir()
-                    && let Some(base) = src_log.rsplit('/').next().filter(|s| !s.is_empty())
-                {
-                    let nested = if dst_log == "/" {
-                        format!("/{base}")
-                    } else {
-                        format!("{dst_log}/{base}")
-                    };
-                    self.resolve_host_zone_entry_path(&nested, false)?
-                } else {
-                    self.resolve_host_zone_entry_path(&args[1], false)?
+                let dst = match self.resolve_host_zone_path(&args[1]) {
+                    Ok(existing_dir) if existing_dir.is_dir() => {
+                        if let Some(base) = src_log.rsplit('/').next().filter(|s| !s.is_empty()) {
+                            let nested = if dst_log == "/" {
+                                format!("/{base}")
+                            } else {
+                                format!("{dst_log}/{base}")
+                            };
+                            self.resolve_host_zone_entry_path(&nested, false)?
+                        } else {
+                            self.resolve_host_zone_entry_path(&args[1], false)?
+                        }
+                    }
+                    Err(e) if e.contains("PERMISSION_DENIED") => return Err(e),
+                    _ => self.resolve_host_zone_entry_path(&args[1], false)?,
                 };
                 fs::rename(&src, &dst).map_err(|e| e.to_string())
             } else {
@@ -2106,7 +2137,7 @@ impl ShellState {
     }
 
     fn builtin_fos(&mut self, args: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
-        if self.zone_jail_root.is_some() {
+        if self.zone_jail_root.is_some() || self.zone_host_root.is_some() {
             // Confined zones may use jail-scoped filesystem watches and subtree path leases
             // under their own zone-scoped `ffsd` activation (`FOS-INV-10`, `FOS-INV-18`,
             // `FOS-INV-50`), while every host control-plane subcommand stays fail-closed.
@@ -8218,6 +8249,10 @@ impl ShellState {
         stdout: &mut String,
         stderr: &mut String,
     ) -> i32 {
+        if elf_bytes.len() < 20 {
+            stderr.push_str("fos zone exec: truncated ELF header\n");
+            return 126;
+        }
         let e_machine = u16::from_le_bytes([elf_bytes[18], elf_bytes[19]]);
         let host_matches = cfg!(target_os = "linux")
             && ((cfg!(target_arch = "x86_64") && e_machine == 62)
@@ -8236,7 +8271,12 @@ impl ShellState {
         let child = self.make_confined_zone_shell(rec);
         let mut mapped_args = Vec::with_capacity(cmd_args.len());
         for a in cmd_args {
-            if a.starts_with('/') || a.split('/').any(|seg| seg == "..") {
+            let needs_zone_check = a.starts_with('/')
+                || a.split('/').any(|seg| seg == "..")
+                || (!a.starts_with('-')
+                    && !a.is_empty()
+                    && (a.contains('/') || fs::symlink_metadata(host_dir.join(a)).is_ok()));
+            if needs_zone_check {
                 match child.resolve_host_zone_path(a) {
                     Ok(p) => mapped_args.push(p.display().to_string()),
                     Err(e) => {
@@ -8278,6 +8318,10 @@ impl ShellState {
         stdout: &mut String,
         stderr: &mut String,
     ) -> i32 {
+        if elf_bytes.len() < 20 {
+            stderr.push_str("fos zone exec: truncated ELF header\n");
+            return 126;
+        }
         let e_machine = u16::from_le_bytes([elf_bytes[18], elf_bytes[19]]);
         let host_matches = cfg!(target_os = "linux")
             && ((cfg!(target_arch = "x86_64") && e_machine == 62)
@@ -8300,6 +8344,18 @@ impl ShellState {
             rec.exec_count
         ));
         let _ = fs::remove_dir_all(&stage_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            if let Err(e) = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&stage_dir)
+            {
+                stderr.push_str(&format!("fos zone exec: create stage dir failed: {e}\n"));
+                return 1;
+            }
+        }
         if let Err(e) = extract_ext4_subtree(&vol, &rec.root_path, &stage_dir) {
             stderr.push_str(&format!("fos zone exec: materialize zone failed: {e}\n"));
             let _ = fs::remove_dir_all(&stage_dir);
@@ -9633,6 +9689,36 @@ mod zone_confinement_tests {
             fs::read(sub_dir.join("src.txt")).expect("read moved file"),
             b"hello-zone"
         );
+        #[cfg(unix)]
+        {
+            // Moving into an escaping directory symlink MUST return PERMISSION_DENIED
+            // without overwriting the symlink or escaping into `outside_dir`!
+            let mv_esc = sh
+                .eval_script("mv /sub/src.txt /dir_link/")
+                .expect("eval mv into escaping symlink");
+            assert_ne!(mv_esc.exit_code, 0);
+            assert!(
+                mv_esc.stderr.contains("PERMISSION_DENIED"),
+                "expected PERMISSION_DENIED on escaping mv target, got: {}",
+                mv_esc.stderr
+            );
+            assert!(sub_dir.join("src.txt").exists());
+            assert!(!outside_dir.join("src.txt").exists());
+            assert!(
+                fs::symlink_metadata(zone_dir.join("dir_link"))
+                    .expect("dir_link preserved")
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        // Host-root-only confinement (even without `zone_jail_root`) MUST still refuse host `fos`!
+        let mut host_only = ShellState::new();
+        host_only.zone_host_root = Some(zone_dir.clone());
+        let fos_denied = host_only
+            .eval_script("fos situation")
+            .expect("eval fos in host-root-only zone");
+        assert_ne!(fos_denied.exit_code, 0);
+        assert!(fos_denied.stderr.contains("PERMISSION_DENIED"));
         let rm_missing = sh
             .eval_script("rm -f /no-such-file")
             .expect("rm -f missing");

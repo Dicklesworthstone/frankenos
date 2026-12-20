@@ -267,6 +267,31 @@ fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
     let stored_ordered = ordered.commit_history(&["TOK", "TOK_LONG_TAIL_99"]);
     assert_eq!(stored_ordered, "echo [REDACTED]");
 
+    // Batch N8 regression: space-separated secret CLI flags (--token, --password, --api-key,
+    // --session-mac, Bearer) MUST be redacted while non-secret TTL flags (--key-ttl) stay visible!
+    let mut cli_flags = LineEditor::new(
+        r#"fos lease revoke --approval-token s3cr3t_tok --session-mac deadbeef --key-ttl 30m; curl -H Bearer jwt_val_99"#,
+    );
+    let stored_flags = cli_flags.commit_history(&[]);
+    assert!(!stored_flags.contains("s3cr3t_tok"));
+    assert!(!stored_flags.contains("deadbeef"));
+    assert!(!stored_flags.contains("jwt_val_99"));
+    assert!(stored_flags.contains("--approval-token [REDACTED]"));
+    assert!(stored_flags.contains("--session-mac [REDACTED]"));
+    assert!(stored_flags.contains("--key-ttl 30m"));
+    assert!(stored_flags.contains("Bearer [REDACTED]"));
+
+    // Unquoted backslash-escaped whitespace in secrets MUST NOT split and leak tail bytes!
+    let mut esc_hist =
+        LineEditor::new(r#"API_KEY=part1\ leak_tail fos lease revoke --approval-token tok1\ tok_tail"#);
+    let stored_esc = esc_hist.commit_history(&[]);
+    assert!(!stored_esc.contains("part1"));
+    assert!(!stored_esc.contains("leak_tail"));
+    assert!(!stored_esc.contains("tok1"));
+    assert!(!stored_esc.contains("tok_tail"));
+    assert!(stored_esc.contains("API_KEY=[REDACTED]"));
+    assert!(stored_esc.contains("--approval-token [REDACTED]"));
+
     // verify_completion_no_substitution MUST catch nested $(...) inside double quotes,
     // assignments, and redirections!
     assert!(verify_completion_no_substitution(r#"echo "$(echo PWNED)""#).is_err());
@@ -1445,6 +1470,70 @@ fn fos_sh_ext4_volume_corrupt_inode_extent_and_append_fail_closed() {
         u32::from_le_bytes(post_bytes[cb_off + 24..cb_off + 28].try_into().unwrap()),
         dir_b
     );
+
+    // 6. Batch N8 ext4_volume parity regressions:
+    // (a) Sparse ext4 file (hole at logical_block 0, extent at logical_block 1) preserves zero hole.
+    let mut sparse_vol = Ext4Volume::format_memory(64, "sh-sparse").expect("format sparse");
+    let s_ino = sparse_vol
+        .write_file("/sparse.bin", b"SH-SPARSE-16BYTE")
+        .expect("write sparse");
+    let mut s_bytes = sparse_vol.to_bytes();
+    let s_ioff =
+        (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + ((s_ino as usize) - 1) * EXT4_INODE_SIZE;
+    s_bytes[s_ioff + 0x04..s_ioff + 0x08]
+        .copy_from_slice(&((BLOCK_SIZE + 16) as u32).to_le_bytes());
+    s_bytes[s_ioff + 0x34..s_ioff + 0x38].copy_from_slice(&1u32.to_le_bytes());
+    let v_sparse = Ext4Volume::open_bytes(&s_bytes).expect("open sparse");
+    let sparse_data = v_sparse.read_file("/sparse.bin").expect("read sparse");
+    assert_eq!(sparse_data.len(), BLOCK_SIZE + 16);
+    assert!(sparse_data[..BLOCK_SIZE].iter().all(|&b| b == 0));
+    assert_eq!(&sparse_data[BLOCK_SIZE..], b"SH-SPARSE-16BYTE");
+
+    // (b) Unsorted/overlapping extents fail closed.
+    let mut overlap_bytes = s_bytes.clone();
+    overlap_bytes[s_ioff + 0x2A..s_ioff + 0x2C].copy_from_slice(&2u16.to_le_bytes());
+    let s_phys = u32::from_le_bytes(
+        overlap_bytes[s_ioff + 0x3C..s_ioff + 0x40]
+            .try_into()
+            .unwrap(),
+    );
+    overlap_bytes[s_ioff + 0x40..s_ioff + 0x44].copy_from_slice(&0u32.to_le_bytes());
+    overlap_bytes[s_ioff + 0x44..s_ioff + 0x46].copy_from_slice(&1u16.to_le_bytes());
+    overlap_bytes[s_ioff + 0x46..s_ioff + 0x48].copy_from_slice(&0u16.to_le_bytes());
+    overlap_bytes[s_ioff + 0x48..s_ioff + 0x4C].copy_from_slice(&s_phys.to_le_bytes());
+    let v_overlap = Ext4Volume::open_bytes(&overlap_bytes).expect("open overlap");
+    assert!(v_overlap.read_file("/sparse.bin").is_err());
+
+    // (c) `open_bytes` rejects unsupported incompat flags and mismatched BGDT layout.
+    let mut bad_incompat = sparse_vol.to_bytes();
+    bad_incompat[1024 + 0x60..1024 + 0x64].copy_from_slice(&0x0001_0042u32.to_le_bytes());
+    assert!(Ext4Volume::open_bytes(&bad_incompat).is_err());
+    let mut bad_bgdt = sparse_vol.to_bytes();
+    bad_bgdt[BLOCK_SIZE + 0x08..BLOCK_SIZE + 0x0C].copy_from_slice(&99u32.to_le_bytes());
+    assert!(Ext4Volume::open_bytes(&bad_bgdt).is_err());
+
+    // (d) `fsck_validate` rejects duplicate directory entry names, and same-inode `rename`
+    //     does not free the live inode!
+    let mut dup_vol = Ext4Volume::format_memory(64, "sh-dup").expect("format dup");
+    dup_vol.write_file("/alpha", b"1").expect("alpha");
+    dup_vol.write_file("/beta", b"2").expect("beta");
+    let r_off = (FIRST_DATA_BLOCK_NUM as usize) * BLOCK_SIZE;
+    let mut dup_bytes = dup_vol.to_bytes();
+    dup_bytes[r_off + 40 + 6] = 5;
+    dup_bytes[r_off + 40 + 8..r_off + 40 + 13].copy_from_slice(b"alpha");
+    assert!(
+        Ext4Volume::open_bytes(&dup_bytes)
+            .expect("open dup")
+            .fsck_validate()
+            .is_err()
+    );
+    let mut same_bytes = dup_vol.to_bytes();
+    let alpha_ino = u32::from_le_bytes(same_bytes[r_off + 24..r_off + 28].try_into().unwrap());
+    same_bytes[r_off + 40..r_off + 44].copy_from_slice(&alpha_ino.to_le_bytes());
+    let mut v_same = Ext4Volume::open_bytes(&same_bytes).expect("open same");
+    v_same.rename("/alpha", "/beta").expect("same-inode rename");
+    assert_eq!(v_same.read_file("/alpha").expect("alpha"), b"1");
+    assert_eq!(v_same.read_file("/beta").expect("beta"), b"1");
 }
 
 #[test]

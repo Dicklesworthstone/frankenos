@@ -203,6 +203,7 @@ impl InodeDisk {
                     "unsupported ext4 extent header depth={depth} entries={entries} max={max_entries}"
                 ));
             }
+            let mut prev_logical_end = 0u32;
             for idx in 0..entries {
                 let off = eb + 12 + idx * 12;
                 let logical_block = get_u32(buf, off);
@@ -212,9 +213,16 @@ impl InodeDisk {
                 if start_hi != 0 || len == 0 || len > EXT4_MAX_INIT_EXTENT_LEN {
                     return Err("invalid extent start_hi, zero length, or unwritten extent".into());
                 }
+                let Some(logical_end) = logical_block.checked_add(u32::from(len)) else {
+                    return Err("extent logical block range overflows u32".into());
+                };
+                if logical_block < prev_logical_end {
+                    return Err("ext4 extents are unsorted or overlapping".into());
+                }
                 if phys_start.checked_add(u32::from(len)).is_none() {
                     return Err("extent physical block range overflows u32".into());
                 }
+                prev_logical_end = logical_end;
                 extents.push(Extent {
                     logical_block,
                     len,
@@ -323,15 +331,33 @@ impl Ext4Volume {
         let log_block_size = get_u32(sb, 0x18);
         let sb_blocks = get_u32(sb, 0x04);
         let sb_inodes = get_u32(sb, 0x00);
+        let first_data_block = get_u32(sb, 0x14);
+        let blocks_per_group = get_u32(sb, 0x20);
+        let inodes_per_group = get_u32(sb, 0x28);
         let inode_size = usize::from(get_u16(sb, 0x58));
+        let feature_incompat = get_u32(sb, 0x60);
+        let supported_incompat = EXT4_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_EXTENTS;
         if log_block_size != 2
+            || first_data_block != 0
             || sb_blocks != block_count
             || sb_inodes != EXT4_INODES_PER_GROUP
+            || blocks_per_group != EXT4_BLOCKS_PER_GROUP
+            || inodes_per_group != EXT4_INODES_PER_GROUP
             || inode_size != EXT4_INODE_SIZE
+            || (feature_incompat & !supported_incompat) != 0
         {
             return Err(format!(
-                "unsupported ext4 geometry blocks={sb_blocks}/{block_count} inodes={sb_inodes} log_bs={log_block_size} isize={inode_size}"
+                "unsupported ext4 geometry blocks={sb_blocks}/{block_count} inodes={sb_inodes} log_bs={log_block_size} isize={inode_size} incompat={feature_incompat:#x}"
             ));
+        }
+        let bg = &blocks[BGDT_BLOCK as usize];
+        if get_u32(bg, 0x00) != BLOCK_BITMAP_BLOCK
+            || get_u32(bg, 0x04) != INODE_BITMAP_BLOCK
+            || get_u32(bg, 0x08) != INODE_TABLE_START_BLOCK
+        {
+            return Err(
+                "unsupported ext4 BGDT block bitmap, inode bitmap, or inode table layout".into(),
+            );
         }
         let wtime = get_u32(sb, 0x30).max(DETERMINISTIC_EPOCH);
         Ok(Self {
@@ -1187,16 +1213,23 @@ impl Ext4Volume {
                 "inode {ino} size {total} exceeds volume capacity {max_bytes}"
             ));
         }
-        let mut out = Vec::with_capacity(total);
-        for blk_num in inode.phys_blocks() {
-            if out.len() >= total {
-                break;
+        let mut out = vec![0u8; total];
+        for ext in &inode.extents {
+            for off in 0..u32::from(ext.len) {
+                let Some(byte_start) = usize::try_from(ext.logical_block + off)
+                    .ok()
+                    .and_then(|b| b.checked_mul(BLOCK_SIZE))
+                else {
+                    continue;
+                };
+                if byte_start >= total {
+                    break;
+                }
+                let take = (total - byte_start).min(BLOCK_SIZE);
+                let phys_blk = (ext.phys_start + off) as usize;
+                out[byte_start..byte_start + take]
+                    .copy_from_slice(&self.blocks[phys_blk][..take]);
             }
-            let take = (total - out.len()).min(BLOCK_SIZE);
-            out.extend_from_slice(&self.blocks[blk_num as usize][..take]);
-        }
-        if out.len() < total {
-            out.resize(total, 0);
         }
         Ok(out)
     }
@@ -1314,6 +1347,10 @@ impl Ext4Volume {
             None
         };
         let replaced_dst = if let Some(existing_dst) = self.lookup_in_dir(dst_parent, dst_name)? {
+            if existing_dst.ino == src_entry.ino {
+                // POSIX rename(2): if old and new refer to the same inode, do nothing.
+                return Ok(());
+            }
             if existing_dst.kind == EntryKind::Directory {
                 return Err(format!("cannot overwrite existing directory `{dst}`"));
             }
@@ -1398,7 +1435,16 @@ impl Ext4Volume {
             if !inode.is_dir() {
                 return Err(format!("expected directory inode {dir_ino}"));
             }
-            for blk in inode.phys_blocks() {
+            let dir_pblocks = inode.phys_blocks();
+            if u32::try_from(dir_pblocks.len() * (BLOCK_SIZE / 512)).unwrap_or(u32::MAX)
+                != inode.blocks_512
+            {
+                return Err(format!("directory inode {dir_ino} i_blocks_lo mismatch"));
+            }
+            if (inode.size as usize) != dir_pblocks.len() * BLOCK_SIZE {
+                return Err(format!("directory inode {dir_ino} size mismatch"));
+            }
+            for blk in dir_pblocks {
                 if blk < FIRST_DATA_BLOCK_NUM || blk >= self.block_count {
                     return Err(format!(
                         "directory inode {dir_ino} references out-of-range block {blk}"
@@ -1411,7 +1457,14 @@ impl Ext4Volume {
             let entries = self.read_dir_entries_from_inode(dir_ino)?;
             let mut saw_dot = false;
             let mut saw_dotdot = false;
+            let mut seen_names: BTreeSet<String> = BTreeSet::new();
             for e in entries {
+                if !seen_names.insert(e.name.clone()) {
+                    return Err(format!(
+                        "duplicate directory entry `{}` in inode {dir_ino}",
+                        e.name
+                    ));
+                }
                 if e.name == "." {
                     if e.ino != dir_ino {
                         return Err("bad `.` target".into());

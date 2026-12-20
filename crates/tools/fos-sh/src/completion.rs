@@ -293,8 +293,12 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
+    let mut redact_next = false;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
+            if matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
+                redact_next = false;
+            }
             out.push(bytes[i] as char);
             i += 1;
             continue;
@@ -315,6 +319,9 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
                 i += 1;
             } else if b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'(' | b')') {
                 break;
+            } else if b == b'\\' && i + 1 < bytes.len() {
+                let ch = line[i + 1..].chars().next().unwrap_or('\0');
+                i += 1 + ch.len_utf8();
             } else if b == b'\'' || b == b'"' {
                 quote = Some(b);
                 i += 1;
@@ -324,16 +331,39 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
             }
         }
         let tok = &line[tok_start..i];
+        if redact_next {
+            redact_next = false;
+            if !tok.starts_with("--") {
+                out.push_str("[REDACTED]");
+                continue;
+            }
+        }
         if let Some((k, _)) = tok.split_once('=') {
             let ku = k.to_ascii_uppercase();
-            if ku.contains("SECRET")
-                || ku.contains("TOKEN")
-                || ku.contains("PASSWORD")
-                || ku.contains("KEY")
+            if !ku.contains("TTL")
+                && (ku.contains("SECRET")
+                    || ku.contains("TOKEN")
+                    || ku.contains("PASSWORD")
+                    || ku.contains("KEY")
+                    || ku.contains("SESSION-MAC")
+                    || ku.contains("SESSION_MAC"))
             {
                 out.push_str(k);
                 out.push_str("=[REDACTED]");
                 continue;
+            }
+        } else {
+            let ku = tok.to_ascii_uppercase();
+            let is_secret_flag = tok.starts_with("--")
+                && !ku.contains("TTL")
+                && (ku.contains("SECRET")
+                    || ku.contains("TOKEN")
+                    || ku.contains("PASSWORD")
+                    || ku.contains("KEY")
+                    || ku.contains("SESSION-MAC")
+                    || ku.contains("SESSION_MAC"));
+            if is_secret_flag || tok.eq_ignore_ascii_case("bearer") {
+                redact_next = true;
             }
         }
         out.push_str(tok);
