@@ -241,10 +241,24 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed lab09 summary")
             if (
-                type(summary["passed"]) is not int
+                summary["run"] != run
+                or not isinstance(summary["attempt"], str)
+                or not re.fullmatch(r"fos-lab09-[\w-]+", summary["attempt"])
+                or not isinstance(summary["tree"], str)
+                or not re.fullmatch(source_re, summary["tree"])
+                or summary["embedding"] != EMBEDDING
+                or summary["target"] != TARGET
+                or summary["fixture"] != expected_fixture
+                or summary["replay_cmd"] != REPLAY_CMD
+                or type(summary["passed"]) is not int
                 or type(summary["expected"]) is not int
                 or summary["passed"] != 0
                 or summary["expected"] != count
+                or summary["failed"] != []
+                or summary["duplicates"] != []
+                or summary["foreign"] != []
+                or not isinstance(summary["unrun"], list)
+                or not all(isinstance(u, str) for u in summary["unrun"])
             ):
                 raise ValueError("forged lab09 summary for zero rows")
         return False

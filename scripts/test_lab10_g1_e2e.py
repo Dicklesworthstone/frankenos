@@ -372,11 +372,56 @@ class Lab10G1UnitTests(unittest.TestCase):
         res = lab10_g1.verify_m7_lean()
         if res["status"] == "did-not-run":
             self.assertIn("lean not found", res.get("reason", ""))
-        else:
-            self.assertEqual(res["status"], "passed", res)
-            self.assertEqual(res["positive_exit"], 0)
-            self.assertTrue(res["positive_sorry_free"])
-            self.assertTrue(res["negative_downward_flow_rejected"])
+            return
+        self.assertEqual(res["status"], "passed", res)
+        self.assertEqual(res["positive_exit"], 0)
+        self.assertTrue(res["positive_sorry_free"])
+        self.assertTrue(res["positive_axioms_clean"])
+        self.assertTrue(res["negative_downward_flow_rejected"])
+
+        # Regression controls: empty file, permissive `flowsTo := true`, custom axiom, and missing path.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            missing = lab10_g1.verify_m7_lean(tmp / "missing.lean")
+            self.assertEqual(missing["status"], "did-not-run")
+
+            empty = tmp / "empty.lean"
+            empty.write_text("", encoding="utf-8")
+            empty_res = lab10_g1.verify_m7_lean(empty)
+            self.assertEqual(empty_res["status"], "failed", empty_res)
+            self.assertFalse(empty_res["positive_axioms_clean"])
+            self.assertFalse(empty_res["negative_downward_flow_rejected"])
+
+            orig = (lab10_g1.MODELS_DIR / "M7_labels.lean").read_text(encoding="utf-8")
+            permissive = tmp / "permissive.lean"
+            permissive.write_text(
+                orig.replace(
+                    "def flowsTo (src dst : Label) : Bool :=\n  (src.bits &&& dst.bits) == src.bits",
+                    "def flowsTo (_src _dst : Label) : Bool := true",
+                ),
+                encoding="utf-8",
+            )
+            perm_res = lab10_g1.verify_m7_lean(permissive)
+            self.assertEqual(perm_res["status"], "failed", perm_res)
+            self.assertFalse(perm_res["negative_downward_flow_rejected"])
+
+            cheated = tmp / "cheated.lean"
+            cheated.write_text(
+                orig.replace(
+                    "theorem join_comm (a b : Label) : join a b = join b a := by\n"
+                    "  cases a with | mk ab =>\n"
+                    "  cases b with | mk bb =>\n"
+                    "  simp [join]\n"
+                    "  revert ab bb\n"
+                    "  decide",
+                    "axiom cheat_join_comm (a b : Label) : join a b = join b a\n"
+                    "theorem join_comm (a b : Label) : join a b = join b a := cheat_join_comm a b",
+                ),
+                encoding="utf-8",
+            )
+            cheat_res = lab10_g1.verify_m7_lean(cheated)
+            self.assertEqual(cheat_res["status"], "failed", cheat_res)
+            self.assertFalse(cheat_res["positive_axioms_clean"])
 
 
 def main() -> int:

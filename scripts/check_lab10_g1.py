@@ -137,27 +137,100 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+_M7_REQUIRED_THEOREMS = (
+    "FosLabelAlgebra.join_comm",
+    "FosLabelAlgebra.join_idem",
+    "FosLabelAlgebra.join_assoc",
+    "FosLabelAlgebra.incomparable_lub_symmetric",
+    "FosLabelAlgebra.downward_flow_requires_declassify",
+)
+_LEAN_ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+
+def _display_model_path(model_path: Path) -> str:
+    try:
+        return model_path.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return model_path.name
+
+
+def _check_m7_axioms_output(text: str) -> bool:
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        for thm in _M7_REQUIRED_THEOREMS:
+            no_ax = f"'{thm}' does not depend on any axioms"
+            if line == no_ax:
+                seen.add(thm)
+                break
+            prefix = f"'{thm}' depends on axioms: ["
+            if line.startswith(prefix) and line.endswith("]"):
+                inner = line[len(prefix) : -1].strip()
+                axioms = [a.strip() for a in inner.split(",") if a.strip()]
+                if any(a not in _LEAN_ALLOWED_AXIOMS for a in axioms):
+                    return False
+                seen.add(thm)
+                break
+    return seen == set(_M7_REQUIRED_THEOREMS)
+
+
 def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str, Any]:
-    """Run real Lean 4 type-checking on M7_labels.lean plus a seeded downward-flow rejection control."""
+    """Run real Lean 4 type-checking on M7_labels.lean plus positive/axiom and downward-flow controls."""
+    display_path = _display_model_path(model_path)
     lean_bin = shutil.which("lean")
     if not lean_bin or not Path(lean_bin).exists():
         return {
             "status": "did-not-run",
             "reason": "lean not found on PATH",
-            "model_path": model_path.relative_to(ROOT).as_posix(),
+            "model_path": display_path,
+        }
+    if not model_path.is_file():
+        return {
+            "status": "did-not-run",
+            "reason": "model file not found",
+            "model_path": display_path,
         }
     ver_proc = subprocess.run([lean_bin, "--version"], capture_output=True, text=True, check=False, timeout=15)
     version_line = (ver_proc.stdout.splitlines() or ["unknown"])[0].strip()
 
+    raw_src = model_path.read_text(encoding="utf-8")
     pos = subprocess.run([lean_bin, str(model_path)], capture_output=True, text=True, check=False, timeout=60)
     pos_text = pos.stdout + "\n" + pos.stderr
-    pos_ok = pos.returncode == 0 and "sorry" not in pos_text.lower()
+    sorry_free = "sorry" not in pos_text.lower()
+
+    # Positive witness & axiom audit: verify allowed upward `.direct` flow type-checks and all
+    # required theorems exist without `sorryAx` or custom axioms (defeats empty/stub files).
+    witness_lines = [
+        raw_src,
+        "",
+        "example : FosLabelAlgebra.FlowStep FosLabelAlgebra.Public FosLabelAlgebra.Alpha :=",
+        "  .direct FosLabelAlgebra.Public FosLabelAlgebra.Alpha (by decide)",
+        *(f"#print axioms {thm}" for thm in _M7_REQUIRED_THEOREMS),
+        "",
+    ]
+    witness = subprocess.run(
+        [lean_bin, "--stdin"],
+        input="\n".join(witness_lines),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    witness_text = witness.stdout + "\n" + witness.stderr
+    axioms_clean = (
+        witness.returncode == 0
+        and "sorry" not in witness_text.lower()
+        and _check_m7_axioms_output(witness_text)
+    )
+    pos_ok = pos.returncode == 0 and sorry_free and axioms_clean
 
     # Seeded negative control: attempting an unauthorized downward `.direct` flow from Alpha -> Public
-    # MUST be rejected by Lean's type-checker!
+    # with the exact 3-argument constructor signature MUST be refuted by `decide` on
+    # `flowsTo Alpha Public = true` (not rejected due to arity/syntax/unknown-identifier errors!).
     neg_src = (
-        model_path.read_text(encoding="utf-8")
-        + "\nexample : FosLabelAlgebra.FlowStep FosLabelAlgebra.Alpha FosLabelAlgebra.Public := .direct (by decide)\n"
+        raw_src
+        + "\nexample : FosLabelAlgebra.FlowStep FosLabelAlgebra.Alpha FosLabelAlgebra.Public :=\n"
+        + "  .direct FosLabelAlgebra.Alpha FosLabelAlgebra.Public (by decide)\n"
     )
     neg = subprocess.run(
         [lean_bin, "--stdin"],
@@ -167,16 +240,23 @@ def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str
         check=False,
         timeout=60,
     )
-    neg_rejected = neg.returncode != 0
+    neg_text = neg.stdout + "\n" + neg.stderr
+    neg_rejected = (
+        neg.returncode != 0
+        and "Tactic `decide` proved that the proposition" in neg_text
+        and "FosLabelAlgebra.flowsTo FosLabelAlgebra.Alpha FosLabelAlgebra.Public = true" in neg_text
+        and "is false" in neg_text
+    )
 
     ok = pos_ok and neg_rejected
     return {
         "status": "passed" if ok else "failed",
         "lean_version": version_line,
-        "model_path": model_path.relative_to(ROOT).as_posix(),
+        "model_path": display_path,
         "model_sha256": sha256_file(model_path),
         "positive_exit": pos.returncode,
-        "positive_sorry_free": "sorry" not in pos_text.lower(),
+        "positive_sorry_free": sorry_free,
+        "positive_axioms_clean": axioms_clean,
         "negative_downward_flow_rejected": neg_rejected,
         "negative_exit": neg.returncode,
     }

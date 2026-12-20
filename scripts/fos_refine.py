@@ -342,8 +342,9 @@ def run_lt0(case, jar_path):
 def run_lab11(report, jar_path):
     source, boundaries = lab11_query(report)
     result = execute("LAB.11", report, jar_path, source, boundaries)
-    if result["status"] == "passed":
-        # Agreement with a changed model cannot override the hand-worked vector.
+    if result["status"] in ("passed", "did-not-run"):
+        # Agreement with a changed model (or an unavailable TLC tool) cannot override
+        # the hand-worked vector: invalid traces must always fail closed.
         try:
             oracle.validate_trace(report, report["page_size"])
         except Invalid as exc:

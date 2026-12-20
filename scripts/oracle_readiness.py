@@ -201,10 +201,25 @@ def inspect_output(rc, stdout, stderr, canary, unit, page, replays):
     return report
 
 
-def execute_case(binary, unit, page, replays, event):
+def _raw_contains(blob, needle: bytes) -> bool:
+    if not blob:
+        return False
+    if isinstance(blob, str):
+        blob = blob.encode("utf-8", errors="replace")
+    return needle in blob
+
+
+def execute_case(binary, unit, page, replays, event, gate_canary=None):
     args = [unit] if unit == "lab11-trace" else ["lab04-row", unit]
     command = [str(binary), *args, "--page-size", str(page)]
     canary = f"CANARY_{uuid.uuid4().hex}"
+    needles = [canary.encode("utf-8")]
+    if gate_canary:
+        needles.append(gate_canary.encode("utf-8"))
+    child_env = dict(os.environ)
+    child_env.pop("FOS_LAB04_RUN", None)
+    child_env["FOS_LAB11_CANARY_TOKEN"] = canary
+    child_env["FOS_LAB04_CANARY_TOKEN"] = canary
     event.update(replay_cmd=shlex.join(command), first_divergence=None,
                  expected=dict(exit=2 if page == 8192 else 0, unit=unit, page_size=page),
                  observed={}, leaked_canary=False)
@@ -216,11 +231,12 @@ def execute_case(binary, unit, page, replays, event):
     event["fixture"] = digest(json.dumps(event["expected"], sort_keys=True).encode())
     start = time.monotonic()
     try:
-        result = subprocess.run(command, capture_output=True, timeout=30,
-                                env=dict(os.environ, FOS_LAB11_CANARY_TOKEN=canary,
-                                         FOS_LAB04_CANARY_TOKEN=canary))
-        event["leaked_canary"] = any(canary.encode() in s for s in (result.stdout, result.stderr))
+        result = subprocess.run(command, capture_output=True, timeout=30, env=child_env)
+        leaked = any(_raw_contains(s, n) for s in (result.stdout, result.stderr) for n in needles)
+        event["leaked_canary"] = leaked
         event["observed"].update(exit=result.returncode, stdout_sha256=digest(result.stdout))
+        if leaked:
+            raise Invalid("canary leaked")
         report = inspect_output(result.returncode, result.stdout, result.stderr, canary.encode(),
                                 unit, page, replays)
         # Only a report checked against the closed vocabulary may reach the log.
@@ -230,7 +246,14 @@ def execute_case(binary, unit, page, replays, event):
         event.update(status="failed", first_divergence=str(exc), first_mismatch_step=exc.step or None)
     except Unavailable as exc:
         event.update(status="did-not-run", first_divergence=str(exc))
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired as exc:
+        leaked = any(_raw_contains(s, n) for s in (exc.stdout, exc.stderr) for n in needles)
+        event["leaked_canary"] = leaked
+        if leaked:
+            event.update(status="failed", first_divergence="canary leaked")
+        else:
+            event.update(status="did-not-run", first_divergence="reporter unavailable or timed out")
+    except OSError:
         event.update(status="did-not-run", first_divergence="reporter unavailable or timed out")
     event["elapsed_ms"] = int((time.monotonic() - start) * 1000)
 
@@ -239,11 +262,14 @@ def run_suite(lab, cases, args):
     run_id = f"{lab}-{uuid.uuid4().hex}"
     binary = args.bin.resolve()
     binary_hash = digest(binary.read_bytes()) if binary.is_file() else None
+    raw_lab04_run = os.getenv("FOS_LAB04_RUN") if lab == "lab04" else None
+    gate_run = str(uuid.UUID(raw_lab04_run)) if raw_lab04_run else None
+    gate_canary = hashlib.sha256(gate_run.encode("utf-8")).hexdigest() if gate_run else None
     events, replays = [], {}
     for i, (name, unit, page) in enumerate(cases, 1):
         event = dict(run=run_id, attempt=1, case=name, step=i, tree=args.tree,
                      binary_sha256=binary_hash, embedding="Simulated")
-        execute_case(binary, unit, page, replays, event)
+        execute_case(binary, unit, page, replays, event, gate_canary=gate_canary)
         events.append(event)
 
     refinements = []
@@ -255,28 +281,46 @@ def run_suite(lab, cases, args):
             else:
                 result = dict(status="did-not-run", reason="no verified trace")
             refinements.append(dict(result, page_size=page))
-    if binary_hash and digest(binary.read_bytes()) != binary_hash:
-        raise Invalid("reporter changed during run")
-    events_path = args.events
-    if events_path is None:
-        scratch = tempfile.mkdtemp(prefix=f"{lab}-e2e-", dir=os.environ.get("BIG_SCRATCH"))
-        events_path = Path(scratch) / "events.jsonl"
-    events_path.parent.mkdir(parents=True, exist_ok=True)
-    with events_path.open("x", encoding="utf-8") as out:
-        for event in events:
-            print(json.dumps(event, sort_keys=True), file=out)
+    if binary_hash:
+        try:
+            after_hash = digest(binary.read_bytes())
+        except OSError as exc:
+            raise Invalid("reporter vanished during run") from exc
+        if after_hash != binary_hash:
+            raise Invalid("reporter changed during run")
+    if gate_canary:
+        for ev in events:
+            if gate_canary in json.dumps(ev):
+                ev["leaked_canary"] = True
+                ev["status"] = "failed"
+                if not ev.get("first_divergence"):
+                    ev["first_divergence"] = "canary leaked"
     statuses = [e["status"] for e in events]
     all_statuses = statuses + [r["status"] for r in refinements]
-    status = ("failed" if "failed" in all_statuses else
-              "did-not-run" if "did-not-run" in all_statuses else "passed")
-    raw_lab04_run = os.getenv("FOS_LAB04_RUN") if lab == "lab04" else None
-    if raw_lab04_run:
+    if "failed" in all_statuses or not all(s in ("passed", "did-not-run") for s in all_statuses):
+        status = "failed"
+    elif "did-not-run" in all_statuses:
+        status = "did-not-run"
+    else:
+        status = "passed"
+    events_path = args.events
+    try:
+        if events_path is None:
+            scratch = tempfile.mkdtemp(prefix=f"{lab}-e2e-", dir=os.environ.get("BIG_SCRATCH"))
+            events_path = Path(scratch) / "events.jsonl"
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        with events_path.open("x", encoding="utf-8") as out:
+            for event in events:
+                print(json.dumps(event, sort_keys=True), file=out)
+    except OSError:
+        if status == "failed":
+            raise Invalid("failed run could not write events")
+        raise
+    if gate_run:
         import lab04_evidence as lab04_ev
-        gate_run = str(uuid.UUID(raw_lab04_run))
         gate_tree = os.getenv("RCH_BUILD_SOURCE") or args.tree
         gate_fixture = lab04_ev.fixture_digest()
         gate_attempt = f"fos-lab04-{uuid.uuid4().hex[:12]}"
-        gate_canary = hashlib.sha256(gate_run.encode("utf-8")).hexdigest()
         sens_passed = 0
         for idx, ((name, unit, page), ev) in enumerate(zip(cases, events, strict=True), 1):
             is_sens = unit in CONTROLS
@@ -290,10 +334,12 @@ def run_suite(lab, cases, args):
                     faults = []
             else:
                 faults = []
-            matched = ev["status"] == "passed" and not ev.get("leaked_canary", False)
+            leaked = bool(ev.get("leaked_canary", False)) or (
+                gate_canary is not None and gate_canary in json.dumps(ev)
+            )
+            matched = ev["status"] == "passed" and not leaked
             if is_sens and matched:
                 sens_passed += 1
-            leaked = bool(ev.get("leaked_canary", False)) or (gate_canary in json.dumps(ev))
             row = dict(
                 run=gate_run,
                 attempt=gate_attempt,
@@ -309,7 +355,7 @@ def run_suite(lab, cases, args):
                 fixture=gate_fixture,
                 expected=0,
                 observed=obs_rep.get("exit") if type(obs_rep.get("exit")) is int else 2,
-                matched=matched and not leaked,
+                matched=matched,
                 first_divergence=ev.get("first_divergence"),
                 leaked_canary=leaked,
                 elapsed_ms=int(ev.get("elapsed_ms", 0)),
@@ -324,10 +370,10 @@ def run_suite(lab, cases, args):
             target=lab04_ev.TARGET,
             fixture=gate_fixture,
             expected=len(cases),
-            passed=statuses.count("passed"),
+            passed=sum(1 for e in events if e["status"] == "passed" and not e.get("leaked_canary", False)),
             sensitivity_passed=sens_passed,
-            failed=[e["case"] for e in events if e["status"] == "failed"],
-            unrun=[e["case"] for e in events if e["status"] == "did-not-run"],
+            failed=[e["case"] for e in events if e["status"] == "failed" or e.get("leaked_canary", False)],
+            unrun=[e["case"] for e in events if e["status"] == "did-not-run" and not e.get("leaked_canary", False)],
             duplicates=[],
             foreign=[],
             replay_cmd=lab04_ev.REPLAY_CMD,

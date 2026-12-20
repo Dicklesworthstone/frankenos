@@ -145,16 +145,34 @@ def complete(log, manifest, decode, interrupted):
     count = len(CASES)
     if not lines or not count:
         if summary is not None:
+            expected_unrun = [case for case, _, _ in CASES]
             if (
                 not isinstance(summary, dict)
+                or set(summary.keys()) != {
+                    "run", "attempt", "tree", "embedding", "expected", "passed",
+                    "failed", "unrun", "duplicates", "foreign", "events", "replay_cmd",
+                }
+                or summary.get("run") != run
+                or not isinstance(summary.get("attempt"), str)
+                or not re.fullmatch(r"fos-gov09-e2e-[\w-]+", summary["attempt"])
+                or not isinstance(summary.get("tree"), str)
+                or not re.fullmatch(source, summary["tree"])
+                or summary.get("embedding") != "Static"
                 or type(summary.get("passed")) is not int
                 or summary.get("passed") != 0
                 or type(summary.get("expected")) is not int
                 or summary.get("expected") != count
+                or summary.get("failed") != []
+                or summary.get("unrun") != expected_unrun
+                or summary.get("duplicates") != []
+                or summary.get("foreign") != []
+                or summary.get("events") != "events.jsonl"
+                or summary.get("replay_cmd") != REPLAY
             ):
                 raise ValueError("forged MIR summary for zero rows")
         return False
     receipts, seen = {}, set()
+    deferred_prior = []
     identity = None
     exact = len(lines) == count and summary is not None
     for position, line in enumerate(lines, 1):
@@ -184,8 +202,14 @@ def complete(log, manifest, decode, interrupted):
                 or not set(tokens.split()) <= set(row["reason"].split(","))
                 or not diagnostic(case, code, tokens, row["diagnostic"], receipts)):
             raise ValueError(f"invalid MIR observation at step {step}")
+        if case in PRIOR and PRIOR[case] not in receipts:
+            deferred_prior.append((step, case, code, tokens, row["diagnostic"]))
+    for step, case, code, tokens, diag in deferred_prior:
+        if PRIOR[case] in receipts and not diagnostic(case, code, tokens, diag, receipts):
+            raise ValueError(f"invalid MIR observation at step {step}")
     if summary is not None and (
-            not isinstance(summary, dict)
+            not exact
+            or not isinstance(summary, dict)
             or type(summary.get("passed")) is not int or type(summary.get("expected")) is not int
             or summary != dict(run=run, attempt=identity[0], tree=identity[1], embedding="Static",
                                expected=count, passed=count, failed=[], unrun=[], duplicates=[],
@@ -258,10 +282,14 @@ def _extract_hex_token(output, key):
     return vals[0]
 
 
-def _g1_tokens_ok(output, required):
+def _g1_tokens_ok(output, required, code):
     if not isinstance(output, str):
         return False
     fields = set(output.split())
+    if code != 0 and "status=passed" in fields:
+        return False
+    expanded = set(output.replace(" detail=", " ").split())
+    detail_vals = [f[len("detail="):] for f in output.split() if f.startswith("detail=")]
     for tok in required:
         if tok == "receipt=":
             if _extract_hex_token(output, "receipt") is None:
@@ -269,13 +297,47 @@ def _g1_tokens_ok(output, required):
         elif tok.startswith(G1_EXACT_PREFIXES):
             if tok not in fields:
                 return False
-        elif tok not in output:
+        elif tok.startswith(("kind=", "callee=")):
+            if tok not in expanded:
+                return False
+        elif tok == "step=2_":
+            if not (
+                tok in fields
+                or any(d.startswith("step=2_") for d in detail_vals)
+            ):
+                return False
+        elif tok.startswith(("expected=", "observed=", "unexpected_observed=")):
+            pat = (
+                r"(?:^|_)"
+                + re.escape(tok)
+                + r"(?:$|_(?:expected|observed|unexpected_observed)=)"
+            )
+            if not (tok in fields or any(re.search(pat, d) for d in detail_vals)):
+                return False
+        elif tok not in expanded:
             return False
     return True
 
 
+def _check_g1_header_canaries(log, manifest):
+    manifest_run = manifest.get("run")
+    if isinstance(manifest_run, str) and manifest_run:
+        if hashlib.sha256(manifest_run.encode()).hexdigest() in log:
+            raise ValueError("unredacted G1 canary")
+    for line in log.splitlines():
+        m = re.match(r"^run=([0-9a-fA-F-]{36})\b", line)
+        if m:
+            try:
+                hdr_run = str(uuid.UUID(m.group(1)))
+            except ValueError:
+                continue
+            if hashlib.sha256(hdr_run.encode()).hexdigest() in log:
+                raise ValueError("unredacted G1 canary")
+
+
 def complete_g1(log, manifest, decode, interrupted):
     """Independently verify all 19 GOV.09 G1 rows and summary inside a fos-mir-gate log."""
+    _check_g1_header_canaries(log, manifest)
     base = manifest["base"]
     overlay = manifest["mode"] == "staged" and "--overlay-path" in manifest["commands"][LANE]
     source = re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else "")
@@ -289,18 +351,41 @@ def complete_g1(log, manifest, decode, interrupted):
     count = len(G1_CASES)
     if not lines or not count:
         if summary is not None:
+            expected_unrun = [case for case, _, _ in G1_CASES]
+            if not isinstance(summary, dict):
+                raise ValueError("forged G1 summary for zero rows")
+            s_run = summary.get("run")
+            if not isinstance(s_run, str):
+                raise ValueError("forged G1 summary for zero rows")
+            s_run_norm = str(uuid.UUID(s_run))
+            if hashlib.sha256(s_run_norm.encode()).hexdigest() in log:
+                raise ValueError("unredacted G1 canary")
             if (
-                not isinstance(summary, dict)
+                set(summary.keys()) != {
+                    "run", "tree", "embedding", "expected", "passed", "failed",
+                    "unrun", "duplicates", "foreign", "events", "replay_cmd",
+                }
+                or s_run != s_run_norm
+                or not isinstance(summary.get("tree"), str)
+                or not re.fullmatch(source, summary["tree"])
+                or summary.get("embedding") != "Static"
                 or type(summary.get("passed")) is not int
                 or summary.get("passed") != 0
                 or type(summary.get("expected")) is not int
                 or summary.get("expected") != count
+                or summary.get("failed") != []
+                or summary.get("unrun") != expected_unrun
+                or summary.get("duplicates") != []
+                or summary.get("foreign") != []
+                or summary.get("events") != "events.jsonl"
+                or summary.get("replay_cmd") != G1_REPLAY
             ):
                 raise ValueError("forged G1 summary for zero rows")
         return False
     seen = set()
     identity = None
     clean_receipt = None
+    stale_receipt_diag = None
     exact = len(lines) == count and summary is not None
     for position, line in enumerate(lines, 1):
         if not line.startswith("row=gov09-g1 "):
@@ -315,14 +400,20 @@ def complete_g1(log, manifest, decode, interrupted):
         exact &= position == step
         case, code, tokens = G1_CASES[step - 1]
         if identity is None:
-            run = str(uuid.UUID(row["run"]))
+            raw_run = row.get("run")
+            if not isinstance(raw_run, str):
+                raise ValueError(f"malformed G1 run at step {step}")
+            run = str(uuid.UUID(raw_run))
             identity = run, row["attempt"], row["tree"]
             if hashlib.sha256(run.encode()).hexdigest() in log:
                 raise ValueError("unredacted G1 canary")
         if ((row["run"], row["attempt"], row["tree"]) != identity
+                or not isinstance(row["attempt"], str)
                 or not re.fullmatch(r"fos-gov09-g1-e2e-[\w-]+", row["attempt"])
+                or not isinstance(row["tree"], str)
                 or not re.fullmatch(source, row["tree"]) or row["case"] != case
                 or row["embedding"] != "Static" or row["target"] != "fos-mir-gate-g1"
+                or not isinstance(row["fixture"], str)
                 or not re.fullmatch("[a-f0-9]{64}", row["fixture"])
                 or row["replay_cmd"] != G1_REPLAY
                 or type(row["elapsed_ms"]) is not int or row["elapsed_ms"] < 0
@@ -331,16 +422,27 @@ def complete_g1(log, manifest, decode, interrupted):
                 or row["first_divergence"] is not None or row["matched"] is not True
                 or row["leaked_canary"] is not False
                 or row["reason"] != ",".join(tokens)
-                or not _g1_tokens_ok(row["diagnostic"], tokens)):
+                or not _g1_tokens_ok(row["diagnostic"], tokens, code)):
             raise ValueError(f"invalid G1 observation at step {step}")
+        if case == "g1-multi-defect-trace-reports-earliest-divergence" and "step=3_" in row["diagnostic"]:
+            raise ValueError(f"G1 multi-defect reported later step at step {step}")
         if case == "g1-clean-atomic-and-unsafecell-control":
             clean_receipt = _extract_hex_token(row["diagnostic"], "receipt")
+        elif case == "g1-ordering-mutation-invalidates-receipt":
+            stale_receipt_diag = (step, row["diagnostic"])
         elif case == "g1-repeat-clean-determinism-control":
             repeat_receipt = _extract_hex_token(row["diagnostic"], "receipt")
             if clean_receipt is None or repeat_receipt != clean_receipt:
                 raise ValueError(f"G1 repeat receipt mismatch at step {step}")
+    if stale_receipt_diag is not None:
+        s_step, s_diag = stale_receipt_diag
+        if "detail=" in s_diag:
+            m = re.search(r"detail=expected=([a-f0-9]{64}) observed=([a-f0-9]{64})\b", s_diag)
+            if not m or m.group(1) == m.group(2) or (clean_receipt is not None and m.group(1) != clean_receipt):
+                raise ValueError(f"G1 stale receipt detail mismatch at step {s_step}")
     if summary is not None and (
-            not isinstance(summary, dict)
+            not exact
+            or not isinstance(summary, dict)
             or type(summary.get("passed")) is not int or type(summary.get("expected")) is not int
             or summary != dict(run=identity[0], tree=identity[2], embedding="Static",
                                expected=count, passed=count, failed=[], unrun=[], duplicates=[],
@@ -380,27 +482,44 @@ def judge_g2(log, rc, manifest, decode, interrupted):
             return "failed"
         if not isinstance(summary, dict):
             return "failed"
+    # The replay names the binary this lane actually ran (fos-486xw).
+    command = manifest["commands"][G2_LANE]
+    binary = command[command.index("--bin") + 1]
+    replay = f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin {binary}"
     count = len(G2_CASES)
     if not lines:
         if rc == 1 or rc == 0:
             return "failed"
-        if summary is not None and (
-            type(summary.get("passed")) is not int
-            or summary.get("passed") != 0
-            or type(summary.get("expected")) is not int
-            or summary.get("expected") != count
-        ):
-            return "failed"
+        if summary is not None:
+            expected_unrun = [case for case, _, _ in G2_CASES]
+            if (
+                set(summary.keys()) != {
+                    "run", "attempt", "tree", "embedding", "expected", "passed",
+                    "failed", "unrun", "duplicates", "foreign", "events", "replay_cmd",
+                }
+                or summary.get("run") != run
+                or not isinstance(summary.get("attempt"), str)
+                or not re.fullmatch(r"fos-gov09-g2-e2e-[\w-]+", summary["attempt"])
+                or summary.get("tree") != tree
+                or summary.get("embedding") != "Static"
+                or type(summary.get("passed")) is not int
+                or summary.get("passed") != 0
+                or type(summary.get("expected")) is not int
+                or summary.get("expected") != count
+                or summary.get("failed") != []
+                or summary.get("unrun") != expected_unrun
+                or summary.get("duplicates") != []
+                or summary.get("foreign") != []
+                or summary.get("events") != "events.jsonl"
+                or summary.get("replay_cmd") != replay
+            ):
+                return "failed"
         return "did not run"
     seen = set()
     attempt = None
     control_record = None
     matched_cases = 0
     unrun_cases = []
-    # The replay names the binary this lane actually ran (fos-486xw).
-    command = manifest["commands"][G2_LANE]
-    binary = command[command.index("--bin") + 1]
-    replay = f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin {binary}"
     for position, line in enumerate(lines, 1):
         if not line.startswith("row=gov09-g2 "):
             return "failed"
