@@ -536,18 +536,30 @@ fn check_full_inbox() {
         s3.add_group(3, 100, None, &mut budget).unwrap();
         s3.add_group(4, 100, None, &mut budget).unwrap();
         s3.add_group(6, 100, None, &mut budget).unwrap(); // stays idle at vruntime 0
-        s3.spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut budget, &NoopYield)
-            .unwrap();
-        s3.spawn_thread(spec(2, 2, 4, LaneKind::Ready, 0, None), &mut budget, &NoopYield)
-            .unwrap();
+        s3.spawn_thread(
+            spec(1, 1, 4, LaneKind::Ready, 0, None),
+            &mut budget,
+            &NoopYield,
+        )
+        .unwrap();
+        s3.spawn_thread(
+            spec(2, 2, 4, LaneKind::Ready, 0, None),
+            &mut budget,
+            &NoopYield,
+        )
+        .unwrap();
         s3.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
         s3.block_current(0, false, &mut budget, &NoopYield).unwrap();
         s3.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
         s3.block_current(0, false, &mut budget, &NoopYield).unwrap();
         s3.group_mut(1).unwrap().vruntime_ns = 1000;
         // Background group 3 at lower priority (1) stays at vruntime 0.
-        s3.spawn_thread(spec(3, 3, 1, LaneKind::Ready, 0, None), &mut budget, &NoopYield)
-            .unwrap();
+        s3.spawn_thread(
+            spec(3, 3, 1, LaneKind::Ready, 0, None),
+            &mut budget,
+            &NoopYield,
+        )
+        .unwrap();
         assert_eq!(s3.group(3).unwrap().vruntime_ns, 0);
         // Wake group 1 (active at prio 4, vruntime 1000), then wake group 2 at prio 4.
         s3.wake_remote(1, &NoopYield).unwrap();
@@ -555,8 +567,12 @@ fn check_full_inbox() {
         s3.wake_remote(2, &NoopYield).unwrap();
         assert_eq!(s3.group(2).unwrap().vruntime_ns, 1000);
         // Spawning a prio-4 thread into idle group 4 must clamp to 1000.
-        s3.spawn_thread(spec(4, 4, 4, LaneKind::Ready, 0, None), &mut budget, &NoopYield)
-            .unwrap();
+        s3.spawn_thread(
+            spec(4, 4, 4, LaneKind::Ready, 0, None),
+            &mut budget,
+            &NoopYield,
+        )
+        .unwrap();
         assert_eq!(s3.group(4).unwrap().vruntime_ns, 1000);
         // add_group with only prio-4 active groups (remove bg prio-1 from consideration via throttle).
         s3.group_mut(3).unwrap().throttled = true;
@@ -2191,6 +2207,7 @@ fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
         ));
         SchedulerOracle::verify(&s2).unwrap();
     }
+    verify_n35_sched_hardening();
 
     // `NUC.10 G1` (`fos-2d5ua`): Per-CPU hierarchical 256-slot timer wheel, near-deadline heap,
     // overflow heap, O(1) generation-stamped cancel, slack coalescing, and tickless idle synthesis!
@@ -3342,5 +3359,184 @@ fn check_wait_retries() {
             }
             assert!(fail_at < 8, "requeue allocation campaign never succeeded");
         }
+    }
+}
+
+fn verify_n35_sched_hardening() {
+    use fos_nucleus_sched::port::{SyncPrimError, WaitKey, WaitTable};
+
+    let mut budget = AllocBudget::unlimited();
+    let hook = NoopYield;
+    let topo = [CpuTopology::uniform(0, 0, 0)];
+
+    // Bug 2.1a: Lower-priority Lane::Timed behind a running Ready thread must NOT
+    // emit a zero-delta tickless timer storm at `deadline_ns <= now_ns`.
+    {
+        let mut s = Scheduler::try_new(&topo, 8, &mut budget).unwrap();
+        s.add_group(1, 100, None, &mut budget).unwrap();
+        s.spawn_thread(spec(1, 1, 5, LaneKind::Ready, 0, None), &mut budget, &hook)
+            .unwrap();
+        s.spawn_thread(
+            spec(2, 1, 3, LaneKind::Timed, 0, Some(1_000)),
+            &mut budget,
+            &hook,
+        )
+        .unwrap();
+        let d0 = s.dispatch_cpu(0, &mut budget, &hook).unwrap();
+        assert_eq!(
+            d0,
+            DispatchAction::Switch {
+                from: None,
+                to: 1,
+                lane: LaneKind::Ready,
+                next_deadline_ns: Some(DEFAULT_TIMESLICE_NS),
+            }
+        );
+        let tick = s.on_timer_tick(0, 1_000, &mut budget, &hook).unwrap();
+        assert!(matches!(
+            tick.action,
+            DispatchAction::Continue {
+                thread: 1,
+                next_deadline_ns: Some(dl),
+                ..
+            } if dl > 1_000
+        ));
+        SchedulerOracle::verify(&s).unwrap();
+    }
+
+    // Bug 2.1b: Deferred FinalizerWork past fin.deadline_ns must advance the timer
+    // to the exact future instant when floor_owed flips true (strictly > now_ns).
+    {
+        let mut s = Scheduler::try_new(&topo, 8, &mut budget).unwrap();
+        s.add_group(1, 100, None, &mut budget).unwrap();
+        s.admit_finalizer(
+            0,
+            FinalizerWork {
+                region: 1,
+                group: 1,
+                inherited_priority: 7,
+                protected_ticket_id: 10,
+                work_ns: 200,
+                deadline_ns: 2_000,
+                debited: false,
+            },
+            &mut budget,
+            &hook,
+        )
+        .unwrap();
+        assert!(matches!(
+            s.dispatch_cpu(0, &mut budget, &hook).unwrap(),
+            DispatchAction::RunFinalizer { ticket_id: 10, .. }
+        ));
+        s.spawn_thread(spec(1, 1, 7, LaneKind::Ready, 0, None), &mut budget, &hook)
+            .unwrap();
+        s.dispatch_cpu(0, &mut budget, &hook).unwrap();
+        s.admit_finalizer(
+            0,
+            FinalizerWork {
+                region: 1,
+                group: 1,
+                inherited_priority: 3,
+                protected_ticket_id: 11,
+                work_ns: 1,
+                deadline_ns: 1_000,
+                debited: false,
+            },
+            &mut budget,
+            &hook,
+        )
+        .unwrap();
+        let tick = s.on_timer_tick(0, 1_000, &mut budget, &hook).unwrap();
+        match tick.action {
+            DispatchAction::Continue {
+                next_deadline_ns: Some(dl),
+                ..
+            } => {
+                assert!(dl > 1_000, "deferred finalizer must not livelock at now_ns");
+                let next = s.on_timer_tick(0, dl, &mut budget, &hook).unwrap();
+                assert!(matches!(
+                    next.action,
+                    DispatchAction::RunFinalizer { ticket_id: 11, .. }
+                ));
+            }
+            other => panic!("expected Continue with future deadline, got {other:?}"),
+        }
+        SchedulerOracle::verify(&s).unwrap();
+    }
+
+    // Bug 2.2: Bound Scheduler refuses spawning into non-existent/closed regions AND
+    // refuses Finalize/Close while a region still owns live threads or queued finalizers.
+    {
+        let mut regions = timer_regions(&mut budget);
+        let mut s = Scheduler::try_new(&topo, 8, &mut budget).unwrap();
+        s.bind_regions(&mut regions).unwrap();
+        s.add_group(1, 100, None, &mut budget).unwrap();
+        // Non-existent home_region must be rejected.
+        let mut bad_spec = spec(1, 1, 4, LaneKind::Ready, 0, None);
+        bad_spec.home_region = 99;
+        assert_eq!(
+            s.spawn_thread(bad_spec, &mut budget, &hook),
+            Err(SchedError::Region(RegionError::NoRegion))
+        );
+        // Spawn a live thread in region 1; Finalize/Close must refuse with RegionError::Busy.
+        s.spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook)
+            .unwrap();
+        s.region_step(RegionOp::Cancel(1), &mut budget).unwrap();
+        s.region_step(RegionOp::Drain(1), &mut budget).unwrap();
+        assert_eq!(
+            s.region_step(RegionOp::Finalize(1), &mut budget),
+            Err(SchedError::Region(RegionError::Busy))
+        );
+        // Spawning into a non-Open (Draining/Closing) region must also fail.
+        assert!(matches!(
+            s.spawn_thread(spec(2, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook),
+            Err(SchedError::Region(_))
+        ));
+        // Once thread 1 exits, Finalize succeeds, but a queued finalizer for region 1 still blocks Close!
+        s.dispatch_cpu(0, &mut budget, &hook).unwrap();
+        s.exit_current(0, &mut budget, &hook).unwrap();
+        s.region_step(RegionOp::Finalize(1), &mut budget).unwrap();
+        s.admit_finalizer(
+            0,
+            FinalizerWork {
+                region: 1,
+                group: 1,
+                inherited_priority: 6,
+                protected_ticket_id: 91,
+                work_ns: 10,
+                deadline_ns: 1_000,
+                debited: false,
+            },
+            &mut budget,
+            &hook,
+        )
+        .unwrap();
+        assert_eq!(
+            s.region_step(RegionOp::Close(1), &mut budget),
+            Err(SchedError::Region(RegionError::Busy))
+        );
+        assert!(matches!(
+            s.dispatch_cpu(0, &mut budget, &hook).unwrap(),
+            DispatchAction::RunFinalizer { ticket_id: 91, .. }
+        ));
+        s.region_step(RegionOp::Close(1), &mut budget).unwrap();
+        SchedulerOracle::verify(&s).unwrap();
+    }
+
+    // Bug 2.3: WaitTable::settle_timeout returns AlreadySettled (not WouldBlock) when
+    // called before the deadline on an already-cancelled/woken waiter.
+    {
+        let mut wt = WaitTable::try_new(&mut budget).unwrap();
+        let key = WaitKey::Private {
+            address_space_id: 1,
+            vaddr: 0x5000,
+        };
+        let ticket = wt.wait(7, key, 1, 1, Some(100), None, &mut budget).unwrap();
+        assert_eq!(wt.settle_cancel(ticket), Ok(7));
+        assert_eq!(
+            wt.settle_timeout(ticket, 50),
+            Err(SyncPrimError::AlreadySettled)
+        );
+        wt.verify_invariants().unwrap();
     }
 }

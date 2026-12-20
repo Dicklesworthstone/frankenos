@@ -955,6 +955,12 @@ impl<'r> Scheduler<'r> {
         if self.threads.get(&spec.id).is_some() {
             return Err(SchedError::DuplicateId);
         }
+        if let Some(regions) = self.regions.as_deref() {
+            regions.core.open(spec.home_region)?;
+            if let BudgetMode::Donated { caller_region, .. } = spec.budget {
+                regions.core.open(caller_region)?;
+            }
+        }
         if spec.budget.active_ns() == 0
             || matches!(
                 spec.budget,
@@ -1602,6 +1608,27 @@ impl<'r> Scheduler<'r> {
         may_cancel: bool,
         budget: &mut AllocBudget,
     ) -> Result<RegionReply, SchedError> {
+        match op {
+            RegionOp::Finalize(id) | RegionOp::Close(id)
+                if self
+                    .threads
+                    .as_slice()
+                    .iter()
+                    .any(|(_, t)| t.home_region == id && t.state != ThreadState::Exited) =>
+            {
+                return Err(SchedError::Region(fos_nucleus_region::RegionError::Busy));
+            }
+            RegionOp::Close(id)
+                if self
+                    .cpus
+                    .as_slice()
+                    .iter()
+                    .any(|rq| rq.finalizers.as_slice().iter().any(|f| f.region == id)) =>
+            {
+                return Err(SchedError::Region(fos_nucleus_region::RegionError::Busy));
+            }
+            _ => {}
+        }
         let regions = self.regions.as_deref_mut().ok_or(SchedError::WrongState)?;
         let reply = regions.step(op, budget)?;
         if may_cancel {
@@ -2078,13 +2105,12 @@ impl<'r> Scheduler<'r> {
     }
 
     fn clamp_group_vruntime(&mut self, gid: GroupId, exclude_tid: ThreadId, prio: u8) {
-        let other_active_in_group =
-            self.threads.as_slice().iter().any(|&(other_id, ref rec)| {
-                other_id != exclude_tid
-                    && rec.group == gid
-                    && rec.effective_priority() == prio
-                    && matches!(rec.state, ThreadState::Ready | ThreadState::Running { .. })
-            });
+        let other_active_in_group = self.threads.as_slice().iter().any(|&(other_id, ref rec)| {
+            other_id != exclude_tid
+                && rec.group == gid
+                && rec.effective_priority() == prio
+                && matches!(rec.state, ThreadState::Ready | ThreadState::Running { .. })
+        });
         if !other_active_in_group
             && let Some(min_active) = self
                 .groups
@@ -2467,8 +2493,7 @@ impl<'r> Scheduler<'r> {
                     continue;
                 }
 
-                let Some(choice) =
-                    self.pick_from_queue(victim, QueueTurn::Steal { local_slot })?
+                let Some(choice) = self.pick_from_queue(victim, QueueTurn::Steal { local_slot })?
                 else {
                     continue;
                 };
@@ -2502,16 +2527,51 @@ impl<'r> Scheduler<'r> {
         {
             earliest = Some(earliest.map_or(at, |e| e.min(at)));
         }
+        let local_slot = self.local_slot_group(cpu)?;
         for &tid in rq.local_threads.as_slice() {
             if let Some(t) = self.threads.get(&tid)
                 && let Lane::Timed { deadline_ns, .. } = t.lane
+                && deadline_ns > rq.now_ns
+                && t.state == ThreadState::Ready
+                && t.budget.active_ns() != 0
+                && rq.topology.admits(t.group)
+                && let Some(g) = self.groups.get(&t.group)
+                && !g.throttled
+                && (Some(g.id) == local_slot || g.slots.has_free_slot())
+                && rq.current.is_none_or(|cur| self.should_preempt(cur, tid))
             {
                 earliest = Some(earliest.map_or(deadline_ns, |e| e.min(deadline_ns)));
             }
         }
+        let cur_prio = rq
+            .current
+            .and_then(|cur| self.threads.get(&cur))
+            .map(ThreadRecord::effective_priority);
+        let served = u128::from(rq.finalizer_served_ns);
+        let total = u128::from(rq.total_dispatched_ns);
+        let floor_owed =
+            served * u128::from(FINALIZER_FLOOR_DEN) <= total * u128::from(FINALIZER_FLOOR_NUM);
         for fin in rq.finalizers.as_slice() {
             if fin.deadline_ns < u64::MAX {
-                earliest = Some(earliest.map_or(fin.deadline_ns, |e| e.min(fin.deadline_ns)));
+                let target = if let Some(priority) = cur_prio {
+                    let work = u128::from(fin.work_ns);
+                    let under_ceiling = (served + work) * u128::from(FINALIZER_CEILING_DEN)
+                        <= (total + work) * u128::from(FINALIZER_CEILING_NUM);
+                    let deferred =
+                        !floor_owed && (!under_ceiling || fin.inherited_priority < priority);
+                    if deferred && fin.deadline_ns <= rq.now_ns {
+                        let need = (served * u128::from(FINALIZER_FLOOR_DEN))
+                            .saturating_sub(total * u128::from(FINALIZER_FLOOR_NUM))
+                            .div_ceil(u128::from(FINALIZER_FLOOR_NUM));
+                        rq.now_ns
+                            .saturating_add(u64::try_from(need).unwrap_or(u64::MAX))
+                    } else {
+                        fin.deadline_ns
+                    }
+                } else {
+                    fin.deadline_ns
+                };
+                earliest = Some(earliest.map_or(target, |e| e.min(target)));
             }
         }
         Ok(earliest.map(|deadline| deadline.max(rq.now_ns)))

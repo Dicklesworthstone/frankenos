@@ -917,6 +917,9 @@ impl WaitTable {
         if w.generation != ticket.generation {
             return Err(SyncPrimError::InvalidWaiter);
         }
+        if w.state != WaiterState::Waiting {
+            return Err(SyncPrimError::AlreadySettled);
+        }
         if w.deadline_ns.is_none_or(|dl| now_ns < dl) {
             return Err(SyncPrimError::WouldBlock);
         }
