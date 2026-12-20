@@ -3045,7 +3045,8 @@ pub fn check_workspace_placement(
                         .or_else(|| u.segments.last().map(String::as_str))
                         .unwrap_or("");
                     if !exported.is_empty() {
-                        target_exports.insert(format!("{eff_mod}::{exported}"), target_segs.clone());
+                        target_exports
+                            .insert(format!("{eff_mod}::{exported}"), target_segs.clone());
                         if let Some(short_mod) = eff_mod.strip_prefix("crate::") {
                             target_exports
                                 .insert(format!("{short_mod}::{exported}"), target_segs.clone());
