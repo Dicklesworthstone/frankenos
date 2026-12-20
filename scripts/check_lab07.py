@@ -491,20 +491,21 @@ def evaluate_conformance_run(
     })
 
     # Order of precedence (§29.10):
-    # 1. Missing mandatory observations -> did_not_run (rc=2), NEVER excused by aggregate!
-    if missing_mandatory or unrun > 0:
-        base_report["verdict"] = "did_not_run"
-        base_report["exit_code"] = 2
-        base_report["reason_code"] = "OMITTED_MANDATORY_CASE"
-        base_report["first_divergence"] = f"omitted_case:{missing_mandatory[0] if missing_mandatory else missing_applicable[0]}"
-        return base_report
-
-    # 2. Any regression of a required pass case or hard failure -> failed (rc=1)!
+    # 1. Any regression of a required pass case or hard failure -> failed (rc=1),
+    #    even when an early abort leaves remaining applicable cases unrun!
     if regressions > 0 or hard_failures > 0:
         base_report["verdict"] = "failed"
         base_report["exit_code"] = 1
         base_report["reason_code"] = reason_code or "SEEDED_REGRESSION_DETECTED"
         base_report["first_divergence"] = first_div
+        return base_report
+
+    # 2. Missing mandatory/applicable observations -> did_not_run (rc=2), NEVER excused by aggregate!
+    if missing_mandatory or unrun > 0:
+        base_report["verdict"] = "did_not_run"
+        base_report["exit_code"] = 2
+        base_report["reason_code"] = "OMITTED_MANDATORY_CASE"
+        base_report["first_divergence"] = f"omitted_case:{missing_mandatory[0] if missing_mandatory else missing_applicable[0]}"
         return base_report
 
     # 3. Floor check against applicable denominator!

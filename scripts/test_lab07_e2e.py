@@ -279,6 +279,32 @@ class Lab07UnitTests(unittest.TestCase):
         self.assertEqual(rep_na_hard["reason_code"], "HARD_FAILURE")
         self.assertEqual(rep_na_hard["hard_failure_count"], 1)
 
+        # A hard-failure or regression combined with unrun/omitted trailing cases (e.g. runner crash)
+        # must report `failed` (exit 1), NEVER downgraded to `did_not_run` (exit 2).
+        obs_crash_abort = [
+            {"case_id": "t0-busybox-ash-pipeline", "outcome": "hard-failure"},
+        ]
+        rep_crash_abort = lab07.evaluate_conformance_run(
+            roster=frozen, frozen_roster=frozen, observed_results=obs_crash_abort
+        )
+        self.assertEqual(rep_crash_abort["verdict"], "failed")
+        self.assertEqual(rep_crash_abort["exit_code"], 1)
+        self.assertEqual(rep_crash_abort["reason_code"], "HARD_FAILURE")
+        self.assertEqual(rep_crash_abort["hard_failure_count"], 1)
+        self.assertGreater(rep_crash_abort["unrun_count"], 0)
+
+        obs_reg_abort = [
+            {"case_id": "t0-busybox-ash-pipeline", "outcome": "compat-miss"},
+        ]
+        rep_reg_abort = lab07.evaluate_conformance_run(
+            roster=frozen, frozen_roster=frozen, observed_results=obs_reg_abort
+        )
+        self.assertEqual(rep_reg_abort["verdict"], "failed")
+        self.assertEqual(rep_reg_abort["exit_code"], 1)
+        self.assertEqual(rep_reg_abort["reason_code"], "SEEDED_REGRESSION_DETECTED")
+        self.assertEqual(rep_reg_abort["regression_count"], 1)
+        self.assertGreater(rep_reg_abort["unrun_count"], 0)
+
     def test_floor_not_met_without_regression_fails_rc1(self) -> None:
         frozen = lab07.canonical_tier0_g1_roster()
         # Simulate a decision-approved downgrade of one mandatory pass row to expected-fail:
