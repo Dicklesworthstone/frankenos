@@ -2343,12 +2343,19 @@ impl<'a> ZoneProcIo<'a> {
                 };
                 let mut total = 0i64;
                 for i in 0..iovcnt {
-                    let entry_va = iov_ptr.wrapping_add((i * iov_stride) as u64);
-                    let Ok(base) = mem.read_u64_le(entry_va.wrapping_add(iov_base_off as u64))
-                    else {
+                    let Some(entry_va) = iov_ptr.checked_add((i * iov_stride) as u64) else {
                         return Ok(if total > 0 { total } else { -EFAULT });
                     };
-                    let Ok(len) = mem.read_u64_le(entry_va.wrapping_add(iov_len_off as u64)) else {
+                    let Some(base_va) = entry_va.checked_add(iov_base_off as u64) else {
+                        return Ok(if total > 0 { total } else { -EFAULT });
+                    };
+                    let Some(len_va) = entry_va.checked_add(iov_len_off as u64) else {
+                        return Ok(if total > 0 { total } else { -EFAULT });
+                    };
+                    let Ok(base) = mem.read_u64_le(base_va) else {
+                        return Ok(if total > 0 { total } else { -EFAULT });
+                    };
+                    let Ok(len) = mem.read_u64_le(len_va) else {
                         return Ok(if total > 0 { total } else { -EFAULT });
                     };
                     let want = (len as usize).min(VFS_FILE_MAX_BYTES);
@@ -2367,7 +2374,7 @@ impl<'a> ZoneProcIo<'a> {
                         return Ok(if total > 0 { total } else { -EFAULT });
                     }
                     total += n;
-                    if (n as usize) < want {
+                    if (n as u64) < len {
                         break;
                     }
                 }
@@ -2381,6 +2388,9 @@ impl<'a> ZoneProcIo<'a> {
                 if iovcnt > 64 {
                     return Ok(-EINVAL);
                 }
+                if self.find_open_fd_pos(fd).is_none() {
+                    return Ok(-EBADF);
+                }
                 let (iov_stride, iov_base_off, iov_len_off) = match self.isa {
                     TargetIsa::X86_64 => {
                         use linux_abi::x86_64::layout::iovec as v;
@@ -2393,13 +2403,20 @@ impl<'a> ZoneProcIo<'a> {
                 };
                 let mut total = 0i64;
                 for i in 0..iovcnt {
-                    let entry_va = iov_ptr.wrapping_add((i * iov_stride) as u64);
-                    let Ok(base) = mem.read_u64_le(entry_va.wrapping_add(iov_base_off as u64))
-                    else {
-                        return Ok(-EFAULT);
+                    let Some(entry_va) = iov_ptr.checked_add((i * iov_stride) as u64) else {
+                        return Ok(if total > 0 { total } else { -EFAULT });
                     };
-                    let Ok(len) = mem.read_u64_le(entry_va.wrapping_add(iov_len_off as u64)) else {
-                        return Ok(-EFAULT);
+                    let Some(base_va) = entry_va.checked_add(iov_base_off as u64) else {
+                        return Ok(if total > 0 { total } else { -EFAULT });
+                    };
+                    let Some(len_va) = entry_va.checked_add(iov_len_off as u64) else {
+                        return Ok(if total > 0 { total } else { -EFAULT });
+                    };
+                    let Ok(base) = mem.read_u64_le(base_va) else {
+                        return Ok(if total > 0 { total } else { -EFAULT });
+                    };
+                    let Ok(len) = mem.read_u64_le(len_va) else {
+                        return Ok(if total > 0 { total } else { -EFAULT });
                     };
                     let want = (len as usize).min(VFS_FILE_MAX_BYTES);
                     if want == 0 {
@@ -2407,13 +2424,16 @@ impl<'a> ZoneProcIo<'a> {
                     }
                     let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
                     if mem.read_bytes(base, &mut tmp[..want]).is_err() {
-                        return Ok(-EFAULT);
+                        return Ok(if total > 0 { total } else { -EFAULT });
                     }
                     let n = self.write_fd_bytes(fd, &tmp[..want], None, vfs, graft, budget);
                     if n < 0 {
                         return Ok(if total > 0 { total } else { n });
                     }
                     total += n;
+                    if (n as u64) < len {
+                        break;
+                    }
                 }
                 Ok(total)
             }
@@ -2437,11 +2457,13 @@ impl<'a> ZoneProcIo<'a> {
                     ZoneFdKind::Memfd { data, offset } => (*offset as i64, data.len() as i64),
                     _ => return Ok(-ESPIPE),
                 };
-                let new_off = match whence {
-                    SEEK_SET => delta,
-                    SEEK_CUR => cur_off.saturating_add(delta),
-                    SEEK_END => cur_size.saturating_add(delta),
-                    _ => return Ok(-EINVAL),
+                let Some(new_off) = (match whence {
+                    SEEK_SET => Some(delta),
+                    SEEK_CUR => cur_off.checked_add(delta),
+                    SEEK_END => cur_size.checked_add(delta),
+                    _ => None,
+                }) else {
+                    return Ok(-EINVAL);
                 };
                 if new_off < 0 {
                     return Ok(-EINVAL);
@@ -4352,6 +4374,162 @@ pub fn verify_generated_abi_dispatch_both_isas() {
                 )
                 .expect("write closed pipe");
             assert_eq!(epipe_rc, -EPIPE);
+
+            // Regression: Writev on closed/invalid fd with iovcnt == 0 returns -EBADF.
+            let bad_wv = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Writev),
+                    [99, iov_w_va, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("writev bad fd");
+            assert_eq!(bad_wv, -EBADF);
+
+            // Regression: Writev partial progress before faulting second iovec, Writev/Readv
+            // stopping at short/capped iov[0] without splicing iov[1], and Lseek overflow refusal.
+            let mname_va = page_va + 0xC40;
+            mem.write_bytes(mname_va, b"m\0").expect("mname");
+            let mfd = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::MemfdCreate),
+                    [mname_va, 0, 0, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("memfd");
+            assert!(mfd >= 3);
+
+            // Writev: [valid 3B, unmapped ptr] -> returns 3 (partial progress), not -EFAULT!
+            let iov_part_w = page_va + 0xC80;
+            mem.write_u64_le(iov_part_w + iov_base_off as u64, s1_va)
+                .expect("pw0 base");
+            mem.write_u64_le(iov_part_w + iov_len_off as u64, 3)
+                .expect("pw0 len");
+            mem.write_u64_le(iov_part_w + iov_stride as u64 + iov_base_off as u64, 0)
+                .expect("pw1 base");
+            mem.write_u64_le(iov_part_w + iov_stride as u64 + iov_len_off as u64, 4)
+                .expect("pw1 len");
+            let pw_n = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Writev),
+                    [mfd as u64, iov_part_w, 2, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("partial writev");
+            assert_eq!(pw_n, 3);
+
+            // Lseek overflow past i64::MAX must fail closed with -EINVAL instead of clamping!
+            let seek_ov = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Lseek),
+                    [mfd as u64, i64::MAX as u64, SEEK_CUR, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("lseek overflow");
+            assert_eq!(seek_ov, -EINVAL);
+
+            // Rewind to 0 and test Writev with iov0.len = 300 (> VFS_FILE_MAX_BYTES = 256) + iov1 = "FOS":
+            // MUST return 256 and stop without splicing iov1 at offset 256!
+            assert_eq!(
+                io.dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Lseek),
+                    [mfd as u64, 0, SEEK_SET, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("rewind"),
+                0
+            );
+            let big_src_va = page_va + 0x800;
+            mem.write_bytes(big_src_va, &[b'X'; 300]).expect("big src");
+            let iov_cap_w = page_va + 0xCC0;
+            mem.write_u64_le(iov_cap_w + iov_base_off as u64, big_src_va)
+                .expect("cw0 base");
+            mem.write_u64_le(iov_cap_w + iov_len_off as u64, 300)
+                .expect("cw0 len");
+            mem.write_u64_le(iov_cap_w + iov_stride as u64 + iov_base_off as u64, s1_va)
+                .expect("cw1 base");
+            mem.write_u64_le(iov_cap_w + iov_stride as u64 + iov_len_off as u64, 3)
+                .expect("cw1 len");
+            let cw_n = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Writev),
+                    [mfd as u64, iov_cap_w, 2, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("capped writev");
+            assert_eq!(cw_n, VFS_FILE_MAX_BYTES as i64);
+            // Append 4 more bytes so memfd has 260 bytes, rewind to 0, then Readv with iov0.len=300
+            // + iov1=4B sentinel: MUST return 256 and leave iov1 sentinel completely untouched!
+            let extra_w = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Write),
+                    [mfd as u64, s2_va, 4, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("append 4");
+            assert_eq!(extra_w, 4);
+            assert_eq!(
+                io.dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Lseek),
+                    [mfd as u64, 0, SEEK_SET, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("rewind2"),
+                0
+            );
+            let big_dst_va = page_va + 0xA00;
+            let sent_dst_va = page_va + 0xC00;
+            mem.write_bytes(sent_dst_va, b"KEEP").expect("sentinel");
+            let iov_cap_r = page_va + 0xD00;
+            mem.write_u64_le(iov_cap_r + iov_base_off as u64, big_dst_va)
+                .expect("cr0 base");
+            mem.write_u64_le(iov_cap_r + iov_len_off as u64, 300)
+                .expect("cr0 len");
+            mem.write_u64_le(
+                iov_cap_r + iov_stride as u64 + iov_base_off as u64,
+                sent_dst_va,
+            )
+            .expect("cr1 base");
+            mem.write_u64_le(iov_cap_r + iov_stride as u64 + iov_len_off as u64, 4)
+                .expect("cr1 len");
+            let cr_n = io
+                .dispatch_syscall(
+                    syscall_nr(isa, Tier0Call::Readv),
+                    [mfd as u64, iov_cap_r, 2, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("capped readv");
+            assert_eq!(cr_n, VFS_FILE_MAX_BYTES as i64);
+            let mut sent_after = [0u8; 4];
+            mem.read_bytes(sent_dst_va, &mut sent_after)
+                .expect("read sentinel");
+            assert_eq!(&sent_after, b"KEEP");
 
             io.close_all(&mut exec.vfs, &mut exec.graft);
             let _ = exec.graft.sys_exit(pid, 0);

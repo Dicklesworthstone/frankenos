@@ -511,6 +511,10 @@ impl SocketRuntime {
         if (s.rights & SOCK_RIGHT_RECV) == 0 {
             return Err(SocketError::MissingSocketRight);
         }
+        let rpos = self.region_pos(s.owner_region)?;
+        if self.regions.as_slice()[rpos].lifecycle != RegionNetLifecycle::Open {
+            return Err(SocketError::RegionClosing);
+        }
         let n = out.len().min(s.rx_len);
         out[..n].copy_from_slice(&s.rx_buf[..n]);
         if let Some(sm) = self.sockets.get_mut(spos) {
@@ -519,7 +523,6 @@ impl SocketRuntime {
             }
             sm.rx_len -= n;
         }
-        let rpos = self.region_pos(s.owner_region)?;
         if let Some(rm) = self.regions.get_mut(rpos) {
             rm.settled_rx_bytes = rm.settled_rx_bytes.saturating_add(n as u64);
         }
@@ -532,7 +535,15 @@ impl SocketRuntime {
         socket_id: u64,
         budget: &mut AllocBudget,
     ) -> Result<u64, SocketError> {
-        let _ = self.socket_pos(socket_id)?;
+        let spos = self.socket_pos(socket_id)?;
+        let s = self.sockets.as_slice()[spos];
+        if (s.rights & SOCK_RIGHT_RECV) == 0 {
+            return Err(SocketError::MissingSocketRight);
+        }
+        let rpos = self.region_pos(s.owner_region)?;
+        if self.regions.as_slice()[rpos].lifecycle != RegionNetLifecycle::Open {
+            return Err(SocketError::RegionClosing);
+        }
         let wid = self.next_waiter_id;
         let next_wid = wid.checked_add(1).ok_or(SocketError::InvalidWaiter)?;
         self.waiters

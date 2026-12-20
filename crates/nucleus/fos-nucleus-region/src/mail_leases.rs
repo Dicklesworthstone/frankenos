@@ -199,6 +199,9 @@ impl MailLeaseRuntime {
         allowed_sender: u64,
         budget: &mut AllocBudget,
     ) -> Result<(), MailLeaseError> {
+        if recipient_principal == 0 || allowed_sender == 0 {
+            return Err(MailLeaseError::InvalidConfig);
+        }
         if !self
             .contacts
             .as_slice()
@@ -266,6 +269,9 @@ impl MailLeaseRuntime {
         if claimed_sender != cx_principal {
             return Err(MailLeaseError::ForgedSenderDenied);
         }
+        if cx_principal == 0 {
+            return Err(MailLeaseError::InvalidConfig);
+        }
         let Some(rpos) = self
             .mailboxes
             .as_slice()
@@ -284,15 +290,20 @@ impl MailLeaseRuntime {
         {
             return Err(MailLeaseError::ContactBlocked);
         }
-        // Idempotent duplicate delivery check: return original `event_seq` without duplicating!
+        // Idempotent duplicate delivery check: only identical `(label, body_hash)` retries
+        // return original `event_seq`; reusing a key with different payload or taint fails closed!
         if let Some(existing) = self.events.as_slice().iter().find(|e| {
             e.recipient_principal == recipient_principal
                 && e.sender_principal == cx_principal
                 && e.client_msg_key == client_msg_key
         }) {
+            if existing.label != label || existing.body_hash != body_hash {
+                return Err(MailLeaseError::InvalidConfig);
+            }
             return Ok(existing.event_seq);
         }
         let seq = self.mailboxes.as_slice()[rpos].next_event_seq;
+        let next_seq = seq.checked_add(1).ok_or(MailLeaseError::InvalidConfig)?;
         self.events
             .try_push(
                 MailEvent {
@@ -308,7 +319,7 @@ impl MailLeaseRuntime {
             )
             .map_err(|_| MailLeaseError::OutOfMemory)?;
         if let Some(rm) = self.mailboxes.get_mut(rpos) {
-            rm.next_event_seq = seq.saturating_add(1);
+            rm.next_event_seq = next_seq;
         }
         Ok(seq)
     }
@@ -426,10 +437,17 @@ impl MailLeaseRuntime {
             }
         }
         let lease_id = self.next_lease_id;
-        self.next_lease_id += 1;
+        let next_lease_id = lease_id
+            .checked_add(1)
+            .ok_or(MailLeaseError::InvalidConfig)?;
         let fence_token = self.next_fence_token;
-        self.next_fence_token += 1;
-        let expiry_tick = self.now_tick.saturating_add(ttl_ticks);
+        let next_fence_token = fence_token
+            .checked_add(1)
+            .ok_or(MailLeaseError::InvalidConfig)?;
+        let expiry_tick = self
+            .now_tick
+            .checked_add(ttl_ticks)
+            .ok_or(MailLeaseError::InvalidConfig)?;
         self.leases
             .try_push(
                 ActiveLease {
@@ -446,6 +464,8 @@ impl MailLeaseRuntime {
                 budget,
             )
             .map_err(|_| MailLeaseError::OutOfMemory)?;
+        self.next_lease_id = next_lease_id;
+        self.next_fence_token = next_fence_token;
         Ok(LeaseToken {
             lease_id,
             boot_gen: self.boot_gen,
@@ -512,12 +532,15 @@ impl MailLeaseRuntime {
         }) else {
             return Err(MailLeaseError::StaleLeaseToken);
         };
+        let new_fence_floor = self.next_fence_token;
+        let next_fence_token = new_fence_floor
+            .checked_add(1)
+            .ok_or(MailLeaseError::InvalidConfig)?;
         let revoked_lease_id = self.leases.as_slice()[pos].lease_id;
         if let Some(lm) = self.leases.get_mut(pos) {
             lm.active = false;
         }
-        let new_fence_floor = self.next_fence_token;
-        self.next_fence_token += 1;
+        self.next_fence_token = next_fence_token;
         Ok(FenceReceipt {
             object_id,
             boot_gen: self.boot_gen,
@@ -575,11 +598,32 @@ impl MailLeaseRuntime {
                 }
             }
         }
-        // 3. Durable inbox cursors never exceed emitted event sequences!
+        // 3. Durable inbox cursors never exceed emitted event sequences, and every event
+        // belongs to a registered mailbox with consistent sequence & ack state!
         for m in self.mailboxes.as_slice() {
             if m.acked_cursor >= m.next_event_seq {
                 return Err(MailLeaseError::InvariantViolation(
                     "mailbox acked_cursor exceeded next_event_seq",
+                ));
+            }
+        }
+        for e in evs {
+            let Some(m) = self
+                .mailboxes
+                .as_slice()
+                .iter()
+                .find(|m| m.principal_id == e.recipient_principal)
+            else {
+                return Err(MailLeaseError::InvariantViolation(
+                    "orphan mail event references unknown recipient mailbox",
+                ));
+            };
+            if e.event_seq == 0
+                || e.event_seq >= m.next_event_seq
+                || e.acked != (e.event_seq <= m.acked_cursor)
+            {
+                return Err(MailLeaseError::InvariantViolation(
+                    "mail event sequence or ack state diverged from recipient mailbox",
                 ));
             }
         }

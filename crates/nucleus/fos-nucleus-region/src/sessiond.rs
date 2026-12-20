@@ -125,6 +125,27 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_entry_hash(
+    prev_hash: u64,
+    session_id: u64,
+    session_seq: u64,
+    timestamp_tick: u64,
+    kind: JournalEventKind,
+    reason_code: u32,
+    prompt_id: Option<u64>,
+    self_reported: bool,
+) -> u64 {
+    let mut h = mix_u64(prev_hash, session_id);
+    h = mix_u64(h, session_seq);
+    h = mix_u64(h, timestamp_tick);
+    h = mix_u64(h, kind as u64);
+    h = mix_u64(h, u64::from(reason_code));
+    h = mix_u64(h, u64::from(prompt_id.is_some()));
+    h = mix_u64(h, prompt_id.unwrap_or(0));
+    mix_u64(h, u64::from(self_reported))
+}
+
 /// `AGT.05 G1` Hosted Session Runtime (`sessiond`).
 pub struct SessionRuntime {
     next_session_id: u64,
@@ -311,14 +332,26 @@ impl SessionRuntime {
         if sess.state != SessionState::Active {
             return Err(SessionError::SessionClosed);
         }
-        let next_seq = sess.last_seq + 1;
+        if let Some(pid) = prompt_id
+            && !self.prompts.as_slice().iter().any(|p| p.prompt_id == pid)
+        {
+            return Err(SessionError::InvalidConfig);
+        }
+        let next_seq = sess
+            .last_seq
+            .checked_add(1)
+            .ok_or(SessionError::InvalidConfig)?;
         let prev_hash = sess.last_causal_hash;
-        let mut h = mix_u64(prev_hash, session_id);
-        h = mix_u64(h, next_seq);
-        h = mix_u64(h, timestamp_tick);
-        h = mix_u64(h, kind as u64);
-        h = mix_u64(h, u64::from(reason_code));
-        h = mix_u64(h, prompt_id.unwrap_or(0));
+        let h = compute_entry_hash(
+            prev_hash,
+            session_id,
+            next_seq,
+            timestamp_tick,
+            kind,
+            reason_code,
+            prompt_id,
+            self_reported,
+        );
         let entry = JournalEntry {
             session_id,
             session_seq: next_seq,
@@ -523,34 +556,100 @@ impl SessionRuntime {
 
     /// Independent `AGT.05` invariant oracle:
     /// - Unique `principal_id` and `exec_zone_id` across ALL sessions (even on alias reuse!).
-    /// - Strict per-session causal hash chain across interleaved timestamps!
+    /// - Strict per-session causal hash chain (recomputed over every field) across interleaved timestamps!
+    /// - Budget reservation and handoff fencing conservation (`§23.6`).
     pub fn verify_invariants(&self) -> Result<(), SessionError> {
         let ss = self.sessions.as_slice();
+        for e in self.journal.as_slice() {
+            if !ss.iter().any(|s| s.session_id == e.session_id) {
+                return Err(SessionError::InvariantViolation(
+                    "orphan journal entry references unknown session_id",
+                ));
+            }
+        }
         for (i, a) in ss.iter().enumerate() {
+            if a.unresolved_reserved_units > a.total_budget_units {
+                return Err(SessionError::InvariantViolation(
+                    "session unresolved_reserved_units exceeded total_budget_units",
+                ));
+            }
             for b in &ss[(i + 1)..] {
                 if a.principal_id == b.principal_id || a.exec_zone_id == b.exec_zone_id {
                     return Err(SessionError::InvariantViolation(
                         "two sessions shared principal_id or exec_zone_id (fos-bcuw)",
                     ));
                 }
+                if a.handed_over_from.is_some() && a.handed_over_from == b.handed_over_from {
+                    return Err(SessionError::InvariantViolation(
+                        "two successor sessions claimed the same handoff predecessor",
+                    ));
+                }
             }
-            // Verify strict per-session causal predecessor chain (`fos-3mhu`)!
+            if let Some(succ_id) = a.handed_over_to {
+                if a.state != SessionState::Closed {
+                    return Err(SessionError::InvariantViolation(
+                        "handed-over predecessor session remained non-Closed",
+                    ));
+                }
+                let Some(succ) = ss.iter().find(|s| s.session_id == succ_id) else {
+                    return Err(SessionError::InvariantViolation(
+                        "handoff predecessor points to missing successor session",
+                    ));
+                };
+                if succ.handed_over_from != Some(a.session_id) {
+                    return Err(SessionError::InvariantViolation(
+                        "handoff successor back-pointer mismatch",
+                    ));
+                }
+                let max_transfer = a
+                    .total_budget_units
+                    .saturating_sub(a.unresolved_reserved_units);
+                if succ.total_budget_units > max_transfer {
+                    return Err(SessionError::InvariantViolation(
+                        "handoff successor budget exceeded transferable predecessor budget",
+                    ));
+                }
+            }
+            if let Some(pred_id) = a.handed_over_from {
+                let Some(pred) = ss.iter().find(|s| s.session_id == pred_id) else {
+                    return Err(SessionError::InvariantViolation(
+                        "handoff successor points to missing predecessor session",
+                    ));
+                };
+                if pred.handed_over_to != Some(a.session_id) {
+                    return Err(SessionError::InvariantViolation(
+                        "handoff predecessor forward-pointer mismatch",
+                    ));
+                }
+            }
+            // Verify strict per-session causal predecessor chain & recomputed entry hash (`fos-3mhu`)!
             let mut expected_seq = 0u64;
             let mut expected_hash = mix_u64(a.session_id, a.principal_id);
             for e in self.journal.as_slice() {
                 if e.session_id != a.session_id {
                     continue;
                 }
+                let recomputed = compute_entry_hash(
+                    expected_hash,
+                    e.session_id,
+                    e.session_seq,
+                    e.timestamp_tick,
+                    e.kind,
+                    e.reason_code,
+                    e.prompt_id,
+                    e.self_reported,
+                );
                 if e.prev_session_seq != expected_seq
                     || e.session_seq != expected_seq + 1
                     || e.prev_causal_hash != expected_hash
+                    || e.entry_hash != recomputed
                 {
                     return Err(SessionError::InvariantViolation(
-                        "session journal causal chain broken or cross-linked (fos-3mhu)",
+                        "session journal causal chain broken, tampered, or cross-linked (fos-3mhu)",
                     ));
                 }
                 expected_seq = e.session_seq;
-                expected_hash = e.entry_hash;
+                expected_hash = recomputed;
             }
             if expected_seq != a.last_seq || expected_hash != a.last_causal_hash {
                 return Err(SessionError::InvariantViolation(

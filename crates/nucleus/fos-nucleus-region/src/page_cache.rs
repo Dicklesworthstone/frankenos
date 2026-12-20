@@ -1153,14 +1153,17 @@ impl PageCacheRuntime {
             return Err(CacheError::StalePagerGeneration);
         }
 
-        let (fid, preserve_dirty) = match self.find_live_frame(req.vmo_id, req.page_index) {
-            Some(existing) => (existing, self.frames.as_slice()[existing].dirty),
+        // An already-live cache frame holds authoritative data (from a concurrent write—even
+        // if already cleaned by writeback—or an earlier fill); a delayed pager fill must never
+        // overwrite it with pre-write backing bytes.
+        let (fid, freshly_allocated) = match self.find_live_frame(req.vmo_id, req.page_index) {
+            Some(existing) => (existing, false),
             None => (
                 self.alloc_frame_for_vmo(req.vmo_id, req.page_index, false)?,
-                false,
+                true,
             ),
         };
-        if !preserve_dirty && let Some(fm) = self.frames.get_mut(fid) {
+        if freshly_allocated && let Some(fm) = self.frames.get_mut(fid) {
             fm.bytes = bytes;
         }
         if let Some(rm) = self.pager_reqs.get_mut(req_id.0) {
@@ -1422,6 +1425,20 @@ impl PageCacheRuntime {
             return Ok(WritebackOutcome::IoErrorSticky);
         }
 
+        let f = self.frames.as_slice()[wb.frame_id];
+        if f.lifecycle == FrameLifecycle::QuarantinedPinned {
+            if f.pin_count == 0 && !f.under_writeback {
+                self.release_frame_to_free(wb.frame_id);
+            }
+            return Ok(WritebackOutcome::Cleaned);
+        }
+        if f.lifecycle != FrameLifecycle::Live
+            || f.owner_vmo != Some(wb.vmo_id)
+            || f.page_index != wb.page_index
+        {
+            return Ok(WritebackOutcome::Cleaned);
+        }
+
         // Mark all epoch writes for `(vmo_id, page_index)` covered by `frozen_dirty_gen` as durable!
         for i in 0..self.epoch_writes.len() {
             let ew = self.epoch_writes.as_slice()[i];
@@ -1434,17 +1451,6 @@ impl PageCacheRuntime {
             }
         }
         self.recompute_durable_prefix(wb.vmo_id);
-
-        let f = self.frames.as_slice()[wb.frame_id];
-        if f.lifecycle == FrameLifecycle::QuarantinedPinned {
-            if f.pin_count == 0 && !f.under_writeback {
-                self.release_frame_to_free(wb.frame_id);
-            }
-            return Ok(WritebackOutcome::Cleaned);
-        }
-        if f.lifecycle != FrameLifecycle::Live || f.owner_vmo != Some(wb.vmo_id) {
-            return Ok(WritebackOutcome::Cleaned);
-        }
         if f.dirty_gen > wb.frozen_dirty_gen {
             // Redirtied during stalled writeback -> preserve successor's dirty state & quota debt!
             return Ok(WritebackOutcome::RedirtiedPreserved);

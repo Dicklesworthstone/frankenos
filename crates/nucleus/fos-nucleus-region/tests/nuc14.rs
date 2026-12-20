@@ -50,6 +50,26 @@ fn fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit()
     k.attach_thread(990, 99).expect("attach thread to pre-elevated AS");
     k.deliver_read(990, ConfidentialityLevel::Private, 16)
         .expect("deliver private read on pre-elevated AS");
+
+    // Regression: re-attaching a thread from a Private AS to a Public AS MUST propagate
+    // the higher retained floor (preventing confidentiality-floor laundering via reattach),
+    // and moving a Public thread into a Private AS must never downgrade the target floor!
+    k.create_address_space(100, ConfidentialityLevel::Public);
+    k.attach_thread(990, 100)
+        .expect("reattach private thread to public AS");
+    assert_eq!(k.retained_floor(100), Some(ConfidentialityLevel::Private));
+    assert_eq!(
+        k.direct_egress(990, ConfidentialityLevel::Public, 16),
+        Err(FlowError::FloorExceedsSinkCeiling {
+            effective_floor: ConfidentialityLevel::Private,
+            sink_ceiling: ConfidentialityLevel::Public,
+        })
+    );
+    k.create_address_space(101, ConfidentialityLevel::Public);
+    k.attach_thread(1010, 101).expect("attach public thread");
+    k.attach_thread(1010, 100)
+        .expect("reattach public thread into private AS");
+    assert_eq!(k.retained_floor(100), Some(ConfidentialityLevel::Private));
     assert!(k.verify_serialized_history().is_ok());
 }
 

@@ -1859,6 +1859,27 @@ fn verify_fresh_eyes_hardening_regressions() {
             random_bytes: [1u8; 16],
             service_mailbox_initial: 1,
         };
+        // Regression: OOM during audit/roots/bindings pre-reservation MUST fail atomically before
+        // mutating InitSupervisor, RegionRuntime, or ProcessManager!
+        let mut oom_budget = AllocBudget::fail_on(1);
+        assert_eq!(
+            ksup.launch_service(
+                &launch,
+                &mut bootfs,
+                built.image.as_slice(),
+                &mut regions,
+                &mut procs,
+                1,
+                &mut oom_budget,
+            ),
+            Err(KernelServiceError::Init(InitError::OutOfMemory))
+        );
+        assert!(ksup.active_instance(77).is_none());
+        assert_eq!(
+            ksup.supervisor().service_slot(77).unwrap().active_instances,
+            0
+        );
+        ksup.verify_all_invariants(&regions, &procs).unwrap();
         let _inst = ksup
             .launch_service(
                 &launch,
@@ -6182,7 +6203,8 @@ fn verify_net02_unit_suite() {
 
 fn verify_net03_unit_suite() {
     use fos_nucleus_region::socket_obj::{
-        PeerObserver, SOCK_RIGHT_RECV, SocketAddr, SocketError, SocketKind, SocketRuntime,
+        PeerObserver, SOCK_RIGHT_RECV, SOCK_RIGHT_SEND, SocketAddr, SocketError, SocketKind,
+        SocketRuntime,
     };
     let mut alloc = AllocBudget::unlimited();
     let mut rt = SocketRuntime::new();
@@ -6201,6 +6223,21 @@ fn verify_net03_unit_suite() {
         Err(SocketError::MissingSocketRight)
     );
     assert!(obs.packets().is_empty());
+    // Regression: Socket with SEND-only right MUST refuse register_recv_waiter!
+    let send_only = rt
+        .create_socket(
+            1,
+            SocketKind::StreamNativePeer { remote: dst },
+            SOCK_RIGHT_SEND,
+            &[],
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(
+        rt.register_recv_waiter(send_only, &mut alloc),
+        Err(SocketError::MissingSocketRight)
+    );
+    assert_eq!(rt.active_waiter_count(), 0);
     rt.verify_invariants().unwrap();
 }
 
@@ -6465,16 +6502,97 @@ fn verify_agt06_unit_suite() {
         Err(MailLeaseError::ContactBlocked)
     );
     rt.add_contact(2, 1, &mut alloc).unwrap();
+    assert_eq!(
+        rt.add_contact(0, 1, &mut alloc),
+        Err(MailLeaseError::InvalidConfig)
+    );
+    assert_eq!(
+        rt.send_mail(0, 0, 2, 1, 0, 0x1, &mut alloc),
+        Err(MailLeaseError::InvalidConfig)
+    );
     assert_eq!(rt.send_mail(1, 1, 2, 1, 0, 0x1, &mut alloc), Ok(1));
+    // Exact duplicate retry is idempotent, while reusing `client_msg_key` with different
+    // payload or higher taint label MUST fail closed rather than silently dropping it!
+    assert_eq!(rt.send_mail(1, 1, 2, 1, 0, 0x1, &mut alloc), Ok(1));
+    assert_eq!(
+        rt.send_mail(1, 1, 2, 1, 0, 0x2, &mut alloc),
+        Err(MailLeaseError::InvalidConfig)
+    );
+    assert_eq!(
+        rt.send_mail(1, 1, 2, 1, 2, 0x1, &mut alloc),
+        Err(MailLeaseError::InvalidConfig)
+    );
+    // `acquire_lease` on OOM must NOT leak `next_lease_id` or `next_fence_token`, and
+    // overflowing `now_tick + ttl_ticks` must fail closed instead of minting an expired lease!
+    rt.bind_path_alias(0x5555, 55, &mut alloc).unwrap();
+    let mut empty_budget = AllocBudget::fail_on(1);
+    assert_eq!(
+        rt.acquire_lease(1, 1, 0x5555, 0x1, 10, &mut empty_budget),
+        Err(MailLeaseError::OutOfMemory)
+    );
+    let tok = rt.acquire_lease(1, 1, 0x5555, 0x1, 10, &mut alloc).unwrap();
+    assert_eq!(tok.lease_id, 1);
+    assert_eq!(tok.fence_token, 1);
+    rt.advance_tick(u64::MAX);
+    assert_eq!(
+        rt.acquire_lease(1, 1, 0x5555, 0x1, 1, &mut alloc),
+        Err(MailLeaseError::InvalidConfig)
+    );
     rt.verify_invariants().unwrap();
 }
 
 fn verify_agt05_unit_suite() {
-    use fos_nucleus_region::sessiond::{SessionError, SessionRuntime};
+    use fos_nucleus_region::sessiond::{JournalEventKind, SessionError, SessionRuntime};
     let mut alloc = AllocBudget::unlimited();
     let mut rt = SessionRuntime::new();
     // §23.6 local handoff unresolved 4-of-10 reservation test: successor can get at most 6!
     let pred = rt.register_session(1, 0x99, 1, 1, 10, &mut alloc).unwrap();
+    // Reject dangling prompt_id references before appending to the causal journal!
+    assert_eq!(
+        rt.append_journal_event(
+            pred.session_id,
+            10,
+            JournalEventKind::PromptRef,
+            0,
+            Some(999),
+            false,
+            &mut alloc
+        ),
+        Err(SessionError::InvalidConfig)
+    );
+    let pid = rt
+        .store_labelled_prompt(2, b"secret-prompt", &mut alloc)
+        .unwrap();
+    let e_real = rt
+        .append_journal_event(
+            pred.session_id,
+            10,
+            JournalEventKind::PromptRef,
+            0,
+            Some(pid),
+            false,
+            &mut alloc,
+        )
+        .unwrap();
+    // `self_reported` must affect `entry_hash` (two parallel sessions differing only in self_reported).
+    let mut rt_cmp = SessionRuntime::new();
+    let p_cmp = rt_cmp.register_session(1, 0x99, 1, 1, 10, &mut alloc).unwrap();
+    let pid_cmp = rt_cmp
+        .store_labelled_prompt(2, b"secret-prompt", &mut alloc)
+        .unwrap();
+    let e_self = rt_cmp
+        .append_journal_event(
+            p_cmp.session_id,
+            10,
+            JournalEventKind::PromptRef,
+            0,
+            Some(pid_cmp),
+            true,
+            &mut alloc,
+        )
+        .unwrap();
+    assert_ne!(e_real.entry_hash, e_self.entry_hash);
+    rt_cmp.verify_invariants().unwrap();
     rt.set_unresolved_reservation(pred.session_id, 4).unwrap();
     assert_eq!(
         rt.handoff_session(pred.session_id, 7, &mut alloc),

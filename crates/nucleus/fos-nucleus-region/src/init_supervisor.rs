@@ -530,6 +530,21 @@ impl InitSupervisor {
         Ok(())
     }
 
+    fn try_reserve_audit(
+        &mut self,
+        needed: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), InitError> {
+        let cap_gap = SERIAL_AUDIT_RING_CAP.saturating_sub(self.audit_ring.len());
+        let to_reserve = needed.min(cap_gap);
+        if to_reserve > 0 {
+            self.audit_ring
+                .try_reserve(to_reserve, budget)
+                .map_err(|_| InitError::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
     fn emit_audit(
         &mut self,
         tick: u64,
@@ -1484,6 +1499,27 @@ impl KernelServiceSupervisor {
             }
         }
 
+        // Pre-reserve supervisor audit, root-binding, and live-binding slots BEFORE touching
+        // bootfs/RegionRuntime/ProcessManager so Step 5 and binding publication can never OOM
+        // and leave InitSupervisor desynchronized from KernelServiceSupervisor!
+        let needed_audit = if is_restart { 2 } else { 1 };
+        self.supervisor
+            .ensure_audit_headroom(slot.manifest.pinned_boot_chain, needed_audit)?;
+        self.supervisor.try_reserve_audit(needed_audit, budget)?;
+        if !self
+            .roots
+            .as_slice()
+            .iter()
+            .any(|r| r.service_id == spec.service_id)
+        {
+            self.roots
+                .try_reserve(1, budget)
+                .map_err(|_| InitError::OutOfMemory)?;
+        }
+        self.bindings
+            .try_reserve(1, budget)
+            .map_err(|_| InitError::OutOfMemory)?;
+
         // 1. Verify sealed bootfs ELF64 binary page-by-page, validate ISA/W^X, and build stack.
         let (staged, stack, elf_file_hash) = self.verify_and_stage_bootfs_elf(
             &slot.manifest,
@@ -1907,6 +1943,7 @@ impl KernelServiceSupervisor {
         // Fail closed BEFORE mutating RegionRuntime/ProcessManager if audit cannot record closure!
         self.supervisor
             .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
+        self.supervisor.try_reserve_audit(1, budget)?;
 
         let prev_closed_len = regions.closed_events().len();
         regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
@@ -1981,6 +2018,7 @@ impl KernelServiceSupervisor {
         // Fail closed BEFORE mutating RegionRuntime/ProcessManager if audit cannot record shutdown!
         self.supervisor
             .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
+        self.supervisor.try_reserve_audit(1, budget)?;
 
         let prev_closed_len = regions.closed_events().len();
         for op in [

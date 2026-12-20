@@ -1803,6 +1803,39 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             {
                 return Err("stale ring generation cancel was not rejected".into());
             }
+            // Regression: a self-targeting CancelBySeq SQE must complete once as InvalidOperand
+            // rather than double-completing and aborting ring_enter mid-batch!
+            let self_seq = ring2
+                .user_publish_sqe(Sqe {
+                    user_data: 600,
+                    flags: 0,
+                    op: SqeOp::CancelBySeq {
+                        target_ring_gen: 8,
+                        target_seq: seq0,
+                    },
+                    explicit_cx: None,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            let _nop_seq = ring2
+                .user_publish_sqe(Sqe::nop(601, 0))
+                .map_err(|e| format!("{e:?}"))?;
+            let out2 = ring2
+                .ring_enter(10, 1, 1, Rights::READ, lbl, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let c0 = ring2.peek_unread_cqe(0).ok_or("missing self-cancel CQE")?;
+            let c1 = ring2.peek_unread_cqe(1).ok_or("missing trailing nop CQE")?;
+            if self_seq != seq0
+                || out2.admitted != 2
+                || c0.user_data != 600
+                || c0.status != CqeStatus::InvalidOperand
+                || c1.user_data != 601
+                || c1.status != CqeStatus::Ok
+            {
+                return Err(format!(
+                    "self-targeting CancelBySeq regression failed: out={out2:?} c0={c0:?} c1={c1:?}"
+                ));
+            }
+            ring2.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-hfgw\",\"case\":\"{case_id}\",\"pre_cancelled\":1,\"dispatched_target\":false,\"future_rejected\":true,\"stale_gen_rejected\":true}}"
             );
@@ -2269,7 +2302,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             link_ring
-                .cancel_position(1, seq_mid, 0, &mut alloc)
+                .cancel_position(3, seq_mid, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let link_expired = link_ring
                 .advance_clock(100, 0, &mut alloc)
@@ -7260,6 +7293,62 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             {
                 return Err("stale pre-truncate pager fill resurrected data after extend".into());
             }
+            // Regression A: delayed pager fill arriving after a concurrent write + clean writeback
+            // MUST NOT overwrite the committed bytes in the live cache frame!
+            let FaultAction::IssuePagerIpc(race_req) = pc3
+                .begin_page_fault(v3, 2, 78, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?
+            else {
+                return Err("expected IssuePagerIpc for page 2 race".into());
+            };
+            let _ep_race = pc3
+                .write_via_handle(h3, 2, 0, b"COMMITTED-DATA", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let wb_race = pc3
+                .begin_writeback(v3, 2, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = pc3
+                .complete_writeback(wb_race, true)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = pc3
+                .deliver_pager_fill(race_req, 92, 1, mg3, [0xDD; CACHE_PAGE_BYTES])
+                .map_err(|e| format!("{e:?}"))?;
+            let (_, after_fill) = pc3.read_via_handle(h3, 2).map_err(|e| format!("{e:?}"))?;
+            if &after_fill[..14] != b"COMMITTED-DATA" {
+                return Err("delayed pager fill clobbered committed cleaned cache frame".into());
+            }
+
+            // Regression B: completing a stale writeback on a QuarantinedPinned frame after
+            // shrink-then-extend MUST NOT mark a fresh post-extend dirty write durable!
+            let _ep_old = pc3
+                .write_via_handle(h3, 1, 0, b"OLD-P1", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let wb_old = pc3
+                .begin_writeback(v3, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = pc3.truncate_via_handle(h3, 1).map_err(|e| format!("{e:?}"))?;
+            let _ = pc3.truncate_via_handle(h3, 2).map_err(|e| format!("{e:?}"))?;
+            let ep_new = pc3
+                .write_via_handle(h3, 1, 0, b"NEW-P1", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = pc3
+                .complete_writeback(wb_old, true)
+                .map_err(|e| format!("{e:?}"))?;
+            if pc3.sync_via_handle(h3, ep_new) != Err(CacheError::PrefixNotYetDurable) {
+                return Err(
+                    "stale quarantined writeback falsely marked post-extend dirty write durable"
+                        .into(),
+                );
+            }
+            let wb_new = pc3
+                .begin_writeback(v3, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = pc3
+                .complete_writeback(wb_new, true)
+                .map_err(|e| format!("{e:?}"))?;
+            if pc3.sync_via_handle(h3, ep_new) != Ok(ep_new) {
+                return Err("fresh writeback did not advance durable_epoch".into());
+            }
             pc3.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-ejlt\",\"case\":\"{case_id}\",\"quarantined\":true,\"scrubbed\":true,\"free_restored\":8}}"
@@ -10961,6 +11050,40 @@ fn cmd_rtm01(case_id: &str) -> Result<(), String> {
                 .worker(10, 1)
                 .map_err(|e| format!("{e:?}"))?
                 .suspended_for_vfork;
+            // Regression: a PureLinux process MUST NEVER escalate to Hybrid via vfork + exec_after_vfork!
+            let _pl_parent = rt
+                .spawn_worker(20, 1, ProcessPersona::PureLinux, 0xFACE_0001, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let pl_vf = rt
+                .vfork_hybrid(20, 1, 21, 1, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if rt.exec_after_vfork(21, 1, ProcessPersona::Hybrid, &mut alloc)
+                != Err(HybridError::PureLinuxGatewayDenied)
+            {
+                return Err("fos-zl1b PureLinux vfork child escalated to Hybrid via exec_after_vfork".into());
+            }
+            if !rt
+                .worker(20, 1)
+                .map_err(|e| format!("{e:?}"))?
+                .suspended_for_vfork
+                || rt.attempt_native_gateway(21, 1, pl_vf.control_gen)
+                    != Err(HybridError::PureLinuxGatewayDenied)
+            {
+                return Err("fos-zl1b failed PureLinux escalation corrupted parent/child state".into());
+            }
+            let pl_exec = rt
+                .exec_after_vfork(21, 1, ProcessPersona::PureLinux, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if pl_exec.persona != ProcessPersona::PureLinux
+                || rt
+                    .worker(20, 1)
+                    .map_err(|e| format!("{e:?}"))?
+                    .suspended_for_vfork
+                || rt.attempt_native_gateway(21, 1, pl_exec.control_gen)
+                    != Err(HybridError::PureLinuxGatewayDenied)
+            {
+                return Err("fos-zl1b PureLinux vfork exec_after_vfork check failed".into());
+            }
             rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(clone_distinct_control_page
                 && fork_new_control_gen_on_first_tls_read

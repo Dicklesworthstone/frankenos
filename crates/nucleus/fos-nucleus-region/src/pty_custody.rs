@@ -96,6 +96,7 @@ pub struct PtyCustody {
     next_seq: u64,
     pub retired_seq: u64,
     ops_by_key: BTreeMap<String, InputStatusRecord>,
+    op_payloads: BTreeMap<String, Vec<u8>>,
     pub signals_delivered: Vec<(u64, u8)>,
 }
 
@@ -115,6 +116,7 @@ impl PtyCustody {
             next_seq: 1,
             retired_seq: 0,
             ops_by_key: BTreeMap::new(),
+            op_payloads: BTreeMap::new(),
             signals_delivered: Vec::new(),
         }
     }
@@ -165,7 +167,10 @@ impl PtyCustody {
     /// Buffer a mode change right before guardian takeover/restart (`fos-khqf`):
     /// conditional input MUST be withheld until replay catches up and revalidates the watermark!
     pub fn buffer_mode_change_and_begin_takeover(&mut self, next_termios: TermiosState) -> u64 {
-        let required = self.applied_watermark.saturating_add(1);
+        let required = self
+            .pending_mode_change_watermark
+            .unwrap_or(self.applied_watermark)
+            .saturating_add(1);
         self.pending_mode_change_watermark = Some(required);
         self.guardian_replaying = true;
         self.termios = next_termios;
@@ -220,12 +225,22 @@ impl PtyCustody {
         }
 
         // 2. Check per-slot retired / duplicate op_key (`fos-po8f`)
+        if op_key.is_empty() {
+            return Err(PtyError::InputSlotBusy);
+        }
         if let Some(existing) = self.ops_by_key.get(op_key) {
             if existing.retired {
                 return Err(PtyError::OperationRetiredNoRedelivery {
                     op_key: op_key.to_string(),
                     seq: existing.seq,
                 });
+            }
+            if self
+                .op_payloads
+                .get(op_key)
+                .is_some_and(|orig| orig.as_slice() != payload)
+            {
+                return Err(PtyError::InputSlotBusy);
             }
             return Ok(existing.clone());
         }
@@ -309,6 +324,7 @@ impl PtyCustody {
             retired: false,
         };
         self.ops_by_key.insert(op_key.to_string(), rec.clone());
+        self.op_payloads.insert(op_key.to_string(), payload.to_vec());
         Ok(rec)
     }
 

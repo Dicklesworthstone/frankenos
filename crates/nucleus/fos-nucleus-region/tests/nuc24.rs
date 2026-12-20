@@ -59,11 +59,30 @@ fn fos_khqf_buffered_mode_change_before_guardian_replacement_withholds_until_wat
     );
     assert!(pty.delivered_bytes_for(10).is_empty());
 
+    // Regression: a second buffered mode change before guardian replay completes MUST
+    // advance the required watermark monotonically so a token from the first change stays withheld!
+    let req_wm2 = pty.buffer_mode_change_and_begin_takeover(TermiosState {
+        canonical: false,
+        echo: false,
+        vintr_byte: 0x03,
+    });
+    assert!(req_wm2 > req_wm);
+    let mut mid_tok = old_tok;
+    mid_tok.observed_watermark = req_wm;
+    assert_eq!(
+        pty.enqueue_input("op-cond", mid_tok, b"secret\n", false, None)
+            .unwrap_err(),
+        PtyError::WithheldPendingWatermark {
+            required_watermark: req_wm2,
+            observed_watermark: req_wm,
+        }
+    );
+
     // Once guardian replay catches up, revalidated token with new watermark succeeds
     let new_wm = pty.complete_guardian_replay();
-    assert_eq!(new_wm, req_wm);
+    assert_eq!(new_wm, req_wm2);
     let revalidated = pty.current_token();
-    assert_eq!(revalidated.observed_watermark, req_wm);
+    assert_eq!(revalidated.observed_watermark, req_wm2);
     let rec = pty
         .enqueue_input("op-cond", revalidated, b"ok\n", false, None)
         .expect("revalidated input proceeds");
@@ -126,6 +145,16 @@ fn fos_po8f_fos_nykv_interrupted_paste_prefix_retirement_and_keeper_rebind_race(
         pty.enqueue_input("op-first", tok2, b"a", false, None),
         Ok(op_first),
         "retiring a later seq must not falsely retire an earlier unretired slot"
+    );
+    // Regression: conflicting payload on an active op_key or empty op_key MUST fail closed!
+    assert_eq!(
+        pty.enqueue_input("op-first", tok2, b"DIFFERENT", false, None)
+            .unwrap_err(),
+        PtyError::InputSlotBusy
+    );
+    assert_eq!(
+        pty.enqueue_input("", tok2, b"x", false, None).unwrap_err(),
+        PtyError::InputSlotBusy
     );
     // Regression: displaced keeper incarnation MUST be rejected even on an existing op_key!
     assert_eq!(

@@ -421,6 +421,11 @@ impl HybridRuntime {
         if child.vfork_exec_completed {
             return Err(HybridError::InvalidTransition);
         }
+        // Plan §10.1 / FOS-INV-04: PureLinux processes may NEVER escalate into Hybrid or Native
+        // across vfork+exec to acquire an unfenced native gateway!
+        if child.persona == ProcessPersona::PureLinux && new_persona != ProcessPersona::PureLinux {
+            return Err(HybridError::PureLinuxGatewayDenied);
+        }
         let fenced_new = new_persona == ProcessPersona::PureLinux;
         let (new_cid, new_cgen) = self.alloc_control_page(child_pid, child_tid, fenced_new, budget)?;
         // Retire old fenced pre-exec control page!

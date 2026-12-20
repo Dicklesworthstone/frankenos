@@ -1036,17 +1036,17 @@ impl CompletionRing {
         cpu_id: u32,
         budget: &mut AllocBudget,
     ) -> Result<(), RingError> {
-        let (is_pre_cancelled, op_kind) = {
+        let (is_pre_cancelled, own_sq_seq, op_kind) = {
             let rec = self.ops.get_mut(op_id.0).ok_or(RingError::StaleOperation)?;
             if rec.terminal_emitted || rec.dispatched {
                 return Ok(());
             }
             if rec.pre_cancelled {
-                (true, rec.op)
+                (true, rec.sq_seq, rec.op)
             } else {
                 rec.lifecycle = OpLifecycle::Active;
                 rec.dispatched = true;
-                (false, rec.op)
+                (false, rec.sq_seq, rec.op)
             }
         };
         if is_pre_cancelled {
@@ -1086,9 +1086,15 @@ impl CompletionRing {
                 target_ring_gen,
                 target_seq,
             } => {
-                let st = match self.cancel_position(target_ring_gen, target_seq, cpu_id, budget) {
-                    Ok(_) => CqeStatus::Ok,
-                    Err(_) => CqeStatus::InvalidOperand,
+                let st = if target_ring_gen == self.header.ring_generation
+                    && target_seq == own_sq_seq
+                {
+                    CqeStatus::InvalidOperand
+                } else {
+                    match self.cancel_position(target_ring_gen, target_seq, cpu_id, budget) {
+                        Ok(_) => CqeStatus::Ok,
+                        Err(_) => CqeStatus::InvalidOperand,
+                    }
                 };
                 self.complete_op(op_id, cpu_id, st, 0, budget)?;
             }

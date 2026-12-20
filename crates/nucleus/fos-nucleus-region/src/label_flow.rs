@@ -148,11 +148,31 @@ impl LabelFlowKernel {
         if !self.spaces.contains_key(&as_id) {
             return Err(FlowError::UnknownAddressSpace(as_id));
         }
+        let mut prior_floor = ConfidentialityLevel::Public;
         if let Some(&old_as) = self.thread_to_as.get(&tid)
             && old_as != as_id
             && let Some(prev_space) = self.spaces.get_mut(&old_as)
         {
+            prior_floor = prev_space.retained_floor;
             prev_space.live_threads.remove(&tid);
+        }
+        let raise_needed = {
+            let space = self
+                .spaces
+                .get(&as_id)
+                .ok_or(FlowError::UnknownAddressSpace(as_id))?;
+            prior_floor > space.retained_floor
+        };
+        if raise_needed {
+            let seq = self.alloc_seq();
+            if let Some(space) = self.spaces.get_mut(&as_id) {
+                space.retained_floor = prior_floor;
+            }
+            self.history.push(FlowHistoryEvent::RaiseFloor {
+                seq,
+                as_id,
+                new_floor: prior_floor,
+            });
         }
         let space = self
             .spaces
