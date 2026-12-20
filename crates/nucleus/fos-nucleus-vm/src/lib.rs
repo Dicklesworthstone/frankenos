@@ -275,8 +275,11 @@ pub struct Mapping {
     pub ceiling: Rights,
     pub sharing: Sharing,
     pub region: RegionId,
-    /// Monotonic generation assigned at creation/move for reverse-walk revalidation (`fos-5z37`).
+    /// Monotonic generation assigned at creation/move/split for execute-publication invalidation (`fos-5z37`).
     pub generation: u64,
+    /// Stable pre-split origin generation assigned at creation/move so middle-split `vm_unmap`
+    /// preserves reverse-walk coverage of surviving split halves.
+    pub origin_gen: u64,
     /// When set, `as_clone` replaces this mapping with a fresh zero-filled object (`fos-urkl`).
     pub wipe_on_clone: bool,
 }
@@ -960,10 +963,9 @@ impl Vm {
         // or a COW freeze still has unacknowledged remote writable TLB entries.
         for &((oid, _), frame) in self.committed.as_slice() {
             if oid == source.object.0
-                && self
-                    .frames
-                    .get(&frame)
-                    .is_some_and(|m| m.pin_count > 0 || m.external_writers > 0 || m.epoch.is_freezing())
+                && self.frames.get(&frame).is_some_and(|m| {
+                    m.pin_count > 0 || m.external_writers > 0 || m.epoch.is_freezing()
+                })
             {
                 return Err(VmError::Busy);
             }
@@ -1090,6 +1092,7 @@ impl Vm {
                     sharing: req.sharing,
                     region: req.region,
                     generation,
+                    origin_gen: generation,
                     wipe_on_clone,
                 }),
                 alloc,
@@ -1109,6 +1112,7 @@ impl Vm {
                 end: range.1,
                 offset: req.offset,
                 generation,
+                origin_gen: generation,
             };
             if let Err(e) = self.reverse_insert(handle.object, rev_entry, alloc) {
                 let _ = self.region_mut(req.region).map(|r| r.list.pop());
@@ -1212,6 +1216,7 @@ impl Vm {
                 slot.start = dst_range.0;
                 slot.end = dst_range.1;
                 slot.generation = next_gen;
+                slot.origin_gen = next_gen;
             }
             let rev_lock = LockKind::ObjectReverse(m.object);
             self.locks.acquire(rev_lock);
@@ -1225,6 +1230,7 @@ impl Vm {
                 e.start = dst_range.0;
                 e.end = dst_range.1;
                 e.generation = next_gen;
+                e.origin_gen = next_gen;
             }
             self.locks.release(rev_lock);
             let _ = dst_splits;
@@ -1298,11 +1304,18 @@ impl Vm {
             self.afford(m.region, MAPPING_BYTES)?;
         }
 
-        // A split reassigns page-table slots and invalidates execute-publication
-        // proofs through `m.end`, so lock every root slot up to `m.end` in ascending order.
-        let lock_end = split.map_or(e, |(_, m)| m.end);
+        // Lock the union of `[s, e)` and every overlapping mapping's span in ascending
+        // root-slot order so left-trim, right-trim, and split `vm_unmap` never mutate
+        // a cross-root mapping's metadata in an unlocked root slot (`DEC-20`).
+        let (mut lock_start, mut lock_end) = (s, e);
+        for (_, m) in self.mappings() {
+            if m.area == area && overlaps((m.start, m.end), (s, e)) {
+                lock_start = lock_start.min(m.start);
+                lock_end = lock_end.max(m.end);
+            }
+        }
         self.locks.begin_op();
-        let slots = self.root_slot_range(sp.granule, s, lock_end);
+        let slots = self.root_slot_range(sp.granule, lock_start, lock_end);
         for slot in slots.0..=slots.1 {
             self.locks.acquire(LockKind::RootSlot { space, slot });
         }
@@ -1342,6 +1355,7 @@ impl Vm {
                     end: m.end,
                     offset: right_offset,
                     generation: right_gen,
+                    origin_gen: m.origin_gen,
                 };
                 if let Err(err) = self.reverse_insert(m.object, rev_entry, alloc) {
                     let _ = self.region_mut(m.region).map(|r| r.list.pop());

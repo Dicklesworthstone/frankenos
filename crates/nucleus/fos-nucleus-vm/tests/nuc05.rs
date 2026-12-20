@@ -1813,13 +1813,22 @@ fn fos_r0w8_multi_root_atomicity_and_lock_disjointness() {
         }
         oracle.acquire(LockKind::ObjectReverse(ObjectId(9)));
         assert_eq!(oracle.violation(), None);
-        assert!(oracle.is_holding(LockKind::RootSlot { space: sp, slot: 64 }));
+        assert!(oracle.is_holding(LockKind::RootSlot {
+            space: sp,
+            slot: 64
+        }));
         assert!(oracle.is_holding(LockKind::ObjectReverse(ObjectId(9))));
         let snap65 = oracle.last_op_snapshot();
         assert!(!snap65.overflowed());
-        assert!(snap65.contains(LockKind::RootSlot { space: sp, slot: 64 }));
+        assert!(snap65.contains(LockKind::RootSlot {
+            space: sp,
+            slot: 64
+        }));
         // Acquiring a rank-1 lock while ObjectReverse is held past 64 slots MUST report Inversion.
-        oracle.acquire(LockKind::RootSlot { space: sp, slot: 65 });
+        oracle.acquire(LockKind::RootSlot {
+            space: sp,
+            slot: 65,
+        });
         assert!(matches!(
             oracle.violation(),
             Some(LockViolation::Inversion { .. })
@@ -1827,13 +1836,19 @@ fn fos_r0w8_multi_root_atomicity_and_lock_disjointness() {
 
         let mut probe_oracle = LockOracle::default();
         probe_oracle.begin_op();
-        probe_oracle.acquire(LockKind::RootSlot { space: sp, slot: 64 });
+        probe_oracle.acquire(LockKind::RootSlot {
+            space: sp,
+            slot: 64,
+        });
         assert!(
             !snap65.root_slots_disjoint(&probe_oracle.last_op_snapshot()),
             "overlap at root slot 64 must not be dropped by 64-entry truncation"
         );
         probe_oracle.begin_op();
-        probe_oracle.acquire(LockKind::RootSlot { space: sp, slot: 65 });
+        probe_oracle.acquire(LockKind::RootSlot {
+            space: sp,
+            slot: 65,
+        });
         assert!(snap65.root_slots_disjoint(&probe_oracle.last_op_snapshot()));
 
         // End-to-end 65-root-slot sparse mapping on 4 KiB granule (root slots 0..=64).
@@ -1845,7 +1860,13 @@ fn fos_r0w8_multi_root_atomicity_and_lock_disjointness() {
             .space_create(kh, BASE, span65 + ROOT_SPAN, &mut alloc())
             .unwrap();
         let kobj = big_vm
-            .vmo_create(kh, span65 / PAGE, ObjectKind::Anonymous, false, &mut alloc())
+            .vmo_create(
+                kh,
+                span65 / PAGE,
+                ObjectKind::Anonymous,
+                false,
+                &mut alloc(),
+            )
             .unwrap();
         big_vm
             .vm_map(
@@ -2108,6 +2129,99 @@ fn fos_5z37_reverse_walks_outside_mapping_locks_and_generation_revalidation() {
     assert!(unmapped_mid2);
     assert!(trim.vm.mapping(trim_mid2).is_none());
     assert_eq!(trim.vm.census(), Ok(()));
+
+    // Regression (Finding 3): middle-split `vm_unmap` during an in-flight reverse walk
+    // must NOT let the surviving right half escape `WriteProtect` or `Unmap`!
+    {
+        let mut spl = world();
+        let spl_obj = spl
+            .vm
+            .vmo_create(spl.home, 6, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+        let spl_m = spl
+            .vm
+            .vm_map(
+                spl.root,
+                spl_obj,
+                req(BASE, 3, Perm::RW, spl.owner),
+                &mut alloc(),
+            )
+            .unwrap();
+        assert!(matches!(
+            spl.vm.fault_on_cpu(
+                0,
+                spl.space,
+                BASE + 2 * PAGE,
+                fos_nucleus_vm::Access::Write,
+                &mut alloc()
+            ),
+            Ok(fos_nucleus_vm::Resolved::Mapped { .. })
+        ));
+        let mut walk_wp = spl
+            .vm
+            .reverse_walk_begin(spl_obj.object, &mut alloc())
+            .unwrap();
+        // Middle-split [BASE, BASE + 3*PAGE) -> left [BASE, BASE+PAGE) + right [BASE+2*PAGE, BASE+3*PAGE).
+        spl.vm
+            .vm_unmap(spl.root, BASE + PAGE, PAGE, &mut alloc())
+            .unwrap();
+        assert_eq!(
+            spl.vm.object_reverse_entries(spl_obj.object).unwrap().len(),
+            2
+        );
+        let step_wp = spl
+            .vm
+            .reverse_walk_step(&mut walk_wp, ReverseAction::WriteProtect)
+            .unwrap();
+        assert!(matches!(step_wp, ReverseStepOutcome::Applied { mapping, .. } if mapping == spl_m));
+        assert_eq!(
+            spl.vm
+                .reverse_walk_step(&mut walk_wp, ReverseAction::WriteProtect)
+                .unwrap(),
+            ReverseStepOutcome::Done
+        );
+        // BOTH surviving halves must now be `Perm::R` and right-half translation invalidated!
+        for rev in spl.vm.object_reverse_entries(spl_obj.object).unwrap() {
+            assert_eq!(spl.vm.mapping(rev.mapping).unwrap().perm, Perm::R);
+        }
+        assert_eq!(spl.vm.translation(spl.space, BASE + 2 * PAGE), None);
+        assert_eq!(spl.vm.census(), Ok(()));
+
+        // Second middle-split walk with `ReverseAction::Unmap` must unmap BOTH halves!
+        spl.vm
+            .vm_map(
+                spl.root,
+                spl_obj,
+                req(BASE + 4 * PAGE, 3, Perm::RW, spl.owner),
+                &mut alloc(),
+            )
+            .unwrap();
+        let mut walk_u = spl
+            .vm
+            .reverse_walk_begin(spl_obj.object, &mut alloc())
+            .unwrap();
+        spl.vm
+            .vm_unmap(spl.root, BASE + 5 * PAGE, PAGE, &mut alloc())
+            .unwrap();
+        loop {
+            if spl
+                .vm
+                .reverse_walk_step(&mut walk_u, ReverseAction::Unmap)
+                .unwrap()
+                == ReverseStepOutcome::Done
+            {
+                break;
+            }
+        }
+        assert!(
+            spl.vm
+                .object_reverse_entries(spl_obj.object)
+                .unwrap()
+                .is_empty(),
+            "middle-split right half must not escape ReverseAction::Unmap"
+        );
+        assert_eq!(spl.vm.census(), Ok(()));
+    }
 }
 
 /// `fos-bjud`: Separate execute publication from mapping permission.
@@ -2210,9 +2324,26 @@ fn fos_bjud_separate_execute_publication_from_mapping_permission() {
         .unwrap();
         let pin_frame = w.vm.frame_pin(pinned_code.object, 0, &mut alloc()).unwrap();
         assert_eq!(w.vm.external_writer_begin(pin_frame), Err(VmError::Rule));
+        // Regression (Finding 4): `write_frame_content` must also refuse `Sealed`/`Perm::RX` frames!
+        assert_eq!(
+            w.vm.write_frame_content(pin_frame, 0xBAD_C0DE),
+            Err(VmError::Rule)
+        );
         assert!(
             w.vm.sync_icache_for_exec(w.space, pin_va, 0, &mut alloc())
                 .is_ok()
+        );
+        let Ok(Resolved::Mapped {
+            frame: sealed_exec_frame,
+            ..
+        }) =
+            w.vm.fault_on_cpu(0, w.space, pin_va, Access::Execute, &mut alloc())
+        else {
+            panic!("expected execute fault on synced pinned sealed code");
+        };
+        assert_eq!(
+            w.vm.write_frame_content(sealed_exec_frame, 0xBAD_C0DE),
+            Err(VmError::Rule)
         );
         assert_eq!(w.vm.census(), Ok(()));
         w.vm.frame_unpin(pin_frame).unwrap();
@@ -2321,6 +2452,78 @@ fn fos_bjud_separate_execute_publication_from_mapping_permission() {
             ]
         );
         assert_eq!(xvm.census(), Ok(()));
+
+        // Regression (Finding 5): cross-root left-trim (unmapping inside slot 0) AND
+        // cross-root split inside slot 1 must BOTH lock slots 0 and 1!
+        let mut xvm2 = Vm::new();
+        let xh2 = xvm2.region_open(1 << 24, &mut alloc()).unwrap();
+        let xo2 = xvm2.region_open(1 << 20, &mut alloc()).unwrap();
+        let (xs2, xr2) = xvm2
+            .space_create_with_granule(xh2, PAGE_16K, root_span * 2, Granule::K16, &mut alloc())
+            .unwrap();
+        let xa2 = xvm2
+            .vmo_create_granule(
+                xh2,
+                6,
+                ObjectKind::Anonymous,
+                false,
+                Granule::K16,
+                &mut alloc(),
+            )
+            .unwrap();
+        // Left-trim test: mapping spans [root_span - PAGE_16K, root_span + 2*PAGE_16K).
+        xvm2.vm_map(
+            xr2,
+            xa2,
+            MapRequest {
+                start: root_span - PAGE_16K,
+                len: 3 * PAGE_16K,
+                offset: 0,
+                perm: Perm::RW,
+                sharing: Sharing::Private,
+                region: xo2,
+            },
+            &mut alloc(),
+        )
+        .unwrap();
+        xvm2.vm_unmap(xr2, root_span - PAGE_16K, PAGE_16K, &mut alloc())
+            .unwrap();
+        let left_trim_snap = xvm2.last_lock_snapshot();
+        xvm2.fault(xs2, root_span, Access::Read, &mut alloc())
+            .unwrap();
+        let slot1_fault_snap = xvm2.last_lock_snapshot();
+        assert!(
+            !left_trim_snap.root_slots_disjoint(&slot1_fault_snap),
+            "cross-root left-trim mutating slot-1 mapping must lock slot 1"
+        );
+        // Clean up and test split-in-slot-1 on [root_span - PAGE_16K, root_span + 2*PAGE_16K).
+        xvm2.vm_unmap(xr2, root_span, 2 * PAGE_16K, &mut alloc())
+            .unwrap();
+        xvm2.vm_map(
+            xr2,
+            xa2,
+            MapRequest {
+                start: root_span - PAGE_16K,
+                len: 3 * PAGE_16K,
+                offset: 0,
+                perm: Perm::RW,
+                sharing: Sharing::Private,
+                region: xo2,
+            },
+            &mut alloc(),
+        )
+        .unwrap();
+        xvm2.vm_unmap(xr2, root_span, PAGE_16K, &mut alloc())
+            .unwrap();
+        let split_slot1_snap = xvm2.last_lock_snapshot();
+        xvm2.fault(xs2, root_span - PAGE_16K, Access::Read, &mut alloc())
+            .unwrap();
+        let slot0_fault_snap = xvm2.last_lock_snapshot();
+        assert!(
+            !split_slot1_snap.root_slots_disjoint(&slot0_fault_snap),
+            "cross-root split in slot 1 mutating slot-0 left half must lock slot 0"
+        );
+        assert_eq!(xvm2.census(), Ok(()));
     }
 
     // 4e. OOM inside `record_exec_pte_install` must not leak `next_exec_gen` or partial state.
@@ -2539,7 +2742,14 @@ fn fos_urkl_clone_pinned_and_unpinned_memory_safely() {
     assert_eq!(reg.vm.frame_meta(cloned_frame).unwrap().payer, None);
     let phys_obj = reg
         .vm
-        .vmo_pin(reg.home, 1, ObjectKind::Physical, 0x20_0000, false, &mut alloc())
+        .vmo_pin(
+            reg.home,
+            1,
+            ObjectKind::Physical,
+            0x20_0000,
+            false,
+            &mut alloc(),
+        )
         .unwrap();
     let phys_frame = reg.vm.frame_pin(phys_obj.object, 0, &mut alloc()).unwrap();
     assert_eq!(reg.vm.begin_cow_freeze(phys_frame), Err(VmError::Rule));
@@ -2759,6 +2969,105 @@ fn fos_molk_delay_writer_shootdown_through_cow_and_frame_freeze() {
         bad.vm.frame_content(early_copy),
         bad.vm.frame_content(borig)
     );
+
+    // Regression (Finding 1): unmapping a Freezing parent mapping BEFORE CPU 1's
+    // `ack_shootdown` retires CPU 1's TLB from `pending_cpus` and promotes the frame
+    // to `Frozen` instead of permanently stranding child COW faults in `Parked`!
+    {
+        let mut unm = world();
+        let uh = unm.vm.region_open(1 << 20, &mut alloc()).unwrap();
+        unm.vm
+            .vm_map(
+                unm.root,
+                unm.anon,
+                req(BASE, 1, Perm::RW, unm.owner),
+                &mut alloc(),
+            )
+            .unwrap();
+        let Ok(Resolved::Mapped { frame: uf0, .. }) =
+            unm.vm
+                .fault_on_cpu(1, unm.space, BASE, Access::Write, &mut alloc())
+        else {
+            panic!("expected CPU 1 write fault");
+        };
+        unm.vm.write_frame_content(uf0, 0x1234).unwrap();
+        let (uchild, _) = unm.vm.as_clone(unm.space, uh, &mut alloc()).unwrap();
+        assert!(unm.vm.frame_meta(uf0).unwrap().epoch.is_freezing());
+        unm.vm.vm_unmap(unm.root, BASE, PAGE, &mut alloc()).unwrap();
+        assert!(
+            matches!(
+                unm.vm.frame_meta(uf0).unwrap().epoch,
+                FrameEpoch::Frozen {
+                    frozen_content: 0x1234,
+                    ..
+                }
+            ),
+            "unmap retiring last pending CPU TLB must promote Freezing -> Frozen"
+        );
+        assert_eq!(unm.vm.census(), Ok(()));
+        let Ok(Resolved::Mapped {
+            frame: uchild_f,
+            committed: true,
+        }) = unm
+            .vm
+            .fault_on_cpu(2, uchild, BASE, Access::Write, &mut alloc())
+        else {
+            panic!("child COW write fault must succeed after parent unmap retired pending TLB");
+        };
+        assert_eq!(unm.vm.frame_content(uchild_f), Some(0x1234));
+        assert_eq!(unm.vm.census(), Ok(()));
+    }
+
+    // Regression (Finding 2): `vmo_clone` and `as_clone` must refuse `VmError::Busy`
+    // on a pinned frame that is currently `FrameEpoch::Freezing` (pending shootdown),
+    // and only copy after CPU 1's late store + shootdown ACK completes!
+    {
+        let mut pf = world();
+        let ph = pf.vm.region_open(1 << 20, &mut alloc()).unwrap();
+        pf.vm
+            .vm_map(
+                pf.root,
+                pf.anon,
+                req(BASE, 1, Perm::RW, pf.owner),
+                &mut alloc(),
+            )
+            .unwrap();
+        let Ok(Resolved::Mapped { frame: pf0, .. }) =
+            pf.vm
+                .fault_on_cpu(1, pf.space, BASE, Access::Write, &mut alloc())
+        else {
+            panic!("expected CPU 1 write fault");
+        };
+        pf.vm.write_frame_content(pf0, 0xAAAA).unwrap();
+        let pinned = pf.vm.frame_pin(pf.anon.object, 0, &mut alloc()).unwrap();
+        assert_eq!(pinned, pf0);
+        let fgen = pf.vm.begin_cow_freeze(pf0).unwrap();
+        assert!(pf.vm.frame_meta(pf0).unwrap().epoch.is_freezing());
+        assert_eq!(
+            pf.vm.vmo_clone(pf.anon, ph, &mut alloc()),
+            Err(VmError::Busy)
+        );
+        assert_eq!(
+            pf.vm.as_clone(pf.space, ph, &mut alloc()),
+            Err(VmError::Busy)
+        );
+        pf.vm
+            .late_store_via_stale_tlb(1, pf.space, BASE, 0xBBBB)
+            .unwrap();
+        assert_eq!(pf.vm.ack_shootdown(pf0, 1, fgen), Ok(true));
+        let (pchild_space, _) = pf.vm.as_clone(pf.space, ph, &mut alloc()).unwrap();
+        let Ok(Resolved::Mapped {
+            frame: pc_frame, ..
+        }) = pf
+            .vm
+            .fault_on_cpu(2, pchild_space, BASE, Access::Read, &mut alloc())
+        else {
+            panic!("expected child read fault after freeze completed");
+        };
+        assert_eq!(pf.vm.frame_content(pc_frame), Some(0xBBBB));
+        pf.vm.frame_unpin(pf0).unwrap();
+        assert_eq!(pf.vm.census(), Ok(()));
+    }
 }
 
 /// `fos-71g2`: Interleave protect, unmap, move, fault, and close at BOTH

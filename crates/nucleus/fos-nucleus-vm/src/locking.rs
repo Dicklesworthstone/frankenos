@@ -82,14 +82,12 @@ impl LockEntry {
 
     const fn contains(self, lock: LockKind) -> bool {
         match (self, lock) {
-            (
-                Self::RootRange { space, start, end },
-                LockKind::RootSlot {
-                    space: s,
-                    slot,
-                },
-            ) => space.0 == s.0 && slot >= start && slot <= end,
-            (Self::Single(k), l) => k.key().0 == l.key().0 && k.key().1 == l.key().1 && k.key().2 == l.key().2,
+            (Self::RootRange { space, start, end }, LockKind::RootSlot { space: s, slot }) => {
+                space.0 == s.0 && slot >= start && slot <= end
+            }
+            (Self::Single(k), l) => {
+                k.key().0 == l.key().0 && k.key().1 == l.key().1 && k.key().2 == l.key().2
+            }
             _ => false,
         }
     }
@@ -270,11 +268,8 @@ impl LockOracle {
         let mut coalesced = false;
         if let LockKind::RootSlot { space, slot } = lock
             && self.held_len > 0
-            && let Some(LockEntry::RootRange {
-                space: s,
-                end,
-                ..
-            }) = &mut self.held[self.held_len - 1]
+            && let Some(LockEntry::RootRange { space: s, end, .. }) =
+                &mut self.held[self.held_len - 1]
             && *s == space
             && end.checked_add(1) == Some(slot)
         {

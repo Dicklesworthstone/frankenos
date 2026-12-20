@@ -22,6 +22,9 @@ pub struct ReverseEntry {
     pub end: u64,
     pub offset: u64,
     pub generation: u64,
+    /// Stable pre-split origin generation so a middle-split `vm_unmap` cannot let
+    /// the surviving right half escape an in-flight reverse walk.
+    pub origin_gen: u64,
 }
 
 /// Operation applied to each validated mapping during a reverse walk.
@@ -222,63 +225,106 @@ impl Vm {
             }
         }
 
-        let target = if self.seeded(Seed::SkipReverseGenerationCheck) {
+        let outcome = if self.seeded(Seed::SkipReverseGenerationCheck) {
             // Seeded defect: match by address alone, ignoring generation/object!
-            self.mappings()
+            let target = self
+                .mappings()
                 .find(|(_, m)| m.space == entry.space && m.start == entry.start)
-                .map(|(id, _)| id)
-        } else {
-            // Safe path: revalidate exact mapping id, space, object, and generation.
-            // A concurrent partial `vm_unmap` may have trimmed `[start, end)` to a
-            // strict subrange while keeping `(mapping, space, object, generation)`;
-            // `[entry.start, entry.end)` already locked every covering root slot, so
-            // the surviving subrange must still be processed rather than escaping.
-            self.mapping(entry.mapping)
-                .filter(|m| {
-                    m.space == entry.space
-                        && m.object == walk.object
-                        && m.generation == entry.generation
-                        && entry.start <= m.start
-                        && m.end <= entry.end
-                })
-                .map(|_| entry.mapping)
-        };
-
-        let outcome = if let Some(mid) = target {
-            let Some(m) = self.mapping(mid).copied() else {
-                self.release_root_slot_range(entry.space, slots);
-                return Ok(ReverseStepOutcome::SkippedStale {
-                    mapping: entry.mapping,
-                    space: entry.space,
-                    start: entry.start,
-                });
-            };
-            match action {
-                ReverseAction::Unmap => {
-                    self.drop_mapping(mid);
-                }
-                ReverseAction::WriteProtect => {
-                    if m.perm.writable() {
-                        if let Some(slot) = self.mappings.get_mut(mid.0).and_then(Option::as_mut) {
-                            slot.perm = Perm::R;
+                .map(|(id, _)| id);
+            if let Some(mid) = target {
+                let Some(m) = self.mapping(mid).copied() else {
+                    self.release_root_slot_range(entry.space, slots);
+                    return Ok(ReverseStepOutcome::SkippedStale {
+                        mapping: entry.mapping,
+                        space: entry.space,
+                        start: entry.start,
+                    });
+                };
+                match action {
+                    ReverseAction::Unmap => {
+                        self.drop_mapping(mid);
+                    }
+                    ReverseAction::WriteProtect => {
+                        if m.perm.writable() {
+                            if let Some(slot) =
+                                self.mappings.get_mut(mid.0).and_then(Option::as_mut)
+                            {
+                                slot.perm = Perm::R;
+                            }
+                            self.invalidate(m.space, m.start, m.end);
                         }
+                    }
+                    ReverseAction::InvalidateTranslations => {
                         self.invalidate(m.space, m.start, m.end);
                     }
                 }
-                ReverseAction::InvalidateTranslations => {
-                    self.invalidate(m.space, m.start, m.end);
+                ReverseStepOutcome::Applied {
+                    mapping: mid,
+                    space: m.space,
+                    start: m.start,
+                }
+            } else {
+                ReverseStepOutcome::SkippedStale {
+                    mapping: entry.mapping,
+                    space: entry.space,
+                    start: entry.start,
                 }
             }
-            ReverseStepOutcome::Applied {
-                mapping: mid,
-                space: m.space,
-                start: m.start,
-            }
         } else {
-            ReverseStepOutcome::SkippedStale {
-                mapping: entry.mapping,
-                space: entry.space,
-                start: entry.start,
+            // Safe path: revalidate space, object, and pre-split `origin_gen` across all
+            // surviving pieces strictly inside the already-locked `[entry.start, entry.end)`.
+            // A concurrent trim or middle-split `vm_unmap` preserves `origin_gen` so no
+            // surviving split half can escape `Unmap`, `WriteProtect`, or `InvalidateTranslations`,
+            // while same-address replacements or `vm_move` targets mint a new `origin_gen`.
+            let mut first_applied: Option<(MappingId, SpaceId, u64)> = None;
+            let total_mappings = self.mappings.len();
+            for i in 0..total_mappings {
+                let mid = MappingId(i);
+                let Some(m) = self.mapping(mid).copied() else {
+                    continue;
+                };
+                if m.space != entry.space
+                    || m.object != walk.object
+                    || m.origin_gen != entry.origin_gen
+                    || m.start < entry.start
+                    || m.end > entry.end
+                {
+                    continue;
+                }
+                match action {
+                    ReverseAction::Unmap => {
+                        self.drop_mapping(mid);
+                    }
+                    ReverseAction::WriteProtect => {
+                        if m.perm.writable() {
+                            if let Some(slot) =
+                                self.mappings.get_mut(mid.0).and_then(Option::as_mut)
+                            {
+                                slot.perm = Perm::R;
+                            }
+                            self.invalidate(m.space, m.start, m.end);
+                        }
+                    }
+                    ReverseAction::InvalidateTranslations => {
+                        self.invalidate(m.space, m.start, m.end);
+                    }
+                }
+                if first_applied.is_none() {
+                    first_applied = Some((mid, m.space, m.start));
+                }
+            }
+            if let Some((mid, space, start)) = first_applied {
+                ReverseStepOutcome::Applied {
+                    mapping: mid,
+                    space,
+                    start,
+                }
+            } else {
+                ReverseStepOutcome::SkippedStale {
+                    mapping: entry.mapping,
+                    space: entry.space,
+                    start: entry.start,
+                }
             }
         };
 
@@ -316,6 +362,7 @@ impl Vm {
                         && e.end == m.end
                         && e.offset == m.offset
                         && e.generation == m.generation
+                        && e.origin_gen == m.origin_gen
                 })
                 .count();
             if matches != 1 {
@@ -336,6 +383,7 @@ impl Vm {
                         && m.end == e.end
                         && m.offset == e.offset
                         && m.generation == e.generation
+                        && m.origin_gen == e.origin_gen
                 });
                 if !valid {
                     return Err(CensusFault::ReverseIndex(object));

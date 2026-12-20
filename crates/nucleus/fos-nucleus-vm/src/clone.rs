@@ -74,7 +74,9 @@ impl Vm {
             }
             let meta = self.frames.get(&frame).copied().ok_or(VmError::Stale)?;
             if meta.pin_count > 0 {
-                if meta.external_writers > 0 && !self.seeded(Seed::AllowUnstabilizedPinnedClone) {
+                if (meta.external_writers > 0 && !self.seeded(Seed::AllowUnstabilizedPinnedClone))
+                    || (meta.epoch.is_freezing() && !self.seeded(Seed::SkipFreezeFence))
+                {
                     return Err(VmError::Busy);
                 }
                 if charged {
@@ -265,8 +267,9 @@ impl Vm {
                     && let Some(meta) = self.frames.get(&frame)
                 {
                     if meta.pin_count > 0
-                        && meta.external_writers > 0
-                        && !self.seeded(Seed::AllowUnstabilizedPinnedClone)
+                        && ((meta.external_writers > 0
+                            && !self.seeded(Seed::AllowUnstabilizedPinnedClone))
+                            || (meta.epoch.is_freezing() && !self.seeded(Seed::SkipFreezeFence)))
                     {
                         return Err(VmError::Busy);
                     }
@@ -389,7 +392,7 @@ impl Vm {
                 }
                 ObjectHandle {
                     object: fresh.object,
-                    rights: m.ceiling,
+                    rights: m.ceiling.intersect(fresh.rights),
                 }
             } else if m.sharing == Sharing::Shared {
                 // Intentional shared mappings stay shared!

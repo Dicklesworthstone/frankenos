@@ -104,18 +104,26 @@ impl Vm {
 
     /// Write simulated page content to a live `Mutable` frame (used by tests to
     /// verify exact content visibility across COW, cloning, and late stores).
+    /// Refuses `Sealed` or executable (`Perm::RX`) frames (`DEC-25` / `FOS-INV-11`).
     pub fn write_frame_content(&mut self, frame: FrameId, content: u64) -> Result<(), VmError> {
+        let sealed_or_exec = self.frame_is_sealed_or_executable(frame);
         let fg = LockKind::FrameGuard(frame);
         self.locks.acquire(fg);
         let res = match self.frames.get_mut(&frame) {
-            Some(meta) => match meta.epoch {
-                FrameEpoch::Mutable { .. } => {
-                    meta.content = content;
-                    Ok(())
+            Some(meta) => {
+                if sealed_or_exec {
+                    Err(VmError::Rule)
+                } else {
+                    match meta.epoch {
+                        FrameEpoch::Mutable { .. } => {
+                            meta.content = content;
+                            Ok(())
+                        }
+                        FrameEpoch::Freezing { .. } => Err(VmError::Busy),
+                        FrameEpoch::Frozen { .. } => Err(VmError::Rule),
+                    }
                 }
-                FrameEpoch::Freezing { .. } => Err(VmError::Busy),
-                FrameEpoch::Frozen { .. } => Err(VmError::Rule),
-            },
+            }
             None => Err(VmError::Stale),
         };
         self.locks.release(fg);
@@ -378,6 +386,7 @@ impl Vm {
     }
 
     pub(crate) fn drop_writable_tlbs_in_range(&mut self, space: SpaceId, start: u64, end: u64) {
+        let mut dropped_any = false;
         let mut i = 0;
         while i < self.active_writable_tlbs.len() {
             let hit = self
@@ -386,9 +395,65 @@ impl Vm {
                 .is_some_and(|t| t.space == space && start <= t.page && t.page < end);
             if hit {
                 let _ = self.active_writable_tlbs.try_swap_remove(i);
+                dropped_any = true;
             } else {
                 i += 1;
             }
+        }
+        if !dropped_any {
+            return;
+        }
+        // Any `FrameEpoch::Freezing` frame whose pending CPU just lost its last
+        // active writable TLB entry must retire that CPU (and promote to `Frozen`
+        // if no pending CPUs or external writers remain) so unmap/protect/move/
+        // teardown never permanently strands the frame in `Freezing` (`FOS-INV-27`).
+        let mut fi = 0;
+        while fi < self.frames.len() {
+            let Some(&(fid, meta)) = self.frames.as_slice().get(fi) else {
+                break;
+            };
+            if let FrameEpoch::Freezing {
+                generation,
+                pending_cpus,
+                pending_len,
+                enumeration_sealed,
+            } = meta.epoch
+            {
+                let mut new_pending = [None; MAX_PENDING_CPUS];
+                let mut new_len: u8 = 0;
+                for cpu in pending_cpus[..pending_len as usize].iter().flatten() {
+                    let still_live = self
+                        .active_writable_tlbs
+                        .as_slice()
+                        .iter()
+                        .any(|t| t.frame == fid && t.cpu == *cpu);
+                    if still_live {
+                        new_pending[new_len as usize] = Some(*cpu);
+                        new_len += 1;
+                    }
+                }
+                if new_len != pending_len {
+                    let fg = LockKind::FrameGuard(fid);
+                    self.locks.acquire(fg);
+                    if let Some(live_meta) = self.frames.get_mut(&fid) {
+                        if enumeration_sealed && new_len == 0 && live_meta.external_writers == 0 {
+                            live_meta.epoch = FrameEpoch::Frozen {
+                                generation,
+                                frozen_content: live_meta.content,
+                            };
+                        } else {
+                            live_meta.epoch = FrameEpoch::Freezing {
+                                generation,
+                                pending_cpus: new_pending,
+                                pending_len: new_len,
+                                enumeration_sealed,
+                            };
+                        }
+                    }
+                    self.locks.release(fg);
+                }
+            }
+            fi += 1;
         }
     }
 
@@ -595,6 +660,31 @@ impl Vm {
     /// - Every `active_writable_tlbs` entry refers to a live frame that is NOT `Frozen`.
     pub(crate) fn census_frames(&self) -> Result<(), CensusFault> {
         for &(fid, meta) in self.frames.as_slice() {
+            if let FrameEpoch::Freezing {
+                pending_cpus,
+                pending_len,
+                enumeration_sealed: true,
+                ..
+            } = meta.epoch
+            {
+                let len = pending_len as usize;
+                if len > MAX_PENDING_CPUS || (len == 0 && meta.external_writers == 0) {
+                    return Err(CensusFault::FrameState(fid));
+                }
+                for slot in &pending_cpus[..len] {
+                    let Some(cpu) = *slot else {
+                        return Err(CensusFault::FrameState(fid));
+                    };
+                    if !self
+                        .active_writable_tlbs
+                        .as_slice()
+                        .iter()
+                        .any(|t| t.frame == fid && t.cpu == cpu)
+                    {
+                        return Err(CensusFault::FrameState(fid));
+                    }
+                }
+            }
             if let FrameEpoch::Frozen { frozen_content, .. } = meta.epoch {
                 if meta.external_writers > 0 || frozen_content != meta.content {
                     return Err(CensusFault::FrameState(fid));
