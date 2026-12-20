@@ -105,7 +105,9 @@ pub struct SimulatedBlockDevice {
     /// Volatile write-back queue of unflushed writes.
     staged: Vec<PendingWrite>,
     next_seq: u64,
+    next_epoch: u64,
     committed_epoch: u64,
+    committed_epochs: BTreeSet<u64>,
     total_writes: usize,
     disappeared: bool,
     pub fault_plan: BlockFaultPlan,
@@ -127,7 +129,9 @@ impl SimulatedBlockDevice {
             last_flushed_media: vec![empty; sector_count],
             staged: Vec::new(),
             next_seq: 1,
+            next_epoch: 1,
             committed_epoch: 0,
+            committed_epochs: BTreeSet::new(),
             total_writes: 0,
             disappeared: false,
             fault_plan,
@@ -227,9 +231,9 @@ impl SimulatedBlockDevice {
             return Err(DeviceError::DeviceDisappeared);
         }
         let seq = self.next_seq;
-        self.next_seq += 1;
-        let next_epoch = self.committed_epoch + 1;
+        let next_epoch = self.next_epoch;
         let framed = self.encode_frame(next_epoch, seq, payload)?;
+        self.next_seq += 1;
         self.staged.push(PendingWrite {
             seq,
             epoch: next_epoch,
@@ -247,7 +251,7 @@ impl SimulatedBlockDevice {
         if self.disappeared {
             return Err(DeviceError::DeviceDisappeared);
         }
-        let attempted_epoch = self.committed_epoch + 1;
+        let attempted_epoch = self.next_epoch;
         if self.fault_plan.drop_next_flush_completion {
             self.fault_plan.drop_next_flush_completion = false;
             self.dropped_flush_epochs.push(attempted_epoch);
@@ -277,6 +281,8 @@ impl SimulatedBlockDevice {
             }
         }
         self.committed_epoch = attempted_epoch;
+        self.committed_epochs.insert(attempted_epoch);
+        self.next_epoch = attempted_epoch.saturating_add(1);
         self.trace
             .push(format!("flush_committed epoch={attempted_epoch}"));
         Ok(FlushOutcome::Committed {
@@ -291,6 +297,7 @@ impl SimulatedBlockDevice {
     /// - Returns the list of LBA sectors whose raw media is torn/corrupted before WAL recovery.
     pub fn inject_power_loss(&mut self) -> Vec<usize> {
         let mut torn_lbas = Vec::new();
+        let had_staged = !self.staged.is_empty();
         if let Some(last) = self.staged.pop() {
             // Drop completion for the torn last unflushed write (`fos-mmz`)!
             self.dropped_completions.push(last.seq);
@@ -324,6 +331,11 @@ impl SimulatedBlockDevice {
         for lost in self.staged.drain(..) {
             self.dropped_completions.push(lost.seq);
         }
+        if had_staged {
+            // Permanently burn the crashed uncommitted epoch so a post-crash flush cannot
+            // reuse its epoch number and resurrect crashed media writes.
+            self.next_epoch = self.next_epoch.saturating_add(1);
+        }
         if let Some((lba, off, mask)) = self.fault_plan.bit_flip
             && lba < self.sector_count
             && off < self.block_size
@@ -339,20 +351,20 @@ impl SimulatedBlockDevice {
     }
 
     /// Recover the logical durable prefix after power loss by validating every sector's
-    /// frame checksum & committed epoch (`<= committed_epoch`), falling back to the last
+    /// frame checksum & committed epoch (`committed_epochs`), falling back to the last
     /// durable barrier image for any torn/uncommitted/bit-flipped sector (`fos-mmz`).
     pub fn recover_durable_prefix(&self) -> Result<BTreeMap<usize, Vec<u8>>, DeviceError> {
         let mut recovered = BTreeMap::new();
         for lba in 0..self.sector_count {
             let raw = &self.media[lba];
             let valid_current = Self::decode_frame(raw)
-                .filter(|&(epoch, _, _)| epoch <= self.committed_epoch)
+                .filter(|&(epoch, _, _)| self.committed_epochs.contains(&epoch))
                 .map(|(_, _, payload)| payload.to_vec());
             if let Some(payload) = valid_current {
                 recovered.insert(lba, payload);
             } else if let Some((epoch, _, payload)) =
                 Self::decode_frame(&self.last_flushed_media[lba])
-                && epoch <= self.committed_epoch
+                && self.committed_epochs.contains(&epoch)
             {
                 // Torn/unflushed or corrupted media sector rolls back cleanly to durable barrier!
                 recovered.insert(lba, payload.to_vec());
@@ -500,30 +512,34 @@ impl SimulatedNetLink {
         {
             pkt.payload[off] ^= mask;
         }
-        let mut deliver_tick = sent_tick + 1;
+        let mut deliver_tick = sent_tick.saturating_add(1);
         let irq_delay = match self.fault_plan.delay_irq_for_seq {
             Some((dseq, extra)) if dseq == seq => extra,
             _ => 0,
         };
         if let Some((first, second)) = self.fault_plan.reorder_pair {
             if seq == first {
-                deliver_tick = sent_tick + 4;
+                deliver_tick = sent_tick.saturating_add(4);
             } else if seq == second {
-                deliver_tick = sent_tick + 1;
+                deliver_tick = sent_tick.saturating_add(1);
                 // Guarantee `first` arrives strictly after `second` even when `sent_tick` is spaced apart.
                 for (f_dt, f_it, f_pkt) in &mut self.in_flight {
                     if f_pkt.seq == first && *f_dt <= deliver_tick {
                         let f_irq_delta = f_it.saturating_sub(*f_dt);
-                        *f_dt = deliver_tick + 2;
-                        *f_it = *f_dt + f_irq_delta;
+                        *f_dt = deliver_tick.saturating_add(2);
+                        *f_it = f_dt.saturating_add(f_irq_delta);
                     }
                 }
             }
         }
-        let irq_tick = deliver_tick + irq_delay;
+        let irq_tick = deliver_tick.saturating_add(irq_delay);
         self.in_flight.push((deliver_tick, irq_tick, pkt.clone()));
         if self.fault_plan.duplicate_seq == Some(seq) {
-            self.in_flight.push((deliver_tick + 1, irq_tick + 1, pkt));
+            self.in_flight.push((
+                deliver_tick.saturating_add(1),
+                irq_tick.saturating_add(1),
+                pkt,
+            ));
         }
         Ok(())
     }

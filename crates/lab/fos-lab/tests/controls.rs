@@ -619,6 +619,68 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
         Err(DeviceError::DeviceDisappeared)
     );
     assert_eq!(vanishing.flush(), Err(DeviceError::DeviceDisappeared));
+
+    // LAB-1 & LAB-2: crashed uncommitted reordered write must never resurrect after a
+    // post-crash flush on another LBA, and InvalidBlockSize must not advance next_seq.
+    let mut post_crash = SimulatedBlockDevice::new(
+        4,
+        128,
+        BlockFaultPlan {
+            reorder_unflushed_writes: true,
+            tear_last_unflushed_at: Some(40),
+            ..BlockFaultPlan::default()
+        },
+    );
+    let mut pc_oracle = DurablePrefixOracle::new();
+    let pcap = post_crash.payload_capacity();
+    let p_v1 = vec![0x11u8; pcap];
+    let p_lost = vec![0xEEu8; pcap];
+    let p_v3 = vec![0x33u8; pcap];
+    assert_eq!(post_crash.write_block(1, &p_v1), Ok(1));
+    pc_oracle.record_write(1, &p_v1);
+    assert_eq!(
+        post_crash.flush(),
+        Ok(FlushOutcome::Committed { epoch: 1 })
+    );
+    pc_oracle.record_flush_committed();
+    // InvalidBlockSize must NOT consume seq 2!
+    assert_eq!(
+        post_crash.write_block(1, &[0u8; 3]),
+        Err(DeviceError::InvalidBlockSize {
+            expected: pcap,
+            got: 3
+        })
+    );
+    assert_eq!(post_crash.write_block(1, &p_lost), Ok(2));
+    assert_eq!(post_crash.write_block(2, &p_lost), Ok(3));
+    let _ = post_crash.inject_power_loss();
+    // LBA 1 holds crashed uncommitted epoch-2 write on media; post-crash flush on LBA 3
+    // must commit epoch 3 (burning crashed epoch 2) and keep LBA 1 rolled back to p_v1.
+    assert_eq!(post_crash.write_block(3, &p_v3), Ok(4));
+    pc_oracle.record_write(3, &p_v3);
+    assert_eq!(
+        post_crash.flush(),
+        Ok(FlushOutcome::Committed { epoch: 3 })
+    );
+    pc_oracle.record_flush_committed();
+    let pc_rec = post_crash.recover_durable_prefix().unwrap();
+    pc_oracle.verify_recovery(&pc_rec).unwrap();
+    assert_eq!(pc_rec.get(&1), Some(&p_v1));
+    assert_eq!(pc_rec.get(&3), Some(&p_v3));
+
+    // LAB-3: SimulatedNetLink::send near u64::MAX must saturate without overflow panic.
+    let mut net = fos_lab::devices::SimulatedNetLink::new(
+        1,
+        fos_lab::devices::NetFaultPlan {
+            reorder_pair: Some((1, 2)),
+            duplicate_seq: Some(1),
+            delay_irq_for_seq: Some((2, u64::MAX)),
+            ..fos_lab::devices::NetFaultPlan::default()
+        },
+    );
+    assert_eq!(net.send(1, u64::MAX, b"first".to_vec()), Ok(()));
+    assert_eq!(net.send(2, u64::MAX, b"second".to_vec()), Ok(()));
+    assert_eq!(net.drain_all().len(), 3);
 }
 
 #[test]

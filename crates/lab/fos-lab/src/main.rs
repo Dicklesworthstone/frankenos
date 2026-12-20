@@ -75,12 +75,19 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--padding" if i + 1 < rest.len() => {
+                        const MAX_CRASHPACK_PADDING: usize = 1_000_000;
                         let Ok(n) = rest[i + 1].parse::<usize>() else {
                             println!(
                                 "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"invalid --padding\"}}"
                             );
                             return Some(ExitCode::from(2));
                         };
+                        if n > MAX_CRASHPACK_PADDING {
+                            println!(
+                                "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"--padding exceeds maximum 1000000\"}}"
+                            );
+                            return Some(ExitCode::from(2));
+                        }
                         padding = n;
                         i += 2;
                     }

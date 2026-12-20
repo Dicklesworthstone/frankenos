@@ -279,6 +279,11 @@ pub fn parse_and_verify_permitted_inputs(
     if total == 0 {
         return Err(QemuCaptureError::EmptyInputLog);
     }
+    if total == u64::MAX {
+        return Err(QemuCaptureError::MalformedInputLog(
+            "total exceeds supported sequence range".into(),
+        ));
+    }
 
     let mut expected_prev = input_genesis_sha256(arch, attempt_id, seed, total);
     let mut expected_seq = 1u64;

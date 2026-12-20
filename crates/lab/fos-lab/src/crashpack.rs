@@ -316,10 +316,10 @@ pub fn discover_three_step_race_witness() -> Result<Vec<usize>, String> {
 
 /// Build the reference 3-step race padded with `padding_steps` independent steps (`fos-z8o`).
 pub fn build_padded_three_step_race(padding_steps: usize) -> Vec<ScheduleEvent> {
-    let mut events = Vec::with_capacity(padding_steps + 3);
+    let mut events = Vec::with_capacity(padding_steps.saturating_add(3));
     let p1 = padding_steps / 4;
     let p2 = padding_steps / 2;
-    let p3 = (padding_steps * 3) / 4;
+    let p3 = (padding_steps / 4) * 3 + ((padding_steps % 4) * 3) / 4;
     for i in 0..padding_steps {
         if i == p1 {
             events.push(ScheduleEvent {
@@ -878,6 +878,12 @@ pub fn shrink_crashpack(in_dir: &Path, out_dir: &Path) -> Result<ShrinkResult, C
         parse_schedule(&verified.schedule_text).map_err(CrashpackError::MalformedManifest)?;
     let shrunk = shrink_schedule_preserving_transition(&events)
         .map_err(CrashpackError::MalformedManifest)?;
+    if shrunk.oracle != verified.manifest.oracle_fired {
+        return Err(CrashpackError::ReplayMismatch {
+            expected: verified.manifest.oracle_fired,
+            observed: shrunk.oracle.to_string(),
+        });
+    }
     if shrunk.transition != verified.manifest.first_bad_transition {
         return Err(CrashpackError::ReplayMismatch {
             expected: verified.manifest.first_bad_transition,
@@ -966,6 +972,15 @@ pub enum ExecOracleVerdict {
 
 /// Independent boot-protocol marker-order oracle matching LAB.06 (`loader -> paging -> ready`).
 pub fn judge_exec_replay(arch: &str, inputs: &[ExecInputEvent]) -> ExecOracleVerdict {
+    judge_exec_replay_from(arch, inputs, false, false)
+}
+
+fn judge_exec_replay_from(
+    arch: &str,
+    inputs: &[ExecInputEvent],
+    mut saw_loader: bool,
+    mut saw_paging: bool,
+) -> ExecOracleVerdict {
     if arch != "x86_64" && arch != "aarch64" {
         return ExecOracleVerdict::Failed {
             exit_code: 1,
@@ -973,8 +988,6 @@ pub fn judge_exec_replay(arch: &str, inputs: &[ExecInputEvent]) -> ExecOracleVer
             first_bad_index: 0,
         };
     }
-    let mut saw_loader = false;
-    let mut saw_paging = false;
     for (idx, ev) in inputs.iter().enumerate() {
         match ev {
             ExecInputEvent::BootMarker { stage } => match stage.as_str() {
@@ -1141,28 +1154,46 @@ pub fn reduce_executable_replay(
     let ExecOracleVerdict::Failed {
         exit_code: target_exit,
         violated_transition: target_transition,
-        ..
+        first_bad_index,
     } = run1
     else {
         return Err("capture did not fail; nothing to reduce".into());
     };
 
-    // Checkpoint reproduction: replay suffix from `checkpoint_seq` preserving prefix marker state
-    // (here checkpoint_seq=2 is immediately after `loader` marker, or 0 for cold start).
-    let checkpoint_slice = if capture.checkpoint_seq < capture.inputs.len() {
-        &capture.inputs[capture.checkpoint_seq..]
+    // Checkpoint reproduction: replay suffix strictly from `checkpoint_seq` while carrying
+    // the pre-checkpoint marker state. A checkpoint at or beyond `inputs.len()` or after
+    // `first_bad_index` cannot reproduce the pre-existing failure.
+    let checkpoint_reproduced = if capture.checkpoint_seq <= first_bad_index
+        && capture.checkpoint_seq < capture.inputs.len()
+    {
+        let mut saw_loader = false;
+        let mut saw_paging = false;
+        for ev in &capture.inputs[..capture.checkpoint_seq] {
+            if let ExecInputEvent::BootMarker { stage } = ev {
+                if stage == "loader" {
+                    saw_loader = true;
+                } else if stage == "paging" && saw_loader {
+                    saw_paging = true;
+                }
+            }
+        }
+        let ckpt_verdict = judge_exec_replay_from(
+            &capture.arch,
+            &capture.inputs[capture.checkpoint_seq..],
+            saw_loader,
+            saw_paging,
+        );
+        matches!(
+            ckpt_verdict,
+            ExecOracleVerdict::Failed {
+                exit_code,
+                ref violated_transition,
+                ..
+            } if exit_code == target_exit && violated_transition == &target_transition
+        )
     } else {
-        &capture.inputs[..]
+        false
     };
-    let ckpt_verdict = judge_exec_replay(&capture.arch, checkpoint_slice);
-    let checkpoint_reproduced = matches!(
-        ckpt_verdict,
-        ExecOracleVerdict::Failed {
-            exit_code,
-            ref violated_transition,
-            ..
-        } if exit_code == target_exit && violated_transition == &target_transition
-    );
 
     // Check explicit negative control: an unrelated fault with identical exit code 1 MUST be rejected!
     let decoy = vec![ExecInputEvent::UnrelatedFault {

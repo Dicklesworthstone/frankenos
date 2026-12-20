@@ -1566,6 +1566,60 @@ fn crashpack_never_grants_native_provenance_from_flags_or_generated_bytes() {
         }
     );
 
+    // LAB-5: shrink_crashpack must reject a manifest whose oracle_fired disagrees with replay!
+    let mismatch_in = tmp.join("oracle_mismatch_in");
+    let mismatch_out = tmp.join("oracle_mismatch_out");
+    let race_events = fos_lab::crashpack::build_padded_three_step_race(8);
+    let race_sched = fos_lab::crashpack::serialize_schedule(&race_events);
+    write_crashpack(
+        &mismatch_in,
+        &CrashpackSpec {
+            embedding: CrashpackEmbedding::Simulated,
+            build_id: "unbound",
+            seed: 9,
+            oracle_fired: "WrongOracleName",
+            first_bad_transition: "use_after_mutate:validated_len=8,observed_len=32",
+            config: "c\n",
+            schedule_text: &race_sched,
+            fault_plan: "f\n",
+            trace: "t\n",
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        fos_lab::crashpack::shrink_crashpack(&mismatch_in, &mismatch_out),
+        Err(CrashpackError::ReplayMismatch { .. })
+    ));
+
+    // LAB-6: reduce_executable_replay must reject OOB/post-failure checkpoint_seq as
+    // checkpoint_reproduced=false, and carry saw_loader/saw_paging across valid checkpoints.
+    let mut oob_cap = fos_lab::crashpack::seeded_boot_order_capture("x86_64", false);
+    oob_cap.checkpoint_seq = oob_cap.inputs.len() + 5;
+    let oob_rep = fos_lab::crashpack::reduce_executable_replay(&oob_cap).unwrap();
+    assert!(!oob_rep.checkpoint_reproduced);
+    let mut after_bad_cap = fos_lab::crashpack::seeded_boot_order_capture("x86_64", false);
+    after_bad_cap.checkpoint_seq = 6; // first bad is at index 5
+    let after_bad_rep = fos_lab::crashpack::reduce_executable_replay(&after_bad_cap).unwrap();
+    assert!(!after_bad_rep.checkpoint_reproduced);
+    let mut carry_cap = fos_lab::crashpack::seeded_boot_order_capture("x86_64", false);
+    carry_cap.inputs = vec![
+        fos_lab::crashpack::ExecInputEvent::BootMarker {
+            stage: "loader".to_string(),
+        },
+        fos_lab::crashpack::ExecInputEvent::BootMarker {
+            stage: "paging".to_string(),
+        },
+        fos_lab::crashpack::ExecInputEvent::UnrelatedFault {
+            code: "late_fault".to_string(),
+        },
+    ];
+    carry_cap.checkpoint_seq = 1; // right after `loader`, before `paging`
+    let carry_rep = fos_lab::crashpack::reduce_executable_replay(&carry_cap).unwrap();
+    assert!(
+        carry_rep.checkpoint_reproduced,
+        "checkpoint after loader must preserve saw_loader so paging succeeds"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -1848,6 +1902,21 @@ fn qemu_capture_verifies_identity_restore_position_gaps_and_access_refusal() {
         );
         assert!(matches!(
             fos_lab::qemu_capture::parse_and_verify_permitted_inputs(&dup_head, arch, &attempt, 77),
+            Err(QemuCaptureError::MalformedInputLog(_))
+        ));
+
+        // 12. LAB-4: total=u64::MAX must fail closed with MalformedInputLog without overflow panic!
+        let max_total_inputs = format!(
+            "version=1 arch={arch} attempt={attempt} seed=77 total={} head_sha256={good_head}\n",
+            u64::MAX
+        );
+        assert!(matches!(
+            fos_lab::qemu_capture::parse_and_verify_permitted_inputs(
+                &max_total_inputs,
+                arch,
+                &attempt,
+                77
+            ),
             Err(QemuCaptureError::MalformedInputLog(_))
         ));
     }
