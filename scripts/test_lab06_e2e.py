@@ -1196,13 +1196,17 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(judge(good, proc=bad, mode="restart"), "loaded program line missing, repeated or different")
         self.assertEqual(judge(good, proc=[kill, *proc_good]), "loaded program line missing, repeated or different")
         # fos-lsuqz: a Linux boot says so in both lines, and no other boot does.
-        linux = [line.replace("pages=335", "pages=510").replace(" ok", " personality=linux ok")
-                 for line in (kill, *proc_good)]
+        # fos-1njuo: its pages are the native program's, as none of its mmap pool is mapped yet; on aarch64
+        # one more holds its signal trampoline.
+        self.assertEqual(x86.LINUX_PAGES, {"x86_64": 335, "aarch64": 336})
+        linux = [line.replace(" ok", " personality=linux ok") for line in (kill, *proc_good)]
         # fos-4954o: then each of its two instances prints what randomness it got, never the same.
         drawn = b"".join(b"rand=%032x at=%016x\n" % (n, n + 2) for n in (1, 2))
         ends = "console does not end with 2 random lines"
         same = "two instances got the same random bytes"
         self.assertIsNone(judge(good, proc=linux, mode="linux", console=console_file + drawn))
+        self.assertEqual(judge(good, proc=[line.replace("pages=335", "pages=336") for line in linux], mode="linux",
+                               console=console_file + drawn), "loaded program line missing, repeated or different")
         for bad, want in ((b"", ends), (drawn[:58], ends), (drawn.replace(b"rand=0", b"rand=G", 1), ends),
                           (drawn + b"x", ends), (drawn[:58] * 2, same),
                           (drawn.replace(b"%032x" % 2, b"%032x" % 1), same),

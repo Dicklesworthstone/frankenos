@@ -404,7 +404,7 @@ def build_rel_log(manifest, arch, efi_digest, builder, program):
             init_sha256=None if linux else "7" * 64, program_sha256=program if linux else None,
             stack_depth=91232, marker_lines=markers, slot_lines=slot,
             proc_lines=[f"FOS_PROC:exit arch={arch} attempt={attempt} "
-                        + gate.frame.REL_PROC[case].replace("[1-5][0-9]{2}", "510")]
+                        + gate.frame.REL_PROC[case].replace("[1-9][0-9]{1,3}", "510")]
             if case in gate.frame.REL_PROC else [],
         )
         lines.append("row=rel01 " + json.dumps(row, sort_keys=True))

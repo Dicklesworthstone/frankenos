@@ -1290,10 +1290,12 @@ LOADED = {
 KILLED_FACTS = "pages=335 yields=1 ok"
 # fos-lsuqz: a `linux` case adds `personality=linux` to that. The program makes its calls as Linux system
 # calls, and Frame says so in both lines. The first instance is killed with a pattern in every vector
-# register, and the second must find them clear. Its mmap pool is mapped too: every page but the stack's guard.
+# register, and the second must find them clear. None of its mmap pool is mapped until mmap gives it out
+# (fos-1njuo), so it has the native program's pages, and on aarch64 one more for its signal trampoline.
 SUPERVISED_MODES = ("restart", "linux")
-LINUX_FACTS = {"kill": "pages=510 yields=1 personality=linux ok",
-               "exit": "pages=510 yields=2 status=0 personality=linux ok"}
+LINUX_PAGES = {"x86_64": 335, "aarch64": 336}
+LINUX_FACTS = {"kill": "pages={pages} yields=1 personality=linux ok",
+               "exit": "pages={pages} yields=2 status=0 personality=linux ok"}
 
 
 def loaded_divergence(lines: list[str], arch: str, attempt: str, mode: str = "pass",
@@ -1301,7 +1303,8 @@ def loaded_divergence(lines: list[str], arch: str, attempt: str, mode: str = "pa
     """Every passing boot runs the loaded program once to a zero exit, and Frame reports it once;
     a supervised boot first reports the run it killed at its first yield. In mode `program` the
     caller says what the file it supplied must give (fos-a5chj)."""
-    facts = LINUX_FACTS if mode == "linux" else {"exit": program if mode == "program" else LOADED_FACTS}
+    facts = ({event: fact.format(pages=LINUX_PAGES.get(arch)) for event, fact in LINUX_FACTS.items()}
+             if mode == "linux" else {"exit": program if mode == "program" else LOADED_FACTS})
     if mode == "restart":
         facts = {"kill": KILLED_FACTS, **facts}
     if lines != [f"FOS_PROC:{event} arch={arch} attempt={attempt} {fact}" for event, fact in facts.items()]:

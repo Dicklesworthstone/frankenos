@@ -251,7 +251,7 @@ REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", 
 REL_PROC = {"clean-1": "pages=335 yields=2 status=0 ok", "clean-2": "pages=335 yields=2 status=0 ok",
             "dev-root": "pages=335 yields=2 status=0 ok", "dev-root-init": "pages=335 yields=0 status=6 ok",
             # The harness derives the exact count from the file's segments.
-            "dev-linux": "pages=[1-5][0-9]{2} yields=0 status=0 personality=linux ok",
+            "dev-linux": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
             "linux-withheld": "pages=335 yields=2 status=0 ok"}
 DEV_ROOT_SOURCE = "crates/frame/fos-boot/src/cold.rs"
 

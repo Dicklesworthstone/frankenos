@@ -1219,9 +1219,9 @@ class Landing(unittest.TestCase):
         site, = (s for s in sites if s["id"] == "SITE-X86-028")
         key = (f"{site['package']}/{site['target_kind']}/{site['target_name']}:"
                f"{site['path']}:{site['line']}")
-        self.assertEqual(by_case[case], (1, f"UnsafeLedger 115 {key} UnledgeredUnsafeSite"))
+        self.assertEqual(by_case[case], (1, f"UnsafeLedger 116 {key} UnledgeredUnsafeSite"))
         self.assertEqual(gate.gov02_fixtures.CASES[case], (1, (
-            "status=failed", "group=UnsafeLedger", "row=115", f"key={key}",
+            "status=failed", "group=UnsafeLedger", "row=116", f"key={key}",
             "reason=UnledgeredUnsafeSite",
         )))
 
@@ -2258,15 +2258,21 @@ class Landing(unittest.TestCase):
         struct.pack_into("<Q", linux_elf, 24, 0x2000)
         with self.assertRaises(ValueError):
             test_rel01_e2e.code_defect(bytes(linux_elf))
-        # Whole pages between segments are unmapped, whatever the last page of each holds.
-        for spans, pages in ((((0, 0x1000),), 510), (((0, 0xFFF), (0x1FF0, 0x20)), 510),
-                             (((0, 0x1001), (0x12000, 1), (0x23800, 0x800)), 510 - 32)):
+        # fos-1njuo: each segment maps its whole pages, and the stack its 32. Nothing between or past
+        # the segments is mapped at the start; on aarch64 the signal trampoline's page is.
+        for spans, machine, pages in ((((0, 0x1000),), 0x3E, 33), (((0, 0xFFF), (0x1FF0, 0x20)), 0x3E, 35),
+                                      (((0, 0x1001), (0x12000, 1), (0x23800, 0x800)), 0x3E, 36),
+                                      (((0, 0x1001), (0x12000, 1), (0x23800, 0x800)), 0xB7, 37),
+                                      (((0x400000, 0x1000), (0x401000, 0x300001)), 0xB7, 803)):
             image = bytearray(elf(*((1, 4, 0x100, 0) for _ in spans)))
+            struct.pack_into("<H", image, 18, machine)
             for index, (va, size) in enumerate(spans):
                 struct.pack_into("<Q", image, 64 + 56 * index + 16, va)
                 struct.pack_into("<Q", image, 64 + 56 * index + 40, size)
             self.assertEqual(test_rel01_e2e.program_facts(bytes(image)),
                              f"pages={pages} yields=0 status=0 personality=linux ok")
+            self.assertTrue(re.fullmatch(gate.frame.REL_PROC["dev-linux"],
+                                         test_rel01_e2e.program_facts(bytes(image))))
         # The data volume is read back by walking it, not by where the writer put things.
         content = os.urandom(9000)
         volume = test_rel01_e2e.ext4_volume(40, "bin/hello", content)

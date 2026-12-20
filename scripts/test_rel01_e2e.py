@@ -150,11 +150,30 @@ MAGIC = b"\x7fELF"
 # gateway's address. QEMU moves its own to the spare one and starts `tcp_peer` for a connection.
 TCP_UPLOAD = bytes(i % 251 for i in range(300_000))
 TCP_SPARE_GATEWAY = "10.0.2.9"
+
+
+def big_line() -> bytes:
+    """fos-1njuo: what the program says of the more than 2 MiB of xorshift numbers its file holds, and
+    of a heap of more than 2 MiB made from them; both of its heaps come all zero."""
+    m32, m64 = (1 << 32) - 1, (1 << 64) - 1
+    table, x = [], 0x9E3779B9
+    for _ in range(640 * 1024):
+        x ^= (x << 13) & m32
+        x ^= x >> 17
+        x ^= (x << 5) & m32
+        table.append(x)
+    heap = 0
+    for i in range(400_000):
+        heap = ((heap << 5 | heap >> 59) & m64) ^ (table[i % len(table)] * (i + 1))
+    return f"big: table={sum(table)} heap={heap:016x} zero=true again=true\n".encode("ascii")
+
+
 PROGRAM_OUTPUT = (
     b'hello from std: [("blue", 1), ("fish", 4), ("one", 1), ("red", 1), ("two", 1)] '
     + f"roots={sum(math.sqrt(n) for n in range(1, 65)):.6f} ".encode("ascii")
     + f"args={json.dumps([PROGRAM_PATH, *PROGRAM_ARGS])}\n".encode("ascii")
     + b"heap sum=134209536 monotonic=true\n"
+    + big_line()
     + f'own file: {json.dumps([PROGRAM_PATH.rpartition("/")[2]])} magic={list(MAGIC)} whole=true\n'.encode("ascii")
     # fos-mgrdz: the program's sleep of a second, as `tcp_peer` timed it and as the guest did.
     + f'tcp: "{len(TCP_UPLOAD)} bytes slept=1 {hashlib.sha256(TCP_UPLOAD).hexdigest()}" '.encode("ascii")
@@ -162,7 +181,9 @@ PROGRAM_OUTPUT = (
     # fos-tak1: the same file twice as a child, from `posix_spawn` and from `fork`.
     + b'children: [(Some(7), true), (Some(7), true)] missing="entity not found"\n'
     # fos-mgrdz: a nap while a child sleeps. fos-m9w0: the next child is killed in its sleep.
-    + b"naps: woke first=true child=Some(7) later=true killed=Some(9)\n")
+    + b"naps: woke first=true child=Some(7) later=true killed=Some(9)\n"
+    # fos-3k4gv: a nap while a child computes for ever, then two at work at the same time.
+    + b"busy: woke first=true killed=Some(9) same=[true, true]\n")
 
 
 def tcp_args(gateway: str) -> list[str]:
@@ -257,19 +278,19 @@ def code_defect(elf: bytes) -> bytes:
 
 
 def program_facts(elf: bytes) -> str:
-    """What Frame reports of this program's clean exit. A Linux program's window is 511 pages, at
-    0x400000 for one linked at a fixed address. All are mapped but the stack's guard and the whole
-    pages its segments leave before and between them."""
+    """What Frame reports of this program's clean exit: the pages its image maps when it starts. Those
+    are the whole pages of each of its segments, the stack's 32 and, on aarch64, the page of its signal
+    trampoline. No page of the anonymous memory past its segments is mapped until `mmap` gives it out
+    (fos-1njuo), so none of it counts."""
     phoff, = struct.unpack_from("<Q", elf, 32)
+    machine, = struct.unpack_from("<H", elf, 18)
     phentsize, phnum = struct.unpack_from("<HH", elf, 54)
-    end = 0x400 if elf[16] == 2 else 0
-    gaps = 0
+    pages = 32 + (machine == 0xB7)
     for index in range(phnum):
         kind, _, _, va, _, _, memsz = struct.unpack_from("<IIQQQQQ", elf, phoff + index * phentsize)
         if kind == 1:
-            gaps += va // 4096 - end
-            end = -(-(va + memsz) // 4096)
-    return f"pages={510 - gaps} yields=0 status=0 personality=linux ok"
+            pages += -(-(va + memsz) // 4096) - va // 4096
+    return f"pages={pages} yields=0 status=0 personality=linux ok"
 
 
 def ext4_volume(blocks: int, path: str, data: bytes) -> bytes:
