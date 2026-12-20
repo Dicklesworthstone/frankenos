@@ -2238,6 +2238,12 @@ fn inspect_fs_readonly<P: Port>(
         && let Err(e) = inspect_fat_esp_readonly(&mut reader, esp_first, esp_blocks, &mut out)
     {
         out.error.get_or_insert(e);
+        // Only format-level FAT errors leave the NVMe I/O queue synchronized;
+        // transport/timeout/CFS/DMA errors must abort immediately so we never
+        // submit further ext4 reads onto a desynchronized queue or reused DMA page.
+        if !e.starts_with("fat_") {
+            return out;
+        }
     }
     if gpt.ext4_magic
         && let Some((lx_first, lx_blocks)) = gpt.linux

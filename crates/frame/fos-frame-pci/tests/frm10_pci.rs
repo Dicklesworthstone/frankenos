@@ -258,6 +258,17 @@ fn frm10_mcfg_names_ecam_windows() {
     };
     assert_eq!((n, windows[0]), (1, Some(q35)));
     assert_eq!(q35.span(), 256 << 20);
+    // Inverted bus range (`start_bus > end_bus`) must return 0 rather than underflow-panicking.
+    assert_eq!(
+        Ecam {
+            base: 0xB000_0000,
+            segment: 0,
+            start_bus: 5,
+            end_bus: 2,
+        }
+        .span(),
+        0
+    );
     let rng_cap = q35.address(RNG, 0x40).unwrap();
     assert_eq!(rng_cap, 0xB000_0000 + (3 << 15) + 0x40);
     let partial = Ecam {
@@ -640,6 +651,24 @@ fn frm10_hostile_bars_are_refused_and_restored() {
     let mut empty = Bus::default();
     assert_eq!(size_bars(&mut empty, RNG), Err(PciError::Absent(RNG)));
     assert_eq!(empty.writes, 0);
+    // Overlapping memory BARs on the same function are refused and restored.
+    let overlap_mem = rng()
+        .mem32(1, 0xFEB0_0000, 0x2000)
+        .mem32(2, 0xFEB0_1000, 0x1000);
+    let before = overlap_mem.regs;
+    let mut overlap_bus = Bus::default();
+    overlap_bus.funcs.insert(RNG, overlap_mem);
+    assert_eq!(
+        size_bars(&mut overlap_bus, RNG),
+        Err(PciError::BarOverlap(2))
+    );
+    assert_eq!(overlap_bus.funcs[&RNG].regs, before);
+    assert!(overlap_bus.violations.is_empty());
+    // Overlapping assigned I/O BARs are refused too, while memory+I/O at the same address are distinct.
+    let overlap_io = rng().io_bar(0, 0xC000, 0x40).io_bar(1, 0xC020, 0x20);
+    let mut io_bus = Bus::default();
+    io_bus.funcs.insert(RNG, overlap_io);
+    assert_eq!(size_bars(&mut io_bus, RNG), Err(PciError::BarOverlap(1)));
 }
 
 #[test]
@@ -2508,6 +2537,46 @@ fn frm10_loan_routes_one_msix_entry_and_masks_it_again_at_close() {
         Err(RouteError::Control { read: u16::MAX, .. })
     ));
     assert_eq!(lent.msix_entry(), None);
+    // Detached/non-decoding BAR returning `u32::MAX` on MSI-X vector control must fail closed
+    // (never treat `0xFFFF_FFFF` as masked), and a failed `msix_off` rollback poisons the loan
+    // so DMA (`bus_master(true)`) is refused (`FOS-INV-13`).
+    let (bus, seen, c) = fresh(&|_, seen| {
+        seen.memory.insert(entry + 12, u32::MAX);
+        seen.frozen.insert(entry + 12);
+    });
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    assert_eq!(
+        lent.route_msix(MSIX_TABLE, route),
+        Err(RouteError::Entry {
+            offset: 12,
+            wanted: 1,
+            read: u32::MAX,
+        })
+    );
+    assert_eq!(
+        lent.bus_master(true),
+        Err(PciError::CommandBits(COMMAND_BUS_MASTER))
+    );
+    assert_eq!(lent.close(), Err("pages_poisoned"));
+    // Failed rollback after a later write error (vector control frozen unmasked at 0) also poisons the loan.
+    let (bus, seen, c) = fresh(&|_, seen| {
+        seen.memory.insert(entry + 12, 0);
+        seen.frozen.insert(entry + 12);
+    });
+    let mut lent = Lent::new(c, LENT, model(&bus, &seen)).unwrap();
+    assert_eq!(
+        lent.route_msix(MSIX_TABLE, route),
+        Err(RouteError::Entry {
+            offset: 12,
+            wanted: 1,
+            read: 0,
+        })
+    );
+    assert_eq!(
+        lent.bus_master(true),
+        Err(PciError::CommandBits(COMMAND_BUS_MASTER))
+    );
+    assert_eq!(lent.close(), Err("pages_poisoned"));
 }
 
 #[test]
@@ -3174,10 +3243,17 @@ fn frm10_msix_places_the_table_and_pending_bits_inside_their_bars() {
     assert_eq!(place(&after).unwrap().unwrap().table, range(1, 0x808, 48));
     msix_table(&mut after, 0x7F8 | 1);
     assert_eq!(place(&after), Err(CapabilityError::MsixOverlap));
-    // The same offset in two BARs is apart.
+    // The same offset in two BARs is apart when their bus intervals are disjoint,
+    // but refused as MsixOverlap when two distinct BARs alias the same bus address range.
     let mut apart = config;
     msix_pba(&mut apart, 4);
     assert_eq!(place(&apart).unwrap().unwrap().pba, range(4, 0, 8));
+    let mut aliased = bars;
+    aliased[4] = aliased[1];
+    assert_eq!(
+        msix_placement(&apart, &capabilities(&apart).unwrap(), &aliased),
+        Err(CapabilityError::MsixOverlap)
+    );
     // A second MSI-X capability is refused; without one there is none.
     let mut second = config;
     second[0x41] = 0xE0;
@@ -3408,6 +3484,9 @@ struct FakeNvme<'a> {
     saw_shutdown: std::rc::Rc<std::cell::Cell<bool>>,
     final_cc: std::rc::Rc<std::cell::Cell<u32>>,
     commands_handled: usize,
+    drop_io_lba: Option<u64>,
+    dropped_once: std::rc::Rc<std::cell::Cell<bool>>,
+    saw_io_after_drop: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl<'a> FakeNvme<'a> {
@@ -3465,6 +3544,9 @@ impl<'a> FakeNvme<'a> {
             saw_shutdown: std::rc::Rc::new(std::cell::Cell::new(false)),
             final_cc: std::rc::Rc::new(std::cell::Cell::new(0)),
             commands_handled: 0,
+            drop_io_lba: None,
+            dropped_once: std::rc::Rc::new(std::cell::Cell::new(false)),
+            saw_io_after_drop: std::rc::Rc::new(std::cell::Cell::new(false)),
         }
     }
 
@@ -3669,6 +3751,13 @@ impl<'a> FakeNvme<'a> {
             assert_eq!(nsid, 1);
             let slba = u64::from(slba_lo) | (u64::from(slba_hi) << 32);
             assert_eq!(cdw12 & 0xFFFF, 0);
+            if self.dropped_once.get() {
+                self.saw_io_after_drop.set(true);
+            }
+            if self.drop_io_lba == Some(slba) {
+                self.dropped_once.set(true);
+                continue;
+            }
             if slba >= self.sectors {
                 self.post_cqe(false, cid, 0x80);
                 continue;
@@ -5120,5 +5209,36 @@ fn verify_nvme_simulator_and_fault_controls() {
         assert_eq!(loan.close(), Ok(probe));
         let fs = probe.fs.expect("bad desc_size summary");
         assert_eq!(fs.error, Some("ext4_super"));
+    }
+    // PCI-6 regression: an NVMe transport/timeout error during FAT ESP inspection must abort
+    // `inspect_fs_readonly` immediately without issuing further DMA onto a desynchronized queue.
+    {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        let disk = build_full_fs_disk(512);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            disk[&0].clone(),
+        );
+        sim.sectors = 2048 + 6144 + 1024 + 64;
+        sim.disk = disk;
+        sim.drop_io_lba = Some(2048 + 49); // FAT16 root dir LBA: read inside inspect_fat_esp_readonly -> nvme_timeout
+        let saw_io_after_drop = sim.saw_io_after_drop.clone();
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe = probe_readonly_bounded(&mut loan, 16).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("transport-aborted FS summary");
+        assert_eq!(fs.error, Some("nvme_cmd_timeout"));
+        assert_eq!(fs.ext4_ino, None);
+        assert_eq!(fs.os_id_str(), "none");
+        assert!(
+            !saw_io_after_drop.get(),
+            "inspect_fs_readonly must not submit ext4 I/O after FAT NVMe transport timeout"
+        );
     }
 }

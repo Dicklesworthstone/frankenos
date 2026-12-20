@@ -82,6 +82,7 @@ pub enum PciError {
     BarSize(usize),
     BarAlignment(usize),
     BarWraps(usize),
+    BarOverlap(usize),
     Unassigned(usize),
     NotType0(Function),
     /// Command bits outside I/O, memory, bus master and interrupt disable.
@@ -138,9 +139,11 @@ impl Ecam {
         self.base.checked_add(page | u64::from(offset))
     }
 
-    /// Bytes the window spans: 1 MiB per bus.
+    /// Bytes the window spans: 1 MiB per bus (0 if `start_bus > end_bus`).
     pub fn span(&self) -> u64 {
-        (u64::from(self.end_bus - self.start_bus) + 1) << 20
+        self.end_bus
+            .checked_sub(self.start_bus)
+            .map_or(0, |buses| (u64::from(buses) + 1) << 20)
     }
 }
 
@@ -665,9 +668,13 @@ pub fn msix_placement(
             cfg_dword(config, at + 8),
             u32::from(vectors).div_ceil(64) * 8,
         )?;
-        let apart = table.bar != pba.bar
-            || u64::from(table.offset) + u64::from(table.len) <= u64::from(pba.offset)
-            || u64::from(pba.offset) + u64::from(pba.len) <= u64::from(table.offset);
+        let table_bar = bars[usize::from(table.bar)].expect("table bar checked");
+        let pba_bar = bars[usize::from(pba.bar)].expect("pba bar checked");
+        let table_start = u128::from(table_bar.base) + u128::from(table.offset);
+        let table_end = table_start + u128::from(table.len);
+        let pba_start = u128::from(pba_bar.base) + u128::from(pba.offset);
+        let pba_end = pba_start + u128::from(pba.len);
+        let apart = table_end <= pba_start || pba_end <= table_start;
         if !apart {
             return Err(CapabilityError::MsixOverlap);
         }
@@ -1408,6 +1415,13 @@ fn msix_store(
 /// Set or clear the entry's mask bit, keeping its reserved bits.
 fn msix_mask(port: &mut impl Port, entry_va: u64, masked: bool) -> Result<(), RouteError> {
     let control = port.register(entry_va + u64::from(MSIX_VECTOR_CONTROL), 4, None);
+    if control == u32::MAX {
+        return Err(RouteError::Entry {
+            offset: MSIX_VECTOR_CONTROL,
+            wanted: if masked { MSIX_MASKED } else { 0 },
+            read: control,
+        });
+    }
     let value = if masked {
         control | MSIX_MASKED
     } else {
@@ -1680,7 +1694,9 @@ impl<P: Port, R, const N: usize> Loan<P, R, N> {
             .and_then(|()| msix_mask(port, entry_va, false))
             .and_then(|()| msix_control(port, ecam, f, m.at, MSIX_ENABLE));
         if let Err(e) = routed {
-            let _ = msix_off(port, ecam, f, m.at, entry_va);
+            if msix_off(port, ecam, f, m.at, entry_va).is_err() {
+                self.poisoned = true;
+            }
             return Err(e);
         }
         self.route = Some((route, entry_va));
@@ -2215,6 +2231,9 @@ fn size_with_decode_off(
             let len = u64::from((!size_bits).wrapping_add(1));
             let base = u64::from(original & !0x3);
             let bar = check(index, base, len, false, false)?;
+            if bars.iter().flatten().any(|&prior| bars_overlap(prior, bar)) {
+                return Err(PciError::BarOverlap(index));
+            }
             if let Some(slot) = bars.get_mut(index) {
                 *slot = Some(bar);
             }
@@ -2249,11 +2268,26 @@ fn size_with_decode_off(
         }
         let len = (!(raw | above)).wrapping_add(1);
         let bar = check(index, base, len, true, prefetchable)?;
+        if bars.iter().flatten().any(|&prior| bars_overlap(prior, bar)) {
+            return Err(PciError::BarOverlap(index));
+        }
         if let Some(slot) = bars.get_mut(index) {
             *slot = Some(bar);
         }
     }
     Ok(bars)
+}
+
+fn bars_overlap(a: Bar, b: Bar) -> bool {
+    if a.memory != b.memory {
+        return false;
+    }
+    if !a.memory && (a.base == 0 || b.base == 0) {
+        return false;
+    }
+    let a_end = u128::from(a.base) + u128::from(a.len);
+    let b_end = u128::from(b.base) + u128::from(b.len);
+    u128::from(a.base) < b_end && u128::from(b.base) < a_end
 }
 
 fn check(
