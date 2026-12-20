@@ -192,7 +192,7 @@ pub struct BootFrames {
     /// The base of each spare run, or zero.
     spares: [Cell<u64>; USER_SPARES],
     /// Whether [`Self::carve_spares`] has already carved its half-pool quota.
-    spares_carved: bool,
+    spares_carved: Cell<bool>,
     /// The run no program and no kernel allocation may use (`fos-1njuo`).
     hole: Cell<Option<u64>>,
     audited: bool,
@@ -246,7 +246,7 @@ impl BootFrames {
             heap_start: Cell::new(None),
             user_run: Cell::new(None),
             spares: [const { Cell::new(0) }; USER_SPARES],
-            spares_carved: false,
+            spares_carved: Cell::new(false),
             hole: Cell::new(None),
             audited: false,
         };
@@ -274,6 +274,9 @@ impl BootFrames {
         pool.available.set(pool.total);
         if let Some((fixed, runs)) = hole {
             pool.carve_hole(fixed, runs)?;
+            if pool.available() == 0 {
+                return Err("no_boot_frames");
+            }
         }
         Ok(pool)
     }
@@ -376,10 +379,10 @@ impl BootFrames {
     /// first, for the blocks of programs that run or wait (`fos-tak1`). At
     /// least half of the pool stays in it, so a small machine gets fewer.
     pub fn carve_spares(&mut self) {
-        if self.spares_carved || self.user_run().is_none() || self.available() != self.total {
+        if self.spares_carved.get() || self.user_run().is_none() || self.available() != self.total {
             return;
         }
-        self.spares_carved = true;
+        self.spares_carved.set(true);
         let first = usize::from(self.base == 0);
         let keep = self.total / 2;
         for slot in 0..USER_SPARES {

@@ -148,11 +148,7 @@ pub fn free_frames(
     let fixed = LoadedWindow::FIXED.base;
     let hole = fixed..fixed + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
     let carve = matches!(ram, BootRam::X86) && hole_unused(map, stride, hole, live, stack);
-    let pool = BootFrames::with_hole(base, usable, carve.then_some((fixed, LOADED_BLOCKS)))?;
-    if pool.available() == 0 {
-        return Err("empty_boot_memory_map");
-    }
-    Ok(pool)
+    BootFrames::with_hole(base, usable, carve.then_some((fixed, LOADED_BLOCKS)))
 }
 
 /// Pre-`ExitBootServices` UEFI memory-map summary for OQ-60 bare-metal readiness probes.

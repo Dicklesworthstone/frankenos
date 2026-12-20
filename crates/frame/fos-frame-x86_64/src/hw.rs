@@ -2232,8 +2232,8 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
         if active & ADDR_MASK_4K != root || !mapped || KERNEL_RSP.load(Ordering::Acquire) != 0 { return Err("reason=user_root"); }
         let mut regs = [0; 16]; regs[user::RAX] = plan.value;
         let trap = enter_ring3(plan, &regs, &mut user::ThreadState::FRESH.clone());
-        if step == UserStep::AfterBadHandle {
-            let s = &mut (*USER_DATA.get())[0].0; s.fill(0); core::hint::black_box(s);
+        if step == UserStep::AfterBadHandle && (*EARLY_TABLES.get()).retire_user_image(root, image).is_ok() {
+            asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)); let s = &mut (*USER_DATA.get())[0].0; s.fill(0); core::hint::black_box(s);
         }
         trap
     };

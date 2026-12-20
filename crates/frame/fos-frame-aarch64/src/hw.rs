@@ -1565,10 +1565,10 @@ fn enter_user(
         regs[0] = value;
         // The linked worker uses integer registers only, so it keeps nothing here.
         trap = enter_el0(EntryPlan { pc, sp, flags: 0 }, regs, &mut crate::vectors::ThreadState::FRESH.clone());
-        if step == UserStep::AfterBadHandle {
+        if step == UserStep::AfterBadHandle && (*EARLY_TABLES.get()).retire_user_image(root, image).is_ok() {
+            asm!("dsb ishst; tlbi vmalle1is; dsb ish; isb", options(nostack, preserves_flags));
             let s = &mut (*USER_DATA.get())[0].0; s.fill(0); core::hint::black_box(s);
         }
-        // Bootstrap stack scrubbed on final exit step (exact line count preserved).
     }
     if !image.accepts(step, trap) {
         return Err(match step {
