@@ -107,11 +107,17 @@ def load_b3_refused_syscalls(abi_path: Path = DEFAULT_ABI_REGISTRY_PATH) -> froz
     if not abi_path.is_file():
         raise FileNotFoundError(f"missing linux ABI registry: {abi_path}")
     data = tomllib.loads(abi_path.read_text(encoding="utf-8"))
+    raw_syscalls = data.get("syscalls", [])
+    if not isinstance(raw_syscalls, list):
+        raise ValueError(f"`syscalls` in {abi_path} must be a list of tables")
     refused: set[str] = set()
-    for row in data.get("syscalls", []):
+    for row in raw_syscalls:
+        if not isinstance(row, dict):
+            raise ValueError(f"syscall entry in {abi_path} must be a table")
         if (
             row.get("status") == "refused"
-            and row.get("tier") == 4
+            and type(row.get("tier")) is int
+            and row["tier"] == 4
             and row.get("group") == "refused_by_design"
             and isinstance(row.get("name"), str)
         ):
@@ -135,23 +141,38 @@ def load_roster_toml(path: Path = DEFAULT_ROSTER_PATH) -> PassListRegistry:
     for item in raw_cases:
         if not isinstance(item, dict):
             raise ValueError("pass-list case entry must be a table")
+        for req_str in ("case_id", "app_family", "suite", "arch", "expected_status"):
+            if not isinstance(item.get(req_str), str) or not item[req_str].strip():
+                raise ValueError(f"pass-list case missing or invalid string `{req_str}`")
         if type(item.get("tier")) is not int:
-            raise ValueError(f"pass-list case {item.get('case_id')!r} tier must be an integer")
+            raise ValueError(f"pass-list case {item['case_id']!r} tier must be an integer")
         if type(item.get("mandatory_tier0")) is not bool:
-            raise ValueError(f"pass-list case {item.get('case_id')!r} mandatory_tier0 must be a boolean")
+            raise ValueError(f"pass-list case {item['case_id']!r} mandatory_tier0 must be a boolean")
+        reason = item.get("reason", "")
+        owner = item.get("owner", "")
+        if not isinstance(reason, str):
+            raise ValueError(f"pass-list case {item['case_id']!r} reason must be a string")
+        if not isinstance(owner, str):
+            raise ValueError(f"pass-list case {item['case_id']!r} owner must be a string")
+        decision_id = item.get("decision_id")
+        if decision_id is not None and not isinstance(decision_id, str):
+            raise ValueError(f"pass-list case {item['case_id']!r} decision_id must be a string")
+        refusal_syscall = item.get("refusal_syscall")
+        if refusal_syscall is not None and not isinstance(refusal_syscall, str):
+            raise ValueError(f"pass-list case {item['case_id']!r} refusal_syscall must be a string")
         rows.append(
             RosterRow(
-                case_id=str(item["case_id"]),
-                app_family=str(item["app_family"]),
-                suite=str(item["suite"]),
+                case_id=item["case_id"],
+                app_family=item["app_family"],
+                suite=item["suite"],
                 tier=item["tier"],
-                arch=str(item["arch"]),
-                expected_status=str(item["expected_status"]),
+                arch=item["arch"],
+                expected_status=item["expected_status"],
                 mandatory_tier0=item["mandatory_tier0"],
-                reason=str(item.get("reason", "")),
-                owner=str(item.get("owner", "")),
-                decision_id=item.get("decision_id"),
-                refusal_syscall=item.get("refusal_syscall"),
+                reason=reason,
+                owner=owner,
+                decision_id=decision_id,
+                refusal_syscall=refusal_syscall,
             )
         )
     excl_raw = raw.get("exclusions", {})
@@ -162,24 +183,38 @@ def load_roster_toml(path: Path = DEFAULT_ROSTER_PATH) -> PassListRegistry:
         if not isinstance(meta, dict):
             raise ValueError(f"exclusion `{key}` must be a table")
         exclusions[str(key)] = dict(meta)
-    req_apps = tuple(str(a) for a in raw.get("required_tier0_apps", []))
+    raw_req_apps = raw.get("required_tier0_apps", [])
+    if not isinstance(raw_req_apps, list) or not all(isinstance(a, str) for a in raw_req_apps):
+        raise ValueError("pass-list `required_tier0_apps` must be a list of strings")
+    req_apps = tuple(raw_req_apps)
     raw_tier = raw.get("tier", 0)
     if type(raw_tier) is not int:
         raise ValueError(f"pass-list tier must be an integer, got {raw_tier!r}")
     raw_floor = raw.get("floor_pct_target", TIER0_G1_FLOOR_PCT)
-    if type(raw_floor) not in (int, float):
-        raise ValueError(f"pass-list floor_pct_target must be numeric, got {raw_floor!r}")
+    if (
+        type(raw_floor) not in (int, float)
+        or not math.isfinite(float(raw_floor))
+        or float(raw_floor) < 0.0
+        or float(raw_floor) > 100.0
+    ):
+        raise ValueError(f"pass-list floor_pct_target must be a finite number in [0, 100], got {raw_floor!r}")
+    for opt_str in ("registry_id", "arch", "gate", "floor_status"):
+        if opt_str in raw and not isinstance(raw[opt_str], str):
+            raise ValueError(f"pass-list `{opt_str}` must be a string")
+    floor_decision_id = raw.get("floor_decision_id")
+    if floor_decision_id is not None and not isinstance(floor_decision_id, str):
+        raise ValueError("pass-list `floor_decision_id` must be a string")
     return PassListRegistry(
-        registry_id=str(raw.get("registry_id", "")),
-        arch=str(raw.get("arch", "")),
-        gate=str(raw.get("gate", "")),
+        registry_id=raw.get("registry_id", ""),
+        arch=raw.get("arch", ""),
+        gate=raw.get("gate", ""),
         tier=raw_tier,
         floor_pct_target=float(raw_floor),
-        floor_status=str(raw.get("floor_status", "TARGET")),
+        floor_status=raw.get("floor_status", "TARGET"),
         required_tier0_apps=req_apps,
         cases=tuple(rows),
         exclusions=exclusions,
-        floor_decision_id=raw.get("floor_decision_id"),
+        floor_decision_id=floor_decision_id,
         source_path=str(path),
     )
 
@@ -236,6 +271,18 @@ def validate_roster_against_frozen(
     exclusions = exclusions or {}
     if b3_refused_syscalls is None:
         b3_refused_syscalls = load_b3_refused_syscalls()
+
+    if (
+        type(frozen_floor_pct) not in (int, float)
+        or not math.isfinite(frozen_floor_pct)
+        or frozen_floor_pct < 0.0
+        or frozen_floor_pct > 100.0
+    ):
+        return (
+            False,
+            "FLOOR_LOWERED_WITHOUT_DECISION",
+            f"frozen floor_pct_target invalid ({frozen_floor_pct!r})",
+        )
 
     if candidate_floor_pct is not None:
         has_floor_decision = isinstance(floor_decision_id, str) and bool(floor_decision_id.strip())
@@ -350,6 +397,11 @@ def evaluate_conformance_run(
     applicable = [r for r in roster if r.expected_status != "not-applicable"]
     mandatory_pass = [r for r in roster if r.expected_status == "pass"]
     not_applicable_rows = [r for r in roster if r.expected_status == "not-applicable"]
+    safe_floor_pct = (
+        float(floor_pct)
+        if type(floor_pct) in (int, float) and math.isfinite(float(floor_pct))
+        else None
+    )
     base_report: dict[str, Any] = {
         "oracle_version": ORACLE_VERSION,
         "arch": TARGET_ARCH,
@@ -358,7 +410,7 @@ def evaluate_conformance_run(
         "scored": False,
         "frozen_denominator_digest": frozen_digest,
         "candidate_denominator_digest": cand_digest,
-        "floor_pct_target": floor_pct,
+        "floor_pct_target": safe_floor_pct,
         "floor_status": "TARGET",
         "expected_applicable": len(applicable),
         "expected_mandatory_pass": len(mandatory_pass),
@@ -396,6 +448,11 @@ def evaluate_conformance_run(
         base_report["first_divergence"] = r_div
         return base_report
 
+    if len(applicable) == 0:
+        base_report["reason_code"] = "ZERO_TEST_RUN"
+        base_report["first_divergence"] = "zero_applicable_cases: denominator is empty"
+        return base_report
+
     if not isinstance(observed_results, list):
         base_report["reason_code"] = "INVALID_OUTCOME"
         base_report["first_divergence"] = "malformed_observations:expected list"
@@ -415,27 +472,34 @@ def evaluate_conformance_run(
     regressions = 0
     first_div: str | None = None
     reason_code: str | None = None
+    obs_err_code: str | None = None
+    obs_err_div: str | None = None
 
     for item in observed_results:
         if not isinstance(item, dict):
-            base_report["reason_code"] = "INVALID_OUTCOME"
-            base_report["first_divergence"] = f"malformed_observation:{type(item).__name__}"
-            return base_report
+            if obs_err_code is None:
+                obs_err_code = "INVALID_OUTCOME"
+                obs_err_div = f"malformed_observation:{type(item).__name__}"
+            continue
         cid = item.get("case_id")
         outcome = item.get("outcome")
         if not isinstance(cid, str) or cid not in roster_by_id:
-            base_report["reason_code"] = "FOREIGN_CASE_RESULT"
-            base_report["first_divergence"] = f"foreign_case:{cid}"
-            return base_report
-        if cid in seen_ids:
-            base_report["reason_code"] = "DUPLICATE_CASE_RESULT"
-            base_report["first_divergence"] = f"duplicate_case:{cid}"
-            return base_report
-        if outcome not in VALID_OUTCOMES:
-            base_report["reason_code"] = "INVALID_OUTCOME"
-            base_report["first_divergence"] = f"invalid_outcome:{cid}:{outcome}"
-            return base_report
-        seen_ids.add(cid)
+            if obs_err_code is None:
+                obs_err_code = "FOREIGN_CASE_RESULT"
+                obs_err_div = f"foreign_case:{cid}"
+            continue
+        if not isinstance(outcome, str) or outcome not in VALID_OUTCOMES:
+            if obs_err_code is None:
+                obs_err_code = "INVALID_OUTCOME"
+                obs_err_div = f"invalid_outcome:{cid}:{outcome}"
+            continue
+        is_dup = cid in seen_ids
+        if is_dup:
+            if obs_err_code is None:
+                obs_err_code = "DUPLICATE_CASE_RESULT"
+                obs_err_div = f"duplicate_case:{cid}"
+        else:
+            seen_ids.add(cid)
 
         row = roster_by_id[cid]
         if row.expected_status == "not-applicable":
@@ -449,21 +513,23 @@ def evaluate_conformance_run(
                 regressions += 1
                 first_div = first_div or f"regression:{cid}:expected=pass,observed=not-applicable"
                 reason_code = reason_code or "SEEDED_REGRESSION_DETECTED"
-            else:
-                base_report["reason_code"] = "INVALID_OUTCOME"
-                base_report["first_divergence"] = f"invalid_outcome:{cid}:expected={row.expected_status},observed=not-applicable"
-                return base_report
+            elif obs_err_code is None:
+                obs_err_code = "INVALID_OUTCOME"
+                obs_err_div = f"invalid_outcome:{cid}:expected={row.expected_status},observed=not-applicable"
         elif outcome == "passed":
-            passed += 1
+            if not is_dup:
+                passed += 1
         elif outcome == "expected-fail":
             if row.expected_status == "expected-fail":
-                expected_fail += 1
+                if not is_dup:
+                    expected_fail += 1
             else:
                 regressions += 1
                 first_div = first_div or f"regression:{cid}:expected=pass,observed=expected-fail"
                 reason_code = reason_code or "SEEDED_REGRESSION_DETECTED"
         elif outcome == "compat-miss":
-            compat_misses += 1
+            if not is_dup:
+                compat_misses += 1
             if row.expected_status == "pass":
                 regressions += 1
                 first_div = first_div or f"regression:{cid}:expected=pass,observed=compat-miss"
@@ -478,6 +544,33 @@ def evaluate_conformance_run(
     unrun = len(missing_applicable)
     pass_pct = (100.0 * passed / len(applicable)) if applicable else 0.0
 
+    # Order of precedence (§29.10):
+    # 1. Any regression of a required pass case or hard failure -> failed (rc=1),
+    #    even when accompanied by duplicate/foreign/malformed rows or early abort!
+    if regressions > 0 or hard_failures > 0:
+        base_report.update({
+            "scored": obs_err_code is None,
+            "passed_count": passed,
+            "expected_fail_count": expected_fail,
+            "measured_compat_miss_count": compat_misses,
+            "hard_failure_count": hard_failures,
+            "regression_count": regressions,
+            "unrun_count": unrun,
+            "missing_cases": missing_applicable,
+            "pass_pct_of_applicable": round(pass_pct, 2),
+            "verdict": "failed",
+            "exit_code": 1,
+            "reason_code": reason_code or "SEEDED_REGRESSION_DETECTED",
+            "first_divergence": first_div,
+        })
+        return base_report
+
+    # 2. Structural observation defects (foreign/duplicate/malformed rows) -> did_not_run (rc=2, scored=False).
+    if obs_err_code is not None:
+        base_report["reason_code"] = obs_err_code
+        base_report["first_divergence"] = obs_err_div
+        return base_report
+
     base_report.update({
         "scored": True,
         "passed_count": passed,
@@ -490,17 +583,7 @@ def evaluate_conformance_run(
         "pass_pct_of_applicable": round(pass_pct, 2),
     })
 
-    # Order of precedence (§29.10):
-    # 1. Any regression of a required pass case or hard failure -> failed (rc=1),
-    #    even when an early abort leaves remaining applicable cases unrun!
-    if regressions > 0 or hard_failures > 0:
-        base_report["verdict"] = "failed"
-        base_report["exit_code"] = 1
-        base_report["reason_code"] = reason_code or "SEEDED_REGRESSION_DETECTED"
-        base_report["first_divergence"] = first_div
-        return base_report
-
-    # 2. Missing mandatory/applicable observations -> did_not_run (rc=2), NEVER excused by aggregate!
+    # 3. Missing mandatory/applicable observations -> did_not_run (rc=2), NEVER excused by aggregate!
     if missing_mandatory or unrun > 0:
         base_report["verdict"] = "did_not_run"
         base_report["exit_code"] = 2
@@ -914,9 +997,9 @@ def main() -> int:
         try:
             out = run_frozen_case(args.case)
         except (ValueError, FileNotFoundError) as exc:
-            print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True))
+            print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True, allow_nan=False))
             return 2
-        print(json.dumps(out, sort_keys=True))
+        print(json.dumps(out, sort_keys=True, allow_nan=False))
         return 0 if out["matched"] else 1
 
     if args.roster is not None and args.observations is not None:
@@ -943,7 +1026,7 @@ def main() -> int:
             if not isinstance(obs_payload, list):
                 raise ValueError("observations JSON must be a list of {case_id, outcome}")
         except (ValueError, FileNotFoundError, OSError) as exc:
-            print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True))
+            print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True, allow_nan=False))
             return 2
         rep = evaluate_conformance_run(
             roster=cand_reg.cases,
@@ -957,7 +1040,7 @@ def main() -> int:
             required_tier0_apps=frozen_reg.required_tier0_apps,
             b3_refused_syscalls=b3_refused,
         )
-        print(json.dumps(rep, sort_keys=True))
+        print(json.dumps(rep, sort_keys=True, allow_nan=False))
         return int(rep["exit_code"])
 
     print(
@@ -967,6 +1050,7 @@ def main() -> int:
                 "reason": "specify --case <id> or both --roster <toml> and --observations <json>",
             },
             sort_keys=True,
+            allow_nan=False,
         )
     )
     return 2

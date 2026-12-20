@@ -93,7 +93,7 @@ FROZEN_INPUT_PATHS: tuple[str, ...] = (
 CASES: tuple[tuple[str, int, str], ...] = (
     ("gov04-core-three-specs", 0, "specs=3/3 sections=7/7 links=ok"),
     ("gov04-all-package-contracts", 0, "contracts=ok defects=0"),
-    ("gft01-spec-and-abi-tables", 0, "spec=graft.md arches=x86_64,aarch64 syscalls=379 flags=93"),
+    ("gft01-spec-and-abi-tables", 0, "spec=graft.md arches=x86_64,aarch64 syscalls=379 flags=193"),
     ("sec01-spec-and-threat-matrix", 0, "spec=security.md actors=10 families=8 boundaries=15"),
     ("frm18-spec-and-sync-contract", 0, "spec=locking.md crate=fos-frame-sync ledger=ok"),
     ("neg-omit-failures-nerve", 1, "incomplete_contract=docs/spec/nerve.md reason=missing_failures"),
@@ -167,6 +167,8 @@ def spec_bundle_digest(root: Path) -> str:
     root = Path(root).resolve()
     for name in sorted(G0_SPECS):
         path = root / "docs/spec" / name
+        if not spec_tpl.local_file(root, path):
+            raise FileNotFoundError(f"missing local file: docs/spec/{name}")
         h.update(name.encode("utf-8") + b"\0")
         h.update(path.read_bytes() + b"\0")
     return h.hexdigest()
@@ -232,11 +234,35 @@ def check_gft01_tables(root: Path) -> list[str]:
     root = Path(root).resolve()
     reg_path = root / "registries/linux_abi.toml"
     obs_path = root / "registries/linux_abi_observations.json"
-    if not spec_tpl.local_file(root, reg_path):
-        return ["registries/linux_abi.toml: missing registry"]
-    if not spec_tpl.local_file(root, obs_path):
-        return ["registries/linux_abi_observations.json: missing observations"]
+    lay_path = root / "registries/linux_abi_layouts.json"
+    con_path = root / "registries/linux_abi_constants.json"
+    cen_path = root / "registries/linux_abi_census.json"
+    for rel, path in (
+        ("registries/linux_abi.toml", reg_path),
+        ("registries/linux_abi_observations.json", obs_path),
+        ("registries/linux_abi_layouts.json", lay_path),
+        ("registries/linux_abi_constants.json", con_path),
+        ("registries/linux_abi_census.json", cen_path),
+    ):
+        if not spec_tpl.local_file(root, path):
+            return [f"{rel}: missing file"]
+    saved = (
+        graft_spec.CENSUS,
+        graft_spec.CONSTANTS,
+        graft_spec.LAYOUTS,
+        gen_abi.OBSERVATIONS,
+        gen_abi.LAYOUT_OBSERVATIONS,
+        gen_abi.CONSTANT_OBSERVATIONS,
+        gen_abi.CENSUS_OBSERVATIONS,
+    )
     try:
+        graft_spec.CENSUS = cen_path
+        graft_spec.CONSTANTS = con_path
+        graft_spec.LAYOUTS = lay_path
+        gen_abi.OBSERVATIONS = obs_path
+        gen_abi.LAYOUT_OBSERVATIONS = lay_path
+        gen_abi.CONSTANT_OBSERVATIONS = con_path
+        gen_abi.CENSUS_OBSERVATIONS = cen_path
         rows, digest = gen_abi.load_toml_strict(reg_path)
         graft_spec.check_registry(rows)
         obs = _decode_unique(obs_path.read_text("utf-8"))
@@ -249,6 +275,16 @@ def check_gft01_tables(root: Path) -> list[str]:
             graft_spec.check_dispatch(module, isa, graft_spec.dispatch_reference(isa, reference))
     except Exception as exc:  # noqa: BLE001 - converted to explicit static defect
         return [f"registries/linux_abi.toml: {exc}"]
+    finally:
+        (
+            graft_spec.CENSUS,
+            graft_spec.CONSTANTS,
+            graft_spec.LAYOUTS,
+            gen_abi.OBSERVATIONS,
+            gen_abi.LAYOUT_OBSERVATIONS,
+            gen_abi.CONSTANT_OBSERVATIONS,
+            gen_abi.CENSUS_OBSERVATIONS,
+        ) = saved
     return []
 
 
@@ -379,7 +415,11 @@ def run_case(
         defects = check_single_spec(root, "graft.md") + check_gft01_tables(root)
         if defects:
             return 1, f"gft01=failed first={defects[0]}", defects[0]
-        return 0, expected_diag, None
+        rows, _ = gen_abi.load_toml_strict(root / "registries/linux_abi.toml")
+        diag = f"spec=graft.md arches=x86_64,aarch64 syscalls={len(rows['syscalls'])} flags={len(rows['flags'])}"
+        if diag != expected_diag:
+            return 1, diag, f"expected {expected_diag}, observed {diag}"
+        return 0, diag, None
 
     if case_id == "sec01-spec-and-threat-matrix":
         defects = check_single_spec(root, "security.md") + check_sec01_matrix(root)
@@ -452,9 +492,12 @@ def run_case(
         defects = []
         for fname in sorted(G0_SPECS):
             defects.extend(check_single_spec(root, fname))
-        second_hash = spec_bundle_digest(root)
         if defects:
             return 1, f"repeat_failed={defects[0]}", defects[0]
+        try:
+            second_hash = spec_bundle_digest(root)
+        except OSError as exc:
+            return 1, "bundle_hash_unreadable", str(exc)
         if first_bundle_hash and second_hash != first_bundle_hash[0]:
             return 1, "bundle_hash_drifted", f"expected {first_bundle_hash[0]}, observed {second_hash}"
         return 0, expected_diag, None
@@ -504,11 +547,27 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if summary is not None:
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed g0-specs summary")
+            bundle = summary.get("spec_bundle_sha256")
             if (
-                type(summary["passed"]) is not int
+                not isinstance(summary["attempt"], str)
+                or not re.fullmatch(r"fos-g0-specs-[\w-]+", summary["attempt"])
+                or summary["run"] != run
+                or summary["tree"] != tree
+                or summary["embedding"] != EMBEDDING
+                or summary["target"] != TARGET
+                or summary["fixture"] != expected_fixture
+                or summary["replay_cmd"] != REPLAY_CMD
+                or type(summary["passed"]) is not int
                 or type(summary["expected"]) is not int
                 or summary["passed"] != 0
                 or summary["expected"] != count
+                or summary["failed"] != []
+                or summary["duplicates"] != []
+                or summary["foreign"] != []
+                or not isinstance(summary["unrun"], list)
+                or any(not isinstance(x, str) for x in summary["unrun"])
+                or not isinstance(bundle, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", bundle)
             ):
                 raise ValueError("forged g0-specs summary for zero rows")
         return False
@@ -523,7 +582,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if not isinstance(row, dict) or set(row.keys()) != ROW_KEYS:
             raise ValueError("malformed g0-specs row keys")
         step = row["step"]
-        if type(step) is not int or not 1 <= step <= count or step in seen or step <= prev_step:
+        if type(step) is not int or not 1 <= step <= count or step != prev_step + 1:
             raise ValueError("duplicate, unknown, or out-of-order g0-specs step")
         prev_step = step
         seen.add(step)
@@ -560,7 +619,11 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
             raise ValueError("malformed g0-specs summary")
         bundle = summary.get("spec_bundle_sha256")
-        if not isinstance(bundle, str) or not re.fullmatch(r"[0-9a-f]{64}", bundle):
+        if (
+            not isinstance(bundle, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", bundle)
+            or bundle == "0" * 64
+        ):
             raise ValueError("invalid g0-specs bundle digest")
         want_summary = dict(
             run=run,

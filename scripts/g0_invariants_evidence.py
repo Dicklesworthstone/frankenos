@@ -181,6 +181,7 @@ G0_MODELS: dict[str, dict] = {
 
 FROZEN_INPUT_PATHS: tuple[str, ...] = (
     "scripts/g0_invariants_evidence.py",
+    "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md",
     "registries/invariants.toml",
     "registries/proof_manifest.toml",
     "models/M1_regions.tla",
@@ -188,6 +189,7 @@ FROZEN_INPUT_PATHS: tuple[str, ...] = (
     "crates/tools/registry-check/src/registries.rs",
     "crates/lab/fos-lab/src/oracle.rs",
     "crates/lab/fos-lab/src/lib.rs",
+    *sorted({rel for meta in G0_INVARIANTS.values() for rel, _ in meta["checks"]}),
 )
 
 # Frozen case inventory: (case_id, expected_exit_code, expected_diagnostic)
@@ -270,8 +272,11 @@ def invariants_digest(root: Path) -> str:
     h = hashlib.sha256()
     root = Path(root).resolve()
     for rel in ("registries/invariants.toml", "registries/proof_manifest.toml"):
+        path = root / rel
+        if not spec_tpl.local_file(root, path):
+            raise FileNotFoundError(f"missing local file: {rel}")
         h.update(rel.encode("utf-8") + b"\0")
-        h.update((root / rel).read_bytes() + b"\0")
+        h.update(path.read_bytes() + b"\0")
     return h.hexdigest()
 
 
@@ -584,8 +589,12 @@ def run_case(
         return rc, diag, ("passed" if rc == 0 else "failed"), len(G0_MODELS), div
 
     if case_id == "neg-zero-executed-checks-withheld":
-        # Exact fos-ov2g6 Notes control: leave FOS-INV-05 registered with zero executed checks.
-        res = evaluate_invariants(root, executed_override={"FOS-INV-05": 0})
+        # Exact fos-ov2g6 Notes control: leave FOS-INV-05 registered with zero executed checks
+        # while pinning non-FOS-INV-05 counts so unrelated live withheld invariants don't flip
+        # this control into a false failure.
+        override = {iid: len(meta["checks"]) for iid, meta in G0_INVARIANTS.items() if iid != "FOS-INV-05"}
+        override["FOS-INV-05"] = 0
+        res = evaluate_invariants(root, executed_override=override)
         if res["verdict"] == "withheld" and res["exit"] == 2 and res["withheld_invariants"] == ["FOS-INV-05"]:
             return 2, expected_diag, "withheld", 1, None
         return 0, f"missed_zero_checks verdict={res['verdict']}", "failed", 0, f"expected withheld FOS-INV-05, got {res}"
@@ -653,9 +662,12 @@ def run_case(
 
     if case_id == "repeat-clean-g0-invariants":
         second_eval = evaluate_invariants(root)
-        second_hash = invariants_digest(root)
         if second_eval["verdict"] != "passed":
             return second_eval["exit"], f"repeat_failed={second_eval['verdict']}", second_eval["verdict"], 0, str(second_eval["defects"] or second_eval["withheld_invariants"])
+        try:
+            second_hash = invariants_digest(root)
+        except OSError as exc:
+            return 1, "invariants_hash_unreadable", "failed", 0, str(exc)
         if first_inv_hash and second_hash != first_inv_hash[0]:
             return 1, "invariants_hash_drifted", "failed", 0, f"expected {first_inv_hash[0]}, observed {second_hash}"
         return 0, expected_diag, "passed", len(G0_INVARIANTS), None
@@ -706,11 +718,29 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if summary is not None:
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed g0-invariants summary")
+            inv_hash = summary.get("invariants_sha256")
             if (
-                type(summary["passed"]) is not int
+                not isinstance(summary["attempt"], str)
+                or not re.fullmatch(r"fos-g0-inv-[\w-]+", summary["attempt"])
+                or summary["run"] != run
+                or summary["tree"] != tree
+                or summary["embedding"] != EMBEDDING
+                or summary["target"] != TARGET
+                or summary["fixture"] != expected_fixture
+                or summary["replay_cmd"] != REPLAY_CMD
+                or type(summary["passed"]) is not int
                 or summary["passed"] != 0
                 or type(summary["expected"]) is not int
                 or summary["expected"] != count
+                or summary["failed"] != []
+                or summary["duplicates"] != []
+                or summary["foreign"] != []
+                or not isinstance(summary["unrun"], list)
+                or any(not isinstance(x, str) for x in summary["unrun"])
+                or not isinstance(summary["withheld_invariants"], list)
+                or any(not isinstance(x, str) for x in summary["withheld_invariants"])
+                or not isinstance(inv_hash, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", inv_hash)
             ):
                 raise ValueError("forged g0-invariants summary for zero rows")
         return "did not run"
@@ -727,7 +757,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if not isinstance(row, dict) or set(row.keys()) != ROW_KEYS:
             raise ValueError("malformed g0-invariants row keys")
         step = row["step"]
-        if type(step) is not int or not 1 <= step <= count or step in seen or step <= prev_step:
+        if type(step) is not int or not 1 <= step <= count or step != prev_step + 1:
             raise ValueError("duplicate, unknown, or out-of-order g0-invariants step")
         prev_step = step
         seen.add(step)
@@ -759,14 +789,48 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if (
             case_id in LIVE_INVARIANT_CASES
             and (row["executed_checks"] == 0 or row["verdict"] == "withheld")
+        ):
+            inv_id = case_id.removeprefix("inv-")
+            honest_withheld = (
+                row["executed_checks"] == 0
+                and type(row["expected"]) is int
+                and row["expected"] == expected_rc
+                and type(row["observed"]) is int
+                and row["observed"] == 2
+                and row["verdict"] == "withheld"
+                and row["matched"] is False
+                and row["diagnostic"] == f"withheld invariant={inv_id} reason=ZeroExecutedChecks"
+                and isinstance(row["first_divergence"], str)
+            )
+            zero_check_claim = (
+                row["executed_checks"] == 0
+                and type(row["expected"]) is int
+                and row["expected"] == expected_rc
+                and type(row["observed"]) is int
+                and row["observed"] == 0
+                and row["verdict"] == "passed"
+                and row["matched"] is True
+                and row["diagnostic"] == expected_diag
+                and row["first_divergence"] is None
+            )
+            if not (honest_withheld or zero_check_claim):
+                raise ValueError(f"invalid withheld g0-invariants row at step {step}")
+            withheld_live.append(inv_id)
+            continue
+
+        if (
+            case_id == "repeat-clean-g0-invariants"
+            and withheld_live
             and type(row["expected"]) is int
             and row["expected"] == expected_rc
             and type(row["observed"]) is int
-            and row["observed"] in (0, 2)
-            and row["verdict"] in ("passed", "withheld")
+            and row["observed"] == 2
+            and row["verdict"] == "withheld"
+            and row["executed_checks"] == 0
+            and row["matched"] is False
+            and row["diagnostic"] == "repeat_failed=withheld"
+            and row["first_divergence"] == str(withheld_live)
         ):
-            inv_id = case_id.removeprefix("inv-")
-            withheld_live.append(inv_id)
             continue
 
         expected_verdict = {0: "passed", 1: "failed", 2: "withheld"}[expected_rc]
@@ -814,6 +878,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             raise ValueError("invalid g0-invariants summary")
         if withheld_live or summary["withheld_invariants"]:
             return "did not run"
+        if inv_hash == "0" * 64:
+            raise ValueError("zero sentinel invariants digest on passing summary")
         want_summary = dict(
             run=run,
             attempt=attempt,

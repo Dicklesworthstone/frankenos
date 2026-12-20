@@ -109,11 +109,23 @@ def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("invalid AGT.01 summary")
             if (
-                type(summary["passed"]) is not int
+                not isinstance(summary["attempt"], str)
+                or not re.fullmatch(r"fos-agt01-e2e-[\w-]+", summary["attempt"])
+                or not isinstance(summary["tree"], str)
+                or not re.fullmatch(source, summary["tree"])
+                or summary["run"] != run
+                or summary["embedding"] != EMBEDDING
+                or summary["events"] != "events.jsonl"
+                or summary["replay_cmd"] != REPLAY
+                or type(summary["passed"]) is not int
                 or type(summary["expected"]) is not int
-                or type(summary["source_sha256_unchanged"]) is not bool
                 or summary["passed"] != 0
                 or summary["expected"] != count
+                or summary["failed"] != []
+                or summary["duplicates"] != []
+                or summary["foreign"] != []
+                or summary["unrun"] != [case for case, _, _ in CASES]
+                or summary["source_sha256_unchanged"] is not True
             ):
                 raise ValueError("forged AGT.01 summary for zero rows")
         return False
@@ -143,7 +155,9 @@ def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
         if identity is None:
             identity = (row["attempt"], row["tree"])
         if (
-            (row["attempt"], row["tree"]) != identity
+            not isinstance(row["attempt"], str)
+            or not isinstance(row["tree"], str)
+            or (row["attempt"], row["tree"]) != identity
             or row["run"] != run
             or not re.fullmatch(r"fos-agt01-e2e-[\w-]+", row["attempt"])
             or not re.fullmatch(source, row["tree"])

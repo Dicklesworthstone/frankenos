@@ -262,13 +262,19 @@ def _decode_unique(text: str) -> dict:
 
 def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 180) -> tuple[int, dict | None, bool, str]:
     env = {**os.environ, "FOS_NUC_DIFF_CANARY": canary}
-    proc = subprocess.run(
-        [str(binary), *args],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=timeout,
-    )
+    try:
+        proc = subprocess.run(
+            [str(binary), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        combined = out_s + "\n" + err_s
+        return 124, None, (canary in combined), combined
     combined = proc.stdout + "\n" + proc.stderr
     leaked = canary in combined
     payload = None
@@ -359,10 +365,24 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed nuc-diff summary")
             if (
-                type(summary["passed"]) is not int
+                not isinstance(summary["attempt"], str)
+                or not re.fullmatch(r"fos-nuc-diff-[\w-]+", summary["attempt"])
+                or not isinstance(summary["tree"], str)
+                or not re.fullmatch(source_re, summary["tree"])
+                or summary["run"] != run
+                or summary["embedding"] != EMBEDDING
+                or summary["target"] != TARGET
+                or summary["fixture"] != expected_fixture
+                or summary["replay_cmd"] != REPLAY_CMD
+                or type(summary["passed"]) is not int
                 or summary["passed"] != 0
                 or type(summary["expected"]) is not int
                 or summary["expected"] != count
+                or summary["failed"] != []
+                or summary["duplicates"] != []
+                or summary["foreign"] != []
+                or not isinstance(summary["unrun"], list)
+                or any(not isinstance(x, str) for x in summary["unrun"])
             ):
                 raise ValueError("forged nuc-diff summary for zero rows")
         return False
@@ -379,7 +399,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if not isinstance(row, dict) or set(row.keys()) != ROW_KEYS:
             raise ValueError("malformed nuc-diff row keys")
         step = row["step"]
-        if type(step) is not int or not 1 <= step <= count or step in seen or step <= prev_step:
+        if type(step) is not int or not 1 <= step <= count or step != prev_step + 1:
             raise ValueError("duplicate, unknown, or out-of-order nuc-diff step")
         prev_step = step
         seen.add(step)
@@ -606,18 +626,22 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
                     div = f"short coverage was not rejected: ok={ok} diag={diag} err={err}"
 
         elif case_id == "objects-v1-4k-repeat-determinism":
-            rc, payload, leaked, _ = _run_bin(binary, ["objects-v1", str(SEEDS_4K), "4096"], canary)
-            observed_rc = rc
-            if rc == 0 and isinstance(payload, dict):
-                ok, observed_ops, diag, div = validate_objects_v1_payload(
-                    payload,
-                    expected_seeds=SEEDS_4K,
-                    expected_page_size=4096,
-                    expected_digest=first_4k_digest,
-                )
-                res_digest = payload_digest(payload)
+            if first_4k_digest is None:
+                observed_rc = 1
+                div = "baseline objects-v1-4k digest unavailable"
             else:
-                div = f"objects-v1 repeat exited {rc}"
+                rc, payload, leaked, _ = _run_bin(binary, ["objects-v1", str(SEEDS_4K), "4096"], canary)
+                observed_rc = rc
+                if rc == 0 and isinstance(payload, dict):
+                    ok, observed_ops, diag, div = validate_objects_v1_payload(
+                        payload,
+                        expected_seeds=SEEDS_4K,
+                        expected_page_size=4096,
+                        expected_digest=first_4k_digest,
+                    )
+                    res_digest = payload_digest(payload)
+                else:
+                    div = f"objects-v1 repeat exited {rc}"
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         if leaked:
