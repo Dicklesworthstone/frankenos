@@ -240,6 +240,7 @@ pub struct PagerFaultRequest {
     pub mount_id: u64,
     pub mount_gen: u64,
     pub page_index: u64,
+    pub superseded_by_write: bool,
     pub state: PagerReqState,
 }
 
@@ -684,6 +685,9 @@ impl PageCacheRuntime {
         if src.revoked {
             return Err(CacheError::AccessFenced);
         }
+        if matches!(src.kind, VmoKind::Physical { .. }) {
+            return Err(CacheError::PhysicalExecutableDenied);
+        }
         // Collect live source pages BEFORE creating `snap_id` so OOM leaves ZERO orphaned VMOs!
         let mut to_copy: FallibleVec<(u64, bool, [u8; CACHE_PAGE_BYTES])> = FallibleVec::new();
         for f in self.frames.as_slice() {
@@ -1042,6 +1046,7 @@ impl PageCacheRuntime {
                         mount_id,
                         mount_gen,
                         page_index,
+                        superseded_by_write: false,
                         state: PagerReqState::Pending,
                     },
                     budget,
@@ -1155,13 +1160,31 @@ impl PageCacheRuntime {
 
         // An already-live cache frame holds authoritative data (from a concurrent write—even
         // if already cleaned by writeback—or an earlier fill); a delayed pager fill must never
-        // overwrite it with pre-write backing bytes.
+        // overwrite it with pre-write backing bytes. If the frame was written after this fault
+        // began and then cleaned & evicted, reject the stale fill so pre-write bytes can never
+        // resurrect (`FOS-INV-16`).
         let (fid, freshly_allocated) = match self.find_live_frame(req.vmo_id, req.page_index) {
             Some(existing) => (existing, false),
-            None => (
-                self.alloc_frame_for_vmo(req.vmo_id, req.page_index, false)?,
-                true,
-            ),
+            None => {
+                if req.superseded_by_write {
+                    if let Some(rm) = self.pager_reqs.get_mut(req_id.0) {
+                        rm.state = PagerReqState::RejectedStale;
+                    }
+                    for i in 0..self.waiters.len() {
+                        if self.waiters.as_slice()[i].req_id == req_id
+                            && self.waiters.as_slice()[i].state == WaiterState::Waiting
+                            && let Some(wm) = self.waiters.get_mut(i)
+                        {
+                            wm.state = WaiterState::FailedStale;
+                        }
+                    }
+                    return Err(CacheError::StalePagerGeneration);
+                }
+                (
+                    self.alloc_frame_for_vmo(req.vmo_id, req.page_index, false)?,
+                    true,
+                )
+            }
         };
         if freshly_allocated && let Some(fm) = self.frames.get_mut(fid) {
             fm.bytes = bytes;
@@ -1203,6 +1226,9 @@ impl PageCacheRuntime {
         }
         if v.kind.is_sealed() {
             return Err(CacheError::SealedImmutable);
+        }
+        if matches!(v.kind, VmoKind::Physical { .. }) {
+            return Err(CacheError::InvalidRange);
         }
         if !h.writable {
             return Err(CacheError::ReadOnlyHandle);
@@ -1290,6 +1316,18 @@ impl PageCacheRuntime {
             vm.staged_epoch = new_epoch;
             vm.visible_epoch = new_epoch;
         }
+        // Mark any in-flight pager fill targeting this page superseded so if the written frame
+        // is later cleaned and evicted, the delayed pre-write fill cannot resurrect old data.
+        for req_idx in 0..self.pager_reqs.len() {
+            let req = self.pager_reqs.as_slice()[req_idx];
+            if req.state == PagerReqState::Pending
+                && req.vmo_id == h.vmo_id
+                && req.page_index == page_index
+                && let Some(rm) = self.pager_reqs.get_mut(req_idx)
+            {
+                rm.superseded_by_write = true;
+            }
+        }
         Ok(new_epoch)
     }
 
@@ -1326,6 +1364,9 @@ impl PageCacheRuntime {
         let v = self.vmo(vmo_id)?;
         if v.revoked || page_index >= v.size_pages {
             return Err(CacheError::AccessFenced);
+        }
+        if !matches!(v.kind, VmoKind::PagerBacked { .. }) {
+            return Err(CacheError::InvalidWriteback);
         }
         let fid = self
             .find_live_frame(vmo_id, page_index)
@@ -1551,6 +1592,9 @@ impl PageCacheRuntime {
         }
         if v.kind.is_sealed() {
             return Err(CacheError::SealedImmutable);
+        }
+        if matches!(v.kind, VmoKind::Physical { .. }) {
+            return Err(CacheError::InvalidRange);
         }
         if !h.writable {
             return Err(CacheError::ReadOnlyHandle);

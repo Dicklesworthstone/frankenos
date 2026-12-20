@@ -877,6 +877,8 @@ impl IpcRuntime {
         sender_ep: EndpointRef,
         budget: &mut AllocBudget,
     ) -> Result<SendPermitId, ChannelError> {
+        let sender_owner = self.endpoint(sender_ep)?.owner;
+        self.ensure_not_fenced_tombstone(sender_owner)?;
         let (max_msgs, peer_ref) = {
             let ch = self
                 .channels
@@ -1509,15 +1511,16 @@ impl IpcRuntime {
         let handles = self.install_handles(owner_tid, first_handles_copy.as_slice(), budget)?;
         let msg = {
             let st = self.endpoint_mut(receiver_ep)?;
-            let first = st.queue.as_slice()[0].clone();
             let n = st.queue.len();
             for i in 1..n {
-                let next_val = st.queue.as_slice()[i].clone();
-                if let Some(slot) = st.queue.get_mut(i - 1) {
-                    *slot = next_val;
+                if let Some((prev, cur)) = st.queue.get_pair_mut(i - 1, i) {
+                    core::mem::swap(prev, cur);
                 }
             }
-            let _ = st.queue.pop();
+            let first = st
+                .queue
+                .pop()
+                .ok_or(ChannelError::InvariantViolation("empty channel queue"))?;
             debug_assert_eq!(first.meta.seq, expected_seq);
             st.next_recv_seq += 1;
             first
@@ -2051,7 +2054,10 @@ impl IpcRuntime {
                         .get(parent.index)
                         .ok_or(ChannelError::InvalidActivation)?;
                     if pa.generation != parent.generation
-                        || !matches!(pa.phase, ActivationPhase::Active { .. })
+                        || !matches!(
+                            pa.phase,
+                            ActivationPhase::Active { .. } | ActivationPhase::Suspended { .. }
+                        )
                     {
                         return Err(ChannelError::ActivationFenced);
                     }
@@ -2106,21 +2112,37 @@ impl IpcRuntime {
         token: ReplyToken,
     ) -> Result<ReplyToken, ChannelError> {
         self.ensure_not_fenced_tombstone(from)?;
-        let _ = self
+        let to_label = self
             .threads
             .as_slice()
             .get(to.0)
-            .ok_or(ChannelError::InvalidThread)?;
+            .ok_or(ChannelError::InvalidThread)?
+            .label;
+        let client_ep = {
+            let c = self
+                .calls
+                .as_slice()
+                .get(token.call_id.0)
+                .ok_or(ChannelError::InvalidCall)?;
+            if c.terminal.is_some()
+                || c.reply_token_retired
+                || c.reply_token_gen != token.generation
+            {
+                return Err(ChannelError::StaleToken);
+            }
+            if c.reply_holder != Some(from) {
+                return Err(ChannelError::ReplyTokenNotOwned);
+            }
+            c.client_ep
+        };
+        let caller_label = self.endpoint(client_ep)?.label;
+        if !caller_label.dominates(to_label) {
+            return Err(ChannelError::LabelFlowDenied);
+        }
         let c = self
             .calls
             .get_mut(token.call_id.0)
             .ok_or(ChannelError::InvalidCall)?;
-        if c.terminal.is_some() || c.reply_token_retired || c.reply_token_gen != token.generation {
-            return Err(ChannelError::StaleToken);
-        }
-        if c.reply_holder != Some(from) {
-            return Err(ChannelError::ReplyTokenNotOwned);
-        }
         c.reply_token_gen += 1;
         c.reply_holder = Some(to);
         Ok(ReplyToken {
@@ -2178,7 +2200,13 @@ impl IpcRuntime {
         budget: &mut AllocBudget,
     ) -> Result<(), ChannelError> {
         self.ensure_not_fenced_tombstone(replier)?;
-        let (caller_tid, caller_label, max_bytes, max_handles, act_opt) = {
+        let (caller_tid, caller_label, server_label, replier_label, max_bytes, max_handles, act_opt) = {
+            let replier_label = self
+                .threads
+                .as_slice()
+                .get(replier.0)
+                .ok_or(ChannelError::InvalidThread)?
+                .label;
             let c = self
                 .calls
                 .as_slice()
@@ -2194,15 +2222,21 @@ impl IpcRuntime {
                 return Err(ChannelError::ReplyTokenNotOwned);
             }
             let caller_label = self.endpoint(c.client_ep)?.label;
+            let server_label = self.endpoint(c.server_ep)?.label;
             let ch = &self.channels.as_slice()[c.server_ep.channel.0];
             (
                 c.caller,
                 caller_label,
+                server_label,
+                replier_label,
                 ch.max_bytes,
                 ch.max_handles,
                 c.adopted_activation,
             )
         };
+        if !caller_label.dominates(replier_label) || !caller_label.dominates(server_label) {
+            return Err(ChannelError::LabelFlowDenied);
+        }
         if payload.len() > max_bytes {
             return Err(ChannelError::PayloadTooLarge);
         }
@@ -2231,6 +2265,7 @@ impl IpcRuntime {
                 .get(act_id.index)
                 .is_some_and(|a| a.server_thread == replier);
             if same_server {
+                self.fence_child_activations_of(act_id);
                 self.retire_activation_cleanly(act_id);
             } else {
                 // Transferred reply committed by another thread: fence the original server's
@@ -2239,6 +2274,28 @@ impl IpcRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Fence any nested child calls/activations still attached to `parent_act` when `parent_act`
+    /// retires early via `channel_reply`, preventing orphaned child activations or guest leaks.
+    fn fence_child_activations_of(&mut self, parent_act: ActivationId) {
+        for c_idx in 0..self.calls.len() {
+            let is_direct_child = self.calls.as_slice()[c_idx]
+                .parent_activation
+                .is_some_and(|p| p.index == parent_act.index && p.generation == parent_act.generation);
+            if !is_direct_child {
+                continue;
+            }
+            let child_act = self.calls.as_slice()[c_idx].adopted_activation;
+            let _ = self.settle_call_once(
+                CallId(c_idx),
+                CallTerminal::Cancelled(CancelKind::ParentCancelled),
+                false,
+            );
+            if let Some(ca) = child_act {
+                self.fence_activation_tree(ca);
+            }
+        }
     }
 
     /// `channel_reply_and_receive` (`§10.4`, `§8.6`): reply to one call and immediately park
@@ -2496,6 +2553,8 @@ impl IpcRuntime {
         ep: EndpointRef,
         req: SharedRingUpgradeRequest,
     ) -> Result<bool, ChannelError> {
+        let my_owner = self.endpoint(ep)?.owner;
+        self.ensure_not_fenced_tombstone(my_owner)?;
         if !req.peer_named_in_manifest {
             return Err(ChannelError::ManifestPeerDenied);
         }

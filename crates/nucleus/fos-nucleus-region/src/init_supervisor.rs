@@ -25,7 +25,9 @@ use crate::{
 };
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
-use fos_nucleus_object::{HandleValue, ObjectError, RegionId, Rights, TableId, TransferSpec};
+use fos_nucleus_object::{
+    HandleValue, ObjectError, RegionId, RegionPhase, Rights, TableId, TransferSpec,
+};
 
 pub const MAX_DEPS_PER_SERVICE: usize = 4;
 pub const SERIAL_AUDIT_RING_CAP: usize = 64;
@@ -649,7 +651,7 @@ impl InitSupervisor {
             .position(|s| s.manifest.service_id == service_id)
             .ok_or(InitError::ServiceNotFound)?;
         let slot = self.services.as_slice()[pos];
-        if slot.state != ServiceLifecycle::Stopped && slot.state != ServiceLifecycle::Closed {
+        if slot.state != ServiceLifecycle::Stopped {
             return Err(InitError::InvalidStateTransition);
         }
         if slot.active_instances != 0 {
@@ -751,7 +753,7 @@ impl InitSupervisor {
             .position(|s| s.manifest.service_id == service_id)
             .ok_or(InitError::ServiceNotFound)?;
         let slot = self.services.as_slice()[pos];
-        if slot.state == ServiceLifecycle::Stopped || slot.state == ServiceLifecycle::Closed {
+        if slot.state != ServiceLifecycle::Ready && slot.state != ServiceLifecycle::Starting {
             return Err(InitError::InvalidStateTransition);
         }
         let _ = self.emit_audit(
@@ -962,6 +964,9 @@ impl InitSupervisor {
             }
             return Err(InitError::OrdinaryAuditFull);
         }
+        // Pre-reserve audit ring backing storage for BOTH restart records so an OOM on the
+        // second record cannot leave a leaked partial grant-rederivation audit record.
+        self.try_reserve_audit(2, budget)?;
         let _ = self.emit_audit(
             now_tick,
             service_id,
@@ -1392,7 +1397,7 @@ impl KernelServiceSupervisor {
                 }
             }
         } else {
-            if slot.state != ServiceLifecycle::Stopped && slot.state != ServiceLifecycle::Closed {
+            if slot.state != ServiceLifecycle::Stopped {
                 return Err(InitError::InvalidStateTransition.into());
             }
             if slot.active_instances != 0 {
@@ -1431,15 +1436,18 @@ impl KernelServiceSupervisor {
     fn rollback_kernel_child(
         regions: &mut RegionRuntime,
         child: RegionId,
-        budget: &mut AllocBudget,
+        _budget: &mut AllocBudget,
     ) {
+        // Use a dedicated teardown reserve so caller AllocBudget exhaustion during launch/restart
+        // rollback can never prevent closing and refunding the uncommitted child region.
+        let mut teardown_budget = AllocBudget::unlimited();
         for op in [
             RegionOp::Cancel(child),
             RegionOp::Drain(child),
             RegionOp::Finalize(child),
             RegionOp::Close(child),
         ] {
-            let _ = regions.step(op, budget);
+            let _ = regions.step(op, &mut teardown_budget);
         }
     }
 
@@ -1900,14 +1908,32 @@ impl KernelServiceSupervisor {
         now_tick: u64,
         budget: &mut AllocBudget,
     ) -> Result<u64, KernelServiceError> {
+        let slot = self
+            .supervisor
+            .service_slot(service_id)
+            .ok_or(InitError::ServiceNotFound)?;
+        if slot.state != ServiceLifecycle::Ready && slot.state != ServiceLifecycle::Starting {
+            return Err(InitError::InvalidStateTransition.into());
+        }
         let inst = self
             .active_instance(service_id)
             .ok_or(KernelServiceError::ServiceNotLaunched)?;
+        // Validate & pre-reserve audit capacity BEFORE mutating RegionRuntime so OOM or audit
+        // exhaustion can never leave RegionRuntime and InitSupervisor desynchronized!
+        self.supervisor
+            .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
+        self.supervisor.try_reserve_audit(1, budget)?;
+
+        let phase = regions.core.account(inst.kernel_region)?.phase;
+        if phase == RegionPhase::Open {
+            regions.step(RegionOp::Cancel(inst.kernel_region), budget)?;
+        }
+        if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Closing {
+            regions.step(RegionOp::Drain(inst.kernel_region), budget)?;
+        }
         let sup_region_tok = self
             .supervisor
             .fault_service(service_id, now_tick, budget)?;
-        regions.step(RegionOp::Cancel(inst.kernel_region), budget)?;
-        regions.step(RegionOp::Drain(inst.kernel_region), budget)?;
         Ok(sup_region_tok)
     }
 
@@ -1946,7 +1972,9 @@ impl KernelServiceSupervisor {
         self.supervisor.try_reserve_audit(1, budget)?;
 
         let prev_closed_len = regions.closed_events().len();
-        regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
+        if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Draining {
+            regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
+        }
         regions.step(RegionOp::Close(inst.kernel_region), budget)?;
         let closed_event = regions
             .closed_events()
@@ -2021,14 +2049,16 @@ impl KernelServiceSupervisor {
         self.supervisor.try_reserve_audit(1, budget)?;
 
         let prev_closed_len = regions.closed_events().len();
-        for op in [
-            RegionOp::Cancel(inst.kernel_region),
-            RegionOp::Drain(inst.kernel_region),
-            RegionOp::Finalize(inst.kernel_region),
-            RegionOp::Close(inst.kernel_region),
-        ] {
-            regions.step(op, budget)?;
+        if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Open {
+            regions.step(RegionOp::Cancel(inst.kernel_region), budget)?;
         }
+        if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Closing {
+            regions.step(RegionOp::Drain(inst.kernel_region), budget)?;
+        }
+        if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Draining {
+            regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
+        }
+        regions.step(RegionOp::Close(inst.kernel_region), budget)?;
         let closed_event = regions
             .closed_events()
             .get(prev_closed_len)

@@ -98,7 +98,7 @@ pub struct FixedName {
 impl FixedName {
     pub fn try_from_str(s: &str) -> Result<Self, VfsError> {
         let bytes = s.as_bytes();
-        if bytes.is_empty() || bytes.len() > VFS_NAME_MAX {
+        if bytes.is_empty() || bytes.len() > VFS_NAME_MAX || bytes.contains(&0) {
             return Err(VfsError::InvalidName);
         }
         let mut buf = [0u8; VFS_NAME_MAX];
@@ -435,8 +435,13 @@ impl VfsRuntime {
         }
         // Linux-zone POSIX permission check (`§18.4`) when credentials are supplied!
         if let Some(c) = cred {
-            let need_r = rights.contains(Rights::READ);
-            let need_w = rights.contains(Rights::WRITE);
+            let need_r = rights.contains(Rights::READ)
+                || rights.contains(Rights::MAP_READ)
+                || rights.contains(Rights::DMA_READ);
+            let need_w = rights.contains(Rights::WRITE)
+                || rights.contains(Rights::MAP_WRITE)
+                || rights.contains(Rights::DMA_WRITE);
+            let need_x = rights.contains(Rights::EXECUTE);
             let shift = if c.uid == n.uid {
                 6
             } else if c.gid == n.gid {
@@ -445,7 +450,11 @@ impl VfsRuntime {
                 0
             };
             let bits = (n.mode >> shift) & 0o7;
-            if c.uid != 0 && ((need_r && (bits & 0o4) == 0) || (need_w && (bits & 0o2) == 0)) {
+            if c.uid != 0
+                && ((need_r && (bits & 0o4) == 0)
+                    || (need_w && (bits & 0o2) == 0)
+                    || (need_x && (bits & 0o1) == 0))
+            {
                 return Err(VfsError::PermissionDenied);
             }
         }
@@ -947,7 +956,7 @@ impl VfsRuntime {
             return Err(VfsError::EscapeAboveCapability);
         }
         let mut hops = 0usize;
-        self.resolve_beneath_inner(h.node_key, h.node_key, 0, path, &mut hops)
+        self.resolve_beneath_inner(h.node_key, h.node_key, 0, h.max_conf, path, &mut hops)
     }
 
     fn resolve_beneath_inner(
@@ -955,6 +964,7 @@ impl VfsRuntime {
         cap_root: NodeKey,
         start_dir: NodeKey,
         start_depth: usize,
+        max_conf: u64,
         rel_path: &str,
         hops: &mut usize,
     ) -> Result<NodeKey, VfsError> {
@@ -1003,6 +1013,10 @@ impl VfsRuntime {
             if child.unlinked {
                 return Err(VfsError::NotFound);
             }
+            // Enforce FOS-INV-12 confidentiality clearance on every traversed child!
+            if (child.label_conf & !max_conf) != 0 {
+                return Err(VfsError::LabelDenied);
+            }
             match child.kind {
                 NodeKind::Symlink => {
                     *hops += 1;
@@ -1030,7 +1044,8 @@ impl VfsRuntime {
                         }
                     }
                     // Resolve symlink relative to its containing directory `cur` at `depth`!
-                    cur = self.resolve_beneath_inner(cap_root, cur, depth, target_str, hops)?;
+                    cur =
+                        self.resolve_beneath_inner(cap_root, cur, depth, max_conf, target_str, hops)?;
                     // Recompute depth from `cap_root` (verify STILL inside cap_root subtree!).
                     depth = self.depth_under(cap_root, cur)?;
                 }
@@ -1213,6 +1228,9 @@ impl VfsRuntime {
         let (h, _) = self.validate_live_handle(handle_id)?;
         if !h.rights.contains(Rights::WRITE) {
             return Err(VfsError::PermissionDenied);
+        }
+        if attr_name.is_empty() || attr_name.as_bytes().contains(&0) {
+            return Err(VfsError::InvalidName);
         }
         if attr_name.starts_with("fos.") && !caller_is_system {
             return Err(VfsError::ReservedNamespaceDenied);

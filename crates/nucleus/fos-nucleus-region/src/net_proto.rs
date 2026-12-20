@@ -761,24 +761,29 @@ impl ReassemblyTable {
                 if self.budget_bytes_used + payload.len() > self.budget_bytes_limit {
                     return Err(NetError::ReassemblyBudgetExceeded);
                 }
-                let idx = self.entries.len();
-                self.entries
-                    .try_push(
-                        ReassemblyEntry {
-                            key,
-                            expires_ms: now_ms.saturating_add(ttl_ms),
-                            total_len: None,
-                            charged_bytes: 0,
-                            range_count: 0,
-                            ranges: [FragRange { start: 0, end: 0 }; 8],
-                            data: [0u8; MAX_REASSEMBLY_BYTES],
-                            poisoned: false,
-                            active: true,
-                        },
-                        budget,
-                    )
-                    .map_err(|_| NetError::OutOfMemory)?;
-                idx
+                let fresh = ReassemblyEntry {
+                    key,
+                    expires_ms: now_ms.saturating_add(ttl_ms),
+                    total_len: None,
+                    charged_bytes: 0,
+                    range_count: 0,
+                    ranges: [FragRange { start: 0, end: 0 }; 8],
+                    data: [0u8; MAX_REASSEMBLY_BYTES],
+                    poisoned: false,
+                    active: true,
+                };
+                if let Some(free_idx) = self.entries.as_slice().iter().position(|e| !e.active) {
+                    if let Some(slot) = self.entries.get_mut(free_idx) {
+                        *slot = fresh;
+                    }
+                    free_idx
+                } else {
+                    let idx = self.entries.len();
+                    self.entries
+                        .try_push(fresh, budget)
+                        .map_err(|_| NetError::OutOfMemory)?;
+                    idx
+                }
             }
         };
 
@@ -1531,7 +1536,7 @@ impl TcpEndpoint {
         let h = seg.hdr;
         match self.state {
             TcpState::Listen => {
-                if (h.flags & TCP_SYN) != 0 && (h.flags & TCP_ACK) == 0 {
+                if (h.flags & TCP_SYN) != 0 && (h.flags & (TCP_ACK | TCP_RST)) == 0 {
                     let seq = self.snd_nxt;
                     self.sent_queue
                         .try_push(
@@ -1576,7 +1581,12 @@ impl TcpEndpoint {
             TcpState::Established | TcpState::FinWait1 | TcpState::CloseWait => {
                 self.on_established_segment(seg, now_ms, budget)
             }
-            TcpState::Closed => Ok(None),
+            TcpState::Closed => {
+                if (h.flags & TCP_ACK) != 0 {
+                    self.process_ack(h.ack, now_ms);
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -1593,6 +1603,17 @@ impl TcpEndpoint {
         let mut need_ack = false;
         let has_fin = (h.flags & TCP_FIN) != 0;
         let mut buffered_ooo_fin = false;
+        let peer_fin_seen = matches!(self.state, TcpState::CloseWait | TcpState::Closed);
+        if peer_fin_seen {
+            // Peer has already sent FIN: ignore any post-FIN payload and re-ACK retransmissions.
+            if seg.len > 0 || has_fin {
+                need_ack = true;
+            }
+            if need_ack {
+                return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
+            }
+            return Ok(None);
+        }
         if seg.len > 0 {
             let seg_end = h.seq.wrapping_add(seg.len as u32);
             if seq_le(seg_end, self.rcv_nxt) {
@@ -1611,7 +1632,19 @@ impl TcpEndpoint {
                     }
                 }
                 self.rcv_nxt = seg_end;
-                self.drain_ooo(budget)?;
+                if has_fin {
+                    // Consume the in-order FIN BEFORE draining OOO so queued post-FIN bytes
+                    // cannot be injected into the stream or displace the FIN sequence!
+                    self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                    self.state = match self.state {
+                        TcpState::FinWait1 => TcpState::Closed,
+                        _ => TcpState::CloseWait,
+                    };
+                    self.ooo_queue.clear();
+                    buffered_ooo_fin = true;
+                } else {
+                    self.drain_ooo(budget)?;
+                }
                 need_ack = true;
             } else {
                 // Out-of-order future segment -> buffer for deterministic reassembly!
@@ -1959,9 +1992,12 @@ where
         {
             frames_received += 1;
             if (tcp.flags & TCP_RST) != 0 {
-                return Err(NetError::InvalidTcpState);
-            }
-            if let Some(reply) = ingest_large_tcp_payload(&mut ep, tcp, payload, now_ms, budget)? {
+                if rst_acceptable(&ep, tcp) {
+                    return Err(NetError::InvalidTcpState);
+                }
+            } else if let Some(reply) =
+                ingest_large_tcp_payload(&mut ep, tcp, payload, now_ms, budget)?
+            {
                 pending_tx = Some(reply);
             }
         } else if pending_tx.is_none()
@@ -2148,8 +2184,9 @@ impl TcpStream {
             // There is room again.
             self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?
         } else {
+            let syn = self.ep.connect(self.now_ms, budget)?;
             self.started = true;
-            self.ep.connect(self.now_ms, budget)?
+            syn
         });
         // The length of a frame that is in `tx` already.
         let mut raw = 0usize;
@@ -2202,8 +2239,10 @@ impl TcpStream {
             } else {
                 match self.on_frame(frame, budget) {
                     Ok(answer) => reply = answer,
-                    // What was done before the reset still was.
-                    Err(_) if sent > 0 || (call == StreamCall::Receive && self.readable() > 0) => {
+                    // What was done before the reset still was (never swallow OOM!).
+                    Err(StreamError::Reset)
+                        if sent > 0 || (call == StreamCall::Receive && self.readable() > 0) =>
+                    {
                         break Ok(sent);
                     }
                     Err(error) => break Err(error),
@@ -2835,7 +2874,10 @@ where
                 && ip.dst == local_ip
                 && tcp.dst_port == local_port
             {
-                if ep.is_none() && (tcp.flags & TCP_SYN) != 0 && (tcp.flags & TCP_ACK) == 0 {
+                if ep.is_none()
+                    && (tcp.flags & TCP_SYN) != 0
+                    && (tcp.flags & (TCP_ACK | TCP_RST)) == 0
+                {
                     remote_mac = eth.src;
                     let mut listener =
                         TcpEndpoint::new(seed, local_ip, local_port, ip.src, tcp.src_port, true);
@@ -2854,16 +2896,19 @@ where
                     frames_received += 1;
                     got_tcp = true;
                     if (tcp.flags & TCP_RST) != 0 {
-                        return Err(NetError::InvalidTcpState);
-                    }
-                    let before_len = endpoint.delivered_bytes().len();
-                    if let Some(reply) =
-                        ingest_large_tcp_payload(endpoint, tcp, payload, now_ms, budget)?
-                    {
-                        pending_tx = Some(reply);
-                    }
-                    if endpoint.delivered_bytes().len() > before_len {
-                        idle_with_data = 0;
+                        if rst_acceptable(endpoint, tcp) {
+                            return Err(NetError::InvalidTcpState);
+                        }
+                    } else {
+                        let before_len = endpoint.delivered_bytes().len();
+                        if let Some(reply) =
+                            ingest_large_tcp_payload(endpoint, tcp, payload, now_ms, budget)?
+                        {
+                            pending_tx = Some(reply);
+                        }
+                        if endpoint.delivered_bytes().len() > before_len {
+                            idle_with_data = 0;
+                        }
                     }
                 }
             }
@@ -3039,9 +3084,10 @@ where
                 frames_received += 1;
                 got_tcp = true;
                 if (tcp.flags & TCP_RST) != 0 {
-                    break;
-                }
-                if let Some(reply) =
+                    if rst_acceptable(&ep, tcp) {
+                        break;
+                    }
+                } else if let Some(reply) =
                     ingest_large_tcp_payload(&mut ep, tcp, payload, now_ms, budget)?
                 {
                     pending_tx = Some(reply);
@@ -3130,36 +3176,80 @@ pub fn encode_dns_a_query(txid: u16, host: &[u8], out: &mut [u8]) -> Result<usiz
     Ok(w + 4)
 }
 
-fn skip_dns_name(packet: &[u8], start: usize) -> Result<usize, NetError> {
+fn rst_acceptable(ep: &TcpEndpoint, tcp: TcpHeader) -> bool {
+    if ep.state == TcpState::SynSent {
+        (tcp.flags & TCP_ACK) != 0 && tcp.ack == ep.snd_nxt
+    } else {
+        let edge = ep.rcv_nxt.wrapping_add(u32::from(u16::MAX));
+        tcp.seq == ep.rcv_nxt || (seq_lt(ep.rcv_nxt, tcp.seq) && seq_lt(tcp.seq, edge))
+    }
+}
+
+/// Decode an RFC 1035 domain name (handling compression pointers safely) into `out` as
+/// lowercased dot-separated ASCII without a trailing dot, returning `(next_pos, name_len)`.
+fn decode_dns_name(
+    packet: &[u8],
+    start: usize,
+    out: &mut [u8; 256],
+) -> Result<(usize, usize), NetError> {
     let mut pos = start;
+    let mut next_after_name: Option<usize> = None;
+    let mut out_len = 0usize;
     let mut steps = 0usize;
     while pos < packet.len() && steps < 128 {
         steps += 1;
         let len = packet[pos];
         if len == 0 {
-            return Ok(pos + 1);
+            let end_pos = next_after_name.unwrap_or(pos + 1);
+            return Ok((end_pos, out_len));
         }
         if (len & 0xC0) == 0xC0 {
-            // Compression pointer consumes 2 bytes at current position and terminates the name.
+            // Compression pointer consumes 2 bytes at current position and jumps to target offset.
             if pos + 2 > packet.len() {
                 return Err(NetError::TruncatedPacket);
             }
-            return Ok(pos + 2);
+            let ptr = usize::from(u16::from_be_bytes([len & 0x3F, packet[pos + 1]]));
+            if ptr >= packet.len() || ptr == pos {
+                return Err(NetError::InvalidIpHeader);
+            }
+            if next_after_name.is_none() {
+                next_after_name = Some(pos + 2);
+            }
+            pos = ptr;
+            continue;
         }
         if (len & 0xC0) != 0 {
             return Err(NetError::InvalidIpHeader);
         }
-        let next = pos + 1 + usize::from(len);
+        let llen = usize::from(len);
+        let next = pos + 1 + llen;
         if next > packet.len() {
             return Err(NetError::TruncatedPacket);
+        }
+        if out_len > 0 {
+            if out_len >= out.len() {
+                return Err(NetError::OversizedLength);
+            }
+            out[out_len] = b'.';
+            out_len += 1;
+        }
+        if out_len + llen > out.len() {
+            return Err(NetError::OversizedLength);
+        }
+        for &b in &packet[pos + 1..next] {
+            out[out_len] = b.to_ascii_lowercase();
+            out_len += 1;
         }
         pos = next;
     }
     Err(NetError::InvalidIpHeader)
 }
 
-/// Decode the first `IN` `A` record from an RFC 1035 DNS response matching `expected_txid`.
-pub fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Result<DnsARecord, NetError> {
+fn decode_dns_a_response_checked(
+    packet: &[u8],
+    expected_txid: u16,
+    expected_host: Option<&[u8]>,
+) -> Result<DnsARecord, NetError> {
     if packet.len() < 12 {
         return Err(NetError::TruncatedPacket);
     }
@@ -3167,22 +3257,45 @@ pub fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Result<DnsARe
     let flags = u16::from_be_bytes([packet[2], packet[3]]);
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
     let ancount = u16::from_be_bytes([packet[6], packet[7]]);
-    if txid != expected_txid || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+    // Require matching TXID, QR=1, OPCODE=0 (bits 14..11), TC=0 (bit 9), RCODE=0, QDCOUNT=1.
+    if txid != expected_txid
+        || (flags & 0x8000) == 0
+        || (flags & 0x7800) != 0
+        || (flags & 0x0200) != 0
+        || (flags & 0x000F) != 0
+        || qdcount != 1
+        || ancount == 0
+    {
         return Err(NetError::NoMatchingFlow);
     }
-    if ancount == 0 {
+    let mut target_buf = [0u8; 256];
+    let (mut pos, mut target_len) = decode_dns_name(packet, 12, &mut target_buf)?;
+    if pos + 4 > packet.len() {
+        return Err(NetError::TruncatedPacket);
+    }
+    let qtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+    let qclass = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+    if qtype != 1 || qclass != 1 {
         return Err(NetError::NoMatchingFlow);
     }
-    let mut pos = 12usize;
-    for _ in 0..qdcount {
-        pos = skip_dns_name(packet, pos)?;
-        if pos + 4 > packet.len() {
-            return Err(NetError::TruncatedPacket);
+    pos += 4;
+    if let Some(host) = expected_host {
+        let trimmed = host.strip_suffix(b".").unwrap_or(host);
+        if trimmed.len() != target_len
+            || !trimmed
+                .iter()
+                .zip(&target_buf[..target_len])
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            return Err(NetError::NoMatchingFlow);
         }
-        pos += 4; // QTYPE + QCLASS
     }
+    let mut owner_buf = [0u8; 256];
+    let mut cname_buf = [0u8; 256];
+    let mut cname_hops = 0usize;
     for _ in 0..ancount {
-        pos = skip_dns_name(packet, pos)?;
+        let (after_name, owner_len) = decode_dns_name(packet, pos, &mut owner_buf)?;
+        pos = after_name;
         if pos + 10 > packet.len() {
             return Err(NetError::TruncatedPacket);
         }
@@ -3199,7 +3312,17 @@ pub fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Result<DnsARe
         if pos + rdlen > packet.len() {
             return Err(NetError::TruncatedPacket);
         }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
+        let owner_matches = owner_buf[..owner_len] == target_buf[..target_len];
+        if owner_matches && rtype == 5 && rclass == 1 && cname_hops < 8 {
+            // Follow in-chain IN CNAME alias to validate subsequent A record owner name.
+            let (cname_end, cname_len) = decode_dns_name(packet, pos, &mut cname_buf)?;
+            if cname_end != pos + rdlen {
+                return Err(NetError::InvalidIpHeader);
+            }
+            target_buf[..cname_len].copy_from_slice(&cname_buf[..cname_len]);
+            target_len = cname_len;
+            cname_hops += 1;
+        } else if owner_matches && rtype == 1 && rclass == 1 && rdlen == 4 {
             return Ok(DnsARecord {
                 ip: [
                     packet[pos],
@@ -3213,6 +3336,11 @@ pub fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Result<DnsARe
         pos += rdlen;
     }
     Err(NetError::NoMatchingFlow)
+}
+
+/// Decode the first `IN` `A` record from an RFC 1035 DNS response matching `expected_txid`.
+pub fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Result<DnsARecord, NetError> {
+    decode_dns_a_response_checked(packet, expected_txid, None)
 }
 
 /// Perform a real wire-format RFC 1035 DNS `A` lookup over L2 Ethernet/IPv4/UDP.
@@ -3230,5 +3358,5 @@ where
     let mut qbuf = [0u8; 300];
     let qlen = encode_dns_a_query(txid, host, &mut qbuf)?;
     let report = udp_l2_request_response(cfg, &qbuf[..qlen], max_steps, transport, budget)?;
-    decode_dns_a_response(report.response.as_slice(), txid)
+    decode_dns_a_response_checked(report.response.as_slice(), txid, Some(host))
 }

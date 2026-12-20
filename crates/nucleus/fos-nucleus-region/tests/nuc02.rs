@@ -1609,9 +1609,9 @@ fn verify_fresh_eyes_hardening_regressions() {
             VIRTIO_NET_F_CTRL_VQ, VIRTIO_NET_F_MQ, VirtioDeviceClass, VirtqueueGuard,
         };
         let msix = MsixWindow {
-            table_pa: 0x10_0000,
+            table_pa: 0xFEB0_2000,
             table_len: 0x1000,
-            pba_pa: 0x10_1000,
+            pba_pa: 0xFEB0_3000,
             pba_len: 0x1000,
         };
         let mut vg = VirtqueueGuard::negotiate(

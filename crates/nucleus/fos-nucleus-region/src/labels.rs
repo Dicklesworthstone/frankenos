@@ -634,6 +634,12 @@ impl LabelPolicyEngine {
             return Err(LabelError::SinkDeniedTaint);
         }
 
+        // Fail closed per Doctrine C8: reserve audit slot BEFORE consuming receipt uses or
+        // emitting sink output so an audit-log OOM can never authorize an unaudited emission.
+        self.audit_log
+            .try_reserve(1, budget)
+            .map_err(|_| LabelError::OutOfMemory)?;
+
         if let Some(rp) = rpos_used
             && let Some(rm) = self.receipts.get_mut(rp)
         {

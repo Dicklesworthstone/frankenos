@@ -401,7 +401,9 @@ impl GraftTier0Runtime {
         cloexec: bool,
         budget: &mut AllocBudget,
     ) -> Result<(i32, i32), GraftError> {
-        let _ = self.process(pid)?;
+        if self.process(pid)?.state != ProcState::Running {
+            return Err(GraftError::InvalidProcess);
+        }
         let pipe_id = self.next_pipe_id;
         let r_ofd = self.next_ofd_id;
         let w_ofd = self.next_ofd_id + 1;
@@ -499,7 +501,9 @@ impl GraftTier0Runtime {
     }
 
     pub fn open_regular_file(&mut self, pid: u64, budget: &mut AllocBudget) -> Result<(i32, u64), GraftError> {
-        let _ = self.process(pid)?;
+        if self.process(pid)?.state != ProcState::Running {
+            return Err(GraftError::InvalidProcess);
+        }
         let file_id = self.next_file_id;
         let ofd_id = self.next_ofd_id;
         let fd = self.alloc_lowest_fd(pid);
@@ -545,7 +549,9 @@ impl GraftTier0Runtime {
         c_lflag: u32,
         budget: &mut AllocBudget,
     ) -> Result<i32, GraftError> {
-        let _ = self.process(pid)?;
+        if self.process(pid)?.state != ProcState::Running {
+            return Err(GraftError::InvalidProcess);
+        }
         let ofd_id = self.next_ofd_id;
         let fd = self.alloc_lowest_fd(pid);
         self.ofds
@@ -582,7 +588,9 @@ impl GraftTier0Runtime {
     }
 
     pub fn open_epoll(&mut self, pid: u64, budget: &mut AllocBudget) -> Result<i32, GraftError> {
-        let _ = self.process(pid)?;
+        if self.process(pid)?.state != ProcState::Running {
+            return Err(GraftError::InvalidProcess);
+        }
         let ofd_id = self.next_ofd_id;
         let fd = self.alloc_lowest_fd(pid);
         self.ofds
@@ -619,6 +627,9 @@ impl GraftTier0Runtime {
     }
 
     pub fn dup_fd(&mut self, pid: u64, fd: i32, budget: &mut AllocBudget) -> Result<i32, GraftError> {
+        if self.process(pid)?.state != ProcState::Running {
+            return Err(GraftError::InvalidProcess);
+        }
         let slot = self.find_open_fd(pid, fd)?;
         let new_fd = self.alloc_lowest_fd(pid);
         self.fds
@@ -646,8 +657,12 @@ impl GraftTier0Runtime {
         dst_pid: u64,
         budget: &mut AllocBudget,
     ) -> Result<i32, GraftError> {
+        if self.process(src_pid)?.state != ProcState::Running
+            || self.process(dst_pid)?.state != ProcState::Running
+        {
+            return Err(GraftError::InvalidProcess);
+        }
         let slot = self.find_open_fd(src_pid, src_fd)?;
-        let _ = self.process(dst_pid)?;
         let dst_fd = self.alloc_lowest_fd(dst_pid);
         self.fds
             .try_push(
@@ -1385,6 +1400,10 @@ impl UserAddressSpace {
 
     pub fn mapped_page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    pub fn is_page_mapped(&self, base_va: u64) -> bool {
+        self.pages.as_slice().iter().any(|p| p.base_va == base_va)
     }
 
     /// Map a zeroed 4 KiB page at `base_va`, structurally forbidding `W && X` (`FOS-INV-11`).
@@ -2190,6 +2209,9 @@ impl<'a> ZoneProcIo<'a> {
                             }
                             None => (self.zone_root_key, rel),
                         };
+                        if vfs.node(parent_key).is_ok_and(|p| p.label_conf != 0) {
+                            return Ok(-EACCES);
+                        }
                         let ino = self.next_inode_id;
                         self.next_inode_id += 1;
                         match vfs.create_entry(
@@ -2727,6 +2749,17 @@ impl X86Cpu {
         rex_x: bool,
         rex_b: bool,
     ) -> Result<(usize, X86Operand), GraftExecFault> {
+        self.decode_modrm_with_imm(mem, rex_r, rex_x, rex_b, 0)
+    }
+
+    fn decode_modrm_with_imm(
+        &mut self,
+        mem: &UserAddressSpace,
+        rex_r: bool,
+        rex_x: bool,
+        rex_b: bool,
+        imm_bytes: u64,
+    ) -> Result<(usize, X86Operand), GraftExecFault> {
         let modrm = self.fetch_u8(mem)?;
         let md = modrm >> 6;
         let reg = (((modrm >> 3) & 7) as usize) | if rex_r { 8 } else { 0 };
@@ -2738,7 +2771,10 @@ impl X86Cpu {
         }
         if md == 0 && rm_low == 5 {
             let disp = self.fetch_u32(mem)? as i32 as i64;
-            let addr = self.rip.wrapping_add(disp as u64);
+            let addr = self
+                .rip
+                .wrapping_add(imm_bytes)
+                .wrapping_add(disp as u64);
             return Ok((reg, X86Operand::Mem(addr)));
         }
         let mut addr = if rm_low == 4 {
@@ -2896,15 +2932,23 @@ impl X86Cpu {
         }
     }
 
-    fn alu_op(&mut self, op_kind: u8, a: u64, b: u64, is_64: bool) -> (u64, bool) {
+    fn alu_op(
+        &mut self,
+        op_kind: u8,
+        a: u64,
+        b: u64,
+        is_64: bool,
+        pc: u64,
+        opcode: u32,
+    ) -> Result<(u64, bool), GraftExecFault> {
         match op_kind {
-            0 => (self.set_add_flags(a, b, is_64), true),        // ADD
-            1 => (self.set_logic_flags(a | b, is_64), true),     // OR
-            4 => (self.set_logic_flags(a & b, is_64), true),     // AND
-            5 => (self.set_sub_flags(a, b, is_64), true),        // SUB
-            6 => (self.set_logic_flags(a ^ b, is_64), true),     // XOR
-            7 => (self.set_sub_flags(a, b, is_64), false),       // CMP
-            _ => (a, false),
+            0 => Ok((self.set_add_flags(a, b, is_64), true)),    // ADD
+            1 => Ok((self.set_logic_flags(a | b, is_64), true)), // OR
+            4 => Ok((self.set_logic_flags(a & b, is_64), true)), // AND
+            5 => Ok((self.set_sub_flags(a, b, is_64), true)),    // SUB
+            6 => Ok((self.set_logic_flags(a ^ b, is_64), true)), // XOR
+            7 => Ok((self.set_sub_flags(a, b, is_64), false)),   // CMP
+            _ => Err(GraftExecFault::IllegalInstruction { pc, opcode }),
         }
     }
 
@@ -2985,7 +3029,7 @@ impl X86Cpu {
                 Ok(())
             }
             0xC7 => {
-                let (ext, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let (ext, dst) = self.decode_modrm_with_imm(mem, rex_r, rex_x, rex_b, 4)?;
                 if (ext & 7) != 0 {
                     return Err(GraftExecFault::IllegalInstruction {
                         pc: pc_start,
@@ -3000,7 +3044,7 @@ impl X86Cpu {
                 let (reg, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
                 let lhs = self.read_op(&dst, rex_w, mem)?;
                 let rhs = self.regs[reg];
-                let (res, store) = self.alu_op(kind, lhs, rhs, rex_w);
+                let (res, store) = self.alu_op(kind, lhs, rhs, rex_w, pc_start, u32::from(b))?;
                 if store {
                     self.write_op(&dst, res, rex_w, mem)?;
                 }
@@ -3011,14 +3055,14 @@ impl X86Cpu {
                 let (reg, src) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
                 let lhs = self.regs[reg];
                 let rhs = self.read_op(&src, rex_w, mem)?;
-                let (res, store) = self.alu_op(kind, lhs, rhs, rex_w);
+                let (res, store) = self.alu_op(kind, lhs, rhs, rex_w, pc_start, u32::from(b))?;
                 if store {
                     self.regs[reg] = if rex_w { res } else { u64::from(res as u32) };
                 }
                 Ok(())
             }
             0x80 => {
-                let (ext, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let (ext, dst) = self.decode_modrm_with_imm(mem, rex_r, rex_x, rex_b, 1)?;
                 let imm = self.fetch_u8(mem)?;
                 let lhs = match dst {
                     X86Operand::Reg(r) => self.regs[r] as u8,
@@ -3040,14 +3084,16 @@ impl X86Cpu {
                 }
             }
             0x81 | 0x83 => {
-                let (ext, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                let imm_len = if b == 0x83 { 1 } else { 4 };
+                let (ext, dst) = self.decode_modrm_with_imm(mem, rex_r, rex_x, rex_b, imm_len)?;
                 let imm = if b == 0x83 {
                     i64::from(self.fetch_i8(mem)?) as u64
                 } else {
                     i64::from(self.fetch_u32(mem)? as i32) as u64
                 };
                 let lhs = self.read_op(&dst, rex_w, mem)?;
-                let (res, store) = self.alu_op((ext & 7) as u8, lhs, imm, rex_w);
+                let (res, store) =
+                    self.alu_op((ext & 7) as u8, lhs, imm, rex_w, pc_start, u32::from(b))?;
                 if store {
                     self.write_op(&dst, res, rex_w, mem)?;
                 }
@@ -3907,18 +3953,18 @@ impl GraftZoneExec {
                 }
             }
 
-            // Map strictly non-executable RW stack pages!
+            // Map strictly non-executable RW stack pages without clobbering any PT_LOAD page!
             let stack_perm = PagePerm {
                 read: true,
                 write: true,
                 exec: false,
             };
             for i in 1..=DEFAULT_ZONE_STACK_PAGES {
-                mem.map_page(
-                    DEFAULT_ZONE_STACK_TOP - i * USER_PAGE_SIZE,
-                    stack_perm,
-                    budget,
-                )?;
+                let stack_va = DEFAULT_ZONE_STACK_TOP - i * USER_PAGE_SIZE;
+                if mem.is_page_mapped(stack_va) {
+                    return Err(GraftExecFault::Elf(ElfError::OverlappingSegments));
+                }
+                mem.map_page(stack_va, stack_perm, budget)?;
             }
             // Write AT_RANDOM bytes, argv/envp NUL-terminated strings, and initial stack words!
             mem.stage_write(DEFAULT_ZONE_STACK_TOP - 16, &[0xA5; 16])?;
@@ -3941,6 +3987,9 @@ impl GraftZoneExec {
                     .spawn_thread_tls(1, tpl, 0xCAFE_BABE_0001, budget)
                     .map_err(GraftExecFault::Elf)?;
                 let tls_pg = blk.block_base & !(USER_PAGE_SIZE - 1);
+                if mem.is_page_mapped(tls_pg) {
+                    return Err(GraftExecFault::Elf(ElfError::OverlappingSegments));
+                }
                 mem.map_page(tls_pg, stack_perm, budget)?;
                 Some(blk.thread_pointer)
             } else {
@@ -3957,7 +4006,18 @@ impl GraftZoneExec {
             }
         };
 
-        // 4. Open a zone obligation and spawn the real `GraftProcess` with real `entry_va`/`initial_sp`.
+        // 4. Verify zone has live cost & CPU budget before opening an obligation or executing!
+        let zone_free_cpu = match self.zones.zone(self.zone_id) {
+            Ok(z) if z.free_cost >= 1 && z.free_cpu >= 1 => z.free_cpu,
+            Ok(_) => {
+                release_staged_elf(staged, &mut self.ledger);
+                return Err(GraftExecFault::Zone(ZoneError::BudgetExceedsParent));
+            }
+            Err(e) => {
+                release_staged_elf(staged, &mut self.ledger);
+                return Err(GraftExecFault::Zone(e));
+            }
+        };
         if let Err(e) = self.zones.open_obligation(self.zone_id) {
             release_staged_elf(staged, &mut self.ledger);
             return Err(GraftExecFault::Zone(e));
@@ -4004,14 +4064,15 @@ impl GraftZoneExec {
             }
         };
 
-        // 5. Execute real dual-ISA ELF64 instructions under step budget!
+        // 5. Execute real dual-ISA ELF64 instructions bounded by BOTH `max_steps` AND `zone.free_cpu`!
+        let effective_max_steps = max_steps.min(zone_free_cpu);
         let mut steps = 0u64;
         let mut fault: Option<GraftExecFault> = None;
         match isa {
             TargetIsa::X86_64 => {
                 let mut cpu = X86Cpu::new(entry_va, init_stack.initial_sp);
                 while io.exited.is_none() {
-                    if steps >= max_steps {
+                    if steps >= effective_max_steps {
                         fault = Some(GraftExecFault::StepBudgetExhausted { steps });
                         break;
                     }
@@ -4026,7 +4087,7 @@ impl GraftZoneExec {
             TargetIsa::Aarch64 => {
                 let mut cpu = Aarch64Cpu::new(entry_va, init_stack.initial_sp);
                 while io.exited.is_none() {
-                    if steps >= max_steps {
+                    if steps >= effective_max_steps {
                         fault = Some(GraftExecFault::StepBudgetExhausted { steps });
                         break;
                     }
@@ -4044,9 +4105,9 @@ impl GraftZoneExec {
         self.next_inode_id = io.next_inode_id;
         io.close_all(&mut self.vfs, &mut self.graft);
         let _ = self.graft.sys_exit(pid, io.exited.unwrap_or(-1));
-        let _ = self
-            .zones
-            .spend_zone_budget(self.zone_id, 1, steps.max(1));
+        self.zones
+            .spend_zone_budget(self.zone_id, 1, steps.max(1))
+            .map_err(GraftExecFault::Zone)?;
         let _ = self.zones.settle_obligation(self.zone_id);
         release_staged_elf(staged, &mut self.ledger);
 

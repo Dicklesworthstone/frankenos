@@ -23,6 +23,7 @@ pub const POLLRDHUP: u16 = 0x2000;
 
 /// Published POSIX errno numbers.
 pub const EBADF: i32 = 9;
+pub const EAGAIN: i32 = 11;
 pub const EINVAL: i32 = 22;
 pub const EPIPE: i32 = 32;
 pub const ENOTCONN: i32 = 107;
@@ -131,6 +132,9 @@ impl GraftStreamSocket {
         if self.peer_fin_received {
             return Err(GraftSockError::Errno(EPIPE));
         }
+        if self.local_rd_closed {
+            return Ok(());
+        }
         self.rx_buf
             .try_extend_from_slice(chunk, budget)
             .map_err(|_| GraftSockError::OutOfMemory)
@@ -178,12 +182,19 @@ impl GraftStreamSocket {
             let n = avail.min(out.len());
             out[..n].copy_from_slice(&self.rx_buf.as_slice()[self.rx_offset..self.rx_offset + n]);
             self.rx_offset += n;
+            if self.rx_offset == self.rx_buf.len() {
+                self.rx_buf.clear();
+                self.rx_offset = 0;
+            } else if self.rx_offset >= 1024 {
+                let _ = self.rx_buf.try_remove_range(0..self.rx_offset);
+                self.rx_offset = 0;
+            }
             return Ok(n);
         }
         if self.peer_fin_received {
             return Ok(0);
         }
-        Ok(0)
+        Err(GraftSockError::Errno(EAGAIN))
     }
 
     /// `fos-75pq`: Local `shutdown(fd, how)` half-close preserving unread bytes on `SHUT_WR`!
