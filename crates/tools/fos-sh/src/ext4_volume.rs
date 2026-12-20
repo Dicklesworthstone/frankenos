@@ -1319,7 +1319,7 @@ impl Ext4Volume {
                 entry.ino
             ));
         }
-        let inode = self.read_inode(entry.ino)?;
+        let mut inode = self.read_inode(entry.ino)?;
         if !inode.is_reg() {
             return Err(format!(
                 "`{path}` inode {} is not a regular file",
@@ -1327,8 +1327,14 @@ impl Ext4Volume {
             ));
         }
         let _ = self.remove_dir_entry(parent_ino, name)?;
-        self.free_extents(&inode.extents);
-        self.free_inode(entry.ino)?;
+        if inode.links_count > 1 {
+            inode.links_count -= 1;
+            inode.ctime = self.clock;
+            self.write_inode(entry.ino, &inode)?;
+        } else {
+            self.free_extents(&inode.extents);
+            self.free_inode(entry.ino)?;
+        }
         self.sync_counters(0);
         self.sync()?;
         Ok(())
@@ -1462,9 +1468,15 @@ impl Ext4Volume {
             None
         };
         let _ = self.remove_dir_entry(src_parent, src_name)?;
-        if let Some((old_ino, old_inode)) = replaced_dst {
-            self.free_extents(&old_inode.extents);
-            self.free_inode(old_ino)?;
+        if let Some((old_ino, mut old_inode)) = replaced_dst {
+            if old_inode.links_count > 1 {
+                old_inode.links_count -= 1;
+                old_inode.ctime = self.clock;
+                self.write_inode(old_ino, &old_inode)?;
+            } else {
+                self.free_extents(&old_inode.extents);
+                self.free_inode(old_ino)?;
+            }
         }
         if let Some((dotdot_blk, dotdot_off)) = dotdot_loc {
             put_u32(

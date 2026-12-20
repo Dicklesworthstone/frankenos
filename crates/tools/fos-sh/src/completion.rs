@@ -325,19 +325,42 @@ fn redact_embedded_auth_scheme(tok: &str) -> Option<String> {
                 while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
                     val_start += 1;
                 }
-                if val_start < bytes.len() && !matches!(orig[val_start], b'\'' | b'"') {
-                    let mut val_end = val_start;
-                    while val_end < bytes.len()
-                        && !bytes[val_end].is_ascii_whitespace()
-                        && !matches!(orig[val_end], b'\'' | b'"')
-                    {
-                        val_end += 1;
+                if val_start < bytes.len() {
+                    if matches!(orig[val_start], b'\'' | b'"') {
+                        let q = orig[val_start];
+                        let mut val_end = val_start + 1;
+                        while val_end < bytes.len() {
+                            if orig[val_end] == b'\\' && q == b'"' && val_end + 1 < bytes.len() {
+                                let ch = tok[val_end + 1..].chars().next().unwrap_or('\0');
+                                val_end += 1 + ch.len_utf8();
+                                continue;
+                            }
+                            if orig[val_end] == q {
+                                break;
+                            }
+                            val_end += 1;
+                        }
+                        if val_end > val_start + 1 {
+                            out.push_str(&tok[pos..=val_start]);
+                            out.push_str("[REDACTED]");
+                            pos = val_end;
+                            changed = true;
+                            continue;
+                        }
+                    } else {
+                        let mut val_end = val_start;
+                        while val_end < bytes.len()
+                            && !bytes[val_end].is_ascii_whitespace()
+                            && !matches!(orig[val_end], b'\'' | b'"')
+                        {
+                            val_end += 1;
+                        }
+                        out.push_str(&tok[pos..val_start]);
+                        out.push_str("[REDACTED]");
+                        pos = val_end;
+                        changed = true;
+                        continue;
                     }
-                    out.push_str(&tok[pos..val_start]);
-                    out.push_str("[REDACTED]");
-                    pos = val_end;
-                    changed = true;
-                    continue;
                 }
             }
         }
@@ -408,12 +431,17 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
         let is_leading_assignment = cmd_head.is_empty() && tok.contains('=');
         let mut redact_positional_secret = false;
         if !is_leading_assignment {
-            if cmd_head.len() < 3 {
-                if unquoted == "--json" {
-                    // `--json` may appear anywhere before or after `fos <group> <action>`.
-                } else {
-                    cmd_head.push(unquoted.to_string());
-                }
+            if skip_flag_value {
+                skip_flag_value = false;
+            } else if unquoted == "--json"
+                || unquoted.starts_with("--actor=")
+                || unquoted.starts_with("--role=")
+            {
+                // Flag without separate value token; does not advance command head or positional index.
+            } else if matches!(unquoted, "--actor" | "--role") {
+                skip_flag_value = true;
+            } else if cmd_head.len() < 3 {
+                cmd_head.push(unquoted.to_string());
             } else {
                 let secret_pos = match (
                     cmd_head[0].as_str(),
@@ -427,18 +455,10 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
                     _ => None,
                 };
                 if let Some(target_idx) = secret_pos {
-                    if skip_flag_value {
-                        skip_flag_value = false;
-                    } else if unquoted == "--json" {
-                        // Flag without value; does not advance positional index.
-                    } else if matches!(unquoted, "--actor" | "--role") {
-                        skip_flag_value = true;
-                    } else {
-                        if positional_after_subcmd == target_idx {
-                            redact_positional_secret = true;
-                        }
-                        positional_after_subcmd += 1;
+                    if positional_after_subcmd == target_idx {
+                        redact_positional_secret = true;
                     }
+                    positional_after_subcmd += 1;
                 }
             }
         }
@@ -498,10 +518,47 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
         .collect();
     sorted_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     sorted_secrets.dedup();
-    for sec in sorted_secrets {
-        out = out.replace(sec, "[REDACTED]");
+    if sorted_secrets.is_empty() {
+        return out;
     }
-    out
+    let out_bytes = out.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (idx, _) in out.char_indices() {
+        for sec in &sorted_secrets {
+            let end = idx + sec.len();
+            if end <= out_bytes.len()
+                && out.is_char_boundary(end)
+                && &out_bytes[idx..end] == sec.as_bytes()
+            {
+                spans.push((idx, end));
+                break;
+            }
+        }
+    }
+    if spans.is_empty() {
+        return out;
+    }
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
+    let mut redacted = String::with_capacity(out.len());
+    let mut cursor = 0usize;
+    for (start, end) in merged {
+        redacted.push_str(&out[cursor..start]);
+        redacted.push_str("[REDACTED]");
+        cursor = end;
+    }
+    redacted.push_str(&out[cursor..]);
+    redacted
 }
 
 fn word_contains_cmd_subst(word: &crate::parser::Word) -> bool {
