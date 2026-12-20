@@ -359,8 +359,8 @@ pub fn run_analysis(
     let no_param_guards: BTreeMap<usize, Vec<HeldLock>> = BTreeMap::new();
     for f in functions {
         let mut call_path = vec![f.name.clone()];
-        let mut active_fns = BTreeSet::new();
-        active_fns.insert(f.name.clone());
+        let mut active_fns: BTreeSet<ActiveLockCallKey> = BTreeSet::new();
+        active_fns.insert((f.name.clone(), Vec::new()));
         let _ = analyze_locks_in_fn(
             &ctx,
             f,
@@ -635,49 +635,59 @@ fn walk_effects(
                 }
                 CallTarget::Indirect { local, raw } => {
                     // Resolve only when every path into `local` agrees on one known
-                    // local closure or fn item; otherwise fail closed as IndirectCall.
-                    let resolved_local = local.and_then(|id| match callables.get(&id) {
-                        Some(CallableState::Known(name)) => Some(name.clone()),
-                        _ => None,
-                    });
-                    if let Some(target_fn) = resolved_local {
-                        if let Some(callee_fn) = ctx.fn_map.get(&target_fn) {
-                            path.push(target_fn);
-                            walk_effects(
+                    // local closure or fn item; foreign-ABI fn pointers fail closed as FfiCall.
+                    match local.and_then(|id| callables.get(&id)) {
+                        Some(CallableState::KnownForeign(sym)) => {
+                            handle_opaque(
                                 ctx,
-                                callee_fn,
-                                &empty_params,
-                                &[],
-                                in_irq,
-                                path,
-                                visited,
-                                findings,
-                            );
-                            path.pop();
-                        } else {
-                            check_external_callee(
-                                ctx,
-                                &target_fn,
-                                None,
+                                OpaqueKind::FfiCall,
+                                &safe_ident(sym),
                                 in_irq,
                                 &owner_path,
                                 span,
                                 findings,
                             );
                         }
-                    } else {
-                        let sym = local
-                            .and_then(|id| func.local_types.get(&id).cloned())
-                            .unwrap_or_else(|| raw.clone());
-                        handle_opaque(
-                            ctx,
-                            OpaqueKind::IndirectCall,
-                            &safe_ident(&sym),
-                            in_irq,
-                            &owner_path,
-                            span,
-                            findings,
-                        );
+                        Some(CallableState::Known(target_fn)) => {
+                            if let Some(callee_fn) = ctx.fn_map.get(target_fn) {
+                                path.push(target_fn.clone());
+                                walk_effects(
+                                    ctx,
+                                    callee_fn,
+                                    &empty_params,
+                                    &[],
+                                    in_irq,
+                                    path,
+                                    visited,
+                                    findings,
+                                );
+                                path.pop();
+                            } else {
+                                check_external_callee(
+                                    ctx,
+                                    target_fn,
+                                    None,
+                                    in_irq,
+                                    &owner_path,
+                                    span,
+                                    findings,
+                                );
+                            }
+                        }
+                        _ => {
+                            let sym = local
+                                .and_then(|id| func.local_types.get(&id).cloned())
+                                .unwrap_or_else(|| raw.clone());
+                            handle_opaque(
+                                ctx,
+                                OpaqueKind::IndirectCall,
+                                &safe_ident(&sym),
+                                in_irq,
+                                &owner_path,
+                                span,
+                                findings,
+                            );
+                        }
                     }
                 }
                 CallTarget::GenericFnTrait {
@@ -685,6 +695,20 @@ fn walk_effects(
                     receiver_local,
                 } => {
                     let is_dyn = trait_call.contains("dyn ");
+                    if let Some(CallableState::KnownForeign(sym)) =
+                        receiver_local.and_then(|id| callables.get(&id))
+                    {
+                        handle_opaque(
+                            ctx,
+                            OpaqueKind::FfiCall,
+                            &safe_ident(sym),
+                            in_irq,
+                            &owner_path,
+                            span,
+                            findings,
+                        );
+                        continue;
+                    }
                     let receiver_known = receiver_local
                         .and_then(|id| match callables.get(&id) {
                             Some(CallableState::Known(name)) => Some(name.as_str()),
@@ -1192,6 +1216,23 @@ fn fail_closed_moved_guards(
     }
 }
 
+type ParamGuardsKey = Vec<(usize, Vec<(String, Vec<usize>)>)>;
+type ActiveLockCallKey = (String, ParamGuardsKey);
+
+fn param_guards_key(param_guards: &BTreeMap<usize, Vec<HeldLock>>) -> ParamGuardsKey {
+    param_guards
+        .iter()
+        .map(|(k, v)| {
+            (
+                *k,
+                v.iter()
+                    .map(|h| (h.class.clone(), h.field_path.clone()))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 /// Analyze lock acquisitions, nested callbacks, and guard releases across all
 /// reachable CFG paths of `func`. Returns any acquired lock guards returned in
 /// `_0` to its caller.
@@ -1204,7 +1245,7 @@ fn analyze_locks_in_fn(
     inherited: &[HeldLock],
     param_guards: &BTreeMap<usize, Vec<HeldLock>>,
     call_path: &mut Vec<String>,
-    active_fns: &mut BTreeSet<String>,
+    active_fns: &mut BTreeSet<ActiveLockCallKey>,
     lock_edges: &mut Vec<LockEdge>,
     findings: &mut BTreeSet<Finding>,
 ) -> Vec<HeldLock> {
@@ -1216,7 +1257,7 @@ fn analyze_locks_in_fn(
     let empty_params = BTreeMap::new();
     let mut returned_guards: Vec<HeldLock> = Vec::new();
 
-    // Bounded worklist over `(bb_id, local_guards, moved_out_locals)`.
+    // Bounded worklist over `(bb_id, local_guards, moved_out_guard_locals)`.
     type StateKey = (usize, Vec<(usize, Vec<(String, Vec<usize>)>)>, Vec<usize>);
     struct LockWorkItem {
         bb_id: usize,
@@ -1238,20 +1279,26 @@ fn analyze_locks_in_fn(
     {
         let key: StateKey = (
             bb_id,
-            guards
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        *k,
-                        v.iter()
-                            .map(|h| (h.class.clone(), h.field_path.clone()))
-                            .collect(),
-                    )
-                })
-                .collect(),
+            param_guards_key(&guards),
             moved_out.iter().copied().collect(),
         );
-        if !visited_states.insert(key) || visited_states.len() > 2048 {
+        if !visited_states.insert(key) {
+            continue;
+        }
+        if visited_states.len() > 2048 {
+            for leaked in guards.values().flatten() {
+                findings.insert(Finding {
+                    rule: Rule::LockNotReleased,
+                    target: ctx.target.to_owned(),
+                    owner: safe_ident(&owner_path),
+                    span: format!("{}:{}", func.file, func.span_start_line),
+                    detail: format!(
+                        "lock={} acquired={} state_budget_exceeded",
+                        safe_ident(&leaked.class),
+                        leaked.acquire_span
+                    ),
+                });
+            }
             continue;
         }
         let Some(bb) = func.blocks.get(&bb_id) else {
@@ -1261,9 +1308,9 @@ fn analyze_locks_in_fn(
         for stmt in &bb.stmts {
             match stmt {
                 MirStmt::Move { dst, src, .. } => {
-                    moved_out.insert(*src);
                     moved_out.remove(dst);
                     if let Some(gs) = guards.remove(src) {
+                        moved_out.insert(*src);
                         guards.insert(*dst, gs);
                     }
                 }
@@ -1295,6 +1342,49 @@ fn analyze_locks_in_fn(
                         }
                     }
                 }
+                MirStmt::StoreField {
+                    dst,
+                    fields,
+                    src,
+                    src_fields,
+                    ..
+                } => {
+                    let mut moved = Vec::new();
+                    if src_fields.is_empty() {
+                        if let Some(gs) = guards.remove(src) {
+                            moved_out.insert(*src);
+                            moved = gs;
+                        }
+                    } else if let Some(src_gs) = guards.get_mut(src) {
+                        let mut remaining = Vec::new();
+                        for g in src_gs.drain(..) {
+                            if g.field_path.starts_with(src_fields) {
+                                moved.push(HeldLock {
+                                    class: g.class,
+                                    acquire_span: g.acquire_span,
+                                    field_path: g.field_path[src_fields.len()..].to_vec(),
+                                });
+                            } else {
+                                remaining.push(g);
+                            }
+                        }
+                        if remaining.is_empty() {
+                            guards.remove(src);
+                        } else {
+                            *src_gs = remaining;
+                        }
+                    }
+                    if !moved.is_empty() {
+                        moved_out.remove(dst);
+                        let entry = guards.entry(*dst).or_default();
+                        for mut g in moved {
+                            let mut next_path = fields.clone();
+                            next_path.extend(g.field_path);
+                            g.field_path = next_path;
+                            entry.push(g);
+                        }
+                    }
+                }
                 MirStmt::AssignAggregate {
                     dst,
                     moved_srcs,
@@ -1303,8 +1393,8 @@ fn analyze_locks_in_fn(
                 } => {
                     let mut aggregated = Vec::new();
                     for &(field_idx, src) in moved_fields {
-                        moved_out.insert(src);
                         if let Some(gs) = guards.remove(&src) {
+                            moved_out.insert(src);
                             for mut g in gs {
                                 g.field_path.insert(0, field_idx);
                                 aggregated.push(g);
@@ -1312,8 +1402,8 @@ fn analyze_locks_in_fn(
                         }
                     }
                     for src in moved_srcs {
-                        moved_out.insert(*src);
                         if let Some(mut gs) = guards.remove(src) {
+                            moved_out.insert(*src);
                             aggregated.append(&mut gs);
                         }
                     }
@@ -1327,8 +1417,8 @@ fn analyze_locks_in_fn(
                 } => {
                     let mut aggregated = Vec::new();
                     for &(field_idx, src) in moved_fields {
-                        moved_out.insert(src);
                         if let Some(gs) = guards.remove(&src) {
+                            moved_out.insert(src);
                             for mut g in gs {
                                 g.field_path.insert(0, field_idx);
                                 aggregated.push(g);
@@ -1387,6 +1477,7 @@ fn analyze_locks_in_fn(
             }
             MirTerminator::Drop {
                 local,
+                fields,
                 return_bb,
                 unwind_bb,
                 ..
@@ -1394,9 +1485,16 @@ fn analyze_locks_in_fn(
                 // In un-elaborated built MIR, rustc still emits `drop(_x) -> [return, unwind]`
                 // for locals that were already moved out; those drops are runtime no-ops whose
                 // drop flag is false and cannot unwind or release a moved-out guard.
-                let dead_drop = moved_out.contains(local);
+                let dead_drop = fields.is_empty() && moved_out.contains(local);
                 if !dead_drop {
-                    guards.remove(local);
+                    if fields.is_empty() {
+                        guards.remove(local);
+                    } else if let Some(gs) = guards.get_mut(local) {
+                        gs.retain(|g| !g.field_path.starts_with(fields));
+                        if gs.is_empty() {
+                            guards.remove(local);
+                        }
+                    }
                 }
                 if !dead_drop && let Some(u) = unwind_bb {
                     stack.push(LockWorkItem {
@@ -1497,7 +1595,21 @@ fn analyze_locks_in_fn(
                             if let CallArg::MoveLocal(id) = arg
                                 && let Some(mut gs) = guards.remove(id)
                             {
-                                wrapped.append(&mut gs);
+                                if *tupled_args {
+                                    for g in gs.drain(..) {
+                                        if let Some((_, rest)) = g.field_path.split_first() {
+                                            wrapped.push(HeldLock {
+                                                class: g.class,
+                                                acquire_span: g.acquire_span,
+                                                field_path: rest.to_vec(),
+                                            });
+                                        } else {
+                                            wrapped.push(g);
+                                        }
+                                    }
+                                } else {
+                                    wrapped.append(&mut gs);
+                                }
                             }
                         }
                         if !wrapped.is_empty() {
@@ -1575,7 +1687,8 @@ fn analyze_locks_in_fn(
                                     combined.extend(gs.iter().cloned());
                                 }
                             }
-                            if active_fns.insert(base.clone()) {
+                            let active_key = (base.clone(), param_guards_key(&callee_param_guards));
+                            if call_path.len() < 16 && active_fns.insert(active_key.clone()) {
                                 let (next_param_subst, next_fallback) = match target {
                                     CallTarget::Direct { generic_args, .. } => resolve_call_subst(
                                         generic_args,
@@ -1600,27 +1713,43 @@ fn analyze_locks_in_fn(
                                     findings,
                                 );
                                 call_path.pop();
-                                active_fns.remove(&base);
+                                active_fns.remove(&active_key);
                                 if let Some(dst_id) = dst
                                     && !ret_locks.is_empty()
                                 {
                                     produced_guards = Some((*dst_id, ret_locks));
                                 }
-                            } else if let Some(rec_locks) = ctx.fn_acquired_locks.get(&base) {
-                                // Recursive call into an already-active function: emit edges
-                                // from every currently held lock to every lock acquired by the
-                                // recursive target so self-deadlocks and recursive inversions
-                                // are still detected.
-                                for outer in &combined {
-                                    for (cls, acq_span) in rec_locks {
-                                        lock_edges.push(LockEdge {
-                                            from: outer.class.clone(),
-                                            from_span: outer.acquire_span.clone(),
-                                            to: cls.clone(),
-                                            to_span: acq_span.clone(),
-                                            via: owner_path.clone(),
-                                        });
+                            } else {
+                                if let Some(rec_locks) = ctx.fn_acquired_locks.get(&base) {
+                                    // Recursive call into an already-active function: emit edges
+                                    // from every currently held lock to every lock acquired by the
+                                    // recursive target so self-deadlocks and recursive inversions
+                                    // are still detected.
+                                    for outer in &combined {
+                                        for (cls, acq_span) in rec_locks {
+                                            lock_edges.push(LockEdge {
+                                                from: outer.class.clone(),
+                                                from_span: outer.acquire_span.clone(),
+                                                to: cls.clone(),
+                                                to_span: acq_span.clone(),
+                                                via: owner_path.clone(),
+                                            });
+                                        }
                                     }
+                                }
+                                for leaked in callee_param_guards.values().flatten() {
+                                    findings.insert(Finding {
+                                        rule: Rule::LockNotReleased,
+                                        target: ctx.target.to_owned(),
+                                        owner: safe_ident(&owner_path),
+                                        span: span.to_string(),
+                                        detail: format!(
+                                            "lock={} acquired={} via_recursion={}",
+                                            safe_ident(&leaked.class),
+                                            leaked.acquire_span,
+                                            safe_ident(&base)
+                                        ),
+                                    });
                                 }
                             }
                             for id in moved_locals {
@@ -1736,62 +1865,7 @@ fn analyze_locks_in_fn(
                                 }
                             }
                             for target_name in targets_to_visit {
-                                if let Some(callee_fn) = ctx.fn_map.get(&target_name) {
-                                    let mut callee_param_guards: BTreeMap<usize, Vec<HeldLock>> =
-                                        BTreeMap::new();
-                                    if callee_fn.closure_key.is_some() {
-                                        if let Some(CallArg::MoveLocal(recv)) = args.first()
-                                            && let Some(gs) = guards.get(recv)
-                                        {
-                                            callee_param_guards.insert(1, gs.clone());
-                                        }
-                                        if let Some(CallArg::MoveLocal(tup)) = args.get(1)
-                                            && let Some(gs) = guards.get(tup)
-                                        {
-                                            unpack_tupled_guards(gs, 2, &mut callee_param_guards);
-                                        }
-                                    } else if let Some(CallArg::MoveLocal(tup)) = args.get(1)
-                                        && let Some(gs) = guards.get(tup)
-                                    {
-                                        unpack_tupled_guards(gs, 1, &mut callee_param_guards);
-                                    }
-                                    if active_fns.insert(target_name.clone()) {
-                                        call_path.push(target_name.clone());
-                                        let ret_locks = analyze_locks_in_fn(
-                                            ctx,
-                                            callee_fn,
-                                            &empty_params,
-                                            &[],
-                                            &combined,
-                                            &callee_param_guards,
-                                            call_path,
-                                            active_fns,
-                                            lock_edges,
-                                            findings,
-                                        );
-                                        call_path.pop();
-                                        active_fns.remove(&target_name);
-                                        if let Some(dst_id) = dst
-                                            && !ret_locks.is_empty()
-                                        {
-                                            produced_guards = Some((*dst_id, ret_locks));
-                                        }
-                                    } else if let Some(rec_locks) =
-                                        ctx.fn_acquired_locks.get(&target_name)
-                                    {
-                                        for outer in &combined {
-                                            for (cls, acq_span) in rec_locks {
-                                                lock_edges.push(LockEdge {
-                                                    from: outer.class.clone(),
-                                                    from_span: outer.acquire_span.clone(),
-                                                    to: cls.clone(),
-                                                    to_span: acq_span.clone(),
-                                                    via: owner_path.clone(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                } else if is_mem_forget(&target_name) {
+                                if is_mem_forget(&target_name) {
                                     for arg in args {
                                         if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg
                                             && let Some(leaked_list) = guards.get(id)
@@ -1875,6 +1949,82 @@ fn analyze_locks_in_fn(
                                             }],
                                         ));
                                     }
+                                } else if let Some(callee_fn) = ctx.fn_map.get(&target_name) {
+                                    let mut callee_param_guards: BTreeMap<usize, Vec<HeldLock>> =
+                                        BTreeMap::new();
+                                    if callee_fn.closure_key.is_some() {
+                                        if let Some(CallArg::MoveLocal(recv)) = args.first()
+                                            && let Some(gs) = guards.get(recv)
+                                        {
+                                            callee_param_guards.insert(1, gs.clone());
+                                        }
+                                        if let Some(CallArg::MoveLocal(tup)) = args.get(1)
+                                            && let Some(gs) = guards.get(tup)
+                                        {
+                                            unpack_tupled_guards(gs, 2, &mut callee_param_guards);
+                                        }
+                                    } else if let Some(CallArg::MoveLocal(tup)) = args.get(1)
+                                        && let Some(gs) = guards.get(tup)
+                                    {
+                                        unpack_tupled_guards(gs, 1, &mut callee_param_guards);
+                                    }
+                                    let active_key = (
+                                        target_name.clone(),
+                                        param_guards_key(&callee_param_guards),
+                                    );
+                                    if call_path.len() < 16 && active_fns.insert(active_key.clone())
+                                    {
+                                        call_path.push(target_name.clone());
+                                        let ret_locks = analyze_locks_in_fn(
+                                            ctx,
+                                            callee_fn,
+                                            &empty_params,
+                                            &[],
+                                            &combined,
+                                            &callee_param_guards,
+                                            call_path,
+                                            active_fns,
+                                            lock_edges,
+                                            findings,
+                                        );
+                                        call_path.pop();
+                                        active_fns.remove(&active_key);
+                                        if let Some(dst_id) = dst
+                                            && !ret_locks.is_empty()
+                                        {
+                                            produced_guards = Some((*dst_id, ret_locks));
+                                        }
+                                    } else {
+                                        if let Some(rec_locks) =
+                                            ctx.fn_acquired_locks.get(&target_name)
+                                        {
+                                            for outer in &combined {
+                                                for (cls, acq_span) in rec_locks {
+                                                    lock_edges.push(LockEdge {
+                                                        from: outer.class.clone(),
+                                                        from_span: outer.acquire_span.clone(),
+                                                        to: cls.clone(),
+                                                        to_span: acq_span.clone(),
+                                                        via: owner_path.clone(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        for leaked in callee_param_guards.values().flatten() {
+                                            findings.insert(Finding {
+                                                rule: Rule::LockNotReleased,
+                                                target: ctx.target.to_owned(),
+                                                owner: safe_ident(&owner_path),
+                                                span: span.to_string(),
+                                                detail: format!(
+                                                    "lock={} acquired={} via_recursion={}",
+                                                    safe_ident(&leaked.class),
+                                                    leaked.acquire_span,
+                                                    safe_ident(&target_name)
+                                                ),
+                                            });
+                                        }
+                                    }
                                 } else {
                                     record_opaque_summary_locks(
                                         ctx.policy,
@@ -1917,6 +2067,91 @@ fn analyze_locks_in_fn(
                         _ => None,
                     });
                     if let Some(ref target_name) = resolved_local
+                        && is_mem_forget(target_name)
+                    {
+                        for arg in args {
+                            if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg
+                                && let Some(leaked_list) = guards.remove(id)
+                            {
+                                for leaked in leaked_list {
+                                    findings.insert(Finding {
+                                        rule: Rule::LockNotReleased,
+                                        target: ctx.target.to_owned(),
+                                        owner: safe_ident(&owner_path),
+                                        span: span.to_string(),
+                                        detail: format!(
+                                            "lock={} acquired={}",
+                                            safe_ident(&leaked.class),
+                                            leaked.acquire_span
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    } else if let Some(ref target_name) = resolved_local
+                        && is_mem_drop(target_name)
+                    {
+                        for arg in args {
+                            if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg {
+                                guards.remove(id);
+                            }
+                        }
+                    } else if let Some(ref target_name) = resolved_local
+                        && is_guard_wrapper_ctor(target_name)
+                    {
+                        let mut wrapped = Vec::new();
+                        for arg in args {
+                            if let CallArg::MoveLocal(id) = arg
+                                && let Some(mut gs) = guards.remove(id)
+                            {
+                                wrapped.append(&mut gs);
+                            }
+                        }
+                        if !wrapped.is_empty() {
+                            if let Some(dst_id) = dst {
+                                produced_guards = Some((*dst_id, wrapped));
+                            } else {
+                                for leaked in wrapped {
+                                    findings.insert(Finding {
+                                        rule: Rule::LockNotReleased,
+                                        target: ctx.target.to_owned(),
+                                        owner: safe_ident(&owner_path),
+                                        span: span.to_string(),
+                                        detail: format!(
+                                            "lock={} acquired={}",
+                                            safe_ident(&leaked.class),
+                                            leaked.acquire_span
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    } else if let Some(ref target_name) = resolved_local
+                        && let Some(lock_cls) = extract_lock_class(
+                            target_name,
+                            dst.and_then(|d| func.local_types.get(&d).map(String::as_str)),
+                        )
+                    {
+                        for outer in inherited.iter().chain(guards.values().flatten()) {
+                            lock_edges.push(LockEdge {
+                                from: outer.class.clone(),
+                                from_span: outer.acquire_span.clone(),
+                                to: lock_cls.clone(),
+                                to_span: span.clone(),
+                                via: owner_path.clone(),
+                            });
+                        }
+                        if let Some(dst_id) = dst {
+                            produced_guards = Some((
+                                *dst_id,
+                                vec![HeldLock {
+                                    class: lock_cls,
+                                    acquire_span: span.clone(),
+                                    field_path: Vec::new(),
+                                }],
+                            ));
+                        }
+                    } else if let Some(ref target_name) = resolved_local
                         && let Some(callee_fn) = ctx.fn_map.get(target_name)
                     {
                         let mut moved_locals: BTreeSet<usize> = BTreeSet::new();
@@ -1936,7 +2171,11 @@ fn analyze_locks_in_fn(
                                 combined.extend(gs.iter().cloned());
                             }
                         }
-                        if active_fns.insert(target_name.clone()) {
+                        let active_key = (
+                            target_name.clone(),
+                            param_guards_key(&callee_param_guards),
+                        );
+                        if call_path.len() < 16 && active_fns.insert(active_key.clone()) {
                             call_path.push(target_name.clone());
                             let ret_locks = analyze_locks_in_fn(
                                 ctx,
@@ -1951,46 +2190,62 @@ fn analyze_locks_in_fn(
                                 findings,
                             );
                             call_path.pop();
-                            active_fns.remove(target_name);
+                            active_fns.remove(&active_key);
                             if let Some(dst_id) = dst
                                 && !ret_locks.is_empty()
                             {
                                 produced_guards = Some((*dst_id, ret_locks));
                             }
-                        } else if let Some(rec_locks) = ctx.fn_acquired_locks.get(target_name) {
-                            for outer in &combined {
-                                for (cls, acq_span) in rec_locks {
-                                    lock_edges.push(LockEdge {
-                                        from: outer.class.clone(),
-                                        from_span: outer.acquire_span.clone(),
-                                        to: cls.clone(),
-                                        to_span: acq_span.clone(),
-                                        via: owner_path.clone(),
-                                    });
+                        } else {
+                            if let Some(rec_locks) = ctx.fn_acquired_locks.get(target_name) {
+                                for outer in &combined {
+                                    for (cls, acq_span) in rec_locks {
+                                        lock_edges.push(LockEdge {
+                                            from: outer.class.clone(),
+                                            from_span: outer.acquire_span.clone(),
+                                            to: cls.clone(),
+                                            to_span: acq_span.clone(),
+                                            via: owner_path.clone(),
+                                        });
+                                    }
                                 }
+                            }
+                            for leaked in callee_param_guards.values().flatten() {
+                                findings.insert(Finding {
+                                    rule: Rule::LockNotReleased,
+                                    target: ctx.target.to_owned(),
+                                    owner: safe_ident(&owner_path),
+                                    span: span.to_string(),
+                                    detail: format!(
+                                        "lock={} acquired={} via_recursion={}",
+                                        safe_ident(&leaked.class),
+                                        leaked.acquire_span,
+                                        safe_ident(target_name)
+                                    ),
+                                });
                             }
                         }
                         // Ownership of moved guards transferred to the resolved callee.
                         for id in moved_locals {
                             guards.remove(&id);
                         }
-                    } else if let Some(ref target_name) = resolved_local
-                        && is_mem_drop(target_name)
-                    {
-                        for arg in args {
-                            if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg {
-                                guards.remove(id);
-                            }
-                        }
                     } else {
-                        let sym = resolved_local.unwrap_or_else(|| {
-                            local
-                                .and_then(|id| func.local_types.get(&id).cloned())
-                                .unwrap_or_else(|| raw.clone())
-                        });
+                        let (kind, sym) = match local.and_then(|id| callables.get(&id)) {
+                            Some(CallableState::KnownForeign(sym)) => {
+                                (OpaqueKind::FfiCall, sym.clone())
+                            }
+                            _ => (
+                                OpaqueKind::IndirectCall,
+                                resolved_local.unwrap_or_else(|| {
+                                    local
+                                        .and_then(|id| func.local_types.get(&id).cloned())
+                                        .unwrap_or_else(|| raw.clone())
+                                }),
+                            ),
+                        };
                         record_opaque_summary_locks(
                             ctx.policy,
-                            OpaqueKind::IndirectCall,
+                            kind,
                             &safe_ident(&sym),
                             inherited,
                             &guards,
@@ -2334,6 +2589,7 @@ pub(crate) fn json_escape(raw: &str) -> String {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum CallableState {
     Known(String),
+    KnownForeign(String),
     Ambiguous,
 }
 
@@ -2392,16 +2648,27 @@ fn compute_conservative_callables_with_params(
                             });
                         changed |= join_callable(&mut callables, *dst, incoming);
                     }
-                    MirStmt::AssignFnItem { dst, fn_name, .. } => {
-                        changed |= join_callable(
-                            &mut callables,
-                            *dst,
-                            CallableState::Known(fn_name.clone()),
-                        );
+                    MirStmt::AssignFnItem {
+                        dst,
+                        fn_name,
+                        is_foreign_abi,
+                        ..
+                    } => {
+                        let incoming = if *is_foreign_abi {
+                            CallableState::KnownForeign(fn_name.clone())
+                        } else {
+                            CallableState::Known(fn_name.clone())
+                        };
+                        changed |= join_callable(&mut callables, *dst, incoming);
                     }
                     MirStmt::Move { dst, src, .. }
                     | MirStmt::Copy { dst, src, .. }
-                    | MirStmt::AssignRef { dst, src, .. } => {
+                    | MirStmt::AssignRef {
+                        dst,
+                        src,
+                        has_projection: false,
+                        ..
+                    } => {
                         let incoming = callables
                             .get(src)
                             .cloned()
@@ -2410,11 +2677,18 @@ fn compute_conservative_callables_with_params(
                     }
                     MirStmt::AssignOrdering { dst, .. }
                     | MirStmt::AssignAggregate { dst, .. }
+                    | MirStmt::AssignRef {
+                        dst,
+                        has_projection: true,
+                        ..
+                    }
                     | MirStmt::MoveField { dst, .. }
                     | MirStmt::AssignOther { dst, .. } => {
                         changed |= join_callable(&mut callables, *dst, CallableState::Ambiguous);
                     }
-                    MirStmt::StorageDead { .. } | MirStmt::Other { .. } => {}
+                    MirStmt::StoreField { .. }
+                    | MirStmt::StorageDead { .. }
+                    | MirStmt::Other { .. } => {}
                 }
             }
             if let MirTerminator::Call {
@@ -2634,7 +2908,10 @@ fn compute_conservative_local_locks(f: &MirFunction) -> BTreeMap<usize, String> 
                     | MirStmt::AssignOther { dst, .. } => {
                         changed |= join_local_lock(&mut locks, *dst, None);
                     }
-                    MirStmt::Copy { .. } | MirStmt::StorageDead { .. } | MirStmt::Other { .. } => {}
+                    MirStmt::StoreField { .. }
+                    | MirStmt::Copy { .. }
+                    | MirStmt::StorageDead { .. }
+                    | MirStmt::Other { .. } => {}
                 }
             }
             if let MirTerminator::Call {
@@ -2770,20 +3047,37 @@ fn extract_memory_and_sync_events(
                         }
                     }
                     CallTarget::Indirect { local, raw } => {
-                        let is_known = local.is_some_and(|id| {
-                            matches!(callables.get(&id), Some(CallableState::Known(_)))
-                        });
-                        if !is_known {
-                            let sym = local
-                                .and_then(|id| f.local_types.get(&id).cloned())
-                                .unwrap_or_else(|| raw.clone());
-                            let ranges = lookup_opaque_mem_ranges(
-                                policy,
-                                OpaqueKind::IndirectCall,
-                                &safe_ident(&sym),
-                            );
-                            for (region, access) in ranges {
-                                push_event(span, "OpaqueIndirect", "Opaque", access, region, true);
+                        match local.and_then(|id| callables.get(&id)) {
+                            Some(CallableState::KnownForeign(sym)) => {
+                                let ranges = lookup_opaque_mem_ranges(
+                                    policy,
+                                    OpaqueKind::FfiCall,
+                                    &safe_ident(sym),
+                                );
+                                for (region, access) in ranges {
+                                    push_event(span, "OpaqueFfi", "Opaque", access, region, true);
+                                }
+                            }
+                            Some(CallableState::Known(_)) => {}
+                            _ => {
+                                let sym = local
+                                    .and_then(|id| f.local_types.get(&id).cloned())
+                                    .unwrap_or_else(|| raw.clone());
+                                let ranges = lookup_opaque_mem_ranges(
+                                    policy,
+                                    OpaqueKind::IndirectCall,
+                                    &safe_ident(&sym),
+                                );
+                                for (region, access) in ranges {
+                                    push_event(
+                                        span,
+                                        "OpaqueIndirect",
+                                        "Opaque",
+                                        access,
+                                        region,
+                                        true,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2858,24 +3152,45 @@ fn extract_memory_and_sync_events(
                         trait_call,
                         receiver_local,
                     } => {
-                        let is_dyn = trait_call.contains("dyn ");
-                        let known_target = receiver_local
-                            .and_then(|id| match callables.get(&id) {
-                                Some(CallableState::Known(name)) => Some(name.as_str()),
-                                _ => None,
-                            })
-                            .or_else(|| resolve_trait_closure_target(trait_call, closure_map));
-                        let is_known_intra =
-                            known_target.is_some_and(|name| fn_map.contains_key(name));
-                        if is_dyn || (!is_known_intra && !instantiated_generics.contains(&f.name)) {
-                            let sym = known_target.unwrap_or(trait_call.as_str());
+                        if let Some(CallableState::KnownForeign(sym)) =
+                            receiver_local.and_then(|id| callables.get(&id))
+                        {
                             let ranges = lookup_opaque_mem_ranges(
                                 policy,
-                                OpaqueKind::IndirectCall,
+                                OpaqueKind::FfiCall,
                                 &safe_ident(sym),
                             );
                             for (region, access) in ranges {
-                                push_event(span, "OpaqueIndirect", "Opaque", access, region, true);
+                                push_event(span, "OpaqueFfi", "Opaque", access, region, true);
+                            }
+                        } else {
+                            let is_dyn = trait_call.contains("dyn ");
+                            let known_target = receiver_local
+                                .and_then(|id| match callables.get(&id) {
+                                    Some(CallableState::Known(name)) => Some(name.as_str()),
+                                    _ => None,
+                                })
+                                .or_else(|| resolve_trait_closure_target(trait_call, closure_map));
+                            let is_known_intra =
+                                known_target.is_some_and(|name| fn_map.contains_key(name));
+                            if is_dyn || (!is_known_intra && !instantiated_generics.contains(&f.name))
+                            {
+                                let sym = known_target.unwrap_or(trait_call.as_str());
+                                let ranges = lookup_opaque_mem_ranges(
+                                    policy,
+                                    OpaqueKind::IndirectCall,
+                                    &safe_ident(sym),
+                                );
+                                for (region, access) in ranges {
+                                    push_event(
+                                        span,
+                                        "OpaqueIndirect",
+                                        "Opaque",
+                                        access,
+                                        region,
+                                        true,
+                                    );
+                                }
                             }
                         }
                     }

@@ -99,6 +99,7 @@ pub enum MirStmt {
     AssignFnItem {
         dst: usize,
         fn_name: String,
+        is_foreign_abi: bool,
         span: Span,
     },
     AssignOrdering {
@@ -109,6 +110,14 @@ pub enum MirStmt {
     AssignRef {
         dst: usize,
         src: usize,
+        has_projection: bool,
+        span: Span,
+    },
+    StoreField {
+        dst: usize,
+        fields: Vec<usize>,
+        src: usize,
+        src_fields: Vec<usize>,
         span: Span,
     },
     AssignAggregate {
@@ -141,6 +150,7 @@ pub enum MirTerminator {
     },
     Drop {
         local: usize,
+        fields: Vec<usize>,
         return_bb: Option<usize>,
         unwind_bb: Option<usize>,
         span: Span,
@@ -797,87 +807,103 @@ fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
     {
         return MirStmt::StorageDead { local };
     }
-    if let Some((lhs, rhs)) = clean.split_once(" = ")
-        && let Some(dst) = parse_local_id(lhs.trim())
-    {
+    if let Some((lhs, rhs)) = clean.split_once(" = ") {
+        let lhs = lhs.trim();
         let rhs = rhs.trim();
-        if let Some(rest) = rhs.strip_prefix("move ") {
-            let rest = rest.trim();
-            if let Some(src) = parse_local_id(rest).or_else(|| parse_deref_local_id(rest)) {
-                return MirStmt::Move {
+        if let Some(dst) = parse_local_id(lhs) {
+            if let Some(rest) = rhs.strip_prefix("move ") {
+                let move_place = strip_unsize_coercion(rest.trim());
+                if let Some((src, fields)) = parse_place_chain(move_place) {
+                    if fields.is_empty() {
+                        return MirStmt::Move {
+                            dst,
+                            src,
+                            span: span.clone(),
+                        };
+                    }
+                    return MirStmt::MoveField {
+                        dst,
+                        src,
+                        fields,
+                        span: span.clone(),
+                    };
+                }
+            }
+            if let Some(src) = rhs.strip_prefix("copy ").and_then(parse_local_id) {
+                return MirStmt::Copy {
                     dst,
                     src,
                     span: span.clone(),
                 };
             }
-            if let Some((src, fields)) = parse_field_move_chain(rest) {
-                return MirStmt::MoveField {
+            if let Some(src) = parse_local_id(rhs) {
+                return MirStmt::Copy {
                     dst,
                     src,
-                    fields,
                     span: span.clone(),
                 };
             }
-        }
-        if let Some(src) = rhs.strip_prefix("copy ").and_then(parse_local_id) {
-            return MirStmt::Copy {
-                dst,
-                src,
-                span: span.clone(),
-            };
-        }
-        if let Some(src) = parse_local_id(rhs) {
-            return MirStmt::Copy {
-                dst,
-                src,
-                span: span.clone(),
-            };
-        }
-        if let Some(ord) = extract_atomic_ordering(rhs) {
-            return MirStmt::AssignOrdering {
-                dst,
-                ordering: ord,
-                span: span.clone(),
-            };
-        }
-        if let Some(src) = extract_ref_root_local(rhs) {
-            return MirStmt::AssignRef {
-                dst,
-                src,
-                span: span.clone(),
-            };
-        }
-        let rhs_norm = strip_leading_path_dirs_in_spans(&normalize_mir_paths(rhs, strip_prefix));
-        if let Some(key) = extract_closure_key(&rhs_norm) {
+            if let Some(ord) = extract_atomic_ordering(rhs) {
+                return MirStmt::AssignOrdering {
+                    dst,
+                    ordering: ord,
+                    span: span.clone(),
+                };
+            }
+            if let Some((src, has_projection)) = extract_ref_root_local(rhs) {
+                return MirStmt::AssignRef {
+                    dst,
+                    src,
+                    has_projection,
+                    span: span.clone(),
+                };
+            }
+            let rhs_norm =
+                strip_leading_path_dirs_in_spans(&normalize_mir_paths(rhs, strip_prefix));
+            if let Some(key) = extract_closure_key(&rhs_norm) {
+                let moved_fields = extract_moved_fields(rhs);
+                return MirStmt::AssignClosure {
+                    dst,
+                    closure_key: key,
+                    moved_fields,
+                    span: span.clone(),
+                };
+            }
+            if let Some((fn_name, is_foreign_abi)) = extract_fn_item_and_abi(&rhs_norm) {
+                return MirStmt::AssignFnItem {
+                    dst,
+                    fn_name,
+                    is_foreign_abi,
+                    span: span.clone(),
+                };
+            }
+            let moved_srcs = extract_moved_locals(rhs);
             let moved_fields = extract_moved_fields(rhs);
-            return MirStmt::AssignClosure {
+            if !moved_srcs.is_empty() || !moved_fields.is_empty() {
+                return MirStmt::AssignAggregate {
+                    dst,
+                    moved_srcs,
+                    moved_fields,
+                    span: span.clone(),
+                };
+            }
+            return MirStmt::AssignOther {
                 dst,
-                closure_key: key,
-                moved_fields,
+                span: (span.line > 0).then(|| span.clone()),
+            };
+        }
+        if let Some((dst, fields)) = parse_place_chain(lhs)
+            && let Some(rest) = rhs.strip_prefix("move ")
+            && let Some((src, src_fields)) = parse_place_chain(strip_unsize_coercion(rest.trim()))
+        {
+            return MirStmt::StoreField {
+                dst,
+                fields,
+                src,
+                src_fields,
                 span: span.clone(),
             };
         }
-        if let Some(fn_name) = extract_fn_item_from_const(&rhs_norm) {
-            return MirStmt::AssignFnItem {
-                dst,
-                fn_name,
-                span: span.clone(),
-            };
-        }
-        let moved_srcs = extract_moved_locals(rhs);
-        let moved_fields = extract_moved_fields(rhs);
-        if !moved_srcs.is_empty() || !moved_fields.is_empty() {
-            return MirStmt::AssignAggregate {
-                dst,
-                moved_srcs,
-                moved_fields,
-                span: span.clone(),
-            };
-        }
-        return MirStmt::AssignOther {
-            dst,
-            span: (span.line > 0).then(|| span.clone()),
-        };
     }
     MirStmt::Other {
         span: (span.line > 0).then(|| span.clone()),
@@ -923,12 +949,13 @@ fn parse_terminator(
         return Some(MirTerminator::Assert { target, unwind_bb });
     }
     if let Some(rest) = clean.strip_prefix("drop(")
-        && let Some((local_part, arrow_part)) = rest.split_once(") -> ")
-        && let Some(local) = parse_local_id(local_part.trim())
+        && let Some((local_part, arrow_part)) = rest.rsplit_once(") -> ")
+        && let Some((local, fields)) = parse_place_chain(local_part.trim())
         && let Some((return_bb, unwind_bb)) = parse_arrow_targets(arrow_part)
     {
         return Some(MirTerminator::Drop {
             local,
+            fields,
             return_bb,
             unwind_bb,
             span: span.clone(),
@@ -1130,7 +1157,26 @@ pub fn extract_trait_call_self_ty(callee: &str) -> Option<&str> {
 }
 
 fn is_foreign_extern_abi(ty: &str) -> bool {
-    let mut rest = ty;
+    // Only inspect the function's own ABI prefix before its parameter list `(` so a
+    // normal Rust function taking an `extern "C" fn()` argument is never misclassified.
+    let mut head_end = ty.len();
+    let bytes = ty.as_bytes();
+    let mut angle = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' if !is_arrow_gt(bytes, i) => angle = angle.saturating_sub(1),
+            b'(' if angle == 0 => {
+                head_end = i;
+                break;
+            }
+            _ => {}
+        }
+        let ch = ty[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    let mut rest = &ty[..head_end];
     while let Some(idx) = rest.find("extern \"") {
         let after = &rest[idx + 8..];
         if let Some(end_q) = after.find('"') {
@@ -1290,24 +1336,29 @@ fn extract_fn_item_from_ty(ty: &str) -> Option<String> {
     Some(inner.to_owned())
 }
 
-fn extract_fn_item_from_const(rhs: &str) -> Option<String> {
-    let candidate = if let Some(rest) = rhs.strip_prefix("const ")
-        && !rest.contains(' ')
-        && !rest.starts_with('"')
-        && !rest.ends_with(')')
-    {
-        rest
-    } else if rhs.contains("PointerCoercion(ReifyFnPointer")
-        && let Some((lhs, _)) = rhs.split_once(" as ")
+fn extract_fn_item_and_abi(rhs: &str) -> Option<(String, bool)> {
+    let rhs = rhs.trim();
+    let (candidate, is_foreign_abi) = if rhs.contains("PointerCoercion(ReifyFnPointer")
+        && let Some((lhs, cast_ty)) = rhs.split_once(" as ")
     {
         let raw = lhs.trim();
-        raw.strip_prefix("const ").unwrap_or(raw)
+        (
+            raw.strip_prefix("const ").unwrap_or(raw),
+            is_foreign_extern_abi(cast_ty.trim()),
+        )
+    } else if let Some(rest) = rhs.strip_prefix("const ")
+        && !rest.starts_with('"')
+        && !rest.starts_with('\'')
+        && !rest.ends_with(')')
+    {
+        (rest.trim(), false)
     } else {
         return None;
     };
     let base = strip_generics(candidate);
     if !base.is_empty()
         && !base.contains(' ')
+        && !matches!(base.as_str(), "true" | "false")
         && parse_local_id(&base).is_none()
         && base
             .chars()
@@ -1317,9 +1368,13 @@ fn extract_fn_item_from_const(rhs: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'))
     {
-        return Some(base);
+        return Some((base, is_foreign_abi));
     }
     None
+}
+
+fn extract_fn_item_from_const(rhs: &str) -> Option<String> {
+    extract_fn_item_and_abi(rhs).map(|(name, _)| name)
 }
 
 fn split_call_callee_args(expr: &str) -> Option<(&str, &str)> {
@@ -1418,13 +1473,36 @@ pub fn extract_atomic_ordering(expr: &str) -> Option<String> {
     None
 }
 
-fn extract_ref_root_local(rhs: &str) -> Option<usize> {
+fn extract_ref_root_local(rhs: &str) -> Option<(usize, bool)> {
     let trimmed = rhs.trim();
-    if !trimmed.starts_with('&') && !trimmed.starts_with("copy ") && !trimmed.starts_with("move ") {
+    if !trimmed.starts_with('&') && !trimmed.starts_with("copy ") {
         return None;
     }
-    // Extract the root local `_N` from expressions such as `&(*_1)`, `&mut (*_2)`,
-    // `&((*_1).0)`, or `&raw const (*_3)`.
+    // Distinguish whole-local borrows/derefs (`&_1`, `&mut _1`, `&(*_1)`, `&raw const (*_1)`)
+    // from field/variant/index projections (`&((*_1).0)`, `copy ((*_1).0: fn())`) so projected
+    // closure captures can never alias the enclosing closure's `_1` callable identity!
+    let inner = if let Some(rest) = trimmed.strip_prefix("copy ") {
+        rest.trim()
+    } else {
+        let mut s = trimmed.strip_prefix('&').unwrap_or(trimmed).trim();
+        if let Some(rest) = s.strip_prefix("raw ") {
+            s = rest.trim();
+        }
+        if let Some(rest) = s.strip_prefix("mut ") {
+            s = rest.trim();
+        } else if let Some(rest) = s.strip_prefix("const ") {
+            s = rest.trim();
+        }
+        s
+    };
+    if let Some((id, fields)) = parse_place_chain(inner)
+        && fields.is_empty()
+        && !inner.contains(" as ")
+    {
+        return Some((id, false));
+    }
+    // Extract the root local `_N` from projected expressions such as `&((*_1).0)` or
+    // `copy ((*_1).0: fn())` and mark `has_projection = true`.
     let bytes = trimmed.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1439,7 +1517,7 @@ fn extract_ref_root_local(rhs: &str) -> Option<usize> {
                 end += 1;
             }
             if let Ok(id) = trimmed[start..end].parse::<usize>() {
-                return Some(id);
+                return Some((id, true));
             }
         }
         i += 1;
@@ -1447,10 +1525,56 @@ fn extract_ref_root_local(rhs: &str) -> Option<usize> {
     None
 }
 
-fn parse_deref_local_id(s: &str) -> Option<usize> {
-    let inner = strip_outer_parens(s.trim());
-    let rest = inner.strip_prefix('*')?;
-    parse_local_id(rest.trim())
+fn strip_unsize_coercion(expr: &str) -> &str {
+    let trimmed = expr.trim();
+    if trimmed.contains("PointerCoercion(Unsize")
+        && let Some(as_idx) = find_last_top_level_as(trimmed)
+    {
+        return trimmed[..as_idx].trim();
+    }
+    trimmed
+}
+
+fn find_last_top_level_as(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut paren = 0usize;
+    let mut angle = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut last_as = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_literal(s, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(s, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' if !is_arrow_gt(bytes, i) => angle = angle.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b' ' if paren == 0
+                && angle == 0
+                && brace == 0
+                && bracket == 0
+                && s[i..].starts_with(" as ") =>
+            {
+                last_as = Some(i);
+            }
+            _ => {}
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    last_as
 }
 
 fn strip_outer_parens(mut s: &str) -> &str {
@@ -1571,27 +1695,22 @@ fn find_last_top_level_dot(s: &str) -> Option<usize> {
     last_dot
 }
 
-fn parse_field_move_chain(expr: &str) -> Option<(usize, Vec<usize>)> {
+fn parse_place_chain(expr: &str) -> Option<(usize, Vec<usize>)> {
     let mut cur = expr.trim();
     let mut rev_fields = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         cur = strip_top_level_type_ascription(strip_outer_parens(cur));
-        if let Some(id) = parse_local_id(cur).or_else(|| parse_deref_local_id(cur)) {
-            if rev_fields.is_empty() {
-                return None;
-            }
+        if let Some(deref_inner) = cur.strip_prefix('*') {
+            cur = deref_inner.trim();
+            continue;
+        }
+        if let Some(id) = parse_local_id(cur) {
             rev_fields.reverse();
             return Some((id, rev_fields));
         }
-        if let Some((lhs, _variant)) = cur.split_once(" as ")
-            && let Some(id) =
-                parse_local_id(lhs.trim()).or_else(|| parse_deref_local_id(lhs.trim()))
-        {
-            if rev_fields.is_empty() {
-                return None;
-            }
-            rev_fields.reverse();
-            return Some((id, rev_fields));
+        if let Some(as_idx) = find_last_top_level_as(cur) {
+            cur = cur[..as_idx].trim();
+            continue;
         }
         let dot = find_last_top_level_dot(cur)?;
         let field_str = cur[dot + 1..].trim();
