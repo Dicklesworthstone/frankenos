@@ -1751,6 +1751,23 @@ def exported_files():
     return files
 
 
+# The bytes for which shell_words 1.1.1 quotes a word. RCH 2.1.45 hashes the command it ran as
+# shell_words::join of the argv after `--` (hook.rs, join_exec_command).
+SHELL_SPECIAL = frozenset("|&;<>()$`\\\" \t*?[#~=%'\n")
+
+
+def shell_join(argv):
+    """The command line whose SHA-256 an RCH receipt carries. A word holding any special byte is
+    single-quoted, with an embedded quote written '\\''; an empty word is ''."""
+    def quote(word):
+        if not word:
+            return "''"
+        if SHELL_SPECIAL.isdisjoint(word):
+            return word
+        return "'" + word.replace("'", "'\\''") + "'"
+    return " ".join(quote(word) for word in argv)
+
+
 def verify_source(log, command, expected):
     # The short overlay receipt identifies the base tree. Only the full worker
     # manifest tells us which bytes, including staged additions, were tested.
@@ -1771,8 +1788,7 @@ def verify_source(log, command, expected):
             and receipt["command_exit_code"] == 0, "wrong worker subject")
     workers = re.findall(r"(?m)^\[RCH\] remote (\S+) \([\d.]+s\)$", log)
     require(workers == [receipt["worker_id"]], "remote worker mismatch")
-    # RCH shell-quotes assignments, including the zigbuild --config value.
-    cargo = " ".join(f"'{arg}'" if "=" in arg else arg for arg in command[command.index("--") + 1:])
+    cargo = shell_join(command[command.index("--") + 1:])
     require(receipt["command_sha256"] == hashlib.sha256(cargo.encode()).hexdigest(),
             "foreign Cargo command")
     root = receipt["roots"][0]

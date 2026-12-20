@@ -71,7 +71,8 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         jail.validate_candidate_path(Path::new("/etc/hosts")),
         Err(PlaneError::LivePathForbidden(_))
     ));
-    // Regression: a dangling symlink inside the profile root pointing outside MUST be refused!
+    // Regression: a dangling symlink or live file symlink inside the profile root pointing
+    // outside MUST be refused even with trailing `/` or `/.`, and absolute NUL paths fail closed!
     let dangling = jail.root().join("dangling-escape");
     std::os::unix::fs::symlink("/etc/frankenos-nonexistent-escape", &dangling)
         .expect("create dangling symlink");
@@ -79,7 +80,32 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         jail.validate_candidate_path(&dangling),
         Err(PlaneError::LivePathForbidden(_))
     ));
+    let dangling_slash = PathBuf::from(format!("{}/", dangling.display()));
+    assert!(matches!(
+        jail.validate_candidate_path(&dangling_slash),
+        Err(PlaneError::LivePathForbidden(_))
+    ));
+    assert!(matches!(
+        jail.validate_candidate_path(&dangling.join(".")),
+        Err(PlaneError::LivePathForbidden(_))
+    ));
     let _ = fs::remove_file(&dangling);
+    let hosts_link = jail.root().join("hosts-escape");
+    std::os::unix::fs::symlink("/etc/hosts", &hosts_link).expect("create hosts symlink");
+    let hosts_slash = PathBuf::from(format!("{}/", hosts_link.display()));
+    assert!(matches!(
+        jail.validate_candidate_path(&hosts_slash),
+        Err(PlaneError::LivePathForbidden(_))
+    ));
+    assert!(matches!(
+        jail.validate_candidate_path(&hosts_link.join(".")),
+        Err(PlaneError::LivePathForbidden(_))
+    ));
+    let _ = fs::remove_file(&hosts_link);
+    assert!(matches!(
+        jail.validate_candidate_path(Path::new(&format!("{}/foo\0bar", jail.root().display()))),
+        Err(PlaneError::LivePathForbidden(_))
+    ));
 
     // 2. Populate isolated Witness + real hosted Depot over Unix sockets.
     let server = HostedServer::start(jail.clone()).expect("start hosted server");
@@ -165,6 +191,19 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         .expect("open witness for tamper");
     f.write_all(bad.as_bytes()).expect("write tampered");
     f.sync_all().expect("sync tampered");
+    assert!(matches!(
+        HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view"),
+        Err(PlaneError::ChainTampered(_))
+    ));
+    // Extra unauthenticated top-level key and CRLF tampering MUST also fail closed!
+    let extra_field = raw.replacen("}\n", ",\"injected\":\"evil\"}\n", 1);
+    fs::write(&wpath, extra_field).expect("write extra-key witness");
+    assert!(matches!(
+        HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view"),
+        Err(PlaneError::ChainTampered(_))
+    ));
+    let crlf_tamper = raw.replacen('\n', "\r\n", 1);
+    fs::write(&wpath, crlf_tamper).expect("write crlf witness");
     assert!(matches!(
         HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view"),
         Err(PlaneError::ChainTampered(_))
@@ -3714,7 +3753,11 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
             "agent-gamma",
         ],
     );
-    assert!(ok, "fork transition branch failed: {}", f_trans.to_canonical_string());
+    assert!(
+        ok,
+        "fork transition branch failed: {}",
+        f_trans.to_canonical_string()
+    );
     let fork_readme = profile.join("forks/branch-file-to-dir/README.md");
     fs::remove_file(&fork_readme).expect("remove fork README.md");
     fs::create_dir_all(&fork_readme).expect("create fork README.md dir");
@@ -3738,7 +3781,11 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
             "2",
         ],
     );
-    assert!(ok, "fork edit README.md/index.md failed: {}", f_edit.to_canonical_string());
+    assert!(
+        ok,
+        "fork edit README.md/index.md failed: {}",
+        f_edit.to_canonical_string()
+    );
     let (ok, promo_trans) = run_cli_json(
         bin,
         &[
@@ -3753,13 +3800,21 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
             "operator",
         ],
     );
-    assert!(ok, "file->dir promote failed: {}", promo_trans.to_canonical_string());
+    assert!(
+        ok,
+        "file->dir promote failed: {}",
+        promo_trans.to_canonical_string()
+    );
     assert_eq!(
         fs::read_to_string(workspace.join("README.md/index.md")).expect("promoted nested index"),
         "# Directory Index\n"
     );
     let (ok, undo_trans) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
-    assert!(ok, "undo file->dir promote failed: {}", undo_trans.to_canonical_string());
+    assert!(
+        ok,
+        "undo file->dir promote failed: {}",
+        undo_trans.to_canonical_string()
+    );
     assert_eq!(
         undo_trans
             .get("data")

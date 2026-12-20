@@ -8,12 +8,12 @@ use crate::bus::host_os_name;
 use crate::json::{JsonValue, parse_json};
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
-use fos_kernel_crypto::sha256::ct_eq;
+use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,12 +23,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static BROKER_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn generate_broker_secret(sock_path: &Path, peer_addr: SocketAddr) -> String {
+fn generate_broker_secret(sock_path: &Path, peer_addr: SocketAddr) -> Result<String, PlaneError> {
     let mut seed = Vec::with_capacity(128);
     let mut rng = [0u8; 32];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut rng);
-    }
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut rng))
+        .map_err(|e| PlaneError::Io(format!("read /dev/urandom failed: {e}")))?;
     seed.extend_from_slice(&rng);
     seed.extend_from_slice(&std::process::id().to_le_bytes());
     seed.extend_from_slice(
@@ -41,7 +41,10 @@ fn generate_broker_secret(sock_path: &Path, peer_addr: SocketAddr) -> String {
     }
     seed.extend_from_slice(sock_path.to_string_lossy().as_bytes());
     seed.extend_from_slice(peer_addr.to_string().as_bytes());
-    blake3_hex(&seed)
+    let digest = blake3_hex(&seed);
+    wipe_bytes(&mut rng);
+    wipe_bytes(&mut seed);
+    Ok(digest)
 }
 
 const BROKER_SOCK: &str = "broker.sock";
@@ -106,8 +109,30 @@ pub struct ConfinementReport {
 }
 
 impl ConfinementReport {
+    pub fn validate(&self) -> Result<(), PlaneError> {
+        if self.kernel_fencing {
+            return Err(PlaneError::UnsupportedPostureClaim(
+                "hosted confinement report cannot claim kernel_fencing=true".into(),
+            ));
+        }
+        if self.achieved_level == HostedMediationLevel::BrokeredEffects
+            && !(self.os == "linux"
+                && self.filesystem
+                && self.syscall_filter
+                && self.network
+                && self.process_thread
+                && self.clock_monotonic
+                && self.broker_active)
+        {
+            return Err(PlaneError::UnsupportedPostureClaim(
+                "BROKERED_EFFECTS requires linux host with all five confinement families and active broker".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn supports_brokered_effects(&self) -> bool {
-        self.achieved_level == HostedMediationLevel::BrokeredEffects
+        self.validate().is_ok() && self.achieved_level == HostedMediationLevel::BrokeredEffects
     }
 
     pub fn to_json(&self) -> JsonValue {
@@ -159,8 +184,26 @@ pub fn probe_host_confinement(overrides: &ProbeOverrides) -> ConfinementReport {
     let syscall_filter = raw_seccomp && !overrides.hidden_features.contains("syscall_filter");
     let network = raw_net && !overrides.hidden_features.contains("network");
     let process_thread = raw_proc && !overrides.hidden_features.contains("process_thread");
+    let clock_monotonic = !overrides.hidden_features.contains("clock")
+        && !overrides.hidden_features.contains("clock_monotonic");
+    let unknown_hidden = overrides.hidden_features.iter().any(|feat| {
+        !matches!(
+            feat.as_str(),
+            "filesystem"
+                | "syscall_filter"
+                | "network"
+                | "process_thread"
+                | "clock"
+                | "clock_monotonic"
+        )
+    });
 
-    let all_confined = filesystem && syscall_filter && network && process_thread;
+    let all_confined = filesystem
+        && syscall_filter
+        && network
+        && process_thread
+        && clock_monotonic
+        && !unknown_hidden;
     let achieved_level = if all_confined && overrides.broker_active {
         HostedMediationLevel::BrokeredEffects
     } else if overrides.participating_tools {
@@ -175,7 +218,7 @@ pub fn probe_host_confinement(overrides: &ProbeOverrides) -> ConfinementReport {
         syscall_filter,
         network,
         process_thread,
-        clock_monotonic: true,
+        clock_monotonic,
         broker_active: overrides.broker_active,
         hidden_features: overrides.hidden_features.iter().cloned().collect(),
         achieved_level,
@@ -262,45 +305,59 @@ impl ObservingPeer {
                     Ok(s) => s,
                     Err(_) => continue,
                 });
-                let mut line = String::new();
-                let Ok(n) = reader
+                let mut raw_buf = Vec::new();
+                let read_res = reader
                     .by_ref()
                     .take((MAX_FRAME_BYTES + 1) as u64)
-                    .read_line(&mut line)
-                else {
-                    continue;
-                };
-                if n == 0 || n > MAX_FRAME_BYTES || !line.ends_with('\n') {
-                    continue;
+                    .read_until(b'\n', &mut raw_buf);
+                if stop_c.load(Ordering::SeqCst) && raw_buf.is_empty() {
+                    break;
                 }
-                let Ok(val) = parse_json(line.trim()) else {
-                    continue;
+                let parsed = match read_res {
+                    Ok(n) if n > 0 && n <= MAX_FRAME_BYTES && raw_buf.ends_with(b"\n") => {
+                        std::str::from_utf8(&raw_buf)
+                            .ok()
+                            .and_then(|s| parse_json(s.trim()).ok())
+                            .filter(|v| v.as_object().is_some_and(|o| o.len() == 5))
+                    }
+                    _ => None,
                 };
-                let ev = ObservedPeerEvent {
-                    seq: next_seq,
-                    zone_id: val
-                        .get("zone_id")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    destination: val
-                        .get("destination")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    payload_digest: val
-                        .get("payload_digest")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    broker_receipt_id: val
-                        .get("broker_receipt_id")
-                        .and_then(JsonValue::as_str)
-                        .map(String::from),
-                    broker_tag: val
-                        .get("broker_tag")
-                        .and_then(JsonValue::as_str)
-                        .map(String::from),
+                let ev = if let Some(val) = parsed {
+                    ObservedPeerEvent {
+                        seq: next_seq,
+                        zone_id: val
+                            .get("zone_id")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        destination: val
+                            .get("destination")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        payload_digest: val
+                            .get("payload_digest")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        broker_receipt_id: val
+                            .get("broker_receipt_id")
+                            .and_then(JsonValue::as_str)
+                            .map(String::from),
+                        broker_tag: val
+                            .get("broker_tag")
+                            .and_then(JsonValue::as_str)
+                            .map(String::from),
+                    }
+                } else {
+                    ObservedPeerEvent {
+                        seq: next_seq,
+                        zone_id: "unmediated".to_string(),
+                        destination: "unmediated".to_string(),
+                        payload_digest: blake3_hex(&raw_buf),
+                        broker_receipt_id: None,
+                        broker_tag: None,
+                    }
                 };
                 next_seq = next_seq.saturating_add(1);
                 if let Ok(mut guard) = events_c.lock() {
@@ -543,13 +600,12 @@ impl BrokerState {
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
                 let untrusted_taint = match args.get("untrusted_taint") {
-                    None | Some(JsonValue::Null) => false,
                     Some(JsonValue::Bool(b)) => *b,
-                    Some(_) => {
+                    _ => {
                         return self.err(
                             &req_id,
                             "INVALID_ARGUMENT",
-                            "`untrusted_taint` must be a boolean",
+                            "`untrusted_taint` must be an explicit boolean",
                         );
                     }
                 };
@@ -568,18 +624,18 @@ impl BrokerState {
                     None | Some(JsonValue::Null) => "",
                     Some(JsonValue::Str(s)) => s.as_str(),
                     Some(_) => {
-                        return self.err(
-                            &req_id,
-                            "INVALID_ARGUMENT",
-                            "`payload` must be a string",
-                        );
+                        return self.err(&req_id, "INVALID_ARGUMENT", "`payload` must be a string");
                     }
                 };
                 // Never echo raw payload in diagnostics; digest immediately!
                 let payload_digest = blake3_hex(payload.as_bytes());
 
                 let Some(anchor) = self.anchors.get(zone_id).cloned() else {
-                    return self.err(&req_id, "UNKNOWN_ZONE", "unregistered hosted zone");
+                    return self.err(
+                        &req_id,
+                        "INVALID_TRUST_ANCHOR",
+                        "zone trust anchor digest mismatch",
+                    );
                 };
                 if !ct_eq(anchor.anchor_digest.as_bytes(), anchor_digest.as_bytes()) {
                     return self.err(
@@ -608,11 +664,14 @@ impl BrokerState {
                 let Some(grant) = self.grants.get(grant_id).cloned() else {
                     return self.err(&req_id, "GRANT_NOT_FOUND", "outbound grant does not exist");
                 };
-                if grant.zone_id != zone_id || grant.destination != destination {
+                if grant.zone_id != zone_id {
+                    return self.err(&req_id, "GRANT_NOT_FOUND", "outbound grant does not exist");
+                }
+                if grant.destination != destination {
                     return self.err(
                         &req_id,
                         "GRANT_SCOPE_MISMATCH",
-                        "outbound grant does not cover caller zone or destination",
+                        "outbound grant does not cover requested destination",
                     );
                 }
                 if !grant.active {
@@ -690,16 +749,23 @@ impl EgressBroker {
         confinement: ConfinementReport,
         peer_addr: SocketAddr,
     ) -> Result<Self, PlaneError> {
+        confinement.validate()?;
         let sock_path = jail.resolve_rel(BROKER_SOCK)?;
-        if sock_path.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&sock_path);
+        if let Ok(meta) = sock_path.symlink_metadata() {
+            if !meta.file_type().is_socket() {
+                return Err(PlaneError::LivePathForbidden(format!(
+                    "refusing to unlink non-socket broker path {}",
+                    sock_path.display()
+                )));
+            }
+            fs::remove_file(&sock_path).map_err(|e| PlaneError::Io(e.to_string()))?;
         }
         let listener = UnixListener::bind(&sock_path)
             .map_err(|e| PlaneError::Io(format!("bind broker socket failed: {e}")))?;
         fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))
             .map_err(|e| PlaneError::Io(e.to_string()))?;
 
-        let broker_secret = generate_broker_secret(&sock_path, peer_addr);
+        let broker_secret = generate_broker_secret(&sock_path, peer_addr)?;
         let state = Arc::new(Mutex::new(BrokerState {
             confinement,
             peer_addr,
@@ -825,6 +891,21 @@ impl EgressBroker {
             .state
             .lock()
             .map_err(|_| PlaneError::Io("broker lock poisoned".into()))?;
+        if guard.grants.contains_key(grant_id) {
+            return Err(PlaneError::InvalidInput(
+                "grant_id already exists or was withdrawn".into(),
+            ));
+        }
+        let Some(anchor) = guard.anchors.get(zone_id) else {
+            return Err(PlaneError::InvalidInput(
+                "cannot issue grant for unregistered zone".into(),
+            ));
+        };
+        if !anchor.allowed_destinations.contains(destination) {
+            return Err(PlaneError::InvalidInput(
+                "cannot issue grant for destination not allowed by zone anchor".into(),
+            ));
+        }
         guard.grants.insert(
             grant_id.to_string(),
             OutboundGrant {
@@ -850,6 +931,7 @@ impl EgressBroker {
     }
 
     pub fn set_confinement(&self, report: ConfinementReport) -> Result<(), PlaneError> {
+        report.validate()?;
         let mut guard = self
             .state
             .lock()
@@ -931,7 +1013,13 @@ impl EgressBroker {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
-        if self.sock_path.symlink_metadata().is_ok() {
+        if let Ok(meta) = self.sock_path.symlink_metadata() {
+            if !meta.file_type().is_socket() {
+                return Err(PlaneError::LivePathForbidden(format!(
+                    "refusing to unlink non-socket broker path {}",
+                    self.sock_path.display()
+                )));
+            }
             fs::remove_file(&self.sock_path).map_err(|e| PlaneError::Io(e.to_string()))?;
         }
         Ok(self.sock_path.symlink_metadata().is_err())
@@ -944,6 +1032,8 @@ pub fn run_hst03_integrated(
     run_id: &str,
     attempt: u64,
 ) -> Result<JsonValue, PlaneError> {
+    let attempt_i64 = i64::try_from(attempt)
+        .map_err(|_| PlaneError::InvalidInput("attempt exceeds i64::MAX".into()))?;
     let jail = ProfileJail::open(profile_root)?;
     let peer = ObservingPeer::start()?;
     let real_probe = probe_host_confinement(&ProbeOverrides::active_broker());
@@ -965,7 +1055,7 @@ pub fn run_hst03_integrated(
         *idx += 1;
         steps.push(JsonValue::obj(vec![
             ("run", JsonValue::str_val(run_id)),
-            ("attempt", JsonValue::Int(attempt as i64)),
+            ("attempt", JsonValue::Int(attempt_i64)),
             ("case", JsonValue::str_val(case_id)),
             ("step", JsonValue::Int(*idx)),
             ("step_name", JsonValue::str_val(step_name)),
@@ -1204,7 +1294,7 @@ pub fn run_hst03_integrated(
     );
     let report = JsonValue::obj(vec![
         ("run", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        ("attempt", JsonValue::Int(attempt_i64)),
         ("os", JsonValue::str_val(host_os_name())),
         ("embedding", JsonValue::str_val("Hosted")),
         ("adapter", JsonValue::str_val("hosted-egress-broker")),

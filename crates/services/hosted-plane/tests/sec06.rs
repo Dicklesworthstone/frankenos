@@ -15,12 +15,20 @@ fn fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer() {
     let report = run_sec06_integrated(&dir, "unit-sec06", 1).expect("sec06 integrated");
     assert_eq!(report.get("fos_2hpa").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(report.get("fos_x5o8").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(report.get("admitted_votes").and_then(|v| v.as_u64()), Some(1));
-    assert_eq!(report.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        report.get("admitted_votes").and_then(|v| v.as_u64()),
+        Some(1)
+    );
+    assert_eq!(
+        report.get("all_passed").and_then(|v| v.as_bool()),
+        Some(true)
+    );
 
     // Regression: pre-issuance votes (`cast_at_ms < issued_at_ms`), duplicate reviewer
     // votes across re-issued challenges, and `|` field-boundary digest collisions fail closed!
-    use hosted_plane::approvals::{ApprovalBroker, ApprovalChallenge, ApprovalError, ApprovalVote, ReviewerIdentity};
+    use hosted_plane::approvals::{
+        ApprovalBroker, ApprovalChallenge, ApprovalError, ApprovalVote, ReviewerIdentity,
+    };
     assert_ne!(
         ApprovalChallenge::compute_digest("op", "p", "e", "a|b", "c", "n", 100),
         ApprovalChallenge::compute_digest("op", "p", "e", "a", "b|c", "n", 100),
@@ -41,8 +49,14 @@ fn fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer() {
         approved: true,
         cast_at_ms: 9_999,
     };
-    assert!(matches!(b.submit_vote(&early), Err(ApprovalError::ChallengeExpired { .. })));
-    let ok_vote = ApprovalVote { cast_at_ms: 10_500, ..early };
+    assert!(matches!(
+        b.submit_vote(&early),
+        Err(ApprovalError::ChallengeExpired { .. })
+    ));
+    let ok_vote = ApprovalVote {
+        cast_at_ms: 10_500,
+        ..early
+    };
     assert_eq!(b.submit_vote(&ok_vote), Ok(1));
     let ch2 = b.issue_challenge("op-1", "prop", "eff", "tgt", "comp", "n2", 11_000, 5_000);
     let dup_reviewer = ApprovalVote {
@@ -61,7 +75,16 @@ fn fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer() {
     // Regression: if a registered neutral spawner ITSELF proposes an operation, a reviewer
     // directly spawned by that spawner MUST still be refused!
     b.register_neutral_spawner("init.supervisor");
-    let ch_sup = b.issue_challenge("op-sup", "init.supervisor", "eff", "tgt", "comp", "n3", 12_000, 5_000);
+    let ch_sup = b.issue_challenge(
+        "op-sup",
+        "init.supervisor",
+        "eff",
+        "tgt",
+        "comp",
+        "n3",
+        12_000,
+        5_000,
+    );
     let sup_child_vote = ApprovalVote {
         operation_id: "op-sup".into(),
         presented_compensation_summary: "comp".into(),
@@ -82,7 +105,9 @@ fn fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer() {
 
     // Regression: re-issuing an operation_id with changed terms MUST invalidate prior admitted
     // votes, and empty reviewer principal or empty nonce MUST fail closed!
-    let ch_changed = b.issue_challenge("op-1", "prop", "eff-NEW", "tgt", "comp", "n4", 13_000, 5_000);
+    let ch_changed = b.issue_challenge(
+        "op-1", "prop", "eff-NEW", "tgt", "comp", "n4", 13_000, 5_000,
+    );
     assert_eq!(b.admitted_count("op-1"), 0);
     let empty_rev_vote = ApprovalVote {
         operation_id: "op-1".into(),
@@ -101,13 +126,66 @@ fn fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer() {
         b.submit_vote(&empty_rev_vote),
         Err(ApprovalError::DependentReviewerRefused { .. })
     ));
+
+    // Regression: re-issuing a challenge after expiry MUST prune expired votes (never resurrect
+    // or extend a voter's signed expires_at_ms), and empty proposer_id MUST fail closed!
+    let ch_exp = b.issue_challenge("op-exp", "prop", "eff", "tgt", "comp", "n5", 20_000, 5_000);
+    let v_exp = ApprovalVote {
+        operation_id: "op-exp".into(),
+        presented_compensation_summary: "comp".into(),
+        signed_challenge_digest: ch_exp.canonical_digest,
+        presence_nonce: "n5".into(),
+        reviewer: ReviewerIdentity {
+            principal_id: "bob".into(),
+            controller_chain: vec!["console".into()],
+            spawner_id: "init.supervisor".into(),
+        },
+        approved: true,
+        cast_at_ms: 21_000,
+    };
+    assert_eq!(b.submit_vote(&v_exp), Ok(1));
+    assert_eq!(b.admitted_count_at("op-exp", 25_000), 1);
+    assert_eq!(b.admitted_count_at("op-exp", 25_001), 0);
+    let _ch_after = b.issue_challenge("op-exp", "prop", "eff", "tgt", "comp", "n6", 30_000, 5_000);
+    assert_eq!(
+        b.admitted_count("op-exp"),
+        0,
+        "expired prior vote must not be resurrected by re-issuance"
+    );
+    let ch_empty_prop = b.issue_challenge(
+        "op-empty-prop",
+        "",
+        "eff",
+        "tgt",
+        "comp",
+        "n7",
+        30_000,
+        5_000,
+    );
+    let empty_prop_vote = ApprovalVote {
+        operation_id: "op-empty-prop".into(),
+        presented_compensation_summary: "comp".into(),
+        signed_challenge_digest: ch_empty_prop.canonical_digest,
+        presence_nonce: "n7".into(),
+        reviewer: ReviewerIdentity {
+            principal_id: "bob".into(),
+            controller_chain: vec!["console".into()],
+            spawner_id: "init.supervisor".into(),
+        },
+        approved: true,
+        cast_at_ms: 31_000,
+    };
+    assert!(matches!(
+        b.submit_vote(&empty_prop_vote),
+        Err(ApprovalError::DependentReviewerRefused { .. })
+    ));
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fos_qxau_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {

@@ -150,7 +150,9 @@ impl BudgetLedger {
             .and_then(|v| v.checked_add(self.spent))
             .and_then(|v| v.checked_add(self.carved_total()))
             .and_then(|v| v.checked_add(self.unsettled_exposure_total()))
-            .ok_or_else(|| BudgetError::ConservationViolation("budget arithmetic overflow".into()))?;
+            .ok_or_else(|| {
+                BudgetError::ConservationViolation("budget arithmetic overflow".into())
+            })?;
         if sum != self.total_grant {
             return Err(BudgetError::ConservationViolation(format!(
                 "sum {sum} != total_grant {}",
@@ -179,7 +181,11 @@ impl BudgetLedger {
     }
 
     /// Reserve maximum provider exposure before an external call (`fos-dbon`).
-    pub fn reserve_max_exposure(&mut self, res_id: &str, max_exposure: u64) -> Result<u64, BudgetError> {
+    pub fn reserve_max_exposure(
+        &mut self,
+        res_id: &str,
+        max_exposure: u64,
+    ) -> Result<u64, BudgetError> {
         if self.reservations.contains_key(res_id) {
             return Err(BudgetError::DuplicateReservationId(res_id.to_string()));
         }
@@ -416,9 +422,8 @@ pub fn assemble_situation_capsule(
                 spec.key
             )));
         }
-        let _ = u64_to_json_i64(spec.observed_cut, "observed_cut")?;
         let ev = if caller_clearance < spec.required_clearance {
-            // Strictly omit secret value AND existence/staleness oracle (`FOS-INV-38`).
+            // Strictly omit secret value AND existence/staleness/cut oracle (`FOS-INV-38`).
             EpistemicValue::Withheld {
                 field_key: spec.key.clone(),
             }
@@ -427,11 +432,8 @@ pub fn assemble_situation_capsule(
                 field_key: spec.key.clone(),
                 reason: "live_capture_lost".into(),
             }
-        } else if !spec.present {
-            EpistemicValue::Missing {
-                object_key: spec.key.clone(),
-            }
         } else if spec.observed_cut < current_cut {
+            let _ = u64_to_json_i64(spec.observed_cut, "observed_cut")?;
             EpistemicValue::Stale {
                 field_key: spec.key.clone(),
                 observed_cut: spec.observed_cut,
@@ -441,6 +443,10 @@ pub fn assemble_situation_capsule(
             EpistemicValue::Unknown {
                 field_key: spec.key.clone(),
                 reason: "observed_cut_ahead_of_witness".into(),
+            }
+        } else if !spec.present {
+            EpistemicValue::Missing {
+                object_key: spec.key.clone(),
             }
         } else {
             EpistemicValue::Known(spec.value.clone())
@@ -455,7 +461,10 @@ pub fn assemble_situation_capsule(
         ("witness_hash", JsonValue::str_val(&witness_hash)),
         ("live_capture_seq", JsonValue::Int(live_capture_seq_i64)),
         ("live_budget_spent", JsonValue::Int(live_budget_spent_i64)),
-        ("live_budget_available", JsonValue::Int(live_budget_available_i64)),
+        (
+            "live_budget_available",
+            JsonValue::Int(live_budget_available_i64),
+        ),
         ("fields", JsonValue::obj(json_fields)),
     ]);
     let canonical_bytes = doc.to_canonical_string().into_bytes();
@@ -482,13 +491,24 @@ pub fn verify_capsule_receipt(receipt: &SituationCapsuleReceipt) -> bool {
     let Ok(doc) = parse_json(text) else {
         return false;
     };
+    let Some(top) = doc.as_object() else {
+        return false;
+    };
+    if top.len() != 7 || doc.to_canonical_string().as_bytes() != receipt.canonical_bytes.as_slice()
+    {
+        return false;
+    }
     if doc.get("schema").and_then(JsonValue::as_u64) != Some(1)
         || doc.get("witness_seq").and_then(JsonValue::as_u64) != Some(receipt.witness_seq)
-        || doc.get("witness_hash").and_then(JsonValue::as_str) != Some(receipt.witness_hash.as_str())
-        || doc.get("live_capture_seq").and_then(JsonValue::as_u64)
-            != Some(receipt.live_capture_seq)
+        || doc.get("witness_hash").and_then(JsonValue::as_str)
+            != Some(receipt.witness_hash.as_str())
+        || doc.get("live_capture_seq").and_then(JsonValue::as_u64) != Some(receipt.live_capture_seq)
         || doc.get("live_budget_spent").and_then(JsonValue::as_u64)
             != Some(receipt.live_budget_spent)
+        || doc
+            .get("live_budget_available")
+            .and_then(JsonValue::as_u64)
+            .is_none()
     {
         return false;
     }
@@ -499,7 +519,24 @@ pub fn verify_capsule_receipt(receipt: &SituationCapsuleReceipt) -> bool {
         return false;
     }
     for (k, ev) in &receipt.fields {
-        if encoded_fields.get(k) != Some(&ev.to_json()) {
+        let valid_ev = match ev {
+            EpistemicValue::Known(_) => true,
+            EpistemicValue::Missing { object_key } => object_key == k,
+            EpistemicValue::Withheld { field_key } => field_key == k,
+            EpistemicValue::Unknown { field_key, reason } => field_key == k && !reason.is_empty(),
+            EpistemicValue::Stale {
+                field_key,
+                observed_cut,
+                current_cut,
+            } => {
+                field_key == k
+                    && *observed_cut < *current_cut
+                    && *current_cut == receipt.witness_seq
+                    && i64::try_from(*observed_cut).is_ok()
+                    && i64::try_from(*current_cut).is_ok()
+            }
+        };
+        if !valid_ev || encoded_fields.get(k) != Some(&ev.to_json()) {
             return false;
         }
     }
@@ -513,8 +550,8 @@ pub fn run_agt08_agt09_integrated(
     attempt: u64,
 ) -> Result<JsonValue, PlaneError> {
     // 1. `fos-ocvk`: race two child grants against one remaining slice while protecting cleanup & final turn!
-    let mut ledger = BudgetLedger::new(100, 20, 10)
-        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
+    let mut ledger =
+        BudgetLedger::new(100, 20, 10).map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
     // Available slice = 100 - 20 - 10 = 70. Race two 50-unit child carvings!
     let rem_after_c1 = ledger
         .carve_child("child-1", 50)
@@ -624,8 +661,8 @@ pub fn run_agt08_agt09_integrated(
 
     // 4. `fos-iqra`: spend budget WITHOUT advancing Witness -> require fresh live capture while
     //    old receipt `cap1` still reproduces its exact original bytes!
-    let mut cap_ledger = BudgetLedger::new(100, 10, 10)
-        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
+    let mut cap_ledger =
+        BudgetLedger::new(100, 10, 10).map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
     let _ = cap_ledger
         .spend_direct(35)
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;

@@ -2,6 +2,7 @@
 //! `STA.11 G2` (`fos-c2qsh`: `fos-2abt`, `fos-c42v`, `fos-ntyj`) integration tests.
 #![forbid(unsafe_code)]
 
+use depotd::blake3_hex;
 use hosted_plane::anchors::{
     AllowanceLedger, AsOfOutcome, UnknownReason, capture_anchor, export_checkpoint_closure,
     query_as_of, restore_into_fresh_profile, verify_anchor, verify_export_closure,
@@ -9,7 +10,6 @@ use hosted_plane::anchors::{
 use hosted_plane::atlas::HostedAtlas;
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
-use depotd::blake3_hex;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -143,10 +143,27 @@ fn fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons() {
         verify_anchor(&witness, 1, &nul_anchor),
         Err(PlaneError::ChainTampered(ref m)) if m.contains("NUL-containing")
     ));
+    // Malformed anchor with empty cut_hash or live_* table MUST fail closed as ChainTampered
+    // even when cut_seq is out of retention range!
+    let mut live_anchor = anchor.clone();
+    live_anchor.table = "live_kernel_procs".into();
+    live_anchor.cut_hash = String::new();
+    live_anchor.anchor_digest = blake3_hex(
+        format!(
+            "FOS-ANCHOR-V1\0{}\0{}\0{}\0{}",
+            live_anchor.cut_seq, live_anchor.cut_hash, live_anchor.table, live_anchor.result_hash
+        )
+        .as_bytes(),
+    );
+    assert!(matches!(
+        verify_anchor(&witness, 99, &live_anchor),
+        Err(PlaneError::ChainTampered(_))
+    ));
 
     // Regression: HostedAtlas::apply MUST reject hash-chain prev_hash discontinuities!
     let mut bad_records = witness.records().to_vec();
-    bad_records[1].prev_hash = "blake3:0000000000000000000000000000000000000000000000000000000000000000".into();
+    bad_records[1].prev_hash =
+        "blake3:0000000000000000000000000000000000000000000000000000000000000000".into();
     assert!(matches!(
         HostedAtlas::rebuild_from_records(&bad_records),
         Err(PlaneError::ChainTampered(ref m)) if m.contains("hash chain discontinuity")
@@ -164,9 +181,19 @@ fn fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_resto
     let mut witness = HostedWitness::open(&jail, "witness.jsonl").unwrap();
     let mut allowance = AllowanceLedger::replay_from_records(witness.records(), 3);
 
-    assert_eq!(allowance.spend(&mut witness, "spend-1", "agent:a", 2, false).unwrap(), Some(1));
+    assert_eq!(
+        allowance
+            .spend(&mut witness, "spend-1", "agent:a", 2, false)
+            .unwrap(),
+        Some(1)
+    );
     // Spend the LAST allowance unit and lose the reply (`fos-c42v`)!
-    assert_eq!(allowance.spend(&mut witness, "spend-last", "agent:a", 1, true).unwrap(), None);
+    assert_eq!(
+        allowance
+            .spend(&mut witness, "spend-last", "agent:a", 1, true)
+            .unwrap(),
+        None
+    );
     assert_eq!(allowance.remaining(), 0);
 
     // `fos-2abt`: export fixed prefix twice -> byte-for-byte identical!
@@ -190,7 +217,12 @@ fn fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_resto
     // `fos-c42v`: restore strictly from export bytes into a completely fresh profile!
     let mut restored = restore_into_fresh_profile(&e1.canonical_bytes, &restore_root).unwrap();
     let genesis_atlas = HostedAtlas::rebuild_from_records(witness.records()).unwrap();
-    let genesis_digest = blake3_hex(genesis_atlas.to_query_json().to_canonical_string().as_bytes());
+    let genesis_digest = blake3_hex(
+        genesis_atlas
+            .to_query_json()
+            .to_canonical_string()
+            .as_bytes(),
+    );
     assert_eq!(restored.atlas_digest, genesis_digest);
     assert_eq!(restored.allowance.remaining(), 0);
     // Attempting another spend after restore MUST be refused (`AllowanceExhausted`)!
@@ -205,7 +237,10 @@ fn fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_resto
     if let JsonValue::Object(ref mut obj) = extra_digest
         && let Some(JsonValue::Object(digs)) = obj.get_mut("component_digests")
     {
-        digs.insert("rogue_component".into(), JsonValue::str_val("blake3:deadbeef"));
+        digs.insert(
+            "rogue_component".into(),
+            JsonValue::str_val("blake3:deadbeef"),
+        );
     }
     assert!(matches!(
         verify_export_closure(extra_digest.to_canonical_string().as_bytes()),
@@ -217,14 +252,92 @@ fn fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_resto
         Err(PlaneError::InvalidInput(ref m)) if m.contains("i64::MAX")
     ));
 
+    // Regression: extra top-level export fields and non-canonical whitespace MUST fail closed!
+    let mut extra_top = parse_json(std::str::from_utf8(&e1.canonical_bytes).unwrap()).unwrap();
+    if let JsonValue::Object(ref mut obj) = extra_top {
+        obj.insert("rogue_top".into(), JsonValue::str_val("evil"));
+    }
+    assert!(matches!(
+        verify_export_closure(extra_top.to_canonical_string().as_bytes()),
+        Err(PlaneError::ChainTampered(ref m)) if m.contains("UnexpectedExportTopLevelField")
+    ));
+    let mut non_canon = e1.canonical_bytes.clone();
+    non_canon.push(b' ');
+    assert!(matches!(
+        verify_export_closure(&non_canon),
+        Err(PlaneError::ChainTampered(ref m)) if m.contains("NonCanonicalExportBundle")
+    ));
+
+    // Regression: AllowanceLedger idempotency conflict (different principal or units),
+    // cumulative spent_units > i64::MAX, unfiltered non-allowance OpCommit, and unresolved
+    // OpIntent MUST all fail closed!
+    assert!(matches!(
+        allowance.spend(&mut witness, "spend-1", "agent:mallory", 2, false),
+        Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceOpIdConflict")
+    ));
+    assert!(matches!(
+        allowance.spend(&mut witness, "spend-1", "agent:a", 99, false),
+        Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceOpIdConflict")
+    ));
+    let mut max_ledger = AllowanceLedger::replay_from_records(&[], u64::MAX);
+    let max_root = temp_profile("sta11-max");
+    let max_jail = ProfileJail::open(&max_root).unwrap();
+    let mut max_w = HostedWitness::open(&max_jail, "witness.jsonl").unwrap();
+    assert!(
+        max_ledger
+            .spend(&mut max_w, "max-1", "agent:a", i64::MAX as u64, false)
+            .is_ok()
+    );
+    assert!(matches!(
+        max_ledger.spend(&mut max_w, "max-2", "agent:a", 1, false),
+        Err(PlaneError::InvalidInput(ref m)) if m.contains("i64::MAX")
+    ));
+    // Unrelated OpCommit with `allowance_units` must NOT poison AllowanceLedger, while an
+    // uncommitted `allowance.spend` OpIntent MUST block blind re-spend on replay!
+    max_w
+        .append(
+            "unrelated-op",
+            "agent:a",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("other.op")),
+                ("allowance_units", JsonValue::Int(0)),
+            ]),
+        )
+        .unwrap();
+    max_w
+        .append(
+            "dangling-intent",
+            "agent:a",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("allowance.spend")),
+                ("allowance_units", JsonValue::Int(1)),
+            ]),
+        )
+        .unwrap();
+    let mut replayed_max = AllowanceLedger::replay_from_records(max_w.records(), u64::MAX);
+    assert!(!replayed_max.settled_ops.contains("unrelated-op"));
+    assert!(matches!(
+        replayed_max.spend(&mut max_w, "dangling-intent", "agent:a", 1, false),
+        Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceIntentUnresolved")
+    ));
+    // Export with overspent allowance MUST be refused by verify_export_closure!
+    let overspent_exp = export_checkpoint_closure(&witness, witness.head_seq(), 1).unwrap();
+    assert!(matches!(
+        verify_export_closure(&overspent_exp.canonical_bytes),
+        Err(PlaneError::ChainTampered(ref m)) if m.contains("AllowanceLedgerOverspentOrOverflow")
+    ));
+    let _ = fs::remove_dir_all(&max_root);
+
     let _ = fs::remove_dir_all(&src_root);
     let _ = fs::remove_dir_all(&restore_root);
 }
 
 #[test]
 fn fos_2s7k_fos_ntyj_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {

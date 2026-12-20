@@ -5,7 +5,9 @@
 
 use crate::atlas::HostedAtlas;
 use crate::json::{JsonValue, parse_json};
-use crate::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
+use crate::witness::{
+    GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
+};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
@@ -134,9 +136,8 @@ pub fn query_as_of(
     let prefix_len = cut_seq as usize;
     let atlas = HostedAtlas::rebuild_from_records(&witness.records()[..prefix_len])?;
     let view_json = atlas.to_query_json();
-    let result_hash = blake3_hex(
-        format!("FOS-ASOF-V1\0{table}\0{}", view_json.to_canonical_string()).as_bytes(),
-    );
+    let result_hash =
+        blake3_hex(format!("FOS-ASOF-V1\0{table}\0{}", view_json.to_canonical_string()).as_bytes());
     Ok(AsOfOutcome::Verified {
         cut_seq,
         cut_hash,
@@ -184,6 +185,9 @@ pub fn verify_anchor(
     anchor: &EvidenceAnchor,
 ) -> Result<AsOfOutcome, PlaneError> {
     if anchor.table.is_empty()
+        || anchor.cut_hash.is_empty()
+        || anchor.result_hash.is_empty()
+        || anchor.table.starts_with("live_")
         || anchor.table.contains('\0')
         || anchor.cut_hash.contains('\0')
         || anchor.result_hash.contains('\0')
@@ -234,24 +238,50 @@ pub struct AllowanceLedger {
     pub granted_units: u64,
     pub spent_units: u64,
     pub settled_ops: BTreeSet<String>,
+    settled_details: BTreeMap<String, (String, u64)>,
+    pending_intents: BTreeMap<String, (String, u64)>,
 }
 
 impl AllowanceLedger {
     pub fn replay_from_records(records: &[WitnessRecord], granted_units: u64) -> Self {
         let mut spent = 0u64;
         let mut settled = BTreeSet::new();
+        let mut settled_details = BTreeMap::new();
+        let mut pending_intents = BTreeMap::new();
         for rec in records {
-            if rec.kind == WitnessKind::OpCommit
-                && let Some(units) = rec.payload.get("allowance_units").and_then(|v| v.as_u64())
-                && settled.insert(rec.op_id.clone())
-            {
-                spent = spent.saturating_add(units);
+            if rec.payload.get("method").and_then(JsonValue::as_str) != Some("allowance.spend") {
+                continue;
+            }
+            let Some(units) = rec
+                .payload
+                .get("allowance_units")
+                .and_then(JsonValue::as_u64)
+            else {
+                continue;
+            };
+            if units == 0 {
+                continue;
+            }
+            match rec.kind {
+                WitnessKind::OpIntent if !settled.contains(&rec.op_id) => {
+                    pending_intents
+                        .entry(rec.op_id.clone())
+                        .or_insert_with(|| (rec.principal.clone(), units));
+                }
+                WitnessKind::OpCommit if settled.insert(rec.op_id.clone()) => {
+                    spent = spent.saturating_add(units);
+                    pending_intents.remove(&rec.op_id);
+                    settled_details.insert(rec.op_id.clone(), (rec.principal.clone(), units));
+                }
+                _ => {}
             }
         }
         Self {
             granted_units,
             spent_units: spent,
             settled_ops: settled,
+            settled_details,
+            pending_intents,
         }
     }
 
@@ -267,8 +297,18 @@ impl AllowanceLedger {
         units: u64,
         drop_reply: bool,
     ) -> Result<Option<u64>, PlaneError> {
-        if self.settled_ops.contains(op_id) {
+        if let Some((orig_principal, orig_units)) = self.settled_details.get(op_id) {
+            if orig_principal != principal || *orig_units != units {
+                return Err(PlaneError::InvalidInput(format!(
+                    "AllowanceOpIdConflict: op_id `{op_id}` already settled with different principal or units"
+                )));
+            }
             return Ok(Some(self.remaining()));
+        }
+        if self.pending_intents.contains_key(op_id) {
+            return Err(PlaneError::InvalidInput(format!(
+                "AllowanceIntentUnresolved: op_id `{op_id}` has an uncommitted intent"
+            )));
         }
         if units == 0 || units > self.remaining() {
             return Err(PlaneError::InvalidInput(format!(
@@ -277,6 +317,11 @@ impl AllowanceLedger {
             )));
         }
         let units_i64 = u64_to_json_i64(units, "allowance_units")?;
+        let next_spent = self
+            .spent_units
+            .checked_add(units)
+            .ok_or_else(|| PlaneError::InvalidInput("spent_units overflow".into()))?;
+        let _ = u64_to_json_i64(next_spent, "spent_units")?;
         witness.append(
             op_id,
             principal,
@@ -296,8 +341,10 @@ impl AllowanceLedger {
                 ("effect_result", JsonValue::str_val("allowance_spent")),
             ]),
         )?;
-        self.spent_units = self.spent_units.saturating_add(units);
+        self.spent_units = next_spent;
         self.settled_ops.insert(op_id.to_string());
+        self.settled_details
+            .insert(op_id.to_string(), (principal.to_string(), units));
         if drop_reply {
             Ok(None)
         } else {
@@ -306,11 +353,7 @@ impl AllowanceLedger {
     }
 
     pub fn to_json(&self) -> JsonValue {
-        let ops: Vec<JsonValue> = self
-            .settled_ops
-            .iter()
-            .map(JsonValue::str_val)
-            .collect();
+        let ops: Vec<JsonValue> = self.settled_ops.iter().map(JsonValue::str_val).collect();
         JsonValue::obj(vec![
             ("granted_units", JsonValue::Int(self.granted_units as i64)),
             ("spent_units", JsonValue::Int(self.spent_units as i64)),
@@ -320,11 +363,8 @@ impl AllowanceLedger {
     }
 }
 
-pub const EXPORT_REQUIRED_COMPONENTS: [&str; 3] = [
-    "witness_segment",
-    "atlas_checkpoint",
-    "allowance_ledger",
-];
+pub const EXPORT_REQUIRED_COMPONENTS: [&str; 3] =
+    ["witness_segment", "atlas_checkpoint", "allowance_ledger"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedExportClosure {
@@ -406,11 +446,37 @@ pub fn export_checkpoint_closure(
 /// Independently verify an exported checkpoint closure byte buffer (`fos-2abt`).
 /// Fails closed if ANY referenced component is missing, altered, or inconsistent with replay.
 pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, PlaneError> {
+    const ALLOWED_TOP_KEYS: [&str; 7] = [
+        "schema",
+        "prefix_seq",
+        "head_hash",
+        "granted_units",
+        "component_digests",
+        "closure_digest",
+        "components",
+    ];
     let text = std::str::from_utf8(raw_bytes)
         .map_err(|_| PlaneError::InvalidInput("export bundle is not valid utf-8".into()))?;
     let doc = parse_json(text).map_err(PlaneError::InvalidInput)?;
+    let Some(top_map) = doc.as_object() else {
+        return Err(PlaneError::InvalidInput(
+            "export bundle must be a json object".into(),
+        ));
+    };
+    for k in top_map.keys() {
+        if !ALLOWED_TOP_KEYS.contains(&k.as_str()) {
+            return Err(PlaneError::ChainTampered(format!(
+                "UnexpectedExportTopLevelField: {k}"
+            )));
+        }
+    }
+    if raw_bytes != doc.to_canonical_string().as_bytes() {
+        return Err(PlaneError::ChainTampered("NonCanonicalExportBundle".into()));
+    }
     if doc.get("schema").and_then(|v| v.as_u64()) != Some(1) {
-        return Err(PlaneError::InvalidInput("unsupported export schema version".into()));
+        return Err(PlaneError::InvalidInput(
+            "unsupported export schema version".into(),
+        ));
     }
     let prefix_seq = doc
         .get("prefix_seq")
@@ -458,7 +524,9 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
             }
         }
     } else {
-        return Err(PlaneError::InvalidInput("components must be an object".into()));
+        return Err(PlaneError::InvalidInput(
+            "components must be an object".into(),
+        ));
     }
 
     // Check every required referenced component exists AND matches its digest!
@@ -483,9 +551,18 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
     }
 
     let recomputed_comp_obj = JsonValue::obj(vec![
-        ("allowance_ledger", JsonValue::str_val(&verified_digests["allowance_ledger"])),
-        ("atlas_checkpoint", JsonValue::str_val(&verified_digests["atlas_checkpoint"])),
-        ("witness_segment", JsonValue::str_val(&verified_digests["witness_segment"])),
+        (
+            "allowance_ledger",
+            JsonValue::str_val(&verified_digests["allowance_ledger"]),
+        ),
+        (
+            "atlas_checkpoint",
+            JsonValue::str_val(&verified_digests["atlas_checkpoint"]),
+        ),
+        (
+            "witness_segment",
+            JsonValue::str_val(&verified_digests["witness_segment"]),
+        ),
     ]);
     let recomputed_closure = blake3_hex(
         format!(
@@ -501,7 +578,11 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
     // Parse Witness segment and independently verify hash chain from GENESIS_HASH!
     let ws_arr = match components.get("witness_segment") {
         Some(JsonValue::Array(arr)) => arr,
-        _ => return Err(PlaneError::ChainTampered("witness_segment not array".into())),
+        _ => {
+            return Err(PlaneError::ChainTampered(
+                "witness_segment not array".into(),
+            ));
+        }
     };
     if ws_arr.len() as u64 != prefix_seq {
         return Err(PlaneError::ChainTampered(format!(
@@ -520,20 +601,41 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
 
     // Independently rebuild Atlas & AllowanceLedger from the verified Witness prefix!
     let replayed_atlas = HostedAtlas::rebuild_from_records(&records)?;
-    let replayed_atlas_digest = blake3_hex(replayed_atlas.to_query_json().to_canonical_string().as_bytes());
+    let replayed_atlas_digest = blake3_hex(
+        replayed_atlas
+            .to_query_json()
+            .to_canonical_string()
+            .as_bytes(),
+    );
     if !ct_eq(
         replayed_atlas_digest.as_bytes(),
         verified_digests["atlas_checkpoint"].as_bytes(),
     ) {
-        return Err(PlaneError::ChainTampered("AtlasCheckpointReplayMismatch".into()));
+        return Err(PlaneError::ChainTampered(
+            "AtlasCheckpointReplayMismatch".into(),
+        ));
     }
     let replayed_allowance = AllowanceLedger::replay_from_records(&records, granted_units);
-    let replayed_al_digest = blake3_hex(replayed_allowance.to_json().to_canonical_string().as_bytes());
+    if replayed_allowance.spent_units > granted_units
+        || u64_to_json_i64(replayed_allowance.spent_units, "spent_units").is_err()
+    {
+        return Err(PlaneError::ChainTampered(
+            "AllowanceLedgerOverspentOrOverflow".into(),
+        ));
+    }
+    let replayed_al_digest = blake3_hex(
+        replayed_allowance
+            .to_json()
+            .to_canonical_string()
+            .as_bytes(),
+    );
     if !ct_eq(
         replayed_al_digest.as_bytes(),
         verified_digests["allowance_ledger"].as_bytes(),
     ) {
-        return Err(PlaneError::ChainTampered("AllowanceLedgerReplayMismatch".into()));
+        return Err(PlaneError::ChainTampered(
+            "AllowanceLedgerReplayMismatch".into(),
+        ));
     }
 
     Ok(VerifiedExportClosure {
@@ -581,7 +683,9 @@ pub fn restore_into_fresh_profile(
     let allowance = AllowanceLedger::replay_from_records(witness.records(), verified.granted_units);
     let atlas_digest = blake3_hex(atlas.to_query_json().to_canonical_string().as_bytes());
     if atlas_digest != verified.atlas_digest {
-        return Err(PlaneError::ChainTampered("restored Atlas digest mismatch".into()));
+        return Err(PlaneError::ChainTampered(
+            "restored Atlas digest mismatch".into(),
+        ));
     }
     Ok(RestoredProfile {
         witness,
@@ -686,7 +790,12 @@ pub fn run_sta10_sta11_integrated(
     // 4. `fos-c42v`: restore from exports alone into fresh profile -> matches genesis replay & prevents 2nd spend!
     let mut restored = restore_into_fresh_profile(&exp1.canonical_bytes, &restore_dir)?;
     let genesis_atlas = HostedAtlas::rebuild_from_records(witness.records())?;
-    let genesis_digest = blake3_hex(genesis_atlas.to_query_json().to_canonical_string().as_bytes());
+    let genesis_digest = blake3_hex(
+        genesis_atlas
+            .to_query_json()
+            .to_canonical_string()
+            .as_bytes(),
+    );
     let second_spend_blocked = matches!(
         restored.allowance.spend(&mut restored.witness, "op-allow-extra", "agent:alpha", 1, false),
         Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceExhausted")
@@ -706,8 +815,14 @@ pub fn run_sta10_sta11_integrated(
         ("fos_ppr6", JsonValue::Bool(ppr6_ok)),
         ("fos_2abt", JsonValue::Bool(abt2_ok)),
         ("fos_c42v", JsonValue::Bool(c42v_ok)),
-        ("export_closure_digest", JsonValue::str_val(&exp1.closure_digest)),
-        ("restored_atlas_digest", JsonValue::str_val(&restored.atlas_digest)),
+        (
+            "export_closure_digest",
+            JsonValue::str_val(&exp1.closure_digest),
+        ),
+        (
+            "restored_atlas_digest",
+            JsonValue::str_val(&restored.atlas_digest),
+        ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
 }

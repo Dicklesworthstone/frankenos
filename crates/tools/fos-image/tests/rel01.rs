@@ -162,7 +162,10 @@ fn fos_ed25519_rfc8032_vectors_and_kernel_crypto_cross_verify() {
     };
     let enc1 = encode_bootfs(&[e_a.clone(), e_b.clone()]).unwrap();
     let enc2 = encode_bootfs(&[e_b, e_a]).unwrap();
-    assert_eq!(enc1, enc2, "bootfs encoding must be order-independent and timestamp-free");
+    assert_eq!(
+        enc1, enc2,
+        "bootfs encoding must be order-independent and timestamp-free"
+    );
     assert_eq!(decode_bootfs(&enc1).unwrap().len(), 2);
     check_archive_interop();
     assert!(matches!(
@@ -1724,11 +1727,18 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
         .unwrap();
     assert_eq!(
         installed
-            .write_staged_slot(&mut disk_bytes, &owner, &img_b.image_bytes, img_b.envelope_sha256)
+            .write_staged_slot(
+                &mut disk_bytes,
+                &owner,
+                &img_b.image_bytes,
+                img_b.envelope_sha256
+            )
             .unwrap(),
         SlotId::SlotB
     );
-    owner.arm_trial(77, 2, Default::default(), None, 15).unwrap();
+    owner
+        .arm_trial(77, 2, Default::default(), None, 15)
+        .unwrap();
     let gpt = validate_gpt_image(&disk_bytes).unwrap();
     let cold_part = gpt.partition("COLD-JOURNAL").unwrap();
     let cold_range = cold_part.byte_offset()..cold_part.byte_offset() + cold_part.byte_len();
@@ -1736,9 +1746,13 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
 
     let decode_active_journal = |raw_disk: &[u8], expected_gen: u64| {
         let part = &raw_disk[cold_range.clone()];
-        let off = if expected_gen.is_multiple_of(2) { 0 } else { 8192 };
-        let j = ColdUpdateJournal::decode_segment(&part[off..off + 512], &TEST_JOURNAL_KEY)
-            .unwrap();
+        let off = if expected_gen.is_multiple_of(2) {
+            0
+        } else {
+            8192
+        };
+        let j =
+            ColdUpdateJournal::decode_segment(&part[off..off + 512], &TEST_JOURNAL_KEY).unwrap();
         assert_eq!(j.generation, expected_gen);
         j
     };
@@ -1746,7 +1760,8 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     // 2. Multi-boot trial debit cycle (boots 1..=3 debit 3->2->1->0, boot 4 auto-rolls back to SLOT-A).
     let mut budget = AllocBudget::unlimited();
     let mut sim = SimDisk::<512>::try_new(gpt.total_sectors, &mut budget).unwrap();
-    sim.write_blocks(0, disk_bytes.as_chunks::<512>().0).unwrap();
+    sim.write_blocks(0, disk_bytes.as_chunks::<512>().0)
+        .unwrap();
     let mut observed = vec![0u8; disk_bytes.len()];
     let mut cur_journal = decode_active_journal(&disk_bytes, 2);
     assert_eq!(cur_journal.state, JournalState::Trial);
@@ -1779,7 +1794,8 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
                 ab_mode: true,
             })
         );
-        sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+        sim.read_blocks(0, observed.as_chunks_mut::<512>().0)
+            .unwrap();
         let persisted = decode_active_journal(&observed, expected_gen);
         // Verify bit-for-bit interop with fos-image's own ColdUpdateJournal::debit_attempt_before_launch!
         let mut reference = cur_journal.clone();
@@ -1804,9 +1820,14 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
         img_a.layout_identity,
     );
     let sel_exhausted = QemuSelection::parse(&wire_exhausted, isa).unwrap();
-    let (_, _, _, summary) =
-        boot_volumes_with_slot(&mut sim, None, Some(&sel_exhausted), &mut budget, |_| Ok(()))
-            .unwrap();
+    let (_, _, _, summary) = boot_volumes_with_slot(
+        &mut sim,
+        None,
+        Some(&sel_exhausted),
+        &mut budget,
+        |_| Ok(()),
+    )
+    .unwrap();
     assert_eq!(
         summary,
         Some(VerifiedSlotSummary {
@@ -1819,7 +1840,8 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
             ab_mode: true,
         })
     );
-    sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+    sim.read_blocks(0, observed.as_chunks_mut::<512>().0)
+        .unwrap();
     let rolled = decode_active_journal(&observed, 6);
     assert_eq!(rolled.state, JournalState::Idle);
     assert_eq!(rolled.committed_slot, SlotId::SlotA);
@@ -1853,14 +1875,16 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
             ab_mode: true,
         })
     );
-    sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+    sim.read_blocks(0, observed.as_chunks_mut::<512>().0)
+        .unwrap();
     assert_eq!(observed[cold_range.clone()], before_idle);
 
     // 3. Corrupt SLOT-B during an active Trial (rem=3): immediate rollback to SLOT-A!
     let mut corrupt_disk = disk_bytes.clone();
     let slot_b_off = gpt.partition("SLOT-B").unwrap().byte_offset();
     corrupt_disk[slot_b_off + DEFAULT_PAYLOAD_OFFSET as usize] ^= 0x01;
-    sim.write_blocks(0, corrupt_disk.as_chunks::<512>().0).unwrap();
+    sim.write_blocks(0, corrupt_disk.as_chunks::<512>().0)
+        .unwrap();
     let armed_journal = decode_active_journal(&disk_bytes, 2);
     let wire_armed = encode_raw03(
         &disk_bytes,
@@ -1884,7 +1908,8 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
             ab_mode: true,
         })
     );
-    sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+    sim.read_blocks(0, observed.as_chunks_mut::<512>().0)
+        .unwrap();
     let rolled_corrupt = decode_active_journal(&observed, 3);
     assert_eq!(rolled_corrupt.state, JournalState::Idle);
     assert_eq!(rolled_corrupt.committed_slot, SlotId::SlotA);
@@ -1895,7 +1920,8 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     let slot_a_off = gpt.partition("SLOT-A").unwrap().byte_offset();
     let mut both_corrupt = corrupt_disk.clone();
     both_corrupt[slot_a_off + DEFAULT_PAYLOAD_OFFSET as usize] ^= 0x01;
-    sim.write_blocks(0, both_corrupt.as_chunks::<512>().0).unwrap();
+    sim.write_blocks(0, both_corrupt.as_chunks::<512>().0)
+        .unwrap();
     assert_eq!(
         boot_volumes_with_slot(&mut sim, None, Some(&sel_armed), &mut budget, |_| {
             panic!("corrupt fallback reached write admission")
@@ -1904,7 +1930,8 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
         "raw_digest"
     );
     // 4b. Missing candidate_envelope on Trial -> raw_selection before any write.
-    sim.write_blocks(0, disk_bytes.as_chunks::<512>().0).unwrap();
+    sim.write_blocks(0, disk_bytes.as_chunks::<512>().0)
+        .unwrap();
     let wire_no_cand = encode_raw03(
         &disk_bytes,
         &armed_journal,
@@ -1928,7 +1955,8 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
         .unwrap_err(),
         "raw_journal_write"
     );
-    sim.read_blocks(0, observed.as_chunks_mut::<512>().0).unwrap();
+    sim.read_blocks(0, observed.as_chunks_mut::<512>().0)
+        .unwrap();
     assert_eq!(observed[cold_range.clone()], disk_bytes[cold_range.clone()]);
     // 4d. Floor above journal floor -> raw_selection.
     let mut high_floor = wire_armed.clone();
@@ -1944,7 +1972,8 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     // 4e. Tampered journal MAC -> raw_mac.
     let mut bad_mac_disk = disk_bytes.clone();
     bad_mac_disk[cold_part.byte_offset() + 480] ^= 0x01;
-    sim.write_blocks(0, bad_mac_disk.as_chunks::<512>().0).unwrap();
+    sim.write_blocks(0, bad_mac_disk.as_chunks::<512>().0)
+        .unwrap();
     assert_eq!(
         boot_volumes_with_slot(&mut sim, None, Some(&sel_armed), &mut budget, |_| {
             panic!("tampered MAC reached write admission")
@@ -2025,8 +2054,9 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
         .unwrap()
         .clone();
     let dst_sb = ex_gpt.partition("SLOT-B").unwrap().clone();
-    ex_disk[dst_sb.byte_offset()..dst_sb.byte_offset() + dst_sb.byte_len()]
-        .copy_from_slice(&ex_b.image_bytes[src_sa.byte_offset()..src_sa.byte_offset() + src_sa.byte_len()]);
+    ex_disk[dst_sb.byte_offset()..dst_sb.byte_offset() + dst_sb.byte_len()].copy_from_slice(
+        &ex_b.image_bytes[src_sa.byte_offset()..src_sa.byte_offset() + src_sa.byte_len()],
+    );
     let ex_cold = ex_gpt.partition("COLD-JOURNAL").unwrap();
     let ex_cold_range = ex_cold.byte_offset()..ex_cold.byte_offset() + ex_cold.byte_len();
     let mut ex_journal = ColdUpdateJournal::new_idle(SlotId::SlotA, ex_a.payload_sha256, 2);
@@ -2056,7 +2086,12 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     );
     assert_eq!(
         QemuSelection::parse_with_root(
-            &grant_raw03(&base_ex_wire, &root_seed, isa, public_key_from_seed(&TEST_SEED)),
+            &grant_raw03(
+                &base_ex_wire,
+                &root_seed,
+                isa,
+                public_key_from_seed(&TEST_SEED)
+            ),
             isa,
             Some(root_pub),
         )
@@ -2083,8 +2118,10 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     // Valid Trial -> extracts SLOT-B's /sbin/init!
     sim.write_blocks(0, ex_disk.as_chunks::<512>().0).unwrap();
     let (_, _, init, summary) =
-        boot_volumes_with_slot(&mut sim, None, Some(&granted_ex_sel), &mut budget, |_| Ok(()))
-            .unwrap();
+        boot_volumes_with_slot(&mut sim, None, Some(&granted_ex_sel), &mut budget, |_| {
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(init, Some(SealedProgram::Init(init_b)));
     assert_eq!(summary.unwrap().slot, 2);
 
@@ -2092,8 +2129,10 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     ex_disk[dst_sb.byte_offset() + DEFAULT_PAYLOAD_OFFSET as usize] ^= 0x01;
     sim.write_blocks(0, ex_disk.as_chunks::<512>().0).unwrap();
     let (_, _, init, summary) =
-        boot_volumes_with_slot(&mut sim, None, Some(&granted_ex_sel), &mut budget, |_| Ok(()))
-            .unwrap();
+        boot_volumes_with_slot(&mut sim, None, Some(&granted_ex_sel), &mut budget, |_| {
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(init, Some(SealedProgram::Init(init_a)));
     assert_eq!(
         summary,
@@ -2192,7 +2231,8 @@ fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
     );
 
     // Arm valid trial requiring k=2 healthy boots across 3 total attempts.
-    j.arm_trial(7, SlotId::SlotB, img_b.payload_sha256, 3, 2).unwrap();
+    j.arm_trial(7, SlotId::SlotB, img_b.payload_sha256, 3, 2)
+        .unwrap();
     j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
 
     // Attempt 1 debited BEFORE launch -> remaining=2, healthy_credits=0; credit boot 1 -> NOT committed yet!
@@ -2221,7 +2261,10 @@ fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
     assert!(rec.journal.outstanding_boot);
 
     // Credit 1st healthy boot -> not committed yet (needs k=2)!
-    assert!(!j.credit_healthy_boot(7, img_b.payload_sha256, true).unwrap());
+    assert!(
+        !j.credit_healthy_boot(7, img_b.payload_sha256, true)
+            .unwrap()
+    );
     assert_eq!(j.state, JournalState::Trial);
     assert_eq!(j.committed_slot, SlotId::SlotA);
     j.write_to_partition(&mut jpart, &TEST_JOURNAL_KEY).unwrap();
@@ -2299,7 +2342,13 @@ fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
 fn armed_engine() -> UpdateEngine {
     let manifest = |payload: &[u8]| {
         SignedSlotManifest::create_signed(
-            "v1", "trial", payload, 7, false, FormatTable::v1(), &TEST_SEED,
+            "v1",
+            "trial",
+            payload,
+            7,
+            false,
+            FormatTable::v1(),
+            &TEST_SEED,
         )
     };
     let mut engine = UpdateEngine::bootstrap(
@@ -2314,8 +2363,12 @@ fn armed_engine() -> UpdateEngine {
     .unwrap();
     let candidate = manifest(b"B");
     let index = SignedChannelIndex::create_signed("lab", &candidate, 10, 20, &TEST_SEED);
-    engine.stage_inactive_slot(&index, candidate, b"B", 15, 1, None).unwrap();
-    engine.arm_trial(42, 2, Default::default(), None, 15).unwrap();
+    engine
+        .stage_inactive_slot(&index, candidate, b"B", 15, 1, None)
+        .unwrap();
+    engine
+        .arm_trial(42, 2, Default::default(), None, 15)
+        .unwrap();
     engine
 }
 
@@ -2707,8 +2760,11 @@ fn check_generation_limit() {
     let health =
         WarmHealthDeclaration::create(&[8; 32], 42, boot_id, SlotId::SlotB, sha256(b"B"), 90);
     engine.submit_health_declaration(health, None).unwrap();
-    // Credit plus debit is one publication. The final generation is usable.
-    engine.loader_select_and_boot(200, false).unwrap();
+    let BootResult::LaunchedTrial { boot_id: boot2, .. } =
+        engine.loader_select_and_boot(200, false).unwrap()
+    else {
+        panic!("expected second trial boot");
+    };
     let last = engine.recover_cold().unwrap();
     assert_eq!(
         (
@@ -2718,6 +2774,20 @@ fn check_generation_limit() {
         ),
         (u64::MAX, 1, 1)
     );
+    // Regression: submitting health when generation is exhausted MUST fail closed on
+    // every retry without poisoning `pending_warm_health` into `DuplicateIgnored`!
+    let health2 =
+        WarmHealthDeclaration::create(&[8; 32], 42, boot2, SlotId::SlotB, sha256(b"B"), 190);
+    assert_eq!(
+        engine.submit_health_declaration(health2.clone(), None),
+        Err(UpdateError::Journal(JournalError::GenerationExhausted))
+    );
+    assert_eq!(engine.pending_warm_health, None);
+    assert_eq!(
+        engine.submit_health_declaration(health2, None),
+        Err(UpdateError::Journal(JournalError::GenerationExhausted))
+    );
+    assert_eq!(engine.pending_warm_health, None);
     let before = engine.clone();
     assert_eq!(
         engine.loader_select_and_boot(300, false),
@@ -2735,7 +2805,8 @@ fn check_cold_cuts() {
     let BootResult::LaunchedTrial { boot_id, .. } = first else {
         panic!("expected a first trial launch");
     };
-    let health = |id| WarmHealthDeclaration::create(&[8; 32], 42, id, SlotId::SlotB, sha256(b"B"), 90);
+    let health =
+        |id| WarmHealthDeclaration::create(&[8; 32], 42, id, SlotId::SlotB, sha256(b"B"), 90);
     engine
         .submit_health_declaration(health(boot_id), None)
         .unwrap();
@@ -2757,7 +2828,12 @@ fn check_cold_cuts() {
     ]) {
         let j = state.recover_cold().unwrap();
         assert_eq!(
-            (j.generation, j.committed_slot, j.remaining_attempts, j.healthy_credits),
+            (
+                j.generation,
+                j.committed_slot,
+                j.remaining_attempts,
+                j.healthy_credits
+            ),
             (generation, slot, remaining, credits)
         );
     }
@@ -2770,13 +2846,15 @@ fn check_cold_cuts() {
         let spare = 8192 - off;
         let sector = |start| start..start + 512;
         assert_eq!(
-            before.cold_partition[sector(spare)], after.cold_partition[sector(spare)],
+            before.cold_partition[sector(spare)],
+            after.cold_partition[sector(spare)],
             "active sector overwritten at step {step}"
         );
         let new = &after.cold_partition[sector(off)];
         let mut disk = SimulatedBlockDevice::new(1, 512 + 28, BlockFaultPlan::default());
         let header = disk.raw_sector(0).unwrap().len() - disk.payload_capacity();
-        disk.write_block(0, &before.cold_partition[sector(off)]).unwrap();
+        disk.write_block(0, &before.cold_partition[sector(off)])
+            .unwrap();
         disk.flush().unwrap();
         disk.write_block(0, new).unwrap();
         for cut in 0..=512 {
@@ -2790,18 +2868,25 @@ fn check_cold_cuts() {
                 let mut reboot = owner.clone();
                 reboot.cold_partition.clone_from(&media);
                 let (generation, digest) = owner.cold_selector();
-                let loader = fos_boot::cold::recover(&media, &TEST_JOURNAL_KEY, generation, digest, 7);
+                let loader =
+                    fos_boot::cold::recover(&media, &TEST_JOURNAL_KEY, generation, digest, 7);
                 let host = reboot.recover_cold();
                 let context = || format!("step={step} cut={cut} generation={generation}");
                 if available {
                     let expected = owner.recover_cold().unwrap();
                     assert_eq!(host, Ok(expected.clone()), "host {}", context());
                     assert_eq!(
-                        loader, Ok(&expected.encode_segment(&TEST_JOURNAL_KEY)),
-                        "loader {}", context()
+                        loader,
+                        Ok(&expected.encode_segment(&TEST_JOURNAL_KEY)),
+                        "loader {}",
+                        context()
                     );
                 } else {
-                    assert!(host.is_err() && loader.is_err(), "resurrected debit {}", context());
+                    assert!(
+                        host.is_err() && loader.is_err(),
+                        "resurrected debit {}",
+                        context()
+                    );
                 }
             }
         }
@@ -2813,7 +2898,13 @@ fn check_cold_cuts() {
     let armed_check = armed_engine();
     let (sel_gen, sel_digest) = armed_check.cold_selector();
     assert_eq!(
-        fos_boot::cold::recover(&armed_check.cold_partition, &TEST_JOURNAL_KEY, 0, sel_digest, 7),
+        fos_boot::cold::recover(
+            &armed_check.cold_partition,
+            &TEST_JOURNAL_KEY,
+            0,
+            sel_digest,
+            7
+        ),
         Err("reason=journal_generation")
     );
     let mut wrong_digest = sel_digest;
@@ -2862,8 +2953,8 @@ fn check_cold_cuts() {
 
 #[test]
 fn fos_y6wn_fos_lax0_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {

@@ -21,14 +21,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The sealed credential state, beside the vault's Witness log (`fos-k378y`).
 const CUSTODY_FILE: &str = "secrets-custody.sealed";
 const CUSTODY_KDF_CONTEXT: &str = "FrankenOS hosted-plane SEC.05 sealed custody v1";
 /// Witness method that commits the profile's custody salt before the first seal.
 const CUSTODY_BIND: &str = "secret.custody_bind";
+static CUSTODY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Key for the sealed state. Exists only while some unlock in this process
 /// either restored the state or found a profile that never held a credential.
@@ -218,7 +220,15 @@ pub enum SecretError {
 
 impl fmt::Display for SecretError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::DestinationNotAuthorized { .. } => {
+                write!(f, "destination not authorized for credential reference")
+            }
+            Self::SessionBindingMismatch { .. } => {
+                write!(f, "session binding mismatch for credential reference")
+            }
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 
@@ -290,6 +300,13 @@ impl SecretsVault {
         self.record_audit_raw(actor, method, &safe_summary)
     }
 
+    fn validate_actor(actor: &str) -> Result<(), SecretError> {
+        if actor.is_empty() || actor.contains('\0') {
+            return Err(SecretError::Witness("invalid_actor".into()));
+        }
+        Ok(())
+    }
+
     fn validate_secret_id(secret_id: &str) -> Result<(), SecretError> {
         if secret_id.is_empty()
             || secret_id
@@ -297,6 +314,17 @@ impl SecretsVault {
                 .any(|c| c.is_control() || c.is_whitespace() || c == ':')
         {
             return Err(SecretError::Witness("invalid_secret_id".into()));
+        }
+        Ok(())
+    }
+
+    fn validate_zone_id(zone_id: &str) -> Result<(), SecretError> {
+        if zone_id.is_empty()
+            || zone_id
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == ':')
+        {
+            return Err(SecretError::Witness("invalid_zone_id".into()));
         }
         Ok(())
     }
@@ -338,6 +366,7 @@ impl SecretsVault {
         // Drop and zeroize in-memory secret material and ephemeral credential refs across reboot.
         self.secrets.clear();
         self.refs.clear();
+        self.tightened_egress_zones.clear();
     }
 
     /// Operator unlock (`fos-o8t7`, `fos-pio9`): validates operator role and
@@ -348,44 +377,54 @@ impl SecretsVault {
         let VaultRole::OperatorUnlock { operator_id } = role else {
             return Err(SecretError::OperatorRoleRequired);
         };
+        Self::validate_actor(operator_id)?;
         if !ct_eq_str(
             &blake3_hex(passphrase.as_bytes()),
             &self.operator_passphrase_digest,
         ) {
             return Err(SecretError::InvalidOperatorPassphrase);
         }
-        self.unlocked_by = Some(operator_id.clone());
         match self.evaluate_seal() {
             Ok(()) => {
-                if let Err(reason) = self.restore_custody(passphrase) {
-                    self.unlocked_by = None;
-                    self.sealed_available = false;
-                    self.record_audit(
-                        operator_id,
-                        "secret.unlock_denied",
-                        &format!("custody_unavailable:{reason}"),
-                    )?;
-                    return Err(SecretError::Witness(format!(
-                        "custody_unavailable:{reason}"
-                    )));
-                }
-                self.sealed_available = true;
-                self.seal_denial_reason = None;
+                let restored = match self.prepare_restore_custody(passphrase) {
+                    Ok(restored) => restored,
+                    Err(reason) => {
+                        self.unlocked_by = None;
+                        self.sealed_available = false;
+                        self.record_audit(
+                            operator_id,
+                            "secret.unlock_denied",
+                            &format!("custody_unavailable:{reason}"),
+                        )?;
+                        return Err(SecretError::Witness(format!(
+                            "custody_unavailable:{reason}"
+                        )));
+                    }
+                };
                 self.record_audit(
                     operator_id,
                     "secret.unlock",
                     "vault_unlocked_composite_seal_ok",
                 )?;
+                if let Some((secrets, zones, custody)) = restored {
+                    self.secrets = secrets;
+                    self.tightened_egress_zones = zones;
+                    self.custody = Some(custody);
+                }
+                self.unlocked_by = Some(operator_id.clone());
+                self.sealed_available = true;
+                self.seal_denial_reason = None;
                 Ok(())
             }
             Err(err) => {
-                self.sealed_available = false;
-                self.seal_denial_reason = Some(err.clone());
                 self.record_audit(
                     operator_id,
                     "secret.unlock_denied",
                     &format!("seal_mismatch:{err:?}"),
                 )?;
+                self.unlocked_by = Some(operator_id.clone());
+                self.sealed_available = false;
+                self.seal_denial_reason = Some(err.clone());
                 Err(err)
             }
         }
@@ -413,17 +452,30 @@ impl SecretsVault {
         let VaultRole::OperatorUnlock { operator_id } = role else {
             return Err(SecretError::OperatorRoleRequired);
         };
+        Self::validate_actor(operator_id)?;
         self.require_unlocked_and_unsealed()?;
         Self::validate_secret_id(secret_id)?;
-        let sb = SecretBytes::new(raw_bytes);
-        let new_ver = if let Some(existing) = self.secrets.get_mut(secret_id) {
+        let new_ver = if let Some(existing) = self.secrets.get(secret_id) {
             if existing.revoked {
                 return Err(SecretError::SecretRevoked(secret_id.to_string()));
             }
-            existing.version = existing.version.saturating_add(1);
+            existing
+                .version
+                .checked_add(1)
+                .ok_or_else(|| SecretError::Witness("version_overflow".into()))?
+        } else {
+            1
+        };
+        self.record_audit_raw(
+            operator_id,
+            "secret.add",
+            &format!("added:{secret_id}:v{new_ver}"),
+        )?;
+        let sb = SecretBytes::new(raw_bytes);
+        if let Some(existing) = self.secrets.get_mut(secret_id) {
+            existing.version = new_ver;
             existing.material = sb.clone();
             existing.all_historical_materials.push(sb);
-            existing.version
         } else {
             self.secrets.insert(
                 secret_id.to_string(),
@@ -435,13 +487,7 @@ impl SecretsVault {
                     all_historical_materials: vec![sb],
                 },
             );
-            1
-        };
-        self.record_audit_raw(
-            operator_id,
-            "secret.add",
-            &format!("added:{secret_id}:v{new_ver}"),
-        )?;
+        }
         self.seal_custody(operator_id)?;
         Ok(new_ver)
     }
@@ -456,26 +502,34 @@ impl SecretsVault {
         let VaultRole::OperatorUnlock { operator_id } = role else {
             return Err(SecretError::OperatorRoleRequired);
         };
+        Self::validate_actor(operator_id)?;
         self.require_unlocked_and_unsealed()?;
-        let entry = self
-            .secrets
-            .get_mut(secret_id)
-            .ok_or_else(|| SecretError::UnknownSecret(secret_id.to_string()))?;
-        if entry.revoked {
-            return Err(SecretError::SecretRevoked(secret_id.to_string()));
-        }
-        entry.version = entry.version.saturating_add(1);
-        let sb = SecretBytes::new(new_raw_bytes);
-        entry.material = sb.clone();
-        entry.all_historical_materials.push(sb);
-        let v = entry.version;
+        let next_ver = {
+            let entry = self
+                .secrets
+                .get(secret_id)
+                .ok_or_else(|| SecretError::UnknownSecret(secret_id.to_string()))?;
+            if entry.revoked {
+                return Err(SecretError::SecretRevoked(secret_id.to_string()));
+            }
+            entry
+                .version
+                .checked_add(1)
+                .ok_or_else(|| SecretError::Witness("version_overflow".into()))?
+        };
         self.record_audit_raw(
             operator_id,
             "secret.rotate",
-            &format!("rotated:{secret_id}:v{v}"),
+            &format!("rotated:{secret_id}:v{next_ver}"),
         )?;
+        if let Some(entry) = self.secrets.get_mut(secret_id) {
+            entry.version = next_ver;
+            let sb = SecretBytes::new(new_raw_bytes);
+            entry.material = sb.clone();
+            entry.all_historical_materials.push(sb);
+        }
         self.seal_custody(operator_id)?;
-        Ok(v)
+        Ok(next_ver)
     }
 
     /// Live revocation without restarting zones (`§22.7`).
@@ -483,17 +537,19 @@ impl SecretsVault {
         let VaultRole::OperatorUnlock { operator_id } = role else {
             return Err(SecretError::OperatorRoleRequired);
         };
+        Self::validate_actor(operator_id)?;
         self.require_unlocked_and_unsealed()?;
-        let entry = self
-            .secrets
-            .get_mut(secret_id)
-            .ok_or_else(|| SecretError::UnknownSecret(secret_id.to_string()))?;
-        entry.revoked = true;
+        if !self.secrets.contains_key(secret_id) {
+            return Err(SecretError::UnknownSecret(secret_id.to_string()));
+        }
         self.record_audit_raw(
             operator_id,
             "secret.revoke",
             &format!("revoked:{secret_id}"),
         )?;
+        if let Some(entry) = self.secrets.get_mut(secret_id) {
+            entry.revoked = true;
+        }
         self.seal_custody(operator_id)?;
         Ok(())
     }
@@ -527,6 +583,7 @@ impl SecretsVault {
         let VaultRole::OperatorUnlock { operator_id } = role else {
             return Err(SecretError::OperatorRoleRequired);
         };
+        Self::validate_actor(operator_id)?;
         self.require_unlocked_and_unsealed()?;
         let Some(entry) = self.secrets.get(&cred_ref.secret_id) else {
             return Err(SecretError::UnknownSecret(cred_ref.secret_id));
@@ -536,12 +593,12 @@ impl SecretsVault {
         }
         let rid = cred_ref.ref_id.clone();
         let cid = cred_ref.client_id.clone();
-        self.refs.insert(rid.clone(), cred_ref);
         self.record_audit(
             operator_id,
             "secret.issue_ref",
             &format!("issued:{rid}:client={cid}"),
         )?;
+        self.refs.insert(rid, cred_ref);
         Ok(())
     }
 
@@ -574,27 +631,31 @@ impl SecretsVault {
         let VaultRole::BrokerClient { client_id } = role else {
             return Err(SecretError::BrokerRoleRequired);
         };
+        Self::validate_actor(client_id)?;
         self.require_unlocked_and_unsealed()?;
+        if req.client_id != *client_id {
+            return Err(SecretError::ClientIdentityMismatch);
+        }
         let cred = self
             .refs
-            .get_mut(&req.ref_id)
+            .get(&req.ref_id)
             .ok_or_else(|| SecretError::UnknownCredentialRef(req.ref_id.clone()))?;
-        if cred.client_id != *client_id || req.client_id != *client_id {
-            return Err(SecretError::ClientIdentityMismatch);
+        if cred.client_id != *client_id {
+            return Err(SecretError::UnknownCredentialRef(req.ref_id.clone()));
         }
         if !cred.allowed_ops.contains(&CustodyOp::SignRequest) {
             return Err(SecretError::OperationNotAuthorized(CustodyOp::SignRequest));
         }
         if cred.allowed_destination != req.destination {
             return Err(SecretError::DestinationNotAuthorized {
-                expected: cred.allowed_destination.clone(),
-                observed: req.destination.clone(),
+                expected: "<redacted>".into(),
+                observed: "<redacted>".into(),
             });
         }
-        if cred.bound_session_id != req.session_binding {
+        if !ct_eq_str(&cred.bound_session_id, &req.session_binding) {
             let err = SecretError::SessionBindingMismatch {
-                expected: cred.bound_session_id.clone(),
-                observed: req.session_binding.clone(),
+                expected: "<redacted>".into(),
+                observed: "<redacted>".into(),
             };
             self.record_audit(
                 client_id,
@@ -615,8 +676,7 @@ impl SecretsVault {
             return Err(SecretError::SecretRevoked(secret_id));
         }
         let version = entry.version;
-        let mut signing_key =
-            kdf::derive_key("FOS-BROKER-SIGN-KEY-V2", entry.material.as_slice());
+        let mut signing_key = kdf::derive_key("FOS-BROKER-SIGN-KEY-V2", entry.material.as_slice());
         let mut mac_input = Vec::new();
         let push_lp = |buf: &mut Vec<u8>, bytes: &[u8]| {
             buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -668,6 +728,7 @@ impl SecretsVault {
         let VaultRole::BrokerClient { client_id } = role else {
             return Err(SecretError::BrokerRoleRequired);
         };
+        Self::validate_actor(client_id)?;
         self.require_unlocked_and_unsealed()?;
         if upstream_redirected_or_echoed {
             self.record_audit(
@@ -679,10 +740,10 @@ impl SecretsVault {
         }
         let cred = self
             .refs
-            .get_mut(ref_id)
+            .get(ref_id)
             .ok_or_else(|| SecretError::UnknownCredentialRef(ref_id.to_string()))?;
         if cred.client_id != *client_id {
-            return Err(SecretError::ClientIdentityMismatch);
+            return Err(SecretError::UnknownCredentialRef(ref_id.to_string()));
         }
         if !cred.allowed_ops.contains(&CustodyOp::InjectUpstreamHeader) {
             return Err(SecretError::OperationNotAuthorized(
@@ -691,14 +752,14 @@ impl SecretsVault {
         }
         if cred.allowed_destination != destination {
             return Err(SecretError::DestinationNotAuthorized {
-                expected: cred.allowed_destination.clone(),
-                observed: destination.to_string(),
+                expected: "<redacted>".into(),
+                observed: "<redacted>".into(),
             });
         }
-        if cred.bound_session_id != session_binding {
+        if !ct_eq_str(&cred.bound_session_id, session_binding) {
             let err = SecretError::SessionBindingMismatch {
-                expected: cred.bound_session_id.clone(),
-                observed: session_binding.to_string(),
+                expected: "<redacted>".into(),
+                observed: "<redacted>".into(),
             };
             self.record_audit(
                 client_id,
@@ -736,23 +797,29 @@ impl SecretsVault {
         let VaultRole::OperatorUnlock { operator_id } = role else {
             return Err(SecretError::OperatorRoleRequired);
         };
+        Self::validate_actor(operator_id)?;
         self.require_unlocked_and_unsealed()?;
-        let entry = self
-            .secrets
-            .get(secret_id)
-            .ok_or_else(|| SecretError::UnknownSecret(secret_id.to_string()))?;
-        if entry.revoked {
-            return Err(SecretError::SecretRevoked(secret_id.to_string()));
-        }
-        let len = entry.material.len();
-        self.tightened_egress_zones.insert(zone_id.to_string());
-        self.record_audit(
+        Self::validate_secret_id(secret_id)?;
+        Self::validate_zone_id(zone_id)?;
+        let len = {
+            let entry = self
+                .secrets
+                .get(secret_id)
+                .ok_or_else(|| SecretError::UnknownSecret(secret_id.to_string()))?;
+            if entry.revoked {
+                return Err(SecretError::SecretRevoked(secret_id.to_string()));
+            }
+            entry.material.len()
+        };
+        self.record_audit_raw(
             operator_id,
             "secret.r3_declassify",
             &format!(
                 "unbrokered_disclosure:secret={secret_id}:zone={zone_id}:egress_tightened=true"
             ),
         )?;
+        self.tightened_egress_zones.insert(zone_id.to_string());
+        self.seal_custody(operator_id)?;
         Ok(UnbrokeredDisclosureReceipt {
             secret_id: secret_id.to_string(),
             zone_id: zone_id.to_string(),
@@ -769,27 +836,48 @@ impl SecretsVault {
         jail: &ProfileJail,
     ) -> Result<bool, PlaneError> {
         let audit = HostedWitness::open(jail, "secrets-witness.log")?;
-        let versions = audit
-            .records()
-            .iter()
-            .filter(|row| {
-                matches!(
-                    row.payload.get("method").and_then(JsonValue::as_str),
-                    Some("secret.add" | "secret.rotate")
-                )
-            })
-            .count();
-        let Some(vault) = live else {
-            return Ok(versions == 0);
+        let Ok((expected, salt_digest, expected_zones)) = witness_custody(audit.records()) else {
+            return Ok(false);
         };
-        Ok(vault.witness.log_path() == audit.log_path()
-            && vault.witness.head_hash() == audit.head_hash()
-            && vault
-                .secrets
-                .values()
-                .map(|entry| entry.all_historical_materials.len())
-                .sum::<usize>()
-                == versions)
+        let custody_path = jail.resolve_rel(CUSTODY_FILE)?;
+        let custody_exists = match fs::symlink_metadata(&custody_path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Ok(false);
+                }
+                true
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(_) => return Ok(false),
+        };
+        if custody_exists && salt_digest.is_none() {
+            return Ok(false);
+        }
+        let has_history =
+            !expected.is_empty() || salt_digest.is_some() || !expected_zones.is_empty();
+        let Some(vault) = live else {
+            return Ok(!has_history && !custody_exists);
+        };
+        if vault.witness.log_path() != audit.log_path()
+            || vault.witness.head_hash() != audit.head_hash()
+        {
+            return Ok(false);
+        }
+        if !has_history {
+            return Ok(vault.secrets.is_empty() && vault.tightened_egress_zones.is_empty());
+        }
+        Ok(vault.sealed_available
+            && vault.custody.is_some()
+            && vault.secrets.len() == expected.len()
+            && vault.secrets.values().all(|entry| {
+                expected.get(&entry.secret_id)
+                    == Some(&(
+                        entry.version,
+                        entry.all_historical_materials.len(),
+                        entry.revoked,
+                    ))
+            })
+            && vault.tightened_egress_zones == expected_zones)
     }
 
     /// Only a decision leaves custody. Check arbitrary bytes, including binary
@@ -812,37 +900,64 @@ impl SecretsVault {
         })
     }
 
-    /// Scrub every raw and hex-encoded secret material from any diagnostic or
-    /// crash buffer (`fos-p148`, `FOS-INV-23`). Applies needles longest-first so
-    /// a shorter prefix/substring secret can never leave a longer secret's suffix
-    /// unredacted!
+    /// Scrub every raw and hex-encoded (any ASCII case) secret material from any
+    /// diagnostic or crash buffer (`fos-p148`, `FOS-INV-23`). Performs a single-pass
+    /// longest-first scan so a shorter prefix/substring secret can never leave a
+    /// longer secret's suffix unredacted or corrupt emitted redaction placeholders!
     pub fn scrub_text(&self, input: &str) -> (String, usize) {
-        let mut needles: Vec<(String, &'static str)> = Vec::new();
+        let mut needles: Vec<(Vec<u8>, bool, &'static str)> = Vec::new();
         for entry in self.secrets.values() {
             for sb in &entry.all_historical_materials {
                 if let Ok(as_utf8) = std::str::from_utf8(sb.as_slice())
                     && !as_utf8.is_empty()
                 {
-                    needles.push((as_utf8.to_string(), "<REDACTED_NO_DUMP>"));
+                    needles.push((as_utf8.as_bytes().to_vec(), false, "<REDACTED_NO_DUMP>"));
                 }
                 let hex = hex_bytes(sb.as_slice());
                 if !hex.is_empty() {
-                    let hex_upper = hex.to_ascii_uppercase();
-                    needles.push((hex, "<REDACTED_NO_DUMP_HEX>"));
-                    needles.push((hex_upper, "<REDACTED_NO_DUMP_HEX>"));
+                    needles.push((hex.into_bytes(), true, "<REDACTED_NO_DUMP_HEX>"));
                 }
             }
         }
-        needles.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        needles.dedup_by(|a, b| a.0 == b.0);
+        needles.sort_by(|a, b| {
+            b.0.len()
+                .cmp(&a.0.len())
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        needles.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 
-        let mut out = input.to_string();
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
         let mut matches = 0usize;
-        for (needle, replacement) in needles {
-            if out.contains(&needle) {
-                let count = out.matches(&needle).count();
-                out = out.replace(&needle, replacement);
-                matches += count;
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            let mut matched: Option<(usize, &'static str)> = None;
+            for (needle, case_insensitive, replacement) in &needles {
+                let end = idx + needle.len();
+                if end > bytes.len() || !input.is_char_boundary(end) {
+                    continue;
+                }
+                let slice = &bytes[idx..end];
+                let hit = if *case_insensitive {
+                    slice.eq_ignore_ascii_case(needle)
+                } else {
+                    slice == needle.as_slice()
+                };
+                if hit {
+                    matched = Some((needle.len(), *replacement));
+                    break;
+                }
+            }
+            if let Some((len, replacement)) = matched {
+                out.push_str(replacement);
+                matches += 1;
+                idx += len;
+            } else if let Some(ch) = input[idx..].chars().next() {
+                out.push(ch);
+                idx += ch.len_utf8();
+            } else {
+                break;
             }
         }
         (out, matches)
@@ -855,16 +970,18 @@ impl SecretsVault {
         incident_id: &str,
         raw_fault_frame: &str,
     ) -> Result<SanitizedCrashRecord, SecretError> {
-        let (sanitized, redacted_matches) = self.scrub_text(raw_fault_frame);
+        self.require_unlocked_and_unsealed()?;
+        let (safe_incident, inc_matches) = self.scrub_text(incident_id);
+        let (sanitized, frame_matches) = self.scrub_text(raw_fault_frame);
         self.record_audit(
             "crash-harvester",
             "secret.crash_sanitized",
-            &format!("incident={incident_id}:summary={sanitized}"),
+            &format!("incident={safe_incident}:summary={sanitized}"),
         )?;
         Ok(SanitizedCrashRecord {
-            incident_id: incident_id.to_string(),
+            incident_id: safe_incident,
             sanitized_summary: sanitized,
-            redacted_matches,
+            redacted_matches: frame_matches.saturating_add(inc_matches),
             no_dump_enforced: true,
         })
     }
@@ -888,46 +1005,67 @@ impl SecretsVault {
         self.witness.log_path().with_file_name(CUSTODY_FILE)
     }
 
-    /// Additional data for the sealed state: the seal policy and the Witness
-    /// record the state was sealed after.
+    /// Additional data for the sealed state: schema version, length-prefixed
+    /// seal policy fields, and the Witness record the state was sealed after.
     fn custody_aad(&self, seq: u64, head: &str) -> Vec<u8> {
         let p = &self.seal_policy;
-        format!(
-            "FOS-SEC05-CUSTODY-V1\0{}\0{}\0{}\0{seq}\0{head}",
-            p.expected_release_profile, p.min_rollback_floor, p.host_config_digest
-        )
-        .into_bytes()
+        let mut out = Vec::new();
+        let push_lp = |buf: &mut Vec<u8>, bytes: &[u8]| {
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        };
+        push_lp(&mut out, b"FOS-SEC05-CUSTODY-V2");
+        out.extend_from_slice(&1u64.to_le_bytes()); // schema = 1
+        push_lp(&mut out, p.expected_release_profile.as_bytes());
+        out.extend_from_slice(&p.min_rollback_floor.to_le_bytes());
+        push_lp(&mut out, p.host_config_digest.as_bytes());
+        out.extend_from_slice(&seq.to_le_bytes());
+        push_lp(&mut out, head.as_bytes());
+        out
     }
 
-    /// Restore the sealed credential state on an authorized unlock (`fos-k378y`).
-    /// Refuses, leaving the vault locked, unless the state agrees with the
-    /// Witness: no state for recorded credentials is `missing`, a change
-    /// recorded after the seal is `stale`, another profile, release or
-    /// passphrase is `mismatched`, a damaged file is `partial`, and versions or
-    /// revocations that disagree with the Witness are `lost_history`. Credential
-    /// references and grants are never restored.
-    fn restore_custody(&mut self, passphrase: &str) -> Result<(), &'static str> {
+    /// Prepare to restore sealed credential state on an authorized unlock (`fos-k378y`)
+    /// without mutating `self` until Witness audit succeeds.
+    /// Refuses unless the state agrees with the Witness: no state for recorded
+    /// credentials is `missing`, a change recorded after the seal is `stale`,
+    /// another profile, release or passphrase is `mismatched`, a damaged or
+    /// non-canonical file is `partial`, and versions, revocations or R3
+    /// tightened-egress zones that disagree with the Witness are `lost_history`.
+    /// Credential references and grants are never restored.
+    #[allow(clippy::type_complexity)]
+    fn prepare_restore_custody(
+        &self,
+        passphrase: &str,
+    ) -> Result<Option<(BTreeMap<String, SecretEntry>, BTreeSet<String>, CustodyKey)>, &'static str>
+    {
         if self.custody.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let records = self.witness.records();
-        let (expected, salt_digest) = witness_custody(records)?;
-        let raw = match fs::read(self.custody_path()) {
-            Ok(raw) => raw,
+        let (expected, salt_digest, expected_zones) = witness_custody(records)?;
+        let custody_path = self.custody_path();
+        match fs::symlink_metadata(&custody_path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err("unreadable"),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                if !expected.is_empty() || salt_digest.is_some() {
+                if !expected.is_empty() || salt_digest.is_some() || !expected_zones.is_empty() {
                     return Err("missing");
                 }
-                self.custody = Some(CustodyKey::derive(passphrase, os_random()?, false));
-                return Ok(());
+                return Ok(Some((
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                    CustodyKey::derive(passphrase, os_random()?, false),
+                )));
             }
             Err(_) => return Err("unreadable"),
-        };
-        let sealed = std::str::from_utf8(&raw)
-            .ok()
-            .and_then(|text| parse_json(text).ok())
-            .ok_or("partial")?;
-        if sealed.get("schema").and_then(JsonValue::as_u64) != Some(1) {
+        }
+        let raw = fs::read(&custody_path).map_err(|_| "unreadable")?;
+        let text = std::str::from_utf8(&raw).map_err(|_| "partial")?;
+        let sealed = parse_json(text).map_err(|_| "partial")?;
+        if text != sealed.to_canonical_string()
+            || !sealed.as_object().is_some_and(|o| o.len() == 7)
+            || sealed.get("schema").and_then(JsonValue::as_u64) != Some(1)
+        {
             return Err("partial");
         }
         let bytes = |name: &str| sealed.get(name).and_then(JsonValue::as_str).and_then(unhex);
@@ -963,18 +1101,17 @@ impl SecretsVault {
             .map_err(|_| "mismatched")?;
         let restored = decode_custody(&buf);
         scrub_bytes(&mut buf);
-        let restored = restored.ok_or("partial")?;
-        let agrees = restored.len() == expected.len()
-            && restored.values().all(|e| {
+        let (restored_secrets, restored_zones) = restored.ok_or("partial")?;
+        let agrees = restored_secrets.len() == expected.len()
+            && restored_secrets.values().all(|e| {
                 expected.get(&e.secret_id)
                     == Some(&(e.version, e.all_historical_materials.len(), e.revoked))
-            });
+            })
+            && restored_zones == expected_zones;
         if !agrees {
             return Err("lost_history");
         }
-        self.secrets = restored;
-        self.custody = Some(custody);
-        Ok(())
+        Ok(Some((restored_secrets, restored_zones, custody)))
     }
 
     /// Seal the credential state after a change the Witness has recorded. The
@@ -995,7 +1132,7 @@ impl SecretsVault {
         let seq = self.witness.head_seq();
         let head = self.witness.head_hash().to_string();
         let aad = self.custody_aad(seq, &head);
-        let mut buf = encode_custody(&self.secrets).into_bytes();
+        let mut buf = encode_custody(&self.secrets, &self.tightened_egress_zones).into_bytes();
         let key = &self
             .custody
             .as_ref()
@@ -1040,17 +1177,33 @@ impl CustodyKey {
 /// and whether it is revoked.
 type CustodyView = BTreeMap<String, (u64, usize, bool)>;
 
-/// The credential state the Witness records, and the custody salt's digest.
+/// The credential state the Witness records, the custody salt's digest,
+/// and all zones that received explicit R3 declassification.
 fn witness_custody(
     records: &[WitnessRecord],
-) -> Result<(CustodyView, Option<String>), &'static str> {
+) -> Result<(CustodyView, Option<String>, BTreeSet<String>), &'static str> {
     let mut view = CustodyView::new();
     let mut salt = None;
+    let mut tightened_zones = BTreeSet::new();
     for record in records {
         let field = |name: &str| record.payload.get(name).and_then(JsonValue::as_str);
-        let (Some(method), Some(summary)) = (field("method"), field("summary")) else {
+        let Some(method) = field("method") else {
             continue;
         };
+        if !matches!(
+            method,
+            "secret.add"
+                | "secret.rotate"
+                | "secret.revoke"
+                | "secret.r3_declassify"
+                | CUSTODY_BIND
+        ) {
+            continue;
+        }
+        if record.kind != WitnessKind::OpCommit {
+            return Err("witness_unreadable");
+        }
+        let summary = field("summary").ok_or("witness_unreadable")?;
         let change = match method {
             "secret.add" => summary.strip_prefix("added:"),
             "secret.rotate" => summary.strip_prefix("rotated:"),
@@ -1058,7 +1211,23 @@ fn witness_custody(
                 let id = summary
                     .strip_prefix("revoked:")
                     .ok_or("witness_unreadable")?;
+                SecretsVault::validate_secret_id(id).map_err(|_| "witness_unreadable")?;
                 view.get_mut(id).ok_or("witness_unreadable")?.2 = true;
+                continue;
+            }
+            "secret.r3_declassify" => {
+                let rest = summary
+                    .strip_prefix("unbrokered_disclosure:secret=")
+                    .and_then(|s| s.strip_suffix(":egress_tightened=true"))
+                    .ok_or("witness_unreadable")?;
+                let (id, zone) = rest.split_once(":zone=").ok_or("witness_unreadable")?;
+                SecretsVault::validate_secret_id(id).map_err(|_| "witness_unreadable")?;
+                SecretsVault::validate_zone_id(zone).map_err(|_| "witness_unreadable")?;
+                let slot = view.get(id).ok_or("witness_unreadable")?;
+                if slot.2 {
+                    return Err("witness_unreadable");
+                }
+                tightened_zones.insert(zone.to_string());
                 continue;
             }
             CUSTODY_BIND if salt.is_none() => {
@@ -1080,7 +1249,11 @@ fn witness_custody(
         let (id, version) = change
             .and_then(|rest| rest.rsplit_once(":v"))
             .ok_or("witness_unreadable")?;
-        if id.is_empty() {
+        SecretsVault::validate_secret_id(id).map_err(|_| "witness_unreadable")?;
+        if version.is_empty()
+            || !version.bytes().all(|b| b.is_ascii_digit())
+            || (version.len() > 1 && version.starts_with('0'))
+        {
             return Err("witness_unreadable");
         }
         let version: u64 = version.parse().map_err(|_| "witness_unreadable")?;
@@ -1094,17 +1267,20 @@ fn witness_custody(
         slot.0 = version;
         slot.1 += 1;
     }
-    Ok((view, salt))
+    Ok((view, salt, tightened_zones))
 }
 
 fn custody_change(record: &WitnessRecord) -> bool {
     matches!(
         record.payload.get("method").and_then(JsonValue::as_str),
-        Some("secret.add" | "secret.rotate" | "secret.revoke")
+        Some("secret.add" | "secret.rotate" | "secret.revoke" | "secret.r3_declassify")
     )
 }
 
-fn encode_custody(secrets: &BTreeMap<String, SecretEntry>) -> String {
+fn encode_custody(
+    secrets: &BTreeMap<String, SecretEntry>,
+    tightened_egress_zones: &BTreeSet<String>,
+) -> String {
     let entries = secrets
         .values()
         .map(|e| {
@@ -1124,14 +1300,29 @@ fn encode_custody(secrets: &BTreeMap<String, SecretEntry>) -> String {
             ])
         })
         .collect();
-    JsonValue::obj(vec![("secrets", JsonValue::Array(entries))]).to_canonical_string()
+    let zones = tightened_egress_zones
+        .iter()
+        .map(|z| JsonValue::str_val(z.as_str()))
+        .collect();
+    JsonValue::obj(vec![
+        ("secrets", JsonValue::Array(entries)),
+        ("tightened_egress_zones", JsonValue::Array(zones)),
+    ])
+    .to_canonical_string()
 }
 
-fn decode_custody(plain: &[u8]) -> Option<BTreeMap<String, SecretEntry>> {
+fn decode_custody(plain: &[u8]) -> Option<(BTreeMap<String, SecretEntry>, BTreeSet<String>)> {
     let doc = parse_json(std::str::from_utf8(plain).ok()?).ok()?;
+    if !doc.as_object().is_some_and(|o| o.len() == 2) {
+        return None;
+    }
     let mut out = BTreeMap::new();
     for e in doc.get("secrets")?.as_array()? {
+        if !e.as_object().is_some_and(|o| o.len() == 4) {
+            return None;
+        }
         let secret_id = e.get("id")?.as_str()?.to_string();
+        SecretsVault::validate_secret_id(&secret_id).ok()?;
         let history = e
             .get("history")?
             .as_array()?
@@ -1149,7 +1340,15 @@ fn decode_custody(plain: &[u8]) -> Option<BTreeMap<String, SecretEntry>> {
             return None;
         }
     }
-    Some(out)
+    let mut zones = BTreeSet::new();
+    for z in doc.get("tightened_egress_zones")?.as_array()? {
+        let zone = z.as_str()?.to_string();
+        SecretsVault::validate_zone_id(&zone).ok()?;
+        if !zones.insert(zone) {
+            return None;
+        }
+    }
+    Some((out, zones))
 }
 
 fn os_random<const N: usize>() -> Result<[u8; N], &'static str> {
@@ -1161,7 +1360,11 @@ fn os_random<const N: usize>() -> Result<[u8; N], &'static str> {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    let nibble = |c: u8| (c as char).to_digit(16).and_then(|d| u8::try_from(d).ok());
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
     let (pairs, rest) = text.as_bytes().as_chunks::<2>();
     if !rest.is_empty() {
         return None;
@@ -1172,20 +1375,40 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Replace `path` so that a crash leaves either the old or the new sealed state.
+/// Replace `path` so that a crash leaves either the old or the new sealed state,
+/// refusing symlink/non-regular targets and never downgrading file mode below 0o600.
 fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
-    let tmp = path.with_file_name(format!("{CUSTODY_FILE}.tmp"));
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.is_file()
+    {
+        return Err("write");
+    }
+    let seq = CUSTODY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{CUSTODY_FILE}.tmp.{}.{seq}", std::process::id()));
     let mut file = OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .mode(0o600)
         .open(&tmp)
         .map_err(|_| "write")?;
-    file.write_all(bytes)
+    if file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|_| "write")?;
-    fs::rename(&tmp, path).map_err(|_| "rename")?;
+        .is_err()
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err("write");
+    }
+    drop(file);
+    if fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err("write");
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err("rename");
+    }
     if let Some(dir) = path.parent() {
         File::open(dir)
             .and_then(|d| d.sync_all())
@@ -1453,21 +1676,22 @@ pub fn run_sec05_integrated(
         && creds_unavailable_after_mismatch
         && below_floor_locked;
 
+    let attempt_i64 = i64::try_from(attempt)
+        .map_err(|_| PlaneError::InvalidInput("attempt exceeds i64::MAX".into()))?;
+    let redacted_i64 = i64::try_from(crash.redacted_matches)
+        .map_err(|_| PlaneError::InvalidInput("redacted_matches exceeds i64::MAX".into()))?;
     let all_passed = fos_o8t7_ok && fos_86nr_ok && fos_p148_ok && fos_pio9_ok;
     Ok(JsonValue::obj(vec![
         ("suite", JsonValue::str_val("sec05")),
         ("run", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        ("attempt", JsonValue::Int(attempt_i64)),
         ("evidence_class", JsonValue::str_val("Hosted")),
         ("qualifies_g3_hw_tpm", JsonValue::Bool(false)),
         ("fos_o8t7", JsonValue::Bool(fos_o8t7_ok)),
         ("fos_86nr", JsonValue::Bool(fos_86nr_ok)),
         ("fos_p148", JsonValue::Bool(fos_p148_ok)),
         ("fos_pio9", JsonValue::Bool(fos_pio9_ok)),
-        (
-            "redacted_canary_matches",
-            JsonValue::Int(crash.redacted_matches as i64),
-        ),
+        ("redacted_canary_matches", JsonValue::Int(redacted_i64)),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
 }

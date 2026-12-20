@@ -2,7 +2,7 @@
 //! `fos-hgl71`, `fos-sj7rg`, `fos-0c1ty`, `fos-sulbf`, `fos-jtrdg`).
 #![forbid(unsafe_code)]
 
-use fos_image::ed25519_sign::public_key_from_seed;
+use fos_image::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed};
 use fos_image::installer::validate_disposable_target;
 use fos_image::journal::{JournalError, SlotId};
 use fos_image::update::{
@@ -20,18 +20,27 @@ use std::process::Command;
 fn fos_uwmif_fos_g6uik_inactive_staging_cold_warm_separation_and_witness_endurance() {
     let r1 = run_sta08_case("fos-uwmif").expect("fos-uwmif");
     assert!(r1.contains("\"status\":\"passed\""), "unexpected: {r1}");
-    assert!(r1.contains("\"esp_writes\":0"), "expected 0 FAT writes: {r1}");
+    assert!(
+        r1.contains("\"esp_writes\":0"),
+        "expected 0 FAT writes: {r1}"
+    );
 
     let r2 = run_sta08_case("fos-g6uik").expect("fos-g6uik");
     assert!(r2.contains("\"status\":\"passed\""), "unexpected: {r2}");
-    assert!(r2.contains("\"cold_writes_during_seals\":0"), "unexpected: {r2}");
+    assert!(
+        r2.contains("\"cold_writes_during_seals\":0"),
+        "unexpected: {r2}"
+    );
 }
 
 #[test]
 fn fos_hgl71_fos_sj7rg_thresholds_crash_cuts_and_floor_pending_reconciliation() {
     let r1 = run_sta08_case("fos-hgl71").expect("fos-hgl71");
     assert!(r1.contains("\"thresholds_verified\":3"), "unexpected: {r1}");
-    assert!(r1.contains("\"fourth_trial_boot_prohibited\":true"), "unexpected: {r1}");
+    assert!(
+        r1.contains("\"fourth_trial_boot_prohibited\":true"),
+        "unexpected: {r1}"
+    );
 
     let r2 = run_sta08_case("fos-sj7rg").expect("fos-sj7rg");
     assert!(r2.contains("\"final_floor\":3"), "unexpected: {r2}");
@@ -492,12 +501,24 @@ fn check_ordinary_floor(mut eng: UpdateEngine, root_seed: &[u8; 32], admin_seed:
 #[test]
 fn fos_0c1ty_fos_sulbf_spent_grant_migration_fence_and_dual_journal_recovery() {
     let r1 = run_sta08_case("fos-0c1ty").expect("fos-0c1ty");
-    assert!(r1.contains("\"spent_grant_refused_after_rollback\":true"), "unexpected: {r1}");
+    assert!(
+        r1.contains("\"spent_grant_refused_after_rollback\":true"),
+        "unexpected: {r1}"
+    );
 
     let r2 = run_sta08_case("fos-sulbf").expect("fos-sulbf");
-    assert!(r2.contains("\"missing_reader_blocked\":true"), "unexpected: {r2}");
-    assert!(r2.contains("\"stale_writer_fenced\":true"), "unexpected: {r2}");
-    assert!(r2.contains("\"dual_corrupt_recovered_slot\":\"SLOT-B\""), "unexpected: {r2}");
+    assert!(
+        r2.contains("\"missing_reader_blocked\":true"),
+        "unexpected: {r2}"
+    );
+    assert!(
+        r2.contains("\"stale_writer_fenced\":true"),
+        "unexpected: {r2}"
+    );
+    assert!(
+        r2.contains("\"dual_corrupt_recovered_slot\":\"SLOT-B\""),
+        "unexpected: {r2}"
+    );
 
     // Fresh-eyes regression: earlier failed trial digest MUST stay excluded even after a
     // second distinct trial fails (overwriting the single cold.excluded_digest slot), AND
@@ -836,12 +857,128 @@ fn check_migration_cuts(mut eng: UpdateEngine, root: &[u8; 32], admin: &[u8; 32]
             Ok(records.len() + 1)
         );
     }
+
+    // Regression: G0 fixture public key MUST be refused as root/admin trust anchor across
+    // UpdateEngine::bootstrap, SignedSlotManifest, SignedChannelIndex, and FloorTransitionAuth.
+    let g0_root_seed = [0x11u8; 32];
+    let g0_payload = b"G0-KEY-TEST-PAYLOAD".to_vec();
+    let g0_man = SignedSlotManifest::create_signed(
+        "1.0.0",
+        "g0-test",
+        &g0_payload,
+        1,
+        false,
+        FormatTable::v1(),
+        &g0_root_seed,
+    );
+    assert!(!g0_man.verify_signature(&G0_FIXTURE_TEST_PUBLIC_KEY));
+    let g0_chan = SignedChannelIndex::create_signed("stable", &g0_man, 100, 200, &g0_root_seed);
+    assert_eq!(
+        g0_chan.verify(&G0_FIXTURE_TEST_PUBLIC_KEY, 150),
+        Err(UpdateError::InvalidChannelSignature)
+    );
+    let g0_floor = FloorTransitionAuth::create_signed(
+        7,
+        "host-g0",
+        1,
+        2,
+        &g0_man,
+        None,
+        FallbackPolicy::AllowLoss,
+        200,
+        &g0_root_seed,
+    );
+    assert_eq!(
+        g0_floor.verify(&G0_FIXTURE_TEST_PUBLIC_KEY, "host-g0", 150),
+        Err(UpdateError::InvalidFloorAuthorization)
+    );
+    assert!(matches!(
+        UpdateEngine::bootstrap(
+            "host-g0",
+            public_key_from_seed(&g0_root_seed),
+            G0_FIXTURE_TEST_PUBLIC_KEY,
+            [0x33u8; 32],
+            [0x44u8; 32],
+            g0_man.clone(),
+            g0_payload.clone(),
+        ),
+        Err(UpdateError::InvalidFloorAuthorization)
+    ));
+    assert!(matches!(
+        UpdateEngine::bootstrap(
+            "host-g0",
+            G0_FIXTURE_TEST_PUBLIC_KEY,
+            public_key_from_seed(&g0_root_seed),
+            [0x33u8; 32],
+            [0x44u8; 32],
+            g0_man,
+            g0_payload,
+        ),
+        Err(UpdateError::InvalidManifestSignature)
+    ));
+
+    // Regression: dual-corrupt journal recovery during an active trial boot MUST clear stale
+    // SlotStatus::Trial on the aborted candidate slot and clear active_boot_id/deadline.
+    let mut trial_eng = UpdateEngine::bootstrap(
+        "host-dual-trial",
+        public_key_from_seed(&[0x11u8; 32]),
+        public_key_from_seed(&[0x22u8; 32]),
+        [0x33u8; 32],
+        [0x44u8; 32],
+        SignedSlotManifest::create_signed(
+            "1.0.0",
+            "build-a",
+            b"SLOT-A-COMMITTED",
+            1,
+            false,
+            FormatTable::v1(),
+            &[0x11u8; 32],
+        ),
+        b"SLOT-A-COMMITTED".to_vec(),
+    )
+    .expect("bootstrap dual-trial engine");
+    let man_b = SignedSlotManifest::create_signed(
+        "2.0.0",
+        "build-b",
+        b"SLOT-B-TRIAL",
+        2,
+        false,
+        FormatTable::v1(),
+        &[0x11u8; 32],
+    );
+    let idx_b = SignedChannelIndex::create_signed("stable", &man_b, 100, 1000, &[0x11u8; 32]);
+    trial_eng
+        .stage_inactive_slot(&idx_b, man_b, b"SLOT-B-TRIAL", 200, 2, None)
+        .expect("stage slot b");
+    trial_eng
+        .arm_trial(50, 1, BTreeMap::new(), None, 200)
+        .expect("arm slot b trial");
+    assert!(matches!(
+        trial_eng.loader_select_and_boot(500, false),
+        Ok(BootResult::LaunchedTrial {
+            slot: SlotId::SlotB,
+            boot_id: 1,
+            ..
+        })
+    ));
+    assert_eq!(trial_eng.slot_b.as_ref().unwrap().status, SlotStatus::Trial);
+    trial_eng.cold_partition.fill(0xAA);
+    assert_eq!(
+        trial_eng.authenticated_recover_dual_corrupt_journal(),
+        Ok(SlotId::SlotA)
+    );
+    assert_eq!(
+        trial_eng.slot_b.as_ref().unwrap().status,
+        SlotStatus::Unverified
+    );
+    assert_eq!(trial_eng.active_boot_id, None);
+    assert_eq!(trial_eng.active_boot_deadline, 0);
 }
 
 #[test]
 fn fos_jtrdg_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {

@@ -13,7 +13,7 @@ use fos_kernel_crypto::ed25519::verify as verify_ed25519;
 use fos_kernel_crypto::sha256::{HmacSha256, ct_eq, sha256};
 
 use crate::bootfs::hex_encode;
-use crate::ed25519_sign::{public_key_from_seed, sign as sign_ed25519};
+use crate::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign as sign_ed25519};
 use crate::journal::{ColdUpdateJournal, DebitOutcome, JournalError, JournalState, SlotId};
 
 pub const CHANNEL_INDEX_DOMAIN: &[u8] = b"FOS-CHANNEL-INDEX-V1\0";
@@ -137,6 +137,9 @@ impl SignedSlotManifest {
     }
 
     pub fn verify_signature(&self, root_pubkey: &[u8; 32]) -> bool {
+        if ct_eq(root_pubkey, &G0_FIXTURE_TEST_PUBLIC_KEY) {
+            return false;
+        }
         let msg = self.signing_message();
         verify_ed25519(root_pubkey, &msg, &self.signature).is_ok()
     }
@@ -193,6 +196,9 @@ impl SignedChannelIndex {
     }
 
     pub fn verify(&self, root_pubkey: &[u8; 32], now_secs: u64) -> Result<(), UpdateError> {
+        if ct_eq(root_pubkey, &G0_FIXTURE_TEST_PUBLIC_KEY) {
+            return Err(UpdateError::InvalidChannelSignature);
+        }
         let msg = self.signing_message();
         if verify_ed25519(root_pubkey, &msg, &self.signature).is_err() {
             return Err(UpdateError::InvalidChannelSignature);
@@ -369,7 +375,15 @@ impl FloorTransitionAuth {
         a
     }
 
-    pub fn verify(&self, admin_pubkey: &[u8; 32], host_id: &str, now_secs: u64) -> Result<(), UpdateError> {
+    pub fn verify(
+        &self,
+        admin_pubkey: &[u8; 32],
+        host_id: &str,
+        now_secs: u64,
+    ) -> Result<(), UpdateError> {
+        if ct_eq(admin_pubkey, &G0_FIXTURE_TEST_PUBLIC_KEY) {
+            return Err(UpdateError::InvalidFloorAuthorization);
+        }
         let msg = self.signing_message();
         if verify_ed25519(admin_pubkey, &msg, &self.signature).is_err() {
             return Err(UpdateError::InvalidFloorAuthorization);
@@ -583,16 +597,25 @@ pub enum UpdateError {
     BootIdExhausted,
     CommitWitnessMismatch,
     InvalidChannelSignature,
-    ChannelIndexExpired { now_secs: u64, expires_at_secs: u64 },
+    ChannelIndexExpired {
+        now_secs: u64,
+        expires_at_secs: u64,
+    },
     ChannelManifestDigestMismatch,
     InvalidManifestSignature,
     EmptySlotPayload,
     PayloadDigestMismatch,
     SlotSelectionMismatch,
     TrialMatchesCommittedPayload,
-    RollbackBelowFloor { candidate: u64, floor: u64 },
+    RollbackBelowFloor {
+        candidate: u64,
+        floor: u64,
+    },
     IncompatibleFormatTable,
-    StagingInterrupted { written_chunks: usize, total_chunks: usize },
+    StagingInterrupted {
+        written_chunks: usize,
+        total_chunks: usize,
+    },
     InvalidStagingCut {
         requested: usize,
         total_chunks: usize,
@@ -603,24 +626,43 @@ pub enum UpdateError {
     InvalidFloorAuthorization,
     FallbackUnavailable,
     FloorAuthorizationExpired,
-    FloorDecreaseForbidden { current: u64, requested: u64 },
+    FloorDecreaseForbidden {
+        current: u64,
+        requested: u64,
+    },
     FloorAuthAlreadyConsumed(u64),
     PostSeparatorFloorIncrementForbidden,
     LostCounterReply,
-    FloorOutOfRange { observed: u64, old: u64, target: u64 },
+    FloorOutOfRange {
+        observed: u64,
+        old: u64,
+        target: u64,
+    },
     NoFloorPending,
     StaleOrForeignHealthDeclaration,
     InvalidWarmMac,
-    HealthDeadlineMissed { declared_at: u64, deadline: u64 },
+    HealthDeadlineMissed {
+        declared_at: u64,
+        deadline: u64,
+    },
     GrantAlreadySpent(String),
     MigrationForbiddenDuringTrial,
     MigrationRequiresFinalizedFloor,
     MigrationPending,
     MigrationIntentMismatch,
     WriterGenerationExhausted,
-    MissingCompatibleRecoveryReader { required_old_ver: u16, target_new_ver: u16 },
-    StaleWriterGenerationFenced { writer_gen: u64, active_gen: u64 },
-    TrialLogUndecodableByCommitted { seq: u64, format_ver: u16 },
+    MissingCompatibleRecoveryReader {
+        required_old_ver: u16,
+        target_new_ver: u16,
+    },
+    StaleWriterGenerationFenced {
+        writer_gen: u64,
+        active_gen: u64,
+    },
+    TrialLogUndecodableByCommitted {
+        seq: u64,
+        format_ver: u16,
+    },
     NoRecoverableCommittedSlot,
 }
 
@@ -686,6 +728,9 @@ impl UpdateEngine {
         initial_manifest: SignedSlotManifest,
         initial_payload: Vec<u8>,
     ) -> Result<Self, UpdateError> {
+        if ct_eq(&admin_pubkey, &G0_FIXTURE_TEST_PUBLIC_KEY) {
+            return Err(UpdateError::InvalidFloorAuthorization);
+        }
         if !initial_manifest.verify_signature(&root_pubkey) {
             return Err(UpdateError::InvalidManifestSignature);
         }
@@ -1477,15 +1522,16 @@ impl UpdateEngine {
 
         let mut cold = self.recover_cold()?;
         self.verify_outstanding_health(&cold, &decl)?;
-        // Save the exact evidence before attempting the terminal decision.
-        // Intermediate credits never get their own selector publication.
-        self.pending_warm_health = Some(decl.clone());
+        // Save the exact evidence only when a warm credit is retained or committed.
+        // A failing terminal publication must leave `pending_warm_health` untouched
+        // so retries continue to fail closed rather than returning DuplicateIgnored.
         if cut == Some(HealthCut::AfterWarmWrite) {
-            return Ok(HealthCreditOutcome::InterruptedAfterWarmWrite {
-                boot_id: decl.boot_id,
-            });
+            let boot_id = decl.boot_id;
+            self.pending_warm_health = Some(decl);
+            return Ok(HealthCreditOutcome::InterruptedAfterWarmWrite { boot_id });
         }
         if !cold.credit_healthy_boot(decl.trial_id, decl.booted_digest, false)? {
+            self.pending_warm_health = Some(decl);
             return Ok(HealthCreditOutcome::CreditedPendingMore {
                 credits: cold.healthy_credits,
                 required: cold.required_healthy_boots,
@@ -1890,10 +1936,15 @@ impl UpdateEngine {
         }
         self.publish_cold(&rebuilt)?;
         // Only discard the trial configuration after successful publication.
+        self.active_boot_id = None;
+        self.active_boot_deadline = 0;
         self.trial_early_config = None;
         self.pending_warm_health = None;
         self.pending_security_floor_auth = None;
         if let Some(other) = self.slot_mut(chosen_slot.other()).as_mut() {
+            if other.status == SlotStatus::Trial {
+                other.status = SlotStatus::Unverified;
+            }
             other.trial_settings.clear();
         }
         Ok(chosen_slot)
@@ -2046,8 +2097,7 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             let esp_before = eng.esp_digests();
 
             // 1. Expired channel index stages NOTHING!
-            let (idx_v2, man_v2, pay_v2) =
-                make_candidate_v2(2, false, FormatTable::v1(), "v2");
+            let (idx_v2, man_v2, pay_v2) = make_candidate_v2(2, false, FormatTable::v1(), "v2");
             let exp_res = eng.stage_inactive_slot(&idx_v2, man_v2.clone(), &pay_v2, 2500, 4, None);
             if !matches!(exp_res, Err(UpdateError::ChannelIndexExpired { .. })) {
                 return Err(format!("expired channel index not refused: {exp_res:?}"));
@@ -2059,14 +2109,16 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             // 2. Tampered manifest signature stages NOTHING!
             let mut bad_man = man_v2.clone();
             bad_man.signature[0] ^= 0x80;
-            let bad_idx = SignedChannelIndex::create_signed("stable", &bad_man, 1000, 2000, &ROOT_SEED);
+            let bad_idx =
+                SignedChannelIndex::create_signed("stable", &bad_man, 1000, 2000, &ROOT_SEED);
             let sig_res = eng.stage_inactive_slot(&bad_idx, bad_man, &pay_v2, 1500, 4, None);
             if !matches!(sig_res, Err(UpdateError::InvalidManifestSignature)) {
                 return Err(format!("bad manifest signature not refused: {sig_res:?}"));
             }
 
             // 3. Interrupt routine staging midway through inactive slot -> committed intact & BOTH FATs byte-identical!
-            let cut_res = eng.stage_inactive_slot(&idx_v2, man_v2.clone(), &pay_v2, 1500, 4, Some(2));
+            let cut_res =
+                eng.stage_inactive_slot(&idx_v2, man_v2.clone(), &pay_v2, 1500, 4, Some(2));
             if !matches!(
                 cut_res,
                 Err(UpdateError::StagingInterrupted {
@@ -2079,11 +2131,15 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             // Arming an interrupted partial slot MUST fail!
             let arm_partial = eng.arm_trial(1, 1, BTreeMap::new(), None, 1500);
             if !matches!(arm_partial, Err(UpdateError::NotStaged)) {
-                return Err(format!("arming corrupt partial slot succeeded: {arm_partial:?}"));
+                return Err(format!(
+                    "arming corrupt partial slot succeeded: {arm_partial:?}"
+                ));
             }
             // Committed Slot A & BOTH FAT ESPs byte-identical, 0 ESP writes, 0 cold writes!
             let esp_after_cut = eng.esp_digests();
-            let boot = eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?;
+            let boot = eng
+                .loader_select_and_boot(100, false)
+                .map_err(|e| e.to_string())?;
             let slot_a_ok = eng
                 .slot_a
                 .as_ref()
@@ -2091,8 +2147,16 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             if esp_before != esp_after_cut || eng.esp_writes != 0 || !slot_a_ok {
                 return Err("mid-staging cut altered ESP or committed Slot A".into());
             }
-            if !matches!(boot, BootResult::LaunchedCommitted { slot: SlotId::SlotA, .. }) {
-                return Err(format!("expected SlotA committed boot after cut, got {boot:?}"));
+            if !matches!(
+                boot,
+                BootResult::LaunchedCommitted {
+                    slot: SlotId::SlotA,
+                    ..
+                }
+            ) {
+                return Err(format!(
+                    "expected SlotA committed boot after cut, got {boot:?}"
+                ));
             }
 
             // 4. Clean staging still issues ZERO FAT writes and ZERO cold publications!
@@ -2125,7 +2189,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 .map_err(|e| e.to_string())?;
             eng.arm_trial(10, 1, BTreeMap::new(), None, 1500)
                 .map_err(|e| e.to_string())?;
-            let b1 = eng.loader_select_and_boot(500, false).map_err(|e| e.to_string())?;
+            let b1 = eng
+                .loader_select_and_boot(500, false)
+                .map_err(|e| e.to_string())?;
             let BootResult::LaunchedTrial {
                 boot_id: old_boot_id,
                 ..
@@ -2143,7 +2209,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 man_v2.payload_digest,
                 100,
             );
-            let b2 = eng.loader_select_and_boot(600, false).map_err(|e| e.to_string())?;
+            let b2 = eng
+                .loader_select_and_boot(600, false)
+                .map_err(|e| e.to_string())?;
             let BootResult::LaunchedTrial {
                 boot_id: new_boot_id,
                 remaining_attempts: 1,
@@ -2157,8 +2225,13 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
 
             // Replay old warm health declaration against new cold boot_id -> MUST reject with zero selector change!
             let replay_res = eng.submit_health_declaration(old_warm, None);
-            if !matches!(replay_res, Err(UpdateError::StaleOrForeignHealthDeclaration)) {
-                return Err(format!("replayed warm declaration accepted: {replay_res:?}"));
+            if !matches!(
+                replay_res,
+                Err(UpdateError::StaleOrForeignHealthDeclaration)
+            ) {
+                return Err(format!(
+                    "replayed warm declaration accepted: {replay_res:?}"
+                ));
             }
             // Forged warm declaration signed with cold key instead of warm key -> domain separation MUST reject!
             let cross_domain = WarmHealthDeclaration::create(
@@ -2270,7 +2343,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                         ..
                     } = boot
                     else {
-                        return Err(format!("k={k} step={step}: expected trial launch, got {boot:?}"));
+                        return Err(format!(
+                            "k={k} step={step}: expected trial launch, got {boot:?}"
+                        ));
                     };
                     let decl = WarmHealthDeclaration::create(
                         &WARM_KEY,
@@ -2328,9 +2403,17 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                         if !matches!(first, HealthCreditOutcome::CreditedPendingMore { .. })
                             || eng.cold_selector() != debited
                         {
-                            return Err(format!("k={k}: premature commit at step {step}: {first:?}"));
+                            return Err(format!(
+                                "k={k}: premature commit at step {step}: {first:?}"
+                            ));
                         }
-                    } else if matches!(first, HealthCreditOutcome::Committed { slot: SlotId::SlotB, .. }) {
+                    } else if matches!(
+                        first,
+                        HealthCreditOutcome::Committed {
+                            slot: SlotId::SlotB,
+                            ..
+                        }
+                    ) {
                         committed = true;
                     } else {
                         return Err(format!("k={k}: did not commit at threshold: {first:?}"));
@@ -2359,12 +2442,20 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 .map_err(|e| e.to_string())?;
 
             // Boot 1: healthy + duplicate (counts strictly once: 1/2 credits, 2 attempts left)
-            let BootResult::LaunchedTrial { boot_id: b1, .. } =
-                eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?
+            let BootResult::LaunchedTrial { boot_id: b1, .. } = eng
+                .loader_select_and_boot(100, false)
+                .map_err(|e| e.to_string())?
             else {
                 return Err("expected boot 1 trial".into());
             };
-            let d1 = WarmHealthDeclaration::create(&WARM_KEY, 77, b1, SlotId::SlotB, man.payload_digest, 50);
+            let d1 = WarmHealthDeclaration::create(
+                &WARM_KEY,
+                77,
+                b1,
+                SlotId::SlotB,
+                man.payload_digest,
+                50,
+            );
             eng.submit_health_declaration(d1.clone(), None)
                 .map_err(|e| e.to_string())?;
             let dup1 = eng
@@ -2394,15 +2485,27 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             cuts_verified += 1;
 
             // Boot 3: late declaration past watchdog deadline -> rejected, watchdog expires -> rolls back!
-            let BootResult::LaunchedTrial { boot_id: b3, remaining_attempts: 0, .. } =
-                eng.loader_select_and_boot(300, false).map_err(|e| e.to_string())?
+            let BootResult::LaunchedTrial {
+                boot_id: b3,
+                remaining_attempts: 0,
+                ..
+            } = eng
+                .loader_select_and_boot(300, false)
+                .map_err(|e| e.to_string())?
             else {
                 return Err("expected boot 3 with 0 remaining".into());
             };
             if b3 <= spent {
                 return Err("reused the interrupted boot ID".into());
             }
-            let late = WarmHealthDeclaration::create(&WARM_KEY, 77, b3, SlotId::SlotB, man.payload_digest, 350);
+            let late = WarmHealthDeclaration::create(
+                &WARM_KEY,
+                77,
+                b3,
+                SlotId::SlotB,
+                man.payload_digest,
+                350,
+            );
             if !matches!(
                 eng.submit_health_declaration(late, None),
                 Err(UpdateError::HealthDeadlineMissed { .. })
@@ -2421,7 +2524,8 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 return Err(format!("expected rollback without 4th attempt, got {rb:?}"));
             }
             // Re-arming excluded failed digest MUST be refused!
-            eng.stage_inactive_slot(&idx, man, &pay, 1500, 2, None).map_err(|e| e.to_string())?;
+            eng.stage_inactive_slot(&idx, man, &pay, 1500, 2, None)
+                .map_err(|e| e.to_string())?;
             if !matches!(
                 eng.arm_trial(78, 1, BTreeMap::new(), None, 1500),
                 Err(UpdateError::Journal(JournalError::ExcludedFailedTrial(77)))
@@ -2432,14 +2536,26 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             // Case C: Cut between cold commit and Witness write still preserves committed Slot B!
             let (mut eng_cut, _, _) = make_engine_v1()?;
             let (idx_c, man_c, pay_c) = make_candidate_v2(2, false, FormatTable::v1(), "wcut");
-            eng_cut.stage_inactive_slot(&idx_c, man_c.clone(), &pay_c, 1500, 2, None).map_err(|e| e.to_string())?;
-            eng_cut.arm_trial(99, 1, BTreeMap::new(), None, 1500).map_err(|e| e.to_string())?;
-            let BootResult::LaunchedTrial { boot_id: bc, .. } =
-                eng_cut.loader_select_and_boot(100, false).map_err(|e| e.to_string())?
+            eng_cut
+                .stage_inactive_slot(&idx_c, man_c.clone(), &pay_c, 1500, 2, None)
+                .map_err(|e| e.to_string())?;
+            eng_cut
+                .arm_trial(99, 1, BTreeMap::new(), None, 1500)
+                .map_err(|e| e.to_string())?;
+            let BootResult::LaunchedTrial { boot_id: bc, .. } = eng_cut
+                .loader_select_and_boot(100, false)
+                .map_err(|e| e.to_string())?
             else {
                 return Err("expected cut trial boot".into());
             };
-            let dc = WarmHealthDeclaration::create(&WARM_KEY, 99, bc, SlotId::SlotB, man_c.payload_digest, 80);
+            let dc = WarmHealthDeclaration::create(
+                &WARM_KEY,
+                99,
+                bc,
+                SlotId::SlotB,
+                man_c.payload_digest,
+                80,
+            );
             eng_cut
                 .submit_health_declaration(dc, Some(HealthCut::BeforeWitness))
                 .map_err(|e| e.to_string())?;
@@ -2455,9 +2571,19 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             if commits(&eng_cut) != 0 {
                 return Err("cut failed to interrupt the Witness append".into());
             }
-            let after_cut = eng_cut.loader_select_and_boot(200, false).map_err(|e| e.to_string())?;
-            if !matches!(after_cut, BootResult::LaunchedCommitted { slot: SlotId::SlotB, .. }) {
-                return Err(format!("cold commit did not survive witness cut: {after_cut:?}"));
+            let after_cut = eng_cut
+                .loader_select_and_boot(200, false)
+                .map_err(|e| e.to_string())?;
+            if !matches!(
+                after_cut,
+                BootResult::LaunchedCommitted {
+                    slot: SlotId::SlotB,
+                    ..
+                }
+            ) {
+                return Err(format!(
+                    "cold commit did not survive witness cut: {after_cut:?}"
+                ));
             }
             if !eng_cut.witness_records.last().is_some_and(|r| {
                 r.kind == "StateChange.TrialCommit"
@@ -2530,12 +2656,20 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             );
             eng.arm_trial(200, 1, BTreeMap::new(), Some(auth), 1500)
                 .map_err(|e| e.to_string())?;
-            let BootResult::LaunchedTrial { boot_id, .. } =
-                eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?
+            let BootResult::LaunchedTrial { boot_id, .. } = eng
+                .loader_select_and_boot(100, false)
+                .map_err(|e| e.to_string())?
             else {
                 return Err("expected security trial launch".into());
             };
-            let decl = WarmHealthDeclaration::create(&WARM_KEY, 200, boot_id, SlotId::SlotB, man.payload_digest, 50);
+            let decl = WarmHealthDeclaration::create(
+                &WARM_KEY,
+                200,
+                boot_id,
+                SlotId::SlotB,
+                man.payload_digest,
+                50,
+            );
             let commit_res = eng
                 .submit_health_declaration(decl, None)
                 .map_err(|e| e.to_string())?;
@@ -2546,7 +2680,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                     floor_pending: true
                 }
             ) {
-                return Err(format!("expected commit with floor_pending=true, got {commit_res:?}"));
+                return Err(format!(
+                    "expected commit with floor_pending=true, got {commit_res:?}"
+                ));
             }
 
             // While FloorPending is active: normal launches and staging MUST be blocked!
@@ -2602,7 +2738,11 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             let done = eng
                 .step_floor_pending(ExecutionPhase::PreSeparatorLoader, false)
                 .map_err(|e| e.to_string())?;
-            if !done || eng.nv_floor.read() != 3 || eng.nv_floor.physical_writes() != 2 || eng.floor_pending.is_some() {
+            if !done
+                || eng.nv_floor.read() != 3
+                || eng.nv_floor.physical_writes() != 2
+                || eng.floor_pending.is_some()
+            {
                 return Err(format!(
                     "floor reconciliation failed: done={done} val={} writes={}",
                     eng.nv_floor.read(),
@@ -2624,16 +2764,23 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             );
             if !matches!(
                 eng.initiate_floor_raise(bad_lower, 1600),
-                Err(UpdateError::FloorDecreaseForbidden { current: 3, requested: 2 })
+                Err(UpdateError::FloorDecreaseForbidden {
+                    current: 3,
+                    requested: 2
+                })
             ) {
                 return Err("floor decrease was not rejected".into());
             }
 
             // Staging an older image below floor=3 MUST be refused!
-            let (idx_old, man_old, pay_old) = make_candidate_v2(2, false, FormatTable::v1(), "below-floor");
+            let (idx_old, man_old, pay_old) =
+                make_candidate_v2(2, false, FormatTable::v1(), "below-floor");
             if !matches!(
                 eng.stage_inactive_slot(&idx_old, man_old, &pay_old, 1500, 2, None),
-                Err(UpdateError::RollbackBelowFloor { candidate: 2, floor: 3 })
+                Err(UpdateError::RollbackBelowFloor {
+                    candidate: 2,
+                    floor: 3
+                })
             ) {
                 return Err("image below floor 3 was admitted".into());
             }
@@ -2655,20 +2802,37 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 .map_err(|e| e.to_string())?;
 
             // Boot Slot B trial, spend a single-use grant, then fail all 3 attempts -> roll back to Slot A!
-            let _ = eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?;
+            let _ = eng
+                .loader_select_and_boot(100, false)
+                .map_err(|e| e.to_string())?;
             eng.spend_single_use_grant("oneshot-grant-42")
                 .map_err(|e| e.to_string())?;
-            let _ = eng.loader_select_and_boot(200, true).map_err(|e| e.to_string())?;
-            let _ = eng.loader_select_and_boot(300, true).map_err(|e| e.to_string())?;
-            let rb = eng.loader_select_and_boot(400, false).map_err(|e| e.to_string())?;
-            if !matches!(rb, BootResult::RolledBackToCommitted { slot: SlotId::SlotA, .. }) {
+            let _ = eng
+                .loader_select_and_boot(200, true)
+                .map_err(|e| e.to_string())?;
+            let _ = eng
+                .loader_select_and_boot(300, true)
+                .map_err(|e| e.to_string())?;
+            let rb = eng
+                .loader_select_and_boot(400, false)
+                .map_err(|e| e.to_string())?;
+            if !matches!(
+                rb,
+                BootResult::RolledBackToCommitted {
+                    slot: SlotId::SlotA,
+                    ..
+                }
+            ) {
                 return Err(format!("expected rollback to SlotA, got {rb:?}"));
             }
 
             // Under recovered Slot A, reusing "oneshot-grant-42" MUST be strictly refused!
             let reuse = eng.spend_single_use_grant("oneshot-grant-42");
-            if !matches!(reuse, Err(UpdateError::GrantAlreadySpent(ref g)) if g == "oneshot-grant-42") {
-                return Err(format!("spent grant was replayed after rollback: {reuse:?}"));
+            if !matches!(reuse, Err(UpdateError::GrantAlreadySpent(ref g)) if g == "oneshot-grant-42")
+            {
+                return Err(format!(
+                    "spent grant was replayed after rollback: {reuse:?}"
+                ));
             }
 
             Ok("{\"status\":\"passed\",\"unit\":\"fos-0c1ty\",\"rolled_back_to\":\"SLOT-A\",\"spent_grant_refused_after_rollback\":true}".into())
@@ -2676,12 +2840,8 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
 
         "fos-sulbf" => {
             let (mut eng, _, _) = make_engine_v1()?;
-            let (idx, man, pay) = make_candidate_v2(
-                2,
-                false,
-                FormatTable::dual_reader_v1_v2(1),
-                "dual-mig",
-            );
+            let (idx, man, pay) =
+                make_candidate_v2(2, false, FormatTable::dual_reader_v1_v2(1), "dual-mig");
             eng.stage_inactive_slot(&idx, man.clone(), &pay, 1500, 2, None)
                 .map_err(|e| e.to_string())?;
             let mut trial_cfg = BTreeMap::new();
@@ -2689,8 +2849,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             eng.arm_trial(401, 1, trial_cfg, None, 1500)
                 .map_err(|e| e.to_string())?;
 
-            let BootResult::LaunchedTrial { boot_id, .. } =
-                eng.loader_select_and_boot(100, false).map_err(|e| e.to_string())?
+            let BootResult::LaunchedTrial { boot_id, .. } = eng
+                .loader_select_and_boot(100, false)
+                .map_err(|e| e.to_string())?
             else {
                 return Err("expected trial launch".into());
             };
@@ -2710,7 +2871,14 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             }
 
             // Commit Slot B!
-            let decl = WarmHealthDeclaration::create(&WARM_KEY, 401, boot_id, SlotId::SlotB, man.payload_digest, 50);
+            let decl = WarmHealthDeclaration::create(
+                &WARM_KEY,
+                401,
+                boot_id,
+                SlotId::SlotB,
+                man.payload_digest,
+                50,
+            );
             eng.submit_health_declaration(decl, None)
                 .map_err(|e| e.to_string())?;
 
@@ -2749,7 +2917,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                     target_new_ver: 2
                 })
             ) {
-                return Err("migration allowed after withdrawing last compatible recovery reader".into());
+                return Err(
+                    "migration allowed after withdrawing last compatible recovery reader".into(),
+                );
             }
 
             eng.register_recovery_reader(reader.clone())
@@ -2831,7 +3001,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
             eng.cold_partition[8192..8704].fill(0xBB);
             if !matches!(
                 eng.recover_cold(),
-                Err(UpdateError::Journal(JournalError::RecoveryEnvironmentRequired))
+                Err(UpdateError::Journal(
+                    JournalError::RecoveryEnvironmentRequired
+                ))
             ) {
                 return Err("dual-corrupt journal did not require authenticated recovery".into());
             }
@@ -2839,7 +3011,9 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
                 .authenticated_recover_dual_corrupt_journal()
                 .map_err(|e| e.to_string())?;
             if recovered != SlotId::SlotB {
-                return Err(format!("dual-corrupt recovery chose wrong slot {recovered:?}"));
+                return Err(format!(
+                    "dual-corrupt recovery chose wrong slot {recovered:?}"
+                ));
             }
             let resumed = eng
                 .append_witness_record(new_gen, 2, "Recovered", 401, boot_id, man.payload_digest)
@@ -2864,8 +3038,14 @@ pub fn run_sta08_case(case_id: &str) -> Result<String, String> {
 
         "all" | "self-test" => {
             let mut results = Vec::new();
-            for sub in ["fos-uwmif", "fos-g6uik", "fos-hgl71", "fos-sj7rg", "fos-0c1ty", "fos-sulbf"]
-            {
+            for sub in [
+                "fos-uwmif",
+                "fos-g6uik",
+                "fos-hgl71",
+                "fos-sj7rg",
+                "fos-0c1ty",
+                "fos-sulbf",
+            ] {
                 let row = run_sta08_case(sub)?;
                 results.push(row);
             }

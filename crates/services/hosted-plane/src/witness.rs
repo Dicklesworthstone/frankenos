@@ -72,8 +72,14 @@ fn is_forbidden_live_path(path: &Path) -> bool {
         && !home.is_empty()
     {
         let home_path = PathBuf::from(home);
+        let canon_home = fs::canonicalize(&home_path).ok();
         for sub in [".local", ".config", ".cache", ".frankenos"] {
             if path.starts_with(home_path.join(sub)) {
+                return true;
+            }
+            if let Some(ref ch) = canon_home
+                && path.starts_with(ch.join(sub))
+            {
                 return true;
             }
         }
@@ -81,16 +87,30 @@ fn is_forbidden_live_path(path: &Path) -> bool {
     false
 }
 
+/// Strip trailing `/` and `.` (`CurDir`) components so POSIX `lstat`/`symlink_metadata`
+/// inspects the link itself rather than following or failing with `ENOTDIR` on a trailing slash.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
 /// Resolve the deepest existing ancestor of `path` via `fs::canonicalize` and re-attach
 /// the non-existent suffix so ancestor symlinks pointing at forbidden live host paths
 /// are detected BEFORE any directory creation or `chmod` occurs.
 fn pre_resolve_for_jail_check(path: &Path) -> Result<PathBuf, PlaneError> {
     let abs = if path.is_absolute() {
-        path.to_path_buf()
+        normalize_lexical_path(path)
     } else {
-        std::env::current_dir()
-            .map_err(|e| PlaneError::Io(e.to_string()))?
-            .join(path)
+        normalize_lexical_path(
+            &std::env::current_dir()
+                .map_err(|e| PlaneError::Io(e.to_string()))?
+                .join(path),
+        )
     };
     let mut existing = abs.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -140,10 +160,11 @@ impl ProfileJail {
     /// legitimately absent scratch profile (`Ok(None)`) from a forbidden path.
     pub(crate) fn open_existing_optional(root: &Path) -> Result<Option<Self>, PlaneError> {
         Self::validate_root_path(root)?;
-        match fs::symlink_metadata(root) {
+        let norm = normalize_lexical_path(root);
+        match fs::symlink_metadata(&norm) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(PlaneError::Io(e.to_string())),
-            Ok(_) => Self::open_profile(root, false).map(Some),
+            Ok(_) => Self::open_profile(&norm, false).map(Some),
         }
     }
 
@@ -260,6 +281,11 @@ impl ProfileJail {
     /// Validate that an arbitrary candidate path stays strictly inside `profile_root`
     /// and never opens any live service location (`fos-b327` negative control).
     pub fn validate_candidate_path(&self, candidate: &Path) -> Result<PathBuf, PlaneError> {
+        if candidate.as_os_str().is_empty() || candidate.to_string_lossy().contains('\0') {
+            return Err(PlaneError::LivePathForbidden(
+                "empty or nul candidate path".into(),
+            ));
+        }
         if is_forbidden_live_path(candidate) {
             return Err(PlaneError::LivePathForbidden(format!(
                 "live host path refused: {}",
@@ -280,20 +306,21 @@ impl ProfileJail {
                 .ok_or_else(|| PlaneError::LivePathForbidden("non-utf8 relative path".into()))?;
             return self.resolve_rel(s);
         }
+        let norm = normalize_lexical_path(candidate);
         let is_symlink =
-            fs::symlink_metadata(candidate).is_ok_and(|meta| meta.file_type().is_symlink());
-        let canonical = if is_symlink || candidate.exists() {
-            fs::canonicalize(candidate).map_err(|_| {
+            fs::symlink_metadata(&norm).is_ok_and(|meta| meta.file_type().is_symlink());
+        let canonical = if is_symlink || norm.exists() {
+            fs::canonicalize(&norm).map_err(|_| {
                 PlaneError::LivePathForbidden(format!(
                     "dangling or unresolvable path refused: {}",
                     candidate.display()
                 ))
             })?
         } else {
-            let parent = candidate
+            let parent = norm
                 .parent()
                 .ok_or_else(|| PlaneError::LivePathForbidden("candidate has no parent".into()))?;
-            let name = candidate.file_name().ok_or_else(|| {
+            let name = norm.file_name().ok_or_else(|| {
                 PlaneError::LivePathForbidden("candidate has no file name".into())
             })?;
             let canon_parent = fs::canonicalize(parent).map_err(|_| {
@@ -302,7 +329,25 @@ impl ProfileJail {
                     parent.display()
                 ))
             })?;
-            canon_parent.join(name)
+            let joined = canon_parent.join(name);
+            match fs::symlink_metadata(&joined) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    fs::canonicalize(&joined).map_err(|_| {
+                        PlaneError::LivePathForbidden(format!(
+                            "dangling symlink refused: {}",
+                            joined.display()
+                        ))
+                    })?
+                }
+                Ok(_) => fs::canonicalize(&joined).map_err(|_| {
+                    PlaneError::LivePathForbidden(format!(
+                        "unresolvable path refused: {}",
+                        joined.display()
+                    ))
+                })?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => joined,
+                Err(e) => return Err(PlaneError::Io(e.to_string())),
+            }
         };
         if !canonical.starts_with(&self.root) || is_forbidden_live_path(&canonical) {
             return Err(PlaneError::LivePathForbidden(format!(
@@ -402,9 +447,21 @@ impl WitnessRecord {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self, PlaneError> {
+        let Some(obj) = v.as_object() else {
+            return Err(PlaneError::ChainTampered(
+                "witness record must be a json object".into(),
+            ));
+        };
+        if obj.len() != 7 {
+            return Err(PlaneError::ChainTampered(format!(
+                "unexpected witness record field count: {}",
+                obj.len()
+            )));
+        }
         let seq = v
             .get("seq")
             .and_then(JsonValue::as_u64)
+            .filter(|&n| n >= 1)
             .ok_or_else(|| PlaneError::ChainTampered("missing/invalid seq".into()))?;
         let prev_hash = v
             .get("prev_hash")
@@ -421,7 +478,8 @@ impl WitnessRecord {
             .and_then(JsonValue::as_str)
             .ok_or_else(|| PlaneError::ChainTampered("missing principal".into()))?
             .to_string();
-        if op_id.is_empty()
+        if prev_hash.is_empty()
+            || op_id.is_empty()
             || principal.is_empty()
             || op_id.contains('\0')
             || principal.contains('\0')
@@ -503,18 +561,27 @@ impl HostedWitness {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(PlaneError::Io(e.to_string())),
         };
-        if !raw.is_empty() && !raw.ends_with('\n') {
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(body) = raw.strip_suffix('\n') else {
             return Err(PlaneError::ChainTampered(
                 "unterminated trailing witness record".into(),
             ));
-        }
+        };
         let mut records = Vec::new();
         let mut expected_seq = 1u64;
         let mut expected_prev = GENESIS_HASH.to_string();
-        for (line_idx, line) in raw.lines().enumerate() {
+        for (line_idx, line) in body.split('\n').enumerate() {
             if line.trim().is_empty() {
                 return Err(PlaneError::ChainTampered(format!(
                     "blank line at witness line {}",
+                    line_idx + 1
+                )));
+            }
+            if line.contains('\r') {
+                return Err(PlaneError::ChainTampered(format!(
+                    "non-canonical CR byte at witness line {}",
                     line_idx + 1
                 )));
             }
@@ -522,6 +589,12 @@ impl HostedWitness {
                 PlaneError::ChainTampered(format!("corrupt json at line {}: {e}", line_idx + 1))
             })?;
             let rec = WitnessRecord::from_json(&val)?;
+            if line != rec.to_json().to_canonical_string() {
+                return Err(PlaneError::ChainTampered(format!(
+                    "non-canonical witness line {}",
+                    line_idx + 1
+                )));
+            }
             if rec.seq != expected_seq {
                 return Err(PlaneError::ChainTampered(format!(
                     "sequence gap at line {}: expected {}, got {}",

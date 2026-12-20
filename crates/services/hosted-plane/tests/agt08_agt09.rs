@@ -46,7 +46,11 @@ fn fos_ocvk_fos_dbon_budget_carve_race_cleanup_protection_and_cancel_reconcile()
     // and reject double release!
     assert_eq!(ledger.reserve_max_exposure("call-1", 20).unwrap(), 0);
     ledger.cancel_reservation("call-1").unwrap();
-    assert_eq!(ledger.available(), 0, "cancelled unresolved exposure must remain conservatively held");
+    assert_eq!(
+        ledger.available(),
+        0,
+        "cancelled unresolved exposure must remain conservatively held"
+    );
     assert_eq!(ledger.reconcile_exposure("call-1", None).unwrap(), (20, 0));
     assert_eq!(ledger.spent(), 20);
     assert_eq!(
@@ -137,9 +141,13 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
         budget_spent: 10,
         budget_available: 70,
     };
-    let cap1 = assemble_situation_capsule(&witness, Clearance::Internal, &live1, 1, &specs).unwrap();
+    let cap1 =
+        assemble_situation_capsule(&witness, Clearance::Internal, &live1, 1, &specs).unwrap();
     let raw1 = String::from_utf8(cap1.canonical_bytes.clone()).unwrap();
-    assert!(!raw1.contains(canary), "Withheld field MUST NOT leak secret text");
+    assert!(
+        !raw1.contains(canary),
+        "Withheld field MUST NOT leak secret text"
+    );
     assert_eq!(cap1.fields["absent"].tag(), "Missing");
     assert_eq!(cap1.fields["secret_key"].tag(), "Withheld");
     assert_eq!(cap1.fields["lagging"].tag(), "Stale");
@@ -164,7 +172,8 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
         assemble_situation_capsule(&witness, Clearance::Internal, &live2, 1, &specs),
         Err(PlaneError::InvalidInput(ref m)) if m.contains("FreshLiveCaptureRequired")
     ));
-    let cap2 = assemble_situation_capsule(&witness, Clearance::Internal, &live2, 2, &specs).unwrap();
+    let cap2 =
+        assemble_situation_capsule(&witness, Clearance::Internal, &live2, 2, &specs).unwrap();
     assert_eq!(cap2.witness_seq, cap1.witness_seq);
     assert_eq!(cap2.live_budget_spent, 45);
     assert_ne!(cap2.receipt_digest, cap1.receipt_digest);
@@ -200,11 +209,16 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
             capture_lost: false,
         },
     ];
-    let cap3 = assemble_situation_capsule(&witness, Clearance::Public, &live2, 2, &extra_specs).unwrap();
+    let cap3 =
+        assemble_situation_capsule(&witness, Clearance::Public, &live2, 2, &extra_specs).unwrap();
     assert_eq!(cap3.fields["absent_secret"].tag(), "Withheld");
     assert_eq!(cap3.fields["lost_secret"].tag(), "Withheld");
     assert_eq!(cap3.fields["future_pub"].tag(), "Unknown");
-    assert!(!String::from_utf8(cap3.canonical_bytes).unwrap().contains("unverified-future"));
+    assert!(
+        !String::from_utf8(cap3.canonical_bytes)
+            .unwrap()
+            .contains("unverified-future")
+    );
 
     // Regression: duplicate field keys MUST fail closed (preventing a later Public spec from
     // overwriting a Secret/Withheld field), and mutating in-memory receipt fields MUST fail verify!
@@ -234,13 +248,83 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
     tampered_cap.live_budget_spent = 0;
     assert!(!verify_capsule_receipt(&tampered_cap));
 
+    // Regression: lagging/future absences MUST report Stale/Unknown (never Missing),
+    // unauthorized Secret fields with huge observed_cut MUST emit Withheld (no cut oracle),
+    // and forged capsule receipts (extra top-level keys, negative budget, bogus Stale cut)
+    // MUST fail verify_capsule_receipt!
+    let priority_specs = vec![
+        CapsuleFieldSpec {
+            key: "stale_absent".into(),
+            required_clearance: Clearance::Public,
+            present: false,
+            value: String::new(),
+            observed_cut: 1,
+            capture_lost: false,
+        },
+        CapsuleFieldSpec {
+            key: "future_absent".into(),
+            required_clearance: Clearance::Public,
+            present: false,
+            value: String::new(),
+            observed_cut: 99,
+            capture_lost: false,
+        },
+        CapsuleFieldSpec {
+            key: "secret_huge_cut".into(),
+            required_clearance: Clearance::Secret,
+            present: true,
+            value: canary.into(),
+            observed_cut: u64::MAX,
+            capture_lost: false,
+        },
+    ];
+    let cap_prio =
+        assemble_situation_capsule(&witness, Clearance::Public, &live2, 2, &priority_specs)
+            .unwrap();
+    assert_eq!(cap_prio.fields["stale_absent"].tag(), "Stale");
+    assert_eq!(cap_prio.fields["future_absent"].tag(), "Unknown");
+    assert_eq!(cap_prio.fields["secret_huge_cut"].tag(), "Withheld");
+    assert!(verify_capsule_receipt(&cap_prio));
+
+    let mut extra_key_cap = cap2.clone();
+    let mut parsed =
+        hosted_plane::json::parse_json(std::str::from_utf8(&cap2.canonical_bytes).unwrap())
+            .unwrap();
+    if let JsonValue::Object(ref mut obj) = parsed {
+        obj.insert("rogue".into(), JsonValue::Bool(true));
+    }
+    extra_key_cap.canonical_bytes = parsed.to_canonical_string().into_bytes();
+    extra_key_cap.receipt_digest = depotd::blake3_hex(&extra_key_cap.canonical_bytes);
+    assert!(!verify_capsule_receipt(&extra_key_cap));
+
+    let mut bad_stale_cap = cap2.clone();
+    bad_stale_cap.fields.insert(
+        "lagging".into(),
+        EpistemicValue::Stale {
+            field_key: "other".into(),
+            observed_cut: 2,
+            current_cut: 2,
+        },
+    );
+    let mut parsed2 =
+        hosted_plane::json::parse_json(std::str::from_utf8(&cap2.canonical_bytes).unwrap())
+            .unwrap();
+    if let JsonValue::Object(ref mut obj) = parsed2
+        && let Some(JsonValue::Object(fs_map)) = obj.get_mut("fields")
+    {
+        fs_map.insert("lagging".into(), bad_stale_cap.fields["lagging"].to_json());
+    }
+    bad_stale_cap.canonical_bytes = parsed2.to_canonical_string().into_bytes();
+    bad_stale_cap.receipt_digest = depotd::blake3_hex(&bad_stale_cap.canonical_bytes);
+    assert!(!verify_capsule_receipt(&bad_stale_cap));
+
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn fos_ilfr_fos_6ybf_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {

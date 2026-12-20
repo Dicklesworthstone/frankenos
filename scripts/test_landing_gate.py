@@ -1081,6 +1081,37 @@ class Landing(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.evaluate(gate.record(self.expected, "cargo-test", 0,
                                       self.log.replace("hash", "different")))
+        # RCH hashes shell_words::join of the argv. These lines are written out by hand, not by
+        # the gate's quoting, so the gate cannot pass by agreeing with itself.
+        self.assertEqual(gate.shell_join(["cargo", "", "a b", "x=1", "it's", "-j", "p/q.r:s,t@u+v_w",
+                                          "line\nbreak", "[x]", "~", "%", '"q"']),
+                         "cargo '' 'a b' 'x=1' 'it'\\''s' -j p/q.r:s,t@u+v_w 'line\nbreak' '[x]' '~' '%' '\"q\"'")
+        program = ["--", "cargo"] + gate.frame.program_build("x86_64")
+        line = ("cargo build -j 2 --locked --manifest-path crates/frame/fos-boot/Cargo.toml --example linux_hello"
+                " --target x86_64-unknown-linux-musl --release"
+                " --config 'target.x86_64-unknown-linux-musl.linker=\"rust-lld\"'"
+                " --config 'profile.release.strip=true'"
+                " --config 'target.x86_64-unknown-linux-musl.rustflags=['\\''-Crelocation-model=static'\\'',"
+                " '\\''-Clink-arg=--image-base=0x400000'\\'']'"
+                " --config 'unstable.build-dir-new-layout=false'")
+        self.assertEqual(gate.shell_join(program[1:]), line)
+        # The program build's receipt verifies. The old reconstruction, which quoted only words
+        # holding `=` and left their embedded quotes bare, is a foreign command.
+        quoted_eq = " ".join(f"'{arg}'" if "=" in arg else arg for arg in program[1:])
+        for cargo, accepted in ((line, True), (quoted_eq, False)):
+            source = dict(schema="rch.source_content_receipt.v1", root_count=1, worker_id="worker",
+                          command_exit_code=0, command_sha256=hashlib.sha256(cargo.encode()).hexdigest(),
+                          roots=[dict(is_primary=True, file_count=1, files=[
+                              dict(path="src", sha256="hash", byte_count=42, executable=False)])])
+            source["receipt_root"] = hashlib.sha256(
+                json.dumps(source, separators=(",", ":")).encode()).hexdigest()
+            log = f"[RCH] remote worker (1.0s)\n[RCH] source content receipt: {json.dumps(source)}\n"
+            with self.subTest(accepted=accepted):
+                if accepted:
+                    self.assertTrue(gate.verify_source(log, program, self.expected["files"]))
+                else:
+                    with self.assertRaisesRegex(ValueError, "foreign Cargo command"):
+                        gate.verify_source(log, program, self.expected["files"])
 
     def test_typed_receipts_require_their_own_subject_attempt_and_nonempty_evidence(self):
         inputs = {

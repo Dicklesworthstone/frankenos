@@ -85,7 +85,11 @@ def sha256_json(obj) -> str:
 
 def signed_rch_log(command, body, files, worker="ovh-a"):
     """Construct a valid RCH worker receipt matching `command` and `files`."""
-    cargo = " ".join(f"'{arg}'" if "=" in arg else arg for arg in command[command.index("--") + 1:])
+    argv = command[command.index("--") + 1:]
+    if hasattr(gate, "shell_join"):
+        cargo = gate.shell_join(argv)
+    else:
+        cargo = " ".join(f"'{arg}'" if "=" in arg else arg for arg in argv)
     file_rows = [
         dict(path=path, sha256=digest, byte_count=size, executable=exe)
         for path, (digest, size, exe) in sorted(files.items())

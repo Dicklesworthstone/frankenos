@@ -82,21 +82,38 @@ pub struct ApprovalVote {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalError {
     UnknownChallenge(String),
-    ChallengeExpired { expires_at_ms: u64, now_ms: u64 },
-    ChallengeSummaryMismatch { expected_digest: String, observed_digest: String },
-    StalePresenceReplay { nonce: String },
-    DependentReviewerRefused { reviewer: String, reason: String },
+    ChallengeExpired {
+        expires_at_ms: u64,
+        now_ms: u64,
+    },
+    ChallengeSummaryMismatch {
+        expected_digest: String,
+        observed_digest: String,
+    },
+    StalePresenceReplay {
+        nonce: String,
+    },
+    DependentReviewerRefused {
+        reviewer: String,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ApprovalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownChallenge(id) => write!(f, "unknown approval challenge `{id}`"),
-            Self::ChallengeExpired { expires_at_ms, now_ms } => {
+            Self::ChallengeExpired {
+                expires_at_ms,
+                now_ms,
+            } => {
                 write!(f, "challenge expired at {expires_at_ms} (now {now_ms})")
             }
             Self::ChallengeSummaryMismatch { .. } => {
-                write!(f, "canonical challenge or compensation summary changed after issuance")
+                write!(
+                    f,
+                    "canonical challenge or compensation summary changed after issuance"
+                )
             }
             Self::StalePresenceReplay { nonce } => {
                 write!(f, "presence nonce `{nonce}` already spent or stale")
@@ -114,7 +131,9 @@ impl std::error::Error for ApprovalError {}
 pub struct ApprovalBroker {
     challenges: BTreeMap<String, ApprovalChallenge>,
     spent_nonces: BTreeSet<String>,
-    admitted_votes: BTreeMap<String, Vec<String>>,
+    /// Each admitted vote binds `(reviewer_principal_id, signed_expires_at_ms)` so
+    /// re-issuing a challenge after expiry can never resurrect or extend prior votes.
+    admitted_votes: BTreeMap<String, Vec<(String, u64)>>,
     neutral_spawners: BTreeSet<String>,
 }
 
@@ -168,6 +187,8 @@ impl ApprovalBroker {
         });
         if terms_changed {
             self.admitted_votes.remove(operation_id);
+        } else if let Some(votes) = self.admitted_votes.get_mut(operation_id) {
+            votes.retain(|(_, vote_exp)| *vote_exp >= issued_at_ms);
         }
         self.challenges.insert(operation_id.to_string(), ch.clone());
         ch
@@ -223,6 +244,24 @@ impl ApprovalBroker {
             });
         }
 
+        // Fail closed on malformed challenge identity fields before evaluating independence.
+        if ch.operation_id.is_empty()
+            || ch.effect_identity.is_empty()
+            || ch.target_summary.is_empty()
+            || ch.compensation_summary.is_empty()
+        {
+            return Err(ApprovalError::ChallengeSummaryMismatch {
+                expected_digest: ch.canonical_digest.clone(),
+                observed_digest: recomputed,
+            });
+        }
+        if ch.proposer_id.is_empty() {
+            return Err(ApprovalError::DependentReviewerRefused {
+                reviewer: vote.reviewer.principal_id.clone(),
+                reason: "empty proposer_id in challenge".into(),
+            });
+        }
+
         // Reject empty reviewer identity, proposer itself, or any reviewer controlled by proposer (`fos-x5o8`)!
         // Sharing ONLY a registered neutral spawner is explicitly permitted.
         if vote.reviewer.principal_id.is_empty() {
@@ -263,7 +302,11 @@ impl ApprovalBroker {
         if self
             .admitted_votes
             .get(&vote.operation_id)
-            .is_some_and(|voters| voters.contains(&vote.reviewer.principal_id))
+            .is_some_and(|voters| {
+                voters
+                    .iter()
+                    .any(|(p, exp)| p == &vote.reviewer.principal_id && *exp >= vote.cast_at_ms)
+            })
         {
             return Err(ApprovalError::DependentReviewerRefused {
                 reviewer: vote.reviewer.principal_id.clone(),
@@ -271,17 +314,31 @@ impl ApprovalBroker {
             });
         }
 
+        let vote_expires_at_ms = ch.expires_at_ms;
         // Spend the presence nonce atomically so replay is impossible!
         self.spent_nonces.insert(vote.presence_nonce.clone());
-        let list = self.admitted_votes.entry(vote.operation_id.clone()).or_default();
+        let list = self
+            .admitted_votes
+            .entry(vote.operation_id.clone())
+            .or_default();
+        list.retain(|(_, exp)| *exp >= vote.cast_at_ms);
         if vote.approved {
-            list.push(vote.reviewer.principal_id.clone());
+            list.push((vote.reviewer.principal_id.clone(), vote_expires_at_ms));
         }
         Ok(list.len())
     }
 
+    pub fn admitted_count_at(&self, operation_id: &str, now_ms: u64) -> usize {
+        self.admitted_votes.get(operation_id).map_or(0, |votes| {
+            votes.iter().filter(|(_, exp)| *exp >= now_ms).count()
+        })
+    }
+
     pub fn admitted_count(&self, operation_id: &str) -> usize {
-        self.admitted_votes.get(operation_id).map_or(0, Vec::len)
+        let Some(ch) = self.challenges.get(operation_id) else {
+            return 0;
+        };
+        self.admitted_count_at(operation_id, ch.issued_at_ms)
     }
 }
 
@@ -389,7 +446,10 @@ pub fn run_sec06_integrated(
     let receipt_path = jail.resolve_rel("sec06_approval_receipt.txt")?;
     fs::write(
         &receipt_path,
-        format!("op=op-sec06-1\ndigest={}\nadmitted=1\n", ch1.canonical_digest),
+        format!(
+            "op=op-sec06-1\ndigest={}\nadmitted=1\n",
+            ch1.canonical_digest
+        ),
     )
     .map_err(|e| PlaneError::Io(e.to_string()))?;
 
@@ -401,7 +461,10 @@ pub fn run_sec06_integrated(
         ("embedding", JsonValue::str_val("Hosted")),
         ("fos_2hpa", JsonValue::Bool(fos_2hpa)),
         ("fos_x5o8", JsonValue::Bool(fos_x5o8)),
-        ("admitted_votes", JsonValue::Int(broker.admitted_count("op-sec06-1") as i64)),
+        (
+            "admitted_votes",
+            JsonValue::Int(broker.admitted_count("op-sec06-1") as i64),
+        ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
 }

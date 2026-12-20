@@ -193,7 +193,9 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
     // Witness history MUST fail closed as `witness_unreadable`!
     {
         use hosted_plane::json::{JsonValue, parse_json};
-        use hosted_plane::secrets::{ObservedBootProfile, SecretError, SecretsVault, SimulatedSealPolicy};
+        use hosted_plane::secrets::{
+            ObservedBootProfile, SecretError, SecretsVault, SimulatedSealPolicy,
+        };
         use hosted_plane::witness::{HostedWitness, ProfileJail, WitnessKind};
 
         let policy_r = || SimulatedSealPolicy {
@@ -320,6 +322,271 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
             ))
         );
         let _ = fs::remove_dir_all(&dir_rev);
+
+        // 4. Regression S1/S3/S4/S5/S6/S8/S9:
+        //    - S1: broker_sign / broker_inject_upstream never leak allowed_destination or
+        //          bound_session_id via Display or fields, and never expose cross-client ref_id existence.
+        //    - S3: invalid/empty operator_id fails closed before mutating vault state or Witness.
+        //    - S4: mixed-case hex bypasses nothing in scrub_text; locked vault refuses crash emit;
+        //          incident_id is scrubbed.
+        //    - S5: non-string summary on secret.custody_bind/revoke and non-canonical version `+1` fail closed.
+        //    - S6: extra top-level JSON field / whitespace / uppercase hex in sealed file fail closed.
+        //    - S8: explicit_r3_declassify_to_zone tightened-egress posture survives cold restart.
+        //    - S9: attempt > i64::MAX fails closed in run_sec05_integrated.
+        let dir_h = temp_profile("sec05-hardening");
+        let jail_h = ProfileJail::open(&dir_h).unwrap();
+        let w_h = HostedWitness::open(&jail_h, "witness.log").unwrap();
+        let mut vh = SecretsVault::open(w_h, "pw", policy_r(), boot_r());
+        let bad_op = hosted_plane::secrets::VaultRole::OperatorUnlock {
+            operator_id: String::new(),
+        };
+        assert!(vh.unlock_vault(&bad_op, "pw").is_err());
+        assert_eq!(vh.list_metadata(&op), Err(SecretError::VaultLocked));
+        assert!(matches!(
+            vh.emit_sanitized_crash_record("inc-locked", "panic"),
+            Err(SecretError::VaultLocked)
+        ));
+        vh.unlock_vault(&op, "pw").unwrap();
+        assert!(
+            vh.add_secret(&bad_op, "ghost", b"GHOST_VAL".to_vec())
+                .is_err()
+        );
+        assert!(vh.list_metadata(&op).unwrap().is_empty());
+        vh.add_secret(&op, "sec1", b"AbCd_MixedHex_99".to_vec())
+            .unwrap();
+        // S4: mixed-case hex redaction + incident_id scrubbing.
+        let mixed_hex = "416243645f4d697865644865785f3939"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect::<String>();
+        let (scrubbed_mix, mix_hits) = vh.scrub_text(&format!("leak={mixed_hex}"));
+        assert_eq!(mix_hits, 1);
+        assert_eq!(scrubbed_mix, "leak=<REDACTED_NO_DUMP_HEX>");
+        let crash_h = vh
+            .emit_sanitized_crash_record("inc-AbCd_MixedHex_99", &format!("frame={mixed_hex}"))
+            .unwrap();
+        assert!(!crash_h.incident_id.contains("AbCd_MixedHex_99"));
+        assert!(!crash_h.sanitized_summary.contains(&mixed_hex));
+        assert_eq!(crash_h.redacted_matches, 2);
+
+        // S1: no destination/session_binding leak, no cross-client ref_id oracle.
+        let mut all_ops = std::collections::BTreeSet::new();
+        all_ops.insert(hosted_plane::secrets::CustodyOp::SignRequest);
+        all_ops.insert(hosted_plane::secrets::CustodyOp::InjectUpstreamHeader);
+        vh.issue_credential_ref(
+            &op,
+            hosted_plane::secrets::CredentialRef {
+                ref_id: "ref-owner-only".into(),
+                client_id: "client-a".into(),
+                secret_id: "sec1".into(),
+                adapter: "http".into(),
+                allowed_destination: "https://secret-dst.internal/v1".into(),
+                allowed_ops: all_ops,
+                bound_session_id: "sess-secret-token-77".into(),
+                remaining_uses: 3,
+            },
+        )
+        .unwrap();
+        let role_a = hosted_plane::secrets::VaultRole::BrokerClient {
+            client_id: "client-a".into(),
+        };
+        let role_b = hosted_plane::secrets::VaultRole::BrokerClient {
+            client_id: "client-b".into(),
+        };
+        let dst_err = vh
+            .broker_sign(
+                &role_a,
+                &hosted_plane::secrets::BrokerSignRequest {
+                    ref_id: "ref-owner-only".into(),
+                    client_id: "client-a".into(),
+                    destination: "https://probe.invalid".into(),
+                    session_binding: "wrong".into(),
+                    payload_digest: "d".into(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            dst_err,
+            SecretError::DestinationNotAuthorized { .. }
+        ));
+        assert!(!dst_err.to_string().contains("secret-dst.internal"));
+        assert!(!format!("{dst_err:?}").contains("secret-dst.internal"));
+        let sess_err = vh
+            .broker_sign(
+                &role_a,
+                &hosted_plane::secrets::BrokerSignRequest {
+                    ref_id: "ref-owner-only".into(),
+                    client_id: "client-a".into(),
+                    destination: "https://secret-dst.internal/v1".into(),
+                    session_binding: "wrong".into(),
+                    payload_digest: "d".into(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            sess_err,
+            SecretError::SessionBindingMismatch { .. }
+        ));
+        assert!(!sess_err.to_string().contains("sess-secret-token-77"));
+        assert!(!format!("{sess_err:?}").contains("sess-secret-token-77"));
+        let inj_sess_err = vh
+            .broker_inject_upstream(
+                &role_a,
+                "ref-owner-only",
+                "wrong",
+                "https://secret-dst.internal/v1",
+                false,
+            )
+            .unwrap_err();
+        assert!(!inj_sess_err.to_string().contains("sess-secret-token-77"));
+        // Cross-client probe must return UnknownCredentialRef (indistinguishable from missing ref).
+        assert_eq!(
+            vh.broker_sign(
+                &role_b,
+                &hosted_plane::secrets::BrokerSignRequest {
+                    ref_id: "ref-owner-only".into(),
+                    client_id: "client-b".into(),
+                    destination: "x".into(),
+                    session_binding: "y".into(),
+                    payload_digest: "d".into(),
+                },
+            ),
+            Err(SecretError::UnknownCredentialRef("ref-owner-only".into()))
+        );
+        assert_eq!(
+            vh.broker_inject_upstream(&role_b, "ref-owner-only", "y", "x", false),
+            Err(SecretError::UnknownCredentialRef("ref-owner-only".into()))
+        );
+        // Mismatched req.client_id fails before ref lookup.
+        assert_eq!(
+            vh.broker_sign(
+                &role_b,
+                &hosted_plane::secrets::BrokerSignRequest {
+                    ref_id: "nonexistent".into(),
+                    client_id: "client-a".into(),
+                    destination: "x".into(),
+                    session_binding: "y".into(),
+                    payload_digest: "d".into(),
+                },
+            ),
+            Err(SecretError::ClientIdentityMismatch)
+        );
+
+        // S8: R3 declassification tightens zone egress AND survives cold restart!
+        vh.explicit_r3_declassify_to_zone(&op, "sec1", "zone-declass-persist")
+            .unwrap();
+        assert!(vh.is_zone_egress_tightened("zone-declass-persist"));
+        drop(vh);
+
+        // S6: extra top-level field & non-canonical whitespace & uppercase hex fail closed.
+        let sealed_h = dir_h.join("secrets-custody.sealed");
+        let orig_sealed = fs::read_to_string(&sealed_h).unwrap();
+        {
+            let mut extra = parse_json(&orig_sealed).unwrap();
+            if let JsonValue::Object(ref mut m) = extra {
+                m.insert("extra".into(), JsonValue::str_val("injected"));
+            }
+            fs::write(&sealed_h, extra.to_canonical_string()).unwrap();
+            let w_chk = HostedWitness::open(&jail_h, "witness.log").unwrap();
+            let mut v_chk = SecretsVault::open(w_chk, "pw", policy_r(), boot_r());
+            assert_eq!(
+                v_chk.unlock_vault(&op, "pw"),
+                Err(SecretError::Witness("custody_unavailable:partial".into()))
+            );
+            // Whitespace tampering
+            fs::write(&sealed_h, format!(" {orig_sealed}\n")).unwrap();
+            let w_chk2 = HostedWitness::open(&jail_h, "witness.log").unwrap();
+            let mut v_chk2 = SecretsVault::open(w_chk2, "pw", policy_r(), boot_r());
+            assert_eq!(
+                v_chk2.unlock_vault(&op, "pw"),
+                Err(SecretError::Witness("custody_unavailable:partial".into()))
+            );
+            // Uppercase hex tampering
+            let mut upper = parse_json(&orig_sealed).unwrap();
+            if let JsonValue::Object(ref mut m) = upper
+                && let Some(JsonValue::Str(s)) = m.get_mut("salt")
+            {
+                *s = s.to_ascii_uppercase();
+            }
+            fs::write(&sealed_h, upper.to_canonical_string()).unwrap();
+            let w_chk3 = HostedWitness::open(&jail_h, "witness.log").unwrap();
+            let mut v_chk3 = SecretsVault::open(w_chk3, "pw", policy_r(), boot_r());
+            assert_eq!(
+                v_chk3.unlock_vault(&op, "pw"),
+                Err(SecretError::Witness("custody_unavailable:partial".into()))
+            );
+        }
+        // Restore canonical sealed file and confirm cold restart restores tightened_egress_zones!
+        fs::write(&sealed_h, &orig_sealed).unwrap();
+        let w_re = HostedWitness::open(&jail_h, "witness.log").unwrap();
+        let mut v_re = SecretsVault::open(w_re, "pw", policy_r(), boot_r());
+        v_re.unlock_vault(&op, "pw").unwrap();
+        assert!(
+            v_re.is_zone_egress_tightened("zone-declass-persist"),
+            "R3 declassification egress tightening must survive cold restart"
+        );
+        let _ = fs::remove_dir_all(&dir_h);
+
+        // S5: non-string summary on secret.custody_bind and non-canonical version `+1` fail closed.
+        let dir_null = temp_profile("sec05-null-summary");
+        let jail_null = ProfileJail::open(&dir_null).unwrap();
+        let mut w_null = HostedWitness::open(&jail_null, "witness.log").unwrap();
+        w_null
+            .append(
+                "sec05-1",
+                "op",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("actor", JsonValue::str_val("op")),
+                    ("method", JsonValue::str_val("secret.custody_bind")),
+                    ("summary", JsonValue::Null),
+                ]),
+            )
+            .unwrap();
+        let mut v_null = SecretsVault::open(w_null, "pw", policy_r(), boot_r());
+        assert_eq!(
+            v_null.unlock_vault(&op, "pw"),
+            Err(SecretError::Witness(
+                "custody_unavailable:witness_unreadable".into()
+            ))
+        );
+        let _ = fs::remove_dir_all(&dir_null);
+
+        let dir_plus = temp_profile("sec05-plus-ver");
+        let jail_plus = ProfileJail::open(&dir_plus).unwrap();
+        let mut w_plus = HostedWitness::open(&jail_plus, "witness.log").unwrap();
+        w_plus
+            .append(
+                "sec05-1",
+                "op",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("actor", JsonValue::str_val("op")),
+                    ("method", JsonValue::str_val("secret.add")),
+                    ("summary", JsonValue::str_val("added:k1:v+1")),
+                ]),
+            )
+            .unwrap();
+        let mut v_plus = SecretsVault::open(w_plus, "pw", policy_r(), boot_r());
+        assert_eq!(
+            v_plus.unlock_vault(&op, "pw"),
+            Err(SecretError::Witness(
+                "custody_unavailable:witness_unreadable".into()
+            ))
+        );
+        let _ = fs::remove_dir_all(&dir_plus);
+
+        // S9: attempt > i64::MAX fails closed.
+        let dir_ovf = temp_profile("sec05-attempt-ovf");
+        assert!(run_sec05_integrated(&dir_ovf, "ovf", (i64::MAX as u64) + 1).is_err());
+        let _ = fs::remove_dir_all(&dir_ovf);
     }
 
     let _ = fs::remove_dir_all(&dir2);
@@ -671,6 +938,73 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
     assert_eq!(data(&again, "charged"), Some(JsonValue::Int(0)));
     assert_eq!(fs::read_to_string(ws.join("config")).unwrap(), "entry=cold");
     drop(b);
+
+    // Regression S2 & S7:
+    // - S2: pre-created symlink at `secrets-custody.sealed.tmp` cannot escape ProfileJail or
+    //       downgrade file mode; symlink at `secrets-custody.sealed` fails restore as `unreadable`.
+    // - S7: deleting `secrets-witness.log` while `secrets-custody.sealed` stays on disk must still
+    //       fail closed with `CUSTODY_UNAVAILABLE` on workspace edits.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let outside_victim = root.join("outside-victim.txt");
+        fs::write(&outside_victim, b"UNTOUCHED").unwrap();
+        let tmp_sym = profile.join("secrets-custody.sealed.tmp");
+        symlink(&outside_victim, &tmp_sym).unwrap();
+        {
+            let mut c = Served::start(&profile, &ws, "c");
+            assert!(ok(&c.call(
+                "operator",
+                "secret.unlock",
+                &[("passphrase", PASS)]
+            )));
+            assert!(ok(&c.call(
+                "operator",
+                "secret.add",
+                &[("secret_id", "after_sym"), ("value", "S2_NEW_VAL_99")]
+            )));
+        }
+        assert_eq!(
+            fs::read(&outside_victim).unwrap(),
+            b"UNTOUCHED",
+            "symlink at secrets-custody.sealed.tmp must never be followed"
+        );
+        let mode = fs::symlink_metadata(&sealed).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0);
+        let _ = fs::remove_file(&tmp_sym);
+
+        // Symlink replacing `secrets-custody.sealed` fails closed on unlock as `unreadable`.
+        let saved_sealed = fs::read(&sealed).unwrap();
+        fs::remove_file(&sealed).unwrap();
+        symlink(&outside_victim, &sealed).unwrap();
+        {
+            let mut d = Served::start(&profile, &ws, "d");
+            let reply = d.call("operator", "secret.unlock", &[("passphrase", PASS)]);
+            assert_eq!(code(&reply).as_deref(), Some("WITNESS_ERROR"));
+            assert!(
+                reply
+                    .to_canonical_string()
+                    .contains("custody_unavailable:unreadable")
+            );
+        }
+        fs::remove_file(&sealed).unwrap();
+        fs::write(&sealed, &saved_sealed).unwrap();
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // S7: deleting `secrets-witness.log` while `secrets-custody.sealed` remains on disk
+        // must NOT allow unscreened workspace edits!
+        let sw_log = profile.join("secrets-witness.log");
+        let saved_log = fs::read(&sw_log).unwrap();
+        fs::remove_file(&sw_log).unwrap();
+        {
+            let mut e = Served::start(&profile, &ws, "e");
+            assert_eq!(
+                code(&e.edit("entry=orphaned", "orphan-edit")).as_deref(),
+                Some("CUSTODY_UNAVAILABLE")
+            );
+        }
+        fs::write(&sw_log, &saved_log).unwrap();
+    }
 
     // No raw or hex material anywhere in the profile or workspace.
     let mut dirs = vec![root.clone()];
