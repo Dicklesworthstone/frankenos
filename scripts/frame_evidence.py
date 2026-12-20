@@ -389,6 +389,13 @@ def stack_depth(efi):
     def is_b(w):
         return w & 0xFC000000 == 0x14000000
 
+    def cond_branch(pc, w):
+        if w & 0xFF000010 == 0x54000000 or w & 0x7E000000 == 0x34000000:
+            return pc + 4 * _sext((w >> 5) & 0x7FFFF, 19)  # B.cond / CBZ / CBNZ
+        if w & 0x7E000000 == 0x36000000:
+            return pc + 4 * _sext((w >> 5) & 0x3FFF, 14)  # TBZ / TBNZ
+        return None
+
     starts = {entry} | {branch(pc, w) for pc, w in words.items() if is_bl(w)}
     while True:
         ordered = sorted(starts)
@@ -408,18 +415,28 @@ def stack_depth(efi):
     frames, calls, odd = {}, {}, {}
     for n, start in enumerate(ordered):
         end = ordered[n + 1] if n + 1 < len(ordered) else 1 << 64
-        size, x15, prologue, targets = 0, 0, True, set()
+        size, x15, prologue, fp, targets, farthest = 0, 0, True, False, set(), start
         i = bisect.bisect_left(addrs, start)
         while i < len(addrs) and addrs[i] < end:
             pc, w = addrs[i], words[addrs[i]]
             i += 1
+            ct = cond_branch(pc, w)
+            if ct is not None and start <= ct < end and ct > farthest:
+                farthest = ct
+            elif is_b(w):
+                bt = branch(pc, w)
+                if start <= bt < end and bt > farthest:
+                    farthest = bt
             if w & 0xFF80001F == 0xD280000F:  # MOVZ X15
                 x15 = ((w >> 5) & 0xFFFF) << (16 * ((w >> 21) & 3))
             elif w & 0xFF80001F == 0xF280000F:  # MOVK X15
                 x15 |= ((w >> 5) & 0xFFFF) << (16 * ((w >> 21) & 3))
-            chkstk = prologue and x15 != 0  # a BL here is the __chkstk probe, not a call
+            # A BL is the __chkstk probe only when X15 is loaded and the next word subtracts it.
+            chkstk = prologue and is_bl(w) and x15 != 0 and words.get(pc + 4) == 0xCB2F73FF
             if prologue and (w >> 5) & 31 == 31:
-                if w & 0x3BC00000 == 0x29800000:  # STP pre-index: imm7 scaled by the pair size
+                if w & 0xFF8003FF == 0x910003FD:  # ADD X29, SP, #imm / MOV X29, SP
+                    fp = True
+                elif w & 0x3BC00000 == 0x29800000:  # STP pre-index: imm7 scaled by the pair size
                     scale = 4 << (w >> 30) if (w >> 26) & 1 else 4 << (w >> 31)
                     size += max(0, -_sext((w >> 15) & 0x7F, 7) * scale)
                 elif w & 0x3B200C00 == 0x38000C00 and ((w >> 22) & 3 == 0 or w & 0x04C00000 == 0x04800000):
@@ -429,18 +446,24 @@ def stack_depth(efi):
                 elif w == 0xCB2F73FF:  # SUB SP, SP, X15, UXTX #4
                     size += x15 * 16
                     x15 = 0
-                elif w & 0x7F20001F == 0x4B20001F:
-                    odd.setdefault(start, pc)  # SP less another register
-            if prologue and w & 0x7F80001F == 0x1100001F and (w >> 5) & 31 != 31:
-                odd.setdefault(start, pc)  # MOV SP, Xn
+                elif w & 0x7F20001F in (0x4B20001F, 0x0B20001F):
+                    odd.setdefault(start, pc)  # SP +/- another register
+            if prologue and w & 0x7F80001F in (0x1100001F, 0x5100001F):
+                rn = (w >> 5) & 31
+                if rn != 31 and not (fp and rn == 29 and (w >> 31) == 1):
+                    odd.setdefault(start, pc)  # MOV/ADD/SUB SP, Xn (except frame-pointer restore)
             if (is_bl(w) and not chkstk) or (is_b(w) and branch(pc, w) in starts and branch(pc, w) != start):
                 targets.add(branch(pc, w))
-            if w & 0xFFFFFC1F == 0xD65F0000 or is_b(w) or (is_bl(w) and not chkstk):
+            if is_bl(w) and not chkstk:
+                prologue = False
+            elif (w & 0xFFFFFC1F == 0xD65F0000 or is_b(w)) and (size > 0 or pc >= farthest):
                 prologue = False
         frames[start], calls[start] = size, targets
     depth, via = {}, {}
 
     def visit(f, active):
+        if f not in words:
+            raise ValueError(f"code at {f:#x} outside the image's code")
         if f in active:
             raise ValueError(f"recursion through {f:#x}")
         if f in depth:
@@ -673,7 +696,9 @@ def _x86_frame(insns):
         writes = _x86_writes(n)
         if 0x50 <= n.op <= 0x57 or n.op in (0x68, 0x6A, 0x9C, 0x0FA0, 0x0FA8) or (n.op == 0xFF and n.reg == 6):
             cur += 8
-        elif (0x58 <= n.op <= 0x5F and n.op - 0x58 | (n.rex & 1) << 3 != _X86_SP) or n.op in (0x9D, 0x0FA1, 0x0FA9) or (n.op == 0x8F and n.reg == 0):
+        elif ((0x58 <= n.op <= 0x5F and n.op - 0x58 | (n.rex & 1) << 3 != _X86_SP)
+              or n.op in (0x9D, 0x0FA1, 0x0FA9)
+              or (n.op == 0x8F and n.reg == 0 and not (n.mod == 3 and (n.rm | (n.rex & 1) << 3) == _X86_SP))):
             cur -= 8
             if _X86_BP in writes:
                 bp = None
