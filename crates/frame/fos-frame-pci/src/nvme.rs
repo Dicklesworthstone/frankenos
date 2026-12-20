@@ -511,10 +511,17 @@ fn probe_inner<P: Port>(
         wait_rdy(loan, bar0, false, poll_limit)?;
     }
 
-    // Mask controller interrupts (polled bring-up probe) and configure Admin Queues.
+    // Clear any residual firmware MSI-X enable/mask bits before touching INTMS
+    // (NVMe §3.1.4.4 forbids writing INTMS while MSI-X is enabled, and Admin CQ
+    // has no IEN toggle), then mask legacy interrupts and zero queue pages so
+    // stale CQE phase bits cannot be misread as completions.
+    loan.disable_msix().map_err(|_| "nvme_msix")?;
     loan.write(bar0 + REG_INTMS, 4, u32::MAX)
         .ok_or("nvme_mmio")?;
     let pages = loan.pages();
+    for &page in &pages[..4] {
+        zero_page(loan, page)?;
+    }
     let aqa = (u32::from(depth - 1) << 16) | u32::from(depth - 1);
     loan.write(bar0 + REG_AQA, 4, aqa).ok_or("nvme_mmio")?;
     loan.write(bar0 + REG_ASQ_LO, 4, pages[0] as u32)

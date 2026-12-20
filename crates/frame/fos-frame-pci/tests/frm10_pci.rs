@@ -1615,6 +1615,11 @@ fn frm10_isolation_splits_a_device_only_with_reset_and_acs() {
     assert!(!fact(&facts, at(0, 5, 1)).acs_isolated);
     assert_eq!(fact(&facts, at(0, 5, 1)).reset_domain, 0x0028);
     assert_eq!(groups(&facts), vec![vec![at(0, 5, 0), at(0, 5, 1)]]);
+
+    // ACS Direct Translated P2P Enable (bit 6) allows translated P2P bypass and must fail ACS isolation.
+    let facts_direct_p2p = device(true, PORT_ACS | (1 << 6));
+    assert!(!fact(&facts_direct_p2p, at(0, 5, 0)).acs_isolated);
+    assert_eq!(groups(&facts_direct_p2p), vec![vec![at(0, 5, 0), at(0, 5, 1)]]);
 }
 
 #[test]
@@ -1658,6 +1663,27 @@ fn frm10_isolation_refuses_an_unknown_topology() {
         at(2, 0, 0),
     );
     assert_eq!(derive(&mut bus), Err(PciError::Topology(at(3, 0, 0))));
+    // A vanished bridge returning u32::MAX at offset 0x18 must fail closed with Absent
+    // rather than decoding secondary bus 0xFF.
+    let mut vanished = behind(&[(at(0, 0x10, 0), Func::bridge(0, 0xFF, 0xFF))], at(0xFF, 0, 0));
+    let wide_ecam = Ecam {
+        end_bus: 0xFF,
+        ..window()
+    };
+    let mut vanished_slots = [None; 4];
+    let n = enumerate(&mut vanished, &wide_ecam, &mut vanished_slots);
+    let vanished_present: Vec<Present> = vanished_slots[..n].iter().flatten().copied().collect();
+    assert_eq!(vanished_present.len(), 2);
+    vanished
+        .funcs
+        .get_mut(&at(0, 0x10, 0))
+        .unwrap()
+        .regs[6] = u32::MAX;
+    let mut vanished_out = [None; 4];
+    assert_eq!(
+        isolation(&mut vanished, &wide_ecam, &vanished_present, &mut vanished_out),
+        Err(PciError::Absent(at(0, 0x10, 0)))
+    );
     // Capability lists that loop are walked a bounded number of times and
     // prove nothing: a bridge whose list never reaches the PCI Express
     // capability is conventional, and a root port whose extended list never
@@ -2251,6 +2277,10 @@ fn frm10_lent_disk_checks_every_access_and_ends_with_bus_mastering_off() {
     assert_eq!(stuck.close(), Err("bus_master_on"));
     assert_eq!(stuck.volume(), Err("bus_master_on"));
     assert_eq!(stuck.data(), Err("bus_master_on"));
+    // Failed teardown latches poison so the wedged DMA-capable loan cannot be reused.
+    assert!(stuck.bus_master(true).is_err());
+    assert_eq!(stuck.read(0x80_0000_0010, 4), None);
+    assert_eq!(stuck.page_read(LENT[0], &mut got[..1]), None);
     drop((lent, stuck));
     assert_eq!(cell.into_inner().violations, Vec::<String>::new());
 }
@@ -4006,6 +4036,7 @@ fn verify_nvme_simulator_and_fault_controls() {
             cfg[0x64..0x68].copy_from_slice(&0x2000u32.to_le_bytes()); // BAR0 + 0x2000
             cfg[0x68..0x6C].copy_from_slice(&0x3000u32.to_le_bytes()); // BAR0 + 0x3000
             nv = with_config(nv, &cfg);
+            nv.msix = Some((0x60, 0xC000_0000));
         }
         bus.funcs.insert(nvme_fn, nv);
         let cell = RefCell::new(bus);
@@ -5306,5 +5337,56 @@ fn verify_nvme_simulator_and_fault_controls() {
             !saw_io_after_drop.get(),
             "inspect_fs_readonly must not submit ext4 I/O after FAT NVMe transport timeout"
         );
+    }
+    // Wave F14a regressions: residual UEFI MSI-X is cleared before INTMS/CC.EN, stuck MSI-X
+    // fails closed with `nvme_msix`, and repeated probes zero stale CQ phase pages cleanly.
+    {
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        // Simulate UEFI leaving MSI-X Enable | Function Mask set.
+        cell.borrow_mut().funcs.get_mut(&nvme_fn).unwrap().regs[0x60 / 4] |= 0xC000_0000;
+        let sec0 = vec![0xA5u8; 512];
+        let sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            sec0,
+        );
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        let probe1 = probe_readonly(&mut loan).unwrap();
+        // MSI-X Enable and Function Mask must both be cleared.
+        assert_eq!(
+            cell.borrow().funcs[&nvme_fn].regs[0x60 / 4] & 0xC000_0000,
+            0
+        );
+        // Second probe on the same loan sees previously written CQ pages and must still succeed.
+        let probe2 = probe_readonly(&mut loan).unwrap();
+        assert_eq!(probe1, probe2);
+        assert_eq!(loan.close(), Ok(probe2));
+
+        // Stuck MSI-X Enable must fail closed before enabling DMA.
+        let (cell, nvme_fn, nc) = build_bus_and_claim(false, true);
+        {
+            let mut bus = cell.borrow_mut();
+            let f = bus.funcs.get_mut(&nvme_fn).unwrap();
+            f.regs[0x60 / 4] |= 0x8000_0000;
+            f.msix = Some((0x60, 0));
+        }
+        let sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            PAGES,
+            9,
+            vec![0; 512],
+        );
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
+        assert_eq!(probe_readonly_bounded(&mut loan, 16), Err("nvme_msix"));
+        assert_eq!(loan.close(), Err("nvme_msix"));
     }
 }

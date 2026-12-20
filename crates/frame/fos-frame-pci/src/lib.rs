@@ -848,7 +848,11 @@ fn upstream_bridges(
             .flatten()
             .filter(|p| matches!(p.header & 0x7F, 1 | 2))
         {
-            let [_, secondary, _, _] = cfg.read32(b.at, 0x18).to_le_bytes();
+            let reg = cfg.read32(b.at, 0x18);
+            if reg == u32::MAX {
+                return Err(PciError::Absent(b.at));
+            }
+            let [_, secondary, _, _] = reg.to_le_bytes();
             if secondary != bus {
                 continue;
             }
@@ -1639,6 +1643,22 @@ impl<P: Port> LentNvme<P> {
         first.map_or(Ok(()), Err)
     }
 
+    /// Clear residual firmware MSI-X Enable / Function Mask bits before
+    /// polled NVMe probe setup (`NVMe §3.1.4.4` forbids writing `INTMS` while
+    /// MSI-X is enabled, and Admin CQ has no `IEN` toggle).
+    pub(crate) fn disable_msix(&mut self) -> Result<(), RouteError> {
+        let Some(m) = self.claim.msix else {
+            return Ok(());
+        };
+        msix_control(
+            &mut self.port,
+            self.claim.ecam,
+            self.claim.function.at,
+            m.at,
+            0,
+        )
+    }
+
     /// End the NVMe loan: clear endpoint bus mastering (and any routed MSI-X),
     /// always clear upstream bridge bus mastering, confirm readback on all of
     /// them, and return the recorded probe outcome.
@@ -1647,6 +1667,7 @@ impl<P: Port> LentNvme<P> {
         let bridge_res = self.disable_bridges();
         if bridge_res.is_err() {
             self.stopped = false;
+            self.poisoned = true;
         }
         stop_res?;
         bridge_res.map_err(|_| "bridge_bus_master_on")?;
@@ -1724,6 +1745,9 @@ impl<P: Port, R, const N: usize> Loan<P, R, N> {
             }
             _ => Ok(()),
         };
+        if master.is_err() || msix.is_err() {
+            self.poisoned = true;
+        }
         master.map_err(|_| "bus_master_on")?;
         msix.map_err(|_| "msix_on")?;
         self.route = None;
@@ -2361,6 +2385,9 @@ const EXT_ACS: u32 = 0x000D;
 const PORT_ACS: u32 = 0b1_1101;
 /// ACS request and completion redirect.
 const FUNCTION_ACS: u32 = 0b1100;
+/// ACS Direct Translated P2P Enable (PCIe §7.7.8.2 bit 6): must remain 0 so
+/// translated peer-to-peer memory requests cannot bypass the IOMMU.
+const ACS_DIRECT_TRANSLATED_P2P: u32 = 1 << 6;
 const FLR: u32 = 1 << 28;
 const PORT_ROOT: u8 = 4;
 const PORT_UPSTREAM: u8 = 5;
@@ -2424,7 +2451,7 @@ fn acs(cfg: &mut impl ConfigRead, f: Function, required: u32) -> bool {
                 return false;
             }
             let control = cap_ctrl >> 16;
-            return control & required == required;
+            return control & required == required && control & ACS_DIRECT_TRANSLATED_P2P == 0;
         }
         let next = (head >> 20) as u16;
         if next < 0x100 {
@@ -2476,7 +2503,11 @@ fn parent(
 ) -> Result<Option<Function>, PciError> {
     let mut found = None;
     for b in present.iter().filter(|p| matches!(p.header & 0x7F, 1 | 2)) {
-        let [_, secondary, _, _] = cfg.read32(b.at, 0x18).to_le_bytes();
+        let reg = cfg.read32(b.at, 0x18);
+        if reg == u32::MAX {
+            return Err(PciError::Absent(b.at));
+        }
+        let [_, secondary, _, _] = reg.to_le_bytes();
         if secondary != bus {
             continue;
         }
