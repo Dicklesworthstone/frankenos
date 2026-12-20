@@ -773,6 +773,7 @@ pub(super) fn linux_sigsuspend(
     let wait = LinuxWait {
         files: [0; BOOT_MAX_FDS],
         room: None,
+        eventfd_add: None,
         until: None,
     };
     Ok(LinuxTurn::Wait(LinuxWake::Files(call, wait)))
