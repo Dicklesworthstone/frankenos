@@ -1,7 +1,9 @@
 //! aarch64 EL1 translation-table encoding, W^X verification, and guard-page splitting (plan §6.6).
 //! 100% safe Rust.
 
-use fos_frame_api::trap::{LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess};
+use fos_frame_api::trap::{
+    BLOCK_PAGES, LOADED_BLOCKS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess,
+};
 
 pub const PAGE_SIZE_4K: u64 = 4096;
 pub const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
@@ -44,9 +46,10 @@ pub enum MmuError {
     DeviceWindowInUse,
 }
 
-/// Where EL0 sees a loaded program (`fos-xm6wm`): the pages of one leaf table
-/// in the gigabyte below [`REMAP_GIGABYTE`], past every address the root maps
-/// to itself on QEMU `virt`, with the call gateway in the last one.
+/// Where EL0 sees a loaded program (`fos-xm6wm`, `fos-1njuo`): the pages of
+/// one leaf table for each of its blocks in the gigabyte below
+/// [`REMAP_GIGABYTE`], past every address the root maps to itself on QEMU
+/// `virt`, with the call gateway in the last one.
 pub const LOADED: LoadedWindow = {
     let base = (REMAP_GIGABYTE - 1) << 30;
     LoadedWindow {
@@ -55,13 +58,21 @@ pub const LOADED: LoadedWindow = {
     }
 };
 const LOADED_GIGABYTE: usize = (LOADED.base >> 30) as usize;
-const _: () =
-    assert!(LOADED_WINDOW + 1 == ENTRIES_PER_TABLE && fos_frame_mm::USER_BYTES == PAGE_SIZE_2M);
+const _: () = assert!(
+    LOADED_WINDOW + 1 == LOADED_BLOCKS * ENTRIES_PER_TABLE
+        && BLOCK_PAGES == ENTRIES_PER_TABLE
+        && LOADED_BLOCKS <= ENTRIES_PER_TABLE
+        && fos_frame_mm::USER_BYTES == PAGE_SIZE_2M
+        && LoadedWindow::BLOCK_BYTES as u64 == PAGE_SIZE_2M
+);
 
-/// The low directory's entry for [`LoadedWindow::FIXED`]. QEMU `virt` has
-/// only flash there, which Frame never touches.
+/// The low directory's entry for [`LoadedWindow::FIXED`]'s first block: the
+/// rest follow it. QEMU `virt` has only flash in the first 128 MiB, which
+/// Frame never touches.
 const FIXED_BLOCK: usize = (LoadedWindow::FIXED.base / PAGE_SIZE_2M) as usize;
-const _: () = assert!(LoadedWindow::FIXED.base.is_multiple_of(PAGE_SIZE_2M) && FIXED_BLOCK < 64);
+const _: () = assert!(
+    LoadedWindow::FIXED.base.is_multiple_of(PAGE_SIZE_2M) && FIXED_BLOCK + LOADED_BLOCKS <= 64
+);
 
 /// A writable Device-nGnRnE 2 MiB block that never executes, of the low
 /// directory as [`EarlyArmTables::build_virt_early`] writes it or of the
@@ -152,8 +163,9 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 /// - One remap directory of the same blocks for device registers in a single
 ///   gigabyte past the 512 GiB the root reaches at their own address, seen
 ///   at [`REMAP_GIGABYTE`] ([`Self::map_remap`]).
-/// - A loaded program's own directory and leaf table ([`LOADED`]), linked
-///   only while it is mapped ([`Self::install_loaded`]).
+/// - A loaded program's own directory and a leaf table for each block of its
+///   window ([`LOADED`]), linked only while it is mapped
+///   ([`Self::install_loaded`]).
 #[repr(C, align(4096))]
 pub struct EarlyArmTables {
     pub l1: TranslationTable,
@@ -163,7 +175,7 @@ pub struct EarlyArmTables {
     pub l2_dev: TranslationTable,
     pub l2_remap: TranslationTable,
     pub l2_user: TranslationTable,
-    pub l3_user: TranslationTable,
+    pub l3_user: [TranslationTable; LOADED_BLOCKS],
     pub l2_low: TranslationTable,
 }
 
@@ -307,15 +319,17 @@ impl EarlyArmTables {
                 ))
     }
 
-    /// The leaves a valid loaded image needs (`fos-jotdz`), by their index in
-    /// the user table: its spans and stack on the run's own frames and (for
-    /// `Native` only) the call gateway, all EL0, non-global and never
-    /// executable at EL1. Under `Personality::Linux` (`gateway == 0`), the
+    /// The leaves a valid loaded image needs (`fos-jotdz`, `fos-1njuo`), by
+    /// block and index in that block's table: its spans and stack on the
+    /// frames of their block's run and (for `Native` only) the call gateway
+    /// in the last page, all EL0, non-global and never executable at EL1. A
+    /// page whose block has no run has no leaf: [`Self::can_show`] refuses
+    /// such frames first. Under `Personality::Linux` (`gateway == 0`), the
     /// native gateway page is never mapped for EL0 (`FOS-INV-11`).
     fn loaded_leaves(
         frames: LoadedFrames,
         image: &LoadedImage,
-    ) -> impl Iterator<Item = (usize, u64)> + '_ {
+    ) -> impl Iterator<Item = (usize, usize, u64)> + '_ {
         let user = DESC_VALID
             | DESC_TABLE_OR_PAGE
             | DESC_AF
@@ -324,8 +338,12 @@ impl EarlyArmTables {
             | DESC_NG
             | DESC_PXN
             | DESC_AP_USER;
-        let gateway =
-            (image.gateway != 0).then_some((LOADED_WINDOW, frames.gateway | user | DESC_AP_RO_EL1));
+        let gateway = (image.gateway != 0).then_some((
+            LOADED_BLOCKS - 1,
+            BLOCK_PAGES - 1,
+            frames.gateway | user | DESC_AP_RO_EL1,
+        ));
+        let base = LOADED.at(image.entry).base;
         image
             .all_spans()
             .flat_map(move |span| {
@@ -334,23 +352,25 @@ impl EarlyArmTables {
                     PageAccess::ReadExecute => DESC_AP_RO_EL1,
                     PageAccess::ReadWrite => DESC_UXN,
                 };
-                let base = LOADED.at(image.entry).base;
-                let first = ((span.base - base) / PAGE_SIZE_4K) as usize;
-                (first..first + span.pages).map(move |i| {
-                    let frame = frames.run + i as u64 * PAGE_SIZE_4K;
-                    (i, frame | user | access)
+                let first = (span.base.saturating_sub(base) / PAGE_SIZE_4K) as usize;
+                (first..first + span.pages).filter_map(move |page| {
+                    let (block, i) = (page / BLOCK_PAGES, page % BLOCK_PAGES);
+                    let run = frames.runs.get(block).copied().flatten()?;
+                    Some((block, i, (run + i as u64 * PAGE_SIZE_4K) | user | access))
                 })
             })
             .chain(gateway)
     }
 
-    /// The links from the root to the user table.
-    fn loaded_links(root: u64) -> [u64; 2] {
-        [
-            core::mem::offset_of!(Self, l2_user),
-            core::mem::offset_of!(Self, l3_user),
-        ]
-        .map(|offset| (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE)
+    /// The link to the user directory.
+    fn directory_link(root: u64) -> u64 {
+        (root + core::mem::offset_of!(Self, l2_user) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE
+    }
+
+    /// The link to `block`'s leaf table.
+    fn block_link(root: u64, block: usize) -> u64 {
+        let table = core::mem::offset_of!(Self, l3_user) + block * size_of::<TranslationTable>();
+        (root + table as u64) | DESC_VALID | DESC_TABLE_OR_PAGE
     }
 
     /// Frame's own block over `run`: what [`Self::build_virt_early`] wrote.
@@ -369,18 +389,33 @@ impl EarlyArmTables {
         run.is_multiple_of(PAGE_SIZE_2M) && self.ram_entry(root, run) == Some((want, PAGE_SIZE_2M))
     }
 
+    /// The fixed window's entries in the low directory, one for each block.
+    fn fixed_entries(&self) -> &[u64] {
+        &self.l2_low.entries[FIXED_BLOCK..FIXED_BLOCK + LOADED_BLOCKS]
+    }
+
     /// Whether Frame alone reaches `run` (`DEC-25`): its identity block is
     /// Frame's own RW leaf that never executes, and no user table is linked.
     pub fn holds_run(&self, root: u64, run: u64) -> bool {
         self.l1.entries[LOADED_GIGABYTE] == 0
-            && self.l2_low.entries[FIXED_BLOCK] == 0
+            && self.fixed_entries().iter().all(|&entry| entry == 0)
             && self.run_entry_is(root, run, Self::run_block(run))
     }
 
+    /// Whether Frame holds every run and `image` can take them: a run for
+    /// each block it names, none twice.
+    fn can_show(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
+        frames.backs(image.blocks(LOADED))
+            && frames.each().all(|(block, run)| {
+                self.holds_run(root, run)
+                    && frames.each().all(|(other, at)| other == block || at != run)
+            })
+    }
+
     /// Map a staged program with the MMU on; the caller invalidates the TLB
-    /// before entering it. Frame must hold the run and the user tables be
+    /// before entering it. Frame must hold the runs and the user tables be
     /// empty, or nothing changes. Only invalid descriptors become valid and
-    /// the run's block the reverse, so no break-before-make is owed.
+    /// the runs' blocks the reverse, so no break-before-make is owed.
     pub fn install_loaded(
         &mut self,
         root: u64,
@@ -388,21 +423,24 @@ impl EarlyArmTables {
         image: &LoadedImage,
     ) -> Result<(), MmuError> {
         let text = make_el1_page_4k(frames.gateway, false, true, false, false)?;
+        let empty = |table: &TranslationTable| table.entries.iter().all(|&entry| entry == 0);
         if (image.gateway != 0
             && self.ram_entry(root, frames.gateway) != Some((text, PAGE_SIZE_4K)))
             || !LOADED.takes(image)
-            || !self.holds_run(root, frames.run)
-            || [&self.l2_user, &self.l3_user]
-                .iter()
-                .any(|table| table.entries.iter().any(|&entry| entry != 0))
+            || !self.can_show(root, frames, image)
+            || !empty(&self.l2_user)
+            || !self.l3_user.iter().all(empty)
         {
             return Err(MmuError::OutOfEarlyRange);
         }
-        for (i, leaf) in Self::loaded_leaves(frames, image) {
-            self.l3_user.entries[i] = leaf;
+        for (block, i, leaf) in Self::loaded_leaves(frames, image) {
+            self.l3_user[block].entries[i] = leaf;
         }
         if LOADED.at(image.entry) == LOADED {
-            self.l2_user.entries[0] = Self::loaded_links(root)[1];
+            let linked = image.linked_blocks(LOADED);
+            for block in (0..LOADED_BLOCKS).filter(|block| linked & (1 << block) != 0) {
+                self.l2_user.entries[block] = Self::block_link(root, block);
+            }
         }
         self.show_loaded(root, frames, image)?;
         if !self.maps_loaded(root, frames, image) {
@@ -415,31 +453,52 @@ impl EarlyArmTables {
     /// link and no other, and that Frame's writable view of the same frames is
     /// gone (`DEC-25`).
     pub fn maps_loaded(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
-        let used =
-            |table: &TranslationTable| table.entries.iter().filter(|&&entry| entry != 0).count();
-        let [directory, table] = Self::loaded_links(root);
         let high = LOADED.at(image.entry) == LOADED;
-        let links = [
-            self.l1.entries[LOADED_GIGABYTE],
-            self.l2_user.entries[0],
-            self.l1.entries[0],
-            self.l2_low.entries[FIXED_BLOCK],
-        ];
-        let low = Self::low_link(root);
+        let linked = image.linked_blocks(LOADED);
+        let link = |block: usize| {
+            if block < LOADED_BLOCKS && linked & (1 << block) != 0 {
+                Self::block_link(root, block)
+            } else {
+                0
+            }
+        };
+        let hidden = frames.each().all(|(block, run)| {
+            self.run_entry_is(root, run, 0)
+                && frames.each().all(|(other, at)| other == block || at != run)
+        });
+        // The high window's directory, or the fixed window's blocks in the
+        // low directory, each to its own block's table and no other.
+        let (top, user, fixed) = if high {
+            (Self::directory_link(root), true, false)
+        } else {
+            (0, false, true)
+        };
+        let links = self.l1.entries[LOADED_GIGABYTE] == top
+            && self.l1.entries[0] == Self::low_link(root)
+            && (self.l2_user.entries.iter().enumerate())
+                .all(|(block, &entry)| entry == if user { link(block) } else { 0 })
+            && (self.fixed_entries().iter().enumerate())
+                .all(|(block, &entry)| entry == if fixed { link(block) } else { 0 });
+        let mut want = [0usize; LOADED_BLOCKS];
+        for (block, _, _) in Self::loaded_leaves(frames, image) {
+            want[block] += 1;
+        }
         LOADED.takes(image)
-            && self.run_entry_is(root, frames.run, 0)
+            && frames.backs(image.blocks(LOADED))
+            && hidden
             && links
-                == if high {
-                    [directory, table, low, 0]
-                } else {
-                    [0, 0, low, table]
-                }
-            && used(&self.l2_user) == usize::from(high)
-            && used(&self.l3_user) == image.page_count() + usize::from(image.gateway != 0)
-            && Self::loaded_leaves(frames, image).all(|(i, leaf)| self.l3_user.entries[i] == leaf)
+            && (0..LOADED_BLOCKS).all(|block| {
+                let used = self.l3_user[block]
+                    .entries
+                    .iter()
+                    .filter(|&&entry| entry != 0);
+                used.count() == want[block]
+            })
+            && Self::loaded_leaves(frames, image)
+                .all(|(block, i, leaf)| self.l3_user[block].entries[i] == leaf)
     }
 
-    /// Give EL0 the run through the user tables: Frame's block goes first.
+    /// Give EL0 the runs through the user tables: Frame's blocks go first.
     /// The caller invalidates the TLB, and rechecks [`Self::maps_loaded`]
     /// before it enters.
     pub fn show_loaded(
@@ -448,20 +507,24 @@ impl EarlyArmTables {
         frames: LoadedFrames,
         image: &LoadedImage,
     ) -> Result<(), MmuError> {
-        if !self.holds_run(root, frames.run) {
+        if !self.can_show(root, frames, image) {
             return Err(MmuError::OutOfEarlyRange);
         }
-        self.l2_ram.entries[((frames.run >> 21) & 511) as usize] = 0;
-        let [directory, table] = Self::loaded_links(root);
+        for (_, run) in frames.each() {
+            self.l2_ram.entries[((run >> 21) & 511) as usize] = 0;
+        }
         if LOADED.at(image.entry) == LOADED {
-            self.l1.entries[LOADED_GIGABYTE] = directory;
+            self.l1.entries[LOADED_GIGABYTE] = Self::directory_link(root);
         } else {
-            self.l2_low.entries[FIXED_BLOCK] = table;
+            let linked = image.linked_blocks(LOADED);
+            for block in (0..LOADED_BLOCKS).filter(|block| linked & (1 << block) != 0) {
+                self.l2_low.entries[FIXED_BLOCK + block] = Self::block_link(root, block);
+            }
         }
         Ok(())
     }
 
-    /// Take the run back for Frame's own copies; the leaves stay for
+    /// Take the runs back for Frame's own copies; the leaves stay for
     /// [`Self::show_loaded`]. The caller invalidates the TLB before it copies.
     pub fn hide_loaded(
         &mut self,
@@ -473,8 +536,10 @@ impl EarlyArmTables {
             return Err(MmuError::OutOfEarlyRange);
         }
         self.l1.entries[LOADED_GIGABYTE] = 0;
-        self.l2_low.entries[FIXED_BLOCK] = 0;
-        self.l2_ram.entries[((frames.run >> 21) & 511) as usize] = Self::run_block(frames.run);
+        self.l2_low.entries[FIXED_BLOCK..FIXED_BLOCK + LOADED_BLOCKS].fill(0);
+        for (_, run) in frames.each() {
+            self.l2_ram.entries[((run >> 21) & 511) as usize] = Self::run_block(run);
+        }
         Ok(())
     }
 
@@ -488,8 +553,10 @@ impl EarlyArmTables {
     ) -> Result<(), MmuError> {
         self.hide_loaded(root, frames, image)?;
         self.l2_user.entries.fill(0);
-        self.l3_user.entries.fill(0);
-        if !self.holds_run(root, frames.run) {
+        for table in &mut self.l3_user {
+            table.entries.fill(0);
+        }
+        if !frames.each().all(|(_, run)| self.holds_run(root, run)) {
             return Err(MmuError::OutOfEarlyRange);
         }
         Ok(())
@@ -688,7 +755,7 @@ impl EarlyArmTables {
             l2_dev: TranslationTable::empty(),
             l2_remap: TranslationTable::empty(),
             l2_user: TranslationTable::empty(),
-            l3_user: TranslationTable::empty(),
+            l3_user: [TranslationTable::empty(); LOADED_BLOCKS],
             l2_low: TranslationTable::empty(),
         }
     }
@@ -750,16 +817,16 @@ impl EarlyArmTables {
         self.l2_dev = TranslationTable::empty();
         self.l2_remap = TranslationTable::empty();
         self.l2_user = TranslationTable::empty();
-        self.l3_user = TranslationTable::empty();
+        self.l3_user = [TranslationTable::empty(); LOADED_BLOCKS];
 
         // L1[0]: Device-nGnRnE blocks (`0x0000_0000..0x3FFF_FFFF`), RW + UXN + PXN, but for
-        // the one a fixed program's table takes. The directory is in this same bundle.
+        // those a fixed program's tables take. The directory is in this same bundle.
         let root = l2_ram_phys.wrapping_sub(core::mem::offset_of!(Self, l2_ram) as u64);
         self.l1.entries[0] = Self::low_link(root);
         for (i, slot) in self.l2_low.entries.iter_mut().enumerate() {
             *slot = ((i as u64) << 21) | DEVICE_BLOCK;
         }
-        self.l2_low.entries[FIXED_BLOCK] = 0;
+        self.l2_low.entries[FIXED_BLOCK..FIXED_BLOCK + LOADED_BLOCKS].fill(0);
         // L1[1]: Table pointer to L2 covering `0x4000_0000..0x7FFF_FFFF`.
         self.l1.entries[1] = l2_ram_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
 

@@ -7,11 +7,14 @@ pub const EC_BRK64: u8 = 0x3C;
 
 use fos_frame_api::trap::{
     AddrWidth, Arm64UserContext, Isa, LoadedContext, LoadedImage, LoadedStop, THREAD_YIELD_ID,
-    UserReturnPlan, UserStep, linux_exit_status, linux_is_yield, loaded_call_resumes,
+    TICK_NS, UserReturnPlan, UserStep, linux_exit_status, linux_is_yield, loaded_call_resumes,
 };
 
 /// `ESR_EL1` for A64 `SVC #0` from EL0: EC 0x15, IL=1, no immediate.
 pub const SVC_SYNDROME: u64 = 0x5600_0000;
+/// What `fos_el0_irq` puts in `ESR_EL1` at the end of a Linux program's turn
+/// (`fos-3k4gv`): EC 0x3F, which no exception to EL1 has.
+pub const TICK_SYNDROME: u64 = 0x3f << 26;
 /// The only `SPSR_EL1` bits EL0 code may change: the condition flags.
 const NZCV: u64 = 0xf000_0000;
 /// `PSTATE.BTYPE`: an indirect branch to a gateway stub (`BLR`) leaves its
@@ -106,12 +109,13 @@ const _: () = assert!(
         && size_of::<ThreadState>() == 544
 );
 
-/// One checked `ERET` to EL0t: user PC and `SP_EL0`, with X0..X30 loaded
-/// from the registers handed with it.
+/// One checked `ERET` to EL0t: user PC, `SP_EL0` and `SPSR_EL1`, with X0..X30
+/// loaded from the registers handed with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryPlan {
     pub pc: u64,
     pub sp: u64,
+    pub flags: u64,
 }
 
 fn eret_plan(pc: u64, sp: u64, regs: &[u64; 31]) -> Option<EntryPlan> {
@@ -122,8 +126,17 @@ fn eret_plan(pc: u64, sp: u64, regs: &[u64; 31]) -> Option<EntryPlan> {
         tpidr_el0: 0,
         x: *regs,
     };
-    (context.validate(AddrWidth::Bits48) == Ok(UserReturnPlan::Eret))
-        .then_some(EntryPlan { pc, sp })
+    let flags = context.spsr_el1;
+    (context.validate(AddrWidth::Bits48) == Ok(UserReturnPlan::Eret)).then_some(EntryPlan {
+        pc,
+        sp,
+        flags,
+    })
+}
+
+/// The timer ticks that last one [`TICK_NS`] at `frequency` ticks a second.
+pub const fn tick_count(frequency: u64) -> u64 {
+    frequency / (1_000_000_000 / TICK_NS)
 }
 
 /// The first entry of a loaded program (`fos-jotdz`): its entry and initial
@@ -202,6 +215,22 @@ pub fn loaded_resume_linux(
     Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
 }
 
+/// The return from a tick (`fos-3k4gv`): `ERET` to the instruction the program
+/// was at, with every register and the condition flags as they were. `ERET`
+/// takes `SP_EL0` as it is and only EL0 ever uses it, so a program that keeps
+/// something other than its stack there faults when it uses it, or not at all.
+pub fn loaded_after_tick(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan, [u64; 31])> {
+    if loaded_stop(image, trap, 0) != LoadedStop::Tick {
+        return None;
+    }
+    let plan = EntryPlan {
+        sp: trap.sp,
+        flags: trap.status & NZCV,
+        ..eret_plan(trap.pc, 0, &trap.regs)?
+    };
+    Some((plan, trap.regs))
+}
+
 /// The registers of a program that stopped with `trap` and left `thread`.
 pub fn loaded_context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
     LoadedContext {
@@ -214,8 +243,9 @@ pub fn loaded_context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
 }
 
 /// The entry of a Linux program with every register from `context`, its
-/// floating-point ones through `thread` (`fos-m9w0`). `None` changes nothing:
-/// its next instruction or its stack is no address of a program's.
+/// floating-point ones through `thread` (`fos-m9w0`), and the condition flags.
+/// `None` changes nothing: its next instruction or its stack is no address of
+/// a program's.
 pub fn loaded_resume_at(
     image: &LoadedImage,
     at: &LoadedContext,
@@ -223,17 +253,23 @@ pub fn loaded_resume_at(
 ) -> Option<(EntryPlan, [u64; 31])> {
     let plan = eret_plan(at.pc, at.sp, &at.regs).filter(|_| image.is_linux())?;
     thread.set_fp(&at.fp);
-    Some((plan, at.regs))
+    let flags = at.flags & NZCV;
+    Some((EntryPlan { flags, ..plan }, at.regs))
 }
 
 /// Classify the trap that ended a loaded entry. Under `Native`, only `SVC #0`
 /// at an exact call-gateway stub from EL0t is a call. Under `Linux`, `SVC #0`
 /// from a mapped `ReadExecute` image page routes to Graft with AAPCS64 Linux
-/// registers (`X8` nr; `X0..X5` args). Anything else stops the program.
+/// registers (`X8` nr; `X0..X5` args), and the end of its turn may find it at
+/// any instruction. Anything else stops the program, and so does a stack
+/// pointer at a call that no resume takes.
 pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
     let valid_svc = trap.syndrome == SVC_SYNDROME && trap.status & !(NZCV | BTYPE) == 0;
     if image.is_linux() {
-        let site = valid_svc
+        if trap.syndrome == TICK_SYNDROME && eret_plan(trap.pc, 0, &trap.regs).is_some() {
+            return LoadedStop::Tick;
+        }
+        let site = (valid_svc && eret_plan(trap.pc, trap.sp, &trap.regs).is_some())
             .then(|| trap.pc.checked_sub(INSN))
             .flatten()
             .filter(|&site| image.exec_contains(site));

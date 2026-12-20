@@ -1159,8 +1159,10 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     );
 }
 
-fn copy_arm(t: &EarlyArmTables) -> EarlyArmTables {
-    EarlyArmTables {
+/// A copy on the heap: with a leaf table for each block of the loaded window
+/// the bundle is too large for many copies on a test thread's stack.
+fn copy_arm(t: &EarlyArmTables) -> Box<EarlyArmTables> {
+    Box::new(EarlyArmTables {
         l1: t.l1,
         l2_ram: t.l2_ram,
         l3_a: t.l3_a,
@@ -1170,15 +1172,25 @@ fn copy_arm(t: &EarlyArmTables) -> EarlyArmTables {
         l2_user: t.l2_user,
         l3_user: t.l3_user,
         l2_low: t.l2_low,
-    }
+    })
 }
 
 fn same_arm(a: &EarlyArmTables, b: &EarlyArmTables) -> bool {
     let all = |t: &EarlyArmTables| {
         [
-            t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev, t.l2_remap, t.l2_user, t.l3_user, t.l2_low,
+            &t.l1,
+            &t.l2_ram,
+            &t.l3_a,
+            &t.l3_b,
+            &t.l2_dev,
+            &t.l2_remap,
+            &t.l2_user,
         ]
+        .into_iter()
+        .chain(&t.l3_user)
+        .chain([&t.l2_low])
         .map(|x| x.entries)
+        .collect::<Vec<_>>()
     };
     all(a) == all(b)
 }
@@ -1579,7 +1591,7 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
     }
 
     // Each refuses before any read.
-    let mut refusals: Vec<(&str, EarlyArmTables, u64, u64, Ecam)> = Vec::new();
+    let mut refusals: Vec<(&str, Box<EarlyArmTables>, u64, u64, Ecam)> = Vec::new();
     for (name, mair) in [
         ("nGnRE", MAIR_VALUE | 0x04),
         ("normal", 0xFF),
@@ -4386,15 +4398,18 @@ fn fos_m65l_aarch64_discovery_names_each_listed_processor() {
     );
 }
 
-/// `fos-jotdz`, `fos-xm6wm`: EL0 sees a loaded program's pages on the run's
-/// own frames, each with its own access, only while Frame's writable block
-/// over the same frames is gone; copies and retirement swap the two views
-/// exactly, and no valid descriptor ever changes to another valid one.
+/// `fos-jotdz`, `fos-xm6wm`, `fos-1njuo`: EL0 sees a loaded program's pages
+/// on its blocks' own runs, each page with its own access, only while
+/// Frame's writable block over each run is gone; copies and retirement swap
+/// the two views exactly, and no valid descriptor ever changes to another
+/// valid one. A block the image names no page in may keep a run, which EL0
+/// does not see either.
 #[test]
 fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     use fos_frame_aarch64::mmu::*;
     use fos_frame_api::trap::{
-        LOADED_SPANS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedSpan, PageAccess, Personality,
+        LOADED_BLOCKS, LOADED_SPANS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedSpan,
+        PageAccess, Personality,
     };
     let root = 0x4100_0000;
     let info = 0x4420_8000;
@@ -4411,10 +4426,12 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
             info,
         )
         .unwrap();
-    let frames = LoadedFrames {
-        run: 0x4800_0000,
-        gateway: 0x4420_1000,
-    };
+    // Blocks 0, 1 and 7 hold pages; block 3 a run and no page.
+    let mut frames = LoadedFrames::one(0x4800_0000, 0x4420_1000);
+    frames.runs[1] = Some(0x4a00_0000);
+    frames.runs[7] = Some(0x4a40_0000);
+    let mut spare = frames;
+    spare.runs[3] = Some(0x4c00_0000);
     let at = |page: u64| LOADED.base + page * PAGE_SIZE_4K;
     let span = |page, pages, access| {
         Some(LoadedSpan {
@@ -4426,10 +4443,10 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     let mut spans = [None; LOADED_SPANS];
     spans[0] = span(0, 1, PageAccess::Read);
     spans[1] = span(1, 2, PageAccess::ReadExecute);
-    spans[2] = span(3, 300, PageAccess::ReadWrite);
+    spans[2] = span(3, 700, PageAccess::ReadWrite);
     let image = LoadedImage {
         spans,
-        stack: at(479),
+        stack: at(4063),
         stack_pages: 32,
         gateway: LOADED.gateway,
         entry: at(1),
@@ -4440,33 +4457,48 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     };
     assert_eq!(LOADED.base, 510 << 30);
     assert_eq!(LOADED.gateway, at(LOADED_WINDOW as u64));
-    let snapshot = |t: &EarlyArmTables| {
+    assert_eq!(image.blocks(LOADED), 0b1000_0011);
+    // The root's tables in order: the user leaf tables are 7 to 14.
+    let snapshot = |t: &EarlyArmTables| -> Vec<[u64; 512]> {
         [
-            t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev, t.l2_remap, t.l2_user, t.l3_user, t.l2_low,
+            &t.l1,
+            &t.l2_ram,
+            &t.l3_a,
+            &t.l3_b,
+            &t.l2_dev,
+            &t.l2_remap,
+            &t.l2_user,
         ]
+        .into_iter()
+        .chain(&t.l3_user)
+        .chain([&t.l2_low])
         .map(|table| table.entries)
+        .collect()
     };
     let refused = Err(MmuError::OutOfEarlyRange);
-    // The run's identity block: the 64th of the RAM gigabyte.
-    let block = frames.run
-        | DESC_VALID
-        | DESC_AF
-        | DESC_ATTR_NORMAL
-        | DESC_SH_INNER
-        | DESC_AP_RW_EL1
-        | DESC_PXN
-        | DESC_UXN;
-    let held = |t: &EarlyArmTables| t.l2_ram.entries[64];
+    // Each run's identity block in the RAM gigabyte.
+    let block = |run: u64| {
+        run | DESC_VALID
+            | DESC_AF
+            | DESC_ATTR_NORMAL
+            | DESC_SH_INNER
+            | DESC_AP_RW_EL1
+            | DESC_PXN
+            | DESC_UXN
+    };
+    let held = |t: &EarlyArmTables, run: u64| t.l2_ram.entries[((run >> 21) & 511) as usize];
     let pristine = snapshot(&tables);
-    assert_eq!(held(&tables), block);
-    assert!(tables.holds_run(root, frames.run));
-    assert!(!tables.maps_loaded(root, frames, &image));
-    assert_eq!(tables.hide_loaded(root, frames, &image), refused);
-    assert_eq!(tables.retire_loaded(root, frames, &image), refused);
+    for (_, run) in spare.each() {
+        assert_eq!(held(&tables, run), block(run));
+        assert!(tables.holds_run(root, run));
+    }
+    assert!(!tables.maps_loaded(root, spare, &image));
+    assert_eq!(tables.hide_loaded(root, spare, &image), refused);
+    assert_eq!(tables.retire_loaded(root, spare, &image), refused);
     assert!(snapshot(&tables) == pristine);
 
-    assert_eq!(tables.install_loaded(root, frames, &image), Ok(()));
-    assert!(tables.maps_loaded(root, frames, &image));
+    assert_eq!(tables.install_loaded(root, spare, &image), Ok(()));
+    assert!(tables.maps_loaded(root, spare, &image));
     let user = DESC_VALID
         | DESC_TABLE_OR_PAGE
         | DESC_AF
@@ -4475,26 +4507,34 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
         | DESC_NG
         | DESC_PXN
         | DESC_AP_USER;
-    for (i, &leaf) in tables.l3_user.entries.iter().enumerate() {
-        let frame = frames.run + i as u64 * PAGE_SIZE_4K;
-        let want = match i {
-            0 => frame | user | DESC_UXN | DESC_AP_RO_EL1,
-            1..=2 => frame | user | DESC_AP_RO_EL1,
-            3..=302 | 479..=510 => frame | user | DESC_UXN,
-            511 => frames.gateway | user | DESC_AP_RO_EL1,
-            _ => 0,
-        };
-        assert_eq!(leaf, want, "page {i}");
-        // Nothing EL0 can write executes at EL0, and nothing here at EL1.
-        assert!(
-            leaf == 0 || leaf & DESC_PXN != 0 && leaf & (DESC_AP_RO_EL1 | DESC_UXN) != 0,
-            "page {i}"
-        );
+    for block in 0..LOADED_BLOCKS {
+        for (i, &leaf) in tables.l3_user[block].entries.iter().enumerate() {
+            let page = block * 512 + i;
+            let frame = spare.runs[block].map_or(0, |run| run + i as u64 * PAGE_SIZE_4K);
+            let want = match page {
+                0 => frame | user | DESC_UXN | DESC_AP_RO_EL1,
+                1..=2 => frame | user | DESC_AP_RO_EL1,
+                3..=702 | 4063..=4094 => frame | user | DESC_UXN,
+                4095 => frames.gateway | user | DESC_AP_RO_EL1,
+                _ => 0,
+            };
+            assert_eq!(leaf, want, "page {page}");
+            // Nothing EL0 can write executes at EL0, and nothing here at EL1.
+            assert!(
+                leaf == 0 || leaf & DESC_PXN != 0 && leaf & (DESC_AP_RO_EL1 | DESC_UXN) != 0,
+                "page {page}"
+            );
+        }
+    }
+    for (b, &link) in tables.l2_user.entries.iter().enumerate() {
+        assert_eq!(link != 0, [0, 1, 7].contains(&b), "{b}");
     }
     // `DEC-25`: no writable view of the frames is left. Beside it only the
     // program's own tables and their link changed, the link from invalid.
-    assert_eq!(held(&tables), 0);
-    assert!(!tables.holds_run(root, frames.run));
+    for (_, run) in spare.each() {
+        assert_eq!(held(&tables, run), 0);
+        assert!(!tables.holds_run(root, run));
+    }
     let installed = snapshot(&tables);
     for (n, (now, then)) in installed.iter().zip(&pristine).enumerate() {
         for (i, (now, then)) in now.iter().zip(then).enumerate() {
@@ -4502,76 +4542,101 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
                 now == then || *now == 0 || *then == 0,
                 "table {n} entry {i}: {then:#x} became {now:#x}"
             );
-            let mine = [(0, 510), (1, 64)].contains(&(n, i)) || [6, 7].contains(&n);
+            let runs = [64, 80, 82, 96];
+            let mine = (n, i) == (0, 510) || n == 1 && runs.contains(&i) || (6..=14).contains(&n);
             assert!(mine || now == then, "table {n} entry {i}");
         }
     }
     // Every seeded change to a leaf, a link or Frame's block is refused.
     type Entry = fn(&mut EarlyArmTables) -> &mut u64;
-    let seeds: [(Entry, u64); 16] = [
-        (|t| &mut t.l3_user.entries[0], DESC_AP_RO_EL1),
-        (|t| &mut t.l3_user.entries[0], DESC_UXN),
-        (|t| &mut t.l3_user.entries[1], DESC_AP_RO_EL1),
-        (|t| &mut t.l3_user.entries[2], DESC_PXN),
-        (|t| &mut t.l3_user.entries[3], DESC_UXN),
-        (|t| &mut t.l3_user.entries[302], DESC_AP_USER),
-        (|t| &mut t.l3_user.entries[302], PAGE_SIZE_4K),
-        (|t| &mut t.l3_user.entries[303], DESC_VALID),
-        (|t| &mut t.l3_user.entries[478], DESC_VALID),
-        (|t| &mut t.l3_user.entries[510], DESC_NG),
-        (|t| &mut t.l3_user.entries[511], DESC_AP_RO_EL1),
-        (|t| &mut t.l3_user.entries[511], DESC_AP_USER),
+    let seeds: [(Entry, u64); 22] = [
+        (|t| &mut t.l3_user[0].entries[0], DESC_AP_RO_EL1),
+        (|t| &mut t.l3_user[0].entries[0], DESC_UXN),
+        (|t| &mut t.l3_user[0].entries[1], DESC_AP_RO_EL1),
+        (|t| &mut t.l3_user[0].entries[2], DESC_PXN),
+        (|t| &mut t.l3_user[0].entries[3], DESC_UXN),
+        (|t| &mut t.l3_user[0].entries[511], DESC_AP_USER),
+        (|t| &mut t.l3_user[1].entries[190], PAGE_SIZE_4K),
+        (|t| &mut t.l3_user[1].entries[191], DESC_VALID),
+        (|t| &mut t.l3_user[3].entries[0], DESC_VALID),
+        (|t| &mut t.l3_user[7].entries[478], DESC_VALID),
+        (|t| &mut t.l3_user[7].entries[510], DESC_NG),
+        (|t| &mut t.l3_user[7].entries[511], DESC_AP_RO_EL1),
+        (|t| &mut t.l3_user[7].entries[511], DESC_AP_USER),
         (|t| &mut t.l1.entries[510], PAGE_SIZE_4K),
         (|t| &mut t.l2_user.entries[0], DESC_VALID),
+        (|t| &mut t.l2_user.entries[1], PAGE_SIZE_4K),
+        (|t| &mut t.l2_user.entries[3], DESC_VALID),
         (|t| &mut t.l2_user.entries[511], DESC_VALID),
         (|t| &mut t.l2_ram.entries[64], DESC_VALID),
+        (|t| &mut t.l2_ram.entries[96], DESC_VALID),
+        (|t| &mut t.l2_low.entries[2], DESC_VALID),
+        (|t| &mut t.l2_low.entries[9], DESC_VALID),
     ];
     for (n, (entry, bits)) in seeds.into_iter().enumerate() {
         *entry(&mut tables) ^= bits;
-        assert!(!tables.maps_loaded(root, frames, &image), "seed {n}");
+        assert!(!tables.maps_loaded(root, spare, &image), "seed {n}");
         *entry(&mut tables) ^= bits;
     }
-    let elsewhere = LoadedFrames {
-        run: frames.run + PAGE_SIZE_2M,
-        ..frames
-    };
+    let mut elsewhere = spare;
+    elsewhere.runs[1] = Some(0x4a00_0000 + PAGE_SIZE_2M);
     assert!(!tables.maps_loaded(root, elsewhere, &image));
-    // A second install finds the run gone, and changes nothing.
-    assert_eq!(tables.install_loaded(root, frames, &image), refused);
-    assert_eq!(tables.show_loaded(root, frames, &image), refused);
+    let mut swapped = spare;
+    swapped.runs.swap(0, 1);
+    assert!(!tables.maps_loaded(root, swapped, &image));
+    // A second install finds the runs gone, and changes nothing.
+    assert_eq!(tables.install_loaded(root, spare, &image), refused);
+    assert_eq!(tables.show_loaded(root, spare, &image), refused);
     assert!(snapshot(&tables) == installed);
-    // Around a copy Frame holds the run and EL0 nothing, then the reverse.
-    assert_eq!(tables.hide_loaded(root, frames, &image), Ok(()));
-    assert!(tables.holds_run(root, frames.run));
-    assert_eq!((held(&tables), tables.l1.entries[510]), (block, 0));
-    assert!(!tables.maps_loaded(root, frames, &image));
-    assert_eq!(tables.hide_loaded(root, frames, &image), refused);
-    assert_eq!(tables.show_loaded(root, frames, &image), Ok(()));
+    // Around a copy Frame holds the runs and EL0 nothing, then the reverse.
+    assert_eq!(tables.hide_loaded(root, spare, &image), Ok(()));
+    for (_, run) in spare.each() {
+        assert!(tables.holds_run(root, run));
+        assert_eq!(held(&tables, run), block(run));
+    }
+    assert_eq!(tables.l1.entries[510], 0);
+    assert!(!tables.maps_loaded(root, spare, &image));
+    assert_eq!(tables.hide_loaded(root, spare, &image), refused);
+    assert_eq!(tables.show_loaded(root, spare, &image), Ok(()));
     assert!(snapshot(&tables) == installed);
-    assert!(tables.maps_loaded(root, frames, &image));
+    assert!(tables.maps_loaded(root, spare, &image));
     // Retiring leaves the tables as they were built.
-    assert_eq!(tables.retire_loaded(root, frames, &image), Ok(()));
+    assert_eq!(tables.retire_loaded(root, spare, &image), Ok(()));
     assert!(snapshot(&tables) == pristine);
 
     // Refused before anything is written: a run that is not one whole block
-    // Frame holds, a gateway that is not a text page, and an image that does
-    // not fit the window.
+    // Frame holds, a block the image names that has none, one run behind two
+    // blocks, a gateway that is not a text page, and an image that does not
+    // fit the window.
     let mut twice = image;
-    twice.spans[3] = span(302, 1, PageAccess::ReadExecute);
+    twice.spans[3] = span(702, 1, PageAccess::ReadExecute);
     let mut beyond = image;
     beyond.spans[3] = span(LOADED_WINDOW as u64, 1, PageAccess::ReadWrite);
-    for (bad_frames, bad) in [
-        (frames.run + PAGE_SIZE_4K, frames.gateway, image),
-        (0x4420_0000, frames.gateway, image),
-        (0x0800_0000, frames.gateway, image),
-        (frames.run, info, image),
-        (frames.run, 0x4420_3000, image),
-        (frames.run, 0x4420_4000, image),
-        (frames.run, 0x4460_0000, image),
-        (frames.run, frames.gateway, twice),
-        (frames.run, frames.gateway, beyond),
+    let with = |block: usize, run: Option<u64>| {
+        let mut runs = frames.runs;
+        runs[block] = run;
+        runs
+    };
+    for (runs, gateway, bad) in [
         (
-            frames.run,
+            with(0, Some(0x4800_0000 + PAGE_SIZE_4K)),
+            frames.gateway,
+            image,
+        ),
+        (with(1, Some(0x4420_0000)), frames.gateway, image),
+        (with(7, Some(0x0800_0000)), frames.gateway, image),
+        (with(1, None), frames.gateway, image),
+        (with(7, None), frames.gateway, image),
+        (with(1, Some(0x4800_0000)), frames.gateway, image),
+        (with(3, Some(0x4a40_0000)), frames.gateway, image),
+        (frames.runs, info, image),
+        (frames.runs, 0x4420_3000, image),
+        (frames.runs, 0x4420_4000, image),
+        (frames.runs, 0x4460_0000, image),
+        (frames.runs, frames.gateway, twice),
+        (frames.runs, frames.gateway, beyond),
+        (
+            frames.runs,
             frames.gateway,
             LoadedImage {
                 gateway: frames.gateway,
@@ -4579,16 +4644,15 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
             },
         ),
         (
-            frames.run,
+            frames.runs,
             frames.gateway,
             LoadedImage {
                 stack: LOADED.base - PAGE_SIZE_4K,
                 ..image
             },
         ),
-    ]
-    .map(|(run, gateway, image)| (LoadedFrames { run, gateway }, image))
-    {
+    ] {
+        let bad_frames = LoadedFrames { runs, gateway };
         assert_eq!(
             tables.install_loaded(root, bad_frames, &bad),
             refused,
@@ -4598,7 +4662,8 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     }
     // So is a table or slot something else already uses.
     for entry in [
-        (|t| &mut t.l3_user.entries[400]) as Entry,
+        (|t| &mut t.l3_user[0].entries[400]) as Entry,
+        |t| &mut t.l3_user[5].entries[0],
         |t| &mut t.l2_user.entries[7],
         |t| &mut t.l1.entries[510],
     ] {
@@ -4607,28 +4672,39 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
         *entry(&mut tables) = 0;
         assert!(snapshot(&tables) == pristine);
     }
-    // FOS-INV-11: Personality::Linux (gateway == 0) never maps the native gateway for EL0.
+    // FOS-INV-11: Personality::Linux (gateway == 0) never maps the native
+    // gateway for EL0, and links no table for it: one block alone is enough.
+    let mut one = image;
+    one.spans[2] = span(3, 300, PageAccess::ReadWrite);
+    one.stack = at(470);
+    one.sp = at(502) - 0x50;
     let linux_img = LoadedImage {
         personality: Personality::Linux,
         gateway: 0,
-        ..image
+        ..one
     };
-    assert_eq!(tables.install_loaded(root, frames, &linux_img), Ok(()));
-    assert!(tables.maps_loaded(root, frames, &linux_img));
-    assert!(!tables.maps_loaded(root, frames, &image));
-    assert_eq!(tables.l3_user.entries[511], 0);
-    assert_eq!(tables.retire_loaded(root, frames, &linux_img), Ok(()));
+    let first = LoadedFrames::one(0x4800_0000, frames.gateway);
+    assert_eq!(linux_img.linked_blocks(LOADED), 1);
+    assert_eq!(tables.install_loaded(root, first, &linux_img), Ok(()));
+    assert!(tables.maps_loaded(root, first, &linux_img));
+    assert!(!tables.maps_loaded(root, first, &one));
+    assert_eq!(tables.l3_user[7].entries[511], 0);
+    assert_eq!(tables.l2_user.entries[7], 0);
+    assert_eq!(tables.retire_loaded(root, first, &linux_img), Ok(()));
     assert!(snapshot(&tables) == pristine);
 }
 
-/// `fos-2kcsk`: a program linked at a fixed address is linked into the low
-/// directory where QEMU `virt` has only flash, and every device block beside
-/// it stays as it was.
+/// `fos-2kcsk`, `fos-1njuo`: a program linked at a fixed address is linked
+/// into the low directory, where QEMU `virt` has only flash, for each block
+/// of its window it names pages in. Every device block beside the window
+/// stays as it was, and anything else in a block of the window keeps the
+/// program out.
 #[test]
 fn fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block() {
     use fos_frame_aarch64::mmu::*;
     use fos_frame_api::trap::{
-        LOADED_SPANS, LoadedFrames, LoadedImage, LoadedSpan, LoadedWindow, PageAccess, Personality,
+        LOADED_BLOCKS, LOADED_SPANS, LoadedFrames, LoadedImage, LoadedSpan, LoadedWindow,
+        PageAccess, Personality,
     };
     let root = 0x4100_0000;
     let mut tables = EarlyArmTables::empty();
@@ -4643,10 +4719,8 @@ fn fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block() {
             0x4420_8000,
         )
         .unwrap();
-    let frames = LoadedFrames {
-        run: 0x4800_0000,
-        gateway: 0x4420_1000,
-    };
+    let mut frames = LoadedFrames::one(0x4800_0000, 0x4420_1000);
+    frames.runs[7] = Some(0x4a00_0000);
     let base = LoadedWindow::FIXED.base;
     let at = |page: u64| base + page * PAGE_SIZE_4K;
     let mut spans = [None; LOADED_SPANS];
@@ -4662,42 +4736,52 @@ fn fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block() {
     });
     let image = LoadedImage {
         spans,
-        stack: at(479),
+        stack: at(4063),
         stack_pages: 32,
         gateway: 0,
         entry: at(1),
-        sp: at(511) - 0x50,
+        sp: at(4095) - 0x50,
         initial_handle: 0,
         service_handle: 0,
         personality: Personality::Linux,
     };
+    let end = base + (LOADED_BLOCKS as u64) * PAGE_SIZE_2M;
     // The UART, the interrupt controller and the PCI window beside it.
     let devices = |t: &EarlyArmTables| {
-        [
-            0x0900_0000,
-            0x0800_0000,
-            0x1000_0000,
-            base - 1,
-            base + PAGE_SIZE_2M,
-        ]
-        .iter()
-        .all(|&pa| t.maps_device(root, pa, 1))
+        [0x0900_0000, 0x0800_0000, 0x1000_0000, base - 1, end]
+            .iter()
+            .all(|&pa| t.maps_device(root, pa, 1))
     };
     let held = |t: &EarlyArmTables| {
-        devices(t) && !t.maps_device(root, base, 1) && !t.maps_device(root, base - 1, 2)
+        devices(t)
+            && (base..end)
+                .step_by(PAGE_SIZE_2M as usize)
+                .all(|pa| !t.maps_device(root, pa, 1))
+            && !t.maps_device(root, base - 1, 2)
+            && !t.maps_device(root, end - 1, 2)
     };
-    let snapshot = |t: &EarlyArmTables| {
+    let snapshot = |t: &EarlyArmTables| -> Vec<[u64; 512]> {
         [
-            t.l1, t.l2_ram, t.l3_a, t.l3_b, t.l2_dev, t.l2_remap, t.l2_user, t.l3_user, t.l2_low,
+            &t.l1,
+            &t.l2_ram,
+            &t.l3_a,
+            &t.l3_b,
+            &t.l2_dev,
+            &t.l2_remap,
+            &t.l2_user,
         ]
+        .into_iter()
+        .chain(&t.l3_user)
+        .chain([&t.l2_low])
         .map(|table| table.entries)
+        .collect()
     };
     let pristine = snapshot(&tables);
-    assert_eq!(base, 0x40_0000);
-    assert!(held(&tables) && tables.holds_run(root, frames.run));
+    assert_eq!((base, end), (0x40_0000, 0x140_0000));
+    assert!(held(&tables) && frames.each().all(|(_, run)| tables.holds_run(root, run)));
     assert_eq!(tables.install_loaded(root, frames, &image), Ok(()));
     assert!(tables.maps_loaded(root, frames, &image));
-    assert!(held(&tables) && !tables.holds_run(root, frames.run));
+    assert!(held(&tables) && !tables.holds_run(root, 0x4800_0000));
     let user = DESC_VALID
         | DESC_TABLE_OR_PAGE
         | DESC_AF
@@ -4706,36 +4790,47 @@ fn fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block() {
         | DESC_NG
         | DESC_PXN
         | DESC_AP_USER;
-    for (i, &leaf) in tables.l3_user.entries.iter().enumerate() {
-        let frame = frames.run + i as u64 * PAGE_SIZE_4K;
-        let want = match i {
-            0..=1 => frame | user | DESC_AP_RO_EL1,
-            2..=301 | 479..=510 => frame | user | DESC_UXN,
-            _ => 0,
-        };
-        assert_eq!(leaf, want, "page {i}");
+    for block in 0..LOADED_BLOCKS {
+        for (i, &leaf) in tables.l3_user[block].entries.iter().enumerate() {
+            let frame = frames.runs[block].map_or(0, |run| run + i as u64 * PAGE_SIZE_4K);
+            let want = match block * 512 + i {
+                0..=1 => frame | user | DESC_AP_RO_EL1,
+                2..=301 | 4063..=4094 => frame | user | DESC_UXN,
+                _ => 0,
+            };
+            assert_eq!(leaf, want, "page {block} {i}");
+        }
     }
-    // Its table, its link and Frame's block changed, each to or from invalid.
+    // Its tables, their links and Frame's blocks changed, each to or from
+    // invalid: the low directory's entries 2 and 9, the window's first and
+    // last blocks.
     let installed = snapshot(&tables);
+    let low = installed.len() - 1;
     for (n, (now, then)) in installed.iter().zip(&pristine).enumerate() {
         for (i, (now, then)) in now.iter().zip(then).enumerate() {
-            let mine = [(1, 64), (8, 2)].contains(&(n, i)) || n == 7;
+            let mine =
+                [(1, 64), (1, 80), (low, 2), (low, 9)].contains(&(n, i)) || (7..low).contains(&n);
             assert!(
                 now == then || mine && (*now == 0 || *then == 0),
                 "table {n} entry {i}: {then:#x} became {now:#x}"
             );
         }
     }
+    assert!(installed[low][3..9].iter().all(|&entry| entry == 0));
     type Entry = fn(&mut EarlyArmTables) -> &mut u64;
-    let seeds: [(Entry, u64); 8] = [
+    let seeds: [(Entry, u64); 12] = [
         (|t| &mut t.l2_low.entries[2], DESC_VALID),
         (|t| &mut t.l2_low.entries[2], PAGE_SIZE_4K),
+        (|t| &mut t.l2_low.entries[3], DESC_VALID),
+        (|t| &mut t.l2_low.entries[9], DESC_TABLE_OR_PAGE),
         (|t| &mut t.l1.entries[0], PAGE_SIZE_4K),
         (|t| &mut t.l1.entries[510], DESC_VALID),
         (|t| &mut t.l2_user.entries[0], DESC_VALID),
-        (|t| &mut t.l3_user.entries[1], DESC_AP_RO_EL1),
-        (|t| &mut t.l3_user.entries[511], DESC_VALID),
+        (|t| &mut t.l3_user[0].entries[1], DESC_AP_RO_EL1),
+        (|t| &mut t.l3_user[0].entries[511], DESC_VALID),
+        (|t| &mut t.l3_user[7].entries[511], DESC_VALID),
         (|t| &mut t.l2_ram.entries[64], DESC_VALID),
+        (|t| &mut t.l2_ram.entries[80], DESC_VALID),
     ];
     for (n, (entry, bits)) in seeds.into_iter().enumerate() {
         *entry(&mut tables) ^= bits;
@@ -4743,19 +4838,23 @@ fn fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block() {
         *entry(&mut tables) ^= bits;
     }
     assert_eq!(tables.hide_loaded(root, frames, &image), Ok(()));
-    assert!(held(&tables) && tables.holds_run(root, frames.run));
+    assert!(held(&tables) && frames.each().all(|(_, run)| tables.holds_run(root, run)));
     assert_eq!(tables.show_loaded(root, frames, &image), Ok(()));
     assert!(snapshot(&tables) == installed);
     assert_eq!(tables.retire_loaded(root, frames, &image), Ok(()));
     assert!(snapshot(&tables) == pristine);
-    // Something else in the slot keeps the program out.
-    tables.l2_low.entries[2] = DESC_VALID;
-    assert_eq!(
-        tables.install_loaded(root, frames, &image),
-        Err(MmuError::OutOfEarlyRange)
-    );
-    tables.l2_low.entries[2] = 0;
-    assert!(snapshot(&tables) == pristine);
+    // Something else in any block of the window keeps the program out, the
+    // blocks it names no page in included.
+    for entry in [2, 5, 9] {
+        tables.l2_low.entries[entry] = DESC_VALID;
+        assert_eq!(
+            tables.install_loaded(root, frames, &image),
+            Err(MmuError::OutOfEarlyRange),
+            "{entry}"
+        );
+        tables.l2_low.entries[entry] = 0;
+        assert!(snapshot(&tables) == pristine);
+    }
 }
 
 /// `fos-jotdz`: the loaded program enters with only the gateway in X0,
@@ -4797,7 +4896,8 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         plan,
         EntryPlan {
             pc: image.entry,
-            sp: image.sp
+            sp: image.sp,
+            flags: 0,
         }
     );
     let mut expected = [0; 31];
@@ -4861,7 +4961,8 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         plan,
         EntryPlan {
             pc: gateway + 164,
-            sp: image.sp
+            sp: image.sp,
+            flags: 0,
         }
     );
     let mut restored = saved;
@@ -4904,6 +5005,7 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
             EntryPlan {
                 pc: gateway + offset + 4,
                 sp: image.sp,
+                flags: 0,
             }
         );
         assert_eq!(hregs[0], (1u64 << 32) | 1);
@@ -5041,7 +5143,8 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         lplan,
         EntryPlan {
             pc: base + 0x1024,
-            sp: image.sp
+            sp: image.sp,
+            flags: 0,
         }
     );
     assert_eq!(lres_regs[0], 22);
@@ -5074,4 +5177,99 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         }
     );
     assert_eq!(loaded_resume_linux(&linux_img, &etrap, 0), None);
+}
+
+/// `fos-3k4gv`: a tick finds a Linux program at any instruction, and it goes on
+/// there with every register and its condition flags. Nothing else of PSTATE
+/// comes back, and only its next instruction can refuse it.
+#[test]
+fn fos_3k4gv_arm_tick_goes_on_where_it_was() {
+    use fos_frame_aarch64::vectors::{
+        EntryPlan, SVC_SYNDROME, TICK_SYNDROME, ThreadState, UserTrap, loaded_after_tick,
+        loaded_context, loaded_resume_at, loaded_resume_linux, loaded_stop, tick_count,
+    };
+    use fos_frame_api::trap::{LOADED_SPANS, LoadedImage, LoadedStop, Personality};
+    let linux = LoadedImage {
+        spans: [None; LOADED_SPANS],
+        stack: 0x0621_6000,
+        stack_pages: 1,
+        gateway: 0,
+        entry: 0x0620_f010,
+        sp: 0x0621_6fb0,
+        personality: Personality::Linux,
+        initial_handle: 0,
+        service_handle: 0,
+    };
+    let native = LoadedImage {
+        personality: Personality::Native,
+        ..linux
+    };
+    let mut regs = [0; 31];
+    for (i, word) in regs.iter_mut().enumerate() {
+        *word = 0x0101_0101_0101_0101 * (i as u64 + 1);
+    }
+    // N and C are the program's own.
+    let kept = 0xa000_0000;
+    let tick = UserTrap {
+        pc: 0x0620_f124,
+        sp: linux.sp - 32,
+        status: kept,
+        syndrome: TICK_SYNDROME,
+        far: 0,
+        value: regs[0],
+        mask: regs[1],
+        regs,
+    };
+    assert_eq!(loaded_stop(&linux, &tick, 0), LoadedStop::Tick);
+    let expected = EntryPlan {
+        pc: tick.pc,
+        sp: tick.sp,
+        flags: kept,
+    };
+    assert_eq!(loaded_after_tick(&linux, &tick), Some((expected, regs)));
+    // BTYPE, SSBS, DIT and TCO do not come back.
+    let odd = UserTrap {
+        status: kept | 0xc00 | 1 << 12 | 1 << 24 | 1 << 25,
+        ..tick
+    };
+    assert_eq!(loaded_after_tick(&linux, &odd), Some((expected, regs)));
+    // SP_EL0 is only ever used at EL0, so any value goes back as it is.
+    for sp in [0, 8, 0x0000_8000_0000_0000, u64::MAX] {
+        let (plan, _) = loaded_after_tick(&linux, &UserTrap { sp, ..tick }).unwrap();
+        assert_eq!(plan.sp, sp);
+    }
+    // No address of a program's next, a native program, and any other stop.
+    let refused = |trap: UserTrap| LoadedStop::Refused {
+        pc: trap.pc,
+        syndrome: trap.syndrome,
+    };
+    for pc in [tick.pc + 2, 0x0000_8000_0000_0000, 0xffff_8000_0000_0000] {
+        let trap = UserTrap { pc, ..tick };
+        assert_eq!(loaded_stop(&linux, &trap, 0), refused(trap));
+        assert_eq!(loaded_after_tick(&linux, &trap), None);
+    }
+    assert_eq!(loaded_stop(&native, &tick, 0), refused(tick));
+    assert_eq!(loaded_after_tick(&native, &tick), None);
+    let call = UserTrap {
+        syndrome: SVC_SYNDROME,
+        ..tick
+    };
+    assert_eq!(loaded_after_tick(&linux, &call), None);
+    assert_eq!(loaded_resume_linux(&linux, &tick, 0), None);
+
+    // Where a handler returns to, the flags come back by the same rule.
+    let mut thread = ThreadState::FRESH;
+    let mut at = loaded_context(&odd, &thread);
+    assert_eq!(at.flags, odd.status);
+    assert_eq!(
+        loaded_resume_at(&linux, &at, &mut thread),
+        Some((expected, regs))
+    );
+    at.sp += 8;
+    assert_eq!(loaded_resume_at(&linux, &at, &mut thread), None);
+
+    // Ten milliseconds of QEMU's counter and of a slower one.
+    assert_eq!(tick_count(1_000_000_000), 10_000_000);
+    assert_eq!(tick_count(62_500_000), 625_000);
+    assert_eq!(tick_count(24_000_000), 240_000);
 }
