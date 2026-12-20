@@ -251,6 +251,7 @@ fn resolve(bars: &[Option<Bar>; 6], bar: u8, offset: u64, len: u64) -> Result<Wi
         .base
         .checked_add(offset)
         .ok_or(PciError::OutsideBar(bar))?;
+    pa.checked_add(len).ok_or(PciError::OutsideBar(bar))?;
     Ok(Window { pa, len })
 }
 
@@ -689,6 +690,9 @@ impl Started {
         let status_reg = self.layout.common.pa + common::DEVICE_STATUS;
         regs.write(status_reg, Width::B1, u32::from(self.status));
         let read = regs.read(status_reg, Width::B1) as u8;
+        if read & STATUS_FAILED != 0 {
+            return Err(self.fail(regs, PciError::Failed));
+        }
         if read & STATUS_NEEDS_RESET != 0 {
             return Err(self.fail(regs, PciError::NeedsReset));
         }

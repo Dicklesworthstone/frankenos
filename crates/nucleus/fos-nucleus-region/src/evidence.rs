@@ -781,13 +781,13 @@ impl EvidenceRuntime {
         if self.supervisor != Some(region) || !self.boot_chain.as_slice().contains(&service_code) {
             return Err(EvidenceError::NotSupervisor);
         }
-        if self.supervision_ring.len() < self.supervision_cap {
-            let seq = self.next_seq;
-            self.supervision_ring
+        if self.supervision_ring.len() < self.supervision_cap
+            && self
+                .supervision_ring
                 .try_push(
                     AuditRecord {
                         schema_version: EVIDENCE_SCHEMA_VERSION,
-                        seq,
+                        seq: self.next_seq,
                         cpu: 0,
                         zone_id: 0,
                         region,
@@ -796,7 +796,8 @@ impl EvidenceRuntime {
                     },
                     budget,
                 )
-                .map_err(|_| EvidenceError::OutOfMemory)?;
+                .is_ok()
+        {
             self.next_seq += 1;
             return Ok(true);
         }

@@ -909,7 +909,86 @@ fn fos_vn5h_two_granule_hand_worked_12_unit_cost_trace() {
             .attributed_cost,
         10
     );
+    // Wave F14b regression: multi-hop adoption debits full ancestor chain & end_call_adoption
+    // transitively revokes nested adoptions + unconsumed tokens; sibling derivations share parent budget.
+    let p_svc2 = mgr
+        .create_principal(PrincipalKind::Service, 303, 0x3030, None, &mut cx_alloc)
+        .unwrap();
+    let tok2 = mgr
+        .mint_delegation(adopted, p_svc2, 8, &mut cx_alloc)
+        .unwrap();
+    let adopted2 = mgr
+        .cx_adopt(tok2, p_svc2, 3, LabelSet::new(2, 7, 0x10, 2), &mut cx_alloc)
+        .unwrap();
+    let tok_pending = mgr
+        .mint_delegation(adopted, p_svc2, 9, &mut cx_alloc)
+        .unwrap();
+    mgr.cx_enter(0, adopted2, &mut cx_alloc).unwrap();
+    mgr.charge_current(0, 15, 100, &mut cx_alloc).unwrap();
+    // Root `root_cx` must be debited by 10 + 15 = 25 (remaining 25, 280), preventing budget amplification!
+    assert_eq!(mgr.remaining_budget(root_cx).unwrap(), (25, 280));
+    mgr.cx_exit(0).unwrap();
+    // Ending outer call 7 must transitively revoke nested `adopted2` AND `tok_pending`.
+    mgr.end_call_adoption(7);
+    assert_eq!(
+        mgr.cx_enter(0, adopted2, &mut cx_alloc),
+        Err(CxError::CxRevoked)
+    );
+    assert_eq!(
+        mgr.cx_adopt(
+            tok_pending,
+            p_svc2,
+            3,
+            LabelSet::new(2, 7, 0, 2),
+            &mut cx_alloc
+        ),
+        Err(CxError::TokenRevoked)
+    );
+    // Sibling derivation `clamped` also shares `root_cx`'s remaining budget (25, 280).
+    mgr.cx_enter(0, clamped, &mut cx_alloc).unwrap();
+    assert_eq!(
+        mgr.charge_current(0, 30, 10, &mut cx_alloc),
+        Err(CxError::BudgetExhausted)
+    );
+    mgr.cx_exit(0).unwrap();
+    // Retiring ancestor `p_agent` must prevent child principal `p_child` from creating a root Cx or grandchild.
+    let p_child = mgr
+        .create_principal(
+            PrincipalKind::Agent,
+            202,
+            0x2020,
+            Some(p_agent),
+            &mut cx_alloc,
+        )
+        .unwrap();
     mgr.retire_principal(p_agent).unwrap();
+    assert_eq!(
+        mgr.create_principal(
+            PrincipalKind::Agent,
+            203,
+            0x2030,
+            Some(p_child),
+            &mut cx_alloc
+        ),
+        Err(CxError::StalePrincipalGeneration)
+    );
+    assert_eq!(
+        mgr.create_root_cx(
+            p_child,
+            43,
+            1,
+            ROOT_REGION,
+            1000,
+            6,
+            10,
+            100,
+            LabelSet::new(1, 9, 0, 1),
+            EffectMask::TIME,
+            EnforcementMode::Strict,
+            &mut cx_alloc,
+        ),
+        Err(CxError::StalePrincipalGeneration)
+    );
     let p_new = mgr
         .create_principal(PrincipalKind::Agent, 999, 0xABCD, None, &mut cx_alloc)
         .unwrap();

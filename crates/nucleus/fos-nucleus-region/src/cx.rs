@@ -645,13 +645,20 @@ impl CxManager {
         budget: &mut AllocBudget,
     ) -> Result<PrincipalRef, CxError> {
         let base_chain = if let Some(p) = parent {
-            self.verify_principal_live(p)?.chain
+            let chain = self.verify_principal_live(p)?.chain;
+            self.verify_chain_live(&chain)?;
+            chain
         } else {
             PrincipalChain::empty()
         };
 
-        // Reuse the first vacant slot while strictly incrementing generation (`fos-mowf`)!
-        let vacant_idx = self.principals.as_slice().iter().position(|s| !s.live);
+        // Reuse the first vacant slot while strictly incrementing generation (`fos-mowf`),
+        // skipping retired slots that have already saturated `u64::MAX`.
+        let vacant_idx = self
+            .principals
+            .as_slice()
+            .iter()
+            .position(|s| !s.live && s.generation < u64::MAX);
         if let Some(idx) = vacant_idx {
             let slot = self
                 .principals
@@ -759,6 +766,7 @@ impl CxManager {
         budget: &mut AllocBudget,
     ) -> Result<CxId, CxError> {
         let chain = self.verify_principal_live(principal)?.chain;
+        self.verify_chain_live(&chain)?;
         let span = self.next_span;
         let slot_idx = self.contexts.len() as u32;
         self.contexts
@@ -1008,6 +1016,9 @@ impl CxManager {
         self.verify_chain_live(&caller.principal_chain)?;
         let _ = self.verify_principal_live(server_principal)?;
         let combined_chain = caller.principal_chain.with_appended(server_principal)?;
+        let delegating_region = caller
+            .adopted_from
+            .map_or(caller.region, |a| a.delegating_region);
         let joined_labels = caller.labels.join(server_labels);
         if caller.depth as usize + 1 >= MAX_CHAIN_DEPTH {
             return Err(CxError::DelegationDepthExceeded);
@@ -1027,7 +1038,7 @@ impl CxManager {
                     span,
                     principal_chain: combined_chain,
                     zone: caller.zone,
-                    region: caller.region,
+                    region: delegating_region,
                     deadline: caller.deadline,
                     priority: caller.priority,
                     budget_cost: caller.budget_cost,
@@ -1042,7 +1053,7 @@ impl CxManager {
                     adopted_from: Some(AdoptedBinding {
                         call_id: tok_copy.call_id,
                         delegating_cx: tok_copy.caller_cx,
-                        delegating_region: caller.region,
+                        delegating_region,
                     }),
                 },
                 budget,
@@ -1068,11 +1079,46 @@ impl CxManager {
                 tok.revoked = true;
             }
         }
+        // Contexts are append-only in creation order, so one forward pass propagates
+        // revocation transitively across arbitrary nested adoptions and derivations.
         for i in 0..self.contexts.len() {
-            if let Some(cx) = self.contexts.get_mut(i)
-                && cx.adopted_from.is_some_and(|a| a.call_id == call_id)
-            {
+            let should_revoke = {
+                let slice = self.contexts.as_slice();
+                let Some(cx) = slice.get(i) else {
+                    continue;
+                };
+                if cx.revoked {
+                    false
+                } else {
+                    let direct = cx.adopted_from.is_some_and(|a| a.call_id == call_id);
+                    let parent_revoked = cx.parent_cx.is_some_and(|pid| {
+                        slice
+                            .get(pid.slot as usize)
+                            .is_some_and(|p| p.live && p.generation == pid.generation && p.revoked)
+                    });
+                    let delegator_revoked = cx.adopted_from.is_some_and(|a| {
+                        slice.get(a.delegating_cx.slot as usize).is_some_and(|p| {
+                            p.live && p.generation == a.delegating_cx.generation && p.revoked
+                        })
+                    });
+                    direct || parent_revoked || delegator_revoked
+                }
+            };
+            if should_revoke && let Some(cx) = self.contexts.get_mut(i) {
                 cx.revoked = true;
+            }
+        }
+        for i in 0..self.tokens.len() {
+            let caller_revoked = self.tokens.as_slice().get(i).is_some_and(|tok| {
+                self.contexts
+                    .as_slice()
+                    .get(tok.caller_cx.slot as usize)
+                    .is_some_and(|c| {
+                        c.live && c.generation == tok.caller_cx.generation && c.revoked
+                    })
+            });
+            if caller_revoked && let Some(tok) = self.tokens.get_mut(i) {
+                tok.revoked = true;
             }
         }
     }
@@ -1182,8 +1228,15 @@ impl CxManager {
         }
         self.ensure_thread_slot(thread_idx, budget)?;
         let delegating_region = if let Some(adopted) = rec.adopted_from {
-            // Verify delegating Cx is still live & unrevoked.
-            let _ = self.get_cx(adopted.delegating_cx)?;
+            // Verify every delegating ancestor Cx is still live & unrevoked.
+            let mut cur = Some(adopted.delegating_cx);
+            for _ in 0..MAX_CHAIN_DEPTH {
+                let Some(aid) = cur else {
+                    break;
+                };
+                let anc = self.get_cx(aid)?;
+                cur = anc.parent_cx;
+            }
             self.ensure_region_slot(adopted.delegating_region, budget)?;
             Some(adopted.delegating_region)
         } else {
@@ -1245,14 +1298,28 @@ impl CxManager {
             return Err(CxError::CxCancelled(kind));
         }
 
-        // Check BOTH the active (possibly derived narrower) Cx budget AND the delegating payer's budget!
-        if rec.budget_cost < cost || rec.budget_cpu < cpu {
-            return Err(CxError::BudgetExhausted);
-        }
-        let payer_cx_id = rec.adopted_from.map_or(cx_id, |a| a.delegating_cx);
-        let payer_rec = self.get_cx(payer_cx_id)?;
-        if payer_rec.budget_cost < cost || payer_rec.budget_cpu < cpu {
-            return Err(CxError::BudgetExhausted);
+        // Validate and collect the full active-to-root ancestor chain so neither
+        // sibling derivations nor multi-hop adoptions can overspend an ancestor's budget.
+        let mut ancestors = [cx_id; MAX_CHAIN_DEPTH];
+        let mut ancestor_len = 0usize;
+        let mut cur = Some(cx_id);
+        while let Some(id) = cur {
+            if ancestor_len >= MAX_CHAIN_DEPTH {
+                return Err(CxError::DelegationDepthExceeded);
+            }
+            let node = self.get_cx(id)?;
+            if node.policy_epoch != self.live_policy_epoch {
+                return Err(CxError::PolicyEpochMismatch);
+            }
+            if let Some(kind) = node.cancel {
+                return Err(CxError::CxCancelled(kind));
+            }
+            if node.budget_cost < cost || node.budget_cpu < cpu {
+                return Err(CxError::BudgetExhausted);
+            }
+            ancestors[ancestor_len] = id;
+            ancestor_len += 1;
+            cur = node.parent_cx;
         }
         let root_principal = rec
             .principal_chain
@@ -1262,6 +1329,15 @@ impl CxManager {
             .principal_chain
             .leaf()
             .ok_or(CxError::InvalidPrincipal)?;
+        let attr_region = rec.adopted_from.map_or(rec.region, |a| a.delegating_region);
+        let new_total_cost = self
+            .total_cost_consumed
+            .checked_add(cost)
+            .ok_or(CxError::BudgetExhausted)?;
+        let new_total_cpu = self
+            .total_cpu_consumed
+            .checked_add(cpu)
+            .ok_or(CxError::BudgetExhausted)?;
 
         // Fallible append BEFORE mutating totals so OOM leaves accounting completely unchanged!
         self.attributions
@@ -1269,7 +1345,7 @@ impl CxManager {
                 AttributionEntry {
                     root_principal,
                     chain_leaf,
-                    region: rec.region,
+                    region: attr_region,
                     cost,
                     cpu,
                 },
@@ -1277,18 +1353,14 @@ impl CxManager {
             )
             .map_err(|_| CxError::OutOfMemory)?;
 
-        if let Some(payer_mut) = self.contexts.get_mut(payer_cx_id.slot as usize) {
-            payer_mut.budget_cost -= cost;
-            payer_mut.budget_cpu -= cpu;
+        for &aid in &ancestors[..ancestor_len] {
+            if let Some(anc_mut) = self.contexts.get_mut(aid.slot as usize) {
+                anc_mut.budget_cost -= cost;
+                anc_mut.budget_cpu -= cpu;
+            }
         }
-        if payer_cx_id != cx_id
-            && let Some(adopted_mut) = self.contexts.get_mut(cx_id.slot as usize)
-        {
-            adopted_mut.budget_cost = adopted_mut.budget_cost.saturating_sub(cost);
-            adopted_mut.budget_cpu = adopted_mut.budget_cpu.saturating_sub(cpu);
-        }
-        self.total_cost_consumed += cost;
-        self.total_cpu_consumed += cpu;
+        self.total_cost_consumed = new_total_cost;
+        self.total_cpu_consumed = new_total_cpu;
         Ok(())
     }
 

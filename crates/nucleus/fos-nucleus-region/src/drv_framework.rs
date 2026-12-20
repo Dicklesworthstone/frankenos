@@ -693,7 +693,7 @@ impl DriverFramework {
         let Some(f) = self.function(func_id) else {
             return Err(DrvError::DeviceNotFound);
         };
-        if f.quarantined || f.domain_id.is_none() {
+        if f.quarantined || f.faulted_permanently || f.domain_id.is_none() {
             return Err(DrvError::SlotOwnershipViolation);
         }
         let Some(pos) = self
@@ -765,6 +765,12 @@ impl DriverFramework {
     /// `fos-98e5` Direction 2 (`sync_for_cpu`): invalidates `cpu_cache <- main_ram` and returns
     /// ownership `Device -> Driver`!
     pub fn sync_for_cpu(&mut self, slot_id: u32, func_id: u32) -> Result<[u8; 8], DrvError> {
+        let Some(f) = self.function(func_id) else {
+            return Err(DrvError::DeviceNotFound);
+        };
+        if f.quarantined || f.faulted_permanently || f.domain_id.is_none() {
+            return Err(DrvError::SlotOwnershipViolation);
+        }
         let Some(pos) = self
             .slots
             .as_slice()
@@ -1235,7 +1241,7 @@ impl DriverFramework {
                 || (old_dom.is_some() && self.functions.as_slice()[i].domain_id == old_dom);
             if matches_group && let Some(fm) = self.functions.get_mut(i) {
                 fm.quarantined = false;
-                fm.active_epoch = new_epoch;
+                fm.active_epoch = fm.active_epoch.saturating_add(1);
                 fm.domain_id = Some(new_domain);
                 fm.bus_mastering = true;
             }
@@ -1243,11 +1249,15 @@ impl DriverFramework {
         // Rebuild interrupt routing for EVERY function in the group under function mask!
         for i in 0..self.irqs.len() {
             let irq_fid = self.irqs.as_slice()[i].func_id;
-            let in_group = self.functions.as_slice().iter().any(|m| {
-                m.func_id == irq_fid && (m.func_id == func_id || m.domain_id == Some(new_domain))
+            let member_epoch = self.functions.as_slice().iter().find_map(|m| {
+                (m.func_id == irq_fid
+                    && (m.func_id == func_id || m.domain_id == Some(new_domain)))
+                .then_some(m.active_epoch)
             });
-            if in_group && let Some(im) = self.irqs.get_mut(i) {
-                im.epoch = new_epoch;
+            if let Some(member_epoch) = member_epoch
+                && let Some(im) = self.irqs.get_mut(i)
+            {
+                im.epoch = member_epoch;
                 im.masked = true;
                 im.irq_seq = 0;
                 im.consumed_seq = 0;

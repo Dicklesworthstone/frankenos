@@ -860,7 +860,18 @@ impl FsProtoMount {
         }
         // Apply immediately when in-order BEFORE touching `pending_verdicts` so OOM never
         // leaves `lsn` wedged in `pending_verdicts` (blocking retries with `AlreadyApplied`).
+        // Pre-reserve namespace capacity for the entire contiguous drain run so mid-drain OOM
+        // cannot strand already-parked entries after advancing `applied_lsn`.
         if lsn == self.applied_lsn + 1 {
+            let mut drain_len = 1usize;
+            let mut probe_lsn = lsn + 1;
+            while self.pending_verdicts.as_slice().contains(&probe_lsn) {
+                drain_len += 1;
+                probe_lsn += 1;
+            }
+            self.applied_namespace
+                .try_reserve(drain_len, budget)
+                .map_err(|_| FsProtoError::OutOfMemory)?;
             self.apply_mutation_to_namespace(lsn, entry.staging.kind, budget)?;
             if let Some(cm) = self.committed_log.get_mut(pos) {
                 cm.applied = true;

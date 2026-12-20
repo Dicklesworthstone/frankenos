@@ -405,14 +405,20 @@ impl RefCxModel {
         parent: Option<RefPrincipal>,
     ) -> Result<RefPrincipal, RefCxErr> {
         let base_chain = if let Some(p) = parent {
-            self.verify_principal_live(p)?.chain.clone()
+            let chain = self.verify_principal_live(p)?.chain.clone();
+            self.verify_chain_live(&chain)?;
+            chain
         } else {
             Vec::new()
         };
         if base_chain.len() >= MAX_CHAIN_DEPTH {
             return Err(RefCxErr::DelegationDepthExceeded);
         }
-        if let Some(idx) = self.principals.iter().position(|e| !e.live) {
+        if let Some(idx) = self
+            .principals
+            .iter()
+            .position(|e| !e.live && e.generation < u64::MAX)
+        {
             let next_gen = self.principals[idx]
                 .generation
                 .checked_add(1)
@@ -485,6 +491,7 @@ impl RefCxModel {
         limits: RefCxLimits,
     ) -> Result<RefCxId, RefCxErr> {
         let chain = self.verify_principal_live(principal)?.chain.clone();
+        self.verify_chain_live(&chain)?;
         let span = self.next_span;
         self.next_span += 1;
         let slot = self.contexts.len() as u32;
@@ -660,6 +667,9 @@ impl RefCxModel {
         }
         let mut combined_chain = caller.chain.clone();
         combined_chain.push(server_principal);
+        let delegating_region = caller
+            .adopted_from
+            .map_or(caller.region, |a| a.delegating_region);
         let mut limits = caller.limits;
         limits.labels = caller.limits.labels.join(server_labels);
         let span = self.next_span;
@@ -674,7 +684,7 @@ impl RefCxModel {
             span,
             chain: combined_chain,
             zone: caller.zone,
-            region: caller.region,
+            region: delegating_region,
             limits,
             policy_epoch: caller.policy_epoch,
             cancel: caller.cancel,
@@ -683,7 +693,7 @@ impl RefCxModel {
             adopted_from: Some(AdoptedRef {
                 call_id: tok.call_id,
                 delegating_cx: tok.caller_cx,
-                delegating_region: caller.region,
+                delegating_region,
             }),
         });
         Ok(RefCxId {
@@ -698,9 +708,38 @@ impl RefCxModel {
                 tok.revoked = true;
             }
         }
-        for cx in &mut self.contexts {
-            if cx.adopted_from.is_some_and(|a| a.call_id == call_id) {
-                cx.revoked = true;
+        // Contexts are append-only in creation order, so one forward pass propagates
+        // revocation transitively across arbitrary nested adoptions and derivations.
+        for i in 0..self.contexts.len() {
+            if self.contexts[i].revoked {
+                continue;
+            }
+            let direct = self.contexts[i]
+                .adopted_from
+                .is_some_and(|a| a.call_id == call_id);
+            let parent_revoked = self.contexts[i].parent_cx.is_some_and(|pid| {
+                self.contexts
+                    .get(pid.slot as usize)
+                    .is_some_and(|p| p.live && p.generation == pid.generation && p.revoked)
+            });
+            let delegator_revoked = self.contexts[i].adopted_from.is_some_and(|a| {
+                self.contexts
+                    .get(a.delegating_cx.slot as usize)
+                    .is_some_and(|p| {
+                        p.live && p.generation == a.delegating_cx.generation && p.revoked
+                    })
+            });
+            if direct || parent_revoked || delegator_revoked {
+                self.contexts[i].revoked = true;
+            }
+        }
+        for tok in &mut self.tokens {
+            if self
+                .contexts
+                .get(tok.caller_cx.slot as usize)
+                .is_some_and(|c| c.live && c.generation == tok.caller_cx.generation && c.revoked)
+            {
+                tok.revoked = true;
             }
         }
     }
@@ -753,7 +792,14 @@ impl RefCxModel {
             return Err(RefCxErr::CxCancelled(k));
         }
         if let Some(adopted) = rec.adopted_from {
-            let _ = self.get_cx(adopted.delegating_cx)?;
+            let mut cur = Some(adopted.delegating_cx);
+            for _ in 0..MAX_CHAIN_DEPTH {
+                let Some(aid) = cur else {
+                    break;
+                };
+                let anc = self.get_cx(aid)?;
+                cur = anc.parent_cx;
+            }
             *self
                 .region_guests
                 .entry(adopted.delegating_region)
@@ -798,16 +844,32 @@ impl RefCxModel {
         if let Some(k) = rec.cancel {
             return Err(RefCxErr::CxCancelled(k));
         }
-        if rec.limits.budget_cost < cost || rec.limits.budget_cpu < cpu {
-            return Err(RefCxErr::BudgetExhausted);
-        }
-        let payer_id = rec.adopted_from.map_or(cx_id, |a| a.delegating_cx);
-        let payer = self.get_cx(payer_id)?;
-        if payer.limits.budget_cost < cost || payer.limits.budget_cpu < cpu {
-            return Err(RefCxErr::BudgetExhausted);
+        // Validate and collect the full active-to-root ancestor chain so neither
+        // sibling derivations nor multi-hop adoptions can overspend an ancestor's budget.
+        let mut ancestors = [cx_id; MAX_CHAIN_DEPTH];
+        let mut ancestor_len = 0usize;
+        let mut cur = Some(cx_id);
+        while let Some(id) = cur {
+            if ancestor_len >= MAX_CHAIN_DEPTH {
+                return Err(RefCxErr::DelegationDepthExceeded);
+            }
+            let node = self.get_cx(id)?;
+            if node.policy_epoch != self.live_policy_epoch {
+                return Err(RefCxErr::PolicyEpochMismatch);
+            }
+            if let Some(k) = node.cancel {
+                return Err(RefCxErr::CxCancelled(k));
+            }
+            if node.limits.budget_cost < cost || node.limits.budget_cpu < cpu {
+                return Err(RefCxErr::BudgetExhausted);
+            }
+            ancestors[ancestor_len] = id;
+            ancestor_len += 1;
+            cur = node.parent_cx;
         }
         let root_principal = *rec.chain.first().ok_or(RefCxErr::InvalidPrincipal)?;
         let chain_leaf = *rec.chain.last().ok_or(RefCxErr::InvalidPrincipal)?;
+        let attr_region = rec.adopted_from.map_or(rec.region, |a| a.delegating_region);
         let new_total_cost = self
             .total_cost_consumed
             .checked_add(cost)
@@ -819,16 +881,14 @@ impl RefCxModel {
         self.attributions.push(RefAttribution {
             root_principal,
             chain_leaf,
-            region: rec.region,
+            region: attr_region,
             cost,
             cpu,
         });
-        self.contexts[payer_id.slot as usize].limits.budget_cost -= cost;
-        self.contexts[payer_id.slot as usize].limits.budget_cpu -= cpu;
-        if payer_id != cx_id {
-            let active = &mut self.contexts[cx_id.slot as usize].limits;
-            active.budget_cost = active.budget_cost.saturating_sub(cost);
-            active.budget_cpu = active.budget_cpu.saturating_sub(cpu);
+        for &aid in &ancestors[..ancestor_len] {
+            let slot = &mut self.contexts[aid.slot as usize].limits;
+            slot.budget_cost -= cost;
+            slot.budget_cpu -= cpu;
         }
         self.total_cost_consumed = new_total_cost;
         self.total_cpu_consumed = new_total_cpu;
