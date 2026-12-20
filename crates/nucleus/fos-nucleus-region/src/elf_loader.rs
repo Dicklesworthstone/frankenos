@@ -385,7 +385,11 @@ fn parse_elf64_inner(
                         return Err(ElfError::OverlappingSegments);
                     }
                 }
-                if e_phoff >= p_offset && ph_table_end <= file_end {
+                if phdr_va.is_none()
+                    && (p_flags & PF_R) != 0
+                    && e_phoff >= p_offset
+                    && ph_table_end <= file_end
+                {
                     phdr_va = Some(mapped_va + (e_phoff - p_offset));
                 }
                 total_pages += (va_end - va_start) / page_size;
@@ -413,21 +417,22 @@ fn parse_elf64_inner(
     let entry_va = e_entry
         .checked_add(bias)
         .ok_or(ElfError::InvalidSegmentBounds)?;
-    let entry_in_exec = segments
-        .as_slice()
-        .iter()
-        .any(|s| (s.flags & PF_X) != 0 && entry_va >= s.va_start && entry_va < s.va_end);
+    let entry_in_exec = segments.as_slice().iter().any(|s| {
+        let seg_va = s.va_start + (s.file_offset % page_size);
+        let Some(seg_file_end) = seg_va.checked_add(s.file_size) else {
+            return false;
+        };
+        (s.flags & PF_X) != 0 && entry_va >= seg_va && entry_va < seg_file_end
+    });
     if !entry_in_exec {
         return Err(ElfError::InvalidSegmentBounds);
     }
 
-    let resolved_phdr_va = match phdr_va {
-        Some(v) => v,
-        None => segments.as_slice()[0]
-            .va_start
-            .checked_add(e_phoff)
-            .ok_or(ElfError::InvalidPhdrTable)?,
-    };
+    // Never fabricate a synthetic `segments[0].va_start + e_phoff` VA when no
+    // readable PT_LOAD maps `[e_phoff, ph_table_end)`: per System V ABI, AT_PHDR=0
+    // signals an unmapped program header table rather than pointing into unrelated
+    // code or past USER_VA_LIMIT.
+    let resolved_phdr_va = phdr_va.unwrap_or(0);
 
     Ok(StagedElfImage {
         isa: expected_isa,

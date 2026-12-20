@@ -1,7 +1,9 @@
 //! `GFT.06 G2` integration tests (`fos-41s5b`: `fos-8on5`, `fos-0vjs`, `fos-3w5y`, `fos-u9oa`, `fos-3zpg`).
 #![forbid(unsafe_code)]
 
-use fos_nucleus_region::proc_sys_dev::{ProcError, ProcGeneratorCap, ProcNodeKind, SyntheticProcFs};
+use fos_nucleus_region::proc_sys_dev::{
+    ProcError, ProcGeneratorCap, ProcNodeKind, SyntheticProcFs,
+};
 
 #[test]
 fn fos_8on5_pid_recycling_rejects_old_synthetic_node_reference() {
@@ -10,7 +12,12 @@ fn fos_8on5_pid_recycling_rejects_old_synthetic_node_reference() {
     let old_status = procfs
         .open_proc_node(1, 42, ProcNodeKind::Status)
         .expect("open gen 1 status");
-    assert!(procfs.read_proc_node(&old_status).unwrap().contains("old_worker"));
+    assert!(
+        procfs
+            .read_proc_node(&old_status)
+            .unwrap()
+            .contains("old_worker")
+    );
 
     // Exit PID 42 and recycle exact same PID 42 for a new process!
     assert!(procfs.exit_process(1, 42));
@@ -28,7 +35,12 @@ fn fos_8on5_pid_recycling_rejects_old_synthetic_node_reference() {
     );
     // Fresh open sees new_victim cleanly
     let fresh = procfs.open_proc_node(1, 42, ProcNodeKind::Status).unwrap();
-    assert!(procfs.read_proc_node(&fresh).unwrap().contains("new_victim"));
+    assert!(
+        procfs
+            .read_proc_node(&fresh)
+            .unwrap()
+            .contains("new_victim")
+    );
 }
 
 #[test]
@@ -38,7 +50,12 @@ fn fos_0vjs_exec_invalidates_pre_exec_mem_handle_while_fresh_view_reflects_repla
     let pre_exec_mem = procfs
         .open_proc_node(1, 77, ProcNodeKind::Mem)
         .expect("open pre-exec /proc/77/mem");
-    assert!(procfs.read_proc_node(&pre_exec_mem).unwrap().contains("launcher"));
+    assert!(
+        procfs
+            .read_proc_node(&pre_exec_mem)
+            .unwrap()
+            .contains("launcher")
+    );
 
     // Process calls exec("/bin/setuid_replacement") -> bumps exec_incarnation
     let inc2 = procfs
@@ -58,7 +75,12 @@ fn fos_0vjs_exec_invalidates_pre_exec_mem_handle_while_fresh_view_reflects_repla
 
     // Fresh view describes the replacement executable
     let post_maps = procfs.open_proc_node(1, 77, ProcNodeKind::Maps).unwrap();
-    assert!(procfs.read_proc_node(&post_maps).unwrap().contains("/bin/replacement"));
+    assert!(
+        procfs
+            .read_proc_node(&post_maps)
+            .unwrap()
+            .contains("/bin/replacement")
+    );
 }
 
 #[test]
@@ -129,10 +151,32 @@ fn fos_3w5y_fos_u9oa_cross_zone_isolation_and_object_identity_magic_links() {
         let mut vfs = VfsRuntime::new();
         let root = vfs.mount_zone_root(1, 1, &mut alloc).unwrap();
         let dir = vfs
-            .create_entry(root, "sub", 10, NodeKind::Directory, None, 0, 0, 0o755, 0, &mut alloc)
+            .create_entry(
+                root,
+                "sub",
+                10,
+                NodeKind::Directory,
+                None,
+                0,
+                0,
+                0o755,
+                0,
+                &mut alloc,
+            )
             .unwrap();
         let file = vfs
-            .create_entry(root, "plain", 11, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+            .create_entry(
+                root,
+                "plain",
+                11,
+                NodeKind::File,
+                None,
+                0,
+                0,
+                0o644,
+                0,
+                &mut alloc,
+            )
             .unwrap();
         let bogus_parent = NodeKey {
             mount_id: root.mount_id,
@@ -260,5 +304,76 @@ fn fos_3w5y_fos_u9oa_cross_zone_isolation_and_object_identity_magic_links() {
             ),
             Err(ElfError::InvalidTlsTemplate)
         );
+
+        // Regression N35 (elf_loader 1.1 & 1.2):
+        // (1) e_entry in pre-segment page prefix or post-filesz BSS/padding of an RX PT_LOAD
+        //     must be refused (only exact file-backed `[seg_va, seg_va + file_size)` is executable).
+        let prefix_img = build_minimal_elf64_image(
+            TargetIsa::X86_64,
+            ET_EXEC,
+            0x40_0000,
+            0x1000,
+            &[0x90; 16],
+            PF_R | PF_X,
+            false,
+            false,
+            None,
+            &mut alloc,
+        )
+        .unwrap();
+        // Shift PT_LOAD to non-page-aligned p_offset=0x800, p_vaddr=0x400800, filesz=0x100, memsz=0x200
+        let mut raw = prefix_img.as_slice().to_vec();
+        let p0 = 64usize;
+        raw[p0 + 8..p0 + 16].copy_from_slice(&0x800u64.to_le_bytes()); // p_offset
+        raw[p0 + 16..p0 + 24].copy_from_slice(&0x40_0800u64.to_le_bytes()); // p_vaddr
+        raw[p0 + 24..p0 + 32].copy_from_slice(&0x40_0800u64.to_le_bytes()); // p_paddr
+        raw[p0 + 32..p0 + 40].copy_from_slice(&0x100u64.to_le_bytes()); // p_filesz
+        raw[p0 + 40..p0 + 48].copy_from_slice(&0x200u64.to_le_bytes()); // p_memsz
+        // Pre-segment page prefix (0x40_0000 < 0x40_0800) must be rejected.
+        raw[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        assert_eq!(
+            load_static_elf64(
+                &raw,
+                TargetIsa::X86_64,
+                4096,
+                DEFAULT_PIE_LOAD_BIAS,
+                false,
+                &mut ledger,
+                &mut alloc,
+            )
+            .err(),
+            Some(ElfError::InvalidSegmentBounds)
+        );
+        // Zero-filled BSS tail (0x40_0900 >= 0x40_0800 + 0x100) must also be rejected.
+        raw[24..32].copy_from_slice(&0x40_0900u64.to_le_bytes());
+        assert_eq!(
+            load_static_elf64(
+                &raw,
+                TargetIsa::X86_64,
+                4096,
+                DEFAULT_PIE_LOAD_BIAS,
+                false,
+                &mut ledger,
+                &mut alloc,
+            )
+            .err(),
+            Some(ElfError::InvalidSegmentBounds)
+        );
+        // Valid entry inside file-backed `[0x40_0800, 0x40_0900)` succeeds AND since
+        // `[e_phoff=64, 120)` is NOT covered by PT_LOAD (`p_offset=0x800`), `phdr_va`
+        // must be 0 rather than a fabricated `va_start + e_phoff`!
+        raw[24..32].copy_from_slice(&0x40_0800u64.to_le_bytes());
+        let staged_unmapped_phdr = load_static_elf64(
+            &raw,
+            TargetIsa::X86_64,
+            4096,
+            DEFAULT_PIE_LOAD_BIAS,
+            false,
+            &mut ledger,
+            &mut alloc,
+        )
+        .unwrap();
+        assert_eq!(staged_unmapped_phdr.phdr_va, 0);
+        release_staged_elf(staged_unmapped_phdr, &mut ledger);
     }
 }
