@@ -388,16 +388,16 @@ pub fn step_frame_metadata(
     }
 }
 
-/// Independent safety property: a transition may NEVER move directly from `Free` to `Mapped`,
-/// `Mapped` to `Free`, `Free` to `Retired`, or `Mapped` to `Retired` (must Unmap first!).
+/// Independent safety property: ONLY the five valid frame-metadata lifecycle transitions
+/// (`Free -> Allocated -> Mapped -> Allocated -> Retired -> Free`) are legal.
 pub fn independent_frame_safety_property(before: FrameState, after: FrameState) -> bool {
-    !matches!(
+    matches!(
         (before, after),
-        (FrameState::Free, FrameState::Mapped)
-            | (FrameState::Free, FrameState::Retired)
-            | (FrameState::Mapped, FrameState::Free)
-            | (FrameState::Mapped, FrameState::Retired)
-            | (FrameState::Retired, FrameState::Mapped)
+        (FrameState::Free, FrameState::Allocated)
+            | (FrameState::Allocated, FrameState::Mapped)
+            | (FrameState::Mapped, FrameState::Allocated)
+            | (FrameState::Allocated, FrameState::Retired)
+            | (FrameState::Retired, FrameState::Free)
     )
 }
 
@@ -917,7 +917,7 @@ impl GenerationGuardedRing {
         new_owner: u32,
     ) -> Result<u32, &'static str> {
         let meta = self.slots.get_mut(slot).ok_or("SlotOutOfBounds")?;
-        meta.generation = meta.generation.wrapping_add(1);
+        meta.generation = meta.generation.checked_add(1).ok_or("GenerationOverflow")?;
         meta.in_use = true;
         meta.owner_tag = new_owner;
         Ok(meta.generation)
@@ -938,9 +938,11 @@ impl GenerationGuardedRing {
         {
             return Err("StaleRingGenerationReuse");
         }
+        let next_gen = meta.generation.checked_add(1).ok_or("GenerationOverflow")?;
         let committed_gen = meta.generation;
         meta.in_use = false;
-        meta.generation = meta.generation.wrapping_add(1);
+        meta.owner_tag = 0;
+        meta.generation = next_gen;
         Ok(committed_gen)
     }
 

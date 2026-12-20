@@ -256,6 +256,16 @@ pub fn run_storage_scenario(plan: &StorageScenarioPlan) -> Result<StorageScenari
     if !(3..=4096).contains(&plan.sector_count) || !(64..=65536).contains(&plan.block_size) {
         return Err("invalid storage geometry".to_string());
     }
+    if let Some(split) = plan.tear_last_unflushed_at
+        && (split == 0 || split >= plan.block_size)
+    {
+        return Err("tear_last_unflushed_at must be strictly inside (0, block_size)".to_string());
+    }
+    if let Some((lba, off, mask)) = plan.bit_flip
+        && (lba >= plan.sector_count || off >= plan.block_size || mask == 0)
+    {
+        return Err("bit_flip must target an in-bounds byte with non-zero mask".to_string());
+    }
     let canonical = plan.to_canonical_text();
     let plan_sha256 = sha256_hex(canonical.as_bytes());
     let cap = plan.block_size - FRAME_HEADER_LEN;
@@ -730,11 +740,13 @@ pub fn run_net_scenario(plan: &NetScenarioPlan) -> Result<NetScenarioReport, Str
                 deliver_tick = sent_tick.saturating_add(4);
             } else if seq == second {
                 deliver_tick = sent_tick.saturating_add(1);
+                let mut dup_offset = 0u64;
                 for (f_dt, f_it, f_seq, _, _) in &mut in_flight {
                     if *f_seq == first && *f_dt <= deliver_tick {
                         let f_delta = f_it.saturating_sub(*f_dt);
-                        *f_dt = deliver_tick.saturating_add(2);
+                        *f_dt = deliver_tick.saturating_add(2).saturating_add(dup_offset);
                         *f_it = f_dt.saturating_add(f_delta);
+                        dup_offset = dup_offset.saturating_add(1);
                     }
                 }
             }

@@ -92,6 +92,16 @@ fn fos_tdm_bounded_models_pass_clean_and_catch_weakened_guard_plus_pin_checks() 
         Err("StaleRingGenerationReuse")
     );
     assert!(double_commit.commit(tok2, true).is_ok());
+    // Committed slot clears stale owner_tag, and illegal Retired->Allocated/Allocated->Free transitions are refused.
+    assert_eq!(double_commit.slot_meta(0).unwrap().owner_tag, 0);
+    assert!(!fos_frm11::independent_frame_safety_property(
+        fos_frm11::FrameState::Retired,
+        fos_frm11::FrameState::Allocated
+    ));
+    assert!(!fos_frm11::independent_frame_safety_property(
+        fos_frm11::FrameState::Allocated,
+        fos_frm11::FrameState::Free
+    ));
 
     let race_caught = fos_frm11::run_g1_ring_generation_harness(true, false);
     assert_eq!(race_caught.status, "passed");

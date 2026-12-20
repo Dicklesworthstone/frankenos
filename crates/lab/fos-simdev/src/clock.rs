@@ -26,6 +26,7 @@ impl VirtualClock {
     }
 
     pub fn schedule_timer(&mut self, timer_id: u32, deadline_tick: u64, vector: u8) {
+        self.timers.retain(|&(_, id), _| id != timer_id);
         self.timers.insert(
             (deadline_tick, timer_id),
             TimerEvent {
@@ -126,6 +127,7 @@ impl VirtualIrqController {
             }
         }
         self.pending = keep;
+        ready.sort_by_key(|irq| (u8::MAX.saturating_sub(irq.priority), irq.delivery_tick, irq.seq));
         ready
     }
 

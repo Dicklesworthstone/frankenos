@@ -283,4 +283,29 @@ fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
     let rep45 = run_net_scenario(&pair45).expect("pair (4,5) net scenario");
     assert!(rep45.wire_reordered);
     assert!(rep45.irq_delay_shifted_order);
+
+    // (d) Wave F14c regressions: rescheduling a timer removes its stale deadline, mixed-tick
+    // unmasked IRQs deliver strictly by priority, and invalid tear/bit_flip plans fail closed.
+    let mut rc = VirtualClock::new();
+    rc.schedule_timer(9, 10, 0x41);
+    rc.schedule_timer(9, 20, 0x42);
+    assert!(rc.advance_to(10).unwrap().is_empty());
+    let late = rc.advance_to(20).unwrap();
+    assert_eq!(late.len(), 1);
+    assert_eq!(late[0].vector, 0x42);
+
+    let mut pq = VirtualIrqController::new();
+    pq.enqueue(5, 0x50, 2, false);
+    pq.enqueue(6, 0x51, 9, false);
+    let prio_out = pq.poll_deliverable(6);
+    assert_eq!(prio_out.len(), 2);
+    assert_eq!(prio_out[0].vector, 0x51);
+    assert_eq!(prio_out[1].vector, 0x50);
+
+    let mut bad_tear = StorageScenarioPlan::default_g1();
+    bad_tear.tear_last_unflushed_at = Some(0);
+    assert!(run_storage_scenario(&bad_tear).is_err());
+    let mut bad_flip = StorageScenarioPlan::default_g1();
+    bad_flip.bit_flip = Some((0, 0, 0));
+    assert!(run_storage_scenario(&bad_flip).is_err());
 }
