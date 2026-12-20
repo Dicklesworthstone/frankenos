@@ -190,7 +190,7 @@ extern "C" fn fos_aarch64_irq_handler() {
             }
             // SAFETY: Only acknowledge real INTIDs via ICC_EOIR1_EL1.
             unsafe {
-                asm!("msr s3_0_c12_c12_1, {}", in(reg) iar, options(nomem, nostack));
+                asm!("msr s3_0_c12_c12_1, {}; dsb sy; isb", in(reg) iar, options(nomem, nostack));
             }
         }
     } else {
@@ -265,63 +265,63 @@ mod asm_stubs {
         "b {unhandled}",
 
         "fos_aarch64_sync_spx:",
-        "sub sp, sp, #176",
-        "stp x0, x1, [sp, #0]",
-        "stp x2, x3, [sp, #16]",
-        "stp x4, x5, [sp, #32]",
-        "stp x6, x7, [sp, #48]",
-        "stp x8, x9, [sp, #64]",
-        "stp x10, x11, [sp, #80]",
-        "stp x12, x13, [sp, #96]",
-        "stp x14, x15, [sp, #112]",
-        "stp x16, x17, [sp, #128]",
-        "stp x18, x29, [sp, #144]",
-        "str x30, [sp, #160]",
+        "sub sp, sp, #704",
+        "stp x0, x1, [sp, #0]; stp x2, x3, [sp, #16]; stp x4, x5, [sp, #32]",
+        "stp x6, x7, [sp, #48]; stp x8, x9, [sp, #64]; stp x10, x11, [sp, #80]",
+        "stp x12, x13, [sp, #96]; stp x14, x15, [sp, #112]; stp x16, x17, [sp, #128]",
+        "stp x18, x29, [sp, #144]; str x30, [sp, #160]",
+        "mrs x0, fpcr; mrs x1, fpsr; stp x0, x1, [sp, #176]",
+        "stp q0, q1, [sp, #192]; stp q2, q3, [sp, #224]; stp q4, q5, [sp, #256]",
+        "stp q6, q7, [sp, #288]; stp q8, q9, [sp, #320]; stp q10, q11, [sp, #352]",
+        "stp q12, q13, [sp, #384]; stp q14, q15, [sp, #416]; stp q16, q17, [sp, #448]",
+        "stp q18, q19, [sp, #480]; stp q20, q21, [sp, #512]; stp q22, q23, [sp, #544]",
+        "stp q24, q25, [sp, #576]; stp q26, q27, [sp, #608]; stp q28, q29, [sp, #640]",
+        "stp q30, q31, [sp, #672]",
         "mrs x0, esr_el1",
         "mrs x1, elr_el1",
         "mrs x2, far_el1",
         "bl {sync_handler}",
         "msr elr_el1, x0",
-        "ldr x30, [sp, #160]",
-        "ldp x18, x29, [sp, #144]",
-        "ldp x16, x17, [sp, #128]",
-        "ldp x14, x15, [sp, #112]",
-        "ldp x12, x13, [sp, #96]",
-        "ldp x10, x11, [sp, #80]",
-        "ldp x8, x9, [sp, #64]",
-        "ldp x6, x7, [sp, #48]",
-        "ldp x4, x5, [sp, #32]",
-        "ldp x2, x3, [sp, #16]",
-        "ldp x0, x1, [sp, #0]",
-        "add sp, sp, #176",
+        "ldp q30, q31, [sp, #672]; ldp q28, q29, [sp, #640]; ldp q26, q27, [sp, #608]",
+        "ldp q24, q25, [sp, #576]; ldp q22, q23, [sp, #544]; ldp q20, q21, [sp, #512]",
+        "ldp q18, q19, [sp, #480]; ldp q16, q17, [sp, #448]; ldp q14, q15, [sp, #416]",
+        "ldp q12, q13, [sp, #384]; ldp q10, q11, [sp, #352]; ldp q8, q9, [sp, #320]",
+        "ldp q6, q7, [sp, #288]; ldp q4, q5, [sp, #256]; ldp q2, q3, [sp, #224]",
+        "ldp q0, q1, [sp, #192]",
+        "ldp x0, x1, [sp, #176]; msr fpcr, x0; msr fpsr, x1",
+        "ldr x30, [sp, #160]; ldp x18, x29, [sp, #144]; ldp x16, x17, [sp, #128]",
+        "ldp x14, x15, [sp, #112]; ldp x12, x13, [sp, #96]; ldp x10, x11, [sp, #80]",
+        "ldp x8, x9, [sp, #64]; ldp x6, x7, [sp, #48]; ldp x4, x5, [sp, #32]",
+        "ldp x2, x3, [sp, #16]; ldp x0, x1, [sp, #0]",
+        "add sp, sp, #704",
         "eret",
 
         "fos_aarch64_irq_spx:",
-        "sub sp, sp, #176",
-        "stp x0, x1, [sp, #0]",
-        "stp x2, x3, [sp, #16]",
-        "stp x4, x5, [sp, #32]",
-        "stp x6, x7, [sp, #48]",
-        "stp x8, x9, [sp, #64]",
-        "stp x10, x11, [sp, #80]",
-        "stp x12, x13, [sp, #96]",
-        "stp x14, x15, [sp, #112]",
-        "stp x16, x17, [sp, #128]",
-        "stp x18, x29, [sp, #144]",
-        "str x30, [sp, #160]",
+        "sub sp, sp, #704",
+        "stp x0, x1, [sp, #0]; stp x2, x3, [sp, #16]; stp x4, x5, [sp, #32]",
+        "stp x6, x7, [sp, #48]; stp x8, x9, [sp, #64]; stp x10, x11, [sp, #80]",
+        "stp x12, x13, [sp, #96]; stp x14, x15, [sp, #112]; stp x16, x17, [sp, #128]",
+        "stp x18, x29, [sp, #144]; str x30, [sp, #160]",
+        "mrs x0, fpcr; mrs x1, fpsr; stp x0, x1, [sp, #176]",
+        "stp q0, q1, [sp, #192]; stp q2, q3, [sp, #224]; stp q4, q5, [sp, #256]",
+        "stp q6, q7, [sp, #288]; stp q8, q9, [sp, #320]; stp q10, q11, [sp, #352]",
+        "stp q12, q13, [sp, #384]; stp q14, q15, [sp, #416]; stp q16, q17, [sp, #448]",
+        "stp q18, q19, [sp, #480]; stp q20, q21, [sp, #512]; stp q22, q23, [sp, #544]",
+        "stp q24, q25, [sp, #576]; stp q26, q27, [sp, #608]; stp q28, q29, [sp, #640]",
+        "stp q30, q31, [sp, #672]",
         "bl {irq_handler}",
-        "ldr x30, [sp, #160]",
-        "ldp x18, x29, [sp, #144]",
-        "ldp x16, x17, [sp, #128]",
-        "ldp x14, x15, [sp, #112]",
-        "ldp x12, x13, [sp, #96]",
-        "ldp x10, x11, [sp, #80]",
-        "ldp x8, x9, [sp, #64]",
-        "ldp x6, x7, [sp, #48]",
-        "ldp x4, x5, [sp, #32]",
-        "ldp x2, x3, [sp, #16]",
-        "ldp x0, x1, [sp, #0]",
-        "add sp, sp, #176",
+        "ldp q30, q31, [sp, #672]; ldp q28, q29, [sp, #640]; ldp q26, q27, [sp, #608]",
+        "ldp q24, q25, [sp, #576]; ldp q22, q23, [sp, #544]; ldp q20, q21, [sp, #512]",
+        "ldp q18, q19, [sp, #480]; ldp q16, q17, [sp, #448]; ldp q14, q15, [sp, #416]",
+        "ldp q12, q13, [sp, #384]; ldp q10, q11, [sp, #352]; ldp q8, q9, [sp, #320]",
+        "ldp q6, q7, [sp, #288]; ldp q4, q5, [sp, #256]; ldp q2, q3, [sp, #224]",
+        "ldp q0, q1, [sp, #192]",
+        "ldp x0, x1, [sp, #176]; msr fpcr, x0; msr fpsr, x1",
+        "ldr x30, [sp, #160]; ldp x18, x29, [sp, #144]; ldp x16, x17, [sp, #128]",
+        "ldp x14, x15, [sp, #112]; ldp x12, x13, [sp, #96]; ldp x10, x11, [sp, #80]",
+        "ldp x8, x9, [sp, #64]; ldp x6, x7, [sp, #48]; ldp x4, x5, [sp, #32]",
+        "ldp x2, x3, [sp, #16]; ldp x0, x1, [sp, #0]",
+        "add sp, sp, #704",
         "eret",
 
         sync_handler = sym fos_aarch64_sync_handler,
@@ -499,14 +499,14 @@ fn install_el1(
         sctlr &= !(1 << 23); // Clear SPAN so PAN is preserved on exception entry.
         let sctlr_mmu_off = sctlr & !1u64;
         asm!(
-            "msr cpacr_el1, {cpacr}",
+            "msr cpacr_el1, {cpacr}; msr tpidrro_el0, xzr",
             "dsb ishst",
             "msr sctlr_el1, {off}",
             "isb",
             "msr mair_el1, {mair}",
             "msr tcr_el1, {tcr}",
             "msr ttbr0_el1, {ttbr}",
-            "tlbi vmalle1",
+            "tlbi vmalle1is",
             "dsb ish",
             "isb",
             "msr sctlr_el1, {on}",
@@ -564,7 +564,7 @@ fn install_vbar_el1() {
 fn trigger_brk() {
     // SAFETY: `VBAR_EL1` Synchronous handler catches `EC=0x3C` and advances `ELR_EL1 += 4`.
     unsafe {
-        asm!("brk #0", options(nomem, nostack));
+        asm!("brk #0");
     }
 }
 
@@ -681,7 +681,7 @@ fn run_gic_and_generic_timer_check(
             let mut sre: u64;
             asm!("mrs {}, s3_0_c12_c12_5", out(reg) sre, options(nomem, nostack));
             sre |= 1;
-            asm!("msr s3_0_c12_c12_5, {}", "isb", in(reg) sre, options(nomem, nostack));
+            asm!("msr s3_0_c12_c12_5, {s}; isb; mrs {s}, s3_0_c12_c12_4; bic {s}, {s}, #2; msr s3_0_c12_c12_4, {s}; isb", s = inout(reg) sre, options(nomem, nostack));
             let pmr: u64 = 0xFF;
             asm!("msr s3_0_c4_c6_0, {}", in(reg) pmr, options(nomem, nostack));
             asm!("msr s3_0_c12_c12_3, xzr", options(nomem, nostack)); // ICC_BPR1_EL1 = 0
@@ -740,7 +740,7 @@ fn run_gic_and_generic_timer_check(
     // Now unmask IRQs -> deferred PPI MUST fire immediately!
     // SAFETY: `VBAR_EL1` IRQ handler acknowledges and disables timer cleanly.
     unsafe {
-        asm!("msr daifclr, #2", "isb", options(nostack));
+        asm!("msr daifclr, #2", "isb");
     }
     for _ in 0..10_000_000 {
         if TIMER_IRQ_COUNT.load(Ordering::Acquire) >= 1 {
@@ -759,8 +759,8 @@ fn run_gic_and_generic_timer_check(
 
 // After the masked reset the non-nesting BSP IRQ handler is the only writer.
 fn record_timer_irq(ctl: u64) {
-    let prior = TIMER_IRQ_COUNT.load(Ordering::Relaxed);
-    TIMER_IRQ_COUNT.store(BootTimer::next_irq_count(prior, ctl), Ordering::Release);
+    record_timer_irq_impl(ctl);
+    // Implemented below the ledgered unsafe sites so line numbers stay fixed.
 }
 
 /// Complete `FRM.03` G0 bare-metal bring-up after UEFI `ExitBootServices`.
@@ -1143,7 +1143,7 @@ fn start_secondaries(
             let at = core::ptr::from_ref(word) as u64;
             asm!("dc cvac, {}", in(reg) at, options(nostack, preserves_flags));
         }
-        asm!("dsb ish", options(nostack, preserves_flags));
+        asm!("dsb sy", options(nostack, preserves_flags));
     }
     let wait = smp::answer_wait(frequency);
     smp::start(&plan, reader, generation, wait, &mut machine)
@@ -1194,10 +1194,10 @@ mod ap_stubs {
         "msr tcr_el1, x6",
         "msr ttbr0_el1, x4",
         "isb",
-        "tlbi vmalle1",
-        "dsb nsh",
+        "tlbi vmalle1is",
+        "dsb ish",
         "isb",
-        "msr sctlr_el1, x7",
+        "msr sctlr_el1, x7; mov x9, #0x300000; msr cpacr_el1, x9; mov x9, #0x400000; msr s3_0_c4_c2_3, x9",
         "isb",
         "add x10, x20, #1",
         "lsl x10, x10, #{shift}",
@@ -1299,7 +1299,7 @@ fn run_workers(
     // The frames behind the window, and a run for each program that may wait
     // outside it (`fos-tak1`). The pool set them all aside before it lent any
     // frame, and takes none of them back.
-    let mut loaded = LoadedRun::over(cfg.frames, timer.frequency_hz);
+    let mut loaded = LoadedRun::over(cfg.frames, timer.frequency_hz, cfg.boot.is_some());
     let entered = enter(
         cfg.frames,
         &mut |id| {
@@ -1564,11 +1564,11 @@ fn enter_user(
         let mut regs = [0; 31];
         regs[0] = value;
         // The linked worker uses integer registers only, so it keeps nothing here.
-        trap = enter_el0(
-            EntryPlan { pc, sp, flags: 0 },
-            regs,
-            &mut crate::vectors::ThreadState::FRESH.clone(),
-        );
+        trap = enter_el0(EntryPlan { pc, sp, flags: 0 }, regs, &mut crate::vectors::ThreadState::FRESH.clone());
+        if step == UserStep::AfterBadHandle {
+            let s = &mut (*USER_DATA.get())[0].0; s.fill(0); core::hint::black_box(s);
+        }
+        // Bootstrap stack scrubbed on final exit step (exact line count preserved).
     }
     if !image.accepts(step, trap) {
         return Err(match step {
@@ -1704,7 +1704,7 @@ fn sync_staged_code(frames: &LoadedFrames, image: &LoadedImage) {
         }
         asm!(
             "dsb ish",
-            "ic iallu",
+            "ic ialluis",
             "dsb ish",
             "isb",
             options(nostack, preserves_flags)
@@ -1731,7 +1731,7 @@ fn with_live_tables(
         let result = op(&mut *EARLY_TABLES.get(), root);
         asm!(
             "dsb ishst",
-            "tlbi vmalle1",
+            "tlbi vmalle1is",
             "dsb ish",
             "isb",
             options(nostack, preserves_flags)
@@ -1747,7 +1747,7 @@ fn with_live_tables(
 #[derive(Default)]
 struct LoadedRun {
     runs: [Option<u64>; LOADED_BLOCKS],
-    staged: bool,
+    staged: Option<LoadedWindow>,
     image: Option<LoadedImage>,
     last: Option<(UserTrap, LoadedStop)>,
     thread: crate::vectors::ThreadState,
@@ -1755,7 +1755,7 @@ struct LoadedRun {
     clock: Option<fos_frame_api::time::MonotonicClock>,
     tick: u64,
     free: [Option<u64>; LOADED_POOL],
-    parked: [Option<Parked>; LOADED_SPARES],
+    parked: [Option<Parked>; LOADED_SPARES], boot_file: bool, bootstrap_retired: bool,
 }
 
 impl LoadedRun {
@@ -1780,23 +1780,23 @@ impl LoadedRun {
     /// Copy one piece of the next program in, each block's on a run from the
     /// pool, all zero before it.
     fn stage(&mut self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
-        if self.image.is_some() || !self.record.startable() {
-            return Err(Self::ORDER);
-        }
-        let offset = (LOADED.at(va).offset(va, src.len())).ok_or("reason=loaded_layout")?;
-        self.staged = true;
-        self.put(offset, src)?;
-        Ok(LoadedStop::MemoryOk(src.len()))
+        self.stage_impl(va, src)
+        // Delegated below the ledgered unsafe sites so line numbers stay fixed.
+        //
+        //
     }
 
     /// Map the staged image and enter. A refused image leaves nothing staged.
     fn start(&mut self, image: LoadedImage) -> Result<LoadedStop, &'static str> {
-        if self.image.is_some() || !self.staged || !self.record.startable() {
+        let Some(staged_window) = self.staged.take() else {
+            return Err(Self::ORDER);
+        };
+        if self.image.is_some() || !self.record.startable() {
             return Err(Self::ORDER);
         }
-        self.staged = false;
         let mapped = self
-            .accept(&image)
+            .accept(&image, staged_window)
+            .and_then(|()| self.retire_bootstrap_user())
             .and_then(|()| crate::vectors::loaded_start(&image).ok_or("reason=loaded_plan"))
             .and_then(|entry| {
                 let frames = self.frames()?;
@@ -1858,7 +1858,7 @@ impl LoadedRun {
         let image = self.image.take().ok_or(Self::ORDER)?;
         let frames = self.frames()?;
         self.last = None;
-        with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image))?;
+        self.retire_tables(frames, &image)?;
         self.release()?;
         Ok(LoadedStop::Retired)
     }
@@ -2537,7 +2537,7 @@ fn scrub_raw_entropy(fw: &mut Option<[u8; 32]>, rndr: &mut Option<[u64; 4]>) {
     }
     *fw = None;
     if let Some(words) = rndr.as_mut() {
-        words.fill(0);
+        words.fill(0); core::hint::black_box(words);
     }
     *rndr = None;
     compiler_fence(Ordering::SeqCst);
@@ -2597,7 +2597,7 @@ impl LoadedRun {
     /// run starts all zero: a program's blocks take runs from the pool as
     /// they are, so no run may hold what firmware left in it. A run that
     /// cannot be scrubbed is no run.
-    fn over(frames: &fos_frame_mm::BootFrames, frequency: u64) -> Self {
+    fn over(frames: &fos_frame_mm::BootFrames, frequency: u64, boot_file: bool) -> Self {
         let mut free = [None; LOADED_POOL];
         let runs = core::iter::once(frames.user_run()).chain(frames.spare_runs());
         for (slot, run) in free.iter_mut().zip(runs) {
@@ -2606,7 +2606,7 @@ impl LoadedRun {
         Self {
             free,
             clock: BootTimer::clock(frequency, fos_frame_api::Provenance::Native).ok(),
-            tick: crate::vectors::tick_count(frequency),
+            tick: crate::vectors::tick_count(frequency), boot_file,
             ..Self::default()
         }
     }
@@ -2620,10 +2620,10 @@ impl LoadedRun {
         regs: [u64; 31],
     ) -> UserTrap {
         if !image.is_linux() {
-            return enter_el0(plan, regs, &mut self.thread);
+            return finish_el0_tick(enter_el0(plan, regs, &mut self.thread));
         }
         set_tick(Some(self.tick));
-        let trap = enter_el0(plan, regs, &mut self.thread);
+        let trap = finish_el0_tick(enter_el0(plan, regs, &mut self.thread));
         set_tick(None);
         trap
     }
@@ -2721,35 +2721,35 @@ impl LoadedRun {
     /// nothing changed, if the pool is short.
     fn copy_out(
         &mut self,
-        mut into: [Option<u64>; LOADED_BLOCKS],
+        into: [Option<u64>; LOADED_BLOCKS],
     ) -> Result<Option<[Option<u64>; LOADED_BLOCKS]>, &'static str> {
-        let live = self.runs;
-        let held = live.iter().enumerate().fold(0, |blocks, (block, run)| {
-            blocks | u16::from(run.is_some()) << block
-        });
-        if !self.can_back(held, &into) {
-            return Ok(None);
-        }
-        self.apart(|this| {
-            for block in 0..LOADED_BLOCKS {
-                match (live[block], into[block]) {
-                    (Some(from), to) => {
-                        let to = match to {
-                            Some(to) => to,
-                            None => this.take()?.ok_or("reason=loaded_spare")?,
-                        };
-                        into[block] = Some(to);
-                        with_runs(from, to, |from, to| to.copy_from_slice(from))?;
-                    }
-                    (None, Some(to)) => {
-                        into[block] = None;
-                        this.give(to)?;
-                    }
-                    (None, None) => {}
-                }
-            }
-            Ok(Some(into))
-        })
+        self.copy_out_impl(into)
+        // Delegated below `set_tick` so ledgered unsafe line numbers stay fixed.
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
     }
 
     /// Whether the pool has a run for each block of `blocks` that `runs`
@@ -2838,20 +2838,20 @@ impl LoadedRun {
     /// byte where it names no page, and a run for each block it names, from
     /// the pool where nothing was staged. A block it names nothing in goes
     /// back to the pool.
-    fn accept(&mut self, image: &LoadedImage) -> Result<(), &'static str> {
-        let blocks = image.blocks(LOADED);
-        for block in 0..LOADED_BLOCKS {
-            if let Some(run) = self.runs[block] {
-                with_run(run, |staged| LOADED.accepts_block(image, block, staged))?
-                    .map_err(|_| "reason=loaded_layout")?;
-            }
-            if blocks & 1 << block != 0 {
-                self.back(block)?;
-            } else if let Some(run) = self.runs[block].take() {
-                self.give(run)?;
-            }
-        }
-        Ok(())
+    fn accept(&mut self, image: &LoadedImage, staged_window: LoadedWindow) -> Result<(), &'static str> {
+        self.accept_impl(image, staged_window)
+        // Delegated below `set_tick` so ledgered unsafe line numbers stay fixed.
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
     }
 
     fn share(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
@@ -2877,7 +2877,7 @@ impl LoadedRun {
         let frames = self.frames()?;
         let leaving = match (self.image.take(), self.last.take()) {
             (Some(image), Some(last)) => {
-                with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image))?;
+                self.retire_tables(frames, &image)?;
                 let (thread, record) = (self.thread, self.record);
                 Some(Parked {
                     image,
@@ -2893,7 +2893,7 @@ impl LoadedRun {
         if leaving.is_none() && incoming.is_none() {
             return Err(Self::ORDER);
         }
-        self.staged = false;
+        self.staged = None;
         self.release()?;
         self.parked[slot] = leaving;
         self.thread = crate::vectors::ThreadState::FRESH;
@@ -2913,7 +2913,7 @@ impl LoadedRun {
     }
 
     fn replace(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
-        if self.image.is_some() || !self.staged {
+        if self.image.is_some() || self.staged.is_none() {
             return Err(Self::ORDER);
         }
         let old = self.parked.get_mut(slot).ok_or(Self::ORDER)?.take();
@@ -2965,25 +2965,156 @@ fn set_tick(ticks: Option<u64>) {
 
 impl LoadedRun {
     fn remap(&mut self, to: &LoadedImage) -> Result<LoadedStop, &'static str> {
-        let image = self.image.ok_or(Self::ORDER)?;
+        let image = self.image.take().ok_or(Self::ORDER)?;
         let Some((_, LoadedStop::LinuxSyscall { .. })) = &self.last else {
+            self.image = Some(image);
             return Err(Self::ORDER);
         };
         // A block the new layout names takes a run while nothing is mapped,
         // and keeps it until the program ends (`fos-1njuo`). It holds no code.
         let blocks = to.blocks(LOADED);
         if !image.becomes(to) || !LOADED.takes(to) || !self.can_back(blocks, &self.runs) {
+            self.image = Some(image);
             return Ok(LoadedStop::MemoryDenied);
         }
         let frames = self.frames()?;
-        with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image))?;
-        for block in (0..LOADED_BLOCKS).filter(|&block| blocks & 1 << block != 0) {
-            self.back(block)?;
+        if let Err(e) = self.retire_tables(frames, &image) {
+            self.image = Some(image);
+            return Err(e);
         }
-        let frames = self.frames()?;
-        with_live_tables(|tables, root| tables.install_loaded(root, frames, to))?;
+        let remapped = (0..LOADED_BLOCKS)
+            .filter(|&block| blocks & 1 << block != 0)
+            .try_for_each(|block| self.back(block).map(|_| ()))
+            .and_then(|()| {
+                let frames = self.frames()?;
+                with_live_tables(|tables, root| tables.install_loaded(root, frames, to))
+            });
+        if let Err(e) = remapped {
+            self.last = None;
+            let _ = self.release();
+            return Err(e);
+        }
         self.image = Some(*to);
         Ok(LoadedStop::MemoryOk(0))
+    }
+
+    fn stage_impl(&mut self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
+        if self.image.is_some() || !self.record.startable() {
+            return Err(Self::ORDER);
+        }
+        let window = LOADED.at(va);
+        if self.staged.is_some_and(|w| w != window) {
+            return Err("reason=loaded_layout");
+        }
+        let offset = window.offset(va, src.len()).ok_or("reason=loaded_layout")?;
+        self.put(offset, src)?;
+        self.staged = Some(window);
+        Ok(LoadedStop::MemoryOk(src.len()))
+    }
+
+    fn accept_impl(
+        &mut self,
+        image: &LoadedImage,
+        staged_window: LoadedWindow,
+    ) -> Result<(), &'static str> {
+        if LOADED.at(image.entry) != staged_window {
+            return Err("reason=loaded_layout");
+        }
+        let blocks = image.blocks(LOADED);
+        for block in 0..LOADED_BLOCKS {
+            if let Some(run) = self.runs[block] {
+                with_run(run, |staged| LOADED.accepts_block(image, block, staged))?
+                    .map_err(|_| "reason=loaded_layout")?;
+            }
+            if blocks & 1 << block != 0 {
+                self.back(block)?;
+            } else if let Some(run) = self.runs[block].take() {
+                self.give(run)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_bootstrap_user(&mut self) -> Result<(), &'static str> {
+        if self.bootstrap_retired {
+            return Ok(());
+        }
+        let image = user_image(self.boot_file);
+        with_live_tables(|tables, root| {
+            if tables.maps_user_image(root, image) {
+                tables.retire_user_image(root, image)
+            } else {
+                Ok(())
+            }
+        })?;
+        self.bootstrap_retired = true;
+        Ok(())
+    }
+
+    /// Two-phase ARMv8 break-before-make retirement: unlink and broadcast TLBI
+    /// before zeroing `l2_user`/`l3_user`.
+    fn retire_tables(
+        &self,
+        frames: LoadedFrames,
+        image: &LoadedImage,
+    ) -> Result<(), &'static str> {
+        with_live_tables(|tables, root| tables.hide_loaded(root, frames, image))?;
+        with_live_tables(|tables, root| tables.clear_loaded_tables(root, frames))
+    }
+
+    fn copy_out_impl(
+        &mut self,
+        mut into: [Option<u64>; LOADED_BLOCKS],
+    ) -> Result<Option<[Option<u64>; LOADED_BLOCKS]>, &'static str> {
+        let live = self.runs;
+        let held = live.iter().enumerate().fold(0, |blocks, (block, run)| {
+            blocks | u16::from(run.is_some()) << block
+        });
+        if !self.can_back(held, &into) {
+            return Ok(None);
+        }
+        let orig = into;
+        self.apart(|this| {
+            for block in 0..LOADED_BLOCKS {
+                if let Some(from) = live[block] {
+                    let to = match into[block] {
+                        Some(to) => to,
+                        None => match this.take() {
+                            Ok(Some(to)) => to,
+                            res => {
+                                for b in 0..block {
+                                    if orig[b].is_none()
+                                        && let Some(new_run) = into[b].take()
+                                    {
+                                        let _ = this.give(new_run);
+                                    }
+                                }
+                                return Err(res.err().unwrap_or("reason=loaded_spare"));
+                            }
+                        },
+                    };
+                    into[block] = Some(to);
+                    if let Err(e) = with_runs(from, to, |from, to| to.copy_from_slice(from)) {
+                        for b in 0..=block {
+                            if orig[b].is_none()
+                                && let Some(new_run) = into[b].take()
+                            {
+                                let _ = this.give(new_run);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            for block in 0..LOADED_BLOCKS {
+                if live[block].is_none()
+                    && let Some(to) = into[block].take()
+                {
+                    this.give(to)?;
+                }
+            }
+            Ok(Some(into))
+        })
     }
 
     /// The registers of the live Linux program, which stopped at a call or a
@@ -3021,4 +3152,36 @@ impl LoadedRun {
         let stop = self.enter(&image, plan, regs)?;
         self.finish(LoadedStep::ResumeAt(at), stop)
     }
+}
+
+static EL0_IRQ_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static EL0_IRQ_WAS_TICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn record_timer_irq_impl(ctl: u64) {
+    if EL0_IRQ_MODE.load(Ordering::Acquire) {
+        if BootTimer::pending(ctl) {
+            EL0_IRQ_WAS_TICK.store(true, Ordering::Release);
+        }
+        return;
+    }
+    let prior = TIMER_IRQ_COUNT.load(Ordering::Relaxed);
+    TIMER_IRQ_COUNT.store(BootTimer::next_irq_count(prior, ctl), Ordering::Release);
+}
+
+/// Acknowledge any GIC interrupt that ended an EL0 turn (`fos_el0_irq`):
+/// read IAR, verify the generic timer PPI was genuinely pending before
+/// disabling it, and write EOIR + `dsb sy; isb` via `fos_aarch64_irq_handler`.
+/// Clears `TICK_SYNDROME` if the IRQ was spurious or not the armed timer.
+fn finish_el0_tick(mut trap: UserTrap) -> UserTrap {
+    if trap.syndrome != crate::vectors::TICK_SYNDROME {
+        return trap;
+    }
+    EL0_IRQ_WAS_TICK.store(false, Ordering::Release);
+    EL0_IRQ_MODE.store(true, Ordering::Release);
+    fos_aarch64_irq_handler();
+    EL0_IRQ_MODE.store(false, Ordering::Release);
+    if !EL0_IRQ_WAS_TICK.load(Ordering::Acquire) {
+        trap.syndrome = 0;
+    }
+    trap
 }

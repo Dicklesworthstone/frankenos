@@ -139,7 +139,7 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
     if (desc & DESC_VALID) == 0 {
         return Ok(());
     }
-    if (desc & DESC_UXN) == 0 {
+    if (desc & DESC_UXN) == 0 || (desc & DESC_AP_USER) != 0 {
         return Err(MmuError::KernelUserExecMissing);
     }
     let ro = (desc & DESC_AP_RO_EL1) != 0;
@@ -285,6 +285,48 @@ impl EarlyArmTables {
             return Err(MmuError::WritableAndExecutable);
         }
         Ok(())
+    }
+
+    /// Retire the bootstrap user image leaves before any loaded program runs
+    /// (`FOS-INV-11`), restoring all 5 leaves back to EL1-only mappings.
+    /// The caller invalidates the TLB immediately after.
+    pub fn retire_user_image(
+        &mut self,
+        root: u64,
+        image: crate::vectors::UserImage,
+    ) -> Result<(), MmuError> {
+        if !image.valid() || !self.maps_user_image(root, image) {
+            return Err(MmuError::OutOfEarlyRange);
+        }
+        let pages = [
+            image.program,
+            image.gateway,
+            image.stack,
+            image.stack + PAGE_SIZE_4K,
+            image.stack + 2 * PAGE_SIZE_4K,
+        ];
+        for (i, addr) in pages.into_iter().enumerate() {
+            let supervisor = make_el1_page_4k(addr, i >= 2, i < 2, false, false)?;
+            let link = self.l2_ram.entries[((addr >> 21) & 511) as usize];
+            let table = if link & ADDR_MASK_4K == root + core::mem::offset_of!(Self, l3_a) as u64 {
+                &mut self.l3_a
+            } else {
+                &mut self.l3_b
+            };
+            table.entries[((addr >> 12) & 511) as usize] = supervisor;
+        }
+        if self.has_bootstrap_user_leaves() {
+            return Err(MmuError::WritableAndExecutable);
+        }
+        Ok(())
+    }
+
+    fn has_bootstrap_user_leaves(&self) -> bool {
+        self.l3_a
+            .entries
+            .iter()
+            .chain(&self.l3_b.entries)
+            .any(|&e| (e & (DESC_VALID | DESC_AP_USER)) == (DESC_VALID | DESC_AP_USER))
     }
 
     /// Recheck exact address, memory type, access and execute bits at each trap.
@@ -485,6 +527,7 @@ impl EarlyArmTables {
         }
         LOADED.takes(image)
             && frames.backs(image.blocks(LOADED))
+            && !self.has_bootstrap_user_leaves()
             && hidden
             && links
             && (0..LOADED_BLOCKS).all(|block| {
@@ -543,6 +586,28 @@ impl EarlyArmTables {
         Ok(())
     }
 
+    /// Clear the loaded-program tables after [`Self::hide_loaded`] and a
+    /// live TLB invalidation (ARMv8 break-before-make before zeroing tables).
+    pub fn clear_loaded_tables(
+        &mut self,
+        root: u64,
+        frames: LoadedFrames,
+    ) -> Result<(), MmuError> {
+        if self.l1.entries[LOADED_GIGABYTE] != 0
+            || self.fixed_entries().iter().any(|&entry| entry != 0)
+        {
+            return Err(MmuError::OutOfEarlyRange);
+        }
+        self.l2_user.entries.fill(0);
+        for table in &mut self.l3_user {
+            table.entries.fill(0);
+        }
+        if !frames.each().all(|(_, run)| self.holds_run(root, run)) {
+            return Err(MmuError::OutOfEarlyRange);
+        }
+        Ok(())
+    }
+
     /// Unmap the program for good and empty its tables; the caller
     /// invalidates the TLB before scrubbing the frames.
     pub fn retire_loaded(
@@ -552,14 +617,7 @@ impl EarlyArmTables {
         image: &LoadedImage,
     ) -> Result<(), MmuError> {
         self.hide_loaded(root, frames, image)?;
-        self.l2_user.entries.fill(0);
-        for table in &mut self.l3_user {
-            table.entries.fill(0);
-        }
-        if !frames.each().all(|(_, run)| self.holds_run(root, run)) {
-            return Err(MmuError::OutOfEarlyRange);
-        }
-        Ok(())
+        self.clear_loaded_tables(root, frames)
     }
 
     /// The root's link to the low directory.
@@ -572,6 +630,9 @@ impl EarlyArmTables {
     /// its own L1 link. Never dereference a descriptor.
     fn device_entry(&self, root: u64, addr: u64) -> Option<(u64, u64)> {
         let gigabyte = usize::try_from(addr >> 30).ok()?;
+        if gigabyte >= LOADED_GIGABYTE {
+            return None;
+        }
         let top = *self.l1.entries.get(gigabyte)?;
         let (link, directory) = if gigabyte == 0 {
             (Self::low_link(root), &self.l2_low)
@@ -621,7 +682,8 @@ impl EarlyArmTables {
         let gigabyte = pa >> 30;
         if len == 0
             || gigabyte < 2
-            || end > (ENTRIES_PER_TABLE as u64) << 30
+            || gigabyte >= LOADED_GIGABYTE as u64
+            || end > (LOADED_GIGABYTE as u64) << 30
             || gigabyte != (end - 1) >> 30
         {
             return Err(MmuError::OutOfEarlyRange);
@@ -775,11 +837,22 @@ impl EarlyArmTables {
             || (boot_info & 0xFFF) != 0
             || (text_start & 0xFFF) != 0
             || (text_end & 0xFFF) != 0
-            || (l2_ram_phys & 0xFFF) != 0
-            || (l3_a_phys & 0xFFF) != 0
-            || (l3_b_phys & 0xFFF) != 0
+            || (l2_ram_phys & !ADDR_MASK_4K) != 0
+            || (l3_a_phys & !ADDR_MASK_4K) != 0
+            || (l3_b_phys & !ADDR_MASK_4K) != 0
         {
             return Err(MmuError::MisalignedAddress);
+        }
+        let l2_ram_off = core::mem::offset_of!(Self, l2_ram) as u64;
+        if l2_ram_phys < l2_ram_off
+            || l2_ram_phys >= OUTPUT_LIMIT
+            || l3_a_phys >= OUTPUT_LIMIT
+            || l3_b_phys >= OUTPUT_LIMIT
+            || (l2_ram_phys - l2_ram_off)
+                .checked_add(core::mem::size_of::<Self>() as u64)
+                .is_none_or(|bundle_end| bundle_end > OUTPUT_LIMIT)
+        {
+            return Err(MmuError::OutOfEarlyRange);
         }
         if text_start >= text_end {
             return Err(MmuError::OutOfEarlyRange);

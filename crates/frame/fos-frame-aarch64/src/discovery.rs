@@ -209,8 +209,15 @@ impl PlatformResources {
             (self.gicd_base, 0x1000),
             (cpu, span),
         ];
+        let fixed_lo = fos_frame_api::trap::LoadedWindow::FIXED.base;
+        let fixed_hi = fixed_lo
+            + (fos_frame_api::trap::LOADED_BLOCKS * fos_frame_api::trap::LoadedWindow::BLOCK_BYTES)
+                as u64;
         for (i, &(base, len)) in windows.iter().enumerate() {
             if base == 0 || !base.is_multiple_of(4096) || base > (1 << 30) - len {
+                return false;
+            }
+            if base < fixed_hi && fixed_lo < base + len {
                 return false;
             }
             if windows[..i]

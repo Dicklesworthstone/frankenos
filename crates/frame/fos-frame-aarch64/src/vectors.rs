@@ -136,7 +136,8 @@ fn eret_plan(pc: u64, sp: u64, regs: &[u64; 31]) -> Option<EntryPlan> {
 
 /// The timer ticks that last one [`TICK_NS`] at `frequency` ticks a second.
 pub const fn tick_count(frequency: u64) -> u64 {
-    frequency / (1_000_000_000 / TICK_NS)
+    let ticks = frequency.div_ceil(1_000_000_000 / TICK_NS);
+    if ticks == 0 { 1 } else { ticks }
 }
 
 /// The first entry of a loaded program (`fos-jotdz`): its entry and initial
