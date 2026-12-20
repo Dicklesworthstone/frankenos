@@ -20,11 +20,13 @@ pub const ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
 pub const ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
 
 use crate::user::UserImage;
-use fos_frame_api::trap::{LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess};
+use fos_frame_api::trap::{
+    BLOCK_PAGES, LOADED_BLOCKS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess,
+};
 
-/// Where ring 3 sees a loaded program (`fos-xm6wm`): the pages of one leaf
-/// table in the lower half's last slot, far from every identity address, with
-/// the call gateway in the last one.
+/// Where ring 3 sees a loaded program (`fos-xm6wm`, `fos-1njuo`): the pages
+/// of one leaf table for each of its blocks in the lower half's last slot, far
+/// from every identity address, with the call gateway in the last one.
 pub const LOADED: LoadedWindow = {
     let base = 0x7F80_0000_0000;
     LoadedWindow {
@@ -33,15 +35,19 @@ pub const LOADED: LoadedWindow = {
     }
 };
 const LOADED_SLOT: usize = (LOADED.base >> 39) as usize;
-/// The identity directory's entry for [`LoadedWindow::FIXED`].
+/// The first identity directory's entry for [`LoadedWindow::FIXED`]'s first
+/// block: the rest follow it.
 const FIXED_BLOCK: usize = (LoadedWindow::FIXED.base / PAGE_SIZE_2M) as usize;
 const _: () = assert!(
-    LOADED_WINDOW + 1 == ENTRIES_PER_TABLE
+    LOADED_WINDOW + 1 == LOADED_BLOCKS * ENTRIES_PER_TABLE
+        && BLOCK_PAGES == ENTRIES_PER_TABLE
+        && LOADED_BLOCKS <= ENTRIES_PER_TABLE
         && fos_frame_mm::USER_BYTES == PAGE_SIZE_2M
+        && LoadedWindow::BLOCK_BYTES as u64 == PAGE_SIZE_2M
         && LOADED.base.trailing_zeros() >= 39
         && LOADED_SLOT == 255
         && LoadedWindow::FIXED.base.is_multiple_of(PAGE_SIZE_2M)
-        && FIXED_BLOCK < ENTRIES_PER_TABLE
+        && FIXED_BLOCK + LOADED_BLOCKS <= ENTRIES_PER_TABLE
 );
 
 /// A link into this bundle. U grants nothing without a user leaf, and the CPU
@@ -191,10 +197,10 @@ pub struct EarlyPageTables {
     pub fb_pdpt: PageTable,
     pub fb_pd: PageTable,
     /// A loaded program's own tables ([`LOADED`]), linked into the root only
-    /// while it is mapped.
+    /// while it is mapped: a leaf table for each block of its window.
     pub user_pdpt: PageTable,
     pub user_pd: PageTable,
-    pub user_pt: PageTable,
+    pub user_pt: [PageTable; LOADED_BLOCKS],
 }
 
 /// Pages from the user data address: stack, control page, file window.
@@ -477,17 +483,24 @@ impl EarlyPageTables {
             })
     }
 
-    /// The leaves a valid loaded image needs (`fos-jotdz`), by their index in
-    /// the user table: its spans and stack on the run's own frames and (for
-    /// `Native` only) the call gateway RX, all user and non-global. Under
-    /// `Personality::Linux` (`gateway == 0`), the native gateway page is never
-    /// mapped for Ring 3 (`FOS-INV-11`).
+    /// The leaves a valid loaded image needs (`fos-jotdz`, `fos-1njuo`), by
+    /// block and index in that block's table: its spans and stack on the
+    /// frames of their block's run and (for `Native` only) the call gateway
+    /// RX in the last page, all user and non-global. A page whose block has
+    /// no run has no leaf: [`Self::can_show`] refuses such frames first.
+    /// Under `Personality::Linux` (`gateway == 0`), the native gateway page is
+    /// never mapped for Ring 3 (`FOS-INV-11`).
     fn loaded_leaves(
         frames: LoadedFrames,
         image: &LoadedImage,
-    ) -> impl Iterator<Item = (usize, u64)> + '_ {
+    ) -> impl Iterator<Item = (usize, usize, u64)> + '_ {
         let user = PTE_PRESENT | PTE_USER;
-        let gateway = (image.gateway != 0).then_some((LOADED_WINDOW, frames.gateway | user));
+        let gateway = (image.gateway != 0).then_some((
+            LOADED_BLOCKS - 1,
+            BLOCK_PAGES - 1,
+            frames.gateway | user,
+        ));
+        let base = LOADED.at(image.entry).base;
         image
             .all_spans()
             .flat_map(move |span| {
@@ -496,48 +509,37 @@ impl EarlyPageTables {
                     PageAccess::ReadExecute => 0,
                     PageAccess::ReadWrite => PTE_WRITABLE | PTE_NO_EXECUTE,
                 };
-                let base = LOADED.at(image.entry).base;
-                let first = ((span.base - base) / PAGE_SIZE_4K) as usize;
-                (first..first + span.pages).map(move |i| {
-                    let frame = frames.run + i as u64 * PAGE_SIZE_4K;
-                    (i, frame | user | access)
+                let first = (span.base.saturating_sub(base) / PAGE_SIZE_4K) as usize;
+                (first..first + span.pages).filter_map(move |page| {
+                    let (block, i) = (page / BLOCK_PAGES, page % BLOCK_PAGES);
+                    let run = frames.runs.get(block).copied().flatten()?;
+                    Some((block, i, (run + i as u64 * PAGE_SIZE_4K) | user | access))
                 })
             })
             .chain(gateway)
     }
 
-    /// The three links from the root to the user table. A fixed program's
-    /// table takes the place of the identity block at its window
-    /// (`fos-2kcsk`).
-    fn loaded_links(&self, root: u64, image: &LoadedImage) -> [(u64, u64); 3] {
-        let link = |offset: usize| (root + offset as u64) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-        if LOADED.at(image.entry) == LoadedWindow::FIXED {
-            return [
-                (
-                    self.pml4.entries[0],
-                    link(core::mem::offset_of!(Self, pdpt)),
-                ),
-                (self.pdpt.entries[0], link(core::mem::offset_of!(Self, pds))),
-                (
-                    self.pds[0].entries[FIXED_BLOCK],
-                    link(core::mem::offset_of!(Self, user_pt)),
-                ),
-            ];
-        }
-        [
-            (
-                self.pml4.entries[LOADED_SLOT],
-                link(core::mem::offset_of!(Self, user_pdpt)),
-            ),
-            (
-                self.user_pdpt.entries[0],
-                link(core::mem::offset_of!(Self, user_pd)),
-            ),
-            (
-                self.user_pd.entries[0],
-                link(core::mem::offset_of!(Self, user_pt)),
-            ),
-        ]
+    /// A link from this bundle's root into its table at `offset`.
+    fn bundle_link(root: u64, offset: usize) -> u64 {
+        (root + offset as u64) | PTE_PRESENT | PTE_WRITABLE | PTE_USER
+    }
+
+    /// The link to `block`'s leaf table.
+    fn block_link(root: u64, block: usize) -> u64 {
+        let table = core::mem::offset_of!(Self, user_pt) + block * size_of::<PageTable>();
+        Self::bundle_link(root, table)
+    }
+
+    /// Frame's own identity block over `run`.
+    fn run_block(run: u64) -> u64 {
+        run | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE
+    }
+
+    /// The fixed window's `block`: where it is, and its entry in the first
+    /// identity directory.
+    fn fixed_block(block: usize) -> (u64, usize) {
+        let at = LoadedWindow::FIXED.base + (block * LoadedWindow::BLOCK_BYTES) as u64;
+        (at, FIXED_BLOCK + block)
     }
 
     /// The identity entry that covers exactly `run`.
@@ -548,22 +550,40 @@ impl EarlyPageTables {
     }
 
     /// Whether Frame alone reaches `run` (`DEC-25`): its identity block is
-    /// Frame's own RW+NX leaf and no user table is linked.
+    /// Frame's own RW+NX leaf and no user table is linked, high or fixed.
     pub fn holds_run(&self, root: u64, run: u64) -> bool {
-        let block = run | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE;
-        self.pml4.entries[LOADED_SLOT] == 0 && self.run_entry(root, run) == Some(block)
+        self.pml4.entries[LOADED_SLOT] == 0
+            && (0..LOADED_BLOCKS).all(|block| {
+                let (_, entry) = Self::fixed_block(block);
+                self.pds[0].entries[entry] & !PTE_ACCESSED != Self::block_link(root, block)
+            })
+            && self.run_entry(root, run) == Some(Self::run_block(run))
     }
 
-    /// Whether Frame holds the run and `image` can take it: a fixed
-    /// program's run must be the frames at its own addresses, so that
-    /// nothing else of the identity map changes.
+    /// Whether Frame holds every run and `image` can take them: a run for
+    /// each block it names, none twice. A fixed program's tables take the
+    /// place of the identity blocks at its window (`fos-1njuo`): Frame must
+    /// hold those too, and their frames, which the pool set aside for nobody,
+    /// are never a program's.
     fn can_show(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
-        let window = LOADED.at(image.entry);
-        self.holds_run(root, frames.run) && (window == LOADED || frames.run == window.base)
+        let fixed = LOADED.at(image.entry) != LOADED;
+        let hole = LoadedWindow::FIXED.base
+            ..LoadedWindow::FIXED.base + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
+        let linked = image.linked_blocks(LOADED);
+        frames.backs(image.blocks(LOADED))
+            && frames.each().all(|(block, run)| {
+                self.holds_run(root, run)
+                    && !(fixed && hole.contains(&run))
+                    && frames.each().all(|(other, at)| other == block || at != run)
+            })
+            && (!fixed
+                || (0..LOADED_BLOCKS)
+                    .filter(|block| linked & (1 << block) != 0)
+                    .all(|block| self.holds_run(root, Self::fixed_block(block).0)))
     }
 
     /// Map a staged program with CR3 live; the caller flushes the TLB before
-    /// entering it. Frame must hold the run and the user tables be empty, or
+    /// entering it. Frame must hold the runs and the user tables be empty, or
     /// nothing changes.
     pub fn install_loaded(
         &mut self,
@@ -575,23 +595,27 @@ impl EarlyPageTables {
         let gateway = image.gateway == 0
             || self.leaf(root, frames.gateway).map(|leaf| leaf & !hw)
                 == Some(frames.gateway | PTE_PRESENT);
+        let empty = |table: &PageTable| table.entries.iter().all(|&entry| entry == 0);
         if !gateway
             || !LOADED.takes(image)
             || !self.can_show(root, frames, image)
-            || [&self.user_pdpt, &self.user_pd, &self.user_pt]
-                .iter()
-                .any(|table| table.entries.iter().any(|&entry| entry != 0))
+            || !empty(&self.user_pdpt)
+            || !empty(&self.user_pd)
+            || !self.user_pt.iter().all(empty)
         {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
-        for (i, leaf) in Self::loaded_leaves(frames, image) {
+        for (block, i, leaf) in Self::loaded_leaves(frames, image) {
             validate_leaf_pte(leaf)?;
-            self.user_pt.entries[i] = leaf;
+            self.user_pt[block].entries[i] = leaf;
         }
         if LOADED.at(image.entry) == LOADED {
-            let [_, (_, pd), (_, pt)] = self.loaded_links(root, image);
-            self.user_pdpt.entries[0] = pd;
-            self.user_pd.entries[0] = pt;
+            let linked = image.linked_blocks(LOADED);
+            self.user_pdpt.entries[0] =
+                Self::bundle_link(root, core::mem::offset_of!(Self, user_pd));
+            for block in (0..LOADED_BLOCKS).filter(|block| linked & (1 << block) != 0) {
+                self.user_pd.entries[block] = Self::block_link(root, block);
+            }
         }
         self.show_loaded(root, frames, image)?;
         if !self.maps_loaded(root, frames, image) {
@@ -606,29 +630,89 @@ impl EarlyPageTables {
     /// bits.
     pub fn maps_loaded(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
         let hw = PTE_ACCESSED | PTE_DIRTY;
-        let used = |table: &PageTable| table.entries.iter().filter(|&&entry| entry != 0).count();
         let high = LOADED.at(image.entry) == LOADED;
-        // Frame's block over the run is gone, or it is the link to the table
-        // that shows the same frames at the same addresses.
-        let hidden = if high {
-            self.run_entry(root, frames.run) == Some(0)
+        let linked = image.linked_blocks(LOADED);
+        let on = |block: usize| block < LOADED_BLOCKS && linked & (1 << block) != 0;
+        let hole = LoadedWindow::FIXED.base
+            ..LoadedWindow::FIXED.base + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
+        // Frame's block over each run is gone, and no run is the hole's.
+        let hidden = frames.each().all(|(block, run)| {
+            self.run_entry(root, run) == Some(0)
+                && (high || !hole.contains(&run))
+                && frames.each().all(|(other, at)| other == block || at != run)
+        });
+        // The links: the high window's, or the fixed window's in place of
+        // its identity blocks, each to its own block's table and no other.
+        let upper = if high {
+            self.pml4.entries[LOADED_SLOT] & !PTE_ACCESSED
+                == Self::bundle_link(root, core::mem::offset_of!(Self, user_pdpt))
+                && self
+                    .user_pdpt
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &entry)| {
+                        entry & !PTE_ACCESSED
+                            == if i == 0 {
+                                Self::bundle_link(root, core::mem::offset_of!(Self, user_pd))
+                            } else {
+                                0
+                            }
+                    })
+                && self
+                    .user_pd
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .all(|(block, &entry)| {
+                        entry & !PTE_ACCESSED
+                            == if on(block) {
+                                Self::block_link(root, block)
+                            } else {
+                                0
+                            }
+                    })
         } else {
-            frames.run == LoadedWindow::FIXED.base && self.pml4.entries[LOADED_SLOT] == 0
+            self.pml4.entries[LOADED_SLOT] == 0
+                && self.user_pdpt.entries.iter().all(|&entry| entry == 0)
+                && self.user_pd.entries.iter().all(|&entry| entry == 0)
+                && self.pml4.entries[0] & !PTE_ACCESSED
+                    == Self::bundle_link(root, core::mem::offset_of!(Self, pdpt))
+                && self.pdpt.entries[0] & !PTE_ACCESSED
+                    == Self::bundle_link(root, core::mem::offset_of!(Self, pds))
         };
+        // Below the fixed window's blocks Frame keeps its own, but for those
+        // a fixed program links.
+        let fixed = (0..LOADED_BLOCKS).all(|block| {
+            let (at, entry) = Self::fixed_block(block);
+            let found = self.pds[0].entries[entry] & !(PTE_ACCESSED | PTE_DIRTY);
+            if !high && on(block) {
+                found == Self::block_link(root, block)
+            } else {
+                found != Self::block_link(root, block) && (high || found == Self::run_block(at))
+            }
+        });
+        let mut want = [0usize; LOADED_BLOCKS];
+        for (block, _, _) in Self::loaded_leaves(frames, image) {
+            want[block] += 1;
+        }
         LOADED.takes(image)
+            && frames.backs(image.blocks(LOADED))
             && hidden
-            && self
-                .loaded_links(root, image)
-                .iter()
-                .all(|&(found, link)| found & !PTE_ACCESSED == link)
-            && used(&self.user_pdpt) == usize::from(high)
-            && used(&self.user_pd) == usize::from(high)
-            && used(&self.user_pt) == image.page_count() + usize::from(image.gateway != 0)
+            && upper
+            && fixed
+            && (0..LOADED_BLOCKS).all(|block| {
+                let used = self.user_pt[block]
+                    .entries
+                    .iter()
+                    .filter(|&&entry| entry != 0);
+                used.count() == want[block]
+            })
             && Self::loaded_leaves(frames, image)
-                .all(|(i, leaf)| self.user_pt.entries[i] & !hw == leaf)
+                .all(|(block, i, leaf)| self.user_pt[block].entries[i] & !hw == leaf)
     }
 
-    /// Give ring 3 the run through the user tables: Frame's block goes first.
+    /// Give ring 3 the runs through the user tables: Frame's blocks go first.
     /// The caller flushes the TLB, and rechecks [`Self::maps_loaded`] before
     /// it enters.
     pub fn show_loaded(
@@ -637,26 +721,32 @@ impl EarlyPageTables {
         frames: LoadedFrames,
         image: &LoadedImage,
     ) -> Result<(), PagingError> {
-        let window = LOADED.at(image.entry);
-        let (gb, pd) = self
-            .identity_entry(root, frames.run)
-            .filter(|_| self.can_show(root, frames, image))
-            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
-        let [(_, top), _, (_, table)] = self.loaded_links(root, image);
-        if window == LOADED {
+        if !self.can_show(root, frames, image) {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
+        for (_, run) in frames.each() {
+            let (gb, pd) = self
+                .identity_entry(root, run)
+                .ok_or(PagingError::OutOfEarlyIdentityRange)?;
             self.pds[gb].entries[pd] = 0;
-            self.pml4.entries[LOADED_SLOT] = top;
+        }
+        if LOADED.at(image.entry) == LOADED {
+            self.pml4.entries[LOADED_SLOT] =
+                Self::bundle_link(root, core::mem::offset_of!(Self, user_pdpt));
         } else {
             // U on these two grants nothing by itself: every other leaf below
-            // them lacks it.
+            // them lacks it. The fixed window lies in the first gigabyte.
             self.pml4.entries[0] |= PTE_USER;
-            self.pdpt.entries[gb] |= PTE_USER;
-            self.pds[gb].entries[pd] = table;
+            self.pdpt.entries[0] |= PTE_USER;
+            let linked = image.linked_blocks(LOADED);
+            for block in (0..LOADED_BLOCKS).filter(|block| linked & (1 << block) != 0) {
+                self.pds[0].entries[Self::fixed_block(block).1] = Self::block_link(root, block);
+            }
         }
         Ok(())
     }
 
-    /// Take the run back for Frame's own copies; the leaves stay for
+    /// Take the runs back for Frame's own copies; the leaves stay for
     /// [`Self::show_loaded`]. The caller flushes the TLB before it copies.
     pub fn hide_loaded(
         &mut self,
@@ -664,13 +754,23 @@ impl EarlyPageTables {
         frames: LoadedFrames,
         image: &LoadedImage,
     ) -> Result<(), PagingError> {
-        let (gb, pd) = self
-            .identity_entry(root, frames.run)
-            .filter(|_| self.maps_loaded(root, frames, image))
-            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        if !self.maps_loaded(root, frames, image) {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        }
         self.pml4.entries[LOADED_SLOT] = 0;
-        self.pds[gb].entries[pd] =
-            frames.run | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE;
+        if LOADED.at(image.entry) != LOADED {
+            let linked = image.linked_blocks(LOADED);
+            for block in (0..LOADED_BLOCKS).filter(|block| linked & (1 << block) != 0) {
+                let (at, entry) = Self::fixed_block(block);
+                self.pds[0].entries[entry] = Self::run_block(at);
+            }
+        }
+        for (_, run) in frames.each() {
+            let (gb, pd) = self
+                .identity_entry(root, run)
+                .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+            self.pds[gb].entries[pd] = Self::run_block(run);
+        }
         Ok(())
     }
 
@@ -683,10 +783,12 @@ impl EarlyPageTables {
         image: &LoadedImage,
     ) -> Result<(), PagingError> {
         self.hide_loaded(root, frames, image)?;
-        for table in [&mut self.user_pdpt, &mut self.user_pd, &mut self.user_pt] {
+        self.user_pdpt.entries.fill(0);
+        self.user_pd.entries.fill(0);
+        for table in &mut self.user_pt {
             table.entries.fill(0);
         }
-        if !self.holds_run(root, frames.run) {
+        if !frames.each().all(|(_, run)| self.holds_run(root, run)) {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
         Ok(())
@@ -803,7 +905,7 @@ impl EarlyPageTables {
             fb_pd: PageTable::empty(),
             user_pdpt: PageTable::empty(),
             user_pd: PageTable::empty(),
-            user_pt: PageTable::empty(),
+            user_pt: [PageTable::empty(); LOADED_BLOCKS],
         }
     }
 
@@ -1066,8 +1168,10 @@ impl EarlyPageTables {
             &mut self.fb_pd,
             &mut self.user_pdpt,
             &mut self.user_pd,
-            &mut self.user_pt,
-        ] {
+        ]
+        .into_iter()
+        .chain(&mut self.user_pt)
+        {
             table.entries.fill(0);
         }
 

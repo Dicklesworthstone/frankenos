@@ -13,8 +13,8 @@
 use fos_frame_api::trap::{
     AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
     HANDLE_REPLACE_OFFSET, Isa, LoadedContext, LoadedImage, LoadedStop, THREAD_YIELD_ID,
-    THREAD_YIELD_OFFSET, UserReturnPlan, X86UserContext, is_user_canonical, linux_exit_status,
-    linux_is_yield, loaded_call_resumes,
+    THREAD_YIELD_OFFSET, TICK_NS, UserReturnPlan, X86UserContext, is_user_canonical,
+    linux_exit_status, linux_is_yield, loaded_call_resumes,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 
@@ -45,15 +45,23 @@ const ARITHMETIC: u64 = 0x8d5;
 /// AC, NT or IOPL (§6.5; SMAP stays effective until an explicit `STAC`).
 pub const FMASK: u64 = TF | IF | DF | IOPL | NT | AC;
 
-/// The only RFLAGS a ring-3 entry installs: interrupts on, everything else clear.
+/// The RFLAGS a ring-3 entry installs: interrupts on, everything else clear.
 pub const USER_RFLAGS: u64 = IF | RESERVED_1;
 
+/// The flags a program goes on with where it did not choose to stop: those its
+/// own instructions compute with, and interrupts on.
+const fn kept_flags(flags: u64) -> u64 {
+    flags & (ARITHMETIC | DF) | USER_RFLAGS
+}
+
 /// x86_64 has no syndrome register. Record the vector above bit 32 and the
-/// architectural error code below it. `SYSCALL` uses pseudo-vector 256.
+/// architectural error code below it. `SYSCALL` uses pseudo-vector 256, and the
+/// end of a Linux program's turn 257.
 pub const fn fault_syndrome(vector: u8, error: u32) -> u64 {
     ((vector as u64) << 32) | error as u64
 }
 pub const SYSCALL_SYNDROME: u64 = 0x100 << 32;
+pub const TICK_SYNDROME: u64 = 0x101 << 32;
 /// A ring-3 read of a present supervisor page: `#PF` with P=1, W=0, U=1.
 pub const USER_READ_PROTECTION: u64 = fault_syndrome(14, 0b101);
 pub const USER_WRITE_PROTECTION: u64 = fault_syndrome(14, 0b111);
@@ -168,13 +176,15 @@ impl Default for ThreadState {
 }
 
 /// One validated entry: the privilege-lowering instruction, user RIP, user
-/// RSP and initial RAX. SYSRET also leaves its checked RIP and flags in RCX and R11.
+/// RSP, initial RAX and RFLAGS. SYSRET also leaves its checked RIP and flags in
+/// RCX and R11.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryPlan {
     pub transfer: UserReturnPlan,
     pub pc: u64,
     pub sp: u64,
     pub value: u64,
+    pub flags: u64,
 }
 
 /// The full ring-3 context an entry installs, as `X86UserContext` sees it.
@@ -291,6 +301,7 @@ impl UserImage {
             pc,
             sp,
             value,
+            flags: USER_RFLAGS,
         })
     }
 
@@ -372,6 +383,7 @@ pub fn loaded_start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 16])> {
             pc: image.entry,
             sp: image.sp,
             value: 0,
+            flags: USER_RFLAGS,
         },
         regs,
     ))
@@ -404,6 +416,7 @@ pub fn loaded_resume(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan,
             pc: trap.pc,
             sp: trap.sp,
             value: 0,
+            flags: USER_RFLAGS,
         },
         regs,
     ))
@@ -440,6 +453,7 @@ pub fn loaded_resume_call(
             pc: trap.pc,
             sp: trap.sp,
             value,
+            flags: USER_RFLAGS,
         },
         regs,
     ))
@@ -478,9 +492,52 @@ pub fn loaded_resume_linux(
             pc: trap.pc,
             sp: trap.sp,
             value: ret,
+            flags: USER_RFLAGS,
         },
         regs,
     ))
+}
+
+/// The return from a tick (`fos-3k4gv`): the checked `IRETQ` to the instruction
+/// the program was at, with every register and the flags it computes with as
+/// they were.
+pub fn loaded_after_tick(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan, [u64; 16])> {
+    if loaded_stop(image, trap, 0) != LoadedStop::Tick {
+        return None;
+    }
+    let mut regs = trap.regs;
+    regs[RSP] = trap.sp;
+    Some((iretq_plan(trap.pc, trap.sp, regs[RAX], trap.status)?, regs))
+}
+
+/// The checked `IRETQ` to a Linux program at any of its instructions. `IRETQ`
+/// takes RSP as it is and only ring 3 ever uses it, so a program that keeps
+/// something other than its stack there faults when it uses it, or not at all.
+fn iretq_plan(pc: u64, sp: u64, value: u64, flags: u64) -> Option<EntryPlan> {
+    let flags = kept_flags(flags);
+    let context = X86UserContext {
+        rflags: flags,
+        ..context(pc, 0, true)
+    };
+    let transfer = context.validate(AddrWidth::Bits48).ok()?;
+    Some(EntryPlan {
+        transfer,
+        pc,
+        sp,
+        value,
+        flags,
+    })
+}
+
+/// The timer count that lasts one [`TICK_NS`], from `counted` ticks of the
+/// timer in `passed` nanoseconds. Without a measurement it is that of QEMU's
+/// timer: 1 GHz, divided by 16.
+pub fn tick_count(counted: u32, passed: u64) -> u32 {
+    (u64::from(counted) * TICK_NS)
+        .checked_div(passed)
+        .and_then(|count| u32::try_from(count).ok())
+        .filter(|&count| count != 0)
+        .unwrap_or((TICK_NS / 16) as u32)
 }
 
 /// The registers of a program that stopped with `trap` and left `thread`.
@@ -498,42 +555,41 @@ pub fn loaded_context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
 }
 
 /// The entry of a Linux program with every register from `context`, its
-/// floating-point ones through `thread` (`fos-m9w0`). It is the checked
-/// `IRETQ`, which alone can load RCX and R11. `None` changes nothing: its
-/// next instruction or its stack is no address of a program's.
+/// floating-point ones through `thread` (`fos-m9w0`), and the flags a program
+/// computes with. It is the checked `IRETQ`, which alone can load RCX and R11.
+/// `None` changes nothing: its next instruction or its stack is no address of
+/// a program's.
 pub fn loaded_resume_at(
     image: &LoadedImage,
     at: &LoadedContext,
     thread: &mut ThreadState,
 ) -> Option<(EntryPlan, [u64; 16])> {
-    let transfer = context(at.pc, at.sp, true)
-        .validate(AddrWidth::Bits48)
-        .ok()
-        .filter(|_| image.is_linux())?;
-    thread.set_fx(&at.fp);
+    if !image.is_linux() || !is_user_canonical(at.sp, AddrWidth::Bits48) {
+        return None;
+    }
     let mut regs = [0; 16];
     regs.copy_from_slice(&at.regs[..16]);
     regs[RSP] = at.sp;
-    let plan = EntryPlan {
-        transfer,
-        pc: at.pc,
-        sp: at.sp,
-        value: regs[RAX],
-    };
+    let plan = iretq_plan(at.pc, at.sp, regs[RAX], at.flags)?;
+    thread.set_fx(&at.fp);
     Some((plan, regs))
 }
 
 /// Classify the trap that ended a loaded entry. Under `Native`, only `SYSCALL`
 /// at an exact call-gateway stub with clean flags is a call. Under `Linux`,
 /// `SYSCALL` from a mapped `ReadExecute` image page routes to Graft with Linux
-/// System V AMD64 registers (`RAX` nr; `RDI, RSI, RDX, R10, R8, R9` args).
-/// Anything else stops the program.
+/// System V AMD64 registers (`RAX` nr; `RDI, RSI, RDX, R10, R8, R9` args), and
+/// the end of its turn may find it at any instruction. Anything else stops the
+/// program, and so does a stack pointer at a call that no resume takes.
 pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
     let valid_syscall = trap.syndrome == SYSCALL_SYNDROME
         && trap.far == 0
         && trap.status & !ARITHMETIC == USER_RFLAGS;
     if image.is_linux() {
-        let site = valid_syscall
+        if trap.syndrome == TICK_SYNDROME && is_user_canonical(trap.pc, AddrWidth::Bits48) {
+            return LoadedStop::Tick;
+        }
+        let site = (valid_syscall && is_user_canonical(trap.sp, AddrWidth::Bits48))
             .then(|| trap.pc.checked_sub(SYSCALL_LEN))
             .flatten()
             .filter(|&site| image.exec_contains(site));

@@ -12,6 +12,9 @@ pub const VECTOR_DF: usize = 8;
 pub const VECTOR_PF: usize = 14;
 pub const VECTOR_MC: usize = 18;
 pub const VECTOR_TIMER: usize = 32;
+/// The end of a Linux program's turn (`fos-3k4gv`). It is not `VECTOR_TIMER`,
+/// whose deliveries the boot counts exactly.
+pub const VECTOR_TICK: usize = 33;
 /// The vector Frame routes the boot disk's MSI-X entry to.
 pub const VECTOR_MSIX: usize = 0x40;
 pub const VECTOR_SPURIOUS: usize = 255;
