@@ -334,8 +334,14 @@ fn fos_7iv_only_verified_quarantine_reaches_a_signed_root() -> Result<(), DepotE
         d.remove_root("dom-a", "app")?;
         d.sweep()?;
         assert!(!d.has_object("dom-a", DIGEST));
-        let mut d = d.restart()?;
+        // Re-putting a swept digest under a conflicting ObjectKind must fail closed before
+        // appending to pin_wal.log so subsequent restart/WAL replay is never bricked.
         bytes[0] ^= 1;
+        assert!(matches!(
+            d.put("dom-a", ObjectKind::Blob, &bytes, &[], "rekind", "user"),
+            Err(DepotError::ConflictingMetadata(_))
+        ));
+        let mut d = d.restart()?;
         let retry = d.promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "new", "user")?;
         assert!(retry.generation > offer.generation);
         let mut d = d.restart()?;

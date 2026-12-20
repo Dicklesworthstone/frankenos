@@ -549,8 +549,9 @@ pub struct Depot {
     collector_gen: u64,
     collector: Collector,
     next_pub_seq: u64,
-    // The WAL also remembers incarnations that have since been swept.
+    // The WAL also remembers incarnations and immutable metadata that have since been swept.
     generations: BTreeMap<(String, String), u64>,
+    metadata: BTreeMap<(String, String), (ObjectKind, Vec<String>)>,
     objects: BTreeMap<(String, String), ObjectMeta>,
     provisional_pins: BTreeMap<String, ProvisionalPin>,
     roots: BTreeMap<(String, String), RootRecord>,
@@ -566,6 +567,7 @@ impl Depot {
             collector: Collector::Active,
             next_pub_seq: 1,
             generations: BTreeMap::new(),
+            metadata: BTreeMap::new(),
             objects: BTreeMap::new(),
             provisional_pins: BTreeMap::new(),
             roots: BTreeMap::new(),
@@ -703,13 +705,15 @@ impl Depot {
                         }
                     }
                     let key = (domain.clone(), digest.clone());
-                    if self.objects.get(&key).is_some_and(|existing| {
-                        existing.kind != kind || existing.children != children
-                    }) {
+                    if self
+                        .metadata
+                        .get(&key)
+                        .is_some_and(|(k, c)| *k != kind || c != &children)
+                    {
                         return Err(DepotError::InvalidManifest);
                     }
                     if !children.is_empty() {
-                        let descendants = self.expand_closure(
+                        let descendants = self.expand_metadata_closure(
                             children
                                 .iter()
                                 .map(|child| (domain.clone(), child.clone()))
@@ -720,12 +724,13 @@ impl Depot {
                         }
                     }
                     self.gc_epoch = self.gc_epoch.max(gc_epoch);
-                    let previous = self
-                        .generations
-                        .insert(key.clone(), generation);
+                    let previous = self.generations.insert(key.clone(), generation);
                     if generation == 0 || previous.is_some_and(|g| g >= generation) {
                         return Err(DepotError::InvalidManifest);
                     }
+                    self.metadata
+                        .entry(key.clone())
+                        .or_insert_with(|| (kind, children.clone()));
                     // A swept incarnation may legitimately be absent. Recovery
                     // checks all surviving holds before it enables collection.
                     let surviving = match self.backing.read_object(&domain, &digest) {
@@ -945,11 +950,11 @@ impl Depot {
         let digest = blake3_hex(payload);
         let key = (domain.to_string(), digest.clone());
         // The same name cannot acquire different edges (including a cycle)
-        // behind an existing root or provisional hold.
+        // behind an existing root, provisional hold, or prior WAL incarnation.
         if self
-            .objects
+            .metadata
             .get(&key)
-            .is_some_and(|m| m.kind != kind || m.children != children)
+            .is_some_and(|(k, c)| *k != kind || c.as_slice() != children)
         {
             return Err(DepotError::ConflictingMetadata(digest));
         }
@@ -989,6 +994,9 @@ impl Depot {
         self.gc_epoch = epoch;
         self.next_pub_seq = next_pub_seq;
         self.generations.insert(key.clone(), new_gen);
+        self.metadata
+            .entry(key.clone())
+            .or_insert_with(|| (kind, children.to_vec()));
         self.objects.insert(
             key,
             ObjectMeta {
@@ -1499,6 +1507,24 @@ impl Depot {
         while let Some(cur) = stack.pop() {
             if let Some(meta) = self.objects.get(&cur) {
                 for child in &meta.children {
+                    let ck = (cur.0.clone(), child.clone());
+                    if live.insert(ck.clone()) {
+                        stack.push(ck);
+                    }
+                }
+            }
+        }
+        live
+    }
+
+    fn expand_metadata_closure(
+        &self,
+        mut live: BTreeSet<(String, String)>,
+    ) -> BTreeSet<(String, String)> {
+        let mut stack: Vec<(String, String)> = live.iter().cloned().collect();
+        while let Some(cur) = stack.pop() {
+            if let Some((_, children)) = self.metadata.get(&cur) {
+                for child in children {
                     let ck = (cur.0.clone(), child.clone());
                     if live.insert(ck.clone()) {
                         stack.push(ck);
