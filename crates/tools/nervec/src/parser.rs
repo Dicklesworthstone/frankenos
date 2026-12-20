@@ -568,6 +568,14 @@ impl Parser {
             let (clause, cspan) = self.expect_ident("method clause")?;
             match clause.as_str() {
                 "effect" => {
+                    if effect.is_some() {
+                        return Err(Diagnostic {
+                            code: "DuplicateEffectClass",
+                            span: cspan,
+                            method: Some(name.clone()),
+                            message: format!("duplicate `effect` declaration on method `{name}`"),
+                        });
+                    }
                     let (eff_str, espan) = self.expect_ident("effect class")?;
                     let parsed_eff = EffectClass::parse(&eff_str).ok_or(Diagnostic {
                         code: "InvalidEffectClass",
@@ -615,6 +623,14 @@ impl Parser {
                     self.expect_sym(';')?;
                 }
                 "tier" => {
+                    if tier.is_some() {
+                        return Err(Diagnostic {
+                            code: "DuplicateTierClause",
+                            span: cspan,
+                            method: Some(name.clone()),
+                            message: format!("duplicate `tier` declaration on method `{name}`"),
+                        });
+                    }
                     let (tname, _) = self.expect_ident("tier name")?;
                     self.expect_sym(';')?;
                     tier = Some(tname);
@@ -843,6 +859,16 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
                     }
                 }
             }
+        } else if e.unknown_fallback.is_some() {
+            diags.push(Diagnostic {
+                code: "ClosedEnumUnknownFallback",
+                span: e.span,
+                method: None,
+                message: format!(
+                    "closed enum `{}` cannot declare `unknown_fallback` without `open`",
+                    e.name
+                ),
+            });
         }
     }
     for err in &iface.errors {

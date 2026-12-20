@@ -9,6 +9,7 @@ use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -366,8 +367,18 @@ impl LeaseState {
             *seq
         ));
         let write_res = (|| -> Result<(), String> {
-            let mut file = fs::File::create_new(&tmp)
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
                 .map_err(|e| format!("failed to create temp file {}: {e}", tmp.display()))?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                format!(
+                    "failed to set 0600 permissions on temp file {}: {e}",
+                    tmp.display()
+                )
+            })?;
             file.write_all(bytes)
                 .map_err(|e| format!("failed to write temp file {}: {e}", tmp.display()))?;
             file.sync_all()
@@ -487,16 +498,39 @@ impl LeaseState {
             .get("fenced")
             .and_then(JsonValue::as_bool)
             .ok_or("store lease missing fenced")?;
+        let id = s("id")?;
+        let target = s("target")?;
+        let path = s("path")?;
+        let holder = s("holder")?;
+        let expires = s("expires")?;
+        let reason = s("reason")?;
+        let handoff = s("handoff")?;
+        if !valid_auth_token(&id) || !valid_auth_token(&target) || !valid_auth_token(&holder) {
+            return Err("store lease contains invalid identifier or holder".into());
+        }
+        if !valid_lease_path(&path) {
+            return Err(format!("store lease contains invalid path `{path}`"));
+        }
+        if !valid_lease_timestamp(&expires) {
+            return Err(format!("store lease contains invalid expires `{expires}`"));
+        }
+        if !matches!(handoff.as_str(), "Ready" | "SyncPending" | "Failed")
+            || (!fenced && handoff != "Ready")
+        {
+            return Err(format!(
+                "store lease `{id}` has invalid handoff `{handoff}` for fenced={fenced}"
+            ));
+        }
         Ok(LeaseRecord {
-            id: s("id")?,
-            target: s("target")?,
-            path: s("path")?,
-            holder: s("holder")?,
+            id,
+            target,
+            path,
+            holder,
             token,
-            expires: s("expires")?,
-            reason: s("reason")?,
+            expires,
+            reason,
             fenced,
-            handoff: s("handoff")?,
+            handoff,
         })
     }
 
@@ -691,11 +725,17 @@ impl LeaseState {
         }
         self.valid_sessions.insert(self.session.clone());
         self.epoch = get_u64("epoch")?;
+        if self.epoch == 0 {
+            return Err("durable store epoch must be >= 1".into());
+        }
         self.session_secret = get_str("session_secret")?;
         if !valid_auth_token(&self.session_secret) {
             return Err("durable store session_secret is empty or contains control bytes".into());
         }
         self.now_ms = get_u64("now_ms")?;
+        if self.now_ms >= END_MS {
+            return Err("durable store clock exceeds representable lease horizon".into());
+        }
         self.next_id = get_u64("next_id")?;
         self.next_token = get_u64("next_token")?;
         self.next_req = get_u64("next_req")?;
@@ -713,7 +753,9 @@ impl LeaseState {
             .ok_or("store missing leases")?
         {
             let rec = Self::lease_record_from_store_json(item)?;
-            self.leases.insert(rec.id.clone(), rec);
+            if self.leases.insert(rec.id.clone(), rec).is_some() {
+                return Err("durable store contains duplicate lease id".into());
+            }
         }
         self.by_path.clear();
         for (k, v) in state_doc
@@ -722,6 +764,11 @@ impl LeaseState {
             .ok_or("store missing by_path")?
         {
             let id = v.as_str().ok_or("store by_path value must be string")?;
+            if !valid_lease_path(k) || !self.leases.contains_key(id) {
+                return Err(format!(
+                    "durable store by_path entry `{k}` references invalid path or unknown lease `{id}`"
+                ));
+            }
             self.by_path.insert(k.clone(), id.to_string());
         }
         self.deadlines.clear();
@@ -738,6 +785,11 @@ impl LeaseState {
                 .get("id")
                 .and_then(JsonValue::as_str)
                 .ok_or("deadline missing id")?;
+            if !self.leases.contains_key(id) {
+                return Err(format!(
+                    "durable store deadline references unknown lease `{id}`"
+                ));
+            }
             self.deadlines.insert((due, id.to_string()));
         }
         self.idempotency.clear();
@@ -847,10 +899,19 @@ impl LeaseState {
                 || !valid_auth_token(&rec.principal)
                 || !valid_auth_token(&rec.session)
                 || !valid_auth_token(&rec.idempotency_key)
+                || rec.epoch == 0
+                || rec.expires_ms < rec.created_ms
+                || (rec.state == ApprovalState::Approved
+                    && rec
+                        .approval_token
+                        .as_deref()
+                        .is_none_or(|t| !valid_auth_token(t)))
             {
-                return Err("durable store approval entry contains invalid auth token".into());
+                return Err("durable store approval entry is malformed or invalid".into());
             }
-            self.approvals.insert(rec.challenge_id.clone(), rec);
+            if self.approvals.insert(rec.challenge_id.clone(), rec).is_some() {
+                return Err("durable store contains duplicate approval challenge_id".into());
+            }
         }
         Ok(())
     }
@@ -3834,6 +3895,13 @@ fn start_sample_with_config(
     }
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("failed to bind UnixListener {}: {e}", sock_path.display()))?;
+    if let Err(e) = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(sock_path);
+        return Err(format!(
+            "failed to set 0600 permissions on socket {}: {e}",
+            sock_path.display()
+        ));
+    }
 
     let submissions = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&submissions);
@@ -4944,6 +5012,13 @@ pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParit
     }
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("failed to bind UnixListener {}: {e}", sock_path.display()))?;
+    if let Err(e) = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(sock_path);
+        return Err(format!(
+            "failed to set 0600 permissions on socket {}: {e}",
+            sock_path.display()
+        ));
+    }
     let hosted_delivered = Arc::new(AtomicU64::new(0));
     let hosted_opaque_delivered = Arc::new(AtomicU64::new(0));
     let srv_delivered = Arc::clone(&hosted_delivered);

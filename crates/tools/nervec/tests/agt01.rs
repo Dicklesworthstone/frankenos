@@ -1730,6 +1730,132 @@ service S {
             .iter()
             .any(|b| b.code == "ReorderedErrorFields")
     );
+
+    // 6. Parser hardening: reject duplicate `effect` downgrade smuggling (`effect R3; effect R0;`),
+    //    duplicate `tier`, and `unknown_fallback` on a closed enum.
+    let dup_effect_src = r#"
+interface fos.dupeff@1;
+service S {
+  method wipe() -> bool { effect R3; effect R0; }
+}
+"#;
+    let dup_eff_diags =
+        parse_and_validate(dup_effect_src).expect_err("duplicate effect clause must fail");
+    assert!(
+        dup_eff_diags
+            .iter()
+            .any(|d| d.code == "DuplicateEffectClass")
+    );
+
+    let closed_fb_src = r#"
+interface fos.closedfb@1;
+enum ClosedState {
+  Active,
+  Unknown,
+  unknown_fallback Unknown;
+}
+service S {
+  method get() -> ClosedState { effect R0; }
+}
+"#;
+    let closed_fb_diags = parse_and_validate(closed_fb_src)
+        .expect_err("closed enum declaring unknown_fallback must fail");
+    assert!(
+        closed_fb_diags
+            .iter()
+            .any(|d| d.code == "ClosedEnumUnknownFallback")
+    );
+
+    // 7. Hosted lease store & Unix socket owner-only 0o600 permissions + corrupt load_store checks.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sec_dir = socket_dir("p1-sec");
+        let sock_path = sec_dir.join("lease.sock");
+        let store_path = sec_dir.join("lease.store.json");
+        let (_guard, _) = nervec::hosted::start_lease_sample_configured(
+            &sock_path,
+            nervec::hosted::SampleServerConfig {
+                store_path: Some(store_path.clone()),
+                ..nervec::hosted::SampleServerConfig::default()
+            },
+        )
+        .expect("start configured lease sample");
+        let sock_mode = fs::metadata(&sock_path)
+            .expect("sock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            sock_mode, 0o600,
+            "hosted lease socket must enforce 0600 permissions"
+        );
+        let store_mode = fs::metadata(&store_path)
+            .expect("store metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            store_mode, 0o600,
+            "durable store holding session_secret must enforce 0600 permissions"
+        );
+        drop(_guard);
+
+        // Tamper a valid re-checksummed store with epoch=0, invalid handoff, and dangling by_path.
+        let raw_store = fs::read_to_string(&store_path).expect("read store");
+        let parsed = parse_json(raw_store.trim()).expect("parse store");
+        let base_state = parsed.get("state").expect("state object").clone();
+        let write_signed = |name: &str, state_val: nervec::json::JsonValue| -> std::path::PathBuf {
+            let sum = nervec::sha256::sha256_hex(state_val.to_canonical_string().as_bytes());
+            let mut wrapper = std::collections::BTreeMap::new();
+            wrapper.insert("version".into(), nervec::json::JsonValue::Int(1));
+            wrapper.insert("checksum".into(), nervec::json::JsonValue::Str(sum));
+            wrapper.insert("state".into(), state_val);
+            let p = sec_dir.join(name);
+            fs::write(
+                &p,
+                format!("{}\n", nervec::json::JsonValue::Object(wrapper).to_canonical_string()),
+            )
+            .expect("write tampered store");
+            p
+        };
+
+        let mut bad_epoch = base_state.clone();
+        if let nervec::json::JsonValue::Object(ref mut m) = bad_epoch {
+            m.insert("epoch".into(), nervec::json::JsonValue::Str("0".into()));
+            m.insert(
+                "embedding".into(),
+                nervec::json::JsonValue::Str("Simulated".into()),
+            );
+        }
+        assert!(
+            nervec::hosted::LabTransport::load_from_store(&write_signed("bad-epoch.json", bad_epoch))
+                .is_err(),
+            "load_store must reject epoch == 0"
+        );
+
+        let mut bad_bypath = base_state;
+        if let nervec::json::JsonValue::Object(ref mut m) = bad_bypath {
+            m.insert(
+                "embedding".into(),
+                nervec::json::JsonValue::Str("Simulated".into()),
+            );
+            let mut bp = std::collections::BTreeMap::new();
+            bp.insert(
+                "src/ghost".into(),
+                nervec::json::JsonValue::Str("lease-missing".into()),
+            );
+            m.insert("by_path".into(), nervec::json::JsonValue::Object(bp));
+        }
+        assert!(
+            nervec::hosted::LabTransport::load_from_store(&write_signed(
+                "bad-bypath.json",
+                bad_bypath
+            ))
+            .is_err(),
+            "load_store must reject dangling by_path lease reference"
+        );
+        let _ = fs::remove_dir_all(&sec_dir);
+    }
 }
 
 /// fos-6s70x: `nervec fos-workspace-self-test` drives the schema-driven `fos`

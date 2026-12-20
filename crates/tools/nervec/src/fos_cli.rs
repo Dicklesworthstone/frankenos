@@ -2147,10 +2147,27 @@ impl FosRuntime {
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let is_live_mutation = spec.effect != "R0" && !dry_run;
         if let Err(e) = stream
             .write_all(wire_line.as_bytes())
             .and_then(|()| stream.flush())
         {
+            if is_live_mutation {
+                return self.err_reply(
+                    11,
+                    "OUTCOME_UNKNOWN",
+                    "unknown_outcome",
+                    &format!(
+                        "write interrupted while transmitting live mutation ({e}); reconcile by saved key"
+                    ),
+                    &spec.interface,
+                    "unknown",
+                    false,
+                    "Query operation status by saved key before retrying",
+                    format,
+                    meta_full,
+                );
+            }
             return self.err_reply(
                 7,
                 "TRANSPORT_WRITE_FAILED",
@@ -2165,7 +2182,6 @@ impl FosRuntime {
             );
         }
 
-        let is_live_mutation = spec.effect != "R0" && !dry_run;
         let mut reader = BufReader::new(stream);
         let mut reply_line = String::new();
         const MAX_DYNAMIC_REPLY_BYTES: u64 = 1_048_576;
