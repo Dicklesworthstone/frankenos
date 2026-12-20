@@ -1076,6 +1076,7 @@ struct ParsedModDecl {
     in_cfg_test: bool,
     line: u64,
     enclosing_mod_depth: usize,
+    inline_mod_path: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1086,6 +1087,7 @@ struct ParsedExternCrate {
     cfg_gate: Option<String>,
     in_cfg_test: bool,
     line: u64,
+    inline_mod_path: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1098,6 +1100,7 @@ struct ParsedUseItem {
     cfg_gate: Option<String>,
     in_cfg_test: bool,
     line: u64,
+    inline_mod_path: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1107,6 +1110,7 @@ struct ParsedQualifiedPath {
     cfg_gate: Option<String>,
     in_cfg_test: bool,
     line: u64,
+    inline_mod_path: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1249,6 +1253,9 @@ fn is_scannable_expr_macro(name: &str) -> bool {
     matches!(
         name,
         "cfg_if"
+            | "asm"
+            | "global_asm"
+            | "naked_asm"
             | "vec"
             | "format"
             | "format_args"
@@ -1304,6 +1311,7 @@ fn parse_use_tree(
     cfg_gate: &Option<String>,
     in_cfg_test: bool,
     line: u64,
+    inline_mod_path: &[String],
     out: &mut Vec<ParsedUseItem>,
 ) -> usize {
     let mut local_leading = leading_colons;
@@ -1337,6 +1345,7 @@ fn parse_use_tree(
                     cfg_gate: cfg_gate.clone(),
                     in_cfg_test,
                     line,
+                    inline_mod_path: inline_mod_path.to_vec(),
                 });
                 return pos;
             }
@@ -1355,6 +1364,7 @@ fn parse_use_tree(
                         cfg_gate,
                         in_cfg_test,
                         line,
+                        inline_mod_path,
                         out,
                     );
                     if matches!(
@@ -1422,6 +1432,7 @@ fn parse_use_tree(
                         cfg_gate: cfg_gate.clone(),
                         in_cfg_test,
                         line,
+                        inline_mod_path: inline_mod_path.to_vec(),
                     });
                 }
                 return pos;
@@ -1435,7 +1446,7 @@ fn parse_use_tree(
 struct ScopeEntry {
     cfg_gate: Option<String>,
     in_cfg_test: bool,
-    is_mod_scope: bool,
+    mod_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1483,7 +1494,7 @@ fn active_cfg(
 fn extract_file_facts(source: &str) -> FileFacts {
     let tokens = tokenize_rust(source);
     let mut facts = FileFacts::default();
-    extract_tokens_facts(&tokens, None, false, 0, 0, &mut facts);
+    extract_tokens_facts(&tokens, None, false, &[], 0, &mut facts);
     facts
 }
 
@@ -1549,18 +1560,70 @@ fn extract_cfg_attr_paths(inner: &[Token], out: &mut Vec<String>, depth: usize) 
     }
 }
 
+fn current_inline_mod_path(base_mod_path: &[String], scopes: &[ScopeEntry]) -> Vec<String> {
+    let mut path = base_mod_path.to_vec();
+    for s in scopes {
+        if let Some(name) = &s.mod_name {
+            path.push(name.clone());
+        }
+    }
+    path
+}
+
+fn effective_module_path(file_module_path: &str, inline_mod_path: &[String]) -> String {
+    let mut out = if file_module_path.is_empty() {
+        "crate".to_owned()
+    } else {
+        file_module_path.to_owned()
+    };
+    for seg in inline_mod_path {
+        out.push_str("::");
+        out.push_str(seg);
+    }
+    out
+}
+
+fn export_mod_prefix(own_ident: &str, eff_mod: &str) -> String {
+    if eff_mod == "crate" || eff_mod.is_empty() {
+        own_ident.to_owned()
+    } else if let Some(rest) = eff_mod.strip_prefix("crate::") {
+        format!("{own_ident}::{rest}")
+    } else {
+        format!("{own_ident}::{eff_mod}")
+    }
+}
+
+type ScopedLocalMods = BTreeMap<String, BTreeSet<String>>;
+
+fn is_scoped_local_mod(
+    local_mods_by_scope: &ScopedLocalMods,
+    eff_mod: &str,
+    ident: &str,
+    target: &TargetPlacementUnit,
+) -> bool {
+    if is_std_facade_crate(ident)
+        || is_known_workspace_crate_ident(ident)
+        || target.declared_deps.contains(ident)
+    {
+        return false;
+    }
+    local_mods_by_scope
+        .get(eff_mod)
+        .is_some_and(|mods| mods.contains(ident))
+}
+
 fn extract_tokens_facts(
     tokens: &[Token],
     base_cfg_gate: Option<String>,
     base_in_cfg_test: bool,
-    base_mod_depth: usize,
+    base_mod_path: &[String],
     macro_depth: usize,
     facts: &mut FileFacts,
 ) {
     let mut file_scope = ScopeEntry {
         cfg_gate: base_cfg_gate,
         in_cfg_test: base_in_cfg_test,
-        is_mod_scope: false,
+        mod_name: None,
     };
     let mut scopes: Vec<ScopeEntry> = Vec::new();
     let mut pending_cfgs: Vec<PendingCfg> = Vec::new();
@@ -1679,7 +1742,7 @@ fn extract_tokens_facts(
             scopes.push(ScopeEntry {
                 cfg_gate: gate,
                 in_cfg_test: is_test,
-                is_mod_scope: false,
+                mod_name: None,
             });
             pending_pub = false;
             pending_paths.clear();
@@ -1885,8 +1948,8 @@ fn extract_tokens_facts(
                     ..
                 })
             );
-            let enclosing_mod_depth =
-                base_mod_depth + scopes.iter().filter(|s| s.is_mod_scope).count();
+            let inline_mod_path = current_inline_mod_path(base_mod_path, &scopes);
+            let enclosing_mod_depth = inline_mod_path.len();
             let mut mod_paths = std::mem::take(&mut pending_paths);
             let path_attr = if mod_paths.is_empty() {
                 None
@@ -1894,7 +1957,7 @@ fn extract_tokens_facts(
                 Some(mod_paths.remove(0))
             };
             facts.mods.push(ParsedModDecl {
-                name: mname,
+                name: mname.clone(),
                 is_pub: pending_pub,
                 is_inline,
                 path_attr,
@@ -1903,6 +1966,7 @@ fn extract_tokens_facts(
                 in_cfg_test,
                 line,
                 enclosing_mod_depth,
+                inline_mod_path,
             });
             pending_pub = false;
             let consumed =
@@ -1913,7 +1977,7 @@ fn extract_tokens_facts(
                 scopes.push(ScopeEntry {
                     cfg_gate: gate,
                     in_cfg_test: is_test,
-                    is_mod_scope: true,
+                    mod_name: Some(mname),
                 });
                 i += 3;
             } else {
@@ -1962,6 +2026,7 @@ fn extract_tokens_facts(
                 cfg_gate,
                 in_cfg_test,
                 line,
+                inline_mod_path: current_inline_mod_path(base_mod_path, &scopes),
             });
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             pending_paths.clear();
@@ -1983,6 +2048,7 @@ fn extract_tokens_facts(
         if is_ident(tokens.get(i), "use") {
             let line = tokens[i].line;
             let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
+            let inline_mod_path = current_inline_mod_path(base_mod_path, &scopes);
             let next = parse_use_tree(
                 tokens,
                 i + 1,
@@ -1992,6 +2058,7 @@ fn extract_tokens_facts(
                 &cfg_gate,
                 in_cfg_test,
                 line,
+                &inline_mod_path,
                 &mut facts.uses,
             );
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
@@ -2033,13 +2100,13 @@ fn extract_tokens_facts(
             let line = tokens[i].line;
             let (cfg_gate, in_cfg_test) = active_cfg(&file_scope, &scopes, &pending_cfgs);
             let inner = &tokens[i + 3..close];
-            let cur_mod_depth = base_mod_depth + scopes.iter().filter(|s| s.is_mod_scope).count();
+            let cur_mod_path = current_inline_mod_path(base_mod_path, &scopes);
             record_macro_invocation(
                 mname,
                 inner,
                 cfg_gate,
                 in_cfg_test,
-                cur_mod_depth,
+                &cur_mod_path,
                 macro_depth,
                 line,
                 facts,
@@ -2096,12 +2163,14 @@ fn extract_tokens_facts(
                 }
             }
             let last_seg = segs.last().cloned();
+            let cur_mod_path = current_inline_mod_path(base_mod_path, &scopes);
             facts.qualified_paths.push(ParsedQualifiedPath {
                 leading_colons,
                 segments: segs,
                 cfg_gate: cfg_gate.clone(),
                 in_cfg_test,
                 line,
+                inline_mod_path: cur_mod_path.clone(),
             });
             // Also catch path-qualified macro invocations like `core::include!("...")`
             // or `core::assert_eq!(::fos_nucleus_object::..., 0)`.
@@ -2123,14 +2192,12 @@ fn extract_tokens_facts(
                 && let Some(close) = find_matching_delim(tokens, k + 1)
             {
                 let inner = &tokens[k + 2..close];
-                let cur_mod_depth =
-                    base_mod_depth + scopes.iter().filter(|s| s.is_mod_scope).count();
                 record_macro_invocation(
                     mname,
                     inner,
                     cfg_gate,
                     in_cfg_test,
-                    cur_mod_depth,
+                    &cur_mod_path,
                     macro_depth,
                     line,
                     facts,
@@ -2180,7 +2247,7 @@ fn record_macro_invocation(
     inner: &[Token],
     cfg_gate: Option<String>,
     in_cfg_test: bool,
-    cur_mod_depth: usize,
+    cur_mod_path: &[String],
     macro_depth: usize,
     line: u64,
     facts: &mut FileFacts,
@@ -2207,7 +2274,7 @@ fn record_macro_invocation(
                 inner,
                 cfg_gate,
                 in_cfg_test,
-                cur_mod_depth,
+                cur_mod_path,
                 macro_depth + 1,
                 facts,
             );
@@ -2725,42 +2792,94 @@ fn relative_kernel_misplaced_candidate<'a>(
     }
 }
 
-/// Resolve a chain of `pub use` / alias mappings up to 16 hops (cycle-safe).
-fn resolve_transitive_path(
+/// Resolve chains of `pub use`, glob re-exports (`pub use foo::*;`), and alias mappings
+/// up to 16 hops (cycle-safe, bounded expansion).
+fn resolve_transitive_paths(
     initial: &[String],
+    include_self_glob: bool,
     export_map: &BTreeMap<String, Vec<String>>,
-) -> Option<Vec<String>> {
-    let mut cur = initial.to_vec();
+    glob_map: &BTreeMap<String, Vec<Vec<String>>>,
+) -> Vec<Vec<String>> {
+    let mut queue = std::collections::VecDeque::new();
     let mut visited = BTreeSet::new();
-    let mut resolved_any = false;
-    for _ in 0..16 {
-        let key_full = cur.join("::");
-        if !visited.insert(key_full.clone()) {
-            break;
-        }
-        if let Some(target) = export_map.get(&key_full) {
-            cur = target.clone();
-            resolved_any = true;
+    let mut resolved = Vec::new();
+    let init_key = initial.join("::");
+    visited.insert(init_key);
+    queue.push_back((initial.to_vec(), 0usize));
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= 16 || resolved.len() >= 32 {
             continue;
         }
-        // Prefix replacement: if `a::b` maps to `x::y`, then `a::b::c` maps to `x::y::c`.
-        let mut matched = false;
-        for split in (1..cur.len()).rev() {
-            let prefix_key = cur[..split].join("::");
-            if let Some(target) = export_map.get(&prefix_key) {
-                let mut next = target.clone();
-                next.extend_from_slice(&cur[split..]);
-                cur = next;
-                resolved_any = true;
-                matched = true;
-                break;
+        let mut nexts: Vec<Vec<String>> = Vec::new();
+        let key_full = cur.join("::");
+        if let Some(target) = export_map.get(&key_full) {
+            nexts.push(target.clone());
+        } else {
+            for split in (1..cur.len()).rev() {
+                let prefix_key = cur[..split].join("::");
+                if let Some(target) = export_map.get(&prefix_key) {
+                    let mut next = target.clone();
+                    next.extend_from_slice(&cur[split..]);
+                    nexts.push(next);
+                    break;
+                }
             }
         }
-        if !matched {
-            break;
+        for split in (1..cur.len()).rev() {
+            let prefix_key = cur[..split].join("::");
+            if let Some(targets) = glob_map.get(&prefix_key) {
+                for target in targets {
+                    let mut next = target.clone();
+                    next.extend_from_slice(&cur[split..]);
+                    nexts.push(next);
+                }
+            }
+        }
+        if include_self_glob && let Some(targets) = glob_map.get(&key_full) {
+            for target in targets {
+                nexts.push(target.clone());
+            }
+        }
+        for next in nexts {
+            let nk = next.join("::");
+            if visited.insert(nk) {
+                resolved.push(next.clone());
+                if resolved.len() >= 32 {
+                    break;
+                }
+                queue.push_back((next, depth + 1));
+            }
         }
     }
-    if resolved_any { Some(cur) } else { None }
+    resolved
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_forbidden_transitive(
+    initial: &[String],
+    include_self_glob: bool,
+    export_map: &BTreeMap<String, Vec<String>>,
+    glob_map: &BTreeMap<String, Vec<Vec<String>>>,
+    package: &str,
+    layer: PlacementLayer,
+    own_ident: &str,
+    skip_root: Option<&str>,
+    manifest: &PlacementBoundaryManifest,
+    is_test_target: bool,
+) -> Option<(Vec<String>, PlacementReason, String)> {
+    for candidate in resolve_transitive_paths(initial, include_self_glob, export_map, glob_map) {
+        if let Some(r_root) = candidate.first()
+            && skip_root.is_none_or(|sr| r_root != sr)
+            && !is_relative_root(r_root)
+            && r_root != own_ident
+            && let Err((reason, expected_owner)) =
+                is_layer_import_allowed(package, layer, r_root, manifest, is_test_target)
+        {
+            return Some((candidate, reason, expected_owner));
+        }
+    }
+    None
 }
 
 /// Analyze a set of workspace targets against the independently supplied boundary manifest.
@@ -2782,85 +2901,94 @@ pub fn check_workspace_placement(
     };
 
     // Pass 1: parse all files and construct global cross-crate + intra-crate export/alias maps.
-    let mut parsed_targets: Vec<(Vec<FileFacts>, BTreeSet<String>)> =
+    let mut parsed_targets: Vec<(Vec<FileFacts>, ScopedLocalMods)> =
         Vec::with_capacity(targets.len());
-    // Maps `crate_ident::exported_name` -> target canonical path segments
+    // Maps `crate_ident[::mod]::exported_name` -> target canonical path segments
     let mut global_exports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Maps `crate_ident[::mod]` -> glob re-exported target prefix segments (`pub use target::*;`)
+    let mut global_glob_exports: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
 
     for target in targets {
         let own_ident = crate_ident(&target.package);
         let mut file_facts = Vec::with_capacity(target.files.len());
-        let mut local_mods = BTreeSet::new();
+        let mut local_mods_by_scope: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for file in &target.files {
             report.files_scanned += 1;
             let facts = extract_file_facts(&file.source);
             for m in &facts.mods {
-                local_mods.insert(m.name.clone());
+                if m.in_cfg_test && !target.expanded {
+                    continue;
+                }
+                let scope = effective_module_path(&file.module_path, &m.inline_mod_path);
+                local_mods_by_scope
+                    .entry(scope)
+                    .or_default()
+                    .insert(m.name.clone());
             }
             file_facts.push(facts);
         }
         for (file, facts) in target.files.iter().zip(file_facts.iter()) {
             for ec in &facts.extern_crates {
-                if ec.is_pub {
+                if ec.is_pub && !(ec.in_cfg_test && !target.expanded) {
+                    let eff_mod = effective_module_path(&file.module_path, &ec.inline_mod_path);
+                    let mod_prefix = export_mod_prefix(&own_ident, &eff_mod);
                     let export_name = ec.alias.as_deref().unwrap_or(&ec.crate_name);
                     global_exports.insert(
-                        format!("{own_ident}::{export_name}"),
+                        format!("{mod_prefix}::{export_name}"),
                         vec![ec.crate_name.clone()],
                     );
                 }
             }
             for u in &facts.uses {
-                if u.is_pub && !u.is_glob && !u.segments.is_empty() {
+                if !u.is_pub || u.segments.is_empty() || (u.in_cfg_test && !target.expanded) {
+                    continue;
+                }
+                let eff_mod = effective_module_path(&file.module_path, &u.inline_mod_path);
+                let canonical = if is_relative_root(&u.segments[0]) {
+                    if let Some(norm) = normalize_relative_to_crate(&eff_mod, &u.segments) {
+                        let mut v = vec![own_ident.clone()];
+                        v.extend_from_slice(&norm[1..]);
+                        v
+                    } else {
+                        u.segments.clone()
+                    }
+                } else if !u.leading_colons
+                    && is_scoped_local_mod(&local_mods_by_scope, &eff_mod, &u.segments[0], target)
+                {
+                    let mut v = vec![own_ident.clone()];
+                    for p in module_path_parts(&eff_mod) {
+                        v.push(p.to_owned());
+                    }
+                    v.extend_from_slice(&u.segments);
+                    v
+                } else {
+                    u.segments.clone()
+                };
+                let mod_prefix = export_mod_prefix(&own_ident, &eff_mod);
+                if u.is_glob {
+                    let entry = global_glob_exports.entry(mod_prefix).or_default();
+                    if !entry.contains(&canonical) {
+                        entry.push(canonical);
+                    }
+                } else {
                     let export_name = u
                         .alias
                         .as_deref()
                         .or_else(|| u.segments.last().map(String::as_str))
                         .unwrap_or("");
                     if !export_name.is_empty() {
-                        let canonical = if is_relative_root(&u.segments[0]) {
-                            if let Some(norm) =
-                                normalize_relative_to_crate(&file.module_path, &u.segments)
-                            {
-                                let mut v = vec![own_ident.clone()];
-                                v.extend_from_slice(&norm[1..]);
-                                v
-                            } else {
-                                u.segments.clone()
-                            }
-                        } else if !u.leading_colons && local_mods.contains(&u.segments[0]) {
-                            let mut v = vec![own_ident.clone()];
-                            for p in module_path_parts(&file.module_path) {
-                                v.push(p.to_owned());
-                            }
-                            v.extend_from_slice(&u.segments);
-                            v
-                        } else {
-                            u.segments.clone()
-                        };
-                        let mod_prefix =
-                            if file.module_path == "crate" || file.module_path.is_empty() {
-                                own_ident.clone()
-                            } else if let Some(rest) = file.module_path.strip_prefix("crate::") {
-                                format!("{own_ident}::{rest}")
-                            } else {
-                                format!("{own_ident}::{}", file.module_path)
-                            };
-                        global_exports
-                            .insert(format!("{mod_prefix}::{export_name}"), canonical.clone());
-                        if file.module_path == "crate" || file.module_path.is_empty() {
-                            global_exports.insert(format!("{own_ident}::{export_name}"), canonical);
-                        }
+                        global_exports.insert(format!("{mod_prefix}::{export_name}"), canonical);
                     }
                 }
             }
         }
-        parsed_targets.push((file_facts, local_mods));
+        parsed_targets.push((file_facts, local_mods_by_scope));
     }
 
     // Pass 2: validate every target, file, module, import, re-export, qualified path, and macro.
     let mut seen_kernel_mods: BTreeSet<(String, String, ModuleClass)> = BTreeSet::new();
 
-    for (target, (all_facts, local_mods)) in targets.iter().zip(parsed_targets.iter()) {
+    for (target, (all_facts, local_mods_by_scope)) in targets.iter().zip(parsed_targets.iter()) {
         let layer = classify_layer(&target.package);
         let own_ident = crate_ident(&target.package);
         let is_test_target = matches!(target.target_kind.as_str(), "test" | "bench" | "example")
@@ -2870,37 +2998,55 @@ pub fn check_workspace_placement(
         // Build per-target intra-crate alias & export map so cross-module re-exports within
         // the same target (e.g. `mod bridge { pub use fos_nucleus_object as hidden; }`) resolve!
         let mut target_exports = global_exports.clone();
+        let mut target_glob_exports = global_glob_exports.clone();
         for (file, facts) in target.files.iter().zip(all_facts.iter()) {
-            let mod_prefix = if file.module_path == "crate" || file.module_path.is_empty() {
-                "crate".to_owned()
-            } else {
-                file.module_path.clone()
-            };
             for ec in &facts.extern_crates {
+                if ec.in_cfg_test && !target.expanded {
+                    continue;
+                }
+                let eff_mod = effective_module_path(&file.module_path, &ec.inline_mod_path);
                 if let Some(a) = &ec.alias {
                     target_exports.insert(a.clone(), vec![ec.crate_name.clone()]);
                     target_exports.insert(format!("crate::{a}"), vec![ec.crate_name.clone()]);
-                    target_exports
-                        .insert(format!("{mod_prefix}::{a}"), vec![ec.crate_name.clone()]);
+                    target_exports.insert(format!("{eff_mod}::{a}"), vec![ec.crate_name.clone()]);
+                    if let Some(short_mod) = eff_mod.strip_prefix("crate::") {
+                        target_exports
+                            .insert(format!("{short_mod}::{a}"), vec![ec.crate_name.clone()]);
+                    }
                 }
             }
             for u in &facts.uses {
-                if !u.is_glob && !u.segments.is_empty() {
+                if u.segments.is_empty() || (u.in_cfg_test && !target.expanded) {
+                    continue;
+                }
+                let eff_mod = effective_module_path(&file.module_path, &u.inline_mod_path);
+                let target_segs = if is_relative_root(&u.segments[0]) {
+                    normalize_relative_to_crate(&eff_mod, &u.segments)
+                        .unwrap_or_else(|| u.segments.clone())
+                } else {
+                    u.segments.clone()
+                };
+                if u.is_glob {
+                    let entry = target_glob_exports.entry(eff_mod.clone()).or_default();
+                    if !entry.contains(&target_segs) {
+                        entry.push(target_segs.clone());
+                    }
+                    if let Some(short_mod) = eff_mod.strip_prefix("crate::") {
+                        let short_entry =
+                            target_glob_exports.entry(short_mod.to_owned()).or_default();
+                        if !short_entry.contains(&target_segs) {
+                            short_entry.push(target_segs);
+                        }
+                    }
+                } else {
                     let exported = u
                         .alias
                         .as_deref()
                         .or_else(|| u.segments.last().map(String::as_str))
                         .unwrap_or("");
                     if !exported.is_empty() {
-                        let target_segs = if is_relative_root(&u.segments[0]) {
-                            normalize_relative_to_crate(&file.module_path, &u.segments)
-                                .unwrap_or_else(|| u.segments.clone())
-                        } else {
-                            u.segments.clone()
-                        };
-                        target_exports
-                            .insert(format!("{mod_prefix}::{exported}"), target_segs.clone());
-                        if let Some(short_mod) = mod_prefix.strip_prefix("crate::") {
+                        target_exports.insert(format!("{eff_mod}::{exported}"), target_segs.clone());
+                        if let Some(short_mod) = eff_mod.strip_prefix("crate::") {
                             target_exports
                                 .insert(format!("{short_mod}::{exported}"), target_segs.clone());
                         }
@@ -3224,6 +3370,7 @@ pub fn check_workspace_placement(
                 }
                 let root = u.segments[0].as_str();
                 let full_path = u.segments.join("::");
+                let eff_mod = effective_module_path(&file.module_path, &u.inline_mod_path);
 
                 // Case 3a: intra-crate `use crate::/self::/super::<mod>::...` inside a kernel crate or Graft!
                 if is_relative_root(root) {
@@ -3231,7 +3378,7 @@ pub fn check_workspace_placement(
                         && let Some(submod) = relative_kernel_misplaced_candidate(
                             manifest,
                             &target.package,
-                            &file.module_path,
+                            &eff_mod,
                             &u.segments,
                         )
                     {
@@ -3274,20 +3421,20 @@ pub fn check_workspace_placement(
                     }
                     // Transitive intra-crate alias resolution (e.g. `use crate::bridge::HiddenKernel;`
                     // or `use super::bridge::HiddenKernel;`)
-                    let normalized = normalize_relative_to_crate(&file.module_path, &u.segments);
+                    let normalized = normalize_relative_to_crate(&eff_mod, &u.segments);
                     let lookup = normalized.as_deref().unwrap_or(&u.segments);
-                    if let Some(resolved) = resolve_transitive_path(lookup, &target_exports)
-                        && let Some(r_root) = resolved.first()
-                        && !is_relative_root(r_root)
-                        && r_root != &own_ident
-                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
-                            &target.package,
-                            layer,
-                            r_root,
-                            manifest,
-                            is_test_target,
-                        )
-                    {
+                    if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
+                        lookup,
+                        u.is_glob,
+                        &target_exports,
+                        &target_glob_exports,
+                        &target.package,
+                        layer,
+                        &own_ident,
+                        None,
+                        manifest,
+                        is_test_target,
+                    ) {
                         let effective_reason = match reason {
                             PlacementReason::GraftPrivateKernelImport
                             | PlacementReason::GraftAmbientAllocation => reason,
@@ -3314,20 +3461,40 @@ pub fn check_workspace_placement(
                     continue;
                 }
 
-                // Case 3b: `use <local_mod>::...` — check transitive re-export!
-                if !u.leading_colons && local_mods.contains(root) {
-                    if let Some(resolved) = resolve_transitive_path(&u.segments, &target_exports)
-                        && let Some(r_root) = resolved.first()
-                        && !is_relative_root(r_root)
-                        && r_root != &own_ident
-                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                // Case 3b: `use <local_mod>::...` — only match a non-test direct child module
+                // in the current scope that does not shadow std/workspace/declared external crates!
+                if !u.leading_colons
+                    && is_scoped_local_mod(local_mods_by_scope, &eff_mod, root, target)
+                {
+                    let mut scoped_lookup: Vec<String> =
+                        eff_mod.split("::").map(ToOwned::to_owned).collect();
+                    scoped_lookup.extend_from_slice(&u.segments);
+                    if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
+                        &scoped_lookup,
+                        u.is_glob,
+                        &target_exports,
+                        &target_glob_exports,
+                        &target.package,
+                        layer,
+                        &own_ident,
+                        None,
+                        manifest,
+                        is_test_target,
+                    )
+                    .or_else(|| {
+                        find_forbidden_transitive(
+                            &u.segments,
+                            u.is_glob,
+                            &target_exports,
+                            &target_glob_exports,
                             &target.package,
                             layer,
-                            r_root,
+                            &own_ident,
+                            None,
                             manifest,
                             is_test_target,
                         )
-                    {
+                    }) {
                         let effective_reason = match reason {
                             PlacementReason::GraftPrivateKernelImport
                             | PlacementReason::GraftAmbientAllocation => reason,
@@ -3382,7 +3549,7 @@ pub fn check_workspace_placement(
                         v.extend_from_slice(&effective_segs[1..]);
                         Some(v)
                     } else {
-                        normalize_relative_to_crate(&file.module_path, effective_segs)
+                        normalize_relative_to_crate(&eff_mod, effective_segs)
                     };
                     let lookup = crate_form.as_deref().unwrap_or(effective_segs);
                     if is_production_kernel
@@ -3390,7 +3557,7 @@ pub fn check_workspace_placement(
                         && let Some(submod) = relative_kernel_misplaced_candidate(
                             manifest,
                             &target.package,
-                            &file.module_path,
+                            &eff_mod,
                             lookup,
                         )
                     {
@@ -3431,20 +3598,32 @@ pub fn check_workspace_placement(
                             continue;
                         }
                     }
-                    let resolved = resolve_transitive_path(lookup, &target_exports)
-                        .or_else(|| resolve_transitive_path(effective_segs, &target_exports));
-                    if let Some(resolved) = resolved
-                        && let Some(r_root) = resolved.first()
-                        && !is_relative_root(r_root)
-                        && r_root != &own_ident
-                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                    if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
+                        lookup,
+                        u.is_glob,
+                        &target_exports,
+                        &target_glob_exports,
+                        &target.package,
+                        layer,
+                        &own_ident,
+                        None,
+                        manifest,
+                        is_test_target,
+                    )
+                    .or_else(|| {
+                        find_forbidden_transitive(
+                            effective_segs,
+                            u.is_glob,
+                            &target_exports,
+                            &target_glob_exports,
                             &target.package,
                             layer,
-                            r_root,
+                            &own_ident,
+                            None,
                             manifest,
                             is_test_target,
                         )
-                    {
+                    }) {
                         let effective_reason = match reason {
                             PlacementReason::GraftPrivateKernelImport
                             | PlacementReason::GraftAmbientAllocation => reason,
@@ -3472,19 +3651,18 @@ pub fn check_workspace_placement(
                 }
 
                 // Check 1: Cross-crate transitive re-export (e.g. `use helper_svc::LeakedKernelObj;`)
-                if let Some(trans) = resolve_transitive_path(effective_segs, &target_exports)
-                    && let Some(t_root) = trans.first()
-                    && t_root != eff_root
-                    && !is_relative_root(t_root)
-                    && t_root != &own_ident
-                    && let Err((reason, expected_owner)) = is_layer_import_allowed(
-                        &target.package,
-                        layer,
-                        t_root,
-                        manifest,
-                        is_test_target,
-                    )
-                {
+                if let Some((trans, reason, expected_owner)) = find_forbidden_transitive(
+                    effective_segs,
+                    u.is_glob,
+                    &target_exports,
+                    &target_glob_exports,
+                    &target.package,
+                    layer,
+                    &own_ident,
+                    Some(eff_root),
+                    manifest,
+                    is_test_target,
+                ) {
                     let final_reason = if u.is_pub && layer == PlacementLayer::ServiceOrTool {
                         PlacementReason::ForbiddenServiceReexport
                     } else if matches!(
@@ -3663,6 +3841,7 @@ pub fn check_workspace_placement(
                     continue;
                 }
                 let root = qp.segments[0].as_str();
+                let eff_mod = effective_module_path(&file.module_path, &qp.inline_mod_path);
 
                 // Inline `crate::/self::/super::...` inside a kernel crate or transitive intra-crate alias
                 if is_relative_root(root) {
@@ -3670,7 +3849,7 @@ pub fn check_workspace_placement(
                         && let Some(submod) = relative_kernel_misplaced_candidate(
                             manifest,
                             &target.package,
-                            &file.module_path,
+                            &eff_mod,
                             &qp.segments,
                         )
                     {
@@ -3711,20 +3890,20 @@ pub fn check_workspace_placement(
                             continue;
                         }
                     }
-                    let normalized = normalize_relative_to_crate(&file.module_path, &qp.segments);
+                    let normalized = normalize_relative_to_crate(&eff_mod, &qp.segments);
                     let lookup = normalized.as_deref().unwrap_or(&qp.segments);
-                    if let Some(resolved) = resolve_transitive_path(lookup, &target_exports)
-                        && let Some(r_root) = resolved.first()
-                        && !is_relative_root(r_root)
-                        && r_root != &own_ident
-                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
-                            &target.package,
-                            layer,
-                            r_root,
-                            manifest,
-                            is_test_target,
-                        )
-                    {
+                    if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
+                        lookup,
+                        false,
+                        &target_exports,
+                        &target_glob_exports,
+                        &target.package,
+                        layer,
+                        &own_ident,
+                        None,
+                        manifest,
+                        is_test_target,
+                    ) {
                         let effective_reason = match reason {
                             PlacementReason::GraftPrivateKernelImport
                             | PlacementReason::GraftAmbientAllocation => reason,
@@ -3753,42 +3932,61 @@ pub fn check_workspace_placement(
 
                 // Inline `<local_mod>::...` transitive re-export check (e.g. `bridge::hidden::Obj::new()`)
                 if !qp.leading_colons
-                    && local_mods.contains(root)
-                    && let Some(resolved) = resolve_transitive_path(&qp.segments, &target_exports)
-                    && let Some(r_root) = resolved.first()
-                    && !is_relative_root(r_root)
-                    && r_root != &own_ident
-                    && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                    && is_scoped_local_mod(local_mods_by_scope, &eff_mod, root, target)
+                {
+                    let mut scoped_lookup: Vec<String> =
+                        eff_mod.split("::").map(ToOwned::to_owned).collect();
+                    scoped_lookup.extend_from_slice(&qp.segments);
+                    if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
+                        &scoped_lookup,
+                        false,
+                        &target_exports,
+                        &target_glob_exports,
                         &target.package,
                         layer,
-                        r_root,
+                        &own_ident,
+                        None,
                         manifest,
                         is_test_target,
                     )
-                {
-                    let effective_reason = match reason {
-                        PlacementReason::GraftPrivateKernelImport
-                        | PlacementReason::GraftAmbientAllocation => reason,
-                        _ => PlacementReason::TransitiveForbiddenImport,
-                    };
-                    push_record(
-                        file,
-                        qp.line,
-                        "qualified_path_transitive",
-                        format!(
-                            "{}->{} (via {})",
-                            target.package,
-                            resolved.join("::"),
-                            qp.segments.join("::")
-                        ),
-                        None,
-                        false,
-                        qp.cfg_gate.clone(),
-                        qp.in_cfg_test,
-                        expected_owner,
-                        Some(effective_reason),
-                    );
-                    continue;
+                    .or_else(|| {
+                        find_forbidden_transitive(
+                            &qp.segments,
+                            false,
+                            &target_exports,
+                            &target_glob_exports,
+                            &target.package,
+                            layer,
+                            &own_ident,
+                            None,
+                            manifest,
+                            is_test_target,
+                        )
+                    }) {
+                        let effective_reason = match reason {
+                            PlacementReason::GraftPrivateKernelImport
+                            | PlacementReason::GraftAmbientAllocation => reason,
+                            _ => PlacementReason::TransitiveForbiddenImport,
+                        };
+                        push_record(
+                            file,
+                            qp.line,
+                            "qualified_path_transitive",
+                            format!(
+                                "{}->{} (via {})",
+                                target.package,
+                                resolved.join("::"),
+                                qp.segments.join("::")
+                            ),
+                            None,
+                            false,
+                            qp.cfg_gate.clone(),
+                            qp.in_cfg_test,
+                            expected_owner,
+                            Some(effective_reason),
+                        );
+                        continue;
+                    }
                 }
 
                 // Resolve alias or check leading `::` / known workspace crate / Graft ambient alloc
@@ -3809,23 +4007,35 @@ pub fn check_workspace_placement(
                         v.extend_from_slice(&eff[1..]);
                         Some(v)
                     } else {
-                        normalize_relative_to_crate(&file.module_path, eff)
+                        normalize_relative_to_crate(&eff_mod, eff)
                     };
                     let lookup = crate_form.as_deref().unwrap_or(eff);
-                    let resolved = resolve_transitive_path(lookup, &target_exports)
-                        .or_else(|| resolve_transitive_path(eff, &target_exports));
-                    if let Some(resolved) = resolved
-                        && let Some(r_root) = resolved.first()
-                        && !is_relative_root(r_root)
-                        && r_root != &own_ident
-                        && let Err((reason, expected_owner)) = is_layer_import_allowed(
+                    if let Some((resolved, reason, expected_owner)) = find_forbidden_transitive(
+                        lookup,
+                        false,
+                        &target_exports,
+                        &target_glob_exports,
+                        &target.package,
+                        layer,
+                        &own_ident,
+                        None,
+                        manifest,
+                        is_test_target,
+                    )
+                    .or_else(|| {
+                        find_forbidden_transitive(
+                            eff,
+                            false,
+                            &target_exports,
+                            &target_glob_exports,
                             &target.package,
                             layer,
-                            r_root,
+                            &own_ident,
+                            None,
                             manifest,
                             is_test_target,
                         )
-                    {
+                    }) {
                         let effective_reason = match reason {
                             PlacementReason::GraftPrivateKernelImport
                             | PlacementReason::GraftAmbientAllocation => reason,
@@ -3854,19 +4064,18 @@ pub fn check_workspace_placement(
 
                 // Cross-crate transitive re-export via inline qualified path
                 // (e.g. `fos_svc_helper::PublicCap::new()` without any `use` item)
-                if let Some(trans) = resolve_transitive_path(eff, &target_exports)
-                    && let Some(t_root) = trans.first()
-                    && t_root != eff_root
-                    && !is_relative_root(t_root)
-                    && t_root != &own_ident
-                    && let Err((reason, expected_owner)) = is_layer_import_allowed(
-                        &target.package,
-                        layer,
-                        t_root,
-                        manifest,
-                        is_test_target,
-                    )
-                {
+                if let Some((trans, reason, expected_owner)) = find_forbidden_transitive(
+                    eff,
+                    false,
+                    &target_exports,
+                    &target_glob_exports,
+                    &target.package,
+                    layer,
+                    &own_ident,
+                    Some(eff_root),
+                    manifest,
+                    is_test_target,
+                ) {
                     let final_reason = match reason {
                         PlacementReason::GraftPrivateKernelImport
                         | PlacementReason::GraftAmbientAllocation => reason,
@@ -4072,7 +4281,9 @@ pub fn check_workspace_placement(
                             && ident.chars().next().is_some_and(|c| c.is_ascii_lowercase())
                             && !is_std_facade_crate(ident)
                             && !is_relative_root(ident)
-                            && !local_mods.contains(ident)
+                            && !local_mods_by_scope
+                                .values()
+                                .any(|mods| mods.contains(ident))
                             && !matches!(
                                 ident.as_str(),
                                 "pub"
