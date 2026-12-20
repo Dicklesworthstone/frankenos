@@ -926,6 +926,52 @@ fn fos_tv9_no_reuse_before_the_last_pre_retire_guard_leaves() {
             actual_gen: token + 1,
         })
     );
+
+    // Concurrent 3-thread weak-memory regression: a post-retire reader racing
+    // against reclaim + cross-thread republish must never observe the new
+    // generation's payload (or zeroed reclaim sentinel) under the old token.
+    for round in 0u64..8 {
+        let orig = ORIGINAL + round;
+        let reused = REUSED + round;
+        let dom = Arc::new(EpochDomain::try_new(2, 1).expect("domain"));
+        let tok = dom.publish_slot(0, orig, &NoopYield).expect("publish");
+        let mut rqueue = ReclaimQueue::new();
+        let mut b = AllocBudget::unlimited();
+        rqueue
+            .retire(&dom, 0, tok, &mut b, &NoopYield)
+            .expect("retire");
+        let reader_guard = dom.pin(0, &NoopYield).expect("post-retire pin");
+
+        let d_rec = Arc::clone(&dom);
+        let reclaimer = thread::spawn(move || rqueue.try_reclaim(&d_rec, &NoopYield));
+
+        let d_pub = Arc::clone(&dom);
+        let republisher = thread::spawn(move || {
+            loop {
+                match d_pub.publish_slot(0, reused, &NoopYield) {
+                    Ok(gen_id) => break gen_id,
+                    Err(SyncError::SlotNotLive { .. }) => thread::yield_now(),
+                    Err(other) => panic!("unexpected publish_slot error: {other:?}"),
+                }
+            }
+        });
+
+        for _ in 0..4 {
+            match reader_guard.read_slot(0, tok) {
+                Ok(val) => assert_eq!(
+                    val, orig,
+                    "post-read validation leaked foreign payload {val:#x} under old token {tok}"
+                ),
+                Err(SyncError::UseAfterReclaim { .. } | SyncError::StaleGeneration { .. }) => {}
+                Err(other) => panic!("unexpected read_slot error: {other:?}"),
+            }
+            thread::yield_now();
+        }
+
+        assert_eq!(reclaimer.join().expect("join reclaimer"), 1);
+        assert_eq!(republisher.join().expect("join republisher"), tok + 1);
+        drop(reader_guard);
+    }
 }
 
 /// `fos-pkf`: a cancel requested inside a protected section is recorded at once but

@@ -613,7 +613,10 @@ impl EpochDomain {
                 Ordering::Relaxed,
             )
             .map_err(|_| SyncError::SlotNotLive { slot: slot_idx })?;
-        self.slot_payloads[slot_idx].store(payload, Ordering::Relaxed);
+        // Release pairs with read_slot_pinned's post-read Acquire fence so a
+        // reader observing the republished payload cannot validate against a
+        // stale prior-generation slot_meta load under weak memory ordering.
+        self.slot_payloads[slot_idx].store(payload, Ordering::Release);
         hook.yield_at("epoch_publish_slot");
         self.slot_meta[slot_idx].store(pack_slot_meta(SLOT_LIVE, generation), Ordering::Release);
         Ok(generation)
@@ -749,7 +752,7 @@ impl EpochDomain {
             return ReclaimOutcome::PermanentlyRetired;
         }
         fence(Ordering::SeqCst);
-        self.slot_payloads[slot_idx].store(0, Ordering::Relaxed);
+        self.slot_payloads[slot_idx].store(0, Ordering::Release);
         meta_atom.store(
             pack_slot_meta(SLOT_FREE, expected_gen + 1),
             Ordering::Release,
