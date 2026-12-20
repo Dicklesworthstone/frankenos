@@ -196,10 +196,13 @@ impl MonotonicClock {
                         return Err(TimeError::InvalidCalibrationSample);
                     }
                     let lapic_hz = sample.compute_local_hz()?;
-                    let cnt_hz = caps
-                        .cpuid_tsc_hz
-                        .filter(|&h| h > 0)
-                        .unwrap_or(sample.ref_hz);
+                    let cnt_hz = if caps.invariant_tsc {
+                        caps.cpuid_tsc_hz
+                            .filter(|&h| h > 0)
+                            .unwrap_or(sample.ref_hz)
+                    } else {
+                        sample.ref_hz
+                    };
                     (ClockSource::X86CalibratedLapicHpet, cnt_hz, lapic_hz)
                 } else if caps.acpi_pm_hz.is_some_and(|h| h > 0) {
                     let sample = lapic_sample.ok_or(TimeError::InvalidCalibrationSample)?;
@@ -207,10 +210,13 @@ impl MonotonicClock {
                         return Err(TimeError::InvalidCalibrationSample);
                     }
                     let lapic_hz = sample.compute_local_hz()?;
-                    let cnt_hz = caps
-                        .cpuid_tsc_hz
-                        .filter(|&h| h > 0)
-                        .unwrap_or(sample.ref_hz);
+                    let cnt_hz = if caps.invariant_tsc {
+                        caps.cpuid_tsc_hz
+                            .filter(|&h| h > 0)
+                            .unwrap_or(sample.ref_hz)
+                    } else {
+                        sample.ref_hz
+                    };
                     (ClockSource::X86CalibratedLapicAcpiPm, cnt_hz, lapic_hz)
                 } else if let Some(pv_hz) = caps.paravirt_hz.filter(|&h| h > 0) {
                     (ClockSource::X86Paravirtual, pv_hz, pv_hz)
@@ -372,7 +378,14 @@ impl WrappingClock {
         bits: u8,
         mut read: impl FnMut() -> (u64, u32),
     ) -> Result<Self, TimeError> {
-        let hz = caps.acpi_pm_hz.ok_or(TimeError::NoTrustedClockSource)?;
+        if caps.isa != Isa::X86_64 {
+            return Err(TimeError::NoTrustedClockSource);
+        }
+        let hz = caps
+            .acpi_pm_hz
+            .filter(|&h| h > 0)
+            .ok_or(TimeError::NoTrustedClockSource)?;
+        let min_ticks = (hz / 100).max(1);
         let mask = if bits >= 32 {
             u64::from(u32::MAX)
         } else {
@@ -383,18 +396,37 @@ impl WrappingClock {
         for _ in 0..CALIBRATION_READS {
             let (cycles, count) = read();
             last = (cycles, u64::from(count.wrapping_sub(start.1)) & mask);
-            if last.1 >= hz / 100 {
+            if last.1 >= min_ticks {
                 break;
             }
         }
-        // A counter that stood still is refused here.
+        if last.0 <= start.0 || last.1 < min_ticks {
+            return Err(TimeError::InvalidCalibrationSample);
+        }
+        // Force ACPI-PM-only calibration so `clock.counter_hz() == hz` and never divides
+        // PM ticks by a TSC/HPET/paravirt rate.
+        let pm_caps = CpuTimerCaps {
+            isa: Isa::X86_64,
+            cpuid_tsc_deadline: false,
+            invariant_tsc: false,
+            cpuid_tsc_hz: None,
+            hpet_hz: None,
+            acpi_pm_hz: Some(hz),
+            paravirt_hz: None,
+            arm_cntfrq_hz: None,
+            provenance: caps.provenance,
+        };
         let sample = CalibrationSample {
             ref_ticks: last.1,
             ref_hz: hz,
-            local_ticks: last.0.saturating_sub(start.0),
+            local_ticks: last.0 - start.0,
         };
+        let mut clock = MonotonicClock::calibrate(1, pm_caps, Some(sample))?;
+        // Seed the monotonic watermark to the calibration endpoint so the first `sample()`
+        // cannot accept a backwards jump or zero out `self.last.1`.
+        let _ = clock.sample(0, last.1)?;
         Ok(Self {
-            clock: MonotonicClock::calibrate(1, caps, Some(sample))?,
+            clock,
             mask,
             start,
             last,
@@ -418,6 +450,12 @@ impl WrappingClock {
         let most = guess + wrap / 2;
         let now = most.checked_sub((most + wrap - low) % wrap);
         let now = u64::try_from(now.ok_or(regressed)?).map_err(|_| TimeError::TimeOutOfRange)?;
+        if now < ticks {
+            return Err(TimeError::ClockRegressed {
+                previous_ticks: ticks,
+                observed_ticks: now,
+            });
+        }
         let time = self.clock.sample(0, now)?;
         self.last = (cycles, now);
         Ok(time)

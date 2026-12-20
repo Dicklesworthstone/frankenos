@@ -326,16 +326,20 @@ impl TypedFramePool {
                 if mapped {
                     return Err(MmError::FrameStillMapped);
                 }
+                let next_gen = generation.checked_add(1).ok_or(MmError::OutOfMemory)?;
                 if let FrameSlotState::Allocated {
                     kind: slot_kind,
+                    generation: slot_gen,
                     zeroed,
                     ..
                 } = &mut self.slots[token.index]
                 {
                     *slot_kind = new_kind;
+                    *slot_gen = next_gen;
                     *zeroed = true;
                 }
                 token.kind = new_kind;
+                token.generation = next_gen;
                 Ok(())
             }
             _ => Err(MmError::StaleToken),
@@ -347,12 +351,17 @@ impl TypedFramePool {
         let slot = self.slots.get_mut(index).ok_or(MmError::StaleToken)?;
         match *slot {
             FrameSlotState::Quarantined { generation: qgen } if qgen == generation => {
-                let next_gen = qgen.wrapping_add(1).max(1);
-                *slot = FrameSlotState::Free {
-                    generation: next_gen,
-                };
                 self.quarantined -= 1;
-                self.available += 1;
+                if let Some(next_gen) = qgen.checked_add(1) {
+                    *slot = FrameSlotState::Free {
+                        generation: next_gen,
+                    };
+                    self.available += 1;
+                } else {
+                    // Saturated generation: retire the slot permanently to prevent ABA revival.
+                    *slot = FrameSlotState::Reserved;
+                    self.total_managed = self.total_managed.saturating_sub(1);
+                }
                 Ok(())
             }
             _ => Err(MmError::StaleToken),
@@ -383,7 +392,12 @@ impl FrameSource for TypedFramePool {
     fn alloc_frame(&mut self, kind: FrameKind) -> Result<FrameToken, MmError> {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if let FrameSlotState::Free { generation } = *slot {
-                let next_gen = generation.wrapping_add(1).max(1);
+                let Some(next_gen) = generation.checked_add(1) else {
+                    *slot = FrameSlotState::Reserved;
+                    self.available -= 1;
+                    self.total_managed = self.total_managed.saturating_sub(1);
+                    continue;
+                };
                 *slot = FrameSlotState::Allocated {
                     kind,
                     generation: next_gen,
@@ -417,12 +431,14 @@ impl FrameSource for TypedFramePool {
                 if mapped {
                     self.slots[token.index] = FrameSlotState::Quarantined { generation };
                     self.quarantined += 1;
-                } else {
-                    let next_gen = generation.wrapping_add(1).max(1);
+                } else if let Some(next_gen) = generation.checked_add(1) {
                     self.slots[token.index] = FrameSlotState::Free {
                         generation: next_gen,
                     };
                     self.available += 1;
+                } else {
+                    self.slots[token.index] = FrameSlotState::Reserved;
+                    self.total_managed = self.total_managed.saturating_sub(1);
                 }
                 Ok(())
             }
@@ -770,6 +786,11 @@ impl KernelSlabHeap {
             }
         };
         let generation = self.next_generation;
+        let Some(next_gen) = generation.checked_add(1) else {
+            let _ = source.release_frame(backing);
+            budget.refund_refill();
+            return Err(MmError::SlabTableFull);
+        };
         let mut new_slab = SlabPage::new(backing, class_idx as u8, generation);
         let Some(slot_idx) = new_slab.claim_free_slot() else {
             // Roll back backing frame AND budget if page cannot hold even one slot.
@@ -777,7 +798,7 @@ impl KernelSlabHeap {
             budget.refund_refill();
             return Err(MmError::InvalidGranule);
         };
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation = next_gen;
         new_slab.published = true;
         self.slabs[free_desc] = Some(new_slab);
         self.live_objects += 1;
@@ -958,6 +979,12 @@ impl FrameCensusOracle {
             return Err(MmOracleFault::AvailableCountMismatch {
                 reported: pool.available_frames(),
                 counted_free,
+            });
+        }
+        if counted_quarantined != pool.quarantined_frames() {
+            return Err(MmOracleFault::FrameCountConservationMismatch {
+                expected_total: pool.quarantined_frames(),
+                observed_total: counted_quarantined,
             });
         }
         let observed_total = counted_free + counted_alloc + counted_quarantined;

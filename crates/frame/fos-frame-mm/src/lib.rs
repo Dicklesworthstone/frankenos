@@ -191,6 +191,8 @@ pub struct BootFrames {
     user_run: Cell<Option<u64>>,
     /// The base of each spare run, or zero.
     spares: [Cell<u64>; USER_SPARES],
+    /// Whether [`Self::carve_spares`] has already carved its half-pool quota.
+    spares_carved: bool,
     /// The run no program and no kernel allocation may use (`fos-1njuo`).
     hole: Cell<Option<u64>>,
     audited: bool,
@@ -244,6 +246,7 @@ impl BootFrames {
             heap_start: Cell::new(None),
             user_run: Cell::new(None),
             spares: [const { Cell::new(0) }; USER_SPARES],
+            spares_carved: false,
             hole: Cell::new(None),
             audited: false,
         };
@@ -290,7 +293,8 @@ impl BootFrames {
         if !self.base.is_multiple_of(USER_BYTES) {
             return Err("unaligned_frame_window");
         }
-        let run = (0..self.runs()).rev().find(|&run| self.run_free(run));
+        let first = usize::from(self.base == 0);
+        let run = (first..self.runs()).rev().find(|&run| self.run_free(run));
         let base = self.take_run(run.ok_or("no_user_run")?);
         self.user_run.set(Some(base));
         Ok(())
@@ -372,15 +376,17 @@ impl BootFrames {
     /// first, for the blocks of programs that run or wait (`fos-tak1`). At
     /// least half of the pool stays in it, so a small machine gets fewer.
     pub fn carve_spares(&mut self) {
-        if self.user_run().is_none() || self.available() != self.total {
+        if self.spares_carved || self.user_run().is_none() || self.available() != self.total {
             return;
         }
+        self.spares_carved = true;
+        let first = usize::from(self.base == 0);
         let keep = self.total / 2;
         for slot in 0..USER_SPARES {
             if self.spares[slot].get() != 0 {
                 continue;
             }
-            let Some(run) = (0..self.runs()).rev().find(|&run| self.run_free(run)) else {
+            let Some(run) = (first..self.runs()).rev().find(|&run| self.run_free(run)) else {
                 return;
             };
             if self.total < keep + USER_PAGES {

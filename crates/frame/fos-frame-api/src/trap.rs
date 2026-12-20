@@ -8,10 +8,15 @@
 pub const RFLAGS_IF: u64 = 1 << 9;
 pub const RFLAGS_IOPL_MASK: u64 = 3 << 12;
 pub const RFLAGS_NT: u64 = 1 << 14;
+pub const RFLAGS_RF: u64 = 1 << 16;
 pub const RFLAGS_VM: u64 = 1 << 17;
 pub const RFLAGS_AC: u64 = 1 << 18;
+pub const RFLAGS_VIF: u64 = 1 << 19;
+pub const RFLAGS_VIP: u64 = 1 << 20;
 pub const RFLAGS_TF: u64 = 1 << 8;
 pub const RFLAGS_DF: u64 = 1 << 10;
+/// Architecturally reserved-0 low RFLAGS bits (Intel SDM Vol. 1 §3.4.3).
+pub const RFLAGS_RESERVED_LOW: u64 = (1 << 3) | (1 << 5) | (1 << 15);
 
 /// Mandatory IA32_FMASK bits cleared atomically on x86_64 SYSCALL (§6.5, `fos-n1sn`).
 pub const REQUIRED_IA32_FMASK: u64 = RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC;
@@ -22,6 +27,10 @@ pub const ARM64_SPSR_EL0T: u64 = 0x0;
 pub const ARM64_SPSR_DAIF_MASK: u64 = 0xF << 6;
 /// Forbidden AArch64 SPSR_EL1 execution-state bits on user return (`IL | SS | PAN`).
 pub const ARM64_SPSR_FORBIDDEN: u64 = (1 << 20) | (1 << 21) | (1 << 22);
+/// Strictly allowlisted AArch64 SPSR_EL1 user condition flags (`NZCV`, bits 28..=31).
+/// Every other bit outside `M[4:0]=EL0t` (including `DAIF`, `BTYPE`, `ALLINT`, `IL`, `SS`, `PAN`,
+/// `UAO`, `TCO`, and upper bits `[63:32]` such as `UINJ`/`PM`/`EXLOCK`) must be zero on EL0 return.
+pub const ARM64_SPSR_ALLOWED_USER: u64 = 0xF << 28;
 /// Reserved upper bits of x86_64 RFLAGS (bits 22..63 must be zero per Intel SDM).
 pub const RFLAGS_RESERVED_UPPER: u64 = !0u64 << 22;
 
@@ -149,12 +158,16 @@ impl X86UserContext {
         if self.cs != 0x23 || self.ss != 0x1b {
             return Err(TrapError::InvalidSelector);
         }
-        // RFLAGS: IF must be 1; IOPL, NT, VM, AC, TF and reserved upper bits must all be 0.
+        // RFLAGS: IF and bit 1 must be 1; IOPL, NT, RF, VM, AC, VIF, VIP, TF and reserved bits must all be 0.
         let forbidden = RFLAGS_IOPL_MASK
             | RFLAGS_NT
+            | RFLAGS_RF
             | RFLAGS_VM
             | RFLAGS_AC
+            | RFLAGS_VIF
+            | RFLAGS_VIP
             | RFLAGS_TF
+            | RFLAGS_RESERVED_LOW
             | RFLAGS_RESERVED_UPPER;
         if self.rflags & (RFLAGS_IF | 2) != RFLAGS_IF | 2 || self.rflags & forbidden != 0 {
             return Err(TrapError::InvalidFlags(self.rflags));
@@ -210,7 +223,7 @@ impl Arm64UserContext {
         if (self.spsr_el1 & ARM64_SPSR_MODE_MASK) != ARM64_SPSR_EL0T {
             return Err(TrapError::InvalidExceptionLevel(self.spsr_el1));
         }
-        if (self.spsr_el1 & (ARM64_SPSR_DAIF_MASK | ARM64_SPSR_FORBIDDEN)) != 0 {
+        if (self.spsr_el1 & !ARM64_SPSR_ALLOWED_USER) != 0 {
             return Err(TrapError::InvalidFlags(self.spsr_el1));
         }
         Ok(UserReturnPlan::Eret)
@@ -405,7 +418,8 @@ pub struct LoadedSpan {
 
 impl LoadedSpan {
     pub fn end(self) -> u64 {
-        self.base.saturating_add(self.pages as u64 * PAGE)
+        self.base
+            .saturating_add((self.pages as u64).saturating_mul(PAGE))
     }
 
     pub fn contains(self, addr: u64) -> bool {
@@ -442,10 +456,12 @@ impl LoadedWindow {
         }
     };
 
-    /// [`Self::FIXED`] if it holds `va`, or else `self`. An image lies in one
-    /// window, so its entry says which.
+    /// `self` if it holds `va`, or [`Self::FIXED`] if it holds `va`, else `self`.
+    /// An image lies in one window, so its entry says which.
     pub fn at(self, va: u64) -> Self {
-        if Self::FIXED.range().contains(&va) {
+        if self.range().contains(&va) {
+            self
+        } else if Self::FIXED.range().contains(&va) {
             Self::FIXED
         } else {
             self
@@ -453,13 +469,17 @@ impl LoadedWindow {
     }
 
     /// Whether `image` is valid in its window of the two.
+    /// `LoadedWindow::FIXED` (`0x40_0000`) is exclusively for `Personality::Linux`.
     pub fn takes(self, image: &LoadedImage) -> bool {
         let window = self.at(image.entry);
+        if window == Self::FIXED && !image.is_linux() {
+            return false;
+        }
         image.validate(window.range(), window.gateway).is_ok()
     }
 
     pub fn range(self) -> core::ops::Range<u64> {
-        self.base..self.base + Self::BYTES as u64
+        self.base..self.base.saturating_add(Self::BYTES as u64)
     }
 
     /// Where `len` bytes at `va` lie in the window, if all of them do.
@@ -499,6 +519,9 @@ impl LoadedWindow {
         staged: &[u8],
     ) -> Result<(), LoadedError> {
         let window = self.at(image.entry);
+        if window == Self::FIXED && !image.is_linux() {
+            return Err(LoadedError::Gateway(image.gateway));
+        }
         image.validate(window.range(), window.gateway)?;
         if block >= LOADED_BLOCKS || staged.len() != Self::BLOCK_BYTES {
             return Err(LoadedError::Staged(staged.len() as u64));
@@ -719,7 +742,8 @@ impl LoadedImage {
 
     /// The pages the program maps, its stack included.
     pub fn page_count(&self) -> usize {
-        self.all_spans().map(|span| span.pages).sum()
+        self.all_spans()
+            .fold(0usize, |acc, span| acc.saturating_add(span.pages))
     }
 
     /// The blocks of its window, of the two `window` stands for, in which
@@ -730,8 +754,8 @@ impl LoadedImage {
         let base = window.at(self.entry).base;
         let block = |va: u64| va.saturating_sub(base) / LoadedWindow::BLOCK_BYTES as u64;
         self.all_spans()
-            .filter(|span| span.pages != 0 && span.base >= base)
-            .flat_map(|span| block(span.base)..=block(span.end() - 1))
+            .filter(|span| span.pages != 0 && span.base >= base && span.end() > span.base)
+            .flat_map(|span| block(span.base)..=block(span.end().saturating_sub(1)))
             .filter(|&block| block < LOADED_BLOCKS as u64)
             .fold(0, |blocks, block| blocks | 1 << block)
     }
@@ -815,7 +839,7 @@ impl LoadedImage {
         for (slot, id) in stubs.iter_mut().zip(LOADED_CALLS) {
             *slot = Some(GatewayStub {
                 stub_id: id,
-                trap_ip: self.gateway + 16 * u64::from(id),
+                trap_ip: self.gateway.saturating_add(16 * u64::from(id)),
             });
         }
         GatewayDescriptor {
@@ -1128,20 +1152,24 @@ impl LoadedRecord {
         const ORDER: &str = "reason=loaded_order";
         let open = self.open();
         match (step, stop) {
-            (
-                LoadedStep::Start(image),
-                LoadedStop::Call { .. }
-                | LoadedStop::LinuxSyscall { .. }
-                | LoadedStop::Refused { .. }
-                | LoadedStop::Tick,
-            ) if self.startable() && (image.is_linux() || stop != LoadedStop::Tick) => {
+            (LoadedStep::Start(image), stop)
+                if self.startable()
+                    && image.page_count() != 0
+                    && (self.killed.is_none() || image.is_linux() == self.linux)
+                    && match stop {
+                        LoadedStop::Call { .. } => !image.is_linux(),
+                        LoadedStop::LinuxSyscall { .. } | LoadedStop::Tick => image.is_linux(),
+                        LoadedStop::Refused { .. } => true,
+                        _ => false,
+                    } =>
+            {
                 self.pages = image.page_count();
                 self.linux = image.is_linux();
             }
             (
                 LoadedStep::AfterYield | LoadedStep::AfterCall(_, _),
                 LoadedStop::Call { .. } | LoadedStop::Refused { .. },
-            ) if open => {}
+            ) if open && !self.linux => {}
             (
                 LoadedStep::AfterLinuxSyscall(_) | LoadedStep::AfterTick | LoadedStep::ResumeAt(_),
                 LoadedStop::LinuxSyscall { .. } | LoadedStop::Refused { .. } | LoadedStop::Tick,
@@ -1481,17 +1509,23 @@ pub struct CpuHardwareShadow {
 /// isolation (`fos-zpsb`) and atomic interrupted key transitions (`fos-vggb`).
 pub struct CpuContextEngine {
     cpu_count: usize,
+    addr_width: AddrWidth,
     cpus: [CpuHardwareShadow; MAX_ENGINE_CPUS],
     threads: [Option<SavedThreadState>; MAX_ENGINE_THREADS],
 }
 
 impl CpuContextEngine {
     pub fn try_new(cpu_count: usize) -> Result<Self, TrapError> {
+        Self::try_new_with_width(cpu_count, AddrWidth::Bits48)
+    }
+
+    pub fn try_new_with_width(cpu_count: usize, addr_width: AddrWidth) -> Result<Self, TrapError> {
         if cpu_count == 0 || cpu_count > MAX_ENGINE_CPUS {
             return Err(TrapError::InvalidCpu);
         }
         Ok(Self {
             cpu_count,
+            addr_width,
             cpus: [CpuHardwareShadow::default(); MAX_ENGINE_CPUS],
             threads: [None; MAX_ENGINE_THREADS],
         })
@@ -1523,13 +1557,18 @@ impl CpuContextEngine {
         if state.debug.no_debug_sticky && state.debug.active_mask != 0 {
             return Err(TrapError::DebugDisabledSticky);
         }
+        if (state.debug.active_mask & !0x0F) != 0 {
+            return Err(TrapError::InvalidWatchpointSlot);
+        }
         for slot in 0..4 {
-            if (state.debug.active_mask & (1u8 << slot)) != 0
-                && !is_user_canonical(state.debug.watch_addrs[slot], AddrWidth::Bits57)
-            {
-                return Err(TrapError::KernelWatchpointRefused(
-                    state.debug.watch_addrs[slot],
-                ));
+            if (state.debug.active_mask & (1u8 << slot)) != 0 {
+                if !is_user_canonical(state.debug.watch_addrs[slot], self.addr_width) {
+                    return Err(TrapError::KernelWatchpointRefused(
+                        state.debug.watch_addrs[slot],
+                    ));
+                }
+            } else {
+                state.debug.watch_addrs[slot] = 0;
             }
         }
         let slot = self
@@ -1710,6 +1749,7 @@ impl SwapgsWindowTable {
             && self.retirement_trampoline != 0
             && !self.pre_swapgs_entry.contains(self.retirement_trampoline)
             && !self.pre_swapgs_exit.contains(self.retirement_trampoline)
+            && !self.usercopy_window.contains(self.retirement_trampoline)
     }
 }
 

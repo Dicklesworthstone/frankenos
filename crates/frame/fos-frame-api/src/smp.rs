@@ -96,7 +96,10 @@ impl SmpReport {
 
     /// Whether every listed processor joined as itself.
     pub const fn complete(&self) -> bool {
-        self.missing == 0 && self.mismatched == 0
+        self.listed > 0
+            && matches!(self.started.checked_add(1), Some(online) if online == self.listed)
+            && self.missing == 0
+            && self.mismatched == 0
     }
 
     /// `listed=N started=K online=K+1`, then the missing and mismatched
