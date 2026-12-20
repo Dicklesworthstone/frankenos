@@ -562,8 +562,14 @@ def replay_orientation_fixture(fos_bin: Path | None = None) -> dict[str, Any]:
                 proc = subprocess.run([str(fos_bin.resolve()), *args], cwd=ROOT,
                                       capture_output=True, check=False, timeout=30)
             except (OSError, subprocess.TimeoutExpired):
-                return {"status": "did-not-run", "code": "FOS_CALL_UNAVAILABLE",
-                        "evidence_class": "Hosted", "call": name, "calls": call_results}
+                prior_failed = any(not r["ok"] for r in call_results)
+                return {
+                    "status": "failed" if prior_failed else "did-not-run",
+                    "code": "FOS_CALL_FAILED_BEFORE_UNAVAILABLE" if prior_failed else "FOS_CALL_UNAVAILABLE",
+                    "evidence_class": "Hosted",
+                    "call": name,
+                    "calls": call_results,
+                }
             if name == "lease_list_toon":
                 toon_bytes = len(proc.stdout)
             elif name == "lease_list_json":
@@ -824,9 +830,58 @@ def load_g3_thresholds(path: Path = THRESHOLDS_PATH) -> dict[str, Any]:
     if meta.get("schedule_digest") != SCHEDULE_DIGEST:
         raise ValueError("THRESHOLD_SCHEDULE_DIGEST_MISMATCH")
 
-    for section in ("b6_agent_plane", "pl_memory", "pl_mux", "attribution"):
-        if not isinstance(raw.get(section), dict):
+    required_numeric: dict[str, tuple[str, ...]] = {
+        "b6_agent_plane": (
+            "trials_per_variant",
+            "min_paired_success_delta",
+            "min_token_reduction_pct",
+            "min_manual_repair_abs_reduction",
+            "max_approvals_per_agent_hour",
+            "max_injection_compromises",
+            "max_unauthorized_effects",
+            "min_error_recovery_rate_delta",
+        ),
+        "pl_memory": (
+            "trials_per_variant",
+            "min_median_input_token_reduction_pct",
+            "min_paired_success_delta",
+            "min_abstention_accuracy_delta",
+            "max_p95_latency_ratio",
+            "max_unauthorized_disclosures",
+            "max_invalid_citations_as_valid",
+            "max_false_proof_upgrades",
+        ),
+        "pl_mux": (
+            "trials_per_variant",
+            "min_median_input_token_reduction_pct",
+            "min_paired_success_delta",
+            "min_abstention_accuracy_delta",
+            "max_p95_reconnect_ratio",
+            "max_p99_input_to_echo_ratio",
+            "min_throughput_ratio",
+            "max_stale_inputs",
+            "max_hidden_disclosures",
+            "max_false_completions",
+        ),
+        "attribution": (
+            "max_orphaned_tokens",
+        ),
+    }
+    required_bools: dict[str, tuple[str, ...]] = {
+        "b6_agent_plane": ("require_repair_opportunity_panel",),
+        "attribution": ("require_complete_principal_chain",),
+    }
+    for section, keys in required_numeric.items():
+        tbl = raw.get(section)
+        if not isinstance(tbl, dict):
             raise ValueError("INVALID_THRESHOLDS_REGISTRY")
+        for key in keys:
+            val = tbl.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError("INVALID_THRESHOLDS_REGISTRY")
+        for key in required_bools.get(section, ()):
+            if type(tbl.get(key)) is not bool:
+                raise ValueError("INVALID_THRESHOLDS_REGISTRY")
     return raw
 
 

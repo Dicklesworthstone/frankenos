@@ -626,6 +626,10 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return normalized
 
 
+class UnknownCaseError(ValueError):
+    """Raised when CLI --case names an unrecognized LAB.13 case ID."""
+
+
 def load_divergence_registry(
     path: Path = DIVERGENCE_REGISTRY,
     abi_path: Path | None = ABI_REGISTRY,
@@ -636,11 +640,18 @@ def load_divergence_registry(
     if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         raise ValueError("unsupported graft_divergences schema_version")
     abi_by_name: dict[str, dict[str, Any]] | None = None
-    if abi_path is not None and abi_path.is_file():
+    if abi_path is not None:
+        if not abi_path.is_file():
+            raise FileNotFoundError(f"missing Linux ABI registry for cross-check: {abi_path}")
         abi_raw = tomllib.loads(abi_path.read_text(encoding="utf-8"))
         abi_by_name = {row["name"]: row for row in abi_raw.get("syscalls", []) if "name" in row}
+    raw_entries = data.get("divergence")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise ValueError("graft_divergences registry must contain a non-empty [[divergence]] list")
     rows: dict[tuple[str, str], dict[str, Any]] = {}
-    for entry in data.get("divergence", []):
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            raise ValueError("malformed [[divergence]] entry")
         source = entry.get("source", "")
         if not isinstance(source, str) or not any(source.startswith(p) for p in PERMITTED_PROVENANCE_PREFIXES):
             raise ValueError(f"unpermitted clean-room source in {entry.get('id')}: {source}")
@@ -706,6 +717,14 @@ def compare_traces(
             "reason_code": "MALFORMED_TRACE",
             "first_divergent_syscall": {"index": 0, "detail": "trace must be a list of syscall records"},
             "registered_divergences": [],
+        }
+    if not reference_trace or not candidate_trace:
+        return {
+            "verdict": "failed",
+            "reason_code": "EMPTY_TRACE",
+            "first_divergent_syscall": {"index": 0, "detail": "reference and candidate traces must be non-empty"},
+            "registered_divergences": [],
+            "syscalls_compared": 0,
         }
     try:
         norm_ref = normalize_trace(reference_trace)
@@ -1032,7 +1051,7 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
             "report": {"registered": rep, "unregistered": rep_unreg},
         }
 
-    raise ValueError(f"unknown LAB.13 frozen case `{case_id}`")
+    raise UnknownCaseError(f"unknown LAB.13 frozen case `{case_id}`")
 
 
 def main() -> int:
@@ -1078,9 +1097,21 @@ def main() -> int:
             reg = load_divergence_registry()
             ref_t = _strict_json_loads(Path(args.compare[0]).read_text(encoding="utf-8"))
             cand_t = _strict_json_loads(Path(args.compare[1]).read_text(encoding="utf-8"))
-        except (ValueError, FileNotFoundError, OSError) as exc:
+        except (FileNotFoundError, OSError) as exc:
             print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True))
             return 2
+        except (ValueError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+            print(
+                json.dumps(
+                    {
+                        "verdict": "failed",
+                        "reason_code": "REGISTRY_OR_INPUT_INVALID",
+                        "reason": str(exc),
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 1
         rep = compare_traces(ref_t, cand_t, reg)
         print(json.dumps(rep, sort_keys=True))
         return 0 if rep["verdict"] in ("passed", "registered_divergence") else 1
@@ -1088,9 +1119,21 @@ def main() -> int:
     if args.case:
         try:
             out = run_frozen_case(args.case)
-        except (ValueError, FileNotFoundError) as exc:
+        except (UnknownCaseError, FileNotFoundError, OSError) as exc:
             print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True))
             return 2
+        except (ValueError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+            print(
+                json.dumps(
+                    {
+                        "verdict": "failed",
+                        "reason_code": "REGISTRY_OR_INPUT_INVALID",
+                        "reason": str(exc),
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 1
         print(json.dumps(out, sort_keys=True))
         return 0 if out["matched"] else 1
 

@@ -594,8 +594,8 @@ def run_qemu_boot_attempt(
             return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="failed",
                         exit_code=1, error_code="BootInputChanged", qualifies_native_qemu_boot=False)
     except OSError:
-        return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="did-not-run",
-                    exit_code=2, error_code="BootInputUnavailable", qualifies_native_qemu_boot=False)
+        return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="failed",
+                    exit_code=1, error_code="BootInputChanged", qualifies_native_qemu_boot=False)
     return dict(judged, **before, firmware_path=firmware_path, evidence_class=evidence_class,
                 machine=argv[2], cpu=argv[4], timeout_sec=timeout_sec, replay_argv=argv,
                 qualifies_native_qemu_boot=judged["verdict"] == "passed")

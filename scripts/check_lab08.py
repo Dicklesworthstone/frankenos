@@ -488,9 +488,8 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
                 "code": "NON_POSITIVE_SAMPLE",
                 "detail": f"block {idx} has non-finite or non-positive measurement",
             }
-        r = cand / inc
-        ratios.append(r)
-        log_ratios.append(math.log(r))
+        log_r = math.log(cand) - math.log(inc)
+        log_ratios.append(log_r)
 
     n = len(log_ratios)
     if n >= MIN_ABBA_BLOCKS and n < predeclared:
@@ -505,7 +504,7 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
     mean_log = sum(log_ratios) / n
     if n > 1:
         var_log = sum((x - mean_log) ** 2 for x in log_ratios) / (n - 1)
-        sd_log = math.sqrt(var_log)
+        sd_log = math.sqrt(var_log) if math.isfinite(var_log) and var_log >= 0.0 else float("inf")
         se_log = sd_log / math.sqrt(n)
         t_val = t_critical_95(n - 1)
         lo_log = mean_log - t_val * se_log
@@ -515,16 +514,28 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
         lo_log = mean_log
         hi_log = mean_log
 
-    geom_mean = math.exp(mean_log)
-    ci_low = math.exp(lo_log)
-    ci_high = math.exp(hi_log)
+    def _safe_exp(val: float) -> float | None:
+        if not math.isfinite(val):
+            return None
+        try:
+            out = math.exp(val)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
+
+    geom_mean = _safe_exp(mean_log)
+    ci_low = _safe_exp(lo_log)
+    ci_high = _safe_exp(hi_log)
     descriptive_only = n < MIN_ABBA_BLOCKS
-    variance_failed = sd_log > max_log_sd
+    variance_failed = (not math.isfinite(sd_log)) or (sd_log > max_log_sd)
+    numeric_overflow = geom_mean is None or ci_low is None or ci_high is None
 
     if descriptive_only:
         verdict = "DESCRIPTIVE_ONLY"
     elif variance_failed:
         verdict = "VARIANCE_GATE_FAILED"
+    elif numeric_overflow:
+        verdict = "NUMERIC_OVERFLOW"
     elif polarity == "cost":
         if ci_high < 1.0:
             verdict = "WIN"
@@ -541,7 +552,7 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
             verdict = "INCONCLUSIVE"
 
     return {
-        "status": "failed" if variance_failed else "passed",
+        "status": "failed" if (variance_failed or numeric_overflow) else "passed",
         "embedding": "FixtureReadiness",
         "qualifies_product_performance": False,
         "polarity": polarity,
@@ -549,10 +560,10 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
         "retained_samples": n,
         "dropped_outliers": 0,
         "descriptive_only": descriptive_only,
-        "geom_mean_ratio": round(geom_mean, 6),
-        "ci_95_low": round(ci_low, 6),
-        "ci_95_high": round(ci_high, 6),
-        "log_sd": round(sd_log, 6),
+        "geom_mean_ratio": round(geom_mean, 6) if geom_mean is not None else None,
+        "ci_95_low": round(ci_low, 6) if ci_low is not None else None,
+        "ci_95_high": round(ci_high, 6) if ci_high is not None else None,
+        "log_sd": round(sd_log, 6) if math.isfinite(sd_log) else None,
         "variance_failed": variance_failed,
         "verdict": verdict,
     }

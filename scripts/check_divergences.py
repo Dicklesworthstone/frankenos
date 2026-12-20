@@ -172,7 +172,10 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
     cargo_toml = crate_dir / "Cargo.toml"
     if not cargo_toml.is_file():
         return [dict(code="MissingCargoToml", detail=str(cargo_toml))]
-    manifest = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    try:
+        manifest = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return [dict(code="MalformedCargoToml", detail=f"{cargo_toml}: {exc}")]
     for section in ("dependencies", "dev-dependencies", "build-dependencies"):
         deps = manifest.get(section)
         if deps:
@@ -182,6 +185,20 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
                     detail=f"{section} must be empty in fos-reference, found {sorted(deps)}",
                 )
             )
+    target_tbl = manifest.get("target")
+    if isinstance(target_tbl, dict):
+        for cfg_name, cfg_val in sorted(target_tbl.items()):
+            if not isinstance(cfg_val, dict):
+                continue
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                deps = cfg_val.get(section)
+                if deps:
+                    findings.append(
+                        dict(
+                            code="ForbiddenReferenceDependency",
+                            detail=f"target.{cfg_name}.{section} must be empty in fos-reference, found {sorted(deps)}",
+                        )
+                    )
     for rs_path in sorted(crate_dir.rglob("*.rs")):
         if "target" in rs_path.parts:
             continue
@@ -266,10 +283,15 @@ def parse_cargo_test_log(log_text: str, target_stem: str = "divergences") -> dic
 
     want_banner = f"tests/{target_stem}.rs {target_stem.replace('-', '_')}"
     matched_indices = [i for i, b in enumerate(banners) if b == want_banner]
-    if malformed or len(matched_indices) != 1:
+    sibling_failed = any(
+        b["summary_status"] != "ok" or b["summary_failed"] != 0
+        for idx, b in enumerate(blocks)
+        if idx not in matched_indices
+    )
+    if malformed or len(matched_indices) != 1 or sibling_failed:
         return dict(
             banner_count=len(matched_indices),
-            malformed=malformed,
+            malformed=True if sibling_failed else malformed,
             passed_tests=[],
             failed_or_ignored=[],
             summary_status=None,
@@ -976,12 +998,13 @@ def main(argv: list[str] | None = None) -> int:
     div_source = args.test_file.read_text(encoding="utf-8")
     div_tests = discover_rust_tests(div_source)
 
+    missing_inputs: list[str] = []
     test_log_text: str | None = None
     if args.test_log is not None:
         if not args.test_log.is_file():
-            print(json.dumps(dict(status="did_not_run", error=f"missing test log {args.test_log}")))
-            return 2
-        test_log_text = args.test_log.read_text(encoding="utf-8")
+            missing_inputs.append(f"missing test log {args.test_log}")
+        else:
+            test_log_text = args.test_log.read_text(encoding="utf-8")
 
     reg_report = validate_registry(
         registry_toml, {"divergences": div_tests}, cargo_test_log=test_log_text
@@ -990,22 +1013,8 @@ def main(argv: list[str] | None = None) -> int:
 
     campaign_payloads: list[dict[str, object]] | None = None
     campaign_report: dict[str, object] | None = None
+    campaign_invalid_error: str | None = None
     if args.refine_4k_json is not None or args.refine_16k_json is not None:
-        if (
-            args.refine_4k_json is None
-            or args.refine_16k_json is None
-            or not args.refine_4k_json.is_file()
-            or not args.refine_16k_json.is_file()
-        ):
-            print(
-                json.dumps(
-                    dict(
-                        status="did_not_run",
-                        error="both --refine-4k-json and --refine-16k-json must exist when supplied",
-                    )
-                )
-            )
-            return 2
         def _load_strict(path: Path) -> object:
             def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
                 out: dict[str, object] = {}
@@ -1024,34 +1033,83 @@ def main(argv: list[str] | None = None) -> int:
                 parse_constant=_reject_const,
             )
 
-        try:
-            campaign_payloads = [
-                _load_strict(args.refine_4k_json),
-                _load_strict(args.refine_16k_json),
-            ]
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            print(json.dumps(dict(status="failed", error=f"invalid refine campaign JSON: {exc}")))
-            return 1
-        campaign_report = validate_differential_campaign(
-            campaign_payloads, expected_seeds=args.seeds
-        )
+        loaded_partials: list[dict[str, object]] = []
+        for label, p in (("4k", args.refine_4k_json), ("16k", args.refine_16k_json)):
+            if p is None or not p.is_file():
+                missing_inputs.append(f"missing --refine-{label}-json")
+            else:
+                try:
+                    loaded = _load_strict(p)
+                    if not isinstance(loaded, dict):
+                        raise ValueError("campaign payload must be a JSON object")
+                    loaded_partials.append(loaded)
+                except (OSError, UnicodeDecodeError, ValueError) as exc:
+                    campaign_invalid_error = f"invalid refine campaign JSON ({label}): {exc}"
+
+        if campaign_invalid_error is None and len(loaded_partials) == 2:
+            campaign_payloads = loaded_partials
+            campaign_report = validate_differential_campaign(
+                campaign_payloads, expected_seeds=args.seeds
+            )
+        elif campaign_invalid_error is None and loaded_partials:
+            for partial in loaded_partials:
+                divs = partial.get("divergences")
+                if (
+                    partial.get("status") != "passed"
+                    or (type(divs) is int and divs > 0)
+                    or partial.get("first_divergence")
+                ):
+                    campaign_invalid_error = (
+                        f"hard divergence in partial refine payload: "
+                        f"status={partial.get('status')!r} divergences={divs!r} "
+                        f"first_divergence={partial.get('first_divergence')!r}"
+                    )
+                    break
 
     controls = run_seeded_controls(registry_toml, div_source, campaign_payloads)
     all_controls_caught = all(c["caught"] for c in controls)
 
-    ok = (
-        reg_report["status"] == "passed"
-        and not indep_errors
-        and all_controls_caught
-        and (campaign_report is None or campaign_report["status"] == "passed")
+    hard_failed = (
+        reg_report["status"] != "passed"
+        or bool(indep_errors)
+        or not all_controls_caught
+        or campaign_invalid_error is not None
+        or (campaign_report is not None and campaign_report["status"] != "passed")
     )
+    if hard_failed:
+        summary = dict(
+            status="failed",
+            embedding="Static+Simulated" if (test_log_text is not None or campaign_report is not None) else "Static",
+            registry=reg_report,
+            independence_errors=indep_errors,
+            campaign=campaign_report,
+            campaign_error=campaign_invalid_error,
+            seeded_controls=controls,
+            missing_inputs=missing_inputs,
+        )
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 1
+    if missing_inputs:
+        print(
+            json.dumps(
+                dict(
+                    status="did_not_run",
+                    error="; ".join(missing_inputs),
+                    missing_inputs=missing_inputs,
+                ),
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+
     embedding = (
         "Static+Simulated"
         if (test_log_text is not None or campaign_report is not None)
         else "Static"
     )
     summary = dict(
-        status="passed" if ok else "failed",
+        status="passed",
         embedding=embedding,
         registry=reg_report,
         independence_errors=indep_errors,
@@ -1059,7 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
         seeded_controls=controls,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if ok else 1
+    return 0
 
 
 if __name__ == "__main__":
