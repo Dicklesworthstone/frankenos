@@ -50,9 +50,9 @@ pub fn run_sto05_integrated(img_path: &Path) -> Result<String, FfsdError> {
         && b.charged_bytes == 256;
 
     // 2. `fos-cn1w`: Redirty page before old completion arrives -> keep newer dirty version!
-    let v1 = srv.dirty_page("data.bin", 0, b"v1");
+    let v1 = srv.dirty_page("data.bin", 0, b"v1")?;
     let t1 = srv.submit_page_writeback("data.bin", 0)?;
-    let v2 = srv.dirty_page("data.bin", 0, b"v2-newer");
+    let v2 = srv.dirty_page("data.bin", 0, b"v2-newer")?;
     let cleaned = srv.complete_writeback_ticket(t1.ticket_id)?;
     let pg = srv.page("data.bin", 0).expect("page");
     let cn1w_ok = v1 == 1
@@ -64,20 +64,20 @@ pub fn run_sto05_integrated(img_path: &Path) -> Result<String, FfsdError> {
 
     // 3. `fos-gknz`: Exhaust reclaimable RAM with dirty pages -> zero-alloc drain!
     for i in 1..=6u64 {
-        srv.dirty_page("drain.bin", i, &[i as u8; 64]);
+        srv.dirty_page("drain.bin", i, &[i as u8; 64])?;
     }
     let (drained, allocs, rec_depth) = srv.drain_dirty_zero_alloc()?;
     let gknz_ok = drained >= 7 && allocs == 0 && rec_depth == 0;
 
     // 4. `fos-h3x2`: Pre-cutoff page error while later writes succeed -> fsync reports error!
-    srv.dirty_page("err.bin", 10, b"pre-cutoff");
+    srv.dirty_page("err.bin", 10, b"pre-cutoff")?;
     let err_lba = srv.page("err.bin", 10).expect("err page").lba;
     srv.device_mut().inject_write_error_on(err_lba);
     let err_seen = matches!(
         srv.submit_page_writeback("err.bin", 10),
         Err(FfsdError::InjectedWriteError { .. })
     );
-    srv.dirty_page("ok.bin", 11, b"later-ok");
+    srv.dirty_page("ok.bin", 11, b"later-ok")?;
     let _later_t = srv.submit_page_writeback("ok.bin", 11)?;
     let fsync_reported = matches!(srv.fsync_root(), Err(FfsdError::UncoveredWriteError { .. }));
     let h3x2_ok = err_seen && fsync_reported;

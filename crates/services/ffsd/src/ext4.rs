@@ -433,6 +433,7 @@ pub struct FfsdServer<D: ByteDevice> {
     files: BTreeMap<String, Vec<u8>>,
     activations: BTreeMap<String, MountActivation>,
     staged: BTreeMap<String, PrivateStagingTx>,
+    dirty_journal_slots: BTreeMap<String, u64>,
     staged_reservations: usize,
     pages: BTreeMap<(String, u64), DirtyPage>,
     next_data_lba: u64,
@@ -457,6 +458,7 @@ impl<D: ByteDevice> FfsdServer<D> {
             files: BTreeMap::new(),
             activations: BTreeMap::new(),
             staged: BTreeMap::new(),
+            dirty_journal_slots: BTreeMap::new(),
             staged_reservations: 0,
             pages: BTreeMap::new(),
             next_data_lba: HOME_DATA_START_LBA,
@@ -467,9 +469,34 @@ impl<D: ByteDevice> FfsdServer<D> {
         })
     }
 
-    pub fn remount_from_device(dev: D, drain_slots: usize) -> Result<Self, FfsdError> {
+    pub fn remount_from_device(mut dev: D, drain_slots: usize) -> Result<Self, FfsdError> {
         let image = dev.snapshot_durable_bytes()?;
         let recovered = recover_ext4_image(&image)?;
+        // Scrub any non-zero journal slot outside the contiguous recovered prefix `1..=watermark_lsn`
+        // so orphaned post-gap records from a reordered crash can never resurrect once new LSNs fill the gap.
+        let mut scrubbed = false;
+        let zero = [0u8; BLOCK_SIZE];
+        for slot in 0..JOURNAL_SLOTS {
+            let lba = JOURNAL_START_LBA as usize + slot;
+            let start = lba * BLOCK_SIZE;
+            let slice = &image[start..start + BLOCK_SIZE];
+            if slice.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let mut blk = [0u8; BLOCK_SIZE];
+            blk.copy_from_slice(slice);
+            let keep = matches!(
+                decode_journal_block(&blk, recovered.mount_gen),
+                Some((lsn, _, _, true)) if lsn >= 1 && lsn <= recovered.watermark_lsn
+            );
+            if !keep {
+                dev.write_block(lba as u64, BlockRegion::JournalData, &zero)?;
+                scrubbed = true;
+            }
+        }
+        if scrubbed {
+            dev.sync()?;
+        }
         let mut staged = BTreeMap::new();
         for (_lsn, op_id, op) in recovered.committed_ops {
             staged.insert(
@@ -492,6 +519,7 @@ impl<D: ByteDevice> FfsdServer<D> {
             files: recovered.files,
             activations: BTreeMap::new(),
             staged,
+            dirty_journal_slots: BTreeMap::new(),
             staged_reservations: 0,
             pages: BTreeMap::new(),
             next_data_lba: HOME_DATA_START_LBA,
@@ -520,6 +548,10 @@ impl<D: ByteDevice> FfsdServer<D> {
 
     pub fn staged_reservations(&self) -> usize {
         self.staged_reservations
+    }
+
+    pub fn tx_decision(&self, op_id: &str) -> Option<DecisionSlot> {
+        self.staged.get(op_id).map(|tx| tx.decision)
     }
 
     pub fn open_activation(&mut self, client_id: &str) -> MountActivation {
@@ -594,6 +626,15 @@ impl<D: ByteDevice> FfsdServer<D> {
     /// `fos-x7yw`: Abort a privately prepared mutation, releasing all staged reservations
     /// and leaving visible namespace completely untouched even if the preparer later resumes!
     pub fn abort_private(&mut self, op_id: &str) -> Result<(), FfsdError> {
+        // If an earlier publish_private wrote a commit block whose barrier failed and could
+        // not be scrubbed yet, scrub and sync it before allowing abort so it cannot resurrect.
+        if let Some(slot_lba) = self.dirty_journal_slots.get(op_id).copied() {
+            let zero = [0u8; BLOCK_SIZE];
+            self.dev
+                .write_block(slot_lba, BlockRegion::JournalData, &zero)?;
+            self.dev.sync()?;
+            self.dirty_journal_slots.remove(op_id);
+        }
         let tx = self
             .staged
             .get_mut(op_id)
@@ -659,7 +700,24 @@ impl<D: ByteDevice> FfsdServer<D> {
 
         // Step 3: Flush journal commit barrier BEFORE updating home sector!
         if sync_immediately {
-            self.dev.sync()?;
+            if let Err(err) = self.dev.sync() {
+                // Scrub the unconfirmed commit block so a later abort/fsync/remount cannot
+                // resurrect this transaction; if the scrub cannot be persisted yet, track
+                // `slot_lba` so `abort_private` refuses until the scrub succeeds.
+                let zero = [0u8; BLOCK_SIZE];
+                let scrub_ok = self
+                    .dev
+                    .write_block(slot_lba, BlockRegion::JournalData, &zero)
+                    .and_then(|()| self.dev.sync())
+                    .is_ok();
+                if scrub_ok {
+                    self.dirty_journal_slots.remove(op_id);
+                } else {
+                    self.dirty_journal_slots.insert(op_id.to_string(), slot_lba);
+                }
+                return Err(err);
+            }
+            self.dirty_journal_slots.remove(op_id);
             self.durable_lsn = lsn;
         }
 
@@ -689,30 +747,44 @@ impl<D: ByteDevice> FfsdServer<D> {
     }
 
     /// `fos-cn1w` / `fos-h3x2`: Dirty a page (bumping monotonic version).
-    pub fn dirty_page(&mut self, file_name: &str, page_idx: u64, bytes: &[u8]) -> u64 {
+    /// Fails closed with `OutOfBounds` once all data slots are occupied rather than
+    /// aliasing a distinct page onto an already-allocated LBA.
+    pub fn dirty_page(
+        &mut self,
+        file_name: &str,
+        page_idx: u64,
+        bytes: &[u8],
+    ) -> Result<u64, FfsdError> {
         let key = (file_name.to_string(), page_idx);
-        let entry = self.pages.entry(key).or_insert_with(|| {
-            let lba = self.next_data_lba;
-            let data_slots = (TOTAL_BLOCKS as u64)
-                .saturating_sub(HOME_DATA_START_LBA)
-                .max(1);
-            let offset = self.next_data_lba.saturating_sub(HOME_DATA_START_LBA);
-            self.next_data_lba = HOME_DATA_START_LBA + ((offset + 1) % data_slots);
-            DirtyPage {
-                file_name: file_name.to_string(),
-                page_idx,
-                lba,
-                version: 0,
-                bytes: Vec::new(),
-                dirty: false,
-                in_flight_version: None,
-                failed_pre_cutoff_version: None,
+        if !self.pages.contains_key(&key) {
+            let data_slots = TOTAL_BLOCKS.saturating_sub(HOME_DATA_START_LBA as usize);
+            if self.pages.len() >= data_slots {
+                return Err(FfsdError::OutOfBounds(page_idx));
             }
-        });
+            let lba = self.next_data_lba;
+            self.next_data_lba = self.next_data_lba.saturating_add(1);
+            self.pages.insert(
+                key.clone(),
+                DirtyPage {
+                    file_name: file_name.to_string(),
+                    page_idx,
+                    lba,
+                    version: 0,
+                    bytes: Vec::new(),
+                    dirty: false,
+                    in_flight_version: None,
+                    failed_pre_cutoff_version: None,
+                },
+            );
+        }
+        let entry = self
+            .pages
+            .get_mut(&key)
+            .ok_or(FfsdError::OutOfBounds(page_idx))?;
         entry.version += 1;
         entry.bytes = bytes.to_vec();
         entry.dirty = true;
-        entry.version
+        Ok(entry.version)
     }
 
     /// Start writeback for a dirty page and issue a version-bound `WritebackTicket` (`fos-cn1w`).

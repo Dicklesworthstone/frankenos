@@ -230,11 +230,14 @@ impl FrozenCorpus {
 
     /// Verify frozen corpus count and reference digests before awarding campaign credit (`fos-zhab`).
     pub fn verify_integrity(&self, reference: &FrozenCorpus) -> Result<(), FfsdError> {
-        if self.workloads.len() != reference.expected_count {
+        if self.expected_count != reference.expected_count
+            || self.workloads.len() != reference.expected_count
+        {
             return Err(FfsdError::CorpusMismatch(format!(
-                "workload count mismatch: expected {}, got {}",
+                "workload count mismatch: expected {}, got {} (expected_count={})",
                 reference.expected_count,
-                self.workloads.len()
+                self.workloads.len(),
+                self.expected_count
             )));
         }
         for (idx, (cand, exp)) in self
@@ -243,10 +246,7 @@ impl FrozenCorpus {
             .zip(reference.workloads.iter())
             .enumerate()
         {
-            if cand.name != exp.name
-                || cand.expected_final_digest != exp.expected_final_digest
-                || cand.ops != exp.ops
-            {
+            if cand != exp {
                 return Err(FfsdError::CorpusMismatch(format!(
                     "workload #{idx} (`{}`) integrity mismatch: expected {}, got {}",
                     exp.name, exp.expected_final_digest, cand.expected_final_digest

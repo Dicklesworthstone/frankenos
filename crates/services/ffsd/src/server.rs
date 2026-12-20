@@ -20,7 +20,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static NEXT_SOCKET_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -505,6 +505,11 @@ impl Ext4SocketServer {
                 } else {
                     Vec::new()
                 };
+                for dir in &missing_dirs {
+                    if let Some(err) = self.check_lease_fence(&req.client_id, dir) {
+                        return err;
+                    }
+                }
                 let res = if req.parents {
                     self.vol.mkdir_p(path)
                 } else {
@@ -1430,39 +1435,112 @@ pub fn serve_unix_socket(
 }
 
 fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
-    let reader_stream = match stream.try_clone() {
+    let deadline = Instant::now() + SOCKET_IO_TIMEOUT;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut saw_newline = false;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let err = error_json(
+                "IO_TIMEOUT",
+                "client exceeded cumulative 30s frame deadline",
+                server.mount_gen(),
+                server.durable_seq(),
+            );
+            let _ = stream.write_all(err.as_bytes());
+            let _ = stream.write_all(b"\n");
+            let _ = stream.flush();
+            return;
+        };
+        if remaining.is_zero() {
+            let err = error_json(
+                "IO_TIMEOUT",
+                "client exceeded cumulative 30s frame deadline",
+                server.mount_gen(),
+                server.durable_seq(),
+            );
+            let _ = stream.write_all(err.as_bytes());
+            let _ = stream.write_all(b"\n");
+            let _ = stream.flush();
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let max_want = (MAX_FRAME_BYTES + 1).saturating_sub(raw.len());
+        let to_read = chunk.len().min(max_want);
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    raw.extend_from_slice(&chunk[..=pos]);
+                    saw_newline = true;
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > MAX_FRAME_BYTES {
+                    let err = error_json(
+                        "FRAME_TOO_LARGE",
+                        "request exceeds 16 MiB frame limit",
+                        server.mount_gen(),
+                        server.durable_seq(),
+                    );
+                    let _ = stream.write_all(err.as_bytes());
+                    let _ = stream.write_all(b"\n");
+                    let _ = stream.flush();
+                    return;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let code = if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) {
+                    "IO_TIMEOUT"
+                } else {
+                    "IO_ERROR"
+                };
+                let err = error_json(
+                    code,
+                    &e.to_string(),
+                    server.mount_gen(),
+                    server.durable_seq(),
+                );
+                let _ = stream.write_all(err.as_bytes());
+                let _ = stream.write_all(b"\n");
+                let _ = stream.flush();
+                return;
+            }
+        }
+    }
+    if raw.is_empty() {
+        return;
+    }
+    if raw.len() > MAX_FRAME_BYTES {
+        let err = error_json(
+            "FRAME_TOO_LARGE",
+            "request exceeds 16 MiB frame limit",
+            server.mount_gen(),
+            server.durable_seq(),
+        );
+        let _ = stream.write_all(err.as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+        return;
+    }
+    if !saw_newline {
+        let err = error_json(
+            "TRUNCATED_FRAME",
+            "client closed connection before terminating JSON frame newline",
+            server.mount_gen(),
+            server.durable_seq(),
+        );
+        let _ = stream.write_all(err.as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+        return;
+    }
+    let line = match String::from_utf8(raw) {
         Ok(s) => s,
-        Err(_) => return,
-    };
-    let mut reader = BufReader::new(reader_stream.take((MAX_FRAME_BYTES as u64) + 1));
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) => return,
-        Ok(n) if n > MAX_FRAME_BYTES => {
-            let err = error_json(
-                "FRAME_TOO_LARGE",
-                "request exceeds 16 MiB frame limit",
-                server.mount_gen(),
-                server.durable_seq(),
-            );
-            let _ = stream.write_all(err.as_bytes());
-            let _ = stream.write_all(b"\n");
-            let _ = stream.flush();
-            return;
-        }
-        Ok(_) if !line.ends_with('\n') => {
-            let err = error_json(
-                "TRUNCATED_FRAME",
-                "client closed connection before terminating JSON frame newline",
-                server.mount_gen(),
-                server.durable_seq(),
-            );
-            let _ = stream.write_all(err.as_bytes());
-            let _ = stream.write_all(b"\n");
-            let _ = stream.flush();
-            return;
-        }
-        Ok(_) => {}
         Err(e) => {
             let err = error_json(
                 "IO_ERROR",
@@ -1475,7 +1553,7 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
             let _ = stream.flush();
             return;
         }
-    }
+    };
     let mut resp = server.handle_line(line.trim());
     if resp.len() + 1 > MAX_FRAME_BYTES {
         resp = error_json(

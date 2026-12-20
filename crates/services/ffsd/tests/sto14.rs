@@ -200,7 +200,7 @@ fn fos_ynad_delayed_mapped_write_survives_expiry_and_blocks_successor_until_sync
     // writes MUST remain unsynced and the lease MUST stay Draining (blocking successor)!
     let mut srv_err = FfsdServer::format_and_mount(SimByteDevice::new("ynad-err"), 7, 4).unwrap();
     srv_err.open_activation("lease-drain");
-    srv_err.dirty_page("poison.bin", 0, b"boom");
+    srv_err.dirty_page("poison.bin", 0, b"boom").unwrap();
     let poison_lba = srv_err.page("poison.bin", 0).unwrap().lba;
     srv_err.device_mut().inject_write_error_on(poison_lba);
     let _ = srv_err.submit_page_writeback("poison.bin", 0);

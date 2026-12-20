@@ -824,9 +824,14 @@ impl PathLeaseFencer {
         let equivs_src = self.equivalent_paths_for_inode(&c_src);
         let equivs_dst = self.equivalent_paths_for_inode(&c_dst);
 
-        if let Some(tok) = presented_token {
-            let _ = self.validate_holder_token(tok, caller_region_id, caller_thread_id, &c_src)?;
-        }
+        let presented_lease = if let Some(tok) = presented_token {
+            Some((
+                tok,
+                self.validate_holder_token(tok, caller_region_id, caller_thread_id, &c_src)?,
+            ))
+        } else {
+            None
+        };
 
         for lease in self.leases.values() {
             if lease.state != LeaseState::Active && lease.state != LeaseState::Draining {
@@ -888,6 +893,21 @@ impl PathLeaseFencer {
                 });
             }
         }
+        if let Some((tok, lease)) = presented_lease {
+            let covers_src = equivs_src
+                .iter()
+                .any(|p| glob_matches_path(&lease.canonical_glob, p));
+            let covers_dst = equivs_dst
+                .iter()
+                .any(|p| glob_matches_path(&lease.canonical_glob, p));
+            if !covers_src || !covers_dst {
+                return Err(LeaseError::NonHolderWriteRefused {
+                    canonical_path: if !covers_src { c_src } else { c_dst },
+                    fence_token: tok,
+                    reason: "presented lease token does not cover rename target paths",
+                });
+            }
+        }
         Ok((c_src, c_dst))
     }
 
@@ -905,9 +925,14 @@ impl PathLeaseFencer {
         let c_dst = self.canonicalize(raw_dst)?;
         let equivs_src = self.equivalent_paths_for_inode(&c_src);
 
-        if let Some(tok) = presented_token {
-            let _ = self.validate_holder_token(tok, caller_region_id, caller_thread_id, &c_src)?;
-        }
+        let presented_lease = if let Some(tok) = presented_token {
+            Some((
+                tok,
+                self.validate_holder_token(tok, caller_region_id, caller_thread_id, &c_src)?,
+            ))
+        } else {
+            None
+        };
 
         for lease in self.leases.values() {
             if lease.state != LeaseState::Active && lease.state != LeaseState::Draining {
@@ -944,6 +969,19 @@ impl PathLeaseFencer {
                     canonical_dst: c_dst,
                     fence_token: lease.token,
                     glob: lease.canonical_glob.clone(),
+                });
+            }
+        }
+        if let Some((tok, lease)) = presented_lease {
+            let covers_src = equivs_src
+                .iter()
+                .any(|p| glob_matches_path(&lease.canonical_glob, p));
+            let covers_dst = glob_matches_path(&lease.canonical_glob, &c_dst);
+            if !covers_src || !covers_dst {
+                return Err(LeaseError::NonHolderWriteRefused {
+                    canonical_path: if !covers_src { c_src } else { c_dst },
+                    fence_token: tok,
+                    reason: "presented lease token does not cover hard-link target paths",
                 });
             }
         }
@@ -1024,19 +1062,31 @@ impl PathLeaseFencer {
                     "lease-drain-{}-{}-{}-{}",
                     token.boot_epoch, token.mount_gen, token.seq, w.write_id
                 );
-                srv.prepare_private(
-                    "lease-drain",
-                    mount_gen,
-                    &op_id,
-                    JournalOp::CreateWrite {
-                        name: w.canonical_path.clone(),
-                        content: w.bytes.clone(),
-                        synced: true,
-                    },
-                )
-                .map_err(LeaseError::Storage)?;
-                srv.publish_private(&op_id, true)
-                    .map_err(LeaseError::Storage)?;
+                match srv.tx_decision(&op_id) {
+                    None => {
+                        srv.prepare_private(
+                            "lease-drain",
+                            mount_gen,
+                            &op_id,
+                            JournalOp::CreateWrite {
+                                name: w.canonical_path.clone(),
+                                content: w.bytes.clone(),
+                                synced: true,
+                            },
+                        )
+                        .map_err(LeaseError::Storage)?;
+                        srv.publish_private(&op_id, true)
+                            .map_err(LeaseError::Storage)?;
+                    }
+                    Some(crate::ext4::DecisionSlot::Pending) => {
+                        srv.publish_private(&op_id, true)
+                            .map_err(LeaseError::Storage)?;
+                    }
+                    Some(crate::ext4::DecisionSlot::Published) => {}
+                    Some(crate::ext4::DecisionSlot::Aborted) => {
+                        return Err(LeaseError::Storage(FfsdError::TxAborted(op_id)));
+                    }
+                }
                 self.published_write_ids.insert(w.write_id);
             }
             pending_indices.push(idx);

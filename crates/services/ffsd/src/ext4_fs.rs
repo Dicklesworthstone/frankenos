@@ -379,8 +379,11 @@ impl Ext4Volume {
         let blocks_per_group = get_u32(sb, 0x20);
         let inodes_per_group = get_u32(sb, 0x28);
         let inode_size = usize::from(get_u16(sb, 0x58));
+        let feature_compat = get_u32(sb, 0x5C);
         let feature_incompat = get_u32(sb, 0x60);
+        let feature_ro_compat = get_u32(sb, 0x64);
         let supported_incompat = EXT4_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_EXTENTS;
+        const EXT4_FEATURE_COMPAT_HAS_JOURNAL: u32 = 0x0004;
         if log_block_size != 2
             || first_data_block != 0
             || sb_blocks != block_count
@@ -389,9 +392,11 @@ impl Ext4Volume {
             || inodes_per_group != EXT4_INODES_PER_GROUP
             || inode_size != EXT4_INODE_SIZE
             || feature_incompat != supported_incompat
+            || (feature_ro_compat & !EXT4_FEATURE_RO_COMPAT_LARGE_FILE) != 0
+            || (feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL) != 0
         {
             return Err(FfsdError::CorruptSuperblock(format!(
-                "unsupported ext4 geometry blocks={sb_blocks}/{block_count} inodes={sb_inodes} log_bs={log_block_size} isize={inode_size} incompat={feature_incompat:#x}"
+                "unsupported ext4 geometry blocks={sb_blocks}/{block_count} inodes={sb_inodes} log_bs={log_block_size} isize={inode_size} compat={feature_compat:#x} incompat={feature_incompat:#x} ro_compat={feature_ro_compat:#x}"
             )));
         }
         let bg = &blocks[BGDT_BLOCK as usize];
@@ -1757,7 +1762,21 @@ impl Ext4Volume {
                 } else {
                     *expected_links.entry(e.ino).or_insert(0) += 1;
                     match e.kind {
-                        EntryKind::Directory => stack.push((e.ino, dir_ino)),
+                        EntryKind::Directory => {
+                            if e.ino < EXT4_GOOD_OLD_FIRST_INO {
+                                return Err(FfsdError::OracleViolation(format!(
+                                    "directory entry `{}` points to reserved inode {}",
+                                    e.name, e.ino
+                                )));
+                            }
+                            if !claimed_inodes.insert(e.ino) {
+                                return Err(FfsdError::OracleViolation(format!(
+                                    "duplicate directory inode reference {}",
+                                    e.ino
+                                )));
+                            }
+                            stack.push((e.ino, dir_ino));
+                        }
                         EntryKind::File => {
                             reachable_files += 1;
                             if !claimed_inodes.insert(e.ino) {

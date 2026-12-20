@@ -148,7 +148,7 @@ fn main() -> ExitCode {
                             rep.inode_count,
                             rep.free_blocks,
                             rep.free_inodes,
-                            rep.volume_name
+                            ffsd::server::json_escape(&rep.volume_name)
                         );
                         ExitCode::SUCCESS
                     }
@@ -368,7 +368,7 @@ fn main() -> ExitCode {
                     println!(
                         "{{\"valid\":{},\"label\":\"{}\",\"blocks\":{},\"inodes\":{},\"free_blocks\":{},\"free_inodes\":{},\"used_dirs\":{},\"files\":{},\"dirs\":{}}}",
                         rep.valid,
-                        rep.volume_name,
+                        ffsd::server::json_escape(&rep.volume_name),
                         rep.block_count,
                         rep.inode_count,
                         rep.free_blocks,

@@ -480,12 +480,26 @@ impl BranchStack {
         self.mapped_generations.get(&v_ino).copied().unwrap_or(1)
     }
 
+    fn validate_branch_path(path: &str) -> Result<(), BranchError> {
+        if path.is_empty()
+            || path.contains('\0')
+            || path.starts_with('/')
+            || path.ends_with('/')
+        {
+            return Err(BranchError::InvalidPath(path.to_string()));
+        }
+        for seg in path.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(BranchError::InvalidPath(path.to_string()));
+            }
+        }
+        Ok(())
+    }
+
     /// Create a brand-new upper file allocating a strictly monotonic `v_ino` (`fos-o63d`).
     pub fn create_file(&mut self, path: &str, mode: u32, data: &[u8]) -> Result<u64, BranchError> {
         self.require_writable()?;
-        if path.is_empty() || path.contains("..") {
-            return Err(BranchError::InvalidPath(path.to_string()));
-        }
+        Self::validate_branch_path(path)?;
         if self.resolve_path_v_ino(path).is_some() {
             return Err(BranchError::AlreadyExists(path.to_string()));
         }
@@ -738,9 +752,7 @@ impl BranchStack {
         crash: Option<RenameCrashStage>,
     ) -> Result<bool, BranchError> {
         self.require_writable()?;
-        if dst.is_empty() || dst.contains("..") {
-            return Err(BranchError::InvalidPath(dst.to_string()));
-        }
+        Self::validate_branch_path(dst)?;
         let v_ino = self
             .resolve_path_v_ino(src)
             .ok_or_else(|| BranchError::NotFound(src.to_string()))?;

@@ -51,9 +51,9 @@ fn fos_by1f_interleaved_mount_activations_and_isolated_cancel() {
 fn fos_cn1w_redirty_before_old_completion_preserves_newer_dirty_version() {
     let mut srv =
         FfsdServer::format_and_mount(SimByteDevice::new("sim-cn1w"), 1, 4).expect("mount");
-    assert_eq!(srv.dirty_page("f.dat", 0, b"v1"), 1);
+    assert_eq!(srv.dirty_page("f.dat", 0, b"v1").unwrap(), 1);
     let t1 = srv.submit_page_writeback("f.dat", 0).expect("submit v1");
-    assert_eq!(srv.dirty_page("f.dat", 0, b"v2-newer"), 2);
+    assert_eq!(srv.dirty_page("f.dat", 0, b"v2-newer").unwrap(), 2);
     let fully_clean = srv
         .complete_writeback_ticket(t1.ticket_id)
         .expect("complete t1");
@@ -70,7 +70,7 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
     let mut srv =
         FfsdServer::format_and_mount(SimByteDevice::new("sim-gknz"), 1, 4).expect("mount");
     for p in 0..8u64 {
-        srv.dirty_page("bulk.bin", p, &[p as u8; 128]);
+        srv.dirty_page("bulk.bin", p, &[p as u8; 128]).unwrap();
     }
     let (drained, allocs, depth) = srv.drain_dirty_zero_alloc().expect("zero-alloc drain");
     assert_eq!(drained, 8);
@@ -78,14 +78,14 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
     assert_eq!(depth, 0);
 
     // `fos-h3x2`: inject error on pre-cutoff page while later writes succeed -> fsync MUST report error!
-    srv.dirty_page("bad.bin", 12, b"fail-me");
+    srv.dirty_page("bad.bin", 12, b"fail-me").unwrap();
     let bad_lba = srv.page("bad.bin", 12).expect("bad page").lba;
     srv.device_mut().inject_write_error_on(bad_lba);
     assert!(matches!(
         srv.submit_page_writeback("bad.bin", 12),
         Err(FfsdError::InjectedWriteError { .. })
     ));
-    srv.dirty_page("good.bin", 13, b"succeed-later");
+    srv.dirty_page("good.bin", 13, b"succeed-later").unwrap();
     let _ = srv
         .submit_page_writeback("good.bin", 13)
         .expect("later write ok");
@@ -98,8 +98,8 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
     // zero-alloc drain MUST leave dirty pages marked dirty + latch uncovered errors!
     let mut srv_col =
         FfsdServer::format_and_mount(SimByteDevice::new("sim-col"), 1, 4).expect("mount");
-    srv_col.dirty_page("alpha.bin", 0, b"ALPHA");
-    srv_col.dirty_page("beta.bin", 0, b"BETA");
+    srv_col.dirty_page("alpha.bin", 0, b"ALPHA").unwrap();
+    srv_col.dirty_page("beta.bin", 0, b"BETA").unwrap();
     let lba_a = srv_col.page("alpha.bin", 0).expect("a").lba;
     let lba_b = srv_col.page("beta.bin", 0).expect("b").lba;
     assert_ne!(
@@ -163,7 +163,7 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
         fail_home: true,
     };
     let mut srv_eio = FfsdServer::format_and_mount(dev_io, 1, 4).expect("mount eio");
-    srv_eio.dirty_page("io.bin", 0, b"DATA");
+    srv_eio.dirty_page("io.bin", 0, b"DATA").unwrap();
     let io_lba = srv_eio.page("io.bin", 0).expect("io page").lba;
     assert!(matches!(
         srv_eio.submit_page_writeback("io.bin", 0),
@@ -179,7 +179,7 @@ fn fos_gknz_zero_allocation_dirty_ram_drain_and_fos_h3x2_uncovered_fsync_error()
         fail_home: true,
     };
     let mut srv_deio = FfsdServer::format_and_mount(dev_drain_eio, 1, 4).expect("mount deio");
-    srv_deio.dirty_page("drain.bin", 0, b"DRAIN");
+    srv_deio.dirty_page("drain.bin", 0, b"DRAIN").unwrap();
     let drain_lba = srv_deio.page("drain.bin", 0).expect("drain page").lba;
     assert!(matches!(
         srv_deio.drain_dirty_zero_alloc(),
