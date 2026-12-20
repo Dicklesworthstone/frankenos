@@ -137,6 +137,9 @@ fn run01_nested_substitutions_and_quoted_delimiters_match_posix() {
     assert_eq!(braced.stdout, "1:2:alpha:alpha beta\n");
     assert!(parse_script("echo ${}").is_err());
     assert!(parse_script("echo ${bad name}").is_err());
+
+    // 12. Batch N30 (SH6): malformed `2>&` followed by multi-byte UTF-8 fails cleanly (no panic).
+    assert!(parse_script("echo hi 2>&ééééé").is_err());
 }
 
 #[test]
@@ -229,6 +232,31 @@ fn run01_pipeline_admission_failure_retires_stages_pipes_and_reservations() {
         warden_region.reject_disown(),
         Err(JobError::DisownForbiddenUsePersistRegion)
     ));
+
+    // Batch N30 (SH7): re-entering an already-populated Open JobRegion MUST fail closed
+    // instead of duplicating stage/pipe IDs or bypassing `max_stages`.
+    let mut active_region = JobRegion::new(
+        44,
+        JobBudget {
+            max_stages: 2,
+            max_pipes: 2,
+            max_memory_bytes: 1024,
+            cancel_cleanup_steps: 16,
+        },
+    );
+    active_region
+        .start_pipeline(&plan[..2])
+        .expect("initial pipeline start");
+    assert!(matches!(
+        active_region.start_pipeline(&plan[..1]),
+        Err(JobError::NotQuiescent {
+            active_stages: 2,
+            open_pipes: 1,
+            ..
+        })
+    ));
+    active_region.cancel_and_drain();
+    assert!(active_region.assert_quiescent().is_ok());
 }
 
 #[test]
@@ -305,8 +333,9 @@ fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
     assert!(stored_flags.contains("Bearer [REDACTED]"));
 
     // Unquoted backslash-escaped whitespace in secrets MUST NOT split and leak tail bytes!
-    let mut esc_hist =
-        LineEditor::new(r#"API_KEY=part1\ leak_tail fos lease revoke --approval-token tok1\ tok_tail"#);
+    let mut esc_hist = LineEditor::new(
+        r#"API_KEY=part1\ leak_tail fos lease revoke --approval-token tok1\ tok_tail"#,
+    );
     let stored_esc = esc_hist.commit_history(&[]);
     assert!(!stored_esc.contains("part1"));
     assert!(!stored_esc.contains("leak_tail"));
@@ -318,6 +347,34 @@ fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
     // verify_completion_no_substitution MUST catch nested $(...) inside double quotes,
     // assignments, and redirections!
     assert!(verify_completion_no_substitution(r#"echo "$(echo PWNED)""#).is_err());
+
+    // Batch N30 (SH4): positional `fos secret`/`fos crash` credentials, `PASSPHRASE=`,
+    // `--passphrase`, and quoted `Authorization: Bearer`/`Basic` headers MUST be redacted!
+    let mut pos_hist = LineEditor::new(
+        "fos secret unlock my_vault_pw --actor op; fos secret add db_prod s3cr3t_val; fos secret rotate db_prod r0t_val; fos crash unlock-vault vkey_123; fos crash seal-core cr-1 vkey_456; PASSPHRASE=pw_env curl -H \"Authorization: Bearer jwt_q99\" -H 'Authorization: Basic dXNlcjpwYXNz' --passphrase cli_pw",
+    );
+    let stored_pos = pos_hist.commit_history(&[]);
+    for leaked in [
+        "my_vault_pw",
+        "s3cr3t_val",
+        "r0t_val",
+        "vkey_123",
+        "vkey_456",
+        "pw_env",
+        "jwt_q99",
+        "dXNlcjpwYXNz",
+        "cli_pw",
+    ] {
+        assert!(
+            !stored_pos.contains(leaked),
+            "secret `{leaked}` leaked into history: {stored_pos}"
+        );
+    }
+    assert!(stored_pos.contains("fos secret add db_prod [REDACTED]"));
+    assert!(stored_pos.contains("fos secret rotate db_prod [REDACTED]"));
+    assert!(stored_pos.contains("fos crash seal-core cr-1 [REDACTED]"));
+    assert!(stored_pos.contains("PASSPHRASE=[REDACTED]"));
+    assert!(stored_pos.contains("--passphrase [REDACTED]"));
     assert!(verify_completion_no_substitution(r#"FOO="$(echo PWNED)" echo ok"#).is_err());
     assert!(verify_completion_no_substitution(r#"echo ok > "$(echo PWNED)""#).is_err());
 }
@@ -1161,6 +1218,20 @@ fn verify_ffsd_unix_socket_backend() {
     assert!(r.stdout.contains("ext4_sync=ok backend=ffsd mount_gen=1"));
     assert!(r.stdout.contains("ZONE=\"dev\""));
 
+    // Batch N30 (SH9): reconnecting in the same PID with the same client_id MUST NOT reset
+    // `op_seq` to 1 and collide on `op_id` (`IDEMPOTENCY_CONFLICT`).
+    let mut sh1_reconnect = ShellState::with_ffsd_root(sock1.clone(), "agent-a".into(), Some(1))
+        .expect("reconnect gen 1");
+    let r_reconn = sh1_reconnect
+        .eval_script("echo fresh > /home/agent/reconnected.txt && cat /home/agent/reconnected.txt")
+        .expect("eval reconnect write");
+    assert_eq!(
+        r_reconn.exit_code, 0,
+        "reconnect write failed: {}",
+        r_reconn.stderr
+    );
+    assert_eq!(r_reconn.stdout, "fresh\n");
+
     // Escape refusal inside confined zone over ffsd (files, watches, and path leases)
     let esc = sh1
         .eval_script("fos zone exec dev -- cat /../../etc/os-release")
@@ -1583,6 +1654,32 @@ fn fos_sh_ext4_volume_corrupt_inode_extent_and_append_fail_closed() {
     v_same.rename("/alpha", "/beta").expect("same-inode rename");
     assert_eq!(v_same.read_file("/alpha").expect("alpha"), b"1");
     assert_eq!(v_same.read_file("/beta").expect("beta"), b"1");
+
+    // (e) Batch N30 (SH8): missing `EXT4_FEATURE_INCOMPAT_EXTENTS`, cleared `EXT4_EXTENTS_FL`,
+    //     non-zero `i_size_high`, and spoofed dir-entry `file_type` pointing to a directory
+    //     or reserved inode `< 11` MUST all fail closed!
+    let mut no_extents_sb = dup_vol.to_bytes();
+    no_extents_sb[1024 + 0x60..1024 + 0x64].copy_from_slice(&0x0002u32.to_le_bytes());
+    assert!(Ext4Volume::open_bytes(&no_extents_sb).is_err());
+
+    let mut no_ext_fl = sparse_vol.to_bytes();
+    no_ext_fl[s_ioff + 0x20..s_ioff + 0x24].copy_from_slice(&0u32.to_le_bytes());
+    let v_no_ext = Ext4Volume::open_bytes(&no_ext_fl).expect("open no_ext_fl");
+    assert!(v_no_ext.read_file("/sparse.bin").is_err());
+
+    let mut hi_size = sparse_vol.to_bytes();
+    hi_size[s_ioff + 0x6C..s_ioff + 0x70].copy_from_slice(&1u32.to_le_bytes());
+    let v_hi = Ext4Volume::open_bytes(&hi_size).expect("open hi_size");
+    assert!(v_hi.read_file("/sparse.bin").is_err());
+
+    // Spoof directory entry `/alpha` to claim `EXT4_FT_REG_FILE` while pointing at root inode 2.
+    let mut spoof_root = dup_vol.to_bytes();
+    spoof_root[r_off + 24..r_off + 28].copy_from_slice(&2u32.to_le_bytes());
+    spoof_root[r_off + 24 + 7] = 1; // EXT4_FT_REG_FILE
+    let mut v_spoof = Ext4Volume::open_bytes(&spoof_root).expect("open spoof_root");
+    assert!(v_spoof.write_file("/alpha", b"clobber").is_err());
+    assert!(v_spoof.unlink("/alpha").is_err());
+    assert!(v_spoof.rename("/alpha", "/gamma").is_err());
 }
 
 #[test]

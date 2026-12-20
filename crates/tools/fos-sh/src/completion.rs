@@ -286,18 +286,88 @@ impl LineEditor {
     }
 }
 
-/// Redact secret assignments (`TOKEN=...`, `SECRET=...`, `PASSWORD=...`, `API_KEY=...`,
-/// including quoted values containing spaces and assignments glued to `;`, `|`, `&`, `(`, `)`)
-/// and any caller-provided protected values (longest-first) before persisting history to Atlas.
+fn strip_outer_quotes(tok: &str) -> &str {
+    if tok.len() >= 2
+        && ((tok.starts_with('\'') && tok.ends_with('\''))
+            || (tok.starts_with('"') && tok.ends_with('"')))
+    {
+        &tok[1..tok.len() - 1]
+    } else {
+        tok
+    }
+}
+
+fn redact_embedded_auth_scheme(tok: &str) -> Option<String> {
+    let lower = tok.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let orig = tok.as_bytes();
+    let mut out = String::with_capacity(tok.len());
+    let mut pos = 0usize;
+    let mut changed = false;
+    while pos < bytes.len() {
+        let rest = &lower[pos..];
+        let matched_len = if rest.starts_with("bearer")
+            && (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_')
+        {
+            Some(6usize)
+        } else if rest.starts_with("basic")
+            && lower[..pos].contains("authorization:")
+            && (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_')
+        {
+            Some(5usize)
+        } else {
+            None
+        };
+        if let Some(kw_len) = matched_len {
+            let after_kw = pos + kw_len;
+            if after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
+                let mut val_start = after_kw;
+                while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                    val_start += 1;
+                }
+                if val_start < bytes.len() && !matches!(orig[val_start], b'\'' | b'"') {
+                    let mut val_end = val_start;
+                    while val_end < bytes.len()
+                        && !bytes[val_end].is_ascii_whitespace()
+                        && !matches!(orig[val_end], b'\'' | b'"')
+                    {
+                        val_end += 1;
+                    }
+                    out.push_str(&tok[pos..val_start]);
+                    out.push_str("[REDACTED]");
+                    pos = val_end;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        let ch = tok[pos..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+/// Redact secret assignments (`TOKEN=...`, `SECRET=...`, `PASSWORD=...`, `PASSPHRASE=...`,
+/// `API_KEY=...`, including quoted values containing spaces and assignments glued to `;`, `|`,
+/// `&`, `(`, `)`), secret CLI flags, positional `fos secret`/`fos crash` credentials, embedded
+/// `Bearer`/`Authorization: Basic` headers, and any caller-provided protected values
+/// (longest-first) before persisting history to Atlas.
 pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     let mut redact_next = false;
+    let mut cmd_head: Vec<String> = Vec::with_capacity(3);
+    let mut positional_after_subcmd = 0usize;
+    let mut skip_flag_value = false;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
             if matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
                 redact_next = false;
+                cmd_head.clear();
+                positional_after_subcmd = 0;
+                skip_flag_value = false;
             }
             out.push(bytes[i] as char);
             i += 1;
@@ -331,6 +401,53 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
             }
         }
         let tok = &line[tok_start..i];
+        let unquoted = strip_outer_quotes(tok);
+
+        // Track command head (`fos secret unlock|add|rotate`, `fos crash unlock-vault|seal-core`)
+        // while ignoring leading `VAR=VAL` assignments before the command word.
+        let is_leading_assignment = cmd_head.is_empty() && tok.contains('=');
+        let mut redact_positional_secret = false;
+        if !is_leading_assignment {
+            if cmd_head.len() < 3 {
+                if unquoted == "--json" {
+                    // `--json` may appear anywhere before or after `fos <group> <action>`.
+                } else {
+                    cmd_head.push(unquoted.to_string());
+                }
+            } else {
+                let secret_pos = match (
+                    cmd_head[0].as_str(),
+                    cmd_head[1].as_str(),
+                    cmd_head[2].as_str(),
+                ) {
+                    ("fos", "secret", "unlock") | ("fos", "crash", "unlock-vault") => Some(0usize),
+                    ("fos", "secret", "add" | "rotate") | ("fos", "crash", "seal-core") => {
+                        Some(1usize)
+                    }
+                    _ => None,
+                };
+                if let Some(target_idx) = secret_pos {
+                    if skip_flag_value {
+                        skip_flag_value = false;
+                    } else if unquoted == "--json" {
+                        // Flag without value; does not advance positional index.
+                    } else if matches!(unquoted, "--actor" | "--role") {
+                        skip_flag_value = true;
+                    } else {
+                        if positional_after_subcmd == target_idx {
+                            redact_positional_secret = true;
+                        }
+                        positional_after_subcmd += 1;
+                    }
+                }
+            }
+        }
+
+        if redact_positional_secret {
+            redact_next = false;
+            out.push_str("[REDACTED]");
+            continue;
+        }
         if redact_next {
             redact_next = false;
             if !tok.starts_with("--") {
@@ -344,6 +461,7 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
                 && (ku.contains("SECRET")
                     || ku.contains("TOKEN")
                     || ku.contains("PASSWORD")
+                    || ku.contains("PASSPHRASE")
                     || ku.contains("KEY")
                     || ku.contains("SESSION-MAC")
                     || ku.contains("SESSION_MAC"))
@@ -359,6 +477,7 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
                 && (ku.contains("SECRET")
                     || ku.contains("TOKEN")
                     || ku.contains("PASSWORD")
+                    || ku.contains("PASSPHRASE")
                     || ku.contains("KEY")
                     || ku.contains("SESSION-MAC")
                     || ku.contains("SESSION_MAC"));
@@ -366,7 +485,11 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
                 redact_next = true;
             }
         }
-        out.push_str(tok);
+        if let Some(scrubbed) = redact_embedded_auth_scheme(tok) {
+            out.push_str(&scrubbed);
+        } else {
+            out.push_str(tok);
+        }
     }
     let mut sorted_secrets: Vec<&str> = extra_secrets
         .iter()

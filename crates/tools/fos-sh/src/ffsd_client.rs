@@ -23,6 +23,7 @@ use std::time::Duration;
 /// Matches `ffsd::server::MAX_FRAME_BYTES` (16 MiB).
 pub const MAX_FFSD_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const FFSD_IO_TIMEOUT: Duration = Duration::from_secs(30);
+static NEXT_FFSD_OP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Live Unix-socket handle bound to one `ffsd serve` instance and pinned `mount_gen`.
 #[derive(Clone, Debug)]
@@ -200,7 +201,8 @@ impl FfsdClient {
     }
 
     fn next_op_id(&self, op: &str) -> String {
-        let seq = self.op_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = NEXT_FFSD_OP_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.op_seq.store(seq, Ordering::Relaxed);
         format!("{}-{}-{op}-{seq}", self.client_id, std::process::id())
     }
 

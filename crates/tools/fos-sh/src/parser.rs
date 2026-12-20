@@ -245,9 +245,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     i += 4;
                     continue;
                 }
+                let end = input.floor_char_boundary(bytes.len().min(i + 8));
                 return Err(ParseError::UnexpectedToken {
                     expected: "'2>&1'".into(),
-                    found: input[i..bytes.len().min(i + 8)].to_string(),
+                    found: input[i..end].to_string(),
                 });
             }
             if i + 2 < bytes.len() && bytes[i + 2] == b'>' {

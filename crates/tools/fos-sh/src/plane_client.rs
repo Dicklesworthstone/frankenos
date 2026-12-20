@@ -10,7 +10,11 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static NEXT_PLANE_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_FRAME_BYTES: usize = 65_536;
 pub const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
@@ -580,16 +584,18 @@ fn valid_edit_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: bo
 #[derive(Clone, Debug)]
 pub struct PlaneClient {
     sock_path: PathBuf,
-    next_req: u64,
-    next_op: u64,
+    client_tag: u64,
+    next_req: Arc<AtomicU64>,
+    next_op: Arc<AtomicU64>,
 }
 
 impl PlaneClient {
     pub fn new(sock_path: PathBuf) -> Self {
         Self {
             sock_path,
-            next_req: 1,
-            next_op: 1,
+            client_tag: NEXT_PLANE_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
+            next_req: Arc::new(AtomicU64::new(1)),
+            next_op: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -603,10 +609,11 @@ impl PlaneClient {
         method: &str,
         args: JsonVal,
     ) -> Result<PlaneReply, PlaneError> {
-        let req_id = format!("fos-sh-req-{}", self.next_req);
-        self.next_req = self.next_req.saturating_add(1);
-        let op_id = format!("fos-sh-op-{}", self.next_op);
-        self.next_op = self.next_op.saturating_add(1);
+        let req_seq = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let op_seq = self.next_op.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let req_id = format!("fos-sh-req-{pid}-{}-{req_seq}", self.client_tag);
+        let op_id = format!("fos-sh-op-{pid}-{}-{op_seq}", self.client_tag);
 
         let req = JsonVal::obj(vec![
             ("request_id", JsonVal::s(&req_id)),
@@ -780,7 +787,9 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let srv = thread::spawn(move || {
-            for idx in 0..9 {
+            let mut seen_req_ids = std::collections::BTreeSet::new();
+            let mut seen_op_ids = std::collections::BTreeSet::new();
+            for idx in 0..11 {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(conn.try_clone().unwrap())
@@ -788,11 +797,20 @@ mod tests {
                     .unwrap();
                 let req = parse_json(line.trim()).unwrap();
                 let req_id = req.get("request_id").and_then(JsonVal::as_str).unwrap();
+                let op_id = req.get("op_id").and_then(JsonVal::as_str).unwrap();
+                assert!(
+                    seen_req_ids.insert(req_id.to_string()),
+                    "duplicate request_id `{req_id}` across PlaneClient clones/calls"
+                );
+                assert!(
+                    seen_op_ids.insert(op_id.to_string()),
+                    "duplicate op_id `{op_id}` across PlaneClient clones/calls"
+                );
                 let full_meta = format!(
                     "{{\"request_id\":\"{req_id}\",\"embedding\":\"Hosted\",\"adapter\":\"unix-domain-socket\",\"surface\":\"fos\",\"kernel_fencing\":false,\"posture\":\"COOPERATIVE_GATE\"}}"
                 );
                 let resp = match idx {
-                    0 => format!(
+                    0 | 9 | 10 => format!(
                         "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"data\":{{\"witness_head_seq\":7}}}}\n"
                     ),
                     1 => "{\"ok\":true,\"meta\":{\"request_id\":\"WRONG-ID\",\"posture\":\"COOPERATIVE_GATE\"},\"data\":{}}\n".to_string(),
@@ -886,6 +904,17 @@ mod tests {
             .call("operator", "workspace.situation", JsonVal::obj(vec![]))
             .unwrap_err();
         assert!(matches!(trunc, PlaneError::Transport(_)));
+
+        // Cloned PlaneClient (e.g. inside `$(...)` subshells) MUST share monotonic
+        // `request_id` and `op_id` counters so sibling/parent calls never collide!
+        let mut cloned = client.clone();
+        let r1 = cloned
+            .call("operator", "workspace.situation", JsonVal::obj(vec![]))
+            .unwrap();
+        let r2 = client
+            .call("operator", "workspace.situation", JsonVal::obj(vec![]))
+            .unwrap();
+        assert_ne!(r1.request_id, r2.request_id);
 
         srv.join().unwrap();
     }

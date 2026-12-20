@@ -9,11 +9,43 @@ use crate::plane_client::{JsonVal, PlaneClient, PlaneError, PlaneReply};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const SERVICES_STATE_PATH: &str = "/var/lib/fos/services.state";
 const ZONES_STATE_PATH: &str = "/var/lib/fos/zones.state";
 const MAX_CALL_DEPTH: usize = 64;
+static NEXT_ZONE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn prefix_utf8(s: &str, max_bytes: usize) -> &str {
+    &s[..s.floor_char_boundary(s.len().min(max_bytes))]
+}
+
+fn validate_zone_host_root(raw: &str) -> Result<(), String> {
+    if raw.is_empty()
+        || raw == "-"
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !raw.starts_with('/')
+    {
+        return Err(format!("invalid zone host_root `{raw}`"));
+    }
+    let path = Path::new(raw);
+    let mut normal_components = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(_) => normal_components += 1,
+            Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                return Err(format!("non-canonical zone host_root `{raw}`"));
+            }
+        }
+    }
+    if normal_components == 0 {
+        return Err("zone host_root must not be filesystem root `/`".into());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneRecord {
@@ -119,6 +151,9 @@ impl ZoneRegistryState {
                         .copied()
                         .filter(|s| *s != "-" && !s.is_empty())
                         .map(str::to_string);
+                    if let Some(ref hr) = host_root {
+                        validate_zone_host_root(hr)?;
+                    }
                     zones.insert(
                         parts[1].to_string(),
                         ZoneRecord {
@@ -645,6 +680,13 @@ impl ShellState {
             .map_err(|e| e.to_string())
     }
 
+    fn check_host_fs_allowed(&self) -> Result<(), String> {
+        if self.zone_jail_root.is_some() {
+            return Err("PERMISSION_DENIED: confined zone has no mounted zone root".into());
+        }
+        Ok(())
+    }
+
     fn fs_read_bytes(&self, target: &str) -> Result<Vec<u8>, String> {
         if self.has_ext4_root() {
             let p = self.resolve_ext4_path_checked(target)?;
@@ -654,6 +696,7 @@ impl ShellState {
             let p = self.resolve_host_zone_path(target)?;
             fs::read(&p).map_err(|e| e.to_string())
         } else {
+            self.check_host_fs_allowed()?;
             fs::read(target).map_err(|e| e.to_string())
         }
     }
@@ -674,6 +717,7 @@ impl ShellState {
             let p = self.resolve_host_zone_path(target)?;
             fs::write(&p, data).map_err(|e| e.to_string())
         } else {
+            self.check_host_fs_allowed()?;
             fs::write(target, data).map_err(|e| e.to_string())
         }
     }
@@ -694,6 +738,7 @@ impl ShellState {
                 .and_then(|mut f| f.write_all(data))
                 .map_err(|e| e.to_string())
         } else {
+            self.check_host_fs_allowed()?;
             OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1199,7 +1244,10 @@ impl ShellState {
                 if self.eval_cond_expr(slice) { 0 } else { 1 }
             }
             "pwd" => {
-                if self.has_ext4_root() || self.zone_host_root.is_some() {
+                if self.has_ext4_root()
+                    || self.zone_host_root.is_some()
+                    || self.zone_jail_root.is_some()
+                {
                     stdout.push_str(&self.cwd);
                     stdout.push('\n');
                     0
@@ -1443,6 +1491,8 @@ impl ShellState {
                         },
                         Err(_) => false,
                     }
+                } else if self.zone_jail_root.is_some() {
+                    false
                 } else {
                     match fs::metadata(p) {
                         Ok(m) => match op.as_str() {
@@ -1525,6 +1575,9 @@ impl ShellState {
                 stderr.push_str(&format!("cd: {target}: not a directory\n"));
                 1
             }
+        } else if let Err(e) = self.check_host_fs_allowed() {
+            stderr.push_str(&format!("cd: {target}: {e}\n"));
+            1
         } else if let Err(e) = std::env::set_current_dir(&target) {
             stderr.push_str(&format!("cd: {target}: {e}\n"));
             1
@@ -1616,6 +1669,10 @@ impl ShellState {
                         }
                     }
                 } else {
+                    if let Err(e) = self.check_host_fs_allowed() {
+                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        return 1;
+                    }
                     PathBuf::from(p)
                 };
                 match fs::metadata(&target_path) {
@@ -1713,10 +1770,13 @@ impl ShellState {
                     } else {
                         fs::create_dir(&hp).map_err(|e| e.to_string())
                     }
-                } else if parents {
-                    fs::create_dir_all(d).map_err(|e| e.to_string())
                 } else {
-                    fs::create_dir(d).map_err(|e| e.to_string())
+                    self.check_host_fs_allowed()?;
+                    if parents {
+                        fs::create_dir_all(d).map_err(|e| e.to_string())
+                    } else {
+                        fs::create_dir(d).map_err(|e| e.to_string())
+                    }
                 }
             });
             if let Err(e) = res {
@@ -1781,6 +1841,10 @@ impl ShellState {
                 };
                 fs::remove_file(&hp).map_err(|e| e.to_string())
             } else {
+                if let Err(e) = self.check_host_fs_allowed() {
+                    stderr.push_str(&format!("rm: {f}: {e}\n"));
+                    return 1;
+                }
                 fs::remove_file(f).map_err(|e| e.to_string())
             };
             if let Err(e) = res
@@ -1807,6 +1871,7 @@ impl ShellState {
                     let hp = self.resolve_host_zone_entry_path(d, false)?;
                     fs::remove_dir(&hp).map_err(|e| e.to_string())
                 } else {
+                    self.check_host_fs_allowed()?;
                     fs::remove_dir(d).map_err(|e| e.to_string())
                 }
             });
@@ -1840,23 +1905,23 @@ impl ShellState {
                     }
                 })
             } else if self.zone_host_root.is_some() {
-                self.resolve_host_zone_path(f).and_then(|p| {
-                    match fs::symlink_metadata(&p) {
+                self.resolve_host_zone_path(f)
+                    .and_then(|p| match fs::symlink_metadata(&p) {
                         Ok(_) => Ok(()),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             fs::write(&p, b"").map_err(|w| w.to_string())
                         }
                         Err(e) => Err(e.to_string()),
-                    }
-                })
+                    })
             } else {
-                match fs::metadata(f) {
-                    Ok(_) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        fs::write(f, b"").map_err(|w| w.to_string())
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
+                self.check_host_fs_allowed()
+                    .and_then(|()| match fs::metadata(f) {
+                        Ok(_) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            fs::write(f, b"").map_err(|w| w.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    })
             };
             if let Err(e) = res {
                 stderr.push_str(&format!("touch: {f}: {e}\n"));
@@ -1937,6 +2002,9 @@ impl ShellState {
                     format!("{dst_log}/{base}")
                 };
             }
+        } else if let Err(e) = self.check_host_fs_allowed() {
+            stderr.push_str(&format!("cp: {dst}: {e}\n"));
+            return 1;
         } else if Path::new(&dst).is_dir()
             && let Some(base) = Path::new(&args[0]).file_name()
         {
@@ -1992,6 +2060,7 @@ impl ShellState {
                 };
                 fs::rename(&src, &dst).map_err(|e| e.to_string())
             } else {
+                self.check_host_fs_allowed()?;
                 let dst = if Path::new(&args[1]).is_dir()
                     && let Some(base) = Path::new(&args[0]).file_name()
                 {
@@ -2125,6 +2194,10 @@ impl ShellState {
                         }
                     }
                 } else {
+                    if let Err(e) = self.check_host_fs_allowed() {
+                        stderr.push_str(&format!("stat: {p}: {e}\n"));
+                        return 1;
+                    }
                     PathBuf::from(p)
                 };
                 match fs::metadata(&target_path) {
@@ -2290,7 +2363,7 @@ impl ShellState {
                                 .get("atlas_cut_digest")
                                 .and_then(JsonVal::as_str)
                                 .unwrap_or("-");
-                            let cut_short = &cut[..cut.len().min(16)];
+                            let cut_short = prefix_utf8(cut, 16);
                             stdout.push_str(&format!(
                                 "plane=connected posture={} witness_head_seq={seq} active_leases={leases} active_forks={forks} budget={avail}/{total_b} atlas_cut={cut_short}\n",
                                 rep.posture
@@ -3888,7 +3961,7 @@ impl ShellState {
                                             .get("digest")
                                             .and_then(JsonVal::as_str)
                                             .unwrap_or("-");
-                                        let short = &dig[..dig.len().min(16)];
+                                        let short = prefix_utf8(dig, 16);
                                         stdout.push_str(&format!(
                                             "image name={name} layers={lc} gen={generation} digest={short}\n"
                                         ));
@@ -3996,7 +4069,7 @@ impl ShellState {
                                         .get("digest")
                                         .and_then(JsonVal::as_str)
                                         .unwrap_or("-");
-                                    let short = &dig[..dig.len().min(16)];
+                                    let short = prefix_utf8(dig, 16);
                                     stdout.push_str(&format!(
                                         "image imported name={name} layers={lc} entries={ec} files={fc} dirs={dc} elfs={elfs} digest={short}\n"
                                     ));
@@ -4076,7 +4149,7 @@ impl ShellState {
                                 .and_then(|a| a.get("cut_digest"))
                                 .and_then(JsonVal::as_str)
                                 .unwrap_or("-");
-                            let cut_short = &cut[..cut.len().min(16)];
+                            let cut_short = prefix_utf8(cut, 16);
                             stdout.push_str(&format!(
                                 "atlas matches={count} cut={cut_short} posture={}\n",
                                 rep.posture
@@ -6035,7 +6108,7 @@ impl ShellState {
                                         .get("merkle_root")
                                         .and_then(JsonVal::as_str)
                                         .unwrap_or("-");
-                                    let short = &root[..root.len().min(16)];
+                                    let short = prefix_utf8(root, 16);
                                     stdout.push_str(&format!(
                                         "audit recorded seq={seq} principal={target_p} kind={kind} merkle={short}\n"
                                     ));
@@ -6076,7 +6149,7 @@ impl ShellState {
                                     .and_then(JsonVal::as_array)
                                     .map(<[JsonVal]>::len)
                                     .unwrap_or(0);
-                                let short = &root[..root.len().min(16)];
+                                let short = prefix_utf8(root, 16);
                                 stdout.push_str(&format!(
                                     "audit checkpoint seq={s0}..{s1} merkle={short} retired={ret}\n"
                                 ));
@@ -6770,7 +6843,7 @@ impl ShellState {
                                         .get("digest")
                                         .and_then(JsonVal::as_str)
                                         .unwrap_or("-");
-                                    let short = &dig[..dig.len().min(16)];
+                                    let short = prefix_utf8(dig, 16);
                                     stdout.push_str(&format!(
                                         "graph query root={root} nodes={ncnt} edges={ecnt} fuel={fuel} ref_eq={req} digest={short}\n"
                                     ));
@@ -7294,7 +7367,7 @@ impl ShellState {
                                         .get("anchor_digest")
                                         .and_then(JsonVal::as_str)
                                         .unwrap_or("-");
-                                    let short = &dig[..dig.len().min(16)];
+                                    let short = prefix_utf8(dig, 16);
                                     stdout.push_str(&format!(
                                         "anchor captured id={aid} cut={c} digest={short}\n"
                                     ));
@@ -7809,6 +7882,7 @@ impl ShellState {
                 let root_path = format!("/zones/{name}");
                 let token = format!("zone:{name}:r{rid}:g{generation}:live");
                 let mut host_root: Option<String> = None;
+                let mut oci_root_reported: Option<String> = None;
 
                 // When connected to hosted-plane and given an explicit non-minimal `--image`,
                 // materialize the verified SHA-256/BLAKE3 OCI layer stack directly from `depotd`
@@ -7833,16 +7907,13 @@ impl ShellState {
                         stderr.push_str("fos zone create: oci.materialize missing zone_root\n");
                         return 1;
                     };
-                    if zroot.is_empty()
-                        || zroot == "-"
-                        || zroot.bytes().any(|b| b < 0x20 || b == 0x7f)
-                    {
-                        stderr.push_str(
-                            "fos zone create: oci.materialize returned invalid zone_root\n",
-                        );
+                    if let Err(e) = validate_zone_host_root(zroot) {
+                        stderr.push_str(&format!(
+                            "fos zone create: oci.materialize returned invalid zone_root: {e}\n"
+                        ));
                         return 1;
                     }
-                    host_root = Some(zroot.to_string());
+                    oci_root_reported = Some(zroot.to_string());
                     if self.has_ext4_root() {
                         let copy_res = self.open_ext4().and_then(|mut vol| {
                             import_host_dir_into_ext4(Path::new(zroot), &mut vol, &root_path)
@@ -7853,6 +7924,11 @@ impl ShellState {
                             ));
                             return 1;
                         }
+                        // Once imported into the ext4 root, the ext4 subtree is authoritative;
+                        // do NOT retain a live host_root fallback.
+                        host_root = None;
+                    } else {
+                        host_root = Some(zroot.to_string());
                     }
                 } else if self.has_ext4_root() {
                     let seed_res = self.open_ext4().and_then(|mut vol| {
@@ -7891,7 +7967,7 @@ impl ShellState {
                     stderr.push_str(&format!("fos zone create: persist failed: {e}\n"));
                     return 1;
                 }
-                if let Some(ref hr) = host_root {
+                if let Some(ref hr) = oci_root_reported {
                     stdout.push_str(&format!(
                         "created={name} image={image} root={root_path} oci_root={hr} rights={rights} region={rid} gen={generation} token={token}\n"
                     ));
@@ -8105,7 +8181,8 @@ impl ShellState {
                     } else {
                         None
                     };
-                let maybe_host_elf = if maybe_ext4_elf.is_none()
+                let maybe_host_elf = if !self.has_ext4_root()
+                    && maybe_ext4_elf.is_none()
                     && rec.host_root.is_some()
                     && (cmd.starts_with('/') || cmd.starts_with("./"))
                 {
@@ -8235,7 +8312,11 @@ impl ShellState {
             ))
         });
         child.zone_jail_root = Some(rec.root_path.clone());
-        child.zone_host_root = rec.host_root.as_ref().map(PathBuf::from);
+        child.zone_host_root = if self.has_ext4_root() {
+            None
+        } else {
+            rec.host_root.as_ref().map(PathBuf::from)
+        };
         child.zone_read_only = rec.rights == "ro";
         child.cwd = "/".to_string();
         child.set_var("PWD", "/".to_string());
@@ -8343,21 +8424,27 @@ impl ShellState {
             stderr.push_str("fos zone exec: ext4 root unavailable\n");
             return 1;
         };
+        let stage_seq = NEXT_ZONE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let stage_dir = std::env::temp_dir().join(format!(
-            "fos-zone-exec-{}-{}-{}",
+            "fos-zone-exec-{}-{}-{}-{stage_seq}-{stage_nanos}",
             std::process::id(),
             rec.name,
             rec.exec_count
         ));
-        let _ = fs::remove_dir_all(&stage_dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
-            if let Err(e) = fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&stage_dir)
-            {
+            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&stage_dir) {
+                stderr.push_str(&format!("fos zone exec: create stage dir failed: {e}\n"));
+                return 1;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(e) = fs::DirBuilder::new().create(&stage_dir) {
                 stderr.push_str(&format!("fos zone exec: create stage dir failed: {e}\n"));
                 return 1;
             }
@@ -9406,6 +9493,10 @@ impl ShellState {
                 }
             }
         } else {
+            if let Err(e) = self.check_host_fs_allowed() {
+                stderr.push_str(&format!("find: {root_arg}: {e}\n"));
+                return 1;
+            }
             PathBuf::from(&root_arg)
         };
         if fs::symlink_metadata(&start_host).is_err() {
@@ -9912,6 +10003,91 @@ mod zone_confinement_tests {
             .expect("host_root-only escape check");
         assert_ne!(host_esc.exit_code, 0);
         assert!(host_esc.stderr.contains("PERMISSION_DENIED"));
+
+        // 10. Batch N30 (SH1/SH2/SH6):
+        //  (a) Confined `zone_jail_root` with neither ext4 nor `zone_host_root` MUST fail closed
+        //      with `PERMISSION_DENIED` on every host FS builtin/helper (never falling through to
+        //      ambient `std::fs` or `std::env::set_current_dir`).
+        let mut unmounted_zone = ShellState::new();
+        unmounted_zone.zone_jail_root = Some("/zones/unmounted".to_string());
+        unmounted_zone.cwd = "/".to_string();
+        let pwd_z = unmounted_zone.eval_script("pwd").expect("pwd in unmounted");
+        assert_eq!(pwd_z.exit_code, 0);
+        assert_eq!(pwd_z.stdout, "/\n");
+        let cond_z = unmounted_zone
+            .eval_script(&format!("test -f '{}'", outside_secret.display()))
+            .expect("test -f in unmounted");
+        assert_ne!(cond_z.exit_code, 0);
+        for cmd in [
+            format!("cat '{}'", outside_secret.display()),
+            format!("echo pwn > '{}'", outside_dir.join("u1.txt").display()),
+            format!("echo pwn >> '{}'", outside_dir.join("u2.txt").display()),
+            format!("cd '{}'", outside_dir.display()),
+            format!("ls '{}'", outside_dir.display()),
+            format!("mkdir '{}'", outside_dir.join("udir").display()),
+            format!("rm '{}'", outside_secret.display()),
+            format!("rm -f '{}'", outside_secret.display()),
+            format!("rmdir '{}'", outside_dir.display()),
+            format!("touch '{}'", outside_dir.join("utouch").display()),
+            format!(
+                "cp '{}' '{}'",
+                outside_secret.display(),
+                outside_dir.join("ucp").display()
+            ),
+            format!(
+                "mv '{}' '{}'",
+                outside_secret.display(),
+                outside_dir.join("umv").display()
+            ),
+            format!("stat '{}'", outside_secret.display()),
+            format!("find '{}'", outside_dir.display()),
+        ] {
+            let r = unmounted_zone
+                .eval_script(&cmd)
+                .expect("eval unmounted cmd");
+            assert_ne!(r.exit_code, 0, "cmd `{cmd}` must fail closed");
+            assert!(
+                r.stderr.contains("PERMISSION_DENIED"),
+                "cmd `{cmd}` expected PERMISSION_DENIED, got: {}",
+                r.stderr
+            );
+        }
+        assert!(outside_secret.exists());
+        assert!(!outside_dir.join("u1.txt").exists());
+        assert!(!outside_dir.join("utouch").exists());
+
+        //  (b) `ZoneRegistryState::decode` rejects `/` and non-canonical `host_root`, and
+        //      ext4-backed `make_confined_zone_shell` clears `zone_host_root` (no host ELF fallback).
+        let bad_root_state =
+            "ZSTATE\t10\nZONE\tdev\talpine\t/zones/dev\trw\topen\t1\t1\t0\tnone\t-\t/\n";
+        assert!(ZoneRegistryState::decode(bad_root_state).is_err());
+        let bad_dotdot_state =
+            "ZSTATE\t10\nZONE\tdev\talpine\t/zones/dev\trw\topen\t1\t1\t0\tnone\t-\t/tmp/../etc\n";
+        assert!(ZoneRegistryState::decode(bad_dotdot_state).is_err());
+        let mut ext4_host_sh = ShellState::new();
+        ext4_host_sh.ext4_root_path = Some(base.join("dummy.ext4"));
+        let rec_with_hr = ZoneRecord {
+            name: "dev".into(),
+            image: "alpine".into(),
+            root_path: "/zones/dev".into(),
+            rights: "rw".into(),
+            state: "open".into(),
+            region_id: 1,
+            generation: 1,
+            exec_count: 0,
+            last_exec_mode: "none".into(),
+            active_token: None,
+            host_root: Some(zone_dir.display().to_string()),
+        };
+        let ext4_child = ext4_host_sh.make_confined_zone_shell(&rec_with_hr);
+        assert!(
+            ext4_child.zone_host_root.is_none(),
+            "ext4-backed zone must never carry a fallback zone_host_root"
+        );
+
+        //  (c) UTF-8-safe prefix helper never panics on multi-byte inputs.
+        assert_eq!(prefix_utf8("éééééééééé", 16), "éééééééé");
+        assert_eq!(prefix_utf8("aééééééééé", 16), "aééééééé");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -420,12 +420,17 @@ fn run_mcp_subcommand(
     let resolved_profile = if let Some(p) = profile {
         Some(p)
     } else if let Some(sock) = nerve_sock {
-        let Some(parent) = sock.parent().map(Path::to_path_buf) else {
+        let Some(raw_parent) = sock.parent() else {
             eprintln!(
                 "fos mcp serve: --nerve-sock `{}` has no parent directory",
                 sock.display()
             );
             return ExitCode::from(2);
+        };
+        let parent = if raw_parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            raw_parent.to_path_buf()
         };
         if fs::symlink_metadata(parent.join("mcp.sock")).is_err() {
             eprintln!(
@@ -443,7 +448,12 @@ fn run_mcp_subcommand(
                 let sock = env::var_os("FOS_NERVE_SOCK")
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)?;
-                let parent = sock.parent()?.to_path_buf();
+                let raw_parent = sock.parent()?;
+                let parent = if raw_parent.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    raw_parent.to_path_buf()
+                };
                 if fs::symlink_metadata(parent.join("mcp.sock")).is_ok() {
                     Some(parent)
                 } else {
