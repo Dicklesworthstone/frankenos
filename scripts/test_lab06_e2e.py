@@ -1368,14 +1368,62 @@ class Lab06UnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             image = Path(scratch) / "case.img"
             code = image.parent / "OVMF_CODE.fd"
-            (image.parent / "OVMF_VARS.fd").write_bytes(b"fresh")
-            x86.firmware_vars("x86_64", str(code), image)
+            # Construct a minimal fresh EDK2 authenticated-format variable store + FTW working block.
+            store_body = 512
+            ftw_queue = 64
+            fv_len = 100 + store_body + 32 + ftw_queue
+            fresh_hdr = bytearray(100)
+            fresh_hdr[32:40] = fv_len.to_bytes(8, "little")
+            fresh_hdr[40:44] = b"_FVH"
+            fresh_hdr[48:50] = b"H\0"
+            fresh_hdr[72:88] = x86.EDK2_AUTH_VAR_STORE_GUID
+            fresh_hdr[88:92] = (store_body + 28).to_bytes(4, "little")
+            fresh_hdr[92:94] = b"\x5a\xfe"
+            fresh_ftw = bytearray(32)
+            fresh_ftw[0:16] = x86.EDK2_FTW_WORKING_GUID
+            fresh_ftw[20] = 0xfe
+            fresh_ftw[24:32] = ftw_queue.to_bytes(8, "little")
+            fresh_store = bytes(fresh_hdr) + b"\xff" * store_body + bytes(fresh_ftw) + b"\xff" * ftw_queue
+            vars_tpl = image.parent / "OVMF_VARS.fd"
+            vars_tpl.write_bytes(fresh_store)
+            vars_drive = x86.firmware_vars("x86_64", str(code), image)
             variables = image.with_suffix(".vars")
-            self.assertEqual(variables.read_bytes(), b"fresh")
-            (image.parent / "OVMF_VARS.fd").write_bytes(b"different")
+            self.assertEqual(vars_drive, ["-drive", f"if=pflash,format=raw,snapshot=on,file={variables}"])
+            self.assertEqual(variables.read_bytes(), fresh_store)
+            # Refuses overwrite if the case's .vars file already exists.
             with self.assertRaises(FileExistsError):
                 x86.firmware_vars("x86_64", str(code), image)
-            self.assertEqual(variables.read_bytes(), b"fresh")
+            self.assertEqual(variables.read_bytes(), fresh_store)
+            # Explicit persist=True omits snapshot=on (used only when harness inspects NVRAM output).
+            persist_img = image.parent / "persist.img"
+            self.assertEqual(
+                x86.firmware_vars("x86_64", str(code), persist_img, persist=True),
+                ["-drive", f"if=pflash,format=raw,file={persist_img.with_suffix('.vars')}"],
+            )
+            # fos-zzfwd seeded controls: torn variable header, corrupt header, or dirty FTW queue
+            # must be refused BEFORE QEMU starts without creating any .vars copy.
+            torn_store = bytearray(fresh_store)
+            torn_store[100:160] = struct.pack("<HBBI28xII16s", 0x55aa, 0x3f, 0, 7, 0, 0, bytes(16))
+            vars_tpl.write_bytes(bytes(torn_store))
+            bad_img = image.parent / "bad-torn.img"
+            with self.assertRaisesRegex(ValueError, "fresh EDK2 variable store"):
+                x86.firmware_vars("x86_64", str(code), bad_img)
+            self.assertFalse(bad_img.with_suffix(".vars").exists())
+            dirty_ftw = bytearray(fresh_store)
+            dirty_ftw[100 + store_body + 32] = 0x55
+            vars_tpl.write_bytes(bytes(dirty_ftw))
+            bad_ftw_img = image.parent / "bad-ftw.img"
+            with self.assertRaisesRegex(ValueError, "dirty EDK2 FTW working block"):
+                x86.firmware_vars("x86_64", str(code), bad_ftw_img)
+            self.assertFalse(bad_ftw_img.with_suffix(".vars").exists())
+            bad_ftw_state = bytearray(fresh_store)
+            bad_ftw_state[100 + store_body + 20] = 0xfc
+            vars_tpl.write_bytes(bytes(bad_ftw_state))
+            with self.assertRaisesRegex(ValueError, "corrupted EDK2 FTW working block"):
+                x86.firmware_vars("x86_64", str(code), image.parent / "bad-ftw-state.img")
+            vars_tpl.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "unsupported EDK2 variable store"):
+                x86.firmware_vars("x86_64", str(code), image.parent / "bad-hdr.img")
             self.assertEqual(x86.console_args(image),
                              ["-device", "virtio-serial-pci,id=vs0", "-chardev",
                               f"file,id=vcon0,path={image}.console", "-device", "virtconsole,bus=vs0.0,chardev=vcon0"])

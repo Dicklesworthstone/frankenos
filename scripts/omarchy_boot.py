@@ -930,7 +930,7 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             disk_signature=0x464F5301,
             data=True,
         )
-        vars_args = frm02.firmware_vars("x86_64", fw_path, img)
+        vars_args = frm02.firmware_vars("x86_64", fw_path, img, persist=args.mode == "oq60")
         mon_sock = tdir / "mon.sock"
         serial_log = tdir / "serial.log"
         # Always capture into a fresh, ASCII, whitespace-free scratch file inside tdir so

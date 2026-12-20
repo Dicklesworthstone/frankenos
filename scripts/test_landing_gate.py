@@ -1828,6 +1828,29 @@ class Landing(unittest.TestCase):
                 data["workspace_root"] = str(gate.ROOT)
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, crate):
                 gate.isolated_inventory(crate, data)
+        # Every reviewed isolated crate (including non-test example targets like fos-boot's
+        # `examples/linux_hello.rs`) must match live Cargo metadata and fail closed on drift.
+        for iso_crate, spec in gate.ISOLATED.items():
+            iso_meta = gate.cargo_metadata(gate.ROOT / "crates" / spec["root"] / "Cargo.toml")
+            self.assertEqual(
+                gate.isolated_inventory(iso_crate, iso_meta),
+                gate.expected_isolated_harnesses(iso_crate, spec),
+                f"{iso_crate} isolated_inventory diverged from expected_isolated_harnesses",
+            )
+        boot_meta = gate.cargo_metadata(gate.ROOT / "crates" / gate.ISOLATED["fos-boot"]["root"] / "Cargo.toml")
+        for mut in ("enable_test", "enable_doctest", "rename", "drop"):
+            bad_boot = copy.deepcopy(boot_meta)
+            ex = next(t for t in bad_boot["packages"][0]["targets"] if t["name"] == "linux_hello")
+            if mut == "enable_test":
+                ex["test"] = True
+            elif mut == "enable_doctest":
+                ex["doctest"] = True
+            elif mut == "rename":
+                ex["name"] = "other_example"
+            else:
+                bad_boot["packages"][0]["targets"].remove(ex)
+            with self.subTest(fos_boot_example=mut), self.assertRaisesRegex(ValueError, "fos-boot"):
+                gate.isolated_inventory("fos-boot", bad_boot)
 
     def test_isolated_crate_suites_gate_on_every_frozen_case(self):
         crate = "fos-kernel-crypto"

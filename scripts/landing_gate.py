@@ -711,6 +711,7 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "fos_boot", "boot-info"),
             "src/main.rs": ("bin", "fos-boot", "fos-boot"),
+            "examples/linux_hello.rs": ("example", "linux_hello", None),
             "tests/boot.rs": ("test", "boot", "boot"),
         },
         cases={
@@ -1502,6 +1503,11 @@ def isolated_inventory(crate, metadata):
             source = Path(target["src_path"]).resolve().relative_to(root).as_posix()
             require(source in expected, f"unreviewed or repeated {crate} target {source}")
             kind, name, suite = expected.pop(source)
+            if kind == "example":
+                require(suite is None, f"example {crate} target {source} cannot claim a suite")
+                require((target["kind"], target["name"], target["test"], target["doctest"])
+                        == (["example"], name, False, False), f"changed {crate} target {source}")
+                continue
             require((target["kind"], target["name"], target["test"], target["doctest"])
                     == ([kind], name, True, kind == "lib"), f"changed {crate} target {source}")
             stem = name.replace("-", "_")
@@ -1524,6 +1530,9 @@ def expected_isolated_harnesses(crate, spec=None):
     harnesses = {}
     seen_suites = set()
     for source, (kind, name, suite) in spec["targets"].items():
+        if kind == "example":
+            require(suite is None, f"example {crate} target {source} cannot claim a suite")
+            continue
         stem = name.replace("-", "_")
         banner = f"{source} {stem}" if kind == "test" else f"unittests {source} {stem}"
         require(banner not in harnesses, f"duplicate {crate} target {banner}")

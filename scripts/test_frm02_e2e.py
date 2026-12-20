@@ -356,37 +356,78 @@ FIRMWARE_VARS = {
 }
 
 
+EDK2_AUTH_VAR_STORE_GUID = uuid.UUID("aaf32c78-947b-439a-a180-2e144ec37792").bytes_le
+EDK2_FTW_WORKING_GUID = uuid.UUID("9e58292b-7c68-497d-a0ce-6500fd9f1b95").bytes_le
+
+
+def validate_fresh_edk2_vars(template_path: Path) -> tuple[bytes, int, int]:
+    """Validate that an EDK2 variable store template is healthy and completely erased (fos-zzfwd).
+
+    A torn or previously-written pflash variable store (for example one left behind when QEMU is
+    killed during first-boot VariableRuntimeDxe writes) can hang EDK2 before BdsDxe on every later
+    boot. Refuse any malformed header, non-erased variable store body, or dirty FTW working queue
+    before QEMU ever launches.
+    """
+    with template_path.open("rb") as template:
+        header = template.read(100)
+        if (len(header) != 100 or header[40:44] != b"_FVH" or header[48:50] != b"H\0"
+                or header[72:88] != EDK2_AUTH_VAR_STORE_GUID or header[92:94] != b"\x5a\xfe"):
+            raise ValueError("unsupported EDK2 variable store")
+        size = int.from_bytes(header[88:92], "little") - 28
+        if not 256 <= size <= 4 * 1024 * 1024:
+            raise ValueError("unsupported EDK2 variable store")
+        body = template.read(size)
+        if len(body) != size or body != b"\xff" * size:
+            raise ValueError("expected a fresh EDK2 variable store")
+        fv_len = int.from_bytes(header[32:40], "little")
+        scan_len = min(max(fv_len, 100 + size), 4 * 1024 * 1024) - (100 + size)
+        tail = template.read(scan_len) if scan_len > 0 else b""
+        ftw_pos = tail.find(EDK2_FTW_WORKING_GUID)
+        if ftw_pos >= 0:
+            if ftw_pos + 32 > len(tail) or tail[ftw_pos + 20] != 0xfe:
+                raise ValueError("corrupted EDK2 FTW working block")
+            wsize = int.from_bytes(tail[ftw_pos + 24 : ftw_pos + 32], "little")
+            q_start = ftw_pos + 32
+            if wsize == 0 or q_start + wsize > len(tail):
+                raise ValueError("corrupted EDK2 FTW working block")
+            if tail[q_start : q_start + wsize] != b"\xff" * wsize:
+                raise ValueError("dirty EDK2 FTW working block")
+    return header, size, 100 + size
+
+
 def firmware_vars(arch: str, firmware_path: str, img_path: Path,
-                  rel01_selector: bytes | None = None) -> list[str]:
-    """Create only a fresh QEMU pflash copy. REL.01 pins its slot outside the boot disk."""
+                  rel01_selector: bytes | None = None, *, persist: bool = False) -> list[str]:
+    """Create a validated fresh QEMU pflash copy. REL.01 pins its slot outside the boot disk.
+
+    Unless ``persist=True`` (used only when the harness inspects guest NVRAM output afterwards),
+    the pflash drive is attached with ``snapshot=on`` so OVMF writes variables only into QEMU's
+    ephemeral overlay: the FAT boot disk stays untouched (no ``\\NvVars`` fallback) and the
+    backing ``.vars`` file can never be left torn or hanging if QEMU is killed mid-write.
+    """
     if arch != "x86_64" and rel01_selector is None:
         return []
     code = Path(firmware_path)
     name = "edk2-arm-vars.fd" if arch == "aarch64" else FIRMWARE_VARS.get(code.name)
-    if name is None or not (code.parent / name).is_file():
+    template_path = (code.parent / name) if name is not None else None
+    if template_path is None or not template_path.is_file():
         raise ValueError(f"{arch} firmware has no variable store template beside it")
+    header, size, remainder_offset = validate_fresh_edk2_vars(template_path)
+    record = b""
+    if rel01_selector is not None:
+        vendor = uuid.UUID("464f5330-0060-4f51-6672-616e6b656e30").bytes_le
+        key = "FosRel01\0".encode("utf-16-le")
+        record = struct.pack("<HBBI28xII16s", 0x55aa, 0x3f, 0, 7, len(key),
+                             len(rel01_selector), vendor) + key + rel01_selector
+        if len(record) > size:
+            raise ValueError("oversized REL.01 selector")
     copy = img_path.with_suffix(".vars")
-    with (code.parent / name).open("rb") as template, copy.open("xb") as output:
+    with template_path.open("rb") as template, copy.open("xb") as output:
         if rel01_selector is not None:
-            # Require an empty EDK2 authenticated-format store. Provision one
-            # ordinary NV|BS|RT variable without touching the supplied template.
-            header = template.read(100)
-            store = uuid.UUID("aaf32c78-947b-439a-a180-2e144ec37792").bytes_le
-            if (header[40:44] != b"_FVH" or header[48:50] != b"H\0"
-                    or header[72:88] != store or header[92:94] != b"\x5a\xfe"):
-                raise ValueError("unsupported EDK2 variable store")
-            size = int.from_bytes(header[88:92], "little") - 28
-            if not 256 <= size <= 4 * 1024 * 1024 or template.read(size) != b"\xff" * size:
-                raise ValueError("expected a fresh EDK2 variable store")
-            vendor = uuid.UUID("464f5330-0060-4f51-6672-616e6b656e30").bytes_le
-            key = "FosRel01\0".encode("utf-16-le")
-            record = struct.pack("<HBBI28xII16s", 0x55aa, 0x3f, 0, 7, len(key),
-                                 len(rel01_selector), vendor) + key + rel01_selector
-            if len(record) > size:
-                raise ValueError("oversized REL.01 selector")
             output.write(header + record + b"\xff" * (size - len(record)))
+            template.seek(remainder_offset)
         shutil.copyfileobj(template, output)
-    return ["-drive", f"if=pflash,format=raw,file={copy}"]
+    opts = "if=pflash,format=raw" if persist else "if=pflash,format=raw,snapshot=on"
+    return ["-drive", f"{opts},file={copy}"]
 
 
 # Each case's network: QEMU's user-mode network, restricted from the host and the internet, so the
