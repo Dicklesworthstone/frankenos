@@ -2418,8 +2418,7 @@ fn user_blk_write_on_disk(
     polls: u32,
 ) -> Result<(), &'static str> {
     if rel_sector == 0
-        || (WITNESS_DATA_OFFSET_SECTORS..WITNESS_DATA_OFFSET_SECTORS + WITNESS_SECTORS)
-            .contains(&rel_sector)
+        || rel_sector >= WITNESS_DATA_OFFSET_SECTORS
         || rel_sector >= data_blocks
         || data_blocks <= 1
     {
@@ -2507,7 +2506,11 @@ fn user_blk_read_on_disk(
     out: &mut [u8],
     polls: u32,
 ) -> Result<usize, &'static str> {
-    if rel_sector == 0 || rel_sector >= data_blocks || data_blocks <= 1 {
+    if rel_sector == 0
+        || rel_sector >= WITNESS_DATA_OFFSET_SECTORS
+        || rel_sector >= data_blocks
+        || data_blocks <= 1
+    {
         return Err("out_of_range");
     }
     if out.is_empty() || out.len() > SECTOR {
@@ -2815,6 +2818,8 @@ impl Ext4Super {
         let blocks_count = ext4_u32(sb, 4);
         let free_blocks = ext4_u32(sb, 12);
         let free_inodes = ext4_u32(sb, 16);
+        let blocks_per_group = ext4_u32(sb, 32);
+        let inodes_per_group = ext4_u32(sb, 40);
         let first_ino = ext4_u32(sb, 84);
         let inode_size = ext4_u16(sb, 88);
         let ro_compat = ext4_u32(sb, 100);
@@ -2827,12 +2832,18 @@ impl Ext4Super {
         if inodes_count < 16
             || blocks_count < 16
             || u64::from(blocks_count) > vol_blocks
+            || blocks_per_group < blocks_count
+            || inodes_per_group < inodes_count
             || !(inode_size == 128 || inode_size == 256)
             || first_ino < 11
             || first_ino > inodes_count
+            || gd_block_bitmap < 2
             || gd_block_bitmap >= blocks_count
+            || gd_inode_bitmap < 2
             || gd_inode_bitmap >= blocks_count
+            || gd_inode_table < 2
             || gd_inode_table >= blocks_count
+            || gd_block_bitmap == gd_inode_bitmap
         {
             return Err("ext4_super");
         }
@@ -2851,9 +2862,12 @@ impl Ext4Super {
             gd_free_inodes,
             gd_used_dirs,
         };
-        if gd_inode_table
-            .checked_add(parsed.inode_table_blocks())
-            .is_none_or(|end| end >= blocks_count)
+        let Some(inode_table_end) = gd_inode_table.checked_add(parsed.inode_table_blocks()) else {
+            return Err("ext4_super");
+        };
+        if inode_table_end >= blocks_count
+            || (gd_inode_table..inode_table_end).contains(&gd_block_bitmap)
+            || (gd_inode_table..inode_table_end).contains(&gd_inode_bitmap)
         {
             return Err("ext4_super");
         }
@@ -3025,9 +3039,13 @@ struct Ext4Extent {
 const EXT4_WRITTEN_MAX: u32 = 1 << 15;
 
 /// An inode's extents in logical order: up to 4 inline ones, or the first
-/// direct block of an inode without extents. None of them for a malformed or
-/// deeper map.
-fn ext4_inode_extents(inode: &[u8], blocks_count: u32) -> ([Ext4Extent; 4], usize) {
+/// direct block of an inode without extents. Returns `Err("ext4_extent")` on
+/// malformed, deeper, or out-of-range maps so valid 0-extent sparse files remain
+/// distinguishable from corruption.
+fn ext4_inode_extents(
+    inode: &[u8],
+    blocks_count: u32,
+) -> Result<([Ext4Extent; 4], usize), &'static str> {
     let none = [Ext4Extent::default(); 4];
     let mut out = none;
     let flags = ext4_u32(inode, 32);
@@ -3035,8 +3053,8 @@ fn ext4_inode_extents(inode: &[u8], blocks_count: u32) -> ([Ext4Extent; 4], usiz
         let eh_magic = ext4_u16(inode, 40);
         let eh_entries = usize::from(ext4_u16(inode, 42));
         let eh_depth = ext4_u16(inode, 46);
-        if eh_magic != EXT4_EXTENT_MAGIC || eh_depth != 0 || eh_entries == 0 || eh_entries > 4 {
-            return (none, 0);
+        if eh_magic != EXT4_EXTENT_MAGIC || eh_depth != 0 || eh_entries > 4 {
+            return Err("ext4_extent");
         }
         let mut next = 0u32;
         for (i, slot) in out.iter_mut().take(eh_entries).enumerate() {
@@ -3048,7 +3066,7 @@ fn ext4_inode_extents(inode: &[u8], blocks_count: u32) -> ([Ext4Extent; 4], usiz
             let ee_hi = ext4_u16(inode, off + 6);
             let start = ext4_u32(inode, off + 8);
             let Some(end) = logical.checked_add(len) else {
-                return (none, 0);
+                return Err("ext4_extent");
             };
             if ee_hi != 0
                 || len == 0
@@ -3056,7 +3074,7 @@ fn ext4_inode_extents(inode: &[u8], blocks_count: u32) -> ([Ext4Extent; 4], usiz
                 || logical < next
                 || start.checked_add(len).is_none_or(|e| e > blocks_count)
             {
-                return (none, 0);
+                return Err("ext4_extent");
             }
             next = end;
             *slot = Ext4Extent {
@@ -3066,26 +3084,28 @@ fn ext4_inode_extents(inode: &[u8], blocks_count: u32) -> ([Ext4Extent; 4], usiz
                 written,
             };
         }
-        (out, eh_entries)
+        Ok((out, eh_entries))
     } else {
         let blk = ext4_u32(inode, 40);
-        if blk > 0 && blk < blocks_count {
+        if blk == 0 {
+            Ok((none, 0))
+        } else if blk < blocks_count {
             out[0] = Ext4Extent {
                 logical: 0,
                 start: blk,
                 len: 1,
                 written: true,
             };
-            (out, 1)
+            Ok((out, 1))
         } else {
-            (none, 0)
+            Err("ext4_extent")
         }
     }
 }
 
 /// A directory's first block, which must be written.
 fn ext4_inode_first_block(inode: &[u8], blocks_count: u32) -> Option<u32> {
-    let (exts, n) = ext4_inode_extents(inode, blocks_count);
+    let (exts, n) = ext4_inode_extents(inode, blocks_count).ok()?;
     (n > 0 && exts[0].logical == 0 && exts[0].written).then_some(exts[0].start)
 }
 
@@ -3201,6 +3221,7 @@ impl Ext4File {
         let flags = ext4_u32(inode, 32);
         ext4_put_u32(inode, 32, flags | EXT4_EXTENTS_FL);
         inode[40..100].fill(0);
+        ext4_put_u32(inode, 108, 0);
         ext4_put_u16(inode, 40, EXT4_EXTENT_MAGIC);
         ext4_put_u16(inode, 42, self.count as u16);
         ext4_put_u16(inode, 44, self.extents.len() as u16);
@@ -3460,7 +3481,9 @@ fn ext4_free_inode_blocks_and_ino<B: BlockBackend<SECTOR>>(
     let (ino_blk, ino_off) = ext4_inode_loc(*sb, ino)?;
     ext4_read_block(backend, first, sectors, ino_blk, &mut work, budget)?;
     let inode_sz = usize::from(sb.inode_size);
-    let (exts, ext_cnt) = ext4_inode_extents(&work[ino_off..ino_off + inode_sz], sb.blocks_count);
+    let (exts, ext_cnt) =
+        ext4_inode_extents(&work[ino_off..ino_off + inode_sz], sb.blocks_count)
+            .unwrap_or(([Ext4Extent::default(); 4], 0));
     work[ino_off..ino_off + inode_sz].fill(0);
     ext4_write_block_fua(backend, first, sectors, ino_blk, &work, budget)?;
 
@@ -3712,13 +3735,11 @@ fn ext4_load_file<B: BlockBackend<SECTOR>>(
         return Err("ext4_type");
     }
     let size = ext4_u32(inode, 4);
-    let (extents, count) = ext4_inode_extents(inode, sb.blocks_count);
+    let (extents, count) = ext4_inode_extents(inode, sb.blocks_count)?;
     let by_extents = ext4_u32(inode, 32) & EXT4_EXTENTS_FL != 0;
     // Without extents only the first direct block is known.
     let mapped = by_extents || size as usize <= EXT4_BLOCK_BYTES;
-    // An empty file with a map too deep to read must not pass for one with none.
-    let deep = by_extents && ext4_u16(inode, 46) != 0;
-    if ext4_u32(inode, 108) != 0 || deep || (size != 0 && (count == 0 || !mapped)) {
+    if ext4_u32(inode, 108) != 0 || (size != 0 && !mapped) {
         return Err("ext4_extent");
     }
     let file = Ext4File {
@@ -3923,6 +3944,7 @@ fn ext4_change_file_backend<B: BlockBackend<SECTOR>>(
         ext4_write_block_fua(backend, first, sectors, ino_blk, &inode_blk, budget)?;
     }
     drop(inode_blk);
+    let mut freed = 0u32;
     if got > 0 {
         ext4_read_block(
             backend,
@@ -3938,7 +3960,9 @@ fn ext4_change_file_backend<B: BlockBackend<SECTOR>>(
                 .div_ceil(EXT4_BLOCK_BYTES as u32)
                 .saturating_sub(e.logical);
             for bit in e.start + kept.min(e.len)..e.start + e.len {
-                ext4_free_bit(&mut block, bit);
+                if ext4_free_bit(&mut block, bit) {
+                    freed += 1;
+                }
             }
         }
         ext4_write_block_fua(backend, first, sectors, sb.gd_block_bitmap, &block, budget)?;
@@ -3946,8 +3970,8 @@ fn ext4_change_file_backend<B: BlockBackend<SECTOR>>(
     if new.size < old.size {
         ext4_clear_past_end(backend, volume, &new, u32::MAX, &mut block, budget)?;
     }
-    if got + used > 0 {
-        ext4_count_blocks(backend, volume, sb, got, used, budget)?;
+    if freed + used > 0 {
+        ext4_count_blocks(backend, volume, sb, freed, used, budget)?;
     }
     Ok(new)
 }
@@ -4094,7 +4118,7 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
             return Err("ext4_type");
         }
         let (old_exts, old_cnt) =
-            ext4_inode_extents(&work_blk[ino_off..ino_off + inode_sz], sb.blocks_count);
+            ext4_inode_extents(&work_blk[ino_off..ino_off + inode_sz], sb.blocks_count)?;
         let reuse = old_cnt == 1 && old_exts[0].len == need_blocks;
         if reuse {
             let start_blk = old_exts[0].start;
@@ -4423,12 +4447,16 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
         budget,
     )?;
     let target_ino = ext4_find_in_dir(&pdir_blk, leaf.as_bytes()).ok_or("enoent")?;
+    if target_ino < sb.first_ino {
+        return Err("bad_arg");
+    }
 
     let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
     let (tino_blk, tino_off) = ext4_inode_loc(sb, target_ino)?;
     ext4_read_block(backend, first, sectors, tino_blk, &mut work, budget)?;
     let inode_sz = usize::from(sb.inode_size);
     let mode = ext4_u16(&work[tino_off..tino_off + inode_sz], 0);
+    let links = ext4_u16(&work[tino_off..tino_off + inode_sz], 26);
     let is_dir = (mode & 0xF000) == 0x4000;
     if is_dir && !remove_dir {
         return Err("eisdir");
@@ -4457,6 +4485,12 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
         budget,
     )?;
     drop(pdir_blk);
+
+    if !is_dir && links > 1 {
+        ext4_put_u16(&mut work[tino_off..tino_off + inode_sz], 26, links - 1);
+        ext4_write_block_fua(backend, first, sectors, tino_blk, &work, budget)?;
+        return Ok(());
+    }
 
     if is_dir {
         let (pino_blk, pino_off) = ext4_inode_loc(sb, parent_ino)?;
@@ -4952,7 +4986,9 @@ fn witness_append_backend<B: BlockBackend<SECTOR>>(
     rec[15] = outcome;
     let tb = target.as_bytes();
     let take = tb.len().min(16);
-    rec[16..16 + take].copy_from_slice(&tb[..take]);
+    for (dst, &b) in rec[16..16 + take].iter_mut().zip(&tb[..take]) {
+        *dst = if (0x21..=0x7E).contains(&b) { b } else { b'_' };
+    }
     let head_hash = witness_hash_record(&newest.head_hash, &rec[0..32]);
     rec[32..64].copy_from_slice(&head_hash);
     audit_write(backend, area, index, &block, budget)?;
@@ -4983,7 +5019,10 @@ fn audit_line(rec: &[u8], line: &mut [u8; AUDIT_LINE]) -> usize {
     });
     bs.push_u64(u64::from(rec[15]));
     bs.push_bytes(b" target=");
-    bs.push_bytes(&rec[16..16 + t_end]);
+    for &b in &rec[16..16 + t_end] {
+        let safe = if (0x21..=0x7E).contains(&b) { b } else { b'_' };
+        bs.push_bytes(&[safe]);
+    }
     bs.push_bytes(b" hash=");
     push_hex8(&mut bs, &rec[32..40]);
     bs.push_bytes(b"\n");
@@ -9087,49 +9126,6 @@ fn handle_service_send<I: LoadedIo>(
                 } else {
                     reply.push_bytes(b"ERR:BAD_ARG");
                 }
-            } else if let Some(rest) = body.strip_prefix(b"EXT4:WRITE:") {
-                if let Some(colon) = rest.iter().position(|&b| b == b':')
-                    && let Ok(name) = core::str::from_utf8(&rest[..colon])
-                {
-                    let payload = &rest[colon + 1..];
-                    match services.ext4_write_sync_file(name, payload) {
-                        Ok(()) => {
-                            reply.push_bytes(b"OK:");
-                            reply.push_u64(payload.len() as u64);
-                        }
-                        Err("bad_arg") => reply.push_bytes(b"ERR:BAD_ARG"),
-                        Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
-                        Err(r) => {
-                            reply.push_bytes(b"ERR:IO:");
-                            reply.push_bytes(r.as_bytes());
-                        }
-                    }
-                } else {
-                    reply.push_bytes(b"ERR:BAD_ARG");
-                }
-            } else if let Some(rest) = body.strip_prefix(b"EXT4:READ:") {
-                if let Ok(name) = core::str::from_utf8(rest) {
-                    let cap = MAX_LOADED_IO.saturating_sub(3);
-                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
-                        match services.ext4_read_file(name, scratch.as_mut_slice()) {
-                            Ok(n) => {
-                                reply.push_bytes(b"OK:");
-                                reply.push_bytes(&scratch[..n.min(cap)]);
-                            }
-                            Err("enoent") => reply.push_bytes(b"ERR:ENOENT"),
-                            Err("bad_arg") => reply.push_bytes(b"ERR:BAD_ARG"),
-                            Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
-                            Err(r) => {
-                                reply.push_bytes(b"ERR:IO:");
-                                reply.push_bytes(r.as_bytes());
-                            }
-                        }
-                    } else {
-                        reply.push_bytes(b"ERR:NOMEM");
-                    }
-                } else {
-                    reply.push_bytes(b"ERR:BAD_ARG");
-                }
             } else {
                 reply.push_bytes(b"ERR:BAD_CMD");
             }
@@ -9205,74 +9201,6 @@ fn handle_service_send<I: LoadedIo>(
                         }
                     } else {
                         reply.push_bytes(b"ERR:NOMEM");
-                    }
-                } else {
-                    reply.push_bytes(b"ERR:BAD_ARG");
-                }
-            } else if let Some(rest) = body.strip_prefix(b"UDP:") {
-                if let Some(colon) = rest.iter().position(|&b| b == b':')
-                    && let Some(port) =
-                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
-                    && port > 0
-                    && !rest[colon + 1..].is_empty()
-                {
-                    let cap = MAX_LOADED_IO.saturating_sub(3);
-                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
-                        let dst_ip = if port == 53 { QEMU_DNS_IP } else { LAB_GATEWAY };
-                        match services.net_udp(
-                            dst_ip,
-                            port,
-                            &rest[colon + 1..],
-                            scratch.as_mut_slice(),
-                        ) {
-                            Ok(n) => {
-                                reply.push_bytes(b"OK:");
-                                reply.push_bytes(&scratch[..n.min(cap)]);
-                            }
-                            Err("no_dev") => {
-                                reply.push_bytes(b"ERR:NO_DEV");
-                            }
-                            Err(r) => {
-                                reply.push_bytes(b"ERR:NET:");
-                                reply.push_bytes(r.as_bytes());
-                            }
-                        }
-                    } else {
-                        reply.push_bytes(b"ERR:NOMEM");
-                    }
-                } else {
-                    reply.push_bytes(b"ERR:BAD_ARG");
-                }
-            } else if let Some(rest) = body.strip_prefix(b"DNS:") {
-                let (dst_ip, port, host) = if let Some(colon) = rest.iter().position(|&b| b == b':')
-                    && let Some(p) =
-                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
-                    && p > 0
-                {
-                    let ip = if p == 53 { QEMU_DNS_IP } else { LAB_GATEWAY };
-                    (ip, p, &rest[colon + 1..])
-                } else {
-                    (QEMU_DNS_IP, 53u16, rest)
-                };
-                if !host.is_empty() {
-                    match services.net_dns(dst_ip, port, host) {
-                        Ok(rec) => {
-                            reply.push_bytes(b"OK:");
-                            reply.push_u64(u64::from(rec.ip[0]));
-                            reply.push_bytes(b".");
-                            reply.push_u64(u64::from(rec.ip[1]));
-                            reply.push_bytes(b".");
-                            reply.push_u64(u64::from(rec.ip[2]));
-                            reply.push_bytes(b".");
-                            reply.push_u64(u64::from(rec.ip[3]));
-                            reply.push_bytes(b":");
-                            reply.push_u64(u64::from(rec.ttl));
-                        }
-                        Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
-                        Err(r) => {
-                            reply.push_bytes(b"ERR:NET:");
-                            reply.push_bytes(r.as_bytes());
-                        }
                     }
                 } else {
                     reply.push_bytes(b"ERR:BAD_ARG");
@@ -10995,12 +10923,15 @@ impl KernelWarden {
     }
 }
 
+const BOOT_MAX_NORM_PATH: usize = 69;
+
 #[derive(Clone, Copy)]
 struct KernelLandlockLayer {
+    handled_fs: u64,
     restrict_fs: bool,
     restrict_net_bind: bool,
     restrict_net_connect: bool,
-    paths: [[u8; 64]; 8],
+    paths: [[u8; BOOT_MAX_NORM_PATH]; 8],
     path_lens: [u8; 8],
     path_count: u8,
     bind_ports: [u16; 4],
@@ -11010,12 +10941,13 @@ struct KernelLandlockLayer {
 }
 
 impl KernelLandlockLayer {
-    const fn empty(restrict_fs: bool, restrict_net_bind: bool, restrict_net_connect: bool) -> Self {
+    const fn empty(handled_fs: u64, restrict_net_bind: bool, restrict_net_connect: bool) -> Self {
         Self {
-            restrict_fs,
+            handled_fs,
+            restrict_fs: handled_fs != 0,
             restrict_net_bind,
             restrict_net_connect,
-            paths: [[0u8; 64]; 8],
+            paths: [[0u8; BOOT_MAX_NORM_PATH]; 8],
             path_lens: [0u8; 8],
             path_count: 0,
             bind_ports: [0u16; 4],
@@ -11027,7 +10959,7 @@ impl KernelLandlockLayer {
 
     fn add_path(&mut self, norm: &[u8]) -> Result<(), i64> {
         let idx = usize::from(self.path_count);
-        if idx >= self.paths.len() || norm.len() > 64 {
+        if idx >= self.paths.len() || norm.len() > BOOT_MAX_NORM_PATH {
             return Err(-LINUX_ENOMEM);
         }
         self.paths[idx][..norm.len()].copy_from_slice(norm);
@@ -11037,20 +10969,19 @@ impl KernelLandlockLayer {
     }
 
     fn add_port(&mut self, port: u16, allow_bind: bool, allow_connect: bool) -> Result<(), i64> {
+        let bind_idx = usize::from(self.bind_count);
+        let conn_idx = usize::from(self.connect_count);
+        if (allow_bind && bind_idx >= self.bind_ports.len())
+            || (allow_connect && conn_idx >= self.connect_ports.len())
+        {
+            return Err(-LINUX_ENOMEM);
+        }
         if allow_bind {
-            let idx = usize::from(self.bind_count);
-            if idx >= self.bind_ports.len() {
-                return Err(-LINUX_ENOMEM);
-            }
-            self.bind_ports[idx] = port;
+            self.bind_ports[bind_idx] = port;
             self.bind_count += 1;
         }
         if allow_connect {
-            let idx = usize::from(self.connect_count);
-            if idx >= self.connect_ports.len() {
-                return Err(-LINUX_ENOMEM);
-            }
-            self.connect_ports[idx] = port;
+            self.connect_ports[conn_idx] = port;
             self.connect_count += 1;
         }
         Ok(())
@@ -11417,27 +11348,46 @@ fn atlas_rebuild_from_witness<I: LoadedIo>(
         if line.is_empty() {
             continue;
         }
-        let mut seq = 0u64;
-        let mut kind_code = 0u16;
-        let mut is_deny = false;
-        let mut is_secret_target = false;
-        let mut hash_val = 0u64;
-        for tok in line.split(|&b| b == b' ') {
-            if let Some(v) = tok.strip_prefix(b"seq=") {
-                seq = parse_u64_ascii(v).unwrap_or(0);
-            } else if let Some(v) = tok.strip_prefix(b"kind=") {
-                kind_code = parse_witness_kind_code(v);
-            } else if let Some(v) = tok.strip_prefix(b"dec=") {
-                is_deny = v == b"DENY";
-            } else if let Some(v) = tok.strip_prefix(b"target=") {
-                is_secret_target = v.starts_with(b"conf=secret");
-            } else if let Some(v) = tok.strip_prefix(b"hash=") {
-                hash_val = u64::from(parse_hex_u32_prefix(v));
-            }
-        }
-        if seq == 0 {
+        // Parse positionally: `seq=<n> kind=<k> dec=<ALLOW|DENY> out=<o> target=<t> hash=<h>`.
+        let Some((before_hash, hash_hex)) = line
+            .windows(6)
+            .rposition(|w| w == b" hash=")
+            .map(|i| (&line[..i], &line[i + 6..]))
+        else {
             continue;
-        }
+        };
+        let Some((head, target)) = before_hash
+            .windows(8)
+            .position(|w| w == b" target=")
+            .map(|i| (&before_hash[..i], &before_hash[i + 8..]))
+        else {
+            continue;
+        };
+        let mut parts = head.split(|&b| b == b' ');
+        let Some(seq) = parts
+            .next()
+            .and_then(|t| t.strip_prefix(b"seq="))
+            .and_then(parse_u64_ascii)
+            .filter(|&s| s > 0)
+        else {
+            continue;
+        };
+        let Some(kind_code) = parts
+            .next()
+            .and_then(|t| t.strip_prefix(b"kind="))
+            .map(parse_witness_kind_code)
+        else {
+            continue;
+        };
+        let Some(is_deny) = parts
+            .next()
+            .and_then(|t| t.strip_prefix(b"dec="))
+            .map(|v| v == b"DENY")
+        else {
+            continue;
+        };
+        let is_secret_target = target.starts_with(b"conf=secret");
+        let hash_val = u64::from(parse_hex_u32_prefix(hash_hex));
         let restricted = is_deny || kind_code == WITNESS_KIND_POLICY_DENY || is_secret_target;
         let zone_id = if restricted { 2 } else { 1 };
         let label_level = if restricted {
@@ -11654,7 +11604,7 @@ enum LinuxFd {
         pos: usize,
     },
     Dir {
-        path: [u8; 64],
+        path: [u8; BOOT_MAX_NORM_PATH],
         path_len: u8,
         entries: Vec<Ext4DirEntry>,
         pos: usize,
@@ -12491,8 +12441,8 @@ fn linux_witness_record<I: LoadedIo>(
     }
 }
 
-fn pack_dir_path(norm: &str) -> ([u8; 64], u8) {
-    let mut out = [0u8; 64];
+fn pack_dir_path(norm: &str) -> ([u8; BOOT_MAX_NORM_PATH], u8) {
+    let mut out = [0u8; BOOT_MAX_NORM_PATH];
     let nb = norm.as_bytes();
     let n = nb.len().min(out.len());
     out[..n].copy_from_slice(&nb[..n]);
@@ -13136,17 +13086,22 @@ fn linux_openat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    let mut named = [0u8; 69];
-    let norm = match linux_fd_of_path(norm) {
-        None => norm,
-        Some(fd) => match linux_open_again(proc, fd, flags & LINUX_O_ACCMODE, &mut named) {
-            Ok(path) => path,
-            Err(done) => return Ok(done),
-        },
-    };
     if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm) {
         return Ok(errno);
     }
+    let mut named = [0u8; BOOT_MAX_NORM_PATH];
+    let norm = match linux_fd_of_path(norm) {
+        None => norm,
+        Some(fd) => match linux_open_again(proc, fd, flags & LINUX_O_ACCMODE, &mut named) {
+            Ok(path) => {
+                if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), path) {
+                    return Ok(errno);
+                }
+                path
+            }
+            Err(done) => return Ok(done),
+        },
+    };
     let acc = flags & LINUX_O_ACCMODE;
     let readable = acc == 0 || acc == LINUX_O_RDWR;
     let writable = acc == LINUX_O_WRONLY || acc == LINUX_O_RDWR;
@@ -14410,17 +14365,15 @@ fn linux_read_fd<I: LoadedIo>(
             if *counter == 0 {
                 return Ok(-LINUX_EAGAIN);
             }
-            let val = if *semaphore {
-                *counter -= 1;
-                1u64
+            let (val, next_counter) = if *semaphore {
+                (1u64, *counter - 1)
             } else {
-                let v = *counter;
-                *counter = 0;
-                v
+                (*counter, 0u64)
             };
             if let Err(errno) = linux_write_user(enter, buf_va, &val.to_le_bytes())? {
                 return Ok(errno);
             }
+            *counter = next_counter;
             Ok(8)
         }
         LinuxFd::TimerFd { next, interval, .. } => {
@@ -14435,12 +14388,13 @@ fn linux_read_fd<I: LoadedIo>(
             };
             // A timer with no interval expires once.
             let more = (now - first).checked_div(*interval);
-            let expiries = more.unwrap_or(0) + 1;
-            *next = more.map(|_| first.saturating_add(expiries.saturating_mul(*interval)));
-            match linux_write_user(enter, buf_va, &expiries.to_le_bytes())? {
-                Ok(()) => Ok(8),
-                Err(errno) => Ok(errno),
+            let expiries = more.unwrap_or(0).saturating_add(1);
+            let next_at = more.map(|_| first.saturating_add(expiries.saturating_mul(*interval)));
+            if let Err(errno) = linux_write_user(enter, buf_va, &expiries.to_le_bytes())? {
+                return Ok(errno);
             }
+            *next = next_at;
+            Ok(8)
         }
         LinuxFd::McpDevice {
             reply_buf,
@@ -15013,7 +14967,10 @@ fn linux_write_fd<I: LoadedIo>(
             )
         }
         LinuxFd::TcpServerConn {
-            tx_buf, replied, ..
+            conn,
+            tx_buf,
+            replied,
+            ..
         } => {
             if explicit_off.is_some() {
                 return Ok(-LINUX_ESPIPE);
@@ -15034,6 +14991,18 @@ fn linux_write_fd<I: LoadedIo>(
             };
             if let Err(errno) = linux_read_user(enter, buf_va, &mut tmp)? {
                 return Ok(errno);
+            }
+            let (remote_ip, remote_port) = (conn.remote_ip, conn.remote_port);
+            if proc.audit_degraded || !proc.warden.may_send(&tmp, budget) {
+                let mut target_buf = [0u8; 24];
+                let denied = linux_witness_record(
+                    services,
+                    WITNESS_KIND_POLICY_DENY,
+                    WITNESS_DECISION_DENY,
+                    LINUX_EACCES as u8,
+                    format_ipv4_port(remote_ip, remote_port, &mut target_buf),
+                );
+                return Ok(denied.err().unwrap_or(-LINUX_EACCES));
             }
             let new_len = tx_buf.len() + take;
             let Some(mut grown) = alloc_zeroed_buf(new_len, budget) else {
@@ -15405,6 +15374,17 @@ fn linux_sendto<I: LoadedIo>(
         Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
+    if !matches!(
+        proc.fds[idx],
+        Some(
+            LinuxFd::TcpSocket { .. }
+                | LinuxFd::TcpServerConn { .. }
+                | LinuxFd::UdpSocket { .. }
+                | LinuxFd::UnixSocket { .. }
+        )
+    ) {
+        return Ok(-LINUX_ENOTSOCK);
+    }
     if !matches!(proc.fds[idx], Some(LinuxFd::UdpSocket { .. })) {
         if dest_va != 0 {
             return Ok(-LINUX_EISCONN);
@@ -15469,6 +15449,12 @@ fn linux_udp_sendto<I: LoadedIo>(
     if let Err(errno) = linux_landlock_check_port(proc, services.as_deref_mut(), port, false) {
         return Ok(errno);
     }
+    if services.is_none() {
+        return Ok(-LINUX_EIO);
+    }
+    if services.as_deref().is_some_and(|s| s.net_info().is_none()) {
+        return Ok(-LINUX_ECONNREFUSED);
+    }
     let mut target_buf = [0u8; 24];
     let target_str = format_ipv4_port(ip, port, &mut target_buf);
     let (permit_id, intent_id, broker_id) = match proc.warden.authorize_net_egress(
@@ -15495,9 +15481,6 @@ fn linux_udp_sendto<I: LoadedIo>(
     let Some(svc) = services else {
         return Ok(-LINUX_EIO);
     };
-    if svc.net_info().is_none() {
-        return Ok(-LINUX_ECONNREFUSED);
-    }
     if let Err(e) = linux_witness_record(
         Some(svc),
         WITNESS_KIND_NET_UDP,
@@ -15553,6 +15536,17 @@ fn linux_recvfrom<I: LoadedIo>(
         Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
+    if !matches!(
+        proc.fds[idx],
+        Some(
+            LinuxFd::TcpSocket { .. }
+                | LinuxFd::TcpServerConn { .. }
+                | LinuxFd::UdpSocket { .. }
+                | LinuxFd::UnixSocket { .. }
+        )
+    ) {
+        return Ok(-LINUX_ENOTSOCK);
+    }
     let peer = match proc.fds[idx].as_ref() {
         Some(LinuxFd::UdpSocket {
             last_peer_ip,
@@ -15649,6 +15643,7 @@ fn linux_flush_server_reply<I: LoadedIo>(
     proc: &mut LinuxProcState,
     services: Option<&mut I>,
     idx: usize,
+    budget: &mut AllocBudget,
 ) -> i64 {
     let Some(LinuxFd::TcpServerConn {
         conn,
@@ -15663,10 +15658,22 @@ fn linux_flush_server_reply<I: LoadedIo>(
         return 0;
     }
     *replied = true;
+    let peer = *conn;
+    if proc.audit_degraded || !proc.warden.may_send(tx_buf.as_slice(), budget) {
+        let mut target_buf = [0u8; 24];
+        let denied = linux_witness_record(
+            services,
+            WITNESS_KIND_POLICY_DENY,
+            WITNESS_DECISION_DENY,
+            LINUX_EACCES as u8,
+            format_ipv4_port(peer.remote_ip, peer.remote_port, &mut target_buf),
+        );
+        return denied.err().unwrap_or(-LINUX_EACCES);
+    }
     let Some(svc) = services else {
         return -LINUX_EIO;
     };
-    match svc.net_tcp_reply(*conn, tx_buf.as_slice()) {
+    match svc.net_tcp_reply(peer, tx_buf.as_slice()) {
         Ok(_) => 0,
         Err(_) => -LINUX_EIO,
     }
@@ -16287,9 +16294,27 @@ fn linux_renameat<I: LoadedIo>(
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
     }
+    // Never allow declassifying a secret path by renaming it outside the secret prefix.
+    if proc.warden.is_secret_rel(old_rel) && !proc.warden.is_secret_rel(new_rel) {
+        if let Err(e) = linux_witness_record(
+            Some(svc),
+            WITNESS_KIND_POLICY_DENY,
+            WITNESS_DECISION_DENY,
+            LINUX_EACCES as u8,
+            old_rel,
+        ) {
+            return Ok(e);
+        }
+        return Ok(-LINUX_EACCES);
+    }
+    let auth_rel = if proc.warden.is_protected_rel(old_rel) {
+        old_rel
+    } else {
+        new_rel
+    };
     let (permit_id, intent_id, broker_id) = match proc.warden.authorize_fs_promote(
         0,
-        new_rel,
+        auth_rel,
         new_rel.as_bytes(),
         proc.audit_degraded,
         budget,
@@ -16301,7 +16326,7 @@ fn linux_renameat<I: LoadedIo>(
                 WITNESS_KIND_POLICY_DENY,
                 WITNESS_DECISION_DENY,
                 LINUX_EACCES as u8,
-                new_rel,
+                auth_rel,
             ) {
                 return Ok(e);
             }
@@ -16451,7 +16476,7 @@ fn linux_settle_file<I: LoadedIo>(
             }
             0
         }
-        _ => linux_flush_server_reply(proc, services, file),
+        _ => linux_flush_server_reply(proc, services, file, budget),
     }
 }
 
@@ -16867,25 +16892,28 @@ fn linux_landlock_create_ruleset(
         }
         return Ok(BOOT_LANDLOCK_ABI_VERSION);
     }
-    if flags != 0 || attr_va == 0 || !(8..=64).contains(&size) {
+    if flags != 0 || attr_va == 0 || !(8..=64).contains(&size) || !size.is_multiple_of(8) {
         return Ok(-LINUX_EINVAL);
     }
-    let read_len = (size as usize).min(16);
-    let mut attr = [0u8; 16];
-    if let Err(errno) = linux_read_user(enter, attr_va, &mut attr[..read_len])? {
+    let mut attr = [0u8; 64];
+    let size = size as usize;
+    if let Err(errno) = linux_read_user(enter, attr_va, &mut attr[..size])? {
         return Ok(errno);
+    }
+    if size > 16 && attr[16..size].iter().any(|&b| b != 0) {
+        return Ok(-LINUX_E2BIG);
     }
     let handled_fs = u64::from_le_bytes([
         attr[0], attr[1], attr[2], attr[3], attr[4], attr[5], attr[6], attr[7],
     ]);
-    let handled_net = if read_len >= 16 {
+    let handled_net = if size >= 16 {
         u64::from_le_bytes([
             attr[8], attr[9], attr[10], attr[11], attr[12], attr[13], attr[14], attr[15],
         ])
     } else {
         0
     };
-    if handled_fs == 0 && handled_net == 0 {
+    if (handled_fs == 0 && handled_net == 0) || (handled_net & !3) != 0 {
         return Ok(-LINUX_EINVAL);
     }
     let Some(slot) = proc
@@ -16897,7 +16925,7 @@ fn linux_landlock_create_ruleset(
         return Ok(-LINUX_EMFILE);
     };
     let layer = KernelLandlockLayer::empty(
-        handled_fs != 0,
+        handled_fs,
         (handled_net & 1) != 0,
         (handled_net & 2) != 0,
     );
@@ -16963,12 +16991,18 @@ fn linux_landlock_add_rule(
             else {
                 return Ok(-LINUX_EBADF);
             };
-            match builder.add_path(&path_buf[..path_len.min(64)]) {
+            if !builder.restrict_fs || (allowed_access & !builder.handled_fs) != 0 {
+                return Ok(-LINUX_EINVAL);
+            }
+            match builder.add_path(&path_buf[..path_len.min(BOOT_MAX_NORM_PATH)]) {
                 Ok(()) => Ok(0),
                 Err(e) => Ok(e),
             }
         }
         LINUX_LANDLOCK_RULE_NET_PORT => {
+            if (allowed_access & !3) != 0 {
+                return Ok(-LINUX_EINVAL);
+            }
             let port_raw = u64::from_le_bytes([
                 attr[8], attr[9], attr[10], attr[11], attr[12], attr[13], attr[14], attr[15],
             ]);
@@ -16986,7 +17020,14 @@ fn linux_landlock_add_rule(
             else {
                 return Ok(-LINUX_EBADF);
             };
-            match builder.add_port(port, (allowed_access & 1) != 0, (allowed_access & 2) != 0) {
+            let allow_bind = (allowed_access & 1) != 0;
+            let allow_connect = (allowed_access & 2) != 0;
+            if (allow_bind && !builder.restrict_net_bind)
+                || (allow_connect && !builder.restrict_net_connect)
+            {
+                return Ok(-LINUX_EINVAL);
+            }
+            match builder.add_port(port, allow_bind, allow_connect) {
                 Ok(()) => Ok(0),
                 Err(e) => Ok(e),
             }
@@ -17200,7 +17241,7 @@ fn linux_protect(
             proc.task.image = image;
             Ok(Ok(()))
         }
-        LoadedStop::MemoryDenied => Ok(Err(-LINUX_EACCES)),
+        LoadedStop::MemoryDenied => Ok(Err(-LINUX_ENOMEM)),
         _ => Err("reason=loaded_process"),
     }
 }
@@ -17396,15 +17437,56 @@ fn linux_munmap(
     if count == 0 || first.checked_add(count).is_none_or(|end| end > total) {
         return Ok(-LINUX_EINVAL);
     }
-    // The pages go back as they came, whatever the program did to them: all
-    // zero, and mapped nowhere. They are writable for the zeroing.
+    // Pre-check that the final unmapped span layout fits in `LOADED_SPANS`
+    // before mutating permissions or zeroing any pages.
     let from = ((addr - proc.window_base()) / PAGE as u64) as usize;
-    let fresh = Some(PageAccess::ReadWrite);
-    if let Err(errno) = linux_protect(enter, proc, from..from + count, fresh)? {
-        return Ok(errno);
+    let range = from..from + count;
+    let base = proc.window_base();
+    let mut final_spans = 0usize;
+    let mut open: Option<PageAccess> = None;
+    for page in 0..=LOADED_WINDOW {
+        let now = if page == LOADED_WINDOW || range.contains(&page) {
+            None
+        } else {
+            let at = base + (page * PAGE) as u64;
+            proc.task
+                .image
+                .image_spans()
+                .find(|span| span.contains(at))
+                .map(|span| span.access)
+        };
+        if open != now {
+            if open.is_some() {
+                final_spans += 1;
+            }
+            open = now;
+        }
     }
-    if let Err(errno) = linux_zero_user_pages(enter, addr, count)? {
-        return Ok(errno);
+    if final_spans > LOADED_SPANS {
+        return Ok(-LINUX_ENOMEM);
+    }
+    // Only remap RW and scrub sub-runs that are actually mapped (`mmap_taken`),
+    // so unmapped holes are never mapped or touched before final unmapping.
+    let fresh = Some(PageAccess::ReadWrite);
+    let mut i = 0usize;
+    while i < count {
+        if !proc.mmap_taken(first + i) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < count && proc.mmap_taken(first + i) {
+            i += 1;
+        }
+        let run_from = from + start;
+        let run_len = i - start;
+        let run_va = addr + (start * PAGE) as u64;
+        if let Err(errno) = linux_protect(enter, proc, run_from..run_from + run_len, fresh)? {
+            return Ok(errno);
+        }
+        if let Err(errno) = linux_zero_user_pages(enter, run_va, run_len)? {
+            return Ok(errno);
+        }
     }
     if let Err(errno) = linux_protect(enter, proc, from..from + count, None)? {
         return Ok(errno);
@@ -18667,7 +18749,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             ) {
                 return match args[1] {
                     0 => Ok(0),
-                    1 | 2 => Ok(linux_flush_server_reply(proc, services, idx)),
+                    1 | 2 => Ok(linux_flush_server_reply(proc, services, idx, budget)),
                     _ => Ok(-LINUX_EINVAL),
                 };
             }
@@ -19045,18 +19127,23 @@ fn linux_lender(proc: &LinuxProcState) -> Option<usize> {
 }
 
 /// Write the memory back to the process that lent it, if one did.
+/// Returns `Ok(false)` if Frame denied the copy (`MemoryDenied`) due to pool exhaustion.
 fn linux_share_back(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     if let Some(lender) = linux_lender(proc) {
         let lender = &mut proc.parked[lender];
-        linux_move(enter, LoadedStep::Share { slot: lender.slot })?;
+        match enter(LoadedStep::Share { slot: lender.slot })? {
+            LoadedStop::MemoryOk(_) => {}
+            LoadedStop::MemoryDenied => return Ok(false),
+            _ => return Err("reason=loaded_process"),
+        }
         // Which pages there are, and how, is as much the memory's as its bytes.
         lender.task.image = proc.task.image;
         lender.task.mmap_used = proc.task.mmap_used;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Let the process that lent its memory go on: its call returns the child.
@@ -19118,7 +19205,9 @@ fn linux_end_child<I: LoadedIo>(
     for number in 0..BOOT_MAX_FDS as u64 {
         let _ = linux_close(proc, services.as_deref_mut(), number, budget);
     }
-    linux_share_back(enter, proc)?;
+    if !linux_share_back(enter, proc)? {
+        return Err("reason=loaded_spare");
+    }
     linux_release_lender(proc);
     let LinuxTask { pid, ppid, .. } = proc.task;
     for parked in &mut proc.parked {
@@ -19378,7 +19467,9 @@ fn linux_execve<I: LoadedIo>(
     };
     drop(list);
     drop(strings);
-    linux_share_back(enter, proc)?;
+    if !linux_share_back(enter, proc)? {
+        return refuse(-LINUX_ENOMEM);
+    }
     let Some(slot) = proc.free_slot() else {
         return refuse(-LINUX_ENOMEM);
     };
@@ -19401,7 +19492,7 @@ fn linux_execve<I: LoadedIo>(
             Some(record.err().unwrap_or(-LINUX_EACCES))
         }
         Err("reason=loaded_file") => Some(-LINUX_EIO),
-        Err("reason=loaded_memory") => Some(-LINUX_ENOMEM),
+        Err("reason=loaded_memory") | Err("reason=loaded_spare") => Some(-LINUX_ENOMEM),
         Err(reason) => return Err(reason),
     };
     if let Some(errno) = errno {
@@ -19689,6 +19780,22 @@ fn run_linux_instance<I: LoadedIo>(
                     {
                         break Err("reason=loaded_refused");
                     }
+                    if exit_status.is_some() {
+                        if proc.task.pid != thread {
+                            match linux_end_child(
+                                enter,
+                                proc,
+                                services.as_deref_mut(),
+                                31,
+                                budget,
+                            ) {
+                                Ok(next) => (stop, again) = next,
+                                Err(reason) => break Err(reason),
+                            }
+                            continue;
+                        }
+                        break Err("reason=loaded_refused");
+                    }
                     let turn = LinuxTurn::Return(-i64::from(data));
                     match linux_turn(enter, proc, turn) {
                         Ok(next) => (stop, again) = next,
@@ -19711,6 +19818,13 @@ fn run_linux_instance<I: LoadedIo>(
                         LINUX_EPERM as u8,
                         target,
                     );
+                    if proc.task.pid != thread {
+                        match linux_end_child(enter, proc, services.as_deref_mut(), 31, budget) {
+                            Ok(next) => (stop, again) = next,
+                            Err(reason) => break Err(reason),
+                        }
+                        continue;
+                    }
                     break Err("reason=loaded_refused");
                 }
             }
