@@ -100,7 +100,18 @@ pub fn check_driver_trace(events: &[DriverEvent]) -> Result<(), OracleViolation>
                         observed_state: format!("buf {buf_id} state {st:?}"),
                     });
                 }
-                completed_unpolled.insert((buf_id, desc_id));
+                if !completed_unpolled.insert((buf_id, desc_id)) {
+                    return Err(OracleViolation {
+                        step,
+                        fault: "DmaOwnershipViolation",
+                        expected_state: format!(
+                            "descriptor ({buf_id}, {desc_id}) completed at most once"
+                        ),
+                        observed_state: format!(
+                            "duplicate DeviceComplete for ({buf_id}, {desc_id})"
+                        ),
+                    });
+                }
                 if irq_armed {
                     // Hardware delivers interrupt and disarms armed edge.
                     irq_pending = true;
@@ -137,21 +148,28 @@ pub fn check_driver_trace(events: &[DriverEvent]) -> Result<(), OracleViolation>
                 }
             }
             DriverEvent::DeliverIrqWake { coalesced_count } => {
-                if !irq_pending && completed_unpolled.is_empty() {
+                if !irq_pending {
                     return Err(OracleViolation {
                         step,
                         fault: "MissedProgress",
-                        expected_state: "irq_pending or unpolled completion before wake"
-                            .to_string(),
-                        observed_state: "spurious wake with zero pending work".to_string(),
+                        expected_state: "irq_pending=true before DeliverIrqWake".to_string(),
+                        observed_state: format!(
+                            "spurious wake with irq_pending=false and {} unpolled completion(s)",
+                            completed_unpolled.len()
+                        ),
                     });
                 }
-                if usize::try_from(coalesced_count).unwrap_or(usize::MAX) > completed_unpolled.len()
+                if coalesced_count == 0
+                    || usize::try_from(coalesced_count).unwrap_or(usize::MAX)
+                        > completed_unpolled.len()
                 {
                     return Err(OracleViolation {
                         step,
                         fault: "MissedProgress",
-                        expected_state: format!("coalesced_count <= {}", completed_unpolled.len()),
+                        expected_state: format!(
+                            "1 <= coalesced_count <= {}",
+                            completed_unpolled.len()
+                        ),
                         observed_state: format!("coalesced_count={coalesced_count}"),
                     });
                 }
@@ -172,6 +190,15 @@ pub fn check_driver_trace(events: &[DriverEvent]) -> Result<(), OracleViolation>
                     });
                 }
                 if woke {
+                    if !irq_pending {
+                        return Err(OracleViolation {
+                            step,
+                            fault: "MissedProgress",
+                            expected_state: "irq_pending=true when WaitForIrq reports woke=true"
+                                .to_string(),
+                            observed_state: "woke=true with irq_pending=false".to_string(),
+                        });
+                    }
                     irq_pending = false;
                 }
             }
@@ -268,15 +295,30 @@ pub fn check_dirty_page_census_trace(
                 ticket_gen,
             } => {
                 let cur = pages.get(page_id).map_or(0, |r| r.dirty_gen);
-                if cur == 0 || *ticket_gen > cur {
+                if cur == 0 || *ticket_gen == 0 || *ticket_gen > cur {
                     return Err(OracleViolation {
                         step,
                         fault: "DirtyPageCensus",
-                        expected_state: format!("dirty page {page_id} with gen >= {ticket_gen}"),
-                        observed_state: format!("current dirty_gen={cur}"),
+                        expected_state: format!(
+                            "dirty page {page_id} with 1 <= ticket_gen <= {cur}"
+                        ),
+                        observed_state: format!(
+                            "ticket_gen={ticket_gen} with current dirty_gen={cur}"
+                        ),
                     });
                 }
-                issued_tickets.insert((*page_id, *ticket_gen));
+                if !issued_tickets.insert((*page_id, *ticket_gen)) {
+                    return Err(OracleViolation {
+                        step,
+                        fault: "DirtyPageCensus",
+                        expected_state: format!(
+                            "unique writeback ticket ({page_id}, {ticket_gen})"
+                        ),
+                        observed_state: format!(
+                            "duplicate issued writeback ticket ({page_id}, {ticket_gen})"
+                        ),
+                    });
+                }
             }
             DirtyEvent::CompleteWriteback {
                 page_id,
@@ -316,12 +358,19 @@ pub fn check_dirty_page_census_trace(
                     rec.settled_gen = rec.dirty_gen;
                     rec.retained_charge_bytes = 0;
                 } else {
-                    // Stale ticket properly left newer generation dirty & retained charge intact.
-                    if rec.retained_charge_bytes != page_bytes {
+                    // Stale ticket leaves retained charge intact iff a newer dirty generation
+                    // remains unsettled; if the newer generation already settled out-of-order,
+                    // retained charge is legitimately 0.
+                    let expected_charge = if rec.settled_gen < rec.dirty_gen {
+                        page_bytes
+                    } else {
+                        0
+                    };
+                    if rec.retained_charge_bytes != expected_charge {
                         return Err(OracleViolation {
                             step,
                             fault: "DirtyPageCensus",
-                            expected_state: format!("retained_charge_bytes={page_bytes}"),
+                            expected_state: format!("retained_charge_bytes={expected_charge}"),
                             observed_state: format!(
                                 "retained_charge_bytes={}",
                                 rec.retained_charge_bytes
@@ -372,16 +421,23 @@ pub fn check_dirty_page_census_trace(
                     expected_state: format!("tracked page {page_id}"),
                     observed_state: "unknown page".to_string(),
                 })?;
-                if rec.retained_charge_bytes > 0 && !*protected_settled && !*loss_recorded {
+                let actually_settled = rec.settled_gen >= rec.dirty_gen;
+                if (*protected_settled && !actually_settled)
+                    || (rec.retained_charge_bytes > 0 && !actually_settled && !*loss_recorded)
+                {
                     return Err(OracleViolation {
                         step,
                         fault: "DirtyPageCensus",
                         expected_state:
-                            "protected_settled=true or loss_recorded=true before dropping charge"
+                            "settled_gen >= dirty_gen (protected_settled) or loss_recorded=true before dropping charge"
                                 .to_string(),
                         observed_state: format!(
-                            "page {page_id} dropped {} retained bytes with neither settlement nor recorded loss",
-                            rec.retained_charge_bytes
+                            "page {page_id} dropped {} retained bytes with settled_gen={} < dirty_gen={}, protected_settled={}, loss_recorded={}",
+                            rec.retained_charge_bytes,
+                            rec.settled_gen,
+                            rec.dirty_gen,
+                            protected_settled,
+                            loss_recorded
                         ),
                     });
                 }
@@ -462,9 +518,9 @@ pub enum CancelEvent {
 pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViolation> {
     let mut cancel_active = false;
     let mut cleanup_budget = 0u64;
-    let mut cleanup_spent = 0u64;
+    let mut cleanup_spent = 0u128;
     let mut starvation_bound = 0u32;
-    let mut consecutive_non_cancel = 0u32;
+    let mut consecutive_non_cancel = 0u64;
     let mut forced_finalized = false;
     let mut closed = false;
 
@@ -475,6 +531,17 @@ pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViol
                 cleanup_budget: cb,
                 starvation_bound: sb,
             } => {
+                if cancel_active {
+                    return Err(OracleViolation {
+                        step,
+                        fault: "CancelBound",
+                        expected_state: "prior cancellation finalized before new RequestCancel"
+                            .to_string(),
+                        observed_state: format!(
+                            "overlapping RequestCancel while cancel_active=true (cleanup_spent={cleanup_spent}, consecutive_non_cancel={consecutive_non_cancel})"
+                        ),
+                    });
+                }
                 cancel_active = true;
                 cleanup_budget = cb;
                 cleanup_spent = 0;
@@ -496,8 +563,8 @@ pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViol
                     });
                 }
                 if cancel_active && !is_cancel_lane {
-                    consecutive_non_cancel += 1;
-                    if consecutive_non_cancel > starvation_bound {
+                    consecutive_non_cancel = consecutive_non_cancel.saturating_add(1);
+                    if consecutive_non_cancel > u64::from(starvation_bound) {
                         return Err(OracleViolation {
                             step,
                             fault: "CancelBound",
@@ -511,8 +578,8 @@ pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViol
                     }
                 } else if is_cancel_lane {
                     consecutive_non_cancel = 0;
-                    cleanup_spent = cleanup_spent.saturating_add(cleanup_cost);
-                    if cleanup_spent > cleanup_budget && !forced_finalized {
+                    cleanup_spent = cleanup_spent.saturating_add(u128::from(cleanup_cost));
+                    if cleanup_spent > u128::from(cleanup_budget) && !forced_finalized {
                         return Err(OracleViolation {
                             step,
                             fault: "CancelBound",
@@ -532,7 +599,7 @@ pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViol
                 closed = true;
             }
             CancelEvent::CleanFinalize => {
-                if cleanup_spent > cleanup_budget {
+                if cleanup_spent > u128::from(cleanup_budget) {
                     return Err(OracleViolation {
                         step,
                         fault: "CancelBound",

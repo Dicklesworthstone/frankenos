@@ -82,6 +82,20 @@ pub fn independent_census(state: &State) -> IndependentCensus {
 /// Returns `Err((missing_owner, expected_units, observed_units))` on the first mismatch (`fos-vfw`).
 pub fn verify_live_census(state: &State) -> Result<IndependentCensus, (Region, u64, u64)> {
     let census = independent_census(state);
+    let mut dangling_homes: BTreeMap<Region, u64> = BTreeMap::new();
+    for obj in &state.objects {
+        if obj.home >= state.accounts.len() {
+            *dangling_homes.entry(obj.home).or_insert(0) += 1;
+        }
+    }
+    if let Some((&owner, &count)) = dangling_homes.iter().next() {
+        return Err((owner, count, 0));
+    }
+    for (&owner, &count) in &census.entries_by_owner {
+        if owner >= state.accounts.len() {
+            return Err((owner, count as u64, 0));
+        }
+    }
     for (region_id, acc) in state.accounts.iter().enumerate() {
         let expected_homes = census
             .home_objects_by_region

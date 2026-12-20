@@ -67,6 +67,24 @@ fn fos_vfw_live_census_and_foreign_reference_survival() {
             assert_eq!((hit.step, hit.owner), (at, 1), "{hit:?}");
         }
     }
+
+    // Dangling out-of-bounds object home and entry owner must fail live census verification.
+    let mut dangling_model = fos_reference::Model::new(4);
+    dangling_model
+        .step(fos_reference::Op::Create(fos_reference::ROOT, 7))
+        .expect("create object");
+    let mut bad_home = dangling_model.state().clone();
+    bad_home.objects[0].home = 99;
+    assert_eq!(
+        fos_oracle_readiness::verify_live_census(&bad_home),
+        Err((99, 1, 0))
+    );
+    let mut bad_owner = dangling_model.state().clone();
+    bad_owner.entries.get_mut(&0).expect("slot 0").owner = 77;
+    assert_eq!(
+        fos_oracle_readiness::verify_live_census(&bad_owner),
+        Err((77, 1, 0))
+    );
 }
 
 #[test]
@@ -164,4 +182,137 @@ fn fos_ofj_quiescence_and_obligation_linearity_controls() {
         }
     }
     assert!(fos_oracle_readiness::g1::run_g1_case("unknown-case").is_err());
+
+    // Regression checks for hardened G1 oracles:
+    use fos_oracle_readiness::g1::{
+        CancelEvent, DirtyEvent, DriverEvent, check_cancel_bound_trace,
+        check_dirty_page_census_trace, check_driver_trace,
+    };
+    // ORA-1: duplicate DeviceComplete, un-armed DeliverIrqWake / coalesced_count==0, WaitForIrq woke without irq_pending.
+    let dup_complete = check_driver_trace(&[
+        DriverEvent::SubmitDma { buf_id: 1, desc_id: 1 },
+        DriverEvent::DeviceComplete { buf_id: 1, desc_id: 1 },
+        DriverEvent::DeviceComplete { buf_id: 1, desc_id: 1 },
+    ])
+    .expect_err("duplicate DeviceComplete must fail");
+    assert_eq!((dup_complete.step, dup_complete.fault), (3, "DmaOwnershipViolation"));
+    let unarmed_wake = check_driver_trace(&[
+        DriverEvent::SubmitDma { buf_id: 1, desc_id: 1 },
+        DriverEvent::DeviceComplete { buf_id: 1, desc_id: 1 },
+        DriverEvent::DeliverIrqWake { coalesced_count: 1 },
+    ])
+    .expect_err("DeliverIrqWake without irq_pending must fail");
+    assert_eq!((unarmed_wake.step, unarmed_wake.fault), (3, "MissedProgress"));
+    let zero_coalesced = check_driver_trace(&[
+        DriverEvent::SubmitDma { buf_id: 1, desc_id: 1 },
+        DriverEvent::ArmIrq { recheck_empty: true },
+        DriverEvent::DeviceComplete { buf_id: 1, desc_id: 1 },
+        DriverEvent::DeliverIrqWake { coalesced_count: 0 },
+    ])
+    .expect_err("DeliverIrqWake with coalesced_count=0 must fail");
+    assert_eq!((zero_coalesced.step, zero_coalesced.fault), (4, "MissedProgress"));
+    let spurious_wait = check_driver_trace(&[
+        DriverEvent::SubmitDma { buf_id: 1, desc_id: 1 },
+        DriverEvent::DeviceComplete { buf_id: 1, desc_id: 1 },
+        DriverEvent::ArmIrq { recheck_empty: false },
+        DriverEvent::WaitForIrq { woke: true },
+    ])
+    .expect_err("WaitForIrq woke=true without irq_pending must fail");
+    assert_eq!((spurious_wait.step, spurious_wait.fault), (4, "MissedProgress"));
+
+    // ORA-2: forged protected_settled=true on unsettled page must fail.
+    let forged_settled = check_dirty_page_census_trace(
+        4096,
+        &[
+            DirtyEvent::MarkDirty { page_id: 1, new_gen: 1 },
+            DirtyEvent::DropRetainedCharge {
+                page_id: 1,
+                protected_settled: true,
+                loss_recorded: false,
+            },
+        ],
+    )
+    .expect_err("forged protected_settled must fail");
+    assert_eq!((forged_settled.step, forged_settled.fault), (2, "DirtyPageCensus"));
+
+    // ORA-3: ticket_gen==0, duplicate IssueTicket, and valid out-of-order stale completion after newer gen settled.
+    assert_eq!(
+        check_dirty_page_census_trace(
+            4096,
+            &[
+                DirtyEvent::MarkDirty { page_id: 1, new_gen: 1 },
+                DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 0 },
+            ],
+        )
+        .expect_err("ticket_gen=0 must fail")
+        .step,
+        2
+    );
+    assert_eq!(
+        check_dirty_page_census_trace(
+            4096,
+            &[
+                DirtyEvent::MarkDirty { page_id: 1, new_gen: 1 },
+                DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 1 },
+                DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 1 },
+            ],
+        )
+        .expect_err("duplicate ticket must fail")
+        .step,
+        3
+    );
+    check_dirty_page_census_trace(
+        4096,
+        &[
+            DirtyEvent::MarkDirty { page_id: 1, new_gen: 1 },
+            DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 1 },
+            DirtyEvent::MarkDirty { page_id: 1, new_gen: 2 },
+            DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 2 },
+            DirtyEvent::CompleteWriteback {
+                page_id: 1,
+                ticket_gen: 2,
+                clears_dirty: true,
+            },
+            DirtyEvent::CompleteWriteback {
+                page_id: 1,
+                ticket_gen: 1,
+                clears_dirty: false,
+            },
+        ],
+    )
+    .expect("valid out-of-order stale completion after newer gen settled must pass");
+
+    // ORA-4: overlapping RequestCancel reset and u64::MAX cleanup_spent saturation bypass.
+    let overlap_cancel = check_cancel_bound_trace(&[
+        CancelEvent::RequestCancel {
+            cleanup_budget: 2,
+            starvation_bound: 1,
+        },
+        CancelEvent::DispatchLane {
+            is_cancel_lane: false,
+            cleanup_cost: 0,
+        },
+        CancelEvent::RequestCancel {
+            cleanup_budget: 2,
+            starvation_bound: 1,
+        },
+    ])
+    .expect_err("overlapping RequestCancel must fail");
+    assert_eq!((overlap_cancel.step, overlap_cancel.fault), (3, "CancelBound"));
+    let sat_overrun = check_cancel_bound_trace(&[
+        CancelEvent::RequestCancel {
+            cleanup_budget: u64::MAX,
+            starvation_bound: 1,
+        },
+        CancelEvent::DispatchLane {
+            is_cancel_lane: true,
+            cleanup_cost: u64::MAX,
+        },
+        CancelEvent::DispatchLane {
+            is_cancel_lane: true,
+            cleanup_cost: 1,
+        },
+    ])
+    .expect_err("u64::MAX + 1 cleanup_spent must fail");
+    assert_eq!((sat_overrun.step, sat_overrun.fault), (3, "CancelBound"));
 }
