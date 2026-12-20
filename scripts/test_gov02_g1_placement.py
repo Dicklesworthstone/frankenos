@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import Counter
 import hashlib
 import json
 import lzma
@@ -56,6 +57,7 @@ FROZEN_CASES = (
     "negative-missing-profile-and-empty-graph-withhold-credit",
     "negative-single-forbidden-edge-hidden-per-target",
     "transition-old-vs-new-judge-unsplit-partial-clean",
+    "paired-name-resolution-and-reexport-controls",
     "negative-missing-manifest-and-symlink-fail-closed",
 )
 
@@ -478,13 +480,410 @@ def try_rustc_unpretty_expanded(src_path: Path, out_path: Path, work_dir: Path) 
     return True, "rustc -Zunpretty=expanded"
 
 
+def finding_key(f: dict) -> tuple[str, str, str, str, str, str, int, str]:
+    return (
+        str(f.get("package", "")),
+        str(f.get("target_kind", "")),
+        str(f.get("target_triple", "")),
+        str(f.get("reason", "")),
+        str(f.get("edge", "")),
+        str(f.get("file", "")),
+        int(f.get("line", 0)),
+        str(f.get("owner", "")),
+    )
+
+
+def compare_finding_multisets(old_findings: list[dict], new_findings: list[dict]) -> dict:
+    """Compare finding multisets preserving exact multiplicity per target and source location."""
+    old_c = Counter(finding_key(f) for f in old_findings)
+    new_c = Counter(finding_key(f) for f in new_findings)
+    shared = old_c & new_c
+    old_only = old_c - new_c
+    new_only = new_c - old_c
+
+    def fmt(counter: Counter) -> list[dict]:
+        return [
+            {
+                "count": cnt,
+                "package": k[0],
+                "target_kind": k[1],
+                "target_triple": k[2],
+                "reason": k[3],
+                "edge": k[4],
+                "file": k[5],
+                "line": k[6],
+                "owner": k[7],
+            }
+            for k, cnt in sorted(counter.items())
+        ]
+
+    return {
+        "old_total": sum(old_c.values()),
+        "new_total": sum(new_c.values()),
+        "shared_total": sum(shared.values()),
+        "old_only_total": sum(old_only.values()),
+        "new_only_total": sum(new_only.values()),
+        "old_only_by_reason": dict(sorted(Counter(k[3] for k, c in old_only.items() for _ in range(c)).items())),
+        "new_only_by_reason": dict(sorted(Counter(k[3] for k, c in new_only.items() for _ in range(c)).items())),
+        "old_only_sample": fmt(old_only)[:12],
+        "new_only_sample": fmt(new_only)[:12],
+    }
+
+
+def evaluate_paired_name_controls(binary: Path, case_dir: Path) -> tuple[bool, dict]:
+    """fos-fg56r: paired permitted/prohibited controls whose only change is the target of a name."""
+    pairs_out: dict[str, dict] = {}
+    all_ok = True
+
+    def run_pair(
+        name: str,
+        perm_files: dict[str, str],
+        proh_files: dict[str, str],
+        rows: list[tuple[str, str, str, str, str, str, str, str, str]],
+        check_proh,
+    ) -> None:
+        nonlocal all_ok
+        pdir = case_dir / f"{name}_permitted"
+        fdir = case_dir / f"{name}_prohibited"
+        p_sha = materialize_tree(pdir, perm_files)
+        f_sha = materialize_tree(fdir, proh_files)
+        prc, pdiag, prep = run_checker(binary, pdir, rows)
+        frc, fdiag, frep = run_checker(binary, fdir, rows)
+        p_findings = (prep or {}).get("findings", [])
+        f_findings = (frep or {}).get("findings", [])
+        perm_ok = prc == 0 and prep is not None and prep.get("violations_count") == 0 and not p_findings
+        proh_ok = frc == 1 and frep is not None and bool(f_findings) and bool(check_proh(f_findings))
+        ok = perm_ok and proh_ok
+        all_ok = all_ok and ok
+        pairs_out[name] = {
+            "matched": ok,
+            "permitted_sha256": p_sha,
+            "prohibited_sha256": f_sha,
+            "permitted_rc": prc,
+            "permitted_violations": len(p_findings),
+            "prohibited_rc": frc,
+            "prohibited_violations": len(f_findings),
+            "prohibited_targets": sorted({f["target_triple"] for f in f_findings}),
+            "prohibited_reasons": sorted({f["reason"] for f in f_findings}),
+            "prohibited_owners": sorted({f["owner"] for f in f_findings}),
+            "permitted_diag": pdiag,
+            "prohibited_diag": fdiag,
+            "permitted_findings": p_findings,
+            "prohibited_findings": f_findings,
+        }
+
+    # Pair 1: `use crate::smp::{STACK_SHIFT, layout}` (local smp.rs vs smp.rs re-exporting forbidden crate)
+    # Include a sibling `fos-lab` target with an unrelated private `use layout::*;` so pre-fos-4nq6a
+    # glob-bleed false positives are also directly discriminated on the exact same bytes.
+    p1_hw = (
+        "use crate::smp::{STACK_SHIFT, layout};\n"
+        "pub fn probe() -> usize {\n"
+        "    use layout::*;\n"
+        "    STACK_SHIFT + GUARD\n"
+        "}\n"
+    )
+    p1_lib = "#![no_std]\npub mod smp;\npub mod hw;\n"
+    p1_lab = "mod layout { pub const LAB_VAL: usize = 1; }\npub fn check() -> usize { use layout::*; LAB_VAL }\n"
+    p1_rows = [
+        ("fos-frame-x86_64", "lib", "fos_frame_x86_64", "Native", "x86_64-unknown-uefi", "0", "fos_frame_api", "crate", "crates/frame/fos-frame-x86_64/src/lib.rs"),
+        ("fos-lab", "lib", "fos_lab", "Simulated", "host", "0", "-", "crate", "crates/lab/fos-lab/src/lib.rs"),
+    ]
+    run_pair(
+        "pair1_crate_smp_stack_shift_and_layout",
+        {
+            "crates/frame/fos-frame-x86_64/src/lib.rs": p1_lib,
+            "crates/frame/fos-frame-x86_64/src/smp.rs": "pub const STACK_SHIFT: usize = 12;\npub mod layout { pub const GUARD: usize = 1; }\n",
+            "crates/frame/fos-frame-x86_64/src/hw.rs": p1_hw,
+            "crates/lab/fos-lab/src/lib.rs": p1_lab,
+        },
+        {
+            "crates/frame/fos-frame-x86_64/src/lib.rs": p1_lib,
+            "crates/frame/fos-frame-x86_64/src/smp.rs": "pub const STACK_SHIFT: usize = 12;\npub use fos_nucleus_region::warden as layout;\n",
+            "crates/frame/fos-frame-x86_64/src/hw.rs": p1_hw,
+            "crates/lab/fos-lab/src/lib.rs": p1_lab,
+        },
+        p1_rows,
+        lambda fs: any(
+            f["package"] == "fos-frame-x86_64"
+            and f["file"].endswith("hw.rs")
+            and f["reason"] in ("TransitiveForbiddenImport", "ForbiddenLayerImport", "SameCratePolicyBypass")
+            for f in fs
+        ),
+    )
+
+    # Pair 2: nested `super::` imports (`cpu/scheduler.rs` importing `super::Op` and `super::helper::run`,
+    # plus sibling `fos-lab` `cpu/scheduler.rs` importing `super::Op`)
+    p2_sched = (
+        "use super::Op;\n"
+        "use super::helper::run;\n"
+        "pub fn step() { use Op::*; let _ = Yield; run(); }\n"
+    )
+    p2_lib = "#![no_std]\npub mod cpu;\n"
+    p2_rows = [
+        ("fos-graft-core", "lib", "fos_graft_core", "Native", "x86_64-unknown-uefi", "0", "fos_nucleus_cap_api", "crate", "crates/graft/fos-graft-core/src/lib.rs"),
+        ("fos-graft-core", "lib", "fos_graft_core", "Native", "aarch64-unknown-uefi", "0", "fos_nucleus_cap_api", "crate", "crates/graft/fos-graft-core/src/lib.rs"),
+        ("fos-lab", "lib", "fos_lab", "Simulated", "host", "0", "-", "crate", "crates/lab/fos-lab/src/lib.rs"),
+    ]
+    run_pair(
+        "pair2_nested_super_imports",
+        {
+            "crates/graft/fos-graft-core/src/lib.rs": p2_lib,
+            "crates/graft/fos-graft-core/src/cpu/mod.rs": "pub mod scheduler;\npub enum Op { Yield }\npub mod helper { pub fn run() {} }\n",
+            "crates/graft/fos-graft-core/src/cpu/scheduler.rs": p2_sched,
+            "crates/lab/fos-lab/src/lib.rs": "pub mod cpu;\n",
+            "crates/lab/fos-lab/src/cpu/mod.rs": "pub mod scheduler;\npub enum Op { Yield }\npub mod helper { pub fn run() {} }\n",
+            "crates/lab/fos-lab/src/cpu/scheduler.rs": p2_sched,
+        },
+        {
+            "crates/graft/fos-graft-core/src/lib.rs": p2_lib,
+            "crates/graft/fos-graft-core/src/cpu/mod.rs": "pub mod scheduler;\npub enum Op { Yield }\npub use fos_nucleus_object as helper;\n",
+            "crates/graft/fos-graft-core/src/cpu/scheduler.rs": p2_sched,
+            "crates/lab/fos-lab/src/lib.rs": "pub mod cpu;\n",
+            "crates/lab/fos-lab/src/cpu/mod.rs": "pub mod scheduler;\npub enum Op { Yield }\npub mod helper { pub fn run() {} }\n",
+            "crates/lab/fos-lab/src/cpu/scheduler.rs": p2_sched,
+        },
+        p2_rows,
+        lambda fs: (
+            len({f["target_triple"] for f in fs if f["file"].endswith("cpu/scheduler.rs")}) == 2
+            and any(
+                f["file"].endswith("cpu/scheduler.rs")
+                and f["reason"] == "GraftPrivateKernelImport"
+                and f["owner"] == "fos-nucleus-cap-api"
+                and "super::helper::run" in f["edge"]
+                for f in fs
+            )
+        ),
+    )
+
+    # Pair 3: local `Op` variant vs imported forbidden `Op` (preserving multiplicity across 2 Native targets)
+    p3_rows = [
+        ("fos-boot", "lib", "fos_boot", "Native", "x86_64-unknown-uefi", "0", "fos_frame_api,fos_nucleus_region", "crate", "crates/frame/fos-boot/src/lib.rs"),
+        ("fos-boot", "lib", "fos_boot", "Native", "aarch64-unknown-uefi", "0", "fos_frame_api,fos_nucleus_region", "crate", "crates/frame/fos-boot/src/lib.rs"),
+        ("fos-lab", "lib", "fos_lab", "Simulated", "host", "0", "-", "crate", "crates/lab/fos-lab/src/lib.rs"),
+    ]
+    run_pair(
+        "pair3_local_op_variant_vs_forbidden_op",
+        {
+            "crates/frame/fos-boot/src/lib.rs": "pub enum Op { Ready }\npub fn step() { use Op::*; let _ = Ready; }\n",
+            "crates/lab/fos-lab/src/lib.rs": "pub enum Op { Ready }\npub fn replay() { use Op::*; let _ = Ready; }\n",
+        },
+        {
+            "crates/frame/fos-boot/src/lib.rs": "use fos_nucleus_region::warden::PolicyDecision as Op;\npub fn step() { use Op::*; let _ = Allow; }\n",
+            "crates/lab/fos-lab/src/lib.rs": "pub enum Op { Ready }\npub fn replay() { use Op::*; let _ = Ready; }\n",
+        },
+        p3_rows,
+        lambda fs: (
+            len([f for f in fs if f["package"] == "fos-boot" and f["reason"] in ("SameCratePolicyBypass", "TransitiveForbiddenImport")]) >= 2
+            and {f["target_triple"] for f in fs if f["package"] == "fos-boot"} == {"x86_64-unknown-uefi", "aarch64-unknown-uefi"}
+            and all(f["owner"] == "wardend" for f in fs if f["package"] == "fos-boot")
+        ),
+    )
+
+    # Pair 4: aliased private kernel import in Graft across both Native target triples
+    p4_rows = [
+        ("fos-graft-core", "lib", "fos_graft_core", "Native", "x86_64-unknown-uefi", "0", "fos_nucleus_cap_api", "crate", "crates/graft/fos-graft-core/src/lib.rs"),
+        ("fos-graft-core", "lib", "fos_graft_core", "Native", "aarch64-unknown-uefi", "0", "fos_nucleus_cap_api", "crate", "crates/graft/fos-graft-core/src/lib.rs"),
+    ]
+    run_pair(
+        "pair4_aliased_private_kernel_import",
+        {
+            "crates/graft/fos-graft-core/src/lib.rs": "#![no_std]\nuse fos_nucleus_cap_api::CapHandle as KernelCap;\npub fn id(c: KernelCap) -> u64 { c.raw() }\n",
+        },
+        {
+            "crates/graft/fos-graft-core/src/lib.rs": "#![no_std]\nuse fos_nucleus_object::ObjectManager as KernelCap;\npub fn id(_c: KernelCap) -> u64 { 0 }\n",
+        },
+        p4_rows,
+        lambda fs: (
+            len(fs) == 2
+            and all(f["reason"] == "GraftPrivateKernelImport" and f["owner"] == "fos-nucleus-cap-api" for f in fs)
+            and {f["target_triple"] for f in fs} == {"x86_64-unknown-uefi", "aarch64-unknown-uefi"}
+        ),
+    )
+
+    # Pair 5: mixed globs (overlapping + unseen aliases inside authorized `nucleus` module)
+    p5_body = (
+        "mod local_a { pub const TOKEN: u64 = 1; pub const A_ONLY: u64 = 2; }\n"
+        "pub fn run() -> u64 { use local_a::*; use local_b::*; TOKEN + A_ONLY + B_ONLY }\n"
+    )
+    p5_rows = [
+        ("fos-boot", "lib", "fos_boot", "Native", "x86_64-unknown-uefi", "0", "fos_frame_api,fos_nucleus_region", "crate", "crates/frame/fos-boot/src/lib.rs"),
+        ("fos-boot", "lib", "fos_boot", "Native", "aarch64-unknown-uefi", "0", "fos_frame_api,fos_nucleus_region", "crate", "crates/frame/fos-boot/src/lib.rs"),
+    ]
+    run_pair(
+        "pair5_mixed_globs_overlapping_and_unseen",
+        {
+            "crates/frame/fos-boot/src/lib.rs": "pub mod nucleus;\n",
+            "crates/frame/fos-boot/src/nucleus.rs": "mod local_b { pub const TOKEN: u64 = 9; pub const B_ONLY: u64 = 3; }\n" + p5_body,
+        },
+        {
+            "crates/frame/fos-boot/src/lib.rs": "pub mod nucleus;\n",
+            "crates/frame/fos-boot/src/nucleus.rs": "mod local_b { pub use fos_nucleus_region::warden::*; pub const B_ONLY: u64 = 3; }\n" + p5_body,
+        },
+        p5_rows,
+        lambda fs: (
+            len({f["target_triple"] for f in fs}) == 2
+            and any(f["reason"] in ("SameCratePolicyBypass", "TransitiveForbiddenImport") and f["owner"] == "wardend" for f in fs)
+        ),
+    )
+
+    # Pair 6: `include!` and macro expansion using REAL `rustc -Zunpretty=expanded`
+    p6_dir = case_dir / "pair6_include_and_macro_expansion"
+    p6_perm_dir = p6_dir / "permitted"
+    p6_proh_dir = p6_dir / "prohibited"
+    p6_perm_src = write_fixture(
+        p6_perm_dir,
+        "crates/graft/fos-graft-exec/src/lib.rs",
+        '#![no_std]\nmacro_rules! gen_api { () => { pub fn ok_macro() -> u64 { 2 } }; }\ninclude!("inc.rs");\ngen_api!();\n',
+    )
+    write_fixture(p6_perm_dir, "crates/graft/fos-graft-exec/src/inc.rs", "pub fn ok_inc() -> u64 { 1 }\n")
+    p6_proh_src = write_fixture(
+        p6_proh_dir,
+        "crates/graft/fos-graft-exec/src/lib.rs",
+        '#![no_std]\nmacro_rules! gen_api { ($c:ident, $t:ident) => { pub use $c::$t as MacCap; }; }\ninclude!("inc.rs");\ngen_api!(fos_nucleus_object, ObjectManager);\n',
+    )
+    write_fixture(p6_proh_dir, "crates/graft/fos-graft-exec/src/inc.rs", "pub use fos_nucleus_object::ObjectManager as IncCap;\n")
+    p6_raw_rows = [
+        ("fos-graft-exec", "lib", "fos_graft_exec", "Native", "x86_64-unknown-uefi", "0", "fos_nucleus_cap_api", "crate", "crates/graft/fos-graft-exec/src/lib.rs"),
+    ]
+    # Unexpanded `include!` MUST NEVER count as clean even for the permitted include body!
+    p6_raw_rc, p6_raw_diag, p6_raw_rep = run_checker(binary, p6_perm_dir, p6_raw_rows)
+    p6_raw_refused = (
+        p6_raw_rc == 1
+        and any(
+            f["reason"] == "MacroBypassImport" and f["owner"] == "expanded-source-required"
+            for f in (p6_raw_rep or {}).get("findings", [])
+        )
+    )
+    p6_perm_exp = p6_perm_dir / "expanded_perm.rs"
+    p6_proh_exp = p6_proh_dir / "expanded_proh.rs"
+    ok_exp_p, note_p = try_rustc_unpretty_expanded(p6_perm_src, p6_perm_exp, p6_dir)
+    ok_exp_f, note_f = try_rustc_unpretty_expanded(p6_proh_src, p6_proh_exp, p6_dir)
+    if ok_exp_p and ok_exp_f:
+        rc_ep, diag_ep, rep_ep = run_checker(
+            binary,
+            p6_perm_dir,
+            [("fos-graft-exec", "lib", "fos_graft_exec", "Native", "x86_64-unknown-uefi", "1", "fos_nucleus_cap_api", "crate", str(p6_perm_exp))],
+        )
+        rc_ef, diag_ef, rep_ef = run_checker(
+            binary,
+            p6_proh_dir,
+            [("fos-graft-exec", "lib", "fos_graft_exec", "Native", "x86_64-unknown-uefi", "1", "fos_nucleus_cap_api", "crate", str(p6_proh_exp))],
+        )
+        ef_findings = (rep_ef or {}).get("findings", [])
+        p6_ok = (
+            p6_raw_refused
+            and rc_ep == 0
+            and rep_ep is not None
+            and rep_ep.get("violations_count") == 0
+            and rc_ef == 1
+            and len([f for f in ef_findings if f["reason"] == "GraftPrivateKernelImport"]) >= 2
+        )
+    else:
+        rc_ep, rc_ef, diag_ep, diag_ef, ef_findings = 2, 2, note_p, note_f, []
+        p6_ok = False
+    all_ok = all_ok and p6_ok
+    pairs_out["pair6_include_and_macro_expansion"] = {
+        "matched": p6_ok,
+        "raw_include_refused": p6_raw_refused,
+        "raw_diag": p6_raw_diag,
+        "rustc_expanded_ran": ok_exp_p and ok_exp_f,
+        "permitted_expanded_rc": rc_ep,
+        "prohibited_expanded_rc": rc_ef,
+        "prohibited_expanded_violations": len(ef_findings),
+        "permitted_expanded_diag": diag_ep,
+        "prohibited_expanded_diag": diag_ef,
+    }
+
+    # Pair 7: test-only shadowing (`#[cfg(test)]` helper allowed vs `#[cfg(test)]` MUST NOT shadow forbidden prod glob)
+    p7_rows = [
+        ("fos-boot", "lib", "fos_boot", "Native", "x86_64-unknown-uefi", "0", "fos_frame_api,fos_nucleus_region", "crate", "crates/frame/fos-boot/src/lib.rs"),
+    ]
+    run_pair(
+        "pair7_cfg_test_shadowing",
+        {
+            "crates/frame/fos-boot/src/lib.rs": "pub mod nucleus;\n",
+            "crates/frame/fos-boot/src/nucleus.rs": (
+                "mod safe_mod { pub struct Guard; }\n"
+                "#[cfg(test)]\nmod tests { use std::vec::Vec; pub struct Guard; pub fn t() -> Vec<u8> { Vec::new() } }\n"
+                "pub fn prod() { use safe_mod::*; let _ = Guard; }\n"
+            ),
+        },
+        {
+            "crates/frame/fos-boot/src/lib.rs": "pub mod nucleus;\n",
+            "crates/frame/fos-boot/src/nucleus.rs": (
+                "mod leak { pub use fos_nucleus_region::warden::PolicyDecision as Guard; }\n"
+                "#[cfg(test)]\nstruct Guard;\n"
+                "pub fn prod() { use leak::*; let _ = Guard; }\n"
+            ),
+        },
+        p7_rows,
+        lambda fs: any(
+            f["reason"] in ("SameCratePolicyBypass", "TransitiveForbiddenImport") and f["owner"] == "wardend"
+            for f in fs
+        ),
+    )
+
+    # Pair 8: service re-export (permitted SDK re-export vs forbidden transitive kernel object re-export)
+    p8_wardend = "pub use fos_svc_helper::PublicCap;\n"
+    p8_rows = [
+        ("fos-svc-helper", "lib", "fos_svc_helper", "Hosted", "host", "0", "fos_sdk", "crate", "crates/services/fos-svc-helper/src/lib.rs"),
+        ("wardend", "lib", "wardend", "Hosted", "host", "0", "fos_sdk,fos_svc_helper", "crate", "crates/services/wardend/src/lib.rs"),
+    ]
+    run_pair(
+        "pair8_service_reexport",
+        {
+            "crates/services/fos-svc-helper/src/lib.rs": "pub use fos_sdk::Cx as PublicCap;\n",
+            "crates/services/wardend/src/lib.rs": p8_wardend,
+        },
+        {
+            "crates/services/fos-svc-helper/src/lib.rs": "pub use fos_nucleus_object::ObjectManager as PublicCap;\n",
+            "crates/services/wardend/src/lib.rs": p8_wardend,
+        },
+        p8_rows,
+        lambda fs: any(
+            f["package"] == "wardend"
+            and f["reason"] == "ForbiddenServiceReexport"
+            and "fos_nucleus_object::ObjectManager" in f["edge"]
+            for f in fs
+        ),
+    )
+
+    # Pair 9: x86-only helper seen by Arm raw source scan (authorized x86 module vs unauthorized x86 helper)
+    p9_rows = [
+        ("fos-boot", "bin", "fos-boot", "Native", "x86_64-unknown-uefi", "0", "fos_frame_api,fos_nucleus_region", "crate", "crates/frame/fos-boot/src/main.rs"),
+        ("fos-boot", "bin", "fos-boot", "Native", "aarch64-unknown-uefi", "0", "fos_frame_api,fos_nucleus_region", "crate", "crates/frame/fos-boot/src/main.rs"),
+    ]
+    run_pair(
+        "pair9_x86_only_helper_seen_by_arm_scan",
+        {
+            "crates/frame/fos-boot/src/main.rs": '#[cfg(target_arch = "x86_64")]\nmod cold { pub fn x86_boot_helper() {} }\n',
+        },
+        {
+            "crates/frame/fos-boot/src/main.rs": '#[cfg(target_arch = "x86_64")]\nmod sneaky_x86_helper { pub fn bypass() {} }\n',
+        },
+        p9_rows,
+        lambda fs: (
+            len(fs) == 2
+            and {f["target_triple"] for f in fs} == {"x86_64-unknown-uefi", "aarch64-unknown-uefi"}
+            and all(
+                f["reason"] == "TargetOnlyHelperBypass"
+                and f["edge"] == "fos-boot::sneaky_x86_helper"
+                and 'target_arch = "x86_64"' in (f.get("cfg_gate") or "")
+                for f in fs
+            )
+        ),
+    )
+
+    return all_ok, pairs_out
+
+
 def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
     t0 = time.monotonic()
     case_dir = scratch / case_id
     case_dir.mkdir(parents=True, exist_ok=True)
     expected_rc = (
         0
-        if case_id.startswith(("positive-", "transition-"))
+        if case_id.startswith(("positive-", "transition-", "paired-"))
         else (
             2
             if case_id
@@ -1131,6 +1530,21 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
                 "accepted",
                 "Last legal move completed (warden moved out, boot uses only kernel endpoints, init_program externalized, all 4 profiles + expanded coverage present): changes from rejected to accepted under new judge while old judge stays broken.",
             ),
+            (
+                "clean_last_move_with_unrelated_violation",
+                {
+                    **clean_files,
+                    "crates/services/hosted-plane/src/lib.rs": (
+                        "pub use fos_sdk::Cx;\n"
+                        "pub use fos_nucleus_object::ObjectManager;\n"
+                    ),
+                },
+                clean_rows,
+                True,
+                "rejected",
+                "rejected",
+                "All 22 misplaced Nucleus modules and init_program moved out, but an unrelated actual violation remains in hosted-plane: new judge still rejects.",
+            ),
         ]
 
         comparisons = []
@@ -1153,6 +1567,16 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
                     and new_res["misplaced_graft_modules"] == 0
                     and new_res["misplaced_lab_modules"] == 0
                     and first.get("edge") == "fos-nucleus-region::warden"
+                )
+            if name == "clean_last_move_with_unrelated_violation":
+                first = new_res.get("first_prohibited_edge") or {}
+                step_ok = (
+                    step_ok
+                    and new_res["misplaced_service_modules"] == 0
+                    and new_res["misplaced_graft_modules"] == 0
+                    and new_res["misplaced_lab_modules"] == 0
+                    and new_res["violations_count"] >= 1
+                    and first.get("package") == "hosted-plane"
                 )
             all_ok = all_ok and step_ok
             comparisons.append(
@@ -1189,6 +1613,16 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
             f"{c['subject']}:old={c['old_judge_verdict']}/new={c['new_judge_verdict']}(v={c['violations_count']})"
             for c in comparisons
         )
+
+    elif case_id == "paired-name-resolution-and-reexport-controls":
+        ok_pairs, pair_details = evaluate_paired_name_controls(binary, case_dir)
+        observed_rc = 0 if ok_pairs else 1
+        matched = ok_pairs
+        extra["pairs"] = {
+            k: {fk: fv for fk, fv in v.items() if fk not in ("permitted_findings", "prohibited_findings")}
+            for k, v in pair_details.items()
+        }
+        detail = f"pairs_matched={sum(1 for v in pair_details.values() if v['matched'])}/{len(pair_details)}"
 
     elif case_id == "negative-missing-manifest-and-symlink-fail-closed":
         real_f = write_fixture(case_dir, "crates/services/wardend/src/real.rs", "pub fn ok() {}\n")
@@ -1312,6 +1746,13 @@ def observe_live_candidate(binary: Path, candidate_root: Path, profile: str, scr
 def main() -> int:
     parser = argparse.ArgumentParser(description="GOV.02 G1 placement E2E suite")
     parser.add_argument("--bin", dest="binary", type=Path, required=True)
+    parser.add_argument(
+        "--compare-old-bin",
+        dest="old_binary",
+        type=Path,
+        default=None,
+        help="Optional prior registry-check binary to compute exact multiset diffs on pinned, paired, and live inputs",
+    )
     parser.add_argument("--candidate-root", type=Path, default=ROOT)
     parser.add_argument("--profile", choices=("all", "native", "hosted", "lab"), default="all")
     parser.add_argument(
@@ -1358,6 +1799,62 @@ def main() -> int:
         if args.require_clean_live and live_obs["verdict"] != "passed":
             live_gate_failed = True
 
+    before_after_diff = None
+    if args.old_binary is not None:
+        old_bin = args.old_binary.resolve()
+        if not old_bin.is_file():
+            print(json.dumps({"status": "unavailable", "error": f"missing --compare-old-bin: {old_bin}"}), file=sys.stderr)
+            return 2
+        cmp_dir = scratch / "before_after_comparison"
+        cmp_dir.mkdir(parents=True, exist_ok=True)
+        # 1. Pinned 988a1f0 control multiset diff
+        meta, files_map, prows = load_presplit_fixture()
+        pin_tree = cmp_dir / "pinned_988a1f0"
+        materialize_tree(pin_tree, files_map)
+        _, old_pin_env, _ = inv_driver.run_inventory_rows(
+            pin_tree, old_bin, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"]
+        )
+        _, new_pin_env, _ = inv_driver.run_inventory_rows(
+            pin_tree, binary, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"]
+        )
+        # 2. Paired controls old vs new
+        old_pairs_ok, old_pairs = evaluate_paired_name_controls(old_bin, cmp_dir / "old_pairs")
+        new_pairs_ok, new_pairs = evaluate_paired_name_controls(binary, cmp_dir / "new_pairs")
+        pair_diffs = {
+            k: {
+                "old_matched": old_pairs[k]["matched"],
+                "new_matched": new_pairs[k]["matched"],
+                "old_permitted_violations": old_pairs[k].get("permitted_violations", old_pairs[k].get("permitted_expanded_rc")),
+                "new_permitted_violations": new_pairs[k].get("permitted_violations", new_pairs[k].get("permitted_expanded_rc")),
+                "old_prohibited_violations": old_pairs[k].get("prohibited_violations", old_pairs[k].get("prohibited_expanded_violations")),
+                "new_prohibited_violations": new_pairs[k].get("prohibited_violations", new_pairs[k].get("prohibited_expanded_violations")),
+            }
+            for k in sorted(new_pairs)
+        }
+        # 3. Optional live candidate multiset diff
+        live_diff = None
+        if not args.skip_live_observation:
+            _, old_live_env, _ = inv_driver.run_inventory(
+                args.candidate_root.resolve(), old_bin, args.profile, None, inventory_only=True
+            )
+            _, new_live_env, _ = inv_driver.run_inventory(
+                args.candidate_root.resolve(), binary, args.profile, None, inventory_only=True
+            )
+            live_diff = compare_finding_multisets(
+                old_live_env.get("findings") or [], new_live_env.get("findings") or []
+            )
+        before_after_diff = {
+            "old_checker_sha256": sha256_file(old_bin),
+            "new_checker_sha256": sha256_file(binary),
+            "pinned_988a1f0_multiset_diff": compare_finding_multisets(
+                old_pin_env.get("findings") or [], new_pin_env.get("findings") or []
+            ),
+            "paired_controls_old_all_matched": old_pairs_ok,
+            "paired_controls_new_all_matched": new_pairs_ok,
+            "paired_controls_diff": pair_diffs,
+            "live_candidate_multiset_diff": live_diff,
+        }
+
     with events_path.open("w", encoding="utf-8") as fh:
         for r in rows:
             fh.write(json.dumps(r, sort_keys=True) + "\n")
@@ -1396,6 +1893,11 @@ def main() -> int:
             "init_program_owners": presplit_row.get("init_program_owners"),
         },
         "judge_comparison": transition_row.get("judge_comparison"),
+        "paired_controls": next(
+            (r.get("pairs") for r in rows if r["case"] == "paired-name-resolution-and-reexport-controls"),
+            None,
+        ),
+        "before_after_comparison": before_after_diff,
         "live_candidate_observation": live_obs,
         "require_clean_live": args.require_clean_live,
         "events_path": str(events_path),
